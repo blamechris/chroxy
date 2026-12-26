@@ -199,6 +199,77 @@ it('updates admitted rotation details together for a registry socket', async () 
   expect(useConnectionStore.getState().serverRegistry.find(s => s.id === entry.id)?.token).toBe('fixture-updated');
 });
 
+it('keeps a registry server\'s rotated token out of the page URL', async () => {
+  const before = window.location.href;
+  window.history.replaceState(null, '', '/dashboard?token=fixture-page');
+  try {
+    const entry = useConnectionStore.getState().addServer('Remote', 'wss://other-host.example.test/ws', 'fixture-original');
+    useConnectionStore.getState().connectToServer(entry.id);
+    const ws = await socketFor('other-host.example.test');
+    ws.onopen?.();
+    receive(ws, { type: 'auth_ok', encryption: 'disabled' });
+    receive(ws, { type: 'token_rotated', token: 'fixture-other-updated' });
+    expect(useConnectionStore.getState().serverRegistry.find(s => s.id === entry.id)?.token).toBe('fixture-other-updated');
+    expect(new URL(window.location.href).searchParams.get('token')).toBe('fixture-page');
+  } finally {
+    useConnectionStore.getState().disconnect();
+    window.history.replaceState(null, '', before);
+  }
+});
+
+// jsdom serves this page from http://localhost:3000: that endpoint is the serving daemon.
+async function rotateAndReadPageToken(connectTo: () => void, socketHost: string, rotated: string): Promise<string | null> {
+  const before = window.location.href;
+  window.history.replaceState(null, '', '/dashboard?token=fixture-page');
+  try {
+    connectTo();
+    const ws = await socketFor(socketHost);
+    ws.onopen?.();
+    receive(ws, { type: 'auth_ok', encryption: 'disabled' });
+    receive(ws, { type: 'token_rotated', token: rotated });
+    return new URL(window.location.href).searchParams.get('token');
+  } finally {
+    useConnectionStore.getState().disconnect();
+    window.history.replaceState(null, '', before);
+  }
+}
+
+it('updates the page URL token when the serving daemon rotates it', async () => {
+  const token = await rotateAndReadPageToken(
+    () => useConnectionStore.getState().connect(`ws://${window.location.host}/ws`, 'fixture-page'),
+    window.location.host,
+    'fixture-page-updated',
+  );
+  expect(token).toBe('fixture-page-updated');
+});
+
+it('updates the page URL token when the serving daemon is also a registry entry', async () => {
+  const token = await rotateAndReadPageToken(() => {
+    const entry = useConnectionStore.getState().addServer('This machine', `ws://${window.location.host}/ws`, 'fixture-page');
+    useConnectionStore.getState().connectToServer(entry.id);
+  }, window.location.host, 'fixture-registered-updated');
+  expect(token).toBe('fixture-registered-updated');
+});
+
+it('updates the page URL token for the serving daemon reached by another loopback spelling', async () => {
+  const token = await rotateAndReadPageToken(
+    () => useConnectionStore.getState().connect(`ws://127.0.0.1:${window.location.port}/ws`, 'fixture-page'),
+    `127.0.0.1:${window.location.port}`,
+    'fixture-loopback-updated',
+  );
+  expect(token).toBe('fixture-loopback-updated');
+});
+
+it('keeps a direct connection to another port from rewriting the page URL token', async () => {
+  const token = await rotateAndReadPageToken(
+    () => useConnectionStore.getState().connect(`ws://${window.location.hostname}:8765/ws`, 'fixture-other-port'),
+    `${window.location.hostname}:8765`,
+    'fixture-other-port-updated',
+  );
+  expect(getConnectionContext()?.serverId ?? null).toBeNull();
+  expect(token).toBe('fixture-page');
+});
+
 it('publishes connected only after discrete credential admission', async () => {
   useConnectionStore.getState().pairServer('Remote', 'wss://ready.example.test/ws', 'PAIR-1');
   const ws = await socketFor('ready.example.test');

@@ -97,13 +97,20 @@ export function renderMarkdown(text: string): string {
   // URL match. Treat `&` as a terminator BUT special-case `&amp;` (the
   // round-trip of literal `&` in query strings) so URLs like
   // `?q=1&amp;y=2` still match in full.
+  //
+  // The body is a run of SINGLE characters or `&amp;` tokens. The two
+  // alternatives never match at the same position (one excludes `&`, the other
+  // starts with it), so there is exactly one way to split any run and the
+  // trailing-punctuation backtrack is linear in its length. A `+` inside the
+  // `*` here gave every run exponentially many splits to try when no
+  // acceptable final character followed (`http://a` and then a row of dots).
   const anchorPlaceholders: string[] = []
   html = html.replace(/<a [^>]*>[\s\S]*?<\/a>/g, (m) => {
     const ph = '\x00AN' + anchorPlaceholders.length + '\x00'
     anchorPlaceholders.push(m)
     return ph
   })
-  html = html.replace(/\bhttps?:\/\/(?:[^\s<&]+|&amp;)*[^\s<&.,;:!?)\]]/g, (url: string) => {
+  html = html.replace(/\bhttps?:\/\/(?:[^\s<&]|&amp;)*[^\s<&.,;:!?)\]]/g, (url: string) => {
     const safeUrl = url.replace(/"/g, '&quot;')
     return `<a href="${safeUrl}" target="_blank" rel="noopener">${url}</a>`
   })

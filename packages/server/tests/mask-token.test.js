@@ -1,15 +1,9 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
-/**
- * maskToken is inlined into server-cli.js and supervisor.js (#2339).
- * Test the function logic directly.
- */
-function maskToken(token) {
-  if (!token) return ''
-  if (token.length <= 8) return token
-  return `${token.slice(0, 4)}...${token.slice(-4)}`
-}
+import { maskToken } from '../src/server-cli/startup-display.js'
+
+// maskToken lives in server-cli/startup-display.js; supervisor.js imports it (#2339).
 
 describe('maskToken (#1893)', () => {
   it('masks middle of token showing first 4 and last 4 chars', () => {
@@ -21,9 +15,10 @@ describe('maskToken (#1893)', () => {
     assert.ok(!masked.includes('efghijklmnopqrstuvwxyz12'))
   })
 
-  it('returns short tokens unchanged (too short to mask meaningfully)', () => {
-    assert.equal(maskToken('abc'), 'abc')
-    assert.equal(maskToken('abcdefgh'), 'abcdefgh')
+  it('masks short tokens completely (no character of them is shown)', () => {
+    assert.equal(maskToken('abc'), '********')
+    assert.equal(maskToken('abcdefgh'), '********')
+    assert.ok(!maskToken('abc123').includes('abc'))
   })
 
   it('handles empty/null input', () => {

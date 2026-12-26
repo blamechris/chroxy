@@ -26,7 +26,7 @@ import { handleAuthMessage, isLoopbackConnection, handlePairMessage, handlePairR
 import { postPairLinkToDiscord } from './discord-pair-delivery.js'
 import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot, canReceiveStartupRestoreReport } from './ws-history.js'
 import { createDevicePreferences } from './device-preferences.js'
-import { isUserShellEnabled, isIdeFeatureEnabled, isOrchestrationEnabled, DEFAULT_MAX_PAYLOAD_BYTES } from './config.js'
+import { isUserShellEnabled, isIdeFeatureEnabled, isOrchestrationEnabled, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_PENDING_CONNECTIONS_PER_SOURCE, PENDING_CONNECTIONS_PER_SOURCE_RANGE } from './config.js'
 import { createHttpHandler } from './http-routes.js'
 import { getDashboardBuildId } from './dashboard-build.js'
 import { setMcpOAuthCallbackBase } from './byok-mcp-oauth.js'
@@ -53,6 +53,51 @@ import { isLocalOrLanPeer, isLoopbackPeer } from './connection-locality.js'
 import { configPath } from './config-dir.js'
 import { QuestionRouteMap } from './question-route-map.js'
 import { primaryOwnerId } from './utils/push-token-owner.js'
+
+/**
+ * How a connection that has not authenticated yet is counted against the
+ * pre-auth limits.
+ *
+ * `local` is true for a request that arrives on a loopback socket with no
+ * proxy-family header at all (`isLoopbackPeer`): the local dashboard or CLI.
+ * It is decided from the socket and the presence of proxy headers, never from
+ * a header value. Local connections are counted outside the server-wide cap
+ * and all share one key, so every local process draws on one per-source
+ * allowance.
+ *
+ * `key` is the per-source bucket. For a local connection it is `local`. For
+ * every other peer it is `peer:` followed by `getRateLimitKey`, the identity
+ * the HTTP and message rate limits already use: the socket address for a
+ * direct peer (a LAN device), and for a request from a loopback socket with
+ * proxy headers (the cloudflared tunnel) the address in CF-Connecting-IP, else
+ * the first X-Forwarded-For entry. The `peer:` prefix keeps a forwarded value
+ * from ever naming the local bucket. An IPv6 address is one key per address.
+ * @param {import('http').IncomingMessage} req
+ * @returns {{ local: boolean, key: string }}
+ */
+export function preAuthSource(req) {
+  if (isLoopbackPeer(req)) return { local: true, key: 'local' }
+  return { local: false, key: `peer:${getRateLimitKey(req?.socket?.remoteAddress || '', req)}` }
+}
+
+/**
+ * The per-source share a WsServer applies: a whole number in the configured
+ * range, else the default (with a warning when a value was given).
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function resolvePendingConnectionsPerSource(value) {
+  if (value === undefined || value === null) return DEFAULT_MAX_PENDING_CONNECTIONS_PER_SOURCE
+  const { min, max } = PENDING_CONNECTIONS_PER_SOURCE_RANGE
+  if (Number.isInteger(value) && value >= min && value <= max) return value
+  const shown = typeof value === 'number' ? String(value) : loggableValue(value)
+  log.warn(`maxPendingConnectionsPerSource ${shown} is not a whole number from ${min} to ${max}; using ${DEFAULT_MAX_PENDING_CONNECTIONS_PER_SOURCE}`)
+  return DEFAULT_MAX_PENDING_CONNECTIONS_PER_SOURCE
+}
+
+// One log line per this many milliseconds for refused upgrades; the ones in
+// between are counted and reported in the next line.
+const PREAUTH_REFUSAL_LOG_INTERVAL_MS = 10_000
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -671,7 +716,7 @@ function _isSecureRequest(req) {
  *   - A session operation failed in an expected, user-facing way → `session_error`
  */
 export class WsServer {
-  constructor({ port, apiToken, cliSession, sessionManager, defaultSessionId, authRequired = true, pushManager = null, maxPayload, noEncrypt, keyExchangeTimeoutMs, localhostBypass, tokenManager, pairingManager, serverIdentity = null, maxPendingConnections, backpressureThreshold, environmentManager, orchestrationManager = null, schedulerEngine = null, sessionCiWatcher = null, daemonUpdate = null, config = null, diagnosticsRateLimit = null, devicePreferences = null, pagesStore = null, pagesRateLimiter, principalStore = null, principalTimers = null, principalJournal = null } = {}) {
+  constructor({ port, apiToken, cliSession, sessionManager, defaultSessionId, authRequired = true, pushManager = null, maxPayload, noEncrypt, keyExchangeTimeoutMs, localhostBypass, tokenManager, pairingManager, serverIdentity = null, maxPendingConnections, maxPendingConnectionsPerSource, backpressureThreshold, environmentManager, orchestrationManager = null, schedulerEngine = null, sessionCiWatcher = null, daemonUpdate = null, config = null, diagnosticsRateLimit = null, devicePreferences = null, pagesStore = null, pagesRateLimiter, principalStore = null, principalTimers = null, principalJournal = null } = {}) {
     this.port = port
     this.apiToken = apiToken
     this._tokenManager = tokenManager || null
@@ -709,6 +754,10 @@ export class WsServer {
     this._keyExchangeTimeoutMs = keyExchangeTimeoutMs ?? 10_000
     this._localhostBypass = localhostBypass ?? true
     this._maxPendingConnections = maxPendingConnections ?? 20
+    // The most connections one source may hold before it authenticates (see
+    // preAuthSource). Local connections are limited by this alone.
+    this._maxPendingConnectionsPerSource = resolvePendingConnectionsPerSource(maxPendingConnectionsPerSource)
+    this._preAuthRefusalLog = { lastAt: 0, suppressed: 0 }
     // #5356 (visibility layer): exposure snapshot surfaced in auth_ok so the
     // dashboard can warn about non-loopback binds / public quick tunnels.
     // _boundHost is set in start(); _quickTunnelActive by server-cli when a
@@ -2384,13 +2433,24 @@ export class WsServer {
     })
 
     this.httpServer.on('upgrade', (req, socket, head) => {
-      // Enforce pre-auth connection limit to prevent FD exhaustion
-      const pendingCount = this._countPendingConnections()
-      if (pendingCount >= this._maxPendingConnections) {
-        log.warn(`Pre-auth connection limit reached (${pendingCount}/${this._maxPendingConnections}), rejecting upgrade`)
+      // Enforce the pre-auth connection limits to prevent FD exhaustion: a
+      // per-source share, so one source cannot hold every slot, and the global
+      // cap over all connections that are not local (see preAuthSource).
+      const preAuth = preAuthSource(req)
+      const { network, source } = this._clientManager.countPendingFor(preAuth.key)
+      let refusal = null
+      if (source >= this._maxPendingConnectionsPerSource) {
+        refusal = `per-source pre-auth connection limit reached (${source}/${this._maxPendingConnectionsPerSource})`
+      } else if (!preAuth.local && network >= this._maxPendingConnections) {
+        refusal = `pre-auth connection limit reached (${network}/${this._maxPendingConnections})`
+      }
+      if (refusal) {
+        this._logPreAuthRefusal(refusal)
         socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
         return
       }
+      req._chroxyPreAuthSource = preAuth.key
+      req._chroxyPreAuthLocal = preAuth.local
       // #5516 (epic #5514): skip permessage-deflate for local/LAN peers. On a
       // fast local link compressing every message buys nothing (the link isn't
       // the bottleneck) and just adds CPU latency on the dev machine. Tunnel
@@ -2473,6 +2533,10 @@ export class WsServer {
         ip,
         socketIp,
         rateLimitKey,
+        // How this connection is counted until it authenticates (preAuthSource),
+        // decided at the upgrade.
+        preAuthSource: req._chroxyPreAuthSource,
+        preAuthLocal: req._chroxyPreAuthLocal === true,
         // #5578: true for a non-LAN peer (tunnel / remote) that kept the
         // server-level permessage-deflate; false for LAN/loopback peers whose
         // extension header was stripped at upgrade. This is the upgrade-time
@@ -3331,9 +3395,23 @@ export class WsServer {
     }
   }
 
-  /** Count unauthenticated connections for pre-auth limit enforcement */
-  _countPendingConnections() {
-    return this._clientManager.countPending()
+  /**
+   * Log a refused upgrade, at most once per PREAUTH_REFUSAL_LOG_INTERVAL_MS; the
+   * refusals in between are counted into the next line, so a peer that keeps
+   * reconnecting cannot turn each refusal into a log line.
+   * @param {string} reason
+   */
+  _logPreAuthRefusal(reason) {
+    const state = this._preAuthRefusalLog
+    const now = Date.now()
+    if (now - state.lastAt < PREAUTH_REFUSAL_LOG_INTERVAL_MS) {
+      state.suppressed++
+      return
+    }
+    const extra = state.suppressed > 0 ? ` (${state.suppressed} more refused since the last report)` : ''
+    state.lastAt = now
+    state.suppressed = 0
+    log.warn(`${reason[0].toUpperCase()}${reason.slice(1)}, rejecting upgrade${extra}`)
   }
 
   /** Get list of connected clients for auth_ok payload */

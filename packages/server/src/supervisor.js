@@ -11,16 +11,11 @@ import { QUICK_TUNNEL_DNS_SETTLE_MS, waitForTunnel } from './tunnel-check.js'
 import { createLogger } from './logger.js'
 import QRCode from 'qrcode'
 import { writeConnectionInfo, removeConnectionInfo } from './connection-info.js'
+import { NON_TERMINAL_PAIRING_NOTE, maskToken, urlForNonTerminal } from './server-cli/startup-display.js'
 import { PushManager } from './push.js'
 import { configPath } from './config-dir.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
-
-function maskToken(token) {
-  if (!token) return ''
-  if (token.length <= 8) return token
-  return `${token.slice(0, 4)}...${token.slice(-4)}`
-}
 
 // #6566: the StartupDisplay connect-block lines that carry the API token —
 // `   Token: <token>` and `   Dashboard: …?token=<token>`. Under --show-token the
@@ -232,6 +227,33 @@ export class Supervisor extends EventEmitter {
     process.stdout.write(qrText)
   }
 
+  /** Override point: is stdout an interactive terminal? */
+  _stdoutIsTerminal() {
+    return process.stdout.isTTY === true
+  }
+
+  /** A URL in full on a terminal; scheme, host, port and path only otherwise. */
+  _urlForStdout(url) {
+    return this._stdoutIsTerminal() ? url : urlForNonTerminal(url)
+  }
+
+  /**
+   * Show the connect QR only on an interactive terminal. The QR encodes the
+   * primary token, and an installed service's stdout is a log file under the
+   * config directory, so there a one-line pointer to `chroxy pair-code` is
+   * written instead. Returns whether the QR was shown. The URL and masked token
+   * lines around it stay: the URL is the bare tunnel host, with no token.
+   */
+  async _showConnectQr(connectionUrl, heading) {
+    if (!this._stdoutIsTerminal()) {
+      process.stdout.write(`${NON_TERMINAL_PAIRING_NOTE}\n`)
+      return false
+    }
+    process.stdout.write(heading)
+    await this._displayQr(connectionUrl)
+    return true
+  }
+
   /** Override point: register process signal handlers */
   _registerSignals() {
     if (this._signalsRegistered) return
@@ -307,8 +329,8 @@ export class Supervisor extends EventEmitter {
         this._currentWsUrl = newWsUrl
         const connectionUrl = `chroxy://${newWsUrl.replace('wss://', '')}?token=${this._apiToken}`
         process.stdout.write('\nNew tunnel URL:\n\n')
-        await this._displayQr(connectionUrl)
-        process.stdout.write(`\n   URL:   ${newWsUrl}\n`)
+        await this._showConnectQr(connectionUrl, '')
+        process.stdout.write(`\n   URL:   ${this._urlForStdout(newWsUrl)}\n`)
         process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         process.stdout.write('\n')
 
@@ -381,13 +403,12 @@ export class Supervisor extends EventEmitter {
       if (tunnelRoutable) {
         // 3a. Display connection info
         this._log.info(`${this._modeLabel} ready`)
-        process.stdout.write('📱 Scan this QR code with the Chroxy app:\n\n')
-        await this._displayQr(connectionUrl)
-        process.stdout.write('\nOr connect manually:\n')
-        process.stdout.write(`   URL:   ${wsUrl}\n`)
+        const qrShown = await this._showConnectQr(connectionUrl, '📱 Scan this QR code with the Chroxy app:\n\n')
+        process.stdout.write(qrShown ? '\nOr connect manually:\n' : '\nConnect manually:\n')
+        process.stdout.write(`   URL:   ${this._urlForStdout(wsUrl)}\n`)
         process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         const dashboardBase = httpUrl || `http://localhost:${this._port}`
-        process.stdout.write(`   Dashboard: ${dashboardBase.replace(/\/+$/, '')}/dashboard\n`)
+        process.stdout.write(`   Dashboard: ${this._urlForStdout(dashboardBase).replace(/\/+$/, '')}/dashboard\n`)
         process.stdout.write('\n')
       } else {
         // 3a. Degraded: local/LAN only, no QR to a dead endpoint, and no false
@@ -487,7 +508,14 @@ export class Supervisor extends EventEmitter {
     if (this.config.port) childEnv.PORT = String(this.config.port)
     if (this.config.cwd) childEnv.CHROXY_CWD = this.config.cwd
     if (this.config.model) childEnv.CHROXY_MODEL = this.config.model
-    if (this.config.showToken) childEnv.CHROXY_SHOW_TOKEN = '1'
+    // --show-token reveals the token only on an interactive terminal: otherwise
+    // the child is not asked for it (an inherited setting is dropped too).
+    if (this.config.showToken && this._stdoutIsTerminal()) childEnv.CHROXY_SHOW_TOKEN = '1'
+    else delete childEnv.CHROXY_SHOW_TOKEN
+    // Tell the child, for this run, whether this process's stdout is a terminal.
+    // Always set here, never inherited: the child reveals a token only on its own
+    // terminal or when this says '1'.
+    childEnv.CHROXY_SUPERVISOR_STDOUT_TTY = this._stdoutIsTerminal() ? '1' : '0'
     this._log.info(`Starting server child (attempt ${this._restartCount + 1})`)
     this._metrics.childStartedAt = Date.now()
 
@@ -505,8 +533,9 @@ export class Supervisor extends EventEmitter {
         // logger's secret-redaction scrubs it on the way to the terminal. When the
         // operator explicitly asked to see it, print those lines RAW to the
         // terminal and log a REDACTED copy to the FILE only (toConsole:false), so
-        // the token reaches the operator's terminal but never lands on disk.
-        if (this.config.showToken && isConnectBlockTokenLine(line)) {
+        // the token reaches the operator's terminal but never lands on disk. When
+        // stdout is not a terminal the line takes the redacting path below.
+        if (this.config.showToken && isConnectBlockTokenLine(line) && this._stdoutIsTerminal()) {
           process.stdout.write(`${line}\n`)
           this._log.info(`[child:out] ${line}`, { toConsole: false })
           return

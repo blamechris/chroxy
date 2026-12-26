@@ -275,9 +275,10 @@ describe('floor: one call\'s filesystem work is bounded', () => {
     assert.equal(value, false)
     // One realpath per missing component, and one for `root`, which exists; plus a
     // small constant for resolving the protected directories once per call (how
-    // many depends on which of them exist on the host). Per target it would be
-    // FLOOR_MAX_CALL_TARGETS times `depth`.
-    assert.ok(calls.realpathSync >= depth + 1 && calls.realpathSync <= depth + 1 + 12,
+    // many depends on which of them exist on the host; the config directory's
+    // protected subtrees, under its spelled and resolved forms, add up to eight).
+    // Per target it would be FLOOR_MAX_CALL_TARGETS times `depth`.
+    assert.ok(calls.realpathSync >= depth + 1 && calls.realpathSync <= depth + 1 + 20,
       `the cwd is resolved once per call (${calls.realpathSync} realpath calls)`)
     assert.ok(total <= depth + 1 + 4 * FLOOR_MAX_CALL_TARGETS, `${total} filesystem calls for ${FLOOR_MAX_CALL_TARGETS} targets`)
   })

@@ -28,6 +28,9 @@ providers in #7004.
 | Ordinary files inside one of Claude Code's own worktrees, `<cwd>/.claude/worktrees/<name>/…` | not floored | **not** floored — the worktree is a workspace root (#8741, below) |
 | `<claude config dir>/sessions/*.key` (the `*.key` rule above, in the configured directory), and a `Grep` / `Glob` rooted at that `sessions/` directory itself | floored | floored |
 | Anything at or below `/tmp/cc-socks` or `/private/tmp/cc-socks` (Claude Code's inbox sockets), in any letter case | floored | floored |
+| Chroxy's per-session control files: everything at or below `<os.tmpdir()>/chroxy-claude-cli`, `chroxy-claude-tui` or `chroxy-byok`, at any depth, except the `attachments/` subtree of a session directory directly below a base (a claude-tui session's `attachments/<message>/…`), which is judged like any other path. Names are compared in canonical form (case and Unicode variants are the same name), the exempt `attachments` name without the stripping that turns `attachments.` or `attachments:x` into it; a name with no canonical form computed floors. A `Grep` / `Glob` rooted at or below a base outside `attachments/`, and a `Grep` rooted above a base | floored | floored |
+| The Chroxy config directory (`~/.chroxy`, or `CHROXY_CONFIG_DIR`) at any depth, except inside a session worktree there (`worktrees/<id>/…`, `orchestration/worktrees/<id>/…`), and a `Grep` rooted above it, whatever its `glob` (a `Glob` there lists names only and is not judged) | floored | floored |
+| Chroxy's installed `hooks/` directory (the permission hook) | not floored | floored |
 | Ordinary project files | not floored | not floored |
 
 Matching is per path segment, on the target **resolved against the session cwd** —
@@ -391,9 +394,71 @@ The floor is checked **before** any short-circuit, on **both** pipelines:
 | Lenient path | Without the floor | With the floor |
 |---|---|---|
 | `auto` (SDK `bypassPermissions` + `PreToolUse`) | allow everything | protected/secret target → prompt |
-| `acceptEdits` | auto-approve file ops | protected/secret target → prompt |
+| `acceptEdits` | auto-approve file ops | protected/secret target → prompt; any target outside the session directory → prompt (below) |
 | a broad `allow` rule (session or persisted project rule) | auto-approve the tool | protected/secret target → prompt |
 | a `deny` rule | deny | deny (unchanged — the floor never widens access) |
+
+A target that starts with `~` is judged both as written and as the home path the
+tools expand it to (`~/x` is `$HOME/x`, `~name/x` a sibling of `$HOME`).
+
+The floor runs **before** session and persisted `allow` rules in every mode, so a
+broad `Read` or `Write` allow rule never answers for a floored target, Chroxy's
+per-session control files and config directory included.
+
+Because a `Grep` rooted above the Chroxy config directory or a temp base floors,
+a session whose working directory is `$HOME` (or above it) prompts for every
+`Grep` that does not name a narrower `path`, and so does a session whose working
+directory is the system temp directory (or above it). A project-rooted search
+reaches neither and is unaffected.
+
+A claude-tui attachment lives outside the session's working directory, under
+the session's temp directory. In `auto` it is readable without a prompt; in
+`acceptEdits` it is subject to the ordinary outside rule below, so reading it
+prompts.
+
+**acceptEdits stays inside the session directory.** `acceptEdits` approves a file
+tool (`Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`, and `apply_patch`
+in process) without a prompt only when every target resolves inside the session's
+working directory: each path field, each `changes[]` path and rename destination,
+and for a search its root (its `path`, or the cwd). A target is inside when it is
+under the cwd both as written (`..` and absolute paths resolved against the cwd)
+and as the filesystem resolves it, symlinks followed component by component. A
+`Glob` `pattern` or `Grep` `glob` is judged per brace alternative and per path
+segment: a `..` segment, a leading `~`, or a fixed leading part (the segments
+before the first wildcard, from the filesystem root for an absolute alternative
+and from the search root for a relative one) that does not resolve inside the cwd,
+symlinks followed, counts as outside (a name such as `release..notes.txt` is
+ordinary, and an absolute pattern inside the cwd is inside). A relative prefix is
+resolved from the directory the search root names on disk, so a root such as
+`link/..` is followed through the link before its `..`. A target that starts with
+`~` or holds `$NAME`, `${NAME}` or `%NAME%` variable syntax, a path field that is
+not a string, a call with no target, an incomplete change list or a resolution
+error prompts.
+
+An explicit `allow` rule (session or persisted) is the user's own grant: for an
+ordinary target outside the session directory it still answers before
+`acceptEdits` is consulted, so the session-directory rule adds a prompt only
+where no rule already decides. The floor, above, is the one thing an `allow`
+rule cannot answer for. The predicate is `isInsideSessionScope`
+(permission-floor.js); `permission-manager.js` asks it in process, and the hook's
+acceptEdits branch probes `POST /permission-floor` with the
+`X-Chroxy-Floor-Scope: session` header, which makes the daemon also answer
+`floor: true` for a target outside the cwd. `auto` is unchanged. Tests:
+`accept-edits-session-directory.test.js`, `permission-floor-chroxy-control.test.js`.
+
+Known limits of the session-directory rule and of the per-session control-file
+floor:
+
+- Actions the Codex sandbox authorises by itself never reach this check; only the
+  requests Codex sends for approval do.
+- A docker (BYOK) session names files under `/workspace`, while the check uses
+  the host cwd, so absolute container paths are outside and prompt.
+- Extra workspace roots (`--add-dir`) are not part of the session directory and
+  prompt.
+- Hard links and a change between the check and the open are not seen by a
+  path check.
+- The hook still reads the permission mode from the session's local mode file
+  (then its environment); the file itself is under the floor.
 
 ## 3. Both pipelines, ONE implementation
 

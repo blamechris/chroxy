@@ -11,7 +11,7 @@ import { sanitizeToolInput, describeByNamedField, describeToolInput } from './re
 // path applies the byte-identical predicate the in-process path
 // (permission-manager.js handlePermission) does. Never reimplement it here or in
 // the shell hook.
-import { isFlooredTarget } from './permission-floor.js'
+import { isFlooredTarget, isInsideSessionScope } from './permission-floor.js'
 import { buildPermissionRequestMessage } from '@chroxy/protocol'
 import { isBoundClient } from './environments/authority.js'
 import { NOT_DELEGABLE_TOOLS } from './permission-manager.js'
@@ -75,9 +75,12 @@ const MAX_FLOOR_BODY = 1_048_576
  *
  * @param {*} hookData  the parsed PreToolUse payload (untrusted)
  * @param {string|null} sessionCwd  the owning session's cwd, when resolvable
+ * @param {{ sessionScope?: boolean }} [opts]  `sessionScope`: the hook's
+ *   acceptEdits probe, which also answers `floor: true` for a target outside the
+ *   session cwd (isInsideSessionScope)
  * @returns {{ floor: boolean, reason: string }}
  */
-export function evaluateHookFloorRequest(hookData, sessionCwd) {
+export function evaluateHookFloorRequest(hookData, sessionCwd, { sessionScope = false } = {}) {
   if (!hookData || typeof hookData !== 'object' || Array.isArray(hookData)) {
     return { floor: true, reason: 'payload is not an object' }
   }
@@ -95,7 +98,14 @@ export function evaluateHookFloorRequest(hookData, sessionCwd) {
   if (!cwd) {
     return { floor: true, reason: 'no resolvable session cwd' }
   }
-  return { floor: isFlooredTarget(tool, input, cwd), reason: 'floor predicate' }
+  if (isFlooredTarget(tool, input, cwd)) return { floor: true, reason: 'floor predicate' }
+  // The hook's acceptEdits probe: a file tool is auto-approved only for targets
+  // inside the session cwd, so anything outside it is answered like a floored
+  // target (one prompt). The same predicate permission-manager.js applies.
+  if (sessionScope && !isInsideSessionScope(tool, input, cwd)) {
+    return { floor: true, reason: 'target outside the session directory' }
+  }
+  return { floor: false, reason: 'floor predicate' }
 }
 
 // -- Broadcast safety --
@@ -669,7 +679,12 @@ export function createPermissionHandler({ sendFn, broadcastFn, validateBearerAut
           : null
         const sessionCwd = ownerLookup?.session?.cwd ?? null
 
-        const { floor, reason } = evaluateHookFloorRequest(hookData, sessionCwd)
+        // The hook's acceptEdits branch asks for the session-directory rule too
+        // (`floor_forces_prompt session` in permission-hook.sh, which spells the
+        // same header and value). The header can only add a reason to prompt,
+        // never remove one.
+        const sessionScope = req.headers?.['x-chroxy-floor-scope'] === 'session'
+        const { floor, reason } = evaluateHookFloorRequest(hookData, sessionCwd, { sessionScope })
         if (floor) {
           // Security-relevant and RARE (a protected/secret target under a lenient
           // mode), so info-level: this is the line that explains a prompt the user

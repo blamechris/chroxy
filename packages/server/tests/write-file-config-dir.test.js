@@ -5,7 +5,8 @@ import { existsSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { createFileOps } from '../src/ws-file-ops/index.js'
-import { isConfigDirOrDirectChild, CONFIG_DIR_REFUSAL } from '../src/ws-file-ops/common.js'
+import { isConfigDirOrDirectChild, makeConfigDirFilter, CONFIG_DIR_REFUSAL } from '../src/ws-file-ops/common.js'
+import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 
 // #8331 — generic file writes refuse the daemon's config directory ITSELF and any file
 // DIRECTLY in it, so the deploy control files (deploy-request.json, deploy-postpone.json)
@@ -175,6 +176,56 @@ describe('generic file writes refuse the config directory and its direct childre
     await fileOps.writeFile(ws, '.chroxy/archive/index.json', '{}', home)
     assert.equal(out[0].error, CONFIG_DIR_REFUSAL, 'and a generic write is refused')
     assert.equal(existsSync(join(cfg, 'archive', 'index.json')), false)
+  })
+
+  it('the logs subtree is protected; a sibling sharing the name prefix is not', async () => {
+    await mkdir(join(cfg, 'logs'), { recursive: true })
+    await mkdir(join(cfg, 'logs-notes'), { recursive: true })
+    assert.equal(await isConfigDirOrDirectChild(join(cfg, 'logs', 'service-out.log')), true)
+    assert.equal(await isConfigDirOrDirectChild(join(cfg, 'logs', 'nested', 'deeper.log')), true)
+    assert.equal(await isConfigDirOrDirectChild(join(cfg, 'logs-notes', 'file')), false)
+    out.length = 0
+    await fileOps.writeFile(ws, '.chroxy/logs/service-out.log', 'x', home)
+    assert.equal(out[0].error, CONFIG_DIR_REFUSAL, 'and a generic write is refused')
+    assert.equal(existsSync(join(cfg, 'logs', 'service-out.log')), false)
+  })
+
+  it('a logs directory that is a symlink to elsewhere is covered at its target too', { skip: SKIP_NO_SYMLINK }, async () => {
+    const linkedCfg = join(home, '.chroxy-linked')
+    const target = join(home, 'shared-logs')
+    await mkdir(linkedCfg, { recursive: true })
+    await mkdir(target, { recursive: true })
+    await mkdir(join(home, 'shared-logs-other'), { recursive: true })
+    await symlink(target, join(linkedCfg, 'logs'))
+    const prev = process.env.CHROXY_CONFIG_DIR
+    process.env.CHROXY_CONFIG_DIR = linkedCfg
+    try {
+      assert.equal(await isConfigDirOrDirectChild(join(target, 'service-out.log')), true)
+      assert.equal(await isConfigDirOrDirectChild(join(linkedCfg, 'logs', 'service-out.log')), true)
+      assert.equal(await isConfigDirOrDirectChild(join(home, 'shared-logs-other', 'file')), false, 'a sibling of the target stays open')
+      out.length = 0
+      await fileOps.writeFile(ws, 'shared-logs/service-out.log', 'x', home)
+      assert.equal(out[0].error, CONFIG_DIR_REFUSAL, 'a write at the link target is refused')
+      out.length = 0
+      await fileOps.writeFile(ws, '.chroxy-linked/logs/service-out.log', 'x', home)
+      assert.equal(out[0].error, CONFIG_DIR_REFUSAL, 'a write through the link is refused')
+      assert.deepEqual(await readdir(target), [], 'nothing was written')
+      const filter = await makeConfigDirFilter()
+      assert.equal(filter(join(target, 'service-out.log')), true, 'the walk filter covers the target')
+    } finally { process.env.CHROXY_CONFIG_DIR = prev }
+  })
+
+  it('FAILS CLOSED when the logs subtree cannot be resolved (a symlink loop)', { skip: SKIP_NO_SYMLINK }, async () => {
+    const loopCfg = join(root, 'loop-logs-cfg')
+    await mkdir(loopCfg, { recursive: true })
+    await symlink(join(loopCfg, 'logs'), join(loopCfg, 'logs'))
+    const prev = process.env.CHROXY_CONFIG_DIR
+    process.env.CHROXY_CONFIG_DIR = loopCfg
+    try {
+      assert.equal(await isConfigDirOrDirectChild(join(project, 'ordinary.txt')), true)
+      const filter = await makeConfigDirFilter()
+      assert.equal(filter(join(project, 'ordinary.txt')), true)
+    } finally { process.env.CHROXY_CONFIG_DIR = prev }
   })
 
   it('FAILS CLOSED: a path that cannot be resolved (a symlink loop) counts as inside', async () => {

@@ -7,6 +7,7 @@
  */
 import fs, { statSync, realpathSync } from 'fs'
 import { readContainedBytesSync } from './utils/regular-file.js'
+import { configDirRuleSync } from './ws-file-ops/common.js'
 import { homedir } from 'os'
 import { join, dirname, resolve, relative, sep, basename, isAbsolute, parse, posix as posixPath, win32 as win32Path } from 'path'
 import { createLogger } from './logger.js'
@@ -201,11 +202,20 @@ export function validateAttachments(attachments) {
 }
 
 const MAX_FILE_REF_SIZE = 1 * 1024 * 1024 // 1MB max per file_ref
+const FILE_REF_CONFIG_DIR_REFUSAL = 'the chroxy config directory is managed by the daemon'
 
 /**
  * Resolve file_ref attachments by reading file content from the session's cwd.
  * Converts file_ref entries to standard document attachments with base64 data.
  * Non-file_ref attachments are passed through unchanged.
+ *
+ * The config directory itself and any file directly in it (plus the archive
+ * subtree) are daemon-managed state and are refused here with the same rule the
+ * file viewer applies (`isConfigDirOrDirectChild`, in its synchronous form so
+ * this stays synchronous and the input handler never yields here): once on the
+ * requested path, before anything about the target is looked up, so a missing
+ * and an existing name answer the same; and again on the resolved path just
+ * before the read, so a link re-pointed in between is judged by where it lands.
  *
  * @param {Array} attachments - Validated attachment array
  * @param {string} cwd - Session working directory
@@ -229,11 +239,16 @@ export function resolveFileRefAttachments(attachments, cwd) {
     if (!isPathWithin(absPath, cwdAbs)) {
       return { type: 'document', mediaType: 'text/plain', data: Buffer.from(`[Error: cannot read file outside project: ${att.path}]`).toString('base64'), name: att.name || att.path }
     }
+    const errBody = (text) => ({ type: 'document', mediaType: 'text/plain', data: Buffer.from(`[Error: ${text}: ${att.path}]`).toString('base64'), name: att.name || att.path })
+    // Daemon-managed state (the config directory and the files directly in it)
+    // is refused before the target is looked up, so the reply does not depend on
+    // whether the name exists. A path that cannot be resolved is refused below,
+    // where realpath meets the same failure.
+    if (configDirRuleSync(absPath) === 'protected') return errBody(FILE_REF_CONFIG_DIR_REFUSAL)
     // Security: verify after symlink resolution to prevent symlink escape, then
     // read the RESOLVED path through one descriptor whose identity is checked
     // against it (utils/regular-file.js readContainedBytesSync), so a link planted
     // after the check cannot redirect the read.
-    const errBody = (text) => ({ type: 'document', mediaType: 'text/plain', data: Buffer.from(`[Error: ${text}: ${att.path}]`).toString('base64'), name: att.name || att.path })
     let realAbs
     let realCwd
     try {
@@ -251,6 +266,12 @@ export function resolveFileRefAttachments(attachments, cwd) {
       if (err?.code === 'ENOENT') return errBody('file not found')
       return errBody('cannot read file outside project')
     }
+    // The same rule on the resolved path, which is the one that is read: a link
+    // re-pointed after the first check is judged by where it now lands. Only a
+    // path known to be outside the protected set is read (fails closed).
+    const rule = configDirRuleSync(realAbs)
+    if (rule === 'protected') return errBody(FILE_REF_CONFIG_DIR_REFUSAL)
+    if (rule !== 'open') return errBody('cannot read file outside project')
     try {
       const report = {}
       const raw = readContainedBytesSync(realAbs, realCwd, MAX_FILE_REF_SIZE, { report })

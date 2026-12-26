@@ -139,6 +139,30 @@ async function handleRestoreCheckpoint(ws, client, msg, ctx) {
     sendSessionError(ws, ctx, "This session's provider can't restore the conversation only — it can't branch a resumed transcript. Use \"Files\" or \"Both\" instead.")
     return
   }
+  // A rewound session is created with no provider or model named, so it runs as
+  // the session's configured connection or the daemon default. On every path
+  // that can create that session, classify it with the same inputs createSession
+  // will get and refuse before anything is touched when it would be a user shell
+  // (a rewind never opens a shell; shell creation has its own token and approval
+  // rules on create_session) or when the route cannot be resolved at all.
+  // 'files' never creates a session, and neither does a native-thread session
+  // that cannot branch (its 'both' falls back to files only, below).
+  const origConnection = origSession?.agentConnection
+  const rewindRoute = origConnection?.provenance?.source === 'configured' ? { connectionId: origConnection.id } : {}
+  const nativeThread = origSession?.constructor?.nativeResumeDriver === NATIVE_RESUME_DRIVER
+  const mayCreateSession = mode !== 'files' && !(nativeThread && !forkCapable)
+  const classifyRoute = ctx.sessions.sessionManager.classifyCreateRoute
+  if (mayCreateSession && typeof classifyRoute === 'function') {
+    const route = classifyRoute.call(ctx.sessions.sessionManager, rewindRoute)
+    if (route.error) {
+      sendSessionError(ws, ctx, `Cannot restore this checkpoint as a new session: ${route.error.message}`)
+      return
+    }
+    if (route.userShell === true) {
+      sendSessionError(ws, ctx, 'Cannot restore this checkpoint as a new session: it would start a user shell. Use "Files" instead.')
+      return
+    }
+  }
   // #6767: only 'files'/'both' hard-reset the working tree. 'conversation' leaves
   // it untouched, so it neither needs the shared-cwd guard below nor the git restore.
   const restoreFiles = mode !== 'conversation'
@@ -274,7 +298,6 @@ async function handleRestoreCheckpoint(ws, client, msg, ctx) {
     // #9747: a rewound session keeps the explicit connection of the session it
     // came from. Without it the same conversation would go on under another
     // account than the one chosen for it.
-    const origConnection = origSession?.agentConnection
     const originalMode = origSession?.permissionMode || 'approve'
     const fallback = currentEntry?.permissionModeFallback
     const continuesOriginal = filesOnly && typeof resumeSessionId === 'string' && resumeSessionId === origSession?.resumeSessionId
@@ -286,7 +309,7 @@ async function handleRestoreCheckpoint(ws, client, msg, ctx) {
       ...(continuesOriginal && fallback?.effective === originalMode ? { preferredPermissionMode: fallback.saved } : {}),
       restorePermissionMode: true,
       allowAuto: allowsAutoAtAdmission(client, ctx.services.config),
-      ...(origConnection?.provenance?.source === 'configured' ? { connectionId: origConnection.id } : {}),
+      ...rewindRoute,
     })
     // The new session exists; do not re-home or announce for a connection that has ended.
     if (!stillAuthorized(authorizedFor(ctx, client))) return

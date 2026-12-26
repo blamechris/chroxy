@@ -1,7 +1,7 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, symlinkSync, rmSync, realpathSync, statSync, chmodSync } from 'node:fs'
-import path, { join } from 'node:path'
+import path, { join, relative, resolve, isAbsolute, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { PermissionManager } from '../src/permission-manager.js'
@@ -81,9 +81,21 @@ async function inProcessPrompts(tool, input, mode, cwd = project) {
 }
 const hookFloors = (tool, input, cwd = project) => evaluateHookFloorRequest({ tool_name: tool, tool_input: input }, cwd).floor
 
+// Written for these tests, independent of the code under test: is a target
+// outside the session directory as written? (Search tools default to the cwd.)
+function outsideAsWritten(tool, input, cwd) {
+  const target = (tool === 'Grep' || tool === 'Glob') ? (input.path || '.') : (input.file_path ?? input.notebook_path ?? input.path)
+  const rel = relative(cwd, resolve(cwd, target))
+  return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
+}
+
 async function assertBoth(tool, input, expected, label, cwd = project) {
+  // acceptEdits also prompts for a target the floor clears when it lies outside
+  // the session directory (accept-edits-session-directory.test.js); a cleared
+  // target inside it does not prompt.
   for (const mode of ['auto', 'acceptEdits']) {
-    assert.equal(await inProcessPrompts(tool, input, mode, cwd), expected, `${label} in-process ${mode}`)
+    const want = expected || (mode === 'acceptEdits' && outsideAsWritten(tool, input, cwd))
+    assert.equal(await inProcessPrompts(tool, input, mode, cwd), want, `${label} in-process ${mode}`)
   }
   assert.equal(hookFloors(tool, input, cwd), expected, `${label} hook`)
 }
