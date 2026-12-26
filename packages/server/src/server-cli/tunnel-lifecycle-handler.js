@@ -123,7 +123,7 @@ export class TunnelLifecycleHandler {
     // newer recovery has since superseded it.
     let recoveryGeneration = 0
 
-    tunnel.on('tunnel_recovered', async ({ httpUrl: newHttpUrl, wsUrl: newWsUrl, attempt }) => {
+    tunnel.on('tunnel_recovered', async ({ httpUrl: newHttpUrl, wsUrl: newWsUrl, attempt, durationMs }) => {
       // #5314 (WP-1.4) — async event listener: waitForTunnel THROWS on a routine
       // DNS-settle failure, and an unhandled rejection here would hit server-cli's
       // unhandledRejection handler → process.exit(1), crashing the whole server on
@@ -131,7 +131,7 @@ export class TunnelLifecycleHandler {
       // tunnel_recovered retry.
       const myGeneration = ++recoveryGeneration
       try {
-        log.info(`Tunnel recovered after ${attempt} attempt(s)`)
+        log.info(`Tunnel recovered after ${attempt} attempt(s)${Number.isFinite(durationMs) ? ` in ${durationMs}ms` : ''}`)
 
         // Re-verify the new tunnel URL
         await this._waitForTunnel(newHttpUrl, {

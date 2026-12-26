@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'events'
 import { BaseTunnelAdapter } from '../../src/tunnel/base.js'
 import { waitForEvent, recordTimerArms } from '../test-helpers.js'
+import { addLogListener, removeLogListener } from '../../src/logger.js'
 
 /**
  * Concrete test adapter with configurable _startTunnel behavior.
@@ -167,6 +168,28 @@ describe('BaseTunnelAdapter', () => {
 
       await recoveryPromise
       await adapter.stop()
+    })
+
+    it('logs and emits how long recovery took (#9970)', async () => {
+      const entries = []
+      const listener = (e) => entries.push(e)
+      addLogListener(listener)
+      try {
+        const adapter = new TestAdapter({ port: 3000 })
+        adapter.recoveryBackoffs = [30, 60, 90]
+        const recovered = waitForEvent(adapter, 'tunnel_recovered')
+        const recovery = adapter._handleUnexpectedExit(0, null)
+        const event = await recovered
+        await recovery
+        await adapter.stop()
+        assert.ok(Number.isFinite(event.durationMs) && event.durationMs >= 25, `durationMs=${event.durationMs}`)
+        const line = entries.find((e) => /Recovery successful/.test(e.message))
+        assert.ok(line, 'recovery outcome must be logged')
+        assert.equal(line.level, 'info')
+        assert.match(line.message, new RegExp(`\\(${event.durationMs}ms since the tunnel was lost\\)`))
+      } finally {
+        removeLogListener(listener)
+      }
     })
 
     it('emits tunnel_recovered on successful recovery', async () => {

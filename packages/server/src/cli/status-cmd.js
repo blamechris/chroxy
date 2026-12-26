@@ -63,7 +63,11 @@ export async function collectStatus(deps = {}) {
     pid: null,
     port: null,
     tunnel: null,
+    // Server process uptime (from the server's own /metrics). null when it can't be read.
     uptimeSeconds: null,
+    // Time since the tunnel was last (re)established. connection.json `startedAt` is
+    // rewritten on every tunnel reconnect, so it measures this, NOT the server's uptime (#9970).
+    tunnelUptimeSeconds: null,
     sessions: null,
     mode: null,
     counters: null, // populated by --verbose via /metrics
@@ -83,7 +87,7 @@ export async function collectStatus(deps = {}) {
     if (info.startedAt) {
       const started = Date.parse(info.startedAt)
       if (!Number.isNaN(started)) {
-        out.uptimeSeconds = Math.round((Date.now() - started) / 1000)
+        out.tunnelUptimeSeconds = Math.max(0, Math.round((Date.now() - started) / 1000))
       }
     }
   }
@@ -124,7 +128,7 @@ export async function collectStatus(deps = {}) {
         if (body?.sessions?.active != null) {
           out.sessions = body.sessions.active
         }
-        if (body?.uptime != null && out.uptimeSeconds == null) {
+        if (Number.isFinite(body?.uptime)) {
           out.uptimeSeconds = body.uptime
         }
         if (body?.counters && typeof body.counters === 'object') {
@@ -174,6 +178,9 @@ function printHuman(status) {
   }
   if (status.uptimeSeconds != null) {
     lines.push(`Uptime:   ${formatUptime(status.uptimeSeconds)}`)
+  }
+  if (status.tunnelUptimeSeconds != null) {
+    lines.push(`Tunnel up: ${formatUptime(status.tunnelUptimeSeconds)}`)
   }
   if (status.sessions != null) {
     lines.push(`Sessions: ${status.sessions} active`)

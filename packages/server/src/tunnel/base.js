@@ -188,14 +188,22 @@ export class BaseTunnelAdapter extends EventEmitter {
    * auto-restart on crash" claim in MEMORY.md — the supervisor
    * restarts the child, not the tunnel.
    */
-  async _handleUnexpectedExit(code, signal) {
+  async _handleUnexpectedExit(code, signal, { outputTail = [] } = {}) {
     if (this.intentionalShutdown) {
       log.info(`Process exited cleanly (code ${code})`)
       return
     }
 
     const exitReason = signal ? `signal ${signal}` : `code ${code}`
+    const lostAt = Date.now()
     log.warn(`Process exited unexpectedly (${exitReason})`)
+    // #9970: the child's own last words, already redacted and bounded by the
+    // adapter, so the cause of an exit that carries code 0 can be told apart.
+    if (Array.isArray(outputTail) && outputTail.length > 0) {
+      log.warn(`Last ${outputTail.length} line(s) of tunnel process output before exit: ${outputTail.join(' | ')}`)
+    } else {
+      log.warn('Tunnel process wrote no output before exit')
+    }
     metrics.inc('tunnel.flaps')
     this.emit('tunnel_lost', { code, signal })
 
@@ -230,11 +238,13 @@ export class BaseTunnelAdapter extends EventEmitter {
 
       try {
         const { httpUrl, wsUrl } = await this._startTunnel()
-        log.info(`Recovery successful after ${this.recoveryAttempt} attempts`)
+        const durationMs = Date.now() - lostAt
+        log.info(`Recovery successful after ${this.recoveryAttempt} attempts (${durationMs}ms since the tunnel was lost)`)
         this.emit('tunnel_recovered', {
           httpUrl,
           wsUrl,
           attempt: this.recoveryAttempt,
+          durationMs,
         })
         this.recoveryAttempt = 0
 

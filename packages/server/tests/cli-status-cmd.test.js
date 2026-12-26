@@ -61,6 +61,49 @@ describe('chroxy status command', () => {
     assert.ok(status.uptimeSeconds >= 170 && status.uptimeSeconds <= 200)
   })
 
+  it('reports the server process uptime, not time since the last tunnel reconnect (#9970)', async () => {
+    // connection.json startedAt is rewritten on every tunnel reconnect: 5s ago here,
+    // while the server process has been up for 3 days.
+    const info = {
+      wsUrl: 'wss://host.example',
+      httpUrl: 'https://host.example',
+      apiToken: 'tok',
+      tunnelMode: 'named',
+      startedAt: new Date(Date.now() - 5000).toISOString(),
+      pid: 7,
+    }
+    const threeDays = 3 * 86400
+    const fetchFn = makeFetch({
+      '/metrics': () => mockJsonResponse({ sessions: { active: 0 }, uptime: threeDays }),
+      '/': () => mockJsonResponse({ status: 'ok', version: '1.0.0' }),
+    })
+    const status = await collectStatus({ readConnectionInfo: () => info, fetchFn })
+    assert.equal(status.uptimeSeconds, threeDays)
+    assert.ok(status.tunnelUptimeSeconds >= 4 && status.tunnelUptimeSeconds <= 30)
+
+    let captured = ''
+    await runStatusCmd({}, { readConnectionInfo: () => info, fetchFn, write: (s) => { captured = s } })
+    assert.match(captured, /Uptime:\s+3d 0h 0m/)
+    assert.match(captured, /Tunnel up:\s+\d+s/)
+  })
+
+  it('does not present the tunnel age as server uptime when metrics are unavailable (#9970)', async () => {
+    const info = {
+      wsUrl: 'wss://host.example',
+      httpUrl: 'https://host.example',
+      apiToken: 'tok',
+      tunnelMode: 'named',
+      startedAt: new Date(Date.now() - 5000).toISOString(),
+      pid: 7,
+    }
+    const fetchFn = makeFetch({
+      '/': () => mockJsonResponse({ status: 'ok', version: '1.0.0' }),
+    })
+    const status = await collectStatus({ readConnectionInfo: () => info, fetchFn })
+    assert.equal(status.uptimeSeconds, null)
+    assert.ok(status.tunnelUptimeSeconds >= 4)
+  })
+
   it('falls back to port 8765 when no connection info', async () => {
     let calledUrl = null
     const fetchFn = async (url) => {

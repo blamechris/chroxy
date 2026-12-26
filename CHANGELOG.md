@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Chroxy no longer limits how many sessions can be open by default (it used to stop at 5). To keep a cap, set `maxSessions` in your config or `CHROXY_MAX_SESSIONS`; leave it unset or set it to `0` for no limit. With no limit, every saved session is restored at startup.
+- When the tunnel's `cloudflared` process exits unexpectedly, the server log now includes the last lines of its own output (up to 20 lines or 4 KB). Removed from it: secrets (tokens, credential headers, secret query parameters), credentials-file and certificate values, tunnel and account IDs, the tunnel's own hostname and your home directory; an overlong line is cut and the rest of it dropped. Other text is left as is. The "Last output" in a tunnel start failure gets the same treatment, and the recovery message says how long recovery took (#9970).
+
+### Fixed
+
+- `chroxy status` Uptime is now the server process's uptime. It used to be the time since the tunnel last reconnected, so it showed seconds on a server that had been up for days. A separate `Tunnel up` line (and `tunnelUptimeSeconds` in `--json`) shows the time since the last tunnel reconnect (#9970).
 
 ### Fixed
 
