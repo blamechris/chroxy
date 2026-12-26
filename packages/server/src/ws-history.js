@@ -2853,13 +2853,11 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     }
     const now = pendingStreamEntries(sessionManager, sessionId).find((p) => p.entry.messageId === messageId)
     if (!now) {
-      // Closed meanwhile: the recorded entry reaches the client in the replay, whole, unless it is
-      // itself too large to send (then a notice carries none of the text).
-      const recorded = [...sessionManager.getHistory(sessionId)].reverse()
-        .find((e) => e?.messageType === 'response' && e.messageId === messageId)
-      let fits = false
-      if (recorded) { try { fits = estimateFrameBytes(recorded) <= REPLAY_MAX_ENTRY_WIRE_BYTES } catch { /* unsendable */ } }
-      settleHold(messageId, fits ? 'covered' : 'uncovered', 0, 'the reply ended and its recorded entry is too large')
+      // Closed while its snapshot waited. The recorded entry is in the replay's work only if the
+      // snapshot slice already had it; catch-up reads the mutable history ring and a busy ring
+      // can evict it first. So nothing here owes the client that text: if a live frame was
+      // dropped for it, the client resyncs (rare: it takes a parked replay and a stream end).
+      settleHold(messageId, 'uncovered', 0, 'the reply ended while its snapshot was waiting')
       return
     }
     let bytes = 0

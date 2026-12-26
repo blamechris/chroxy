@@ -62,7 +62,10 @@ function harness() {
     clients.set(sockets[name], rec)
     return rec
   }
+  /** A test's view of every frame written: `hooks.frame(name, frame)`. */
+  const hooks = {}
   const deliver = (ws, frame) => {
+    hooks.frame?.(nameOf(ws), frame)
     const rec = clients.get(ws)
     if (rec?.real) sender(ws, rec, frame)
     else wires[nameOf(ws)].push(frame)
@@ -87,7 +90,7 @@ function harness() {
   mgr._recordHistory(SID, 'message', { type: 'user_input', content: 'go', timestamp: 1 })
   session.emit('stream_start', { messageId: 'm1' })
   return {
-    mgr, session, normalizer, wires, sockets, closes, broadcaster, add, replay,
+    mgr, session, normalizer, wires, sockets, closes, hooks, broadcaster, add, replay,
     emit: (n) => session.emit('stream_delta', { messageId: 'm1', delta: chunk(n) }),
     window: () => normalizer._flushDeltas(),
     liveText: (name) => wires[name].filter((f) => f.type === 'stream_delta').map((f) => f.delta).join(''),
@@ -375,6 +378,29 @@ describe('what the second and third review rounds found (#9892)', () => {
       await sleep(80)
       assert.equal(h.wires.A.filter((f) => f.type === 'stream_delta').map((f) => f.delta).join(''), 'P'.repeat(600 * 1024) + chunk(1))
       assert.deepEqual(h.closes.A, [])
+    } finally { h.destroy() }
+  })
+
+  it('a reply that ends while its snapshot waits is not left to catch-up, which reads a ring that can turn over', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      for (let i = 0; i < 100; i++) h.mgr._recordHistory(SID, 'message', { type: 'user_input', content: `later ${i}`, timestamp: 10 + i })
+      h.sockets.A.bufferedAmount = 300_000 // parks the replay lane
+      await h.replay('A', { forceFull: true })
+      h.emit(2); h.window() // held back from A
+      h.session.emit('stream_end', { messageId: 'm1' }) // the recorded reply is in the ring now
+      // The replay parks again right after it reaches the entries that follow the open reply.
+      h.hooks.frame = (name, frame) => { if (name === 'A' && frame.content === 'later 0') h.sockets.A.bufferedAmount = 300_000 }
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      // While it is parked the ring (1000 entries in production) turns over.
+      for (let i = 0; i < 1100; i++) h.mgr._recordHistory(SID, 'message', { type: 'user_input', content: `newer ${i}`, timestamp: 1000 + i })
+      assert.equal(h.mgr.getHistory(SID).some((e) => e.messageType === 'response' && e.messageId === 'm1'), false, 'precondition: the recorded reply left the ring')
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      assert.deepEqual(h.closes.A, [1013], 'the client resyncs instead of ending the replay with the reply missing')
     } finally { h.destroy() }
   })
 })

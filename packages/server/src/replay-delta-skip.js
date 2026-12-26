@@ -54,7 +54,6 @@ export function holdStreamForSnapshot(client, sessionId, messageId) {
  * The replay is done with its snapshot of this stream. `outcome`:
  *  - `written`: the snapshot frame was just written; `coveredLength` characters of the
  *    live stream are in it and not yet sent (recorded as the skip).
- *  - `covered`: the stream ended and a recorded entry the replay still sends carries the text.
  *  - `discard`: the client left the session; nothing is owed.
  *  - `uncovered`: no replay frame carries the text of the frames held back.
  * Returns true when the client has lost live text no replay frame carries and must resync.
