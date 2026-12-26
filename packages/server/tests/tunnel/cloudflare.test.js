@@ -4,6 +4,7 @@ import { EventEmitter } from 'events'
 import { CloudflareTunnelAdapter } from '../../src/tunnel/cloudflare.js'
 import { cloudflaredInstallHint } from '../../src/platform.js'
 import { waitForEvent } from '../test-helpers.js'
+import { addLogListener, removeLogListener } from '../../src/logger.js'
 
 /**
  * Test helper: Create a mock child process that simulates cloudflared behavior
@@ -200,6 +201,90 @@ describe('CloudflareTunnelAdapter', () => {
         (err) => {
           assert.match(err.message, /Last output:/)
           assert.ok(!err.message.includes(secret), `token must be redacted, got: ${err.message}`)
+        },
+      )
+    })
+  })
+
+  describe('output captured when the tunnel exits after it was up (#9970)', () => {
+    it('logs a redacted tail of cloudflared output with the exit code', async () => {
+      const entries = []
+      const listener = (e) => entries.push(e)
+      addLogListener(listener)
+      try {
+        const proc = createMockProcess({ skipDefaultUrl: true })
+        const tunnel = new TestCloudflareAdapter({
+          port: 3000,
+          mockSpawn: () => proc,
+          mode: 'named',
+          config: { tunnelName: 'mytunnel', tunnelHostname: 'host.example.com' },
+        })
+        tunnel.recoveryBackoffs = [10, 20, 30]
+        const started = tunnel._startNamedTunnel()
+        setImmediate(() => proc.stderr.emit('data', Buffer.from('INF Registered tunnel connection connIndex=0 location=zzz01\n')))
+        await started
+        proc.stderr.emit('data', Buffer.from('ERR retrying https://host.example.com/edge tunnelID=00000000-0000-0000-0000-000000000000\nINF Initiating graceful shutdown due to signal\n'))
+        const lost = waitForEvent(tunnel, 'tunnel_lost')
+        proc.emit('close', 0, null)
+        await lost
+        await tunnel.stop()
+
+        // Only the lines about the exit (the "established" line legitimately names the host).
+        const text = entries.map((e) => e.message).filter((m) => !/established/.test(m)).join('\n')
+        assert.match(text, /Process exited unexpectedly \(code 0\)/)
+        assert.match(text, /before exit: .*Initiating graceful shutdown due to signal/)
+        assert.match(text, /connIndex=0 location=zzz01/)
+        assert.ok(!text.includes('host.example.com'), 'hostname must be redacted')
+        assert.ok(!text.includes('00000000-0000-0000-0000-000000000000'), 'tunnel id must be redacted')
+      } finally {
+        removeLogListener(listener)
+      }
+    })
+
+    it('logs the tail with the URL redacted when a quick tunnel exits on a signal', async () => {
+      const entries = []
+      const listener = (e) => entries.push(e)
+      addLogListener(listener)
+      try {
+        const proc = createMockProcess({ skipDefaultUrl: true })
+        const tunnel = new TestCloudflareAdapter({ port: 3000, mockSpawn: () => proc })
+        tunnel.recoveryBackoffs = [10, 20, 30]
+        const started = tunnel._startQuickTunnel()
+        // The URL is a console-visible line the tail keeps; "no output" needs none, so
+        // resolve via the URL pattern but check the tail after it was redacted.
+        setImmediate(() => proc.stderr.emit('data', Buffer.from('https://test-tunnel.trycloudflare.com')))
+        await started
+        const lost = waitForEvent(tunnel, 'tunnel_lost')
+        proc.emit('close', null, 'SIGTERM')
+        await lost
+        await tunnel.stop()
+        const text = entries.map((e) => e.message).filter((m) => !/established|publicly reachable/.test(m)).join('\n')
+        assert.match(text, /Process exited unexpectedly \(signal SIGTERM\)/)
+        assert.match(text, /before exit: \[redacted-url\]/)
+        assert.ok(!text.includes('test-tunnel.trycloudflare.com'))
+      } finally {
+        removeLogListener(listener)
+      }
+    })
+
+    it('redacts the URL in a quick-tunnel start failure tail too', async () => {
+      const mockSpawn = () => {
+        const proc = new EventEmitter()
+        proc.stdout = new EventEmitter()
+        proc.stderr = new EventEmitter()
+        proc.kill = function () {}
+        setImmediate(() => {
+          proc.stderr.emit('data', Buffer.from('ERR could not reach quiet-fox-1.trycloudflare.com via https://edge.example.com/ping'))
+          proc.emit('close', 1, null)
+        })
+        return proc
+      }
+      const tunnel = new TestCloudflareAdapter({ port: 3000, mockSpawn })
+      await tunnel._startQuickTunnel().then(
+        () => assert.fail('expected rejection'),
+        (err) => {
+          assert.match(err.message, /Last output: .*could not reach/)
+          assert.ok(!err.message.includes('trycloudflare.com') && !err.message.includes('edge.example.com'), err.message)
         },
       )
     })

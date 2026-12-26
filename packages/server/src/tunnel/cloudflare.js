@@ -2,7 +2,8 @@ import { spawn } from 'child_process'
 import { homedir } from 'os'
 import { join } from 'path'
 import { BaseTunnelAdapter } from './base.js'
-import { createLogger, redactSensitive } from '../logger.js'
+import { createLogger } from '../logger.js'
+import { OutputTail } from './output-tail.js'
 import { cloudflaredInstallHint } from '../platform.js'
 import { resolveBinary as defaultResolveBinary } from '../utils/resolve-binary.js'
 import { verifyBinary as defaultVerifyBinary } from '../utils/verify-binary.js'
@@ -33,21 +34,6 @@ export class TunnelBinaryProvenanceError extends Error {
     this.name = 'TunnelBinaryProvenanceError'
     this.code = 'TUNNEL_BINARY_PROVENANCE'
   }
-}
-
-// #5328 (WP-5.6): how much of cloudflared's recent output to retain so a
-// startup failure can quote the REAL reason in its error, not just an exit code.
-const CLOUDFLARED_OUTPUT_TAIL_CAP = 2000
-
-/**
- * Redact + trim a raw cloudflared output tail for inclusion in a start-failure
- * rejection. Centralized so the named AND quick paths redact identically — a
- * token split across two `data` chunks survives a per-chunk redact, so the
- * whole accumulated tail is redacted once here (#5366 review). Returns '' when
- * the tail is empty.
- */
-function redactedTail(rawTail) {
-  return redactSensitive(rawTail || '').trim()
 }
 
 /**
@@ -223,22 +209,17 @@ export class CloudflareTunnelAdapter extends BaseTunnelAdapter {
       const httpUrl = `https://${this.tunnelHostname}`
       const wsUrl = `wss://${this.tunnelHostname}`
 
-      // #5328 (WP-5.6): retain a capped tail of cloudflared's startup output.
-      // handleOutput otherwise inspects each chunk only for the success pattern
-      // and discards it — so a startup failure surfaced only "exited with code
-      // N" with no hint of WHY (credentials missing, tunnel not found, DNS
-      // route absent). The tail is redacted at EMIT time (in the reject sites),
-      // not per-chunk: a token split across two `data` events would survive a
-      // per-chunk redact (neither half matches the pattern) and leak a fragment
-      // into the error — so we accumulate raw and redact the whole tail once
-      // (#5366 review). We stop accumulating after `resolved` so a long-lived,
-      // chatty named tunnel doesn't run redaction for its whole lifetime.
-      let outputTailRaw = ''
+      // #5328 (WP-5.6) / #9970: keep a rolling, redacted tail of cloudflared's
+      // output. A start failure quotes it as the real reason (credentials
+      // missing, tunnel not found, DNS route absent); an exit after the tunnel
+      // was up logs it, so the cause of an unexpected exit is visible. It is
+      // bounded (last ~20 lines / ~4 KB) and redacted as lines arrive, so it
+      // is never unbounded and never holds a URL or token.
+      const tail = new OutputTail({ hostnames: [this.tunnelHostname] })
       const handleOutput = (data) => {
-        if (resolved) return
         const text = data.toString()
-        outputTailRaw = (outputTailRaw + text).slice(-CLOUDFLARED_OUTPUT_TAIL_CAP)
-        if (/[Rr]egistered.*connection|[Cc]onnection.*registered|Serving tunnel/i.test(text)) {
+        tail.push(text)
+        if (!resolved && /[Rr]egistered.*connection|[Cc]onnection.*registered|Serving tunnel/i.test(text)) {
           resolved = true
           this.url = httpUrl
 
@@ -259,13 +240,13 @@ export class CloudflareTunnelAdapter extends BaseTunnelAdapter {
 
       proc.on('close', (code, signal) => {
         if (!resolved) {
-          const tail = redactedTail(outputTailRaw)
-          reject(new Error(`cloudflared exited with code ${code} before establishing tunnel${tail ? `. Last output: ${tail}` : ''}`))
+          const failureTail = tail.text()
+          reject(new Error(`cloudflared exited with code ${code} before establishing tunnel${failureTail ? `. Last output: ${failureTail}` : ''}`))
         } else if (!timedOut) {
           // A cold-start timeout already rejected and killed the process; the
           // `start()` retry loop owns the retry decision, so don't treat that
           // kill as a mid-session outage to recover from.
-          void this._handleUnexpectedExit(code, signal).catch((err) => {
+          void this._handleUnexpectedExit(code, signal, { outputTail: tail.lines() }).catch((err) => {
             log.error(`Error while handling unexpected cloudflared exit: ${err.stack || err.message || err}`)
           })
         }
@@ -281,8 +262,8 @@ export class CloudflareTunnelAdapter extends BaseTunnelAdapter {
           resolved = true
           timedOut = true
           proc.kill()
-          const tail = redactedTail(outputTailRaw)
-          reject(new Error(`Tunnel timed out after 30s. Is cloudflared installed and logged in? (${cloudflaredInstallHint()})${tail ? `. Last output: ${tail}` : ''}`))
+          const failureTail = tail.text()
+          reject(new Error(`Tunnel timed out after 30s. Is cloudflared installed and logged in? (${cloudflaredInstallHint()})${failureTail ? `. Last output: ${failureTail}` : ''}`))
         }
       }, 30_000)
       // Don't let the 30s start-timeout timer pin the event loop on success —
@@ -319,16 +300,13 @@ export class CloudflareTunnelAdapter extends BaseTunnelAdapter {
       // Per-attempt cold-start timeout flag — see _startNamedTunnel for why this
       // must not reuse the instance-wide `intentionalShutdown` kill switch.
       let timedOut = false
-      // Retain a redacted output tail so a start failure surfaces WHY (the most
-      // common failure mode), matching the named path (#5328/#5366). Accumulate
-      // raw + redact the whole tail once at emit time; stop after `resolved`.
-      let outputTailRaw = ''
+      // Keep a rolling redacted tail (see _startNamedTunnel) so a start failure
+      // surfaces WHY and an exit after the tunnel was up can be diagnosed.
+      const tail = new OutputTail()
 
       const handleOutput = (data) => {
         const text = data.toString()
-        if (!resolved) {
-          outputTailRaw = (outputTailRaw + text).slice(-CLOUDFLARED_OUTPUT_TAIL_CAP)
-        }
+        tail.push(text)
         const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/)
         if (match && !resolved) {
           resolved = true
@@ -357,13 +335,13 @@ export class CloudflareTunnelAdapter extends BaseTunnelAdapter {
 
       proc.on('close', (code, signal) => {
         if (!resolved) {
-          const tail = redactedTail(outputTailRaw)
-          reject(new Error(`cloudflared exited with code ${code} before establishing tunnel${tail ? `. Last output: ${tail}` : ''}`))
+          const failureTail = tail.text()
+          reject(new Error(`cloudflared exited with code ${code} before establishing tunnel${failureTail ? `. Last output: ${failureTail}` : ''}`))
         } else if (!timedOut) {
           // A cold-start timeout already rejected and killed the process; the
           // `start()` retry loop owns the retry decision, so don't treat that
           // kill as a mid-session outage to recover from.
-          void this._handleUnexpectedExit(code, signal).catch((err) => {
+          void this._handleUnexpectedExit(code, signal, { outputTail: tail.lines() }).catch((err) => {
             log.error(`Error while handling unexpected cloudflared exit: ${err.stack || err.message || err}`)
           })
         }
@@ -376,8 +354,8 @@ export class CloudflareTunnelAdapter extends BaseTunnelAdapter {
           resolved = true
           timedOut = true
           proc.kill()
-          const tail = redactedTail(outputTailRaw)
-          reject(new Error(`Tunnel timed out after 30s. Is cloudflared installed? (${cloudflaredInstallHint()})${tail ? `. Last output: ${tail}` : ''}`))
+          const failureTail = tail.text()
+          reject(new Error(`Tunnel timed out after 30s. Is cloudflared installed? (${cloudflaredInstallHint()})${failureTail ? `. Last output: ${failureTail}` : ''}`))
         }
       }, 30_000)
       // Don't let the 30s start-timeout timer pin the event loop on success.
