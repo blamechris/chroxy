@@ -581,6 +581,32 @@ pub struct ServerManager {
     restart_count: Arc<AtomicU32>,
 }
 
+/// The port a production Chroxy daemon (and its cloudflared tunnel) listens on
+/// by default. The cloudflared reapers match tunnels by command line, so a test
+/// that reaches one with this port SIGTERMs the real daemon's tunnel on the
+/// developer or CI machine (#9970).
+#[cfg(test)]
+const PRODUCTION_PORT: u16 = 8765;
+
+/// Test builds only: refuse to run a real cloudflared reaper for the production
+/// port. Panics, so the offending test fails loudly and names itself. Release
+/// builds compile this to nothing. A test that needs reaper behaviour on this
+/// port must inject the enumeration (`*_with` runner) and signal nothing real,
+/// or use an ephemeral port.
+#[cfg(test)]
+fn forbid_real_reap_on_production_port(port: u16) {
+    if port == PRODUCTION_PORT {
+        panic!(
+            "test reached a real cloudflared reaper with production port {PRODUCTION_PORT}; \
+             this would SIGTERM the real daemon's tunnel (#9970). Use an ephemeral port or inject the reap."
+        );
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn forbid_real_reap_on_production_port(_port: u16) {}
+
 impl ServerManager {
     /// Maximum auto-restart attempts before giving up.
     pub const MAX_RESTART_ATTEMPTS: u32 = 3;
@@ -845,14 +871,27 @@ impl ServerManager {
     /// sends SIGTERM / terminates. Waits briefly for them to exit.
     #[cfg(unix)]
     fn kill_orphan_cloudflared(port: u16, log_buf: &Arc<Mutex<VecDeque<String>>>) {
-        let procs = Self::enumerate_unix_processes_with_runner(port, log_buf, &|| {
+        forbid_real_reap_on_production_port(port);
+        Self::kill_orphan_cloudflared_with(port, log_buf, &|| {
             Command::new("ps").args(["-eo", "pid=,command="]).output()
         });
+    }
+
+    /// Testable core of the Unix by-port reap: enumerate through `runner`,
+    /// SIGTERM every cloudflared tunnelling `port`.
+    #[cfg(unix)]
+    fn kill_orphan_cloudflared_with(
+        port: u16,
+        log_buf: &Arc<Mutex<VecDeque<String>>>,
+        runner: &dyn Fn() -> std::io::Result<std::process::Output>,
+    ) {
+        let procs = Self::enumerate_unix_processes_with_runner(port, log_buf, runner);
 
         let pids = cloudflared_pids_to_kill(&procs, port);
         if pids.is_empty() {
             return;
         }
+        forbid_real_reap_on_production_port(port);
 
         eprintln!(
             "[tray] Killing {} orphan cloudflared process(es) on port {}: {:?}",
@@ -882,6 +921,7 @@ impl ServerManager {
         // and cheaper than spinning up PowerShell. Fall back to
         // `Get-CimInstance` via PowerShell when wmic is absent (newer
         // Windows has it removed) or returns a non-success exit.
+        forbid_real_reap_on_production_port(port);
         let procs = Self::enumerate_windows_processes(log_buf);
 
         let pids = cloudflared_pids_to_kill(&procs, port);
@@ -921,6 +961,7 @@ impl ServerManager {
     ) {
         // SAFETY: getpgrp has no preconditions and cannot fail.
         let own_pgid = unsafe { libc::getpgrp() } as u32;
+        forbid_real_reap_on_production_port(port);
         Self::reap_own_cloudflared_in_group_with(port, own_pgid, log_buf, &|| {
             Command::new("ps").args(["-eo", "pid=,pgid=,command="]).output()
         });
@@ -967,6 +1008,7 @@ impl ServerManager {
             return pids;
         }
         Self::log_own_reap(port, &pids, log_buf);
+        forbid_real_reap_on_production_port(port);
         #[cfg(unix)]
         for pid in &pids {
             // SAFETY: the pid was just listed in the app's own process group with
@@ -985,6 +1027,7 @@ impl ServerManager {
         server_pid: u32,
         log_buf: &Arc<Mutex<VecDeque<String>>>,
     ) {
+        forbid_real_reap_on_production_port(port);
         let script = orphaned_children_script(server_pid);
         let output = match Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -2369,6 +2412,55 @@ mod tests {
         false
     }
 
+    // --- #9970: a test must never reap a real tunnel on the production port ---
+
+    #[test]
+    #[should_panic(expected = "production port 8765")]
+    fn the_guard_refuses_the_production_port() {
+        forbid_real_reap_on_production_port(8765);
+    }
+
+    #[test]
+    fn the_guard_allows_other_ports() {
+        forbid_real_reap_on_production_port(38919);
+    }
+
+    /// A `ps` listing naming only `pid` (a helper this test spawned) as a
+    /// cloudflared tunnelling `port`, in process group `pgid`. Nothing real is
+    /// listed, so a missing guard terminates only the helper.
+    #[cfg(unix)]
+    fn fake_ps(pid: u32, pgid: Option<u32>, port: u16) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        let group = pgid.map(|g| format!("{g} ")).unwrap_or_default();
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: format!("{pid} {group}cloudflared tunnel --url http://localhost:{port}\n").into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "production port 8765")]
+    fn the_own_group_reap_refuses_the_production_port_before_signalling() {
+        let helper = Command::new("sleep").arg("30").spawn().unwrap();
+        let guard = KillOnDrop(vec![helper]);
+        let pid = guard.0[0].id();
+        let log = Arc::new(Mutex::new(VecDeque::new()));
+        ServerManager::reap_own_cloudflared_in_group_with(8765, 77, &log, &|| fake_ps(pid, Some(77), 8765));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "production port 8765")]
+    fn the_by_port_reap_refuses_the_production_port_before_signalling() {
+        let helper = Command::new("sleep").arg("30").spawn().unwrap();
+        let guard = KillOnDrop(vec![helper]);
+        let pid = guard.0[0].id();
+        let log = Arc::new(Mutex::new(VecDeque::new()));
+        ServerManager::kill_orphan_cloudflared_with(8765, &log, &|| fake_ps(pid, None, 8765));
+    }
+
     #[cfg(unix)]
     fn reap_real_orphans_with_pgid(port: u16, pgid_for: impl Fn(u32) -> u32) -> (bool, bool) {
         use std::os::unix::fs::PermissionsExt;
@@ -2690,13 +2782,18 @@ mod tests {
         assert_eq!(owned_server::read_pid(&path), None);
     }
 
+    /// An unused ephemeral port. A manager that owns a child reaps cloudflared by
+    /// its port when it drops (`stop()`), so such a manager must never sit on the
+    /// production port 8765 (#9970).
+    fn free_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
     /// A manager on a free port, with its pid record in `dir`.
     #[cfg(unix)]
     fn manager_recording_in(dir: &std::path::Path) -> (ServerManager, PathBuf) {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = free_port();
         let path = dir.join("desktop-server.pid");
         let mut mgr = manager_on(port);
         mgr.pid_file = Some(path.clone());
@@ -3618,7 +3715,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn no_startup_reap_once_the_status_is_settled() {
-        let mut mgr = manager_on(8765);
+        // Holds a child, so dropping it runs stop()'s real by-port reap: not on 8765.
+        let mut mgr = manager_on(free_port());
         let mut child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
         child.wait().unwrap();
         mgr.child = Some(child);
