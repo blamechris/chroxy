@@ -102,7 +102,7 @@ split the synthesized map" note still applies to whichever future PR adds the ov
 | claude-tui / channel | n/a | n/a | excluded (no usage telemetry) |
 
 Notes: `reserveSessions` does not exist in SessionManager — the engine scheduler implements its
-own headroom under `maxSessions` (default 5, tight; config validation warns). One run at a time
+own headroom under `maxSessions` (no cap by default; headroom only applies when an operator sets one). One run at a time
 in v1. `#6690` landed after the engine doc was written and supersedes its "codex sandbox opt"
 gap: `createSession({codexSandbox: 'read-only'})` is the audit-worker posture for codex.
 

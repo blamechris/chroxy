@@ -7,6 +7,7 @@ import {
   ProviderBinaryVersionError,
   ProviderCredentialMissingError,
 } from './session-manager.js'
+import { normalizeSessionLimit } from './session-limit.js'
 import { DEFAULT_RESULT_TIMEOUT_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_STREAM_STALL_TIMEOUT_MS } from './base-session.js'
 import { DEFAULT_TOOL_CALL_TIMEOUT_MS } from './byok-mcp-client.js'
 import { formatIdleDuration } from './session-timeout-manager.js'
@@ -670,6 +671,13 @@ export function createDaemonSessionManager(config, sessionManagerOptions) {
   const startupSkillPolicy = resolveStartupSkillPolicy(config)
   const sessionManager = new SessionManager({
     ...sessionManagerOptions,
+    // Omitted / 0 = no limit; a positive number is an opt-in cap. The raw config value
+    // is normalised here (an explicit option still wins, for tests and embedders).
+    maxSessions: normalizeSessionLimit(
+      sessionManagerOptions && 'maxSessions' in sessionManagerOptions
+        ? sessionManagerOptions.maxSessions
+        : config?.maxSessions,
+    ),
     ...startupSkillPolicy.sessionManagerOptions,
     // #9808: an explicit sessionCi.wakeOnBackgroundStop wins; unset, the follow-up is
     // on unless sessionCi.wakeAgent is false (that operator wants no daemon-typed turns).
@@ -1197,7 +1205,6 @@ export async function startCliServer(config) {
   // (#8967 — registered right after construction below, so a live Claude model
   // refresh keeps a row a running session is still on instead of dropping it.)
   const { sessionManager, startupSkillPolicy } = createDaemonSessionManager(config, {
-    maxSessions: config.maxSessions || 5,
     port: PORT,
     apiToken: API_TOKEN,
     defaultCwd: config.cwd || (isWithinHome(process.cwd()) ? process.cwd() : homedir()),

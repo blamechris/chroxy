@@ -36,6 +36,7 @@ import {
   buildExecutePrompt, buildResultReviewPrompt, buildSynthesisPrompt,
 } from './role-prompts.js'
 import { createGitOps } from './git-ops.js'
+import { normalizeSessionLimit, formatSessionCountBare } from '../session-limit.js'
 import { TurnError } from './turn-driver.js'
 import { hasSpend } from './run-record.js'
 import { recordToRunSummary, recordToRunDetail, gateToWire } from './to-wire.js'
@@ -158,7 +159,8 @@ export class OrchestrationManager extends EventEmitter {
     // deleted from _runs, so gates/timeline would otherwise be gone). Bounded.
     this._completedSnapshots = new Map() // runId -> { seq, run: RunDetail }
     this._maxCompletedSnapshots = 32
-    this._maxSessions = Number.isFinite(config.maxSessions) ? config.maxSessions : 5
+    // null = the daemon has no session cap, so there is always a slot.
+    this._maxSessions = normalizeSessionLimit(config.maxSessions)
 
     // #6733: a run stalled on session capacity has NOTHING in flight, so no
     // internal event will ever re-drive its scheduler. Subscribe unconditionally
@@ -990,7 +992,7 @@ export class OrchestrationManager extends EventEmitter {
     // (and `resource_paused -> resource_paused` is illegal by design).
     if (run.phase === 'resource_paused') return
     const live = this._liveSessionCount()
-    const detail = `${live}/${this._maxSessions} daemon sessions live (${this._cfg.reserveSessions} reserved) — no slot for the next worker`
+    const detail = `${formatSessionCountBare(live, this._maxSessions)} daemon sessions live (${this._cfg.reserveSessions} reserved) — no slot for the next worker`
     this._setRunStatus(run, 'resource_paused', 'SESSION_POOL_EXHAUSTED')
     this._appendTimeline(run, { kind: 'resource_paused', summary: 'waiting for session capacity', detail })
     this.emit('run_resource_paused', {
@@ -1163,6 +1165,7 @@ export class OrchestrationManager extends EventEmitter {
     const size = this._liveSessionCount()
     // Room to spawn ONE more session while still leaving reserveSessions slots
     // free — strict, so the reserve is preserved AFTER the new session exists.
+    if (this._maxSessions == null) return true
     return size + 1 <= this._maxSessions - this._cfg.reserveSessions
   }
 

@@ -28,10 +28,9 @@ describe('validateConfig range validation', () => {
     }
   })
 
-  it('warns when maxSessions is 0', () => {
+  it('accepts maxSessions 0 as "no limit"', () => {
     const result = validateConfig({ maxSessions: 0 })
-    assert.equal(result.valid, false)
-    assert.ok(result.warnings.some(w => w.includes('maxSessions') && w.includes('>= 1')))
+    assert.equal(result.valid, true)
   })
 
   it('warns when maxSessions is negative', () => {
