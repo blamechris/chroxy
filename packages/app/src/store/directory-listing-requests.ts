@@ -68,6 +68,14 @@ export function nextDirectoryListingRequestId(): string {
 const WIN_UNC = /^[\\/]{2}(?![\\/])[^\\/]+[\\/]+[^\\/]+/;
 const WIN_DRIVE = /^[A-Za-z]:[\\/]/;
 
+/**
+ * Win32 device namespace: `\\?\..`, `\\.\..` (either slash). Its roots and `..`
+ * resolve differently from ordinary paths (`//?/C:/../UNC/s/sh` is the network
+ * folder `\\?\UNC\s\sh`), so it is never normalised or attributed: sent as
+ * typed, key null, and it times out in the picker.
+ */
+const WIN_DEVICE = /^[\\/]{2}[?.][\\/]+[^\\/]/;
+
 function styleOf(p: string): Style | null {
   if (WIN_DRIVE.test(p)) return 'win';
   if (p.startsWith('/')) return 'posix';
@@ -97,9 +105,10 @@ function driveless(p: string): string {
  * daemon supplies the drive). Otherwise `//x/y` stays POSIX, as before.
  */
 export function normalizeListingPath(p: string, winDaemon = false): string | null {
+  if (WIN_DEVICE.test(p) && (winDaemon || !p.startsWith('/'))) return null;
   const style = winDaemon && !WIN_DRIVE.test(p) && WIN_UNC.test(p) ? 'win' : styleOf(p);
   if (winDaemon && style !== 'win' && isRooted(p)) {
-    return '\\' + resolveSegments(p.split(/[\\/]/), '\\');
+    return driveless(p);
   }
   if (style === null) return null;
   if (style === 'posix') return '/' + resolveSegments(p.split('/'), '/');
@@ -145,7 +154,7 @@ function dispatch(id: string, raw: string, send: Sender): void {
   const abs = normalizeListingPath(raw, winHome);
   const wire = abs ?? raw;
   if (!send(wire)) return;
-  entries.push({ id, key: keyOf(wire) });
+  entries.push({ id, key: winHome && WIN_DEVICE.test(raw) ? null : keyOf(wire) });
   if (entries.length > MAX_LEGACY_PENDING) entries.shift();
 }
 

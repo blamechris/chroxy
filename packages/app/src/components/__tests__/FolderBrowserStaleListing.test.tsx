@@ -544,18 +544,84 @@ describe('FolderBrowser legacy daemon, provable attribution (#9951)', () => {
       expect(attributeDirectoryListing(listing('D:\\work\\project') as never).requestId).toBe('exact');
     });
 
+    // Device namespace (`\\?\`, `\\.\`, either slash): never normalised, never attributed.
+    const DEVICE_CASES = [
+      '//?/C:/../UNC/server/share/project',
+      '\\\\?\\C:\\x',
+      '\\\\.\\C:\\x',
+      '//./pipe/x',
+      '/\\?/C:/x',
+      '\\/./C:/x',
+      '\\\\?\\UNC\\server\\share\\x',
+      '\\\\.\\pipe\\x',
+    ];
+
+    describe.each(['C', 'D'])('device namespace, daemon cwd on drive %s', (drive) => {
+      it.each(DEVICE_CASES)('%s: neither the daemon reply nor a stale local twin enables Select', (raw) => {
+        for (const learnHomeFirst of [false, true]) {
+          sent.length = 0;
+          resetDirectoryListingRequests();
+          legacy();
+          const onSelect = jest.fn();
+          const c = render({ visible: true, initialPath: learnHomeFirst ? '~' : raw, onSelectPath: onSelect });
+          if (learnHomeFirst) {
+            drain(WIN_HOME, '\\');
+            update(c, { visible: false, initialPath: '~', onSelectPath: onSelect });
+            update(c, { visible: true, initialPath: raw, onSelectPath: onSelect });
+          } else if (raw.startsWith('/')) {
+            expect(wirePaths()).toHaveLength(0); // held: a `/` start needs the home to be read
+            deliver(daemonReply(probes()[0].path as string, WIN_HOME, '\\'));
+          }
+          expect(wirePaths()[wirePaths().length - 1]).toBe(raw); // sent as typed
+          deliver(listing(oracleResolve(raw, '\\', drive))); // what the daemon answers
+          // The folder our (wrong) normaliser would have produced, listed as a stale reply.
+          deliver(listing(raw.replace(/\.\.[\\/]/, '').replace(/\//g, '\\')));
+          deliver(listing('C:\\UNC\\server\\share\\project'));
+          expect(selectButton(c).props.disabled).toBe(true);
+          expect(onSelect).not.toHaveBeenCalled();
+          act(() => { c.unmount(); });
+        }
+      });
+    });
+
+    it('a device path has a null key whatever the slashes', () => {
+      for (const p of DEVICE_CASES) expect(normalizeListingPath(p, true)).toBeNull();
+      expect(normalizeListingPath('\\\\?\\C:\\x')).toBeNull(); // backslash start: Windows even without a home
+    });
+
+    it('Windows paths compare case-insensitively: C:\\Foo and c:\\foo are one folder', () => {
+      legacy();
+      sendUntaggedDirectoryListing('f', 'C:\\Foo', jest.fn(() => true));
+      expect(attributeDirectoryListing(listing('c:\\foo') as never).requestId).toBe('f');
+    });
+
     // The normaliser must never map a path to a DIFFERENT valid folder than the
     // daemon lists, or a reply could match the wrong request. Compare against
-    // Node's own resolution over generated paths.
+    // Node's own resolution over generated paths (mulberry32, deterministic).
     it('never normalises a path to a different folder than win32 or posix resolve (generated)', () => {
-      const toks = ['/', '\\', '//', '\\\\', 'a', 'b', '..', '.', 'server', 'share', 'C:', 'x y'];
-      let seed = 12345;
-      const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
-      for (let i = 0; i < 4000; i++) {
-        let p = '';
+      const toks = ['/', '\\', '//', '\\\\', '///', 'a', 'b', '..', '.', 'server', 'share', 'C:', 'x y', '?', 'UNC', 'pipe'];
+      const prefixes = ['', '', '//', '\\\\', '/\\', '\\/', '//?/', '\\\\?\\', '\\\\.\\', '//./', 'C:/', 'C:\\', 'c:\\', '/', '\\'];
+      let a = 0x9e3779b9;
+      const rnd = (n: number) => {
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+      };
+      const seen = new Set<string>();
+      let unc = 0;
+      let dots = 0;
+      let device = 0;
+      for (let i = 0; i < 6000; i++) {
+        let p = prefixes[rnd(prefixes.length)];
         for (let k = 1 + rnd(8); k > 0; k--) p += toks[rnd(toks.length)];
-        // Windows daemon, learned home: drive-less rooted results carry no drive.
+        seen.add(p);
+        const isDevice = /^[\\/]{2}[?.][\\/]+[^\\/]/.test(p);
+        if (isDevice) device++;
+        else if (/^[\\/]{2}(?![\\/])[^\\/]+[\\/]+[^\\/]/.test(p)) unc++;
+        if (/(^|[\\/])\.\.($|[\\/])/.test(p)) dots++;
         const w = normalizeListingPath(p, true);
+        if (isDevice) expect(w).toBeNull();
         if (w !== null) {
           const want = oracleResolve(p, '\\', 'C');
           const got = w.startsWith('\\') && !w.startsWith('\\\\') ? 'C:' + w : w;
@@ -567,6 +633,11 @@ describe('FolderBrowser legacy daemon, provable attribution (#9951)', () => {
           if (x !== oracleResolve(p, '/')) throw new Error(`posix mismatch for ${JSON.stringify(p)}: ${x} vs ${oracleResolve(p, '/')}`);
         }
       }
+      // The generator must actually cover each class.
+      expect(seen.size).toBeGreaterThan(3000);
+      expect(unc).toBeGreaterThan(200);
+      expect(dots).toBeGreaterThan(200);
+      expect(device).toBeGreaterThan(100);
     });
 
     it('three or more leading separators are not UNC for win32 (oracle) nor for the normaliser', () => {
