@@ -2,7 +2,7 @@ import { routeDirectoryListing } from './directory-listing-requests';
 import { settleMcpResourceRead } from './mcp-resource-reads';
 import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
-import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential, wasTurnTerminated } from '@chroxy/store-core';
+import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential, wasTurnTerminated } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -5039,9 +5039,8 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
 function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
   const ctx = ctxOverride ?? _connectionContext;
   if (!ctx) return;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-  const msg = raw as Record<string, unknown>;
-  if (typeof msg.type !== 'string') return;
+  if (!isWireMessage(raw)) return;
+  const msg = raw;
 
   const get = () => getStore().getState();
   const set: (s: Partial<ConnectionState> | ((state: ConnectionState) => Partial<ConnectionState>)) => void =
@@ -5133,7 +5132,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     settlePermissionModeNotice({
       frameSessionId: resolveSessionId(msg, get().activeSessionId),
       viewedSessionId: get().activeSessionId,
-      mode: typeof (msg as { mode?: unknown }).mode === 'string' ? (msg as { mode: string }).mode : null,
+      mode: typeof msg.mode === 'string' ? msg.mode : null,
       addInfoNotification: (m) => get().addInfoNotification(m),
       getInfoNotifications: () => get().infoNotifications ?? [],
       dismissInfoNotification: (id) => get().dismissInfoNotification(id),

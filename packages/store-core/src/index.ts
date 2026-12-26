@@ -10,6 +10,7 @@
  */
 
 export { DEFAULT_CONTEXT_WINDOW } from './types'
+export { isWireMessage } from './wire-message'
 export { findModelEntry, resolveCurrentModel, modelChoices, formatActiveModelLabel, modelDisplayTarget, isRetainedModel, modelsForNewSession, modelPin, isPinnedModel, describeModelPin, presentModelChoices, unpinnedAlternative, describeActiveModel, isSecondaryModelChoice, groupByIdPrefix, groupModelsForPicker, modelMatchesQuery, showsPinBadge } from './model-display'
 export type { ModelPin, ModelPinKind, ModelChoice, ActiveModelPresentation, ModelGroupKey, ModelPickerGroup, GroupModelsOptions } from './model-display'
 

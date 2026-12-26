@@ -1,4 +1,4 @@
-import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
+import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -2125,9 +2125,8 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
 function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
   const ctx = ctxOverride ?? _connectionContext;
   if (!ctx) return;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-  const msg = raw as Record<string, unknown>;
-  if (typeof msg.type !== 'string') return;
+  if (!isWireMessage(raw)) return;
+  const msg = raw;
 
   const get = () => getStore().getState();
   const set: (s: Partial<ConnectionState> | ((state: ConnectionState) => Partial<ConnectionState>)) => void =

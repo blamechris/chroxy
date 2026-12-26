@@ -1,4 +1,4 @@
-import { reconnectConnectionIdentity, captureConnectionIdentity, isSessionStarting, buildFolderTrustRequest, type ConnectionIdentityTarget } from '@chroxy/store-core';
+import { isWireMessage, reconnectConnectionIdentity, captureConnectionIdentity, isSessionStarting, buildFolderTrustRequest, type ConnectionIdentityTarget } from '@chroxy/store-core';
 /**
  * Connection store — Zustand store managing WebSocket connection,
  * session state, and all server communication.
@@ -14,7 +14,6 @@ import { Alert, AppState, Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import * as Device from 'expo-device';
 import * as Network from 'expo-network';
-import { type EncryptedEnvelope } from '../utils/crypto';
 import { hapticLight, hapticMedium, hapticWarning } from '../utils/haptics';
 
 // Global augmentation for hot-reload cleanup sentinel
@@ -1768,6 +1767,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       } catch {
         return;
       }
+      if (!isWireMessage(msg)) return;
       let encryptedFrame = false;
       // Decrypt incoming encrypted messages
       const encState = getEncryptionState();
@@ -1781,8 +1781,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
           return;
         }
         try {
-          msg = decrypt(msg as EncryptedEnvelope, encState.sharedKey, encState.recvNonce, DIRECTION_SERVER);
+          msg = decrypt({ type: 'encrypted', d: msg.d, n: msg.n }, encState.sharedKey, encState.recvNonce, DIRECTION_SERVER);
           setEncryptionState({ ...encState, recvNonce: encState.recvNonce + 1 });
+          // The authenticated envelope consumes its nonce even if its body is
+          // malformed, so the next valid encrypted frame can still be read.
+          if (!isWireMessage(msg)) return;
           encryptedFrame = true;
         } catch (err) {
           console.error('[crypto] Decryption failed:', err);
