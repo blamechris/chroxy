@@ -105,14 +105,39 @@ export function readBoundedJson(file, o) {
   return { state: 'bad', reason: 'is not a JSON object' }
 }
 
+// On Windows a scanner or indexer can hold a file open for a moment after it is
+// written, and replacing that file fails with one of these codes until the handle
+// closes (the same lock platform.js retries for #4927 / #6644).
+const WINDOWS_LOCK_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EEXIST'])
+const REPLACE_RETRY_DELAYS_MS = [20, 40, 60, 80]
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function replaceFile(fs, from, to, platform, sleep) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fs.renameSync(from, to)
+    } catch (err) {
+      if (platform !== 'win32' || !WINDOWS_LOCK_CODES.has(err?.code) || attempt >= REPLACE_RETRY_DELAYS_MS.length) throw err
+      sleep(REPLACE_RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
 /**
  * Write `text` to `file` atomically: random temp name, `O_EXCL`, through the
- * descriptor, rename, and the temp file removed on any failure.
+ * descriptor, rename, and the temp file removed on any failure. On win32 a
+ * rename refused with a transient lock code is retried a few times first.
  * @param {string} file
  * @param {string} text
- * @param {{ fs?: object, mode?: number, exclusive?: boolean, flush?: boolean }} [o]
+ * @param {{ fs?: object, mode?: number, exclusive?: boolean, flush?: boolean, platform?: string, sleep?: (ms: number) => void }} [o]
+ *   `platform` / `sleep` are test seams to drive the win32 retry anywhere.
  */
-export function writeFileAtomic(file, text, { fs = realFs, mode = 0o600, exclusive = false, flush = false } = {}) {
+export function writeFileAtomic(file, text, {
+  fs = realFs, mode = 0o600, exclusive = false, flush = false, platform = process.platform, sleep = sleepSync,
+} = {}) {
   const tmp = `${file}.tmp-${randomBytes(8).toString('hex')}`
   let fd
   try {
@@ -126,7 +151,7 @@ export function writeFileAtomic(file, text, { fs = realFs, mode = 0o600, exclusi
       fs.linkSync(tmp, file)
       fs.unlinkSync(tmp)
     } else {
-      fs.renameSync(tmp, file)
+      replaceFile(fs, tmp, file, platform, sleep)
     }
     if (flush && process.platform !== 'win32') {
       const parentFd = fs.openSync(dirname(file), C.O_RDONLY)
