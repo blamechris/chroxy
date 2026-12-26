@@ -11,6 +11,7 @@ import { createLogger } from './logger.js'
 import { dispatchPolicyFor } from './principal-policy.js'
 import { inputHandlers } from './handlers/input-handlers.js'
 import { sessionHandlers } from './handlers/session-handlers.js'
+import { failedRestoreHandlers } from './handlers/failed-restore-handlers.js'
 import { settingsHandlers } from './handlers/settings-handlers.js'
 import { fileHandlers } from './handlers/file-handlers.js'
 import { ideHandlers } from './handlers/ide-handlers.js'
@@ -38,6 +39,7 @@ const log = createLogger('ws')
 const handlerRegistry = new Map([
   ...Object.entries(inputHandlers),
   ...Object.entries(sessionHandlers),
+  ...Object.entries(failedRestoreHandlers),
   ...Object.entries(settingsHandlers),
   ...Object.entries(fileHandlers),
   ...Object.entries(ideHandlers),

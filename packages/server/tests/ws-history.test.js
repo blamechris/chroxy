@@ -159,14 +159,14 @@ describe('sendPostAuthInfo — base auth_ok payload', () => {
     assert.equal(authOk.capabilities.directoryListingRequestIdV1, true) // #8303
   })
 
-  it('includes startup recovery only in the unbound primary post-auth roster (#9863)', () => {
+  it('includes startup recovery only in the post-auth roster of a capable unbound client (#9863, #9927)', () => {
     const report = { id: 'b'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 }
     const { manager } = createMockSessionManager([])
     manager.getStartupRestoreReport = () => report
     manager.getFailedRestores = () => [{ sessionId: 'boot-failure' }, { sessionId: 'retry-failure' }]
     manager.isStartupRestoreFailure = sessionId => sessionId === 'boot-failure'
     for (const [isPrimaryToken, boundSessionId, capable] of [
-      [true, null, true], [false, null, true], [true, 'other', true], [true, null, false],
+      [true, null, true], [false, null, true], [true, 'other', true], [true, null, false], [false, null, false],
     ]) {
       const socket = makeFakeWs()
       const fixture = makeCtx({ sessionManager: manager })
@@ -175,10 +175,14 @@ describe('sendPostAuthInfo — base auth_ok payload', () => {
       sendPostAuthInfo(fixture, socket)
       const roster = fixture._sends.find(message => message.type === 'session_list')
       assert.ok(roster)
-      const receivesReport = isPrimaryToken && !boundSessionId && capable
+      // #9927: unbound is the bar, not the primary token.
+      const receivesReport = !boundSessionId && capable
       assert.deepEqual(roster.startupRestoreReport, receivesReport ? report : undefined)
       const toastIds = fixture._sends.filter(message => message.type === 'session_restore_failed').map(message => message.sessionId)
-      assert.deepEqual(toastIds, boundSessionId ? [] : receivesReport ? ['retry-failure'] : ['boot-failure', 'retry-failure'])
+      // #9927: at most one frame; two failures without the report become one summary.
+      assert.equal(toastIds.length, boundSessionId ? 0 : 1)
+      if (receivesReport) assert.deepEqual(toastIds, ['retry-failure'])
+      else if (!boundSessionId) assert.ok(toastIds[0].startsWith('restore-summary-'), toastIds[0])
     }
   })
 

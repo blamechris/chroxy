@@ -150,6 +150,7 @@ export const PRINCIPAL_DENIED_MESSAGE_TYPES = Object.freeze({
   list_failed_restores: HOST_WIDE,
   retry_failed_restore: HOST_ACTION,
   get_failed_restore_history: HOST_WIDE,
+  failed_restore_action: HOST_ACTION,
 
   // -- turn control other than input/interrupt --
   cancel_queued: 'edits a human queue; not in the v1 authority tiers',
@@ -809,7 +810,7 @@ export const PRINCIPAL_OUTGOING_DENIED = Object.freeze([
   'diff_result', 'directory_listing', 'emulator_action_ack', 'emulator_status_snapshot',
   'environment_created', 'environment_destroyed', 'environment_error', 'environment_info',
   'environment_list', 'evaluate_draft_result', 'evaluator_clarify', 'evaluator_rewrite',
-  'extension_message', 'external_sessions_snapshot', 'failed_restore_history', 'failed_restores_list',
+  'extension_message', 'external_sessions_snapshot', 'failed_restore_action_result', 'failed_restore_history', 'failed_restores_list',
   'file_content', 'file_list', 'file_listing', 'folder_trust_result', 'folder_trust_state', 'git_branches_result', 'git_commit_result', 'git_create_pr_result',
   'git_repo_check_result', 'git_stage_result', 'git_status_result', 'git_unstage_result',
   'github_webhook_config', 'history_replay_end', 'history_replay_start', 'host_prune_action_ack',

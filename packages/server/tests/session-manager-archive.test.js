@@ -424,11 +424,11 @@ describe('SessionManager + SessionArchive', () => {
       makeSm()
       const id = '4'.repeat(32)
       park(id)
-      assert.equal(sm.clearFailedRestore(id), true)
+      assert.deepEqual(sm.discardFailedRestores({ sessionId: id }), { ok: true, count: 1, kept: 0 })
       assert.equal(sm._failedRestores.has(id), false)
       const { sessions } = sm.listArchivedSessions()
       assert.deepEqual(sessions.map((s) => [s.sessionId, s.reason]), [[id, 'failed_restore_dismissed']])
-      assert.equal(sm.clearFailedRestore(id), false, 'a second dismiss is a no-op')
+      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_NOT_FOUND', 'a second dismiss is a no-op')
       assert.equal(sm.listArchivedSessions().sessions.length, 1)
     })
 
@@ -518,17 +518,17 @@ describe('SessionManager + SessionArchive', () => {
       assert.deepEqual(sm.listArchivedSessions().sessions.map((r) => r.reason), ['failed_restore_expired'])
     })
 
-    it('clearFailedRestore returns false and keeps the entry when the archive failed', () => {
+    it('a discard keeps the entry when the archive failed', () => {
       makeSm()
       breakArchive()
       const id = '2'.repeat(32)
       park(id)
 
-      assert.equal(sm.clearFailedRestore(id), false)
+      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_ARCHIVE_FAILED')
       assert.equal(sm._failedRestores.has(id), true)
 
       repairArchive()
-      assert.equal(sm.clearFailedRestore(id), true)
+      assert.equal(sm.discardFailedRestores({ sessionId: id }).ok, true)
       assert.equal(sm._failedRestores.has(id), false)
       assert.equal(sm.listArchivedSessions().sessions.length, 1)
     })
@@ -538,15 +538,19 @@ describe('SessionManager + SessionArchive', () => {
       const id = '6'.repeat(32)
       park(id, { lastActivityAt: Date.now() - 40 * DAY })
       assert.equal(sm._pruneStaleFailedRestores(Date.now()), 0)
-      assert.equal(sm.clearFailedRestore(id), false)
+      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_ARCHIVE_FAILED')
       assert.equal(sm._failedRestores.has(id), true)
     })
 
-    it('clearFailedRestore still dismisses when archiving is merely OFF (skipped is not failed)', () => {
+    it('a discard keeps an entry with history when archiving is OFF (skipped is no copy), and drops one without', () => {
       makeSm({ sessionArchive: { enabled: false } })
       const id = '3'.repeat(32)
       park(id)
-      assert.equal(sm.clearFailedRestore(id), true)
+      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
+      assert.equal(sm._failedRestores.has(id), true)
+      const empty = '7'.repeat(32)
+      park(empty, { history: [] })
+      assert.deepEqual(sm.discardFailedRestores({ sessionId: empty }), { ok: true, count: 1, kept: 0 })
     })
 
     function staleBoot({ ageMs, brokenArchive }) {

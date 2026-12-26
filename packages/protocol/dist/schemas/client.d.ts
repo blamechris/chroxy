@@ -1368,6 +1368,15 @@ export declare const GetFailedRestoreHistorySchema: z.ZodObject<{
     offset: z.ZodOptional<z.ZodNumber>;
     limit: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;
+export declare const FailedRestoreActionSchema: z.ZodObject<{
+    type: z.ZodLiteral<"failed_restore_action">;
+    action: z.ZodEnum<{
+        acknowledge: "acknowledge";
+        discard: "discard";
+    }>;
+    sessionId: z.ZodOptional<z.ZodString>;
+    all: z.ZodOptional<z.ZodBoolean>;
+}, z.core.$strip>;
 export declare const ListArchivedSessionsSchema: z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
 }, z.core.$strip>;
@@ -2391,6 +2400,14 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     sessionId: z.ZodString;
     offset: z.ZodOptional<z.ZodNumber>;
     limit: z.ZodOptional<z.ZodNumber>;
+}, z.core.$strip>, z.ZodObject<{
+    type: z.ZodLiteral<"failed_restore_action">;
+    action: z.ZodEnum<{
+        acknowledge: "acknowledge";
+        discard: "discard";
+    }>;
+    sessionId: z.ZodOptional<z.ZodString>;
+    all: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
 }, z.core.$strip>, z.ZodObject<{

@@ -16,12 +16,22 @@ import { streamKindOf, permissionOutcomeDecision } from './session-message-histo
 import { createKeyPair, deriveSharedKey, deriveConnectionKey, signExchangeKey } from '@chroxy/store-core/crypto'
 import { DEFAULT_RESULT_TIMEOUT_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_STREAM_STALL_TIMEOUT_MS } from './base-session.js'
 import { MAX_SANE_DURATION_MS, REPLAY_BACKPRESSURE_MAX_WAIT_MS, STARTUP_RESTORE_REPORT_CAPABILITY } from '@chroxy/protocol'
+import { restoreFailureNoticeFrames } from './restore-failure-notices.js'
 
 const log = createLogger('ws')
 
-/** Owner-only host summary, available to clients that render its recovery links. */
+/**
+ * Host-level startup summary, for unbound clients that render its recovery links.
+ *
+ * #9927: unbound, not strict primary. The report is counts and an opaque id, no
+ * names or paths. An unbound pairing client (a linked phone) is already sent each
+ * failure's name, cwd and reason (`session_restore_failed`) and may read the whole
+ * roster (`list_failed_restores`, the UNBOUND bar), so the counts tell it nothing
+ * new. A session-bound client and an agent principal (bound through
+ * `isBoundClient`) never receive it.
+ */
 export function canReceiveStartupRestoreReport(client) {
-  return client?.isPrimaryToken === true && !isBoundClient(client) &&
+  return !isBoundClient(client) &&
     client.clientCapabilities?.has(STARTUP_RESTORE_REPORT_CAPABILITY) === true
 }
 
@@ -1107,25 +1117,17 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // Surface any sessions that failed to restore at startup (#2954) so newly
     // connecting clients see the "needs attention" state without having to
     // reconnect after the event fired.
-    if (typeof sessionManager.getFailedRestores === 'function') {
-      for (const failed of sessionManager.getFailedRestores()) {
-        if (isBoundClient(client) && failed.sessionId !== client.boundSessionId) continue
-        if (startupRestoreReport && sessionManager.isStartupRestoreFailure?.(failed.sessionId)) continue
-        send(ws, {
-          type: 'session_restore_failed',
-          sessionId: failed.sessionId,
-          name: failed.name,
-          provider: failed.provider,
-          agentConnection: failed.agentConnection,
-          cwd: failed.cwd,
-          model: failed.model,
-          permissionMode: failed.permissionMode,
-          errorCode: failed.errorCode,
-          errorMessage: failed.errorMessage,
-          originalHistoryPreserved: true,
-          historyLength: failed.historyLength,
-        })
-      }
+    // #9927: at most ONE frame per connect (the failure, or one summary of
+    // several; restore-failure-notices.js), and none for a failure that was
+    // acknowledged. A bound client only ever sees its own session's failure, so it
+    // is never sent a summary that counts sessions it may not see.
+    const listRestores = sessionManager.getUnacknowledgedFailedRestores ?? sessionManager.getFailedRestores
+    if (typeof listRestores === 'function') {
+      const visible = listRestores.call(sessionManager).filter((failed) =>
+        !(isBoundClient(client) && failed.sessionId !== client.boundSessionId) &&
+        !(startupRestoreReport && sessionManager.isStartupRestoreFailure?.(failed.sessionId)))
+      // The literal `type` keeps this send resolvable by the outgoing-roster scan.
+      for (const frame of restoreFailureNoticeFrames(visible)) send(ws, { type: 'session_restore_failed', ...frame })
     }
 
     // #4835: prefer the per-device persisted active session over the server
