@@ -32,7 +32,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The first-run wizard in the desktop app separates required dependencies from AI providers and checks for Codex and Gemini (#8782).
 - Conversation titles and previews show what you typed: pasted-content wrappers are unwrapped and injected skill and `AGENTS.md` instructions are skipped, including for existing conversations (#9923).
 - The Skills panel shows the reason beside a skill whose toggle the daemon refused, and Anthropic-compatible (BYOK) sessions can now toggle skills (#9826).
-- The server's tests run against an isolated home, so they never read the host's configuration (#9922).
 
 ### Fixed
 
@@ -41,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A queued follow-up is a queue entry again after a dashboard or app rebuild, and one you cancelled or edited disappears everywhere; only a daemon drop or refusal reads "Not sent". Cancelling a queued follow-up the daemon no longer holds now clears its Queued badge (#9825, #9824, #9883).
 - A client that connects while the daemon holds many failed session restores gets one notice per connect (a summary when there are several), and can acknowledge or discard them (#9927).
 - A change of a Claude TUI session's permission mode that cannot be written is reported and the previous mode kept, instead of looking applied (#9870).
-- The dashboard file editor's `write_file` asks for confirmation on a protected path, like the agent's own tools (#8337).
+- The mobile app's file editor asks for confirmation before saving to a protected path, like the agent's own tools (#8337).
 - Windows: saving a file no longer fails when a scanner or indexer briefly holds the previous copy open (#9961).
 - Dashboard: Close from a session tab's menu by keyboard lands focus on the selected tab, and double-clicking a session tab renames it (#9794, #9789). Notices that no longer need action are cleared from the session, and the dashboard explains session recovery after a daemon starts (#9902, #9903). The permission mode stays visible in the header when model labels crowd it (#9859).
 - Desktop: sending a message stops dictation and clears its transcript, so the sent text no longer reappears (#9899).
