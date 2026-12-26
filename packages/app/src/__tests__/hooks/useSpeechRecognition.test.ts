@@ -283,6 +283,281 @@ describe('useSpeechRecognition', () => {
     expect(MockModule.start).not.toHaveBeenCalled();
   });
 
+  // ---- #9950: a cancelled start must stay cancelled once a later start runs ----
+
+  describe('cancelled start identity (#9950)', () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+
+    it('a cancelled start awaiting language never starts once a later start has run', async () => {
+      const SecureStore = jest.requireMock('expo-secure-store');
+      const lateLang = deferred<string | null>();
+      SecureStore.getItemAsync.mockImplementationOnce(() => lateLang.promise);
+      SecureStore.getItemAsync.mockImplementationOnce(() => Promise.resolve('fr-FR'));
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      await actAsync(async () => { await flush(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(MockModule.start.mock.calls[0][0].lang).toBe('fr-FR');
+
+      await actAsync(async () => { lateLang.resolve('de-DE'); await first; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(MockModule.abort).not.toHaveBeenCalled();
+      expect(result.current.isRecognizing).toBe(true);
+    });
+
+    it('a cancelled start awaiting permission never starts once a later start has run', async () => {
+      const latePermission = deferred<{ granted: boolean }>();
+      MockModule.requestPermissionsAsync
+        .mockReturnValueOnce(latePermission.promise)
+        .mockResolvedValueOnce({ granted: true });
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+
+      await actAsync(async () => { latePermission.resolve({ granted: true }); await first; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(result.current.isRecognizing).toBe(true);
+    });
+
+    it('a cancelled start whose permission is denied late shows no alert', async () => {
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      const latePermission = deferred<{ granted: boolean }>();
+      MockModule.requestPermissionsAsync
+        .mockReturnValueOnce(latePermission.promise)
+        .mockResolvedValueOnce({ granted: true });
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      await actAsync(async () => { latePermission.resolve({ granted: false }); await first; });
+      expect(alert).not.toHaveBeenCalled();
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      alert.mockRestore();
+    });
+
+    it('cancel then restart of the same session starts once and the cancelled start stays cancelled', async () => {
+      const SecureStore = jest.requireMock('expo-secure-store');
+      const lateLang = deferred<string | null>();
+      SecureStore.getItemAsync.mockImplementationOnce(() => lateLang.promise);
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      await actAsync(async () => { await flush(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { lateLang.resolve('de-DE'); await first; });
+      expect(MockModule.start).not.toHaveBeenCalled();
+
+      await actAsync(async () => { await result.current.startListening(); });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+    });
+
+    it('an ordinary stop of an active recognition still stops it', async () => {
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      await actAsync(async () => { await result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      expect(MockModule.stop).toHaveBeenCalledTimes(1);
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+    });
+
+    it('a second start superseding a pending one yields exactly one native start', async () => {
+      const latePermission = deferred<{ granted: boolean }>();
+      MockModule.requestPermissionsAsync
+        .mockReturnValueOnce(latePermission.promise)
+        .mockResolvedValueOnce({ granted: true });
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      await actAsync(async () => { latePermission.resolve({ granted: true }); await first; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ---- #9950: late native events of a replaced attempt must not reach the next one ----
+
+  describe('late native events of a replaced attempt (#9950)', () => {
+    const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+    const lateEvents = () => {
+      actSync(() => { eventHandlers['result']?.({ results: [{ transcript: 'A late words' }] }); });
+      actSync(() => { eventHandlers['error']?.({ error: 'aborted', message: 'aborted' }); });
+    };
+
+    for (const mode of ['auto-pause', 'continuous'] as const) {
+      for (const how of ['restart', 'stop-then-start'] as const) {
+        it(`${mode}/${how}: A's late result, aborted error and end never touch B`, async () => {
+          const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+          await actAsync(async () => { await result.current.startListening(); });
+          expect(MockModule.start).toHaveBeenCalledTimes(1);
+
+          if (how === 'stop-then-start') actSync(() => { result.current.stopListening(); });
+          let second!: Promise<void>;
+          actSync(() => { second = result.current.startListening(); });
+          await actAsync(async () => { await flush(); });
+          // B is waiting for A's native end; A's events must be inert.
+          expect(MockModule.start).toHaveBeenCalledTimes(1);
+          lateEvents();
+          expect(result.current.transcript).toBe('');
+          expect(result.current.error).toBeNull();
+          expect(result.current.isRecognizing).toBe(true);
+
+          // A's `end` is the drain signal only.
+          actSync(() => { eventHandlers['end']?.({}); });
+          await actAsync(async () => { await second; });
+          expect(MockModule.start).toHaveBeenCalledTimes(2);
+          expect(result.current.isRecognizing).toBe(true);
+          expect(result.current.transcript).toBe('');
+
+          // Events after B's start() belong to B.
+          actSync(() => { eventHandlers['result']?.({ results: [{ transcript: 'B words' }] }); });
+          expect(result.current.transcript).toBe('B words');
+          expect(MockModule.start).toHaveBeenCalledTimes(2);
+        });
+      }
+    }
+
+    it('a drain that never sees end falls back after a bounded wait and still starts once', async () => {
+      jest.useFakeTimers();
+      try {
+        const { result } = renderHookSimple(() => useSpeechRecognition());
+        await actAsync(async () => { await result.current.startListening(); });
+        let second!: Promise<void>;
+        actSync(() => { second = result.current.startListening(); });
+        await actAsync(async () => { await flush(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        await actAsync(async () => { jest.advanceTimersByTime(2000); await second; });
+        expect(MockModule.start).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('a start superseded while draining never starts', async () => {
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      await actAsync(async () => { await result.current.startListening(); });
+      let second!: Promise<void>;
+      actSync(() => { second = result.current.startListening(); });
+      await actAsync(async () => { await flush(); });
+      actSync(() => { result.current.stopListening(); });
+      actSync(() => { eventHandlers['end']?.({}); });
+      await actAsync(async () => { await second; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(result.current.isRecognizing).toBe(false);
+    });
+
+    for (const mode of ['auto-pause', 'continuous'] as const) {
+      const deliverAEnd = () => {
+        actSync(() => { eventHandlers['error']?.({ error: 'aborted', message: 'aborted' }); });
+        actSync(() => { eventHandlers['end']?.({}); });
+      };
+      const expectIdleThenRestarts = async (result: any, startsSoFar: number) => {
+        expect(result.current.isRecognizing).toBe(false);
+        await actAsync(async () => { await result.current.startListening(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(startsSoFar + 1);
+        expect(result.current.isRecognizing).toBe(true);
+      };
+
+      it(`${mode}: cancelling B while it waits for A's end leaves the mic idle and restartable`, async () => {
+        const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+        await actAsync(async () => { await result.current.startListening(); });
+        let second!: Promise<void>;
+        actSync(() => { second = result.current.startListening(); });
+        await actAsync(async () => { await flush(); });
+        actSync(() => { result.current.stopListening(); });
+        deliverAEnd();
+        await actAsync(async () => { await second; });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        await expectIdleThenRestarts(result, 1);
+      });
+
+      it(`${mode}: cancelling B before it reaches the wait (session switch) leaves the mic idle`, async () => {
+        const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+        await actAsync(async () => { await result.current.startListening(); });
+        const latePermission: { resolve: (v: any) => void } = { resolve: () => {} };
+        MockModule.requestPermissionsAsync.mockReturnValueOnce(new Promise((r) => { latePermission.resolve = r; }));
+        let second!: Promise<void>;
+        actSync(() => { second = result.current.startListening(); });
+        actSync(() => { result.current.stopListening(); });
+        deliverAEnd();
+        await actAsync(async () => { latePermission.resolve({ granted: true }); await second; });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        await expectIdleThenRestarts(result, 1);
+      });
+
+      it(`${mode}: B's permission denied while A drains leaves the mic idle and restartable`, async () => {
+        const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+        const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+        await actAsync(async () => { await result.current.startListening(); });
+        MockModule.requestPermissionsAsync.mockResolvedValueOnce({ granted: false });
+        await actAsync(async () => { await result.current.startListening(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        deliverAEnd();
+        await expectIdleThenRestarts(result, 1);
+        alert.mockRestore();
+      });
+
+      it(`${mode}: a drain whose end never arrives times out to idle when B bailed`, async () => {
+        jest.useFakeTimers();
+        try {
+          const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+          await actAsync(async () => { await result.current.startListening(); });
+          let second!: Promise<void>;
+          actSync(() => { second = result.current.startListening(); });
+          await actAsync(async () => { await flush(); });
+          actSync(() => { result.current.stopListening(); });
+          await actAsync(async () => { jest.advanceTimersByTime(2000); await second; });
+          expect(result.current.isRecognizing).toBe(false);
+          expect(MockModule.start).toHaveBeenCalledTimes(1);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+    }
+
+    it('unmounting while draining clears the drain timer', async () => {
+      jest.useFakeTimers();
+      try {
+        const { result, unmount } = renderHookSimple(() => useSpeechRecognition());
+        await actAsync(async () => { await result.current.startListening(); });
+        actSync(() => { void result.current.startListening(); });
+        await actAsync(async () => { await flush(); });
+        const clear = jest.spyOn(global, 'clearTimeout');
+        unmount();
+        expect(clear).toHaveBeenCalled();
+        clear.mockRestore();
+        // The drain timer must not fire into the unmounted hook.
+        expect(() => jest.advanceTimersByTime(5000)).not.toThrow();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('an ordinary stop still delivers the final result and end', async () => {
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      await actAsync(async () => { await result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      actSync(() => { eventHandlers['result']?.({ results: [{ transcript: 'final words' }] }); });
+      expect(result.current.transcript).toBe('final words');
+      actSync(() => { eventHandlers['end']?.({}); });
+      expect(result.current.isRecognizing).toBe(false);
+    });
+  });
+
   // ---- #4807: voiceInputMode wiring ----
 
   describe('voiceInputMode: continuous', () => {
