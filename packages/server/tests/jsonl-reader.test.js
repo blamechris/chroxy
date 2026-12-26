@@ -982,10 +982,10 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
         ['no attributes', '<pasted_content>body</pasted_content>', 'body'],
         ['multiple pastes only', '<pasted_content id="1">one</pasted_content>\n<pasted_content id="2">two</pasted_content>', 'one two'],
         ['nested pastes', '<pasted_content id="1">outer <pasted_content id="2">inner</pasted_content> tail</pasted_content>', 'outer inner tail'],
-        ['an opener with no close is plain text', '<pasted_content id="1">never closed', '<pasted_content id="1">never closed'],
-        ['prose mention in backticks keeps the title (review example)', 'why does `<pasted_content>` appear in my title?', 'why does `<pasted_content>` appear in my title?'],
-        ['prose mention keeps the words after it (review example)', 'explain <pasted_content> tag', 'explain <pasted_content> tag'],
-        ['a stray closing tag is left alone', 'Hello</pasted_content> there', 'Hello</pasted_content> there'],
+        ['an opener with no close loses only its token', '<pasted_content id="1">never closed', 'never closed'],
+        ['prose mention in backticks keeps the surrounding words (review example)', 'why does `<pasted_content>` appear in my title?', 'why does ` ` appear in my title?'],
+        ['prose mention keeps the words after it (review example)', 'explain <pasted_content> tag', 'explain tag'],
+        ['a stray closing tag loses only its token', 'Hello</pasted_content> there', 'Hello there'],
         ['an unclosed opener beside a closed pair: its token is cut, the pair unwraps', '<pasted_content id="1">a <pasted_content id="2">inner</pasted_content>', 'a inner'],
         ['a close tag inside pasted text ends that paste', '<pasted_content id="1">one</pasted_content> then </pasted_content> more', 'then more one'],
         ['mixed-case tag is left untouched', '<Pasted_Content id="1">hi</Pasted_Content>', '<Pasted_Content id="1">hi</Pasted_Content>'],
@@ -1012,11 +1012,66 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
         ['an injected block after the skills section is stripped first', SKILLS + '\n\n<system-reminder>x</system-reminder>', null],
         ['a user heading that merely starts similarly is kept', '# User skills matrix for my team', '# User skills matrix for my team'],
         ['an ordinary user heading is kept', '# My plan\nstep one', '# My plan\nstep one'],
-        ['a skills heading mid-text is kept', 'see\n# User skills\nThe following', 'see\n# User skills\nThe following'],
+        ['a skills heading mid-text is removed, keeping the prefix', 'see\n# User skills\nThe following', 'see'],
       ]
       for (const [name, content, expected] of cases) {
         it(name, () => assert.equal(promptPreview(user(content)), expected))
       }
+
+      describe('remaining listing and paste shapes (#9962)', () => {
+        const leads = [
+          ['block quote', '> Apply this skill carefully.'],
+          ['code fence', '```sh\n\necho skill\n\n```'],
+          ['tilde code fence', '~~~text\n\nskill example\n\n~~~'],
+          ['table row', '| Skill | Purpose |\n| --- | --- |\n| one | example |'],
+          ['horizontal rule', '---'],
+          ['HTML comment', '<!--\n\nSkill implementation notes\n\n-->'],
+          ['backtick lead', '`skill-name` describes the workflow.'],
+          ['link lead', '[Skill guide](./guide.md) describes the workflow.'],
+        ]
+        for (const [name, body] of leads) {
+          it(`keeps a ${name} after a blank line inside the listing`, () => {
+            const listing = `${SKILLS}\n\n${body}`
+            assert.equal(promptPreview(user(listing)), null)
+            assert.equal(promptPreview(user(`${listing}\n\nPlease fix my login bug`)), 'Please fix my login bug')
+          })
+        }
+
+        it('pins the ambiguous plain paragraph: it has the same shape as typed words', () => {
+          // Without a boundary from the producer, skipping this paragraph would
+          // also skip the person's sentence in the existing mixed-turn cases.
+          assert.equal(promptPreview(user(`${SKILLS}\n\nApply this skill carefully.`)), 'Apply this skill carefully.')
+        })
+
+        for (const [name, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+          it(`finds a listing after typed words with ${name} line endings`, () => {
+            const text = `Please review the parser\n\n${SKILLS}`.replace(/\n/g, ending)
+            assert.equal(promptPreview(user(text)), 'Please review the parser')
+          })
+          it(`skips a leading listing with ${name} line endings`, () => {
+            assert.equal(promptPreview(user(SKILLS.replace(/\n/g, ending))), null)
+            const text = `${SKILLS}\n\nPlease fix my login bug`.replace(/\n/g, ending)
+            assert.equal(promptPreview(user(text)), 'Please fix my login bug')
+          })
+        }
+
+        it('removes a later listing while keeping typed text on both sides', () => {
+          assert.equal(promptPreview(user(`Please review the parser\n\n${SKILLS}\n\nFocus on error handling`)),
+            'Please review the parser\n\nFocus on error handling')
+        })
+
+        it('keeps a mid-turn heading without the machine-written preamble', () => {
+          const text = 'Review this:\n# User skills\nMy own proposal'
+          assert.equal(promptPreview(user(text)), text)
+        })
+
+        for (const token of ['<pasted_content>', '<pasted_content id="1">', '</pasted_content>']) {
+          it(`removes a stray ${token} without a closed pair`, () => {
+            assert.equal(promptPreview(user(token)), null)
+            assert.equal(promptPreview(user(`Please review ${token} the parser`)), 'Please review the parser')
+          })
+        }
+      })
 
       it('a stray closing tag next to a real pair never reaches the title', () => {
         const out = promptPreview(user('<pasted_content>a</pasted_content></pasted_content>b'))
@@ -1110,6 +1165,33 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           assert.ok(large / Math.max(small, 1) < 24, `${shape(1).slice(0, 20)}: 8KB ${small}ms vs 64KB ${large}ms`)
         }
       })
+
+      for (const [name, input] of [
+        ['missing >', '<system-reminder '.repeat(3800)],
+        ['missing closing tag', '<system-reminder>'.repeat(3800)],
+        // Keep the final > inside the 64 KB cap, so this exercises both caches.
+        ['shared >', '<system-reminder '.repeat(3800) + '>'],
+      ]) {
+        it(`bounds searched characters for repeated reminders with ${name} (#9962)`, () => {
+          const original = String.prototype.indexOf
+          let searched = 0
+          let output
+          try {
+            String.prototype.indexOf = function (needle, from = 0) {
+              const result = original.call(this, needle, from)
+              searched += (result < 0 ? this.length : result + needle.length) - from
+              return result
+            }
+            output = stripInjectedBlocks(input)
+          } finally {
+            String.prototype.indexOf = original
+          }
+          assert.ok(output === input.slice(0, 64 * 1024).trim(), 'unclosed input is preserved up to the scan cap')
+          // Count search spans rather than milliseconds: even the formerly thin
+          // timing case must fail if each opener rescans the remaining suffix.
+          assert.ok(searched <= input.length * 4, `searched ${searched} characters for ${input.length} input characters`)
+        })
+      }
     })
   })
 })
