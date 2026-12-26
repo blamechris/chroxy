@@ -135,8 +135,12 @@ export function useSpeechRecognition(
   // Track whether the component is still mounted
   const mountedRef = useRef(true);
 
-  // Track whether a stop was requested during async permission flow
-  const stopRequestedRef = useRef(false);
+  // Identity of the newest start/cancel. Every `startListening` call captures
+  // its own token and every await continuation re-checks it, so a stop or a
+  // newer start invalidates all older pending starts. A shared boolean flag
+  // cannot do this: a later start resets it and would re-authorise a start
+  // that was already cancelled (#9950).
+  const startGenerationRef = useRef(0);
 
   // Track whether a recogniser session is currently in-flight. Mirrors
   // `isRecognizing` state but stays synchronous so the `startListening`
@@ -261,6 +265,7 @@ export function useSpeechRecognition(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      startGenerationRef.current += 1;
       userStoppedRef.current = true;
       inFlightRef.current = false;
       SpeechModule?.abort();
@@ -272,7 +277,9 @@ export function useSpeechRecognition(
 
     setError(null);
     setTranscript('');
-    stopRequestedRef.current = false;
+    // This call's identity; supersedes every older pending start.
+    const generation = ++startGenerationRef.current;
+    const isCurrent = () => mountedRef.current && startGenerationRef.current === generation;
 
     // #4826 / #4789 parity: tear down any prior in-flight recogniser BEFORE
     // resetting the fresh-session bookkeeping. A double-tap on the mic (or
@@ -300,8 +307,8 @@ export function useSpeechRecognition(
 
     const { granted } = await SpeechModule.requestPermissionsAsync();
 
-    // If component unmounted or stop requested while awaiting permission, bail out
-    if (!mountedRef.current || stopRequestedRef.current) return;
+    // Unmounted, stopped or superseded while awaiting permission: bail out
+    if (!isCurrent()) return;
 
     if (!granted) {
       Alert.alert(
@@ -313,8 +320,8 @@ export function useSpeechRecognition(
 
     const lang = await getSpeechLang();
 
-    // If component unmounted or stop requested while awaiting language, bail out
-    if (!mountedRef.current || stopRequestedRef.current) return;
+    // Unmounted, stopped or superseded while awaiting language: bail out
+    if (!isCurrent()) return;
 
     lastLangRef.current = lang;
     SpeechModule.start(buildStartOptions(lang));
@@ -323,7 +330,8 @@ export function useSpeechRecognition(
   }, []);
 
   const stopListening = useCallback(() => {
-    stopRequestedRef.current = true;
+    // Invalidate every start still awaiting permission or language.
+    startGenerationRef.current += 1;
     // Mark the stop as user-initiated BEFORE invoking engine stop so the
     // silence-restart path in `end` sees the flag and exits cleanly rather
     // than re-arming a session the user just cancelled.

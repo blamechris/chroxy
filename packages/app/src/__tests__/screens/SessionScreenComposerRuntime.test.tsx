@@ -29,6 +29,7 @@ import ts from 'typescript';
 import { Alert } from 'react-native';
 import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
 const SpeechModule = require('expo-speech-recognition').ExpoSpeechRecognitionModule;
+jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(() => Promise.resolve(null)), setItemAsync: jest.fn(() => Promise.resolve()), deleteItemAsync: jest.fn(() => Promise.resolve()) }));
 const launchWebTask = jest.fn();
 // Focused native caller render: real InputBar, dictation hook, Zustand subscriptions
 // and acknowledgement reducer. Only unrelated SessionScreen UI/network dependencies
@@ -494,6 +495,52 @@ describe('per-session composer drafts (#9950)', () => {
         await act(async () => { grant({ granted: true }); await Promise.resolve(); await Promise.resolve(); });
         expect(SpeechModule.start).not.toHaveBeenCalled();
         act(() => t.unmount());
+    });
+    describe('a start cancelled by a session switch stays cancelled after the next session starts (#9950)', () => {
+        const mountReal = () => {
+            speechHook = () => useSpeechRecognition();
+            subscribers.clear(); sent = [];
+            deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } };
+            let t: any;
+            act(() => { ackStore.setState(deliveryState); t = renderer.create(<Host />); });
+            both();
+            SpeechModule.requestPermissionsAsync.mockReset();
+            SpeechModule.start.mockClear();
+            SpeechModule.abort.mockClear();
+            return t;
+        };
+        it('deferred permission: A cancelled, B started, A resolves -> one native start', async () => {
+            const t = mountReal();
+            let grantA: (v: any) => void = () => { };
+            SpeechModule.requestPermissionsAsync
+                .mockReturnValueOnce(new Promise(r => { grantA = r; }))
+                .mockResolvedValueOnce({ granted: true });
+            await act(async () => { api.handleMicPress(); });
+            switchTo('s2');
+            await act(async () => { api.handleMicPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+            expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+            await act(async () => { grantA({ granted: true }); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+            expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+            expect(SpeechModule.abort).not.toHaveBeenCalled();
+            act(() => t.unmount());
+        });
+        it('deferred language: A cancelled, B started, A resolves -> one native start', async () => {
+            const SecureStore = require('expo-secure-store');
+            const t = mountReal();
+            let langA: (v: any) => void = () => { };
+            SpeechModule.requestPermissionsAsync.mockResolvedValue({ granted: true });
+            SecureStore.getItemAsync
+                .mockImplementationOnce(() => new Promise(r => { langA = r; }))
+                .mockImplementationOnce(() => Promise.resolve('fr-FR'));
+            await act(async () => { api.handleMicPress(); await Promise.resolve(); await Promise.resolve(); });
+            switchTo('s2');
+            await act(async () => { api.handleMicPress(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+            expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+            await act(async () => { langA('de-DE'); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+            expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+            expect(SpeechModule.start.mock.calls[0][0].lang).toBe('fr-FR');
+            act(() => t.unmount());
+        });
     });
     it('a picker result for a stash already at the limit alerts instead of dropping silently', async () => {
         const t = mount();

@@ -283,6 +283,112 @@ describe('useSpeechRecognition', () => {
     expect(MockModule.start).not.toHaveBeenCalled();
   });
 
+  // ---- #9950: a cancelled start must stay cancelled once a later start runs ----
+
+  describe('cancelled start identity (#9950)', () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+
+    it('a cancelled start awaiting language never starts once a later start has run', async () => {
+      const SecureStore = jest.requireMock('expo-secure-store');
+      const lateLang = deferred<string | null>();
+      SecureStore.getItemAsync.mockImplementationOnce(() => lateLang.promise);
+      SecureStore.getItemAsync.mockImplementationOnce(() => Promise.resolve('fr-FR'));
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      await actAsync(async () => { await flush(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(MockModule.start.mock.calls[0][0].lang).toBe('fr-FR');
+
+      await actAsync(async () => { lateLang.resolve('de-DE'); await first; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(MockModule.abort).not.toHaveBeenCalled();
+      expect(result.current.isRecognizing).toBe(true);
+    });
+
+    it('a cancelled start awaiting permission never starts once a later start has run', async () => {
+      const latePermission = deferred<{ granted: boolean }>();
+      MockModule.requestPermissionsAsync
+        .mockReturnValueOnce(latePermission.promise)
+        .mockResolvedValueOnce({ granted: true });
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+
+      await actAsync(async () => { latePermission.resolve({ granted: true }); await first; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(result.current.isRecognizing).toBe(true);
+    });
+
+    it('a cancelled start whose permission is denied late shows no alert', async () => {
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      const latePermission = deferred<{ granted: boolean }>();
+      MockModule.requestPermissionsAsync
+        .mockReturnValueOnce(latePermission.promise)
+        .mockResolvedValueOnce({ granted: true });
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      await actAsync(async () => { latePermission.resolve({ granted: false }); await first; });
+      expect(alert).not.toHaveBeenCalled();
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+      alert.mockRestore();
+    });
+
+    it('cancel then restart of the same session starts once and the cancelled start stays cancelled', async () => {
+      const SecureStore = jest.requireMock('expo-secure-store');
+      const lateLang = deferred<string | null>();
+      SecureStore.getItemAsync.mockImplementationOnce(() => lateLang.promise);
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      await actAsync(async () => { await flush(); });
+      actSync(() => { result.current.stopListening(); });
+      await actAsync(async () => { lateLang.resolve('de-DE'); await first; });
+      expect(MockModule.start).not.toHaveBeenCalled();
+
+      await actAsync(async () => { await result.current.startListening(); });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+    });
+
+    it('an ordinary stop of an active recognition still stops it', async () => {
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      await actAsync(async () => { await result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      expect(MockModule.stop).toHaveBeenCalledTimes(1);
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+    });
+
+    it('a second start superseding a pending one yields exactly one native start', async () => {
+      const latePermission = deferred<{ granted: boolean }>();
+      MockModule.requestPermissionsAsync
+        .mockReturnValueOnce(latePermission.promise)
+        .mockResolvedValueOnce({ granted: true });
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      let first!: Promise<void>;
+      actSync(() => { first = result.current.startListening(); });
+      await actAsync(async () => { await result.current.startListening(); });
+      await actAsync(async () => { latePermission.resolve({ granted: true }); await first; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+    });
+  });
+
   // ---- #4807: voiceInputMode wiring ----
 
   describe('voiceInputMode: continuous', () => {
