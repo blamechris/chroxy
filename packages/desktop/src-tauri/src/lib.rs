@@ -1961,15 +1961,17 @@ pub fn run() {
             // Closing the main window stops the server and quits the app;
             // auxiliary windows (the QR popup) just close (#9942).
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if !close_request_quits_app(window.label()) {
-                    return;
-                }
                 let app = window.app_handle();
-                if let Some(mgr) = app.try_state::<Mutex<ServerManager>>() {
-                    let mut mgr = lock_or_recover(&mgr);
-                    mgr.stop();
-                }
-                app.exit(0);
+                handle_close_request(
+                    window.label(),
+                    || {
+                        if let Some(mgr) = app.try_state::<Mutex<ServerManager>>() {
+                            let mut mgr = lock_or_recover(&mgr);
+                            mgr.stop();
+                        }
+                    },
+                    || app.exit(0),
+                );
             }
         })
         .build(tauri::generate_context!())
@@ -2001,7 +2003,16 @@ pub fn run() {
 /// and quits the app. Only the main window does; auxiliary windows such as the
 /// QR popup close on their own without touching the daemon (#9942).
 fn close_request_quits_app(label: &str) -> bool {
-    label == "main"
+    label == window::MAIN_LABEL
+}
+
+/// The close-request policy: only a quitting window runs `stop` then `exit`;
+/// any other window runs neither and simply closes (#9942).
+fn handle_close_request(label: &str, stop: impl FnOnce(), exit: impl FnOnce()) {
+    if close_request_quits_app(label) {
+        stop();
+        exit();
+    }
 }
 
 /// Register the opt-in global summon shortcut, returning any registration
@@ -3144,11 +3155,11 @@ fn handle_console(app: &tauri::AppHandle) {
     window::emit_navigate_console(app);
 }
 
-/// Build `(svg, connection_url)` for the daemon the tray is acting on. An
+/// The URL the QR should encode for the daemon the tray is acting on. An
 /// externally managed daemon is asked directly (`GET /connect`) rather than
 /// assumed to share this app's on-disk state. Blocking (keychain, HTTP): never
-/// call it from the main thread.
-fn qr_for_reachable_daemon(app: &tauri::AppHandle) -> Result<(String, String), String> {
+/// call it from the main thread. The URL is a credential: never log it.
+fn qr_url_for_reachable_daemon(app: &tauri::AppHandle) -> Result<String, String> {
     // Verify a server is reachable (menu state can become stale on crash/restart)
     let (port, external) =
         reachable_target(app).ok_or_else(|| "Server is not running".to_string())?;
@@ -3163,11 +3174,98 @@ fn qr_for_reachable_daemon(app: &tauri::AppHandle) -> Result<(String, String), S
         // as this app's daemon.
         &|p| observe_port(app, PortState::Foreign(p)),
     )?;
-    // The daemon's own pairing URL when it supplied one; read fresh on every
-    // open (the popup is never cached), since pairing ids expire and refresh.
-    let url = info.url();
+    Ok(info.url())
+}
+
+/// `(svg, connection_url)` for the dashboard's QR command.
+fn qr_for_reachable_daemon(app: &tauri::AppHandle) -> Result<(String, String), String> {
+    let url = qr_url_for_reachable_daemon(app)?;
     let svg = qrcode::generate_qr_svg(&url)?;
     Ok((svg, url))
+}
+
+/// The `data:` URL of the popup page that shows `url`'s QR.
+fn qr_popup_webview_url(url: &str) -> Result<tauri::Url, String> {
+    let svg = qrcode::generate_qr_svg(url)?;
+    let html = qrcode::build_qr_popup_html(&svg, url);
+    // A data URI avoids document.write() (CSP-safe)
+    let data_uri = format!("data:text/html;charset=utf-8,{}", window::percent_encode_html(&html));
+    data_uri
+        .parse::<tauri::Url>()
+        .map_err(|e| format!("Failed to encode popup HTML: {}", e))
+}
+
+/// How often an open QR popup re-reads the daemon's pairing URL. The daemon's
+/// pairing id lives 60 s and rotates after a pairing, so this stays well under.
+const QR_POPUP_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a refresh tick does with the popup.
+#[derive(Debug, PartialEq, Eq)]
+enum QrRefresh {
+    /// The window is gone: the refresher exits.
+    Stop,
+    /// Nothing to change (same URL, or the daemon could not be read this tick).
+    Keep,
+    /// Re-render the popup with this fresh URL.
+    Render(String),
+}
+
+/// One refresh decision. `fetch` is not called once the window is gone. A failed
+/// fetch keeps the popup as it is and tries again next tick. The URL is a
+/// credential and appears in no message.
+fn qr_refresh_step(
+    window_exists: bool,
+    shown: &str,
+    fetch: impl FnOnce() -> Result<String, String>,
+) -> QrRefresh {
+    if !window_exists {
+        return QrRefresh::Stop;
+    }
+    match fetch() {
+        Ok(fresh) if fresh != shown => QrRefresh::Render(fresh),
+        _ => QrRefresh::Keep,
+    }
+}
+
+/// At most one refresher thread, however often the popup is opened.
+static QR_REFRESHER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct RefresherSlot;
+impl RefresherSlot {
+    fn claim() -> Option<Self> {
+        QR_REFRESHER_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| RefresherSlot)
+    }
+}
+impl Drop for RefresherSlot {
+    fn drop(&mut self) {
+        QR_REFRESHER_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_qr_refresher(app: &tauri::AppHandle, mut shown: String) {
+    let Some(slot) = RefresherSlot::claim() else { return };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _slot = slot;
+        loop {
+            std::thread::sleep(QR_POPUP_REFRESH_INTERVAL);
+            let win = app.get_webview_window("qr_popup");
+            match qr_refresh_step(win.is_some(), &shown, || qr_url_for_reachable_daemon(&app)) {
+                QrRefresh::Stop => return,
+                QrRefresh::Keep => {}
+                QrRefresh::Render(fresh) => {
+                    if let (Some(win), Ok(u)) = (win, qr_popup_webview_url(&fresh)) {
+                        if win.navigate(u).is_ok() {
+                            shown = fresh;
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn handle_show_qr(app: &tauri::AppHandle) {
@@ -3183,37 +3281,33 @@ fn handle_show_qr(app: &tauri::AppHandle) {
 }
 
 fn show_qr_popup(app: &tauri::AppHandle) {
-    // If popup already exists, focus it (checked here, on the worker, so two quick
-    // clicks cannot both get past it and race to create the same window label).
-    if let Some(win) = app.get_webview_window("qr_popup") {
-        let _ = win.set_focus();
-        return;
-    }
-    let (svg, url) = match qr_for_reachable_daemon(app) {
+    // Fetched fresh on every "Show QR", also when the popup is already open: the
+    // pairing id it shows may have expired or been used (#9941).
+    let url = match qr_url_for_reachable_daemon(app) {
         Ok(v) => v,
         Err(e) => {
             send_notification(app, "QR Code Error", &e);
             return;
         }
     };
-    let html = qrcode::build_qr_popup_html(&svg, &url);
-
-    // Build a data URI to avoid document.write() (CSP-safe)
-    let encoded_html = window::percent_encode_html(&html);
-    let data_uri = format!("data:text/html;charset=utf-8,{}", encoded_html);
-    let webview_url = match data_uri.parse::<tauri::Url>() {
-        Ok(parsed) => tauri::WebviewUrl::External(parsed),
+    let webview_url = match qr_popup_webview_url(&url) {
+        Ok(u) => u,
         Err(e) => {
-            send_notification(
-                app,
-                "QR Code Error",
-                &format!("Failed to encode popup HTML: {}", e),
-            );
+            send_notification(app, "QR Code Error", &e);
             return;
         }
     };
 
-    if let Err(e) = tauri::WebviewWindowBuilder::new(app, "qr_popup", webview_url)
+    // Checked here, on the worker, so two quick clicks cannot both get past it
+    // and race to create the same window label.
+    if let Some(win) = app.get_webview_window("qr_popup") {
+        let _ = win.navigate(webview_url);
+        let _ = win.set_focus();
+        spawn_qr_refresher(app, url);
+        return;
+    }
+
+    if let Err(e) = tauri::WebviewWindowBuilder::new(app, "qr_popup", tauri::WebviewUrl::External(webview_url))
         .title("Chroxy — QR Code")
         .inner_size(320.0, 400.0)
         .resizable(false)
@@ -3226,7 +3320,9 @@ fn show_qr_popup(app: &tauri::AppHandle) {
             "QR Code Error",
             &format!("Failed to open popup: {}", e),
         );
+        return;
     }
+    spawn_qr_refresher(app, url);
 }
 
 fn handle_toggle_login(app: &tauri::AppHandle) {
@@ -3695,14 +3791,72 @@ fn install_notification_click_sink(app: &tauri::AppHandle) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::*;
+
     #[test]
     fn only_the_main_window_close_quits_the_app() {
-        assert!(close_request_quits_app("main"));
+        assert!(close_request_quits_app(window::MAIN_LABEL));
         assert!(!close_request_quits_app("qr_popup"));
         assert!(!close_request_quits_app(""));
     }
 
-    use super::*;
+    #[test]
+    fn closing_the_qr_popup_neither_stops_nor_exits_but_main_does_both() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        handle_close_request("qr_popup", || calls.borrow_mut().push("stop"), || calls.borrow_mut().push("exit"));
+        assert!(calls.borrow().is_empty());
+        handle_close_request(window::MAIN_LABEL, || calls.borrow_mut().push("stop"), || calls.borrow_mut().push("exit"));
+        assert_eq!(*calls.borrow(), vec!["stop", "exit"]);
+    }
+
+    #[test]
+    fn a_rotated_or_expired_pairing_id_re_renders_with_the_new_url() {
+        let r = qr_refresh_step(true, "chroxy://h?pair=OLD", || Ok("chroxy://h?pair=NEW".into()));
+        assert_eq!(r, QrRefresh::Render("chroxy://h?pair=NEW".into()));
+    }
+
+    #[test]
+    fn an_unchanged_url_or_a_failed_fetch_leaves_the_popup_alone() {
+        assert_eq!(qr_refresh_step(true, "u", || Ok("u".into())), QrRefresh::Keep);
+        assert_eq!(qr_refresh_step(true, "u", || Err("daemon did not answer /connect".into())), QrRefresh::Keep);
+    }
+
+    #[test]
+    fn the_refresher_stops_without_fetching_once_the_window_is_gone() {
+        let fetched = std::cell::Cell::new(false);
+        let r = qr_refresh_step(false, "u", || {
+            fetched.set(true);
+            Ok("v".into())
+        });
+        assert_eq!(r, QrRefresh::Stop);
+        assert!(!fetched.get());
+    }
+
+    #[test]
+    fn reopening_with_a_stale_popup_uses_the_freshly_fetched_url() {
+        // "Show QR" on an open popup shows what the daemon now says, not the old page.
+        let r = qr_refresh_step(true, "chroxy://h?pair=USED&idk=K", || Ok("chroxy://h?pair=FRESH&idk=K".into()));
+        assert_eq!(r, QrRefresh::Render("chroxy://h?pair=FRESH&idk=K".into()));
+    }
+
+    #[test]
+    fn only_one_refresher_can_run_and_the_slot_frees_on_exit() {
+        let first = RefresherSlot::claim().expect("first claim");
+        assert!(RefresherSlot::claim().is_none(), "no duplicate refresher");
+        drop(first);
+        assert!(RefresherSlot::claim().is_some());
+    }
+
+    #[test]
+    fn the_refresh_interval_is_well_under_the_pairing_ttl() {
+        assert!(QR_POPUP_REFRESH_INTERVAL <= std::time::Duration::from_secs(15));
+    }
+
+    #[test]
+    fn the_popup_url_is_a_data_url_carrying_the_pairing_url() {
+        let u = qr_popup_webview_url("chroxy://h?pair=P&idk=K").unwrap();
+        assert_eq!(u.scheme(), "data");
+    }
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
