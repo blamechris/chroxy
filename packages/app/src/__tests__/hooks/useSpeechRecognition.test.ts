@@ -389,6 +389,87 @@ describe('useSpeechRecognition', () => {
     });
   });
 
+  // ---- #9950: late native events of a replaced attempt must not reach the next one ----
+
+  describe('late native events of a replaced attempt (#9950)', () => {
+    const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+    const lateEvents = () => {
+      actSync(() => { eventHandlers['result']?.({ results: [{ transcript: 'A late words' }] }); });
+      actSync(() => { eventHandlers['error']?.({ error: 'aborted', message: 'aborted' }); });
+    };
+
+    for (const mode of ['auto-pause', 'continuous'] as const) {
+      for (const how of ['restart', 'stop-then-start'] as const) {
+        it(`${mode}/${how}: A's late result, aborted error and end never touch B`, async () => {
+          const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+          await actAsync(async () => { await result.current.startListening(); });
+          expect(MockModule.start).toHaveBeenCalledTimes(1);
+
+          if (how === 'stop-then-start') actSync(() => { result.current.stopListening(); });
+          let second!: Promise<void>;
+          actSync(() => { second = result.current.startListening(); });
+          await actAsync(async () => { await flush(); });
+          // B is waiting for A's native end; A's events must be inert.
+          expect(MockModule.start).toHaveBeenCalledTimes(1);
+          lateEvents();
+          expect(result.current.transcript).toBe('');
+          expect(result.current.error).toBeNull();
+          expect(result.current.isRecognizing).toBe(true);
+
+          // A's `end` is the drain signal only.
+          actSync(() => { eventHandlers['end']?.({}); });
+          await actAsync(async () => { await second; });
+          expect(MockModule.start).toHaveBeenCalledTimes(2);
+          expect(result.current.isRecognizing).toBe(true);
+          expect(result.current.transcript).toBe('');
+
+          // Events after B's start() belong to B.
+          actSync(() => { eventHandlers['result']?.({ results: [{ transcript: 'B words' }] }); });
+          expect(result.current.transcript).toBe('B words');
+          expect(MockModule.start).toHaveBeenCalledTimes(2);
+        });
+      }
+    }
+
+    it('a drain that never sees end falls back after a bounded wait and still starts once', async () => {
+      jest.useFakeTimers();
+      try {
+        const { result } = renderHookSimple(() => useSpeechRecognition());
+        await actAsync(async () => { await result.current.startListening(); });
+        let second!: Promise<void>;
+        actSync(() => { second = result.current.startListening(); });
+        await actAsync(async () => { await flush(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        await actAsync(async () => { jest.advanceTimersByTime(2000); await second; });
+        expect(MockModule.start).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('a start superseded while draining never starts', async () => {
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      await actAsync(async () => { await result.current.startListening(); });
+      let second!: Promise<void>;
+      actSync(() => { second = result.current.startListening(); });
+      await actAsync(async () => { await flush(); });
+      actSync(() => { result.current.stopListening(); });
+      actSync(() => { eventHandlers['end']?.({}); });
+      await actAsync(async () => { await second; });
+      expect(MockModule.start).toHaveBeenCalledTimes(1);
+    });
+
+    it('an ordinary stop still delivers the final result and end', async () => {
+      const { result } = renderHookSimple(() => useSpeechRecognition());
+      await actAsync(async () => { await result.current.startListening(); });
+      actSync(() => { result.current.stopListening(); });
+      actSync(() => { eventHandlers['result']?.({ results: [{ transcript: 'final words' }] }); });
+      expect(result.current.transcript).toBe('final words');
+      actSync(() => { eventHandlers['end']?.({}); });
+      expect(result.current.isRecognizing).toBe(false);
+    });
+  });
+
   // ---- #4807: voiceInputMode wiring ----
 
   describe('voiceInputMode: continuous', () => {

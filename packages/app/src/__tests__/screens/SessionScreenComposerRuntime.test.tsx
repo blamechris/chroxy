@@ -542,6 +542,40 @@ describe('per-session composer drafts (#9950)', () => {
             act(() => t.unmount());
         });
     });
+    describe('late native events of the previous session never reach the next one (#9950)', () => {
+        const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+        it('A final result and end after B pressed its mic do not write into B or restart the mic', async () => {
+            const handlers: Record<string, (e: any) => void> = {};
+            const events = require('expo-speech-recognition').useSpeechRecognitionEvent as jest.Mock;
+            events.mockImplementation((name: string, fn: (e: any) => void) => { handlers[name] = fn; });
+            speechHook = () => useSpeechRecognition();
+            subscribers.clear(); sent = [];
+            deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } };
+            let t: any;
+            act(() => { ackStore.setState(deliveryState); t = renderer.create(<Host />); });
+            both();
+            SpeechModule.requestPermissionsAsync.mockReset();
+            SpeechModule.requestPermissionsAsync.mockResolvedValue({ granted: true });
+            SpeechModule.start.mockClear();
+            SpeechModule.abort.mockClear();
+            await act(async () => { api.handleMicPress(); await flush(); });
+            expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+            switchTo('s2');
+            // The engine reports the stop as an aborted error before its end.
+            act(() => handlers.error({ error: 'aborted', message: 'aborted' }));
+            await act(async () => { api.handleMicPress(); await flush(); });
+            // B waits for A's native end before it starts.
+            expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+            act(() => handlers.result({ results: [{ transcript: 'A late words' }] }));
+            expect(shown()).toBe('');
+            await act(async () => { handlers.end({}); await flush(); });
+            expect(SpeechModule.start).toHaveBeenCalledTimes(2);
+            act(() => handlers.result({ results: [{ transcript: 'B words' }] }));
+            expect(shown()).toBe('B words');
+            act(() => handlers.end({}));
+            act(() => t.unmount());
+        });
+    });
     it('a picker result for a stash already at the limit alerts instead of dropping silently', async () => {
         const t = mount();
         both();
