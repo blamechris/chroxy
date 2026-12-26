@@ -1257,7 +1257,7 @@ export const DEFAULT_MAX_PAYLOAD_BYTES = 10 * 1024 * 1024
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000
 const NUMERIC_RANGE_CHECKS = [
   { key: 'port', min: 1, max: 65535, belowMessage: '(must be 1-65535)', aboveMessage: '(must be 1-65535)' },
-  { key: 'maxSessions', min: 1, belowMessage: '(must be >= 1)' },
+  { key: 'maxSessions', min: 1, allowZero: true, belowMessage: '(must be >= 1, or 0 for no limit)' },
   { key: 'maxPayload', min: 1024, max: 100 * 1024 * 1024, belowMessage: '(minimum 1KB / 1024 bytes)', aboveMessage: '(maximum 100MB)' },
   { key: 'resultTimeoutMs', min: 30_000, max: TWENTY_FOUR_HOURS_MS, finiteOnly: true, belowMessage: '(minimum 30000 / 30s)', aboveMessage: '(maximum 86400000 / 24h)' },
   { key: 'streamStallTimeoutMs', min: 5_000, max: TWENTY_FOUR_HOURS_MS, allowZero: true, finiteOnly: true, belowMessage: '(minimum 5000 / 5s; set 0 to disable)', aboveMessage: '(maximum 86400000 / 24h)' },

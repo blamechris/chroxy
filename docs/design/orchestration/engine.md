@@ -110,7 +110,7 @@ createRunStore({ filePath }) -> {
     "fixup":      { "provider": null }                            // optional; falls back to worker
   },
   "maxParallelWorkers": 2,
-  "reserveSessions": 1,            // headroom under sessionManager.maxSessions kept free for the user
+  "reserveSessions": 1,            // headroom under sessionManager.maxSessions (when one is set) kept free for the user
   "maxCommitteeIterations": 4,     // total revise+redelegate actions per subtask before forced user escalation
   "maxParseRetries": 2,            // structured-output repair re-prompts per decision turn
   "turnTimeoutMs": 1800000,        // 30 min watchdog per driven turn
@@ -476,7 +476,7 @@ Every test constructing a `SessionManager` passes a temp `stateFilePath` (sandbo
 3. **User interference with owned sessions** (visible in dashboard; user can type into a worker). Mitigation: TurnDriver epoch guard drops alien results; v1 documents "don't drive orch sessions"; protocol slice should mark them in `session_list` metadata (flagged to that agent).
 4. **`acceptEdits` lets implement workers edit files outside the worktree** (Write/Edit are auto-approved by path-agnostic tool name). Mitigation v1: fail-closed gate can't intercept (no prompt fires); rely on worktree cwd + role prompt; flag as fast-follow: a path-scoped rule predicate in PermissionManager (`{tool:'Write', pathPrefix}`) — small, backwards-compatible extension.
 5. **Bash escalation latency** stalls workers up to the gate timeout. Mitigation: escalations broadcast immediately + push-notification path already exists (`PushNotificationHandler`); allowlists tuned per preset.
-6. **maxSessions default 5** is tight (architect + 2 workers + user Default ≈ full). Mitigation: `reserveSessions` + docs advising `maxSessions` bump; scheduler degrades to serial rather than failing.
+6. **maxSessions** has no default cap (superseded the old default of 5). When an operator sets a cap, `reserveSessions` keeps headroom and the scheduler degrades to serial rather than failing; with no cap there is always a slot.
 7. **Cost estimation gaps** (pricing overlay missing a model ⇒ `costUsd:null`). Mitigation: `estimated`/null rows surface in the token meter as "unpriced tokens"; budget enforcement then falls back to token-count cap? — v1: budget only counts priced+estimated USD and warns when unpriced tokens exceed 20% of run volume.
 8. **Restart resume fidelity** for non-claude providers (no `resumeSessionId` context). Mitigation: resume = redelegate for those roles (iteration-free); documented.
 9. **Two agents touching usage plumbing** (ledger slice fixing `_trackUsage`/codex cache keys vs my raw-event computation). Mitigation: I consume RAW `result` event data and do my own fold in the run ledger — no dependency on `_trackUsage` fixes; dedupe is by (sessionId, result-event) so the two ledgers can't double count each other.

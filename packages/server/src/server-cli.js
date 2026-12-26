@@ -1197,7 +1197,8 @@ export async function startCliServer(config) {
   // (#8967 — registered right after construction below, so a live Claude model
   // refresh keeps a row a running session is still on instead of dropping it.)
   const { sessionManager, startupSkillPolicy } = createDaemonSessionManager(config, {
-    maxSessions: config.maxSessions || 5,
+    // Omitted / 0 = no limit; a positive number is an opt-in cap.
+    maxSessions: config.maxSessions || null,
     port: PORT,
     apiToken: API_TOKEN,
     defaultCwd: config.cwd || (isWithinHome(process.cwd()) ? process.cwd() : homedir()),

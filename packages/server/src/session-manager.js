@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events'
+import { normalizeSessionLimit, formatSessionCount } from './session-limit.js'
 import { assertAuthorized } from './connection-authority.js'
 import { DeclaredStatusInputSchema, DeclaredStatusSchema, isExplicitNoDecision } from '@chroxy/protocol'
 import { extractDeclaredStatus } from './declared-status.js'
@@ -273,6 +274,8 @@ export class SessionError extends Error {
   }
 }
 
+export { normalizeSessionLimit, formatSessionCount }
+
 /**
  * Thrown when maximum session limit is reached.
  */
@@ -387,7 +390,7 @@ export { UnsupportedPermissionModeError }
  * @property {string}  [apiToken]                - API token for authentication
  *
  * Session defaults
- * @property {number}  [maxSessions=5]           - Maximum concurrent sessions
+ * @property {number|null} [maxSessions=null]    - Maximum concurrent sessions; omitted/null/0 = no limit
  * @property {string}  [defaultCwd]              - Default working directory (falls back to process.cwd())
  * @property {string}  [defaultModel]            - Default Claude model identifier
  * @property {string|function} [defaultPermissionMode='approve'] - Mode or host preference reader
@@ -666,7 +669,7 @@ export class SessionManager extends EventEmitter {
     apiToken,
 
     // Session defaults
-    maxSessions = 5,
+    maxSessions = null,
     defaultCwd,
     defaultModel,
     defaultPermissionMode,
@@ -968,7 +971,8 @@ export class SessionManager extends EventEmitter {
     this._environmentManager = environmentManager || null
 
     // Session defaults
-    this.maxSessions = maxSessions
+    // null = no limit (the default); a positive number is an opt-in cap.
+    this.maxSessions = normalizeSessionLimit(maxSessions)
     this._defaultCwd = defaultCwd || process.cwd()
     this._defaultModel = defaultModel || null
     this._defaultPermissionMode = defaultPermissionMode || 'approve'
@@ -1912,8 +1916,8 @@ export class SessionManager extends EventEmitter {
    * }} the validated create plan.
    */
   _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
-    if (this._sessions.size >= this.maxSessions) {
-      log.error(`Cannot create session: limit reached (${this._sessions.size}/${this.maxSessions})`)
+    if (this.maxSessions != null && this._sessions.size >= this.maxSessions) {
+      log.error(`Cannot create session: limit reached ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
       throw new SessionLimitError(this.maxSessions)
     }
 
@@ -2873,7 +2877,7 @@ export class SessionManager extends EventEmitter {
       throw err
     }
 
-    log.info(`Created session ${sessionId} "${sessionName}" (${this._sessions.size}/${this.maxSessions})`)
+    log.info(`Created session ${sessionId} "${sessionName}" ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
     this.emit('session_created', { sessionId, name: sessionName, cwd: resolvedCwd })
 
     // #5554 Phase 2: record the skills that ACTIVATED for this fresh session.
@@ -4018,7 +4022,7 @@ export class SessionManager extends EventEmitter {
     if (entry.worktreePath) {
       this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { force: !requireCleanWorktree })
     }
-    log.info(`Destroyed session ${sessionId} "${entry.name}" (${this._sessions.size}/${this.maxSessions})`)
+    log.info(`Destroyed session ${sessionId} "${entry.name}" ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
     // #5985 audit — close the user-shell trail opened at create. Exit code is
     // the shell's natural code if it ended before this teardown, else null (the
     // destroy() above SIGTERMs a live shell asynchronously). Read off the

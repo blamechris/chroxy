@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Chroxy no longer limits how many sessions can be open by default (it used to stop at 5). To keep a cap, set `maxSessions` in your config or `CHROXY_MAX_SESSIONS`; leave it unset or set it to `0` for no limit.
+
 ### Fixed
 
 - In a Gemini session, a tool call no longer shows above the "Thought" row that came before it after you switch to another session and back or reload. Each reasoning block now ends before the tool call or reply that follows it, and reasoning that resumes after a tool gets its own "Thought" row, so the rebuilt conversation lists the rows in the order they appeared live. Conversations recorded before this fix keep their old order (#9848).

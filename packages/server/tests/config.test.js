@@ -23,7 +23,7 @@ describe('isFatalConfigWarning (config fatal-vs-warn policy)', () => {
     // enum + unknown key). None must be classified fatal.
     const bad = validateConfig({
       port: 70000,                                   // out of range (Invalid value)
-      maxSessions: 0,                                // < 1 (Invalid value)
+      maxSessions: -1,                               // < 1 (Invalid value)
       totallyUnknownKey: true,                       // Unknown config key
       environments: { k8s: { imagePullPolicy: 'Sometimes', connectMode: 'telepathy' } }, // enum (Invalid value)
     })
