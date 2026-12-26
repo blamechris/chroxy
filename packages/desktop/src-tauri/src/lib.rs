@@ -3230,31 +3230,56 @@ fn qr_refresh_step(
 /// At most one refresher thread, however often the popup is opened.
 static QR_REFRESHER_RUNNING: AtomicBool = AtomicBool::new(false);
 
-struct RefresherSlot;
+fn refresher_try_claim(flag: &AtomicBool) -> bool {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// A refresher that has decided to stop gives up the slot, then re-checks for a
+/// popup: one opened in between lost its own claim to this worker, so this
+/// worker must take the slot back and carry on, or that popup is never
+/// refreshed. Returns true when it keeps running (slot re-owned).
+fn refresher_handoff(flag: &AtomicBool, window_exists: impl FnOnce() -> bool) -> bool {
+    flag.store(false, Ordering::Release);
+    window_exists() && refresher_try_claim(flag)
+}
+
+/// Ownership of the refresher slot; frees it on drop only while owned.
+struct RefresherSlot {
+    owned: bool,
+}
 impl RefresherSlot {
     fn claim() -> Option<Self> {
-        QR_REFRESHER_RUNNING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| RefresherSlot)
+        refresher_try_claim(&QR_REFRESHER_RUNNING).then_some(RefresherSlot { owned: true })
+    }
+    /// Stop, unless a popup appeared meanwhile. Returns whether to keep running.
+    fn handoff(&mut self, window_exists: impl FnOnce() -> bool) -> bool {
+        self.owned = refresher_handoff(&QR_REFRESHER_RUNNING, window_exists);
+        self.owned
     }
 }
 impl Drop for RefresherSlot {
     fn drop(&mut self) {
-        QR_REFRESHER_RUNNING.store(false, Ordering::Release);
+        if self.owned {
+            QR_REFRESHER_RUNNING.store(false, Ordering::Release);
+        }
     }
 }
 
 fn spawn_qr_refresher(app: &tauri::AppHandle, mut shown: String) {
-    let Some(slot) = RefresherSlot::claim() else { return };
+    let Some(mut slot) = RefresherSlot::claim() else { return };
     let app = app.clone();
     std::thread::spawn(move || {
-        let _slot = slot;
         loop {
             std::thread::sleep(QR_POPUP_REFRESH_INTERVAL);
             let win = app.get_webview_window("qr_popup");
             match qr_refresh_step(win.is_some(), &shown, || qr_url_for_reachable_daemon(&app)) {
-                QrRefresh::Stop => return,
+                QrRefresh::Stop => {
+                    if slot.handoff(|| app.get_webview_window("qr_popup").is_some()) {
+                        shown.clear(); // force a render of the new popup next tick
+                        continue;
+                    }
+                    return;
+                }
                 QrRefresh::Keep => {}
                 QrRefresh::Render(fresh) => {
                     if let (Some(win), Ok(u)) = (win, qr_popup_webview_url(&fresh)) {
@@ -3840,11 +3865,31 @@ mod tests {
     }
 
     #[test]
-    fn only_one_refresher_can_run_and_the_slot_frees_on_exit() {
-        let first = RefresherSlot::claim().expect("first claim");
-        assert!(RefresherSlot::claim().is_none(), "no duplicate refresher");
-        drop(first);
-        assert!(RefresherSlot::claim().is_some());
+    fn only_one_refresher_can_run() {
+        let flag = AtomicBool::new(false);
+        assert!(refresher_try_claim(&flag));
+        assert!(!refresher_try_claim(&flag), "no duplicate refresher");
+    }
+
+    #[test]
+    fn a_popup_reopened_while_the_old_refresher_exits_still_gets_one() {
+        let flag = AtomicBool::new(false);
+        assert!(refresher_try_claim(&flag)); // old worker owns the slot
+        // The worker saw no window and decided to stop; before it releases, the
+        // reopened popup's spawn tries to claim and loses.
+        assert!(!refresher_try_claim(&flag));
+        // The worker now hands off: a window exists, so it keeps running.
+        assert!(refresher_handoff(&flag, || true));
+        assert!(flag.load(Ordering::Acquire), "a refresher owns the slot for the new popup");
+    }
+
+    #[test]
+    fn the_refresher_exits_and_frees_the_slot_when_no_popup_exists() {
+        let flag = AtomicBool::new(false);
+        assert!(refresher_try_claim(&flag));
+        assert!(!refresher_handoff(&flag, || false));
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(refresher_try_claim(&flag), "a later popup can start its own");
     }
 
     #[test]
