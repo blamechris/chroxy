@@ -576,6 +576,33 @@ describe('per-session composer drafts (#9950)', () => {
             act(() => t.unmount());
         });
     });
+    it('switching away and back before A end arrives never leaves the mic stuck (#9950)', async () => {
+        const handlers: Record<string, (e: any) => void> = {};
+        const events = require('expo-speech-recognition').useSpeechRecognitionEvent as jest.Mock;
+        events.mockImplementation((name: string, fn: (e: any) => void) => { handlers[name] = fn; });
+        speechHook = () => useSpeechRecognition();
+        subscribers.clear(); sent = [];
+        deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } };
+        let t: any;
+        act(() => { ackStore.setState(deliveryState); t = renderer.create(<Host />); });
+        both();
+        SpeechModule.requestPermissionsAsync.mockReset();
+        SpeechModule.requestPermissionsAsync.mockResolvedValue({ granted: true });
+        SpeechModule.start.mockClear();
+        await act(async () => { api.handleMicPress(); for (let i = 0; i < 6; i++) await Promise.resolve(); });
+        expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+        switchTo('s2');
+        act(() => handlers.error({ error: 'aborted', message: 'aborted' }));
+        // B asks for the mic, then the user leaves B before A's end arrives.
+        await act(async () => { api.handleMicPress(); for (let i = 0; i < 6; i++) await Promise.resolve(); });
+        switchTo('s1');
+        await act(async () => { handlers.error({ error: 'aborted', message: 'aborted' }); handlers.end({}); for (let i = 0; i < 6; i++) await Promise.resolve(); });
+        expect(SpeechModule.start).toHaveBeenCalledTimes(1);
+        // The mic is idle: the next press starts rather than stopping.
+        await act(async () => { api.handleMicPress(); for (let i = 0; i < 6; i++) await Promise.resolve(); });
+        expect(SpeechModule.start).toHaveBeenCalledTimes(2);
+        act(() => t.unmount());
+    });
     it('a picker result for a stash already at the limit alerts instead of dropping silently', async () => {
         const t = mount();
         both();

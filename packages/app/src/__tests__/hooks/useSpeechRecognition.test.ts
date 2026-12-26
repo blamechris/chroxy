@@ -457,6 +457,94 @@ describe('useSpeechRecognition', () => {
       actSync(() => { eventHandlers['end']?.({}); });
       await actAsync(async () => { await second; });
       expect(MockModule.start).toHaveBeenCalledTimes(1);
+      expect(result.current.isRecognizing).toBe(false);
+    });
+
+    for (const mode of ['auto-pause', 'continuous'] as const) {
+      const deliverAEnd = () => {
+        actSync(() => { eventHandlers['error']?.({ error: 'aborted', message: 'aborted' }); });
+        actSync(() => { eventHandlers['end']?.({}); });
+      };
+      const expectIdleThenRestarts = async (result: any, startsSoFar: number) => {
+        expect(result.current.isRecognizing).toBe(false);
+        await actAsync(async () => { await result.current.startListening(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(startsSoFar + 1);
+        expect(result.current.isRecognizing).toBe(true);
+      };
+
+      it(`${mode}: cancelling B while it waits for A's end leaves the mic idle and restartable`, async () => {
+        const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+        await actAsync(async () => { await result.current.startListening(); });
+        let second!: Promise<void>;
+        actSync(() => { second = result.current.startListening(); });
+        await actAsync(async () => { await flush(); });
+        actSync(() => { result.current.stopListening(); });
+        deliverAEnd();
+        await actAsync(async () => { await second; });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        await expectIdleThenRestarts(result, 1);
+      });
+
+      it(`${mode}: cancelling B before it reaches the wait (session switch) leaves the mic idle`, async () => {
+        const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+        await actAsync(async () => { await result.current.startListening(); });
+        const latePermission: { resolve: (v: any) => void } = { resolve: () => {} };
+        MockModule.requestPermissionsAsync.mockReturnValueOnce(new Promise((r) => { latePermission.resolve = r; }));
+        let second!: Promise<void>;
+        actSync(() => { second = result.current.startListening(); });
+        actSync(() => { result.current.stopListening(); });
+        deliverAEnd();
+        await actAsync(async () => { latePermission.resolve({ granted: true }); await second; });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        await expectIdleThenRestarts(result, 1);
+      });
+
+      it(`${mode}: B's permission denied while A drains leaves the mic idle and restartable`, async () => {
+        const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+        const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+        await actAsync(async () => { await result.current.startListening(); });
+        MockModule.requestPermissionsAsync.mockResolvedValueOnce({ granted: false });
+        await actAsync(async () => { await result.current.startListening(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(1);
+        deliverAEnd();
+        await expectIdleThenRestarts(result, 1);
+        alert.mockRestore();
+      });
+
+      it(`${mode}: a drain whose end never arrives times out to idle when B bailed`, async () => {
+        jest.useFakeTimers();
+        try {
+          const { result } = renderHookSimple(() => useSpeechRecognition({ mode }));
+          await actAsync(async () => { await result.current.startListening(); });
+          let second!: Promise<void>;
+          actSync(() => { second = result.current.startListening(); });
+          await actAsync(async () => { await flush(); });
+          actSync(() => { result.current.stopListening(); });
+          await actAsync(async () => { jest.advanceTimersByTime(2000); await second; });
+          expect(result.current.isRecognizing).toBe(false);
+          expect(MockModule.start).toHaveBeenCalledTimes(1);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+    }
+
+    it('unmounting while draining clears the drain timer', async () => {
+      jest.useFakeTimers();
+      try {
+        const { result, unmount } = renderHookSimple(() => useSpeechRecognition());
+        await actAsync(async () => { await result.current.startListening(); });
+        actSync(() => { void result.current.startListening(); });
+        await actAsync(async () => { await flush(); });
+        const clear = jest.spyOn(global, 'clearTimeout');
+        unmount();
+        expect(clear).toHaveBeenCalled();
+        clear.mockRestore();
+        // The drain timer must not fire into the unmounted hook.
+        expect(() => jest.advanceTimersByTime(5000)).not.toThrow();
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('an ordinary stop still delivers the final result and end', async () => {

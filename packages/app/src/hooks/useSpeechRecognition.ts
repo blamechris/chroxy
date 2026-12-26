@@ -165,14 +165,31 @@ export function useSpeechRecognition(
   // new attempt's.
   const nativeActiveRef = useRef<boolean>(false);
   const drainingRef = useRef<boolean>(false);
+  const drainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const drainWaitersRef = useRef<Array<() => void>>([]);
+  // The replaced attempt is over (its `end`, or the bounded timeout). While
+  // draining, its `end`/`error` were swallowed, so nothing else would clear
+  // `isRecognizing`: restore idle here. A start that proceeds sets it true
+  // again after its own native `start()`; one that bailed leaves the mic idle.
   const settleDrain = useCallback(() => {
+    if (drainTimerRef.current) {
+      clearTimeout(drainTimerRef.current);
+      drainTimerRef.current = null;
+    }
     nativeActiveRef.current = false;
     drainingRef.current = false;
+    inFlightRef.current = false;
+    if (mountedRef.current) setIsRecognizing(false);
     const waiters = drainWaitersRef.current;
     drainWaitersRef.current = [];
     for (const wake of waiters) wake();
   }, []);
+  const beginDrain = useCallback(() => {
+    drainingRef.current = true;
+    if (!drainTimerRef.current) {
+      drainTimerRef.current = setTimeout(settleDrain, NATIVE_DRAIN_TIMEOUT_MS);
+    }
+  }, [settleDrain]);
 
   useEffect(() => {
     if (SpeechModule) {
@@ -298,6 +315,10 @@ export function useSpeechRecognition(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (drainTimerRef.current) {
+        clearTimeout(drainTimerRef.current);
+        drainTimerRef.current = null;
+      }
       startGenerationRef.current += 1;
       userStoppedRef.current = true;
       inFlightRef.current = false;
@@ -326,8 +347,8 @@ export function useSpeechRecognition(
     if (inFlightRef.current || nativeActiveRef.current) {
       userStoppedRef.current = true;
       // #9950: the replaced attempt's events are inert from here until its
-      // `end` arrives (see `nativeActiveRef`).
-      drainingRef.current = true;
+      // `end` arrives or the bounded timeout (see `nativeActiveRef`).
+      beginDrain();
       try {
         SpeechModule.abort();
       } catch {
@@ -362,16 +383,8 @@ export function useSpeechRecognition(
     // #9950: never overlap the previous native attempt. Wait (bounded) for its
     // `end`, then re-check this start is still the newest.
     if (nativeActiveRef.current) {
-      drainingRef.current = true;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          drainWaitersRef.current = drainWaitersRef.current.filter((w) => w !== wake);
-          settleDrain();
-          resolve();
-        }, NATIVE_DRAIN_TIMEOUT_MS);
-        const wake = () => { clearTimeout(timer); resolve(); };
-        drainWaitersRef.current.push(wake);
-      });
+      beginDrain();
+      await new Promise<void>((resolve) => { drainWaitersRef.current.push(resolve); });
       if (!isCurrent()) return;
     }
 
@@ -380,7 +393,7 @@ export function useSpeechRecognition(
     nativeActiveRef.current = true;
     inFlightRef.current = true;
     setIsRecognizing(true);
-  }, []);
+  }, [beginDrain, settleDrain]);
 
   const stopListening = useCallback(() => {
     // Invalidate every start still awaiting permission or language.
