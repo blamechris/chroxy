@@ -13,9 +13,10 @@ let api: any;
 let subscribers = new Set<(s: any) => void>();
 const ackStore = createStore<any>(() => ({ activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] } } }));
 const appendMemory = jest.fn(() => true);
-const useConnectionStore = { getState: () => ({ appendMemory, addMessage: noop }), subscribe: (cb: any) => { subscribers.add(cb); const un = ackStore.subscribe(cb); return () => { subscribers.delete(cb); un(); }; } };
+const useConnectionStore = { getState: () => ({ appendMemory, addMessage: noop, activeSessionId: ackStore.getState().activeSessionId }), subscribe: (cb: any) => { subscribers.add(cb); const un = ackStore.subscribe(cb); return () => { subscribers.delete(cb); un(); }; } };
 let deliveryState: any;
 let sent: any[] = [];
+const stopListeningSpy = jest.fn();
 // Mirrors the store's sendInput: the destination is the store's current active session (#9950).
 const sendInput = (text: any, attachments: any, options: any) => { const sessionId = ackStore.getState().activeSessionId; sent.push({ text, attachments, options, sessionId }); const st = deliveryState.sessionStates[sessionId]; st.inputDeliveries = beginInputDelivery(st.inputDeliveries, options.clientMessageId, undefined, Date.now(), sessionId); return 'sent'; };
 const baseProps = { onSend: noop, onInterrupt: noop, onKeyPress: noop, onClearTerminal: noop, enterToSend: true, onToggleEnterMode: noop, isStreaming: false, claudeReady: true, viewMode: 'chat' as const, hasTerminal: false, bottomPadding: 0 };
@@ -42,14 +43,14 @@ const body = `
   useStore(ackStore,s=>s.sessionStates.s1.messages);
   const [sessions,setSessions]=useState([{sessionId:'s1'}]);
   const [activeSessionId,setActiveSessionId]=useState('s1');
-  const isRecognizing=false, transcript='';
-  const startListening=noop, stopListening=noop;
+  const [isRecognizing,setIsRecognizing]=useState(false), [transcript,setTranscript]=useState('');
+  const startListening=()=>setIsRecognizing(true), stopListening=stopListeningSpy;
   ${section('  const [pendingAttachments,', '  const [showAttachSheet,')}
   ${section('  type PastedTextBlock =', '  const handleInspectPastedText =')}
   ${section('  const handleRemoveAttachment =', '  const handleKeyPress =')}
   ${section('  const addAttachment =', '  const handleCamera =')}
   ${section('  const handleSendImpl =', '  // Refresh the live implementation')}
-  publishApi({setActiveSessionId,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
+  publishApi({setActiveSessionId,setTranscript,handleMicPress,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
 `;
 const ui = `  return <View>      {composerRecovery && (
         <View style={styles.composerRecovery} testID="composer-recovery" accessibilityRole="alert">
@@ -89,7 +90,7 @@ const ui = `  return <View>      {composerRecovery && (
 const javascript = ts.transpileModule(`function Host(){${body}${ui}}`, {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText;
-const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS);
+const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', 'stopListeningSpy', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS, (...a: any[]) => stopListeningSpy(...a));
 const switchTo = (id: string) => act(() => { ackStore.setState({ activeSessionId: id }); deliveryState.activeSessionId = id; api.setActiveSessionId(id); });
 function mount() { subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
 function reject(id: string, status = 'rejected', retrySafe = true, sid = 's1') {
@@ -396,6 +397,81 @@ describe('per-session composer drafts (#9950)', () => {
         expect(api.recoveredComposersRef.current.hasWork).toBe(false);
         switchTo('s2');
         expect(shown()).toBe('B own');
+        act(() => t.unmount());
+    });
+    it('a submit after the store switched to B but before the switch effect ran sends nothing', () => {
+        const t = mount();
+        both();
+        draft(t, 'text for A');
+        act(() => api.setPendingAttachments([att('a1')]));
+        // Store flips to B; this component has not committed the switch yet.
+        ackStore.setState({ activeSessionId: 's2' });
+        let result: any;
+        act(() => { result = api.handleSendImpl(); });
+        expect(result).toBe(false);
+        expect(sent).toHaveLength(0);
+        expect(shown()).toBe('text for A');
+        expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['a1']);
+        act(() => t.unmount());
+    });
+    it('dictation started in A cannot merge into B after a switch', () => {
+        const t = mount();
+        both();
+        draft(t, 'typed in A');
+        act(() => api.handleMicPress());
+        switchTo('s2');
+        draft(t, 'B own');
+        expect(stopListeningSpy).toHaveBeenCalled();
+        act(() => api.setTranscript('late words from A'));
+        expect(shown()).toBe('B own');
+        act(() => { expect(api.handleSendImpl()).toBe(true); });
+        expect(sent).toHaveLength(1);
+        expect(sent[0].sessionId).toBe('s2');
+        expect(sent[0].text).toBe('B own');
+        expect(sent[0].options.isVoice).toBe(false);
+        act(() => t.unmount());
+    });
+    it('a picker that resolves after a switch lands in the session that opened it', async () => {
+        const t = mount();
+        both();
+        let resolvePicker: (a: Attachment) => void = () => { };
+        const pending = new Promise<Attachment>(r => { resolvePicker = r; });
+        let done: Promise<void> = Promise.resolve();
+        act(() => { done = api.addAttachment(() => pending); });
+        switchTo('s2');
+        draft(t, 'B own');
+        await act(async () => { resolvePicker(att('late')); await done; });
+        expect(api.pendingAttachments).toHaveLength(0);
+        expect(shown()).toBe('B own');
+        switchTo('s1');
+        expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['late']);
+        act(() => t.unmount());
+    });
+    it('a picker that resolves for a destroyed session is discarded', async () => {
+        const t = mount();
+        both();
+        let resolvePicker: (a: Attachment) => void = () => { };
+        const pending = new Promise<Attachment>(r => { resolvePicker = r; });
+        let done: Promise<void> = Promise.resolve();
+        act(() => { done = api.addAttachment(() => pending); });
+        switchTo('s2');
+        act(() => api.setSessions([{ sessionId: 's2' }]));
+        await act(async () => { resolvePicker(att('late')); await done; });
+        act(() => api.setSessions([{ sessionId: 's1' }, { sessionId: 's2' }]));
+        switchTo('s1');
+        expect(api.pendingAttachments).toHaveLength(0);
+        act(() => t.unmount());
+    });
+    it('a removed session is not re-stashed when another session activates later', () => {
+        const t = mount();
+        both();
+        draft(t, 'draft for A');
+        act(() => api.setSessions([{ sessionId: 's2' }]));
+        switchTo('s2');
+        expect(shown()).toBe('');
+        act(() => api.setSessions([{ sessionId: 's1' }, { sessionId: 's2' }]));
+        switchTo('s1');
+        expect(shown()).toBe('');
         act(() => t.unmount());
     });
 });
