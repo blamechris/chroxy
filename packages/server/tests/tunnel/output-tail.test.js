@@ -140,13 +140,29 @@ describe('redactCloudflaredOutput (#9970): what is removed', () => {
     assert.match(pem, /k=v/)
     const single = redact("origincert='/a/it\\'s S2/c' k=v")
     assert.ok(!/S2/.test(single), single)
-    // JSON-escaped form with an escaped quote inside the value
-    const esc = redact('{\\"credentials-file\\":\\"/a/b\\\\\\"SECRETE\\\\\\" c\\",\\"x\\":1}')
-    assert.ok(!/SECRETE|\/a\/b/.test(esc), esc)
-    assert.match(esc, /x/)
     // unterminated: to end of line
     const open = redact('credentials-file="/a/b SECRETU more')
     assert.ok(!/SECRETU|more/.test(open), open)
+  })
+
+  it('keeps the text after a quoted value that ends in an escaped backslash', () => {
+    // JSON-escaped: `\\` is a backslash and `\"` the closing quote.
+    const a = redact('origincert=\\"C:\\\\private dir\\\\\\" retry exhausted: \\"permission denied\\"')
+    assert.ok(!/private dir/.test(a), a)
+    assert.match(a, /retry exhausted: \\"permission denied\\"/)
+    const b = redact('{\\"credentials-file\\":\\"p\\\\\\\\\\", \\"k\\":1}')
+    assert.ok(!/credentials-file\\\\":\\\\"p/.test(b), b)
+    assert.match(b, /, \\"k\\":1\}/)
+    // plain quotes: an escaped backslash right before the closing quote
+    const c = redact('origincert="C:\\\\private dir\\\\" retry exhausted: "permission denied"')
+    assert.ok(!/private dir/.test(c), c)
+    assert.match(c, /retry exhausted: "permission denied"/)
+  })
+
+  it('removes a JSON-escaped quoted value that has a space and a trailing text', () => {
+    const out = redact('{\\"credentials-file\\":\\"/srv/my dir/c\\",\\"x\\":1}')
+    assert.ok(!/my dir/.test(out), out)
+    assert.match(out, /\\"x\\":1/)
   })
 
   it('removes a bare .json / .pem credentials path without eating the text after it', () => {
@@ -231,6 +247,51 @@ describe('redactCloudflaredOutput (#9970): diagnostics stay readable', () => {
     assert.equal(redact('u=https%3A%2F%2Fsub.tun.example.org', opts), 'u=https%3A%2F%2F[redacted-host]')
     assert.equal(redact('u=%2Fface.tun.example.org', opts), 'u=%2F[redacted-host]')
     assert.equal(redact('xtun.example.org', opts), 'xtun.example.org')
+  })
+})
+
+describe('redaction runs in linear time on hostile input (#9970)', () => {
+  const MAX_MS = 50
+  const timed = (text) => {
+    const t0 = process.hrtime.bigint()
+    const out = redactCloudflaredOutput(text, { home: FAKE_HOME, hostnames: ['host.example.org'] })
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6
+    return { out, ms }
+  }
+  for (const n of [40, 1000, 4000]) {
+    it(`JSON-escaped credentials value, ${n} backslashes, no terminator`, () => {
+      const { ms } = timed('credentials-file \\"' + '\\'.repeat(n))
+      assert.ok(ms < MAX_MS, `${ms}ms`)
+    })
+    it(`plain-quoted credentials value, ${n} backslashes, no terminator`, () => {
+      const { ms } = timed('credentials-file "' + '\\'.repeat(n))
+      assert.ok(ms < MAX_MS, `${ms}ms`)
+      assert.ok(timed("origincert '" + '\\'.repeat(n)).ms < MAX_MS)
+    })
+  }
+  it('4000 repeated escaped quotes after a credentials key', () => {
+    const { ms } = timed('credentials-file \\"' + '\\"'.repeat(4000))
+    assert.ok(ms < MAX_MS, `${ms}ms`)
+    assert.ok(timed('credentials-file "' + '\\"'.repeat(4000)).ms < MAX_MS)
+  })
+  it('other hostile shapes: long label runs, dots, whitespace, many keys', () => {
+    for (const text of [
+      'a.'.repeat(2000), 'a'.repeat(4000), '-'.repeat(4000), ' '.repeat(4000),
+      'credentials-file '.repeat(250), 'host.example.org.'.repeat(250), 'eyJ' + 'a.'.repeat(1500),
+      'TUNNEL_TOKEN '.repeat(300), 'a=b&'.repeat(1000), '%2F'.repeat(1300),
+    ]) {
+      const { ms } = timed(text)
+      assert.ok(ms < 200, `${ms}ms for ${text.slice(0, 20)}`)
+    }
+  })
+  it('a very long complete line in one chunk is cut before it is redacted', () => {
+    const tail = new OutputTail({ home: FAKE_HOME })
+    const t0 = process.hrtime.bigint()
+    tail.push('a.'.repeat(500_000) + '--token SECRETTAIL\nINF ok\n')
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6
+    assert.ok(ms < 500, `${ms}ms`)
+    assert.ok(!tail.text().includes('SECRETTAIL'))
+    assert.match(tail.text(), /INF ok/)
   })
 })
 
