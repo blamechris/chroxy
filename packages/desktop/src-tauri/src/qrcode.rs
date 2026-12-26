@@ -6,6 +6,45 @@ pub fn build_connection_url(hostname: &str, token: &str) -> String {
     format!("chroxy://{}?token={}", hostname, token)
 }
 
+/// What the tray needs to build a QR: where the daemon is, its legacy token, and
+/// (for a current daemon) the complete pairing URL it published. The pairing URL
+/// carries `pair=` and possibly `idk=`; rebuilding from host + token loses both
+/// (#9941). Every field is credential material, so `Debug` redacts them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    pub host: String,
+    pub token: String,
+    pub pairing_url: Option<String>,
+}
+
+impl ConnectionInfo {
+    pub fn legacy(host: impl Into<String>, token: impl Into<String>) -> Self {
+        Self { host: host.into(), token: token.into(), pairing_url: None }
+    }
+
+    /// The URL the QR encodes: the daemon's pairing URL verbatim when it gave
+    /// one, else the legacy token URL.
+    pub fn url(&self) -> String {
+        match &self.pairing_url {
+            Some(u) => u.clone(),
+            None => build_connection_url(&self.host, &self.token),
+        }
+    }
+}
+
+impl std::fmt::Debug for ConnectionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ConnectionInfo {{ host: {:?}, <credentials redacted> }}", self.host)
+    }
+}
+
+/// True for a `chroxy://` URL whose query carries a non-empty `pair=`.
+fn is_pairing_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("chroxy://") else { return false };
+    let Some((_, query)) = rest.split_once('?') else { return false };
+    query.split('&').any(|kv| kv.strip_prefix("pair=").is_some_and(|v| !v.is_empty()))
+}
+
 /// Generate a QR code as an SVG string.
 pub fn generate_qr_svg(data: &str) -> Result<String, String> {
     let code = QrCode::new(data.as_bytes()).map_err(|e| format!("QR encode error: {}", e))?;
@@ -107,14 +146,14 @@ pub fn connection_info_path() -> Option<std::path::PathBuf> {
 /// Read the connection info from `connection.json` in the daemon's config root
 /// (`~/.chroxy/connection.json` with no override).
 /// The server writes fields: connectionUrl, wsUrl, httpUrl, apiToken, tunnelMode.
-/// Returns (hostname, token) or an error.
+/// Returns the parsed [`ConnectionInfo`] or an error.
 ///
 /// Resolved through `config::config_dir()` so it follows `CHROXY_CONFIG_DIR`
 /// (#7241). This is the site with the sharpest failure: the *server* writes
 /// `connection.json` into its own (possibly relocated) root, so reading it from a
 /// hardcoded `~/.chroxy` hands the user a QR code encoding a stale URL and token
 /// — silently, because a stale file still parses.
-pub fn read_connection_info() -> Result<(String, String), String> {
+pub fn read_connection_info() -> Result<ConnectionInfo, String> {
     let path = connection_info_path().ok_or("Cannot determine the chroxy config directory")?;
 
     let contents = std::fs::read_to_string(&path)
@@ -128,7 +167,7 @@ pub fn read_connection_info() -> Result<(String, String), String> {
 /// Extract `(hostname, token)` from a connection-info document: either
 /// `connection.json` on disk or the body of the daemon's `GET /connect`, which
 /// carries the same fields.
-fn parse_connection_info(json: &serde_json::Value) -> Result<(String, String), String> {
+fn parse_connection_info(json: &serde_json::Value) -> Result<ConnectionInfo, String> {
     // The server writes connectionUrl as "chroxy://hostname?token=TOKEN".
     // Parse hostname and token from it if available.
     if let Some(conn_url) = json.get("connectionUrl").and_then(|v| v.as_str()) {
@@ -145,7 +184,8 @@ fn parse_connection_info(json: &serde_json::Value) -> Result<(String, String), S
             }
         }
         if !hostname.is_empty() {
-            return Ok((hostname, token));
+            let pairing_url = is_pairing_url(conn_url).then(|| conn_url.to_string());
+            return Ok(ConnectionInfo { host: hostname, token, pairing_url });
         }
     }
 
@@ -162,7 +202,7 @@ fn parse_connection_info(json: &serde_json::Value) -> Result<(String, String), S
             .unwrap_or("")
             .to_string();
         if !host.is_empty() {
-            return Ok((host.to_string(), token));
+            return Ok(ConnectionInfo::legacy(host, token));
         }
     }
 
@@ -176,14 +216,14 @@ fn parse_connection_info(json: &serde_json::Value) -> Result<(String, String), S
 /// is the live source: it requires the PRIMARY token, which is the one the
 /// desktop already holds (config.json, or the OS keychain). The token goes in the
 /// `Authorization` header only: never in the URL and never logged.
-pub fn fetch_daemon_connection_info(port: u16) -> Result<(String, String), String> {
+pub fn fetch_daemon_connection_info(port: u16) -> Result<ConnectionInfo, String> {
     fetch_with(port, &|p| crate::tray_state::prove_daemon(p, std::time::Duration::from_secs(2)))
 }
 
 /// Prove, then ask: the `/connect` request is made only with the token `prove`
 /// returns for a daemon that has just answered a fresh challenge with a proof
 /// bound to this port.
-fn fetch_with(port: u16, prove: &dyn Fn(u16) -> Option<String>) -> Result<(String, String), String> {
+fn fetch_with(port: u16, prove: &dyn Fn(u16) -> Option<String>) -> Result<ConnectionInfo, String> {
     let Some(token) = prove(port) else {
         return Err(DAEMON_NOT_PROVEN.to_string());
     };
@@ -194,7 +234,7 @@ fn fetch_with(port: u16, prove: &dyn Fn(u16) -> Option<String>) -> Result<(Strin
 /// health challenge with a valid proof.
 pub const DAEMON_NOT_PROVEN: &str = "the daemon on this port did not prove its identity";
 
-fn request_connection_info(port: u16, token: &str) -> Result<(String, String), String> {
+fn request_connection_info(port: u16, token: &str) -> Result<ConnectionInfo, String> {
     let url = format!("http://127.0.0.1:{}/connect", port);
     let resp = ureq::AgentBuilder::new()
         .redirects(0)
@@ -213,20 +253,20 @@ fn request_connection_info(port: u16, token: &str) -> Result<(String, String), S
         .map_err(|_| "daemon returned an unreadable /connect body".to_string())?;
     let json: serde_json::Value = serde_json::from_str(&body)
         .map_err(|_| "daemon returned an unreadable /connect body".to_string())?;
-    let (host, tok) = parse_connection_info(&json)?;
+    let info = parse_connection_info(&json)?;
     // An auth-less daemon redacts the token rather than omitting it; a QR built
     // from the placeholder would pair nothing.
-    if tok == "[REDACTED]" {
+    if info.token == "[REDACTED]" {
         return Err("daemon did not disclose a token".to_string());
     }
-    Ok((host, tok))
+    Ok(info)
 }
 
 /// Connection info for a daemon the app did not start: ask it directly. A daemon
 /// that does not prove its identity is refused outright (no token to prove it
 /// with included); only a failure of `/connect` on a proven daemon falls back to
 /// the on-disk files the same way [`get_connection_info`] does.
-pub fn get_external_connection_info(port: u16) -> Result<(String, String), String> {
+pub fn get_external_connection_info(port: u16) -> Result<ConnectionInfo, String> {
     match fetch_daemon_connection_info(port) {
         Ok(info) => Ok(info),
         Err(e) if e == DAEMON_NOT_PROVEN => Err(e),
@@ -234,7 +274,7 @@ pub fn get_external_connection_info(port: u16) -> Result<(String, String), Strin
     }
 }
 
-/// `(hostname, token)` for the daemon the tray is acting on, or why not. The daemon
+/// [`ConnectionInfo`] for the daemon the tray is acting on, or why not. The daemon
 /// on `port` must prove itself first, whichever kind it is:
 /// - an external daemon is asked directly (`fetch_external` does its own proof);
 /// - the app's own server is proved here, then `local` reads the on-disk files.
@@ -244,10 +284,10 @@ pub fn connection_info_for(
     external: bool,
     port: u16,
     prove: &dyn Fn(u16) -> Option<String>,
-    fetch_external: &dyn Fn(u16) -> Result<(String, String), String>,
-    local: &dyn Fn() -> Result<(String, String), String>,
+    fetch_external: &dyn Fn(u16) -> Result<ConnectionInfo, String>,
+    local: &dyn Fn() -> Result<ConnectionInfo, String>,
     on_unproven: &dyn Fn(u16),
-) -> Result<(String, String), String> {
+) -> Result<ConnectionInfo, String> {
     if external {
         return fetch_external(port).map_err(|e| {
             if e == DAEMON_NOT_PROVEN {
@@ -264,7 +304,7 @@ pub fn connection_info_for(
 }
 
 /// Try to get connection info from connection.json, falling back to config.json.
-pub fn get_connection_info() -> Result<(String, String), String> {
+pub fn get_connection_info() -> Result<ConnectionInfo, String> {
     // First try connection.json (written by running server with tunnel)
     if let Ok(info) = read_connection_info() {
         return Ok(info);
@@ -274,7 +314,7 @@ pub fn get_connection_info() -> Result<(String, String), String> {
     let config = config::load_config();
     let token = config.api_token.unwrap_or_default();
     let hostname = format!("localhost:{}", config.port);
-    Ok((hostname, token))
+    Ok(ConnectionInfo::legacy(hostname, token))
 }
 
 #[cfg(test)]
@@ -369,7 +409,7 @@ mod tests {
         let body = r#"{"connectionUrl":"chroxy://abc.example.com?token=tok123","apiToken":"tok123"}"#;
         let (port, req) = serve_once(json_reply(body));
         let info = request_connection_info(port, "tok123").unwrap();
-        assert_eq!(info, ("abc.example.com".to_string(), "tok123".to_string()));
+        assert_eq!(info, ConnectionInfo::legacy("abc.example.com", "tok123"));
         let req = req.join().unwrap();
         assert!(req.starts_with("GET /connect HTTP/1.1"), "{}", req.lines().next().unwrap_or(""));
         assert!(
@@ -447,7 +487,7 @@ mod tests {
     fn the_connect_request_goes_only_to_a_daemon_that_proves_itself() {
         let (port, seen) = serve_daemon("tok123", true);
         let info = fetch_with(port, &prover_with("tok123")).unwrap();
-        assert_eq!(info.0, "abc.example.com");
+        assert_eq!(info.host, "abc.example.com");
         let seen = seen.lock().unwrap();
         assert!(seen.iter().any(|r| r.starts_with("GET /health?challenge=")), "challenged first");
         assert!(seen.iter().any(|r| r.starts_with("GET /connect")), "then asked for /connect");
@@ -483,10 +523,10 @@ mod tests {
         let unproven = std::cell::RefCell::new(Vec::new());
         let local = || {
             local_calls.set(local_calls.get() + 1);
-            Ok(("localhost:8765".to_string(), "tok".to_string()))
+            Ok(ConnectionInfo::legacy("localhost:8765", "tok"))
         };
         let on_unproven = |p: u16| unproven.borrow_mut().push(p);
-        let no_external = |_: u16| -> Result<(String, String), String> { panic!("not external") };
+        let no_external = |_: u16| -> Result<ConnectionInfo, String> { panic!("not external") };
         let silent = |_: u16| None;
         let proves = |_: u16| Some("tok".to_string());
 
@@ -496,7 +536,7 @@ mod tests {
         assert_eq!(*unproven.borrow(), vec![8765]);
 
         let r = connection_info_for(false, 8765, &proves, &no_external, &local, &on_unproven);
-        assert_eq!(r, Ok(("localhost:8765".to_string(), "tok".to_string())));
+        assert_eq!(r, Ok(ConnectionInfo::legacy("localhost:8765", "tok")));
         assert_eq!(local_calls.get(), 1);
         assert_eq!(*unproven.borrow(), vec![8765], "a proven server reports nothing");
     }
@@ -508,8 +548,8 @@ mod tests {
             asked.set(p);
             Some("t".to_string())
         };
-        let local = || Ok(("h".to_string(), "t".to_string()));
-        let ext = |_: u16| -> Result<(String, String), String> { panic!("not external") };
+        let local = || Ok(ConnectionInfo::legacy("h", "t"));
+        let ext = |_: u16| -> Result<ConnectionInfo, String> { panic!("not external") };
         connection_info_for(false, 9321, &spy, &ext, &local, &|_| {}).unwrap();
         assert_eq!(asked.get(), 9321);
     }
@@ -517,14 +557,14 @@ mod tests {
     #[test]
     fn an_external_daemon_is_asked_directly_and_a_missed_proof_is_reported() {
         let prove = |_: u16| -> Option<String> { panic!("the external fetch proves for itself") };
-        let local = || -> Result<(String, String), String> { panic!("no local files for an external daemon") };
+        let local = || -> Result<ConnectionInfo, String> { panic!("no local files for an external daemon") };
         let reported = std::cell::RefCell::new(Vec::new());
         let on_unproven = |p: u16| reported.borrow_mut().push(p);
 
-        let ok = |_: u16| Ok(("h".to_string(), "t".to_string()));
+        let ok = |_: u16| Ok(ConnectionInfo::legacy("h", "t"));
         assert_eq!(
             connection_info_for(true, 8765, &prove, &ok, &local, &on_unproven),
-            Ok(("h".to_string(), "t".to_string()))
+            Ok(ConnectionInfo::legacy("h", "t"))
         );
         assert!(reported.borrow().is_empty());
 
@@ -545,10 +585,10 @@ mod tests {
     fn parse_connection_info_reads_both_document_shapes() {
         let v: serde_json::Value =
             serde_json::from_str(r#"{"connectionUrl":"chroxy://h.example?token=t"}"#).unwrap();
-        assert_eq!(parse_connection_info(&v).unwrap(), ("h.example".into(), "t".into()));
+        assert_eq!(parse_connection_info(&v).unwrap(), ConnectionInfo::legacy("h.example", "t"));
         let v: serde_json::Value =
             serde_json::from_str(r#"{"wsUrl":"wss://w.example","apiToken":"k"}"#).unwrap();
-        assert_eq!(parse_connection_info(&v).unwrap(), ("w.example".into(), "k".into()));
+        assert_eq!(parse_connection_info(&v).unwrap(), ConnectionInfo::legacy("w.example", "k"));
         assert!(parse_connection_info(&serde_json::json!({})).is_err());
     }
 
@@ -557,5 +597,72 @@ mod tests {
         assert_eq!(html_escape("<b>\"hi\"</b>"), "&lt;b&gt;&quot;hi&quot;&lt;/b&gt;");
         assert_eq!(html_escape("a&b"), "a&amp;b");
         assert_eq!(html_escape("it's"), "it&#x27;s");
+    }
+
+    // --- #9941: the QR encodes the daemon's complete pairing URL ------------
+
+    const PAIRING_URL: &str = "chroxy://abc.example.com?pair=PAIRID123&idk=KEY%2Bbase64%3D";
+
+    #[test]
+    fn a_pairing_url_is_kept_whole_with_pair_and_idk() {
+        let v = serde_json::json!({ "connectionUrl": PAIRING_URL, "apiToken": "tok" });
+        let info = parse_connection_info(&v).unwrap();
+        assert_eq!(info.host, "abc.example.com");
+        assert_eq!(info.url(), PAIRING_URL);
+        assert!(info.url().contains("pair=PAIRID123") && info.url().contains("idk="));
+        assert!(!info.url().contains("token="));
+    }
+
+    #[test]
+    fn a_legacy_token_url_still_builds_a_working_url() {
+        let v = serde_json::json!({ "connectionUrl": "chroxy://h.example?token=t0k" });
+        let info = parse_connection_info(&v).unwrap();
+        assert_eq!(info.pairing_url, None);
+        assert_eq!(info.url(), "chroxy://h.example?token=t0k");
+    }
+
+    #[test]
+    fn an_empty_pair_param_is_not_a_pairing_url() {
+        assert!(!is_pairing_url("chroxy://h.example?pair="));
+        assert!(!is_pairing_url("chroxy://h.example?token=t"));
+        assert!(is_pairing_url("chroxy://h.example?pair=x"));
+    }
+
+    #[test]
+    fn the_connect_body_with_a_pairing_url_reaches_the_qr_unchanged() {
+        let body = format!(r#"{{"connectionUrl":"{}","apiToken":"tok123"}}"#, PAIRING_URL);
+        let (port, _req) = serve_once(json_reply(&body));
+        let info = request_connection_info(port, "tok123").unwrap();
+        assert_eq!(info.url(), PAIRING_URL);
+    }
+
+    #[test]
+    fn the_popup_html_embeds_the_pairing_url_and_the_qr_encodes_it() {
+        let v = serde_json::json!({ "connectionUrl": PAIRING_URL, "apiToken": "tok" });
+        let url = parse_connection_info(&v).unwrap().url();
+        let svg = generate_qr_svg(&url).unwrap();
+        let html = build_qr_popup_html(&svg, &url);
+        assert!(html.contains("pair=PAIRID123"));
+        // The QR encodes exactly the URL (same bytes the scanner would read).
+        let expected = QrCode::new(PAIRING_URL.as_bytes()).unwrap();
+        let rendered = expected
+            .render::<qrcode::render::svg::Color>()
+            .min_dimensions(200, 200)
+            .dark_color(qrcode::render::svg::Color("#ffffff"))
+            .light_color(qrcode::render::svg::Color("#1a1a2e"))
+            .quiet_zone(true)
+            .build();
+        assert_eq!(svg, rendered);
+    }
+
+    #[test]
+    fn debug_never_prints_credentials() {
+        let info = ConnectionInfo {
+            host: "h".into(),
+            token: "s3cret-token".into(),
+            pairing_url: Some(PAIRING_URL.into()),
+        };
+        let shown = format!("{:?}", info);
+        assert!(!shown.contains("s3cret-token") && !shown.contains("PAIRID123"));
     }
 }

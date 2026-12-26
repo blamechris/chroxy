@@ -1958,8 +1958,12 @@ pub fn run() {
                     let _ = s.save();
                 }
             }
-            // Closing any window stops the server and quits the app
+            // Closing the main window stops the server and quits the app;
+            // auxiliary windows (the QR popup) just close (#9942).
             if let tauri::WindowEvent::CloseRequested { .. } = event {
+                if !close_request_quits_app(window.label()) {
+                    return;
+                }
                 let app = window.app_handle();
                 if let Some(mgr) = app.try_state::<Mutex<ServerManager>>() {
                     let mut mgr = lock_or_recover(&mgr);
@@ -1991,6 +1995,13 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// Whether a close request on the window labelled `label` shuts the daemon down
+/// and quits the app. Only the main window does; auxiliary windows such as the
+/// QR popup close on their own without touching the daemon (#9942).
+fn close_request_quits_app(label: &str) -> bool {
+    label == "main"
 }
 
 /// Register the opt-in global summon shortcut, returning any registration
@@ -3141,7 +3152,7 @@ fn qr_for_reachable_daemon(app: &tauri::AppHandle) -> Result<(String, String), S
     // Verify a server is reachable (menu state can become stale on crash/restart)
     let (port, external) =
         reachable_target(app).ok_or_else(|| "Server is not running".to_string())?;
-    let (hostname, token) = qrcode::connection_info_for(
+    let info = qrcode::connection_info_for(
         external,
         port,
         &|p| tray_state::prove_daemon(p, std::time::Duration::from_secs(2)),
@@ -3152,7 +3163,9 @@ fn qr_for_reachable_daemon(app: &tauri::AppHandle) -> Result<(String, String), S
         // as this app's daemon.
         &|p| observe_port(app, PortState::Foreign(p)),
     )?;
-    let url = qrcode::build_connection_url(&hostname, &token);
+    // The daemon's own pairing URL when it supplied one; read fresh on every
+    // open (the popup is never cached), since pairing ids expire and refresh.
+    let url = info.url();
     let svg = qrcode::generate_qr_svg(&url)?;
     Ok((svg, url))
 }
@@ -3682,6 +3695,13 @@ fn install_notification_click_sink(app: &tauri::AppHandle) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn only_the_main_window_close_quits_the_app() {
+        assert!(close_request_quits_app("main"));
+        assert!(!close_request_quits_app("qr_popup"));
+        assert!(!close_request_quits_app(""));
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
