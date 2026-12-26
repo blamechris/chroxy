@@ -189,7 +189,7 @@ describe('a replace refused by a briefly held file on win32 is retried (#9953)',
     return { dir, file }
   }
 
-  for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+  for (const code of ['EPERM', 'EACCES', 'EBUSY', 'EEXIST']) {
     it(`${code} while the destination is held: the write lands once the handle closes`, () => {
       const { dir, file } = setup()
       const { fs, calls } = heldFs(code, 2)
