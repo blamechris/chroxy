@@ -11,6 +11,7 @@ import { WsBroadcaster } from '../src/ws-broadcaster.js'
 import { WsServer } from '../src/ws-server.js'
 import { holdStreamForSnapshot, settleSnapshotHold, trimCoveredDelta, clearStreamRecords, clearSessionRecords } from '../src/replay-delta-skip.js'
 import { WsClientManager } from '../src/ws-client-manager.js'
+import { createClientSender } from '../src/ws-client-sender.js'
 import { replayHistory, CAPABILITY_HISTORY_INFLIGHT_REPLY } from '../src/ws-history.js'
 
 /**
@@ -30,6 +31,7 @@ const SID = 's1'
 let tmpDir
 afterEach(() => { if (tmpDir) { rmSync(tmpDir, { recursive: true, force: true }); tmpDir = null } })
 const turns = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)) }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const chunk = (n) => `CHUNK-${String(n).padStart(2, '0')}\n`
 
 function harness() {
@@ -42,18 +44,31 @@ function harness() {
   const wires = {}
   const sockets = {}
   const clients = new Map()
-  const add = (name) => {
+  const closes = {}
+  const sender = createClientSender({ warn() {}, error() {}, debug() {} })
+  /** `real`: frames go through the daemon's real sender, onto a socket whose buffer counts the bytes queued. */
+  const add = (name, { real = false } = {}) => {
     wires[name] = []
-    sockets[name] = { readyState: 1, bufferedAmount: 0, send() {}, close() {} }
+    closes[name] = []
+    sockets[name] = {
+      readyState: 1, bufferedAmount: 0,
+      send(wire) { if (real) { wires[name].push(JSON.parse(wire)); this.bufferedAmount += Buffer.byteLength(wire) } },
+      close(code) { closes[name].push(code); this.readyState = 3 },
+    }
     const rec = {
       id: name, authenticated: true, activeSessionId: SID, subscribedSessionIds: new Set([SID]),
-      clientCapabilities: new Set([CAPABILITY_HISTORY_INFLIGHT_REPLY]),
+      clientCapabilities: new Set([CAPABILITY_HISTORY_INFLIGHT_REPLY]), ...(real ? { _seq: 0, real: true } : {}),
     }
     clients.set(sockets[name], rec)
     return rec
   }
+  const deliver = (ws, frame) => {
+    const rec = clients.get(ws)
+    if (rec?.real) sender(ws, rec, frame)
+    else wires[nameOf(ws)].push(frame)
+  }
   const nameOf = (ws) => Object.keys(sockets).find((k) => sockets[k] === ws)
-  const broadcaster = new WsBroadcaster({ clients, sendFn: (ws, frame) => wires[nameOf(ws)].push(frame) })
+  const broadcaster = new WsBroadcaster({ clients, sendFn: deliver })
   setupForwarding({
     normalizer, sessionManager: mgr,
     devPreview: Object.assign(new EventEmitter(), { closeSession() {} }),
@@ -63,7 +78,7 @@ function harness() {
   const replay = async (name, opts) => {
     replayHistory({
       sessionManager: mgr, clients,
-      send: (ws, payload) => wires[nameOf(ws)].push(payload),
+      send: deliver,
       bufferedDeltaLength: (sid, mid) => normalizer.bufferedDeltaLength(sid, mid),
       permissions: null,
     }, sockets[name], SID, opts)
@@ -72,7 +87,7 @@ function harness() {
   mgr._recordHistory(SID, 'message', { type: 'user_input', content: 'go', timestamp: 1 })
   session.emit('stream_start', { messageId: 'm1' })
   return {
-    mgr, session, normalizer, wires, add, replay,
+    mgr, session, normalizer, wires, sockets, closes, broadcaster, add, replay,
     emit: (n) => session.emit('stream_delta', { messageId: 'm1', delta: chunk(n) }),
     window: () => normalizer._flushDeltas(),
     liveText: (name) => wires[name].filter((f) => f.type === 'stream_delta').map((f) => f.delta).join(''),
@@ -172,18 +187,33 @@ describe('replay delta records (#9892)', () => {
     const next = frame('fg')
     assert.equal(trimCoveredDelta(client, next), next)
   })
-  it('holds live frames while the snapshot is pending; a written snapshot discards them, a skipped one returns them', () => {
+  it('holds live frames while the snapshot is pending: a written snapshot or a covering entry settles quietly', () => {
     const a = {}
     holdStreamForSnapshot(a, SID, 'm1')
     assert.equal(trimCoveredDelta(a, frame('abc')), null)
-    assert.deepEqual(settleSnapshotHold(a, SID, 'm1', 'written', 0), [])
+    assert.equal(settleSnapshotHold(a, SID, 'm1', 'written', 0), false)
     const f = frame('def')
     assert.equal(trimCoveredDelta(a, f), f, 'nothing is held or skipped after a written snapshot with nothing buffered')
     const b = {}
     holdStreamForSnapshot(b, SID, 'm1')
-    const held = frame('abc')
-    assert.equal(trimCoveredDelta(b, held), null)
-    assert.deepEqual(settleSnapshotHold(b, SID, 'm1', 'deliver'), [held])
+    trimCoveredDelta(b, frame('abc'))
+    assert.equal(settleSnapshotHold(b, SID, 'm1', 'covered'), false)
+  })
+  it('a hold that dropped frames and is settled by nothing that carries them asks for a resync', () => {
+    const client = {}
+    holdStreamForSnapshot(client, SID, 'm1')
+    trimCoveredDelta(client, frame('abc'))
+    assert.equal(settleSnapshotHold(client, SID, 'm1', 'uncovered'), true)
+    // ...and one that dropped nothing has lost nothing
+    holdStreamForSnapshot(client, SID, 'm1')
+    assert.equal(settleSnapshotHold(client, SID, 'm1', 'uncovered'), false)
+  })
+  it('no cap: a backlog of any size is covered by the snapshot, or resynced, never silently lost', () => {
+    const client = {}
+    holdStreamForSnapshot(client, SID, 'm1')
+    for (let i = 0; i < 64; i++) trimCoveredDelta(client, frame('x'.repeat(64 * 1024)))
+    trimCoveredDelta(client, frame('MISSING-TAIL'))
+    assert.equal(settleSnapshotHold(client, SID, 'm1', 'uncovered'), true)
   })
   it('stream and session clears drop the record, hold included', () => {
     const client = {}
@@ -249,5 +279,102 @@ describe('the daemon wires the normalizer into the replay (#9892)', () => {
       assert.equal(server._historyCtx.bufferedDeltaLength('s1', 'm1'), 9)
       assert.equal(server._historyCtx.bufferedDeltaLength('s1', 'other'), 0)
     } finally { server._normalizer.destroy() }
+  })
+})
+
+describe('what the second and third review rounds found (#9892)', () => {
+  it('a no-op background replay of the active session does not void a snapshot\'s skip', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      await h.replay('A', { forceFull: true }) // the connect replay: chunk 1 is in the snapshot
+      await h.replay('A', { background: true }) // the app's first subscribe_sessions: nothing to send
+      h.window()
+      assert.equal(h.liveText('A'), '', 'the live frame for chunk 1 is still trimmed')
+    } finally { h.destroy() }
+  })
+
+  it('a recoverable error between the snapshot and the flush does not retire the skip', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      await h.replay('A', { forceFull: true })
+      h.session.emit('error', { code: 'queue_full', message: 'full', recoverable: true })
+      h.broadcaster._broadcastToSession(SID, { type: 'error', code: 'queue_full', recoverable: true, message: 'full' })
+      h.window()
+      assert.equal(h.liveText('A'), '')
+    } finally { h.destroy() }
+  })
+
+  it('a recoverable error while the snapshot is parked does not release the held frames', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      h.window()
+      h.broadcaster._broadcastToSession(SID, { type: 'error', code: 'queue_full', recoverable: true, message: 'full' })
+      h.emit(2); h.window()
+      assert.equal(h.liveText('A'), '', 'frames stay held while the snapshot waits')
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      const snapshot = h.wires.A.find((f) => f.type === 'message' && f.messageType === 'response')
+      assert.equal(snapshot.content, chunk(1) + chunk(2))
+      h.emit(3); h.window()
+      assert.equal(h.liveText('A'), chunk(3))
+    } finally { h.destroy() }
+  })
+
+  it('held text the snapshot cannot carry resyncs the client; it is not released onto the real sender', async () => {
+    const h = harness()
+    try {
+      const rec = h.add('A', { real: true })
+      h.emit(1)
+      h.sockets.A.bufferedAmount = 300_000 // parks the replay lane
+      await h.replay('A', { forceFull: true })
+      for (let i = 0; i < 20; i++) { h.session.emit('stream_delta', { messageId: 'm1', delta: 'x'.repeat(64 * 1024) }); h.window() }
+      const before = h.wires.A.length
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      assert.deepEqual(h.closes.A, [1013], 'closed to resync, not evicted for backpressure')
+      assert.equal(rec._evicted, undefined)
+      assert.equal(h.wires.A.slice(before).filter((f) => f.type === 'stream_delta').length, 0, 'no held backlog was released')
+    } finally { h.destroy() }
+  })
+
+  it('64 x 64 KiB held and then MISSING-TAIL: the client resyncs instead of settling with the tail missing', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      for (let i = 0; i < 64; i++) { h.session.emit('stream_delta', { messageId: 'm1', delta: 'x'.repeat(64 * 1024) }); h.window() }
+      h.session.emit('stream_delta', { messageId: 'm1', delta: 'MISSING-TAIL' }); h.window()
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      assert.deepEqual(h.closes.A, [1013])
+      assert.equal(h.wires.A.some((f) => f.type === 'stream_delta' && String(f.delta).includes('MISSING-TAIL')), false)
+    } finally { h.destroy() }
+  })
+
+  it('a reply already too large at the plan is not held: its live tail flows, even when the stream ends meanwhile', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.session.emit('stream_delta', { messageId: 'm1', delta: 'P'.repeat(600 * 1024) }); h.window()
+      h.emit(1) // buffered
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      h.window() // the tail
+      h.session.emit('stream_end', { messageId: 'm1' })
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      assert.equal(h.wires.A.filter((f) => f.type === 'stream_delta').map((f) => f.delta).join(''), 'P'.repeat(600 * 1024) + chunk(1))
+      assert.deepEqual(h.closes.A, [])
+    } finally { h.destroy() }
   })
 })

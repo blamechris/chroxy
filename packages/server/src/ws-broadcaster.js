@@ -247,7 +247,7 @@ export class WsBroadcaster {
   }
 
   /**
-   * #9892: a stream's start or end (and a turn's end) retires what any client's replay
+   * #9892: a stream's start or end (and a turn's end, `result` or a stop) retires what any client's replay
    * recorded about it, whether or not that client received the frame (it may have left
    * the session since). Runs after delivery, so the trailing flush a stream_end follows
    * is still trimmed.
@@ -255,11 +255,13 @@ export class WsBroadcaster {
   _forgetReplayRecords(sessionId, message) {
     const type = message?.type
     const byStream = (type === 'stream_start' || type === 'stream_end') && typeof message.messageId === 'string'
-    if (!byStream && type !== 'result' && type !== 'error') return
+    // Only what ends a turn retires the whole session's records. An `error` does not: a
+    // recoverable one (queue_full, a refused command) leaves the reply streaming.
+    if (!byStream && type !== 'result' && type !== 'session_stopped') return
     for (const client of this._clients.values()) {
       if (!client._replayDeltaSkip) continue
-      if (byStream) clearStreamRecords(client, sessionId, message.messageId)
-      else clearSessionRecords(client, sessionId)
+      if (byStream) clearStreamRecords(client, sessionId, message.messageId, { started: type === 'stream_start' })
+      else clearSessionRecords(client, sessionId, { keepHolds: true })
     }
   }
 

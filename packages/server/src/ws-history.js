@@ -2615,8 +2615,6 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // replay" too (the client is subscribed from here on).
   const firstReplayThisConnection = !client?._replayedSessionIds?.has(sessionId)
   noteSessionReplayed(client, sessionId)
-  // #9892: a replay plans from scratch, so skips an earlier one left for this session are void.
-  dropSessionSkips(client, sessionId)
   // #9924: sessions this socket has been sent a non-tail replay of (full, or a
   // cursor delta onto the client's own copy), planned or still running. A tail is
   // a full rebuild of the newest entries only, so one sent after any of those
@@ -2635,6 +2633,9 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     background = false
   }
   const markFullHistory = () => noteSessionReplayed(client, sessionId, { full: true })
+  // #9892: from here the replay writes this session's frames (or finds nothing open), so skips an
+  // earlier replay left are void. Not before the no-op return above: that replay changes nothing.
+  dropSessionSkips(client, sessionId)
   const history = sessionManager.getHistory(sessionId)
   if (history.length === 0) {
     // Nothing retained: the client holds all of it (none), so a later tail could
@@ -2735,12 +2736,18 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // #9892: the open replies this replay plans to snapshot and has not written yet (see
   // replay-delta-skip.js). Settled by the frame's own write, or at the end of the replay.
   const openHolds = new Set()
-  const settleHold = (messageId, outcome, coveredLength = 0) => {
-    if (!openHolds.delete(messageId)) return
-    for (const frame of settleSnapshotHold(client, sessionId, messageId, outcome, coveredLength)) send(ws, frame)
+  // Live text was held back for a snapshot that carries none of it: the client reconnects and
+  // replays, and the plan-time check (an open reply that is too large or truncated is not held)
+  // keeps that from looping. Returns true when it closed the socket.
+  const settleHold = (messageId, outcome, coveredLength = 0, reason = '') => {
+    if (!openHolds.delete(messageId)) return false
+    if (!settleSnapshotHold(client, sessionId, messageId, outcome, coveredLength)) return false
+    log.warn(`replay of session ${sessionId}: live text of reply ${messageId} was held back for a snapshot that cannot carry it (${reason || outcome}); closing so the client reconnects and replays`)
+    try { ws.close(1013, 'Replay resync') } catch (_) { /* already closing */ }
+    return true
   }
   const finishReplay = (incompleteInfo = null) => {
-    for (const messageId of [...openHolds]) settleHold(messageId, 'deliver')
+    for (const messageId of [...openHolds]) settleHold(messageId, 'uncovered', 0, 'the replay ended before it was written')
     // #9015: the permission re-send is the ONLY delivery of the active
     // session's pending prompt on connect (the post-auth resend excludes it), so
     // it runs in a `finally`: a throw from the end frame or the agent re-seed
@@ -2829,35 +2836,42 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // #9892: each open reply is snapshotted when its frame is WRITTEN (writeOpenReply, below), and
   // its live deltas are held for this client until then. See replay-delta-skip.js.
   const pendingFrames = pending.map((p) => {
+    // A reply that is already too large to send whole, or whose history lost text, carries no text
+    // the client could take from a snapshot: nothing to hold, the live frames flow as they always did.
+    let tooLarge = p.truncated
+    if (!tooLarge) { try { tooLarge = estimateFrameBytes(p.entry) > REPLAY_MAX_ENTRY_WIRE_BYTES } catch { tooLarge = true } }
+    if (tooLarge) return p
     holdStreamForSnapshot(client, sessionId, p.entry.messageId)
     openHolds.add(p.entry.messageId)
     return { startSeq: p.startSeq, entry: { [PENDING_STREAM_FRAME]: { messageId: p.entry.messageId, entry: p.entry } } }
   })
   // The snapshot as it is NOW: history's text for the stream, the normalizer's buffered tail.
-  const writeOpenReply = ({ messageId, entry, reduced }) => {
-    if (reduced) {
-      // Too large to send whole: the client has none of the text, so the held frames follow it.
-      sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy, seqOffset)
-      settleHold(messageId, 'deliver')
+  const writeOpenReply = ({ messageId }) => {
+    if (client && !isSessionViewer(client, sessionId)) {
+      settleHold(messageId, 'discard')
       return
     }
     const now = pendingStreamEntries(sessionManager, sessionId).find((p) => p.entry.messageId === messageId)
-    // Closed meanwhile: its recorded entry reaches the client in the catch-up, whole.
-    if (!now || (client && !isSessionViewer(client, sessionId))) {
-      settleHold(messageId, 'discard')
+    if (!now) {
+      // Closed meanwhile: the recorded entry reaches the client in the replay, whole, unless it is
+      // itself too large to send (then a notice carries none of the text).
+      const recorded = [...sessionManager.getHistory(sessionId)].reverse()
+        .find((e) => e?.messageType === 'response' && e.messageId === messageId)
+      let fits = false
+      if (recorded) { try { fits = estimateFrameBytes(recorded) <= REPLAY_MAX_ENTRY_WIRE_BYTES } catch { /* unsendable */ } }
+      settleHold(messageId, fits ? 'covered' : 'uncovered', 0, 'the reply ended and its recorded entry is too large')
       return
     }
     let bytes = 0
     try { bytes = estimateFrameBytes(now.entry) } catch { /* the send reports it */ }
-    if (bytes > REPLAY_MAX_ENTRY_WIRE_BYTES) {
-      sendHistoryEntry(send, ws, sessionId, oversizedReplayPlaceholder(now.entry, bytes, sessionId), client, isSessionBusy, seqOffset)
-      settleHold(messageId, 'deliver')
+    if (now.truncated || bytes > REPLAY_MAX_ENTRY_WIRE_BYTES) {
+      if (settleHold(messageId, 'uncovered', 0, now.truncated ? 'its history lost text' : 'it grew too large to send')) return
+      sendHistoryEntry(send, ws, sessionId, now.truncated ? now.entry : oversizedReplayPlaceholder(now.entry, bytes, sessionId), client, isSessionBusy, seqOffset)
       return
     }
     sendHistoryEntry(send, ws, sessionId, now.entry, client, isSessionBusy, seqOffset)
     // Same synchronous step as the write: what the normalizer still buffers is in the frame above.
-    if (now.truncated) settleHold(messageId, 'deliver')
-    else settleHold(messageId, 'written', ctx.bufferedDeltaLength?.(sessionId, messageId) ?? 0)
+    settleHold(messageId, 'written', ctx.bufferedDeltaLength?.(sessionId, messageId) ?? 0)
   }
   const sliced = pending.length > 0 || backfills.length > 0
   const replayEntries = sliced
@@ -2879,7 +2893,9 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     onOversize: (entry, bytes) => {
       const open = entry[PENDING_STREAM_FRAME]
       if (!open) return oversizedReplayPlaceholder(entry, bytes, sessionId)
-      return { [PENDING_STREAM_FRAME]: { messageId: open.messageId, entry: oversizedReplayPlaceholder(open.entry, bytes, sessionId), reduced: true } }
+      // It grew past the limit since the plan: the same as at the write.
+      if (settleHold(open.messageId, 'uncovered', 0, 'it grew too large to send')) return null
+      return oversizedReplayPlaceholder(open.entry, bytes, sessionId)
     },
     // #9021: a throwing entry STOPS the replay (no later entry is sent, so the
     // client's per-entry cursor cannot move past the gap) and ends it with an

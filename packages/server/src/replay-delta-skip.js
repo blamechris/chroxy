@@ -28,15 +28,13 @@
  */
 
 const keyOf = (sessionId, messageId) => `${sessionId}:${messageId}`
-// Live text held for a snapshot that is still to be written, per stream.
-const MAX_HELD_CHARS = 4 * 1024 * 1024
 
 function record(client, sessionId, messageId, create) {
   const key = keyOf(sessionId, messageId)
   let rec = client._replayDeltaSkip?.get(key)
   if (!rec && create) {
     if (!client._replayDeltaSkip) client._replayDeltaSkip = new Map()
-    rec = { holds: 0, skip: 0, held: [], heldChars: 0 }
+    rec = { holds: 0, skip: 0, dropped: false, invalid: false }
     client._replayDeltaSkip.set(key, rec)
   }
   return rec
@@ -56,39 +54,51 @@ export function holdStreamForSnapshot(client, sessionId, messageId) {
  * The replay is done with its snapshot of this stream. `outcome`:
  *  - `written`: the snapshot frame was just written; `coveredLength` characters of the
  *    live stream are in it and not yet sent (recorded as the skip).
- *  - `deliver`: the snapshot did not carry the held text; the held frames are returned.
- *  - `discard`: the text is covered some other way (the stream ended and its recorded
- *    entry follows, the client left); the held frames are dropped.
- * Returns the frames to send to the client now.
+ *  - `covered`: the stream ended and a recorded entry the replay still sends carries the text.
+ *  - `discard`: the client left the session; nothing is owed.
+ *  - `uncovered`: no replay frame carries the text of the frames held back.
+ * Returns true when the client has lost live text no replay frame carries and must resync.
  */
 export function settleSnapshotHold(client, sessionId, messageId, outcome, coveredLength = 0) {
   const rec = client && record(client, sessionId, messageId, false)
-  if (!rec) return []
+  if (!rec) return false
   rec.holds = Math.max(0, rec.holds - 1)
-  if (outcome === 'written') {
-    rec.held = []; rec.heldChars = 0
-    if (rec.holds === 0 && coveredLength > 0) rec.skip = coveredLength
-  }
-  let out = []
-  if (rec.holds === 0) {
-    if (outcome === 'deliver') out = rec.held
-    rec.held = []; rec.heldChars = 0
-  }
+  if (outcome === 'written' && rec.holds === 0 && coveredLength > 0) rec.skip = coveredLength
+  const resync = rec.dropped && outcome !== 'discard' && (outcome === 'uncovered' || rec.invalid)
+  if (rec.holds === 0) rec.dropped = false
   prune(client, sessionId, messageId, rec)
-  return out
+  return resync
 }
 
-/** The stream started or ended: nothing recorded for it applies to what follows. */
-export function clearStreamRecords(client, sessionId, messageId) {
-  client?._replayDeltaSkip?.delete(keyOf(sessionId, messageId))
+/**
+ * The stream ended (`started` false) or a stream with this id started. A record whose
+ * snapshot is still to be written stays: it settles when the snapshot does. One that
+ * started a new stream under a held id is marked invalid, so its settlement resyncs.
+ */
+export function clearStreamRecords(client, sessionId, messageId, { started = false } = {}) {
+  const rec = record(client, sessionId, messageId, false)
+  if (!rec) return
+  if (rec.holds > 0) {
+    if (started) rec.invalid = true
+    rec.skip = 0
+    return
+  }
+  client._replayDeltaSkip.delete(keyOf(sessionId, messageId))
 }
 
-/** The client no longer views the session, or the turn is over: forget its records. */
-export function clearSessionRecords(client, sessionId) {
+/**
+ * Forget a client's records for a session. `keepHolds`: the turn ended but a snapshot is
+ * still to be written; those records settle with it.
+ */
+export function clearSessionRecords(client, sessionId, { keepHolds = false } = {}) {
   const records = client?._replayDeltaSkip
   if (!records || records.size === 0) return
   const prefix = `${sessionId}:`
-  for (const key of [...records.keys()]) if (key.startsWith(prefix)) records.delete(key)
+  for (const [key, rec] of [...records]) {
+    if (!key.startsWith(prefix)) continue
+    if (keepHolds && rec.holds > 0) rec.skip = 0
+    else records.delete(key)
+  }
 }
 
 /** A new replay plans from scratch: skips left by an earlier one for this session are void (holds stay). */
@@ -114,10 +124,7 @@ export function trimCoveredDelta(client, message) {
   const rec = records.get(key)
   if (!rec) return message
   if (rec.holds > 0) {
-    if (rec.heldChars + message.delta.length <= MAX_HELD_CHARS) {
-      rec.held.push(message)
-      rec.heldChars += message.delta.length
-    }
+    rec.dropped = true
     return null
   }
   if (message.delta.length <= rec.skip) {
