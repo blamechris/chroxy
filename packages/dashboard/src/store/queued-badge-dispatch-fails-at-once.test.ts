@@ -113,3 +113,23 @@ describe('a Queued badge the daemon never backed (#9800)', () => {
     expect(session().messages.filter((m) => m.type === 'user_input').map((m) => m.content)).toEqual(['two'])
   })
 })
+
+describe('a message the daemon refused is marked on its bubble (#9844)', () => {
+  const refusal = { ...ackFrame('second', 'rejected', 'not_dispatched'), reason: 'connection_not_authorized' }
+  const userBubbles = () => session().messages.filter((m) => m.type === 'user_input').map((m) => [m.id, m.content, m.notSent])
+
+  it('refused and not retry-safe: no Queued badge, the text kept, the bubble reads not sent', () => {
+    seedBelievedBusy()
+    sendWhileBelievedBusy('second', 'second message')
+    handleMessage(refusal, ctx)
+    expect(queuedIds()).toEqual([])
+    expect(userBubbles()).toEqual([['second', 'second message', 'refused']])
+  })
+
+  it('a message dispatched normally carries no such mark', () => {
+    seedBelievedBusy()
+    sendWhileBelievedBusy('second', 'second message')
+    handleMessage(ackFrame('second', 'accepted', 'dispatch_started'), ctx)
+    expect(userBubbles()).toEqual([['second', 'second message', undefined]])
+  })
+})

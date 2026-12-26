@@ -115,6 +115,8 @@ export {
   SESSION_STARTING_REASON,
   STOP_DISABLED_REASONS,
   deriveStopDisabledReason,
+  STOP_NOT_SENT_ID_PREFIX,
+  isStopNotSentNotice,
   deriveCreatePermissionModeOptions,
   permissionModeSupport,
   STANDARD_PERMISSION_MODES,
@@ -810,6 +812,7 @@ export {
   NOT_SENT_INTERRUPTED,
   // #9824 — a follow-up whose start failed / that was refused is marked; one cancelled by hand is removed
   NOT_SENT_START_FAILED,
+  NOT_SENT_REFUSED,
   removeFollowUpBubble,
   isNotSentWithoutStop,
   hasDiscardNoticeFor,

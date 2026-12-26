@@ -109,3 +109,23 @@ describe('a Queued badge the daemon never backed (#9800)', () => {
     expect(queuedIds()).toEqual([]);
   });
 });
+
+describe('a message the daemon refused is marked on its bubble (#9844)', () => {
+  const userBubbles = () => state().messages.filter((m) => m.type === 'user_input').map((m) => [m.id, m.content, m.notSent]);
+
+  it('refused and not retry-safe: no Queued badge, the text kept, the bubble reads not sent', () => {
+    seed([{ id: 'second', text: 'second message' }]);
+    _testMessageHandler.handle({
+      type: 'input_ack', sessionId: 's1', clientMessageId: 'second', status: 'rejected', delivery: 'not_dispatched',
+      retrySafe: false, dedupScope: 'process', reason: 'connection_not_authorized',
+    });
+    expect(queuedIds()).toEqual([]);
+    expect(userBubbles()).toEqual([['second', 'second message', 'refused']]);
+  });
+
+  it('a message dispatched normally carries no such mark', () => {
+    seed([{ id: 'second', text: 'second message' }]);
+    ack('second', 'accepted', 'dispatch_started');
+    expect(userBubbles()).toEqual([['second', 'second message', undefined]]);
+  });
+});

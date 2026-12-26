@@ -90,7 +90,7 @@ import {
 import { armDaemonUpdateWatchdog, clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
 import { afterCreateSent } from './create-failure';
 import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, emptyProviderConnection, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
-import { isSessionStarting, buildFolderTrustRequest, deriveStopDisabledReason } from '@chroxy/store-core';
+import { isSessionStarting, buildFolderTrustRequest, deriveStopDisabledReason, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice } from '@chroxy/store-core';
 import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeRequests } from './summarizeRequests';
 import { armSchedulerRequest, failAllSchedulerRequests, SCHEDULER_DISCONNECT_ERROR } from './scheduledTaskRequests';
 import { formatQuestionAnswerSummary } from '../utils/questionAnswerSummary';
@@ -4821,7 +4821,17 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         // Repeated presses do not stack the same notice: skip it while it is still the newest one on screen.
         const shown = get().serverErrors;
         if (shown.length === 0 || shown[shown.length - 1]!.message !== message) {
-          get().addServerError(message, undefined, 'warning');
+          // #9844: its own id prefix is what the reconnect sweep finds it by.
+          set((state) => ({
+            serverErrors: [...state.serverErrors, {
+              id: nextMessageId(STOP_NOT_SENT_ID_PREFIX),
+              category: 'general' as const,
+              message,
+              recoverable: true,
+              timestamp: Date.now(),
+              severity: 'warning' as const,
+            }].slice(-10),
+          }));
         }
       }
       return false;
@@ -7051,6 +7061,23 @@ setStore({
   getState: useConnectionStore.getState,
   setState: useConnectionStore.setState as StoreApi['setState'],
 });
+
+/**
+ * #9844: the "Stop was not sent" notice describes the outage it was raised in, so it goes when the
+ * connection comes back (as in the mobile app, #9732). Found by its own id prefix; every other
+ * notice is left alone. Installed once at startup, below.
+ */
+let stopNotSentSweepInstalled = false;
+export function installStopNotSentSweep(): void {
+  if (stopNotSentSweepInstalled) return;
+  stopNotSentSweepInstalled = true;
+  useConnectionStore.subscribe((state, prev) => {
+    if (state.connectionPhase !== 'connected' || prev.connectionPhase === 'connected') return;
+    if (!state.serverErrors.some(isStopNotSentNotice)) return;
+    useConnectionStore.setState((s) => ({ serverErrors: s.serverErrors.filter((e) => !isStopNotSentNotice(e)) }));
+  });
+}
+installStopNotSentSweep();
 
 // Track server connection status — mark registry entry as connected + persist active server ID
 let _prevConnectionPhase: string | null = null;

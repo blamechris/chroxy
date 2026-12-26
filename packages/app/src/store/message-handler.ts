@@ -1,4 +1,4 @@
-import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential } from '@chroxy/store-core';
+import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -1298,15 +1298,13 @@ export function notifyStopNotSent(message: string, sessionId: string): void {
   useNotificationStore.getState().addServerError(serverError);
 }
 
-const STOP_NOT_SENT_ID_PREFIX = 'stop-not-sent';
-
 /**
  * #9732: the "Stop was not sent" notice describes the outage it was raised in, so it goes when the
  * connection comes back. Found by its own id prefix; every other notice is left alone.
  */
 function clearStopNotSentNotices(): void {
   if (!_store) return;
-  const isMine = (e: ServerError) => e.id.startsWith(`${STOP_NOT_SENT_ID_PREFIX}-`);
+  const isMine = (e: ServerError) => isStopNotSentNotice(e);
   const store = getStore();
   if (store.getState().serverErrors.some(isMine)) {
     store.setState((state: ConnectionState) => ({ serverErrors: state.serverErrors.filter((e) => !isMine(e)) }));
