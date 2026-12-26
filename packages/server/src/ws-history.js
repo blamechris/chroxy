@@ -2720,6 +2720,16 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   for (const entry of history) if (entry && typeof entry._seq === 'number' && entry._seq > coveredSeq) coveredSeq = entry._seq
   let endSeq = latestSeq
 
+  // #9892: the open-reply snapshot taken below reads history, which records a stream
+  // delta when the provider emits it; the live frame for it leaves the event
+  // normalizer's micro-batch window (8-25 ms) later. A snapshot taken in that gap
+  // carries text the live frame then sends again, and the client appends it to the
+  // reply it rebuilt from the snapshot (CHUNK-06 twice in the dashboard smoke). Send
+  // the window's frames first, so they reach this socket ahead of the replay and the
+  // snapshot completes the reply the client already holds, as it does for any
+  // stream that ran ahead of the snapshot.
+  if (client?.clientCapabilities?.has?.(CAPABILITY_HISTORY_INFLIGHT_REPLY)) ctx.flushPendingDeltas?.(sessionId)
+
   send(ws, { type: 'history_replay_start', sessionId, truncated, fullHistory, latestSeq: wireSeq(latestSeq) })
 
   // #7340: ONE exit from the replay, because there are two ways out of it (an

@@ -1328,6 +1328,25 @@ export class EventNormalizer {
   }
 
   /**
+   * #9892: send a session's buffered deltas NOW, through the same `onFlush` path the
+   * timer uses. A caller that is about to read the session's history (a reconnect
+   * replay snapshotting the open reply) uses it so the history and the wire agree:
+   * history records a delta when the provider emits it, the wire gets it when the
+   * window closes.
+   * @param {string} sessionId
+   */
+  flushSessionNow(sessionId) {
+    const entries = this.flushSession(sessionId)
+    if (entries.length === 0 || !this._onFlush) return
+    try {
+      this._onFlush(entries)
+    } catch (err) {
+      const message = err?.message || String(err)
+      log.error(`Session delta flush onFlush callback threw: ${message}${err?.stack ? '\n' + err.stack : ''}`)
+    }
+  }
+
+  /**
    * Internal: flush all deltas via the onFlush callback.
    */
   _flushDeltas() {

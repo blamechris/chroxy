@@ -1193,6 +1193,9 @@ export class WsServer {
     // Context objects for extracted modules (ws-auth.js, ws-history.js)
     this._historyCtx = {
       get clients() { return self.clients },
+      // #9892: a replay that snapshots an open reply sends the normalizer's buffered
+      // deltas first, so the snapshot and the live frames do not overlap.
+      flushPendingDeltas: (sessionId) => self._normalizer.flushSessionNow(sessionId),
       // #5563: index-maintaining active-session mutator for the post-auth
       // restore path (ws-history.js sets activeSessionId once per connect).
       setActiveSession: (client, sid) => self._clientManager.setActiveSession(client, sid),
