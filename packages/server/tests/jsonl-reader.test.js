@@ -16,6 +16,7 @@ import {
   MAX_TRANSCRIPT_BYTES,
   MAX_MESSAGES,
   promptPreview,
+  typedTextOf,
   stripInjectedBlocks,
 } from '../src/jsonl-reader.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
@@ -1025,8 +1026,16 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           ['tilde code fence', '~~~text\n\nskill example\n\n~~~'],
           ['table row', '| Skill | Purpose |\n| --- | --- |\n| one | example |'],
           ['horizontal rule', '---'],
+          ['underscore rule', '___'],
+          ['equals rule', '==='],
+          ['plus bullet', '+ skill: describes the workflow'],
+          ['HTML details block', '<details>\n<summary>Skill guide</summary>\n</details>'],
+          ['HTML div block', '<div>Skill guide</div>'],
+          ['image lead', '![Skill guide](./guide.png)'],
           ['HTML comment', '<!--\n\nSkill implementation notes\n\n-->'],
+          ['inline HTML comment', '- skill <!--\n\nSkill implementation notes\n\n-->'],
           ['backtick lead', '`skill-name` describes the workflow.'],
+          ['inline triple-backtick lead', '```skill-name``` describes the workflow.'],
           ['link lead', '[Skill guide](./guide.md) describes the workflow.'],
         ]
         for (const [name, body] of leads) {
@@ -1034,6 +1043,39 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
             const listing = `${SKILLS}\n\n${body}`
             assert.equal(promptPreview(user(listing)), null)
             assert.equal(promptPreview(user(`${listing}\n\nPlease fix my login bug`)), 'Please fix my login bug')
+          })
+        }
+
+        it('preserves a skills heading inside the person\'s fenced example', () => {
+          const text = '```markdown\n# User skills\nThe following skills are available:\n- a: does a\n```\n\nPlease preserve this heading'
+          assert.equal(typedTextOf(text), text)
+        })
+
+        it('does not treat inline triple-backtick code as an unclosed fence', () => {
+          const text = `${SKILLS}\n\n\`\`\`skill-name\`\`\` describes the workflow.\n\nPlease fix my login bug`
+          assert.equal(typedTextOf(text), 'Please fix my login bug')
+        })
+
+        for (const [name, open, close] of [
+          ['backtick fence', '```markdown', '```'],
+          ['tilde fence', '~~~markdown', '~~~'],
+          ['HTML comment', '<!--', '-->'],
+          ['inline HTML comment', 'My example <!--', '-->'],
+          ['reopened HTML comment', '<!-- first --> <!--', '-->'],
+        ]) {
+          it(`tracks a ${name} before and after a real listing`, () => {
+            const example = `${open}\n${SKILLS}\n${close}\n\nPlease preserve this heading`
+            assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), example)
+            assert.equal(typedTextOf(`${SKILLS}\n\nReview this example:\n${example}`), `Review this example:\n${example}`)
+          })
+          it(`fails closed for an unclosed ${name} inside a listing`, () => {
+            assert.equal(typedTextOf(`${SKILLS}\n${open}\n\nPlease fix my login bug`), null)
+          })
+        }
+
+        for (const lead of ['`login` needs fixing', '[Login](./login.md) needs fixing']) {
+          it(`pins the fail-safe false-drop of typed text starting with ${lead[0]}`, () => {
+            assert.equal(typedTextOf(`${SKILLS}\n\n${lead}`), null)
           })
         }
 

@@ -316,8 +316,8 @@ export function isInjectedHeading(text) {
 }
 
 // Lines that belong to an injected markdown listing: a list item, an indented
-// line, a heading, a bold lead, or a quote, fence, table, rule, comment or link.
-const LISTING_LINE_RE = /^(?:\s*(?:[-*\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*|>|`|~{3,}|\||---(?:\s|$)|<!--|\[)/
+// line, a heading, a bold lead, or a quote, fence, table, rule, HTML, image or link.
+const LISTING_LINE_RE = /^(?:\s*(?:[-*+\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*|>|`|~{3,}|\||(?:---|_{3,}|={3,})(?:\s|$)|<!--|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t/>]|$)|!\[|\[)/
 
 /**
  * Remove harness-injected skills sections, keeping the person's words before
@@ -330,8 +330,7 @@ const LISTING_LINE_RE = /^(?:\s*(?:[-*\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*|>|`
  * internal blank lines and paragraphs inside the listing. A plain paragraph
  * after a blank line is indistinguishable from typed words: preserving the
  * latter can still leak the former without a boundary supplied by the producer.
- * An AGENTS.md
- * block has no end marker this code can anchor on (Codex delivers it as a
+ * An AGENTS.md block has no end marker this code can anchor on (Codex delivers it as a
  * message of its own, and the Codex preview skips it whole), so the whole turn
  * is treated as injected. CRLF and CR line endings are normalized first.
  */
@@ -358,32 +357,38 @@ export function dropInjectedSection(text) {
       prevHeading = false
       sawBlank = false
     }
-    if (!inListing) {
-      kept.push(line)
-      continue
-    }
+    // Track context from the start of the turn: examples in the person's own
+    // fences or comments must not activate a listing.
     if (fence) {
       const close = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)
       if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null
+      if (!inListing) kept.push(line)
       continue
     }
-    if (inComment) {
-      if (line.includes('-->')) inComment = false
-      continue
+    if (!inComment) {
+      if (inListing) {
+        if (line.trim() === '') {
+          sawBlank = true
+          continue
+        }
+        if (sawBlank && !prevHeading && !LISTING_LINE_RE.test(line)) {
+          inListing = false
+        } else {
+          sawBlank = false
+          prevHeading = /^#{1,6}\s/.test(line)
+        }
+      }
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      // CommonMark forbids backticks in a backtick fence's info string;
+      // inline triple-backtick code must not swallow the rest of the turn.
+      if (open && (open[1][0] !== '`' || !open[2].includes('`'))) fence = open[1]
     }
-    if (line.trim() === '') {
-      sawBlank = true
-      continue
+    if (!fence) {
+      // Walk tokens once, including comments after listing text and a comment
+      // reopened after a close on the same line. Ignore tokens inside fences.
+      for (const token of line.matchAll(/<!--|-->/g)) inComment = token[0] === '<!--'
     }
-    if (sawBlank && !prevHeading && !LISTING_LINE_RE.test(line)) {
-      inListing = false
-      kept.push(line)
-      continue
-    }
-    sawBlank = false
-    prevHeading = /^#{1,6}\s/.test(line)
-    fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1] || null
-    inComment = /^\s*<!--/.test(line) && !line.includes('-->')
+    if (!inListing) kept.push(line)
   }
   return kept.join('\n').trim()
 }
