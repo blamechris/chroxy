@@ -56,19 +56,13 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
     const handleListing = (listing: DirectoryListing) => {
       // Nothing awaited (cancelled, superseded, timed out, answered): drop it.
       if (activeRequestRef.current === null) return;
-      // A reply for an older request must not touch the newest one's state.
-      if (listing.requestId && listing.requestId !== activeRequestRef.current) return;
+      // Only the newest request's reply applies. A reply for an older one must
+      // not touch its state, and an unmatchable one (legacy daemon, cannot tell
+      // which folder it is, requestId null) is never selectable: keep waiting,
+      // the real reply or the timeout settles the picker.
+      if (listing.requestId !== activeRequestRef.current) return;
       activeRequestRef.current = null; // consumed
       setLoading(false);
-      if (!listing.requestId) {
-        // Unmatchable: we cannot tell which folder this listing is for, so it
-        // must not be selectable. Navigating or reopening requests afresh.
-        setError('Could not match the folder listing to your request. Go back or reopen and try again.');
-        setEntries([]);
-        setResolvedPath(null);
-        setParentPath(null);
-        return;
-      }
       if (listing.error) {
         setError(listing.error);
         setEntries([]);

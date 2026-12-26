@@ -160,16 +160,13 @@ describe.each([
 });
 
 describe('FolderBrowser unmatchable listing (#9951)', () => {
-  it('shows a recoverable error and keeps Select disabled, then a retry succeeds', () => {
+  it('keeps waiting, never selectable, and a later real reply completes', () => {
     useConnectionStore.setState({ serverCapabilities: { directoryListingRequestIdV1: true } });
     const c = render({ visible: true, initialPath: '/A' });
     // Capable daemon, but a reply with no id at all: cannot be attributed.
     deliver(listing('/Z'));
-    expect(texts(c)).toContain('Could not match');
+    expect(texts(c)).not.toContain('in-Z');
     expect(selectButton(c).props.disabled).toBe(true);
-    // Reopen: a fresh request is issued and can complete normally.
-    update(c, { visible: false, initialPath: '/A' });
-    update(c, { visible: true, initialPath: '/A' });
     deliver(listing('/A', sent[sent.length - 1].requestId as string));
     expect(selectButton(c).props.disabled).toBe(false);
   });
@@ -180,6 +177,72 @@ describe('FolderBrowser unmatchable listing (#9951)', () => {
     deliver(listing('/Z', 'dl-unknown'));
     expect(selectButton(c).props.disabled).toBe(true);
     deliver(listing('/A', sent[0].requestId as string));
+    expect(selectButton(c).props.disabled).toBe(false);
+  });
+});
+
+describe('FolderBrowser legacy daemon, ambiguous replies (#9951)', () => {
+  const legacy = () => useConnectionStore.setState({ serverCapabilities: {} });
+
+  it('out-of-order shorthand replies never enable Select for the abandoned folder', () => {
+    legacy();
+    const onSelect = jest.fn();
+    const c = render({ visible: true, initialPath: '~/a', onSelectPath: onSelect });
+    update(c, { visible: false, initialPath: '~/a', onSelectPath: onSelect });
+    update(c, { visible: true, initialPath: '~', onSelectPath: onSelect });
+    // B's reply arrives first, then A's late reply.
+    deliver(listing('/Users/me'));
+    expect(texts(c)).not.toContain('in-Users/me/a');
+    expect(selectButton(c).props.disabled).toBe(false);
+    deliver(listing('/Users/me/a'));
+    expect(texts(c)).not.toContain('in-Users/me/a');
+    act(() => selectButton(c).props.onPress());
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('/Users/me');
+  });
+
+  it('an ambiguous reply never enables Select, whichever request it belongs to', () => {
+    legacy();
+    const onSelect = jest.fn();
+    const c = render({ visible: true, initialPath: '~/a', onSelectPath: onSelect });
+    update(c, { visible: false, initialPath: '~/a', onSelectPath: onSelect });
+    update(c, { visible: true, initialPath: '~', onSelectPath: onSelect });
+    // `/Users/me/a` could be `~/a` or (if home were that) `~`: unprovable.
+    deliver(listing('/Users/me/a'));
+    expect(selectButton(c).props.disabled).toBe(true);
+    expect(texts(c)).not.toContain('in-Users/me/a');
+    deliver(listing('/Users/me'));
+    expect(selectButton(c).props.disabled).toBe(false);
+    act(() => selectButton(c).props.onPress());
+    expect(onSelect).toHaveBeenCalledWith('/Users/me');
+  });
+
+  it('matches a reply whose path differs only by a trailing slash', () => {
+    legacy();
+    const c = render({ visible: true, initialPath: '/A/' });
+    deliver(listing('/A'));
+    expect(texts(c)).toContain('in-A');
+    expect(selectButton(c).props.disabled).toBe(false);
+  });
+
+  it('a timed-out request does not poison a same-folder retry', () => {
+    legacy();
+    const c = render({ visible: true, initialPath: '~' });
+    act(() => { jest.advanceTimersByTime(8001); });
+    expect(texts(c)).toContain('Request timed out');
+    update(c, { visible: false, initialPath: '~' });
+    update(c, { visible: true, initialPath: '~' });
+    deliver(listing('/Users/me'));
+    expect(texts(c)).toContain('in-Users/me');
+    expect(selectButton(c).props.disabled).toBe(false);
+  });
+
+  it('an unmounted picker does not poison a same-folder retry', () => {
+    legacy();
+    const first = render({ visible: true, initialPath: '~' });
+    act(() => first.unmount());
+    const c = render({ visible: true, initialPath: '~' });
+    deliver(listing('/Users/me'));
     expect(selectButton(c).props.disabled).toBe(false);
   });
 });

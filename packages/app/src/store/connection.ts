@@ -503,6 +503,7 @@ function retireSocket(sock: WebSocket | null): void {
   if (!sock) return;
   // #9925 — its frames still waiting in the queue go with it.
   socketFrameOwners.get(sock)?.retire();
+  resetDirectoryListingRequests(); // #9951 its pending listing replies are lost
   sock.onopen = null;
   sock.onclose = null;
   sock.onerror = null;
@@ -1737,6 +1738,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
             socket.onmessage = null;
             // #9925 — and the frames it delivered that are still queued.
             frameOwner.retire();
+            resetDirectoryListingRequests(); // #9951
             try { socket.close(); } catch { /* already closing */ }
             // Clear the server default like every other teardown (#9159).
             set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
@@ -1850,6 +1852,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       clearHandshakeTimer();
 
       const wasConnected = !useConnectionLifecycleStore.getState().userDisconnected && (useConnectionLifecycleStore.getState().connectionPhase === 'connected' || socketCtx.authReceived === true);
+      resetDirectoryListingRequests(); // #9951 replies on a closed transport never arrive
       set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
 
       // #7456 — the replay window and its live-arrival ledger are
@@ -1951,6 +1954,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // (this attempt errored; the reconnect ladder takes over).
       clearHandshakeTimer();
 
+      resetDirectoryListingRequests(); // #9951
       set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
 
       // #7456 — the replay window and its live-arrival ledger are
