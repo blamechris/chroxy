@@ -30,7 +30,7 @@ import { boundedRegex } from './utils/bounded-regex.js'
 import { probeNodePtyAvailable } from './utils/node-pty-probe.js'
 import { startSessionSignalRelay } from './notifications/session-signal-relay.js'
 import { PushNotificationHandler } from './server-cli/push-notification-handler.js'
-import { StartupDisplay } from './server-cli/startup-display.js'
+import { StartupDisplay, supervisorReportsTerminal } from './server-cli/startup-display.js'
 import { TunnelLifecycleHandler } from './server-cli/tunnel-lifecycle-handler.js'
 import { ServerOrchestrator } from './server-cli/server-orchestrator.js'
 import { hostname, homedir } from 'os'
@@ -456,7 +456,7 @@ function checkNoAuthWarnings({ authRequired, tunnel }) {
 }
 
 // #5368 slice (b): maskToken moved to server-cli/startup-display.js (its only
-// caller was displayQr). Still also inlined in supervisor.js + mask-token.test.js.
+// caller was displayQr); supervisor.js imports it from there.
 
 function wireTunnelEvents(tunnel, wsServer) {
   tunnel.on('tunnel_lost', ({ code, signal }) => {
@@ -1659,6 +1659,7 @@ export async function startCliServer(config) {
     authRequired: !NO_AUTH,
     pushManager,
     maxPayload: config.maxPayload,
+    maxPendingConnectionsPerSource: config.maxPendingConnectionsPerSource,
     noEncrypt: config.noEncrypt,
     // #6564 — `encryptLocalhost` (CHROXY_ENCRYPT_LOCALHOST) forces E2E encryption
     // on loopback too by disabling the plaintext bypass unconditionally. Default
@@ -1836,6 +1837,8 @@ export async function startCliServer(config) {
     apiToken: API_TOKEN,
     showToken: !!config.showToken || process.env.CHROXY_SHOW_TOKEN === '1',
     logger: log,
+    supervised: process.env.CHROXY_SUPERVISED === '1',
+    supervisorTerminal: supervisorReportsTerminal(),
   })
 
   // External URL mode: reverse proxy / custom domain (skip tunnel entirely)

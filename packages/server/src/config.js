@@ -104,6 +104,10 @@ const CONFIG_SCHEMA = {
   // and only threads the model id. Unset → summarize with the session's model.
   summarize: 'object',
   maxPayload: 'number',
+  // How many WebSocket connections one source may hold open before they
+  // authenticate (DEFAULT_MAX_PENDING_CONNECTIONS_PER_SOURCE). The global
+  // pre-auth cap still applies on top.
+  maxPendingConnectionsPerSource: 'number',
   maxToolInput: 'number',
   noEncrypt: 'boolean',
   // #6564 — force E2E encryption on loopback connections too (disable the
@@ -1240,6 +1244,24 @@ export function isFatalConfigWarning(warning) {
 export const DEFAULT_MAX_PAYLOAD_BYTES = 10 * 1024 * 1024
 
 /**
+ * Effective default for `maxPendingConnectionsPerSource` — how many WebSocket
+ * connections one source (see `preAuthSource` in ws-server.js) may hold open
+ * before they authenticate. A legitimate client authenticates within moments of
+ * connecting, so a handful covers a reconnect overlap or a few devices behind
+ * one address, while one source can no longer hold all of the server-wide
+ * pre-auth slots (20). Lives here for the same reason DEFAULT_MAX_PAYLOAD_BYTES
+ * does: the WsServer fallback and CONFIG.md must agree on it.
+ */
+export const DEFAULT_MAX_PENDING_CONNECTIONS_PER_SOURCE = 5
+
+/**
+ * The accepted range for `maxPendingConnectionsPerSource`. A value outside it,
+ * or one that is not a whole number, warns at startup, and the WsServer uses
+ * DEFAULT_MAX_PENDING_CONNECTIONS_PER_SOURCE instead.
+ */
+export const PENDING_CONNECTIONS_PER_SOURCE_RANGE = Object.freeze({ min: 1, max: 1000 })
+
+/**
  * Declarative range checks for the simple numeric config fields (audit P2-6).
  * Each entry replaces a hand-rolled `if (Number.isFinite(value) ...)` block that
  * was copy-pasted ~6 times — a shape where a forgotten `Number.isFinite` guard,
@@ -1259,6 +1281,7 @@ const NUMERIC_RANGE_CHECKS = [
   { key: 'port', min: 1, max: 65535, belowMessage: '(must be 1-65535)', aboveMessage: '(must be 1-65535)' },
   { key: 'maxSessions', min: 1, belowMessage: '(must be >= 1)' },
   { key: 'maxPayload', min: 1024, max: 100 * 1024 * 1024, belowMessage: '(minimum 1KB / 1024 bytes)', aboveMessage: '(maximum 100MB)' },
+  { key: 'maxPendingConnectionsPerSource', min: PENDING_CONNECTIONS_PER_SOURCE_RANGE.min, max: PENDING_CONNECTIONS_PER_SOURCE_RANGE.max, integerOnly: true, belowMessage: '(must be >= 1; the default 5 is used)', aboveMessage: '(maximum 1000; the default 5 is used)', integerMessage: '(must be a whole number; the default 5 is used)' },
   { key: 'resultTimeoutMs', min: 30_000, max: TWENTY_FOUR_HOURS_MS, finiteOnly: true, belowMessage: '(minimum 30000 / 30s)', aboveMessage: '(maximum 86400000 / 24h)' },
   { key: 'streamStallTimeoutMs', min: 5_000, max: TWENTY_FOUR_HOURS_MS, allowZero: true, finiteOnly: true, belowMessage: '(minimum 5000 / 5s; set 0 to disable)', aboveMessage: '(maximum 86400000 / 24h)' },
   { key: 'backgroundShellHardQuiesceMs', min: 60_000, max: TWENTY_FOUR_HOURS_MS, allowZero: true, finiteOnly: true, belowMessage: '(minimum 60000 / 60s; set 0 to disable)', aboveMessage: '(maximum 86400000 / 24h)' },
@@ -1275,9 +1298,16 @@ const NUMERIC_RANGE_CHECKS = [
  * `PORT=Infinity` reaches the comparison and trips the bound — keep that. The
  * timeout fields used `Number.isFinite`, which skips Infinity entirely — keep
  * that too (finiteOnly: true).
+ *
+ * `integerOnly` warns with `integerMessage` for any value that is not a finite
+ * whole number (a fraction or Infinity), before the bounds are compared.
  */
-function validateRange(warnings, key, value, { min, max, allowZero = false, finiteOnly = false, belowMessage, aboveMessage }) {
+function validateRange(warnings, key, value, { min, max, allowZero = false, finiteOnly = false, integerOnly = false, belowMessage, aboveMessage, integerMessage }) {
   if (typeof value !== 'number' || Number.isNaN(value)) return
+  if (integerOnly && !Number.isInteger(value)) {
+    warnings.push(`Invalid value for '${key}': ${value} ${integerMessage}`)
+    return
+  }
   if (finiteOnly && !Number.isFinite(value)) return
   if (allowZero && value === 0) return
   if (min != null && value < min) {
@@ -1846,6 +1876,7 @@ function envKeyForConfig(key) {
     provider: 'CHROXY_PROVIDER',
     providers: 'CHROXY_PROVIDERS',
     maxPayload: 'CHROXY_MAX_PAYLOAD',
+    maxPendingConnectionsPerSource: 'CHROXY_MAX_PENDING_CONNECTIONS_PER_SOURCE',
     maxToolInput: 'CHROXY_MAX_TOOL_INPUT',
     noEncrypt: 'CHROXY_NO_ENCRYPT',
     encryptLocalhost: 'CHROXY_ENCRYPT_LOCALHOST',

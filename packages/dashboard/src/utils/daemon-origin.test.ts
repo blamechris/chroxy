@@ -1,6 +1,6 @@
 /** #8268 — "is this the daemon that served this page?" (jsdom's page is http://localhost:3000). */
 import { describe, it, expect, afterEach } from 'vitest'
-import { isOwnDaemonUrl, isLocalDaemonUrl } from './daemon-origin'
+import { isOwnDaemonUrl, isLocalDaemonUrl, isServingDaemonEndpoint } from './daemon-origin'
 
 afterEach(() => { delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ })
 
@@ -19,6 +19,10 @@ describe('isOwnDaemonUrl', () => {
     expect(isOwnDaemonUrl('ws://localhost:8765/ws')).toBe(false)
     expect(isOwnDaemonUrl('wss://other-host.example.com/ws')).toBe(false)
     expect(isOwnDaemonUrl('ws://192.168.1.20:3000/ws')).toBe(false)
+  })
+
+  it('does not take a host named "loopback" for the local machine', () => {
+    expect(isOwnDaemonUrl('ws://loopback:3000/ws')).toBe(false)
   })
 
   it('rejects garbage', () => {
@@ -40,5 +44,45 @@ describe('isLocalDaemonUrl', () => {
     expect(isLocalDaemonUrl('ws://localhost:8765/ws')).toBe(true)
     expect(isLocalDaemonUrl('wss://other-host.example.com/ws')).toBe(false)
     expect(isLocalDaemonUrl('ws://192.168.1.20:8765/ws')).toBe(false)
+  })
+})
+
+describe('isServingDaemonEndpoint', () => {
+  it('matches the page endpoint with the paired scheme', () => {
+    expect(isServingDaemonEndpoint('ws://localhost:3000/ws')).toBe(true)
+    expect(isServingDaemonEndpoint('ws://127.0.0.1:3000/ws')).toBe(true)
+    expect(isServingDaemonEndpoint('wss://localhost:3000/ws')).toBe(false)
+  })
+
+  it('fills in default ports on both sides', () => {
+    expect(isServingDaemonEndpoint('wss://host.example/ws', 'https://host.example:443/dashboard')).toBe(true)
+    expect(isServingDaemonEndpoint('wss://host.example:443/ws', 'https://host.example/dashboard')).toBe(true)
+    expect(isServingDaemonEndpoint('ws://host.example/ws', 'http://host.example:80/dashboard')).toBe(true)
+    expect(isServingDaemonEndpoint('ws://host.example:443/ws', 'https://host.example/dashboard')).toBe(false)
+    expect(isServingDaemonEndpoint('wss://host.example/ws', 'http://host.example:443/dashboard')).toBe(false)
+  })
+
+  it('localhost matches either loopback literal, in both directions', () => {
+    expect(isServingDaemonEndpoint('ws://127.0.0.1:3000/ws')).toBe(true)
+    expect(isServingDaemonEndpoint('ws://[::1]:3000/ws')).toBe(true)
+    expect(isServingDaemonEndpoint('ws://localhost:3000/ws', 'http://127.0.0.1:3000/dashboard')).toBe(true)
+    expect(isServingDaemonEndpoint('ws://localhost:3000/ws', 'http://[::1]:3000/dashboard')).toBe(true)
+  })
+
+  it('127.0.0.1 and [::1] on the same port are different endpoints', () => {
+    expect(isServingDaemonEndpoint('ws://[::1]:3000/ws', 'http://127.0.0.1:3000/dashboard')).toBe(false)
+    expect(isServingDaemonEndpoint('ws://127.0.0.1:3000/ws', 'http://[::1]:3000/dashboard')).toBe(false)
+  })
+
+  it('a host named "loopback" is not the local machine', () => {
+    expect(isServingDaemonEndpoint('ws://loopback:3000/ws')).toBe(false)
+    expect(isServingDaemonEndpoint('ws://localhost:3000/ws', 'http://loopback:3000/dashboard')).toBe(false)
+  })
+
+  it('rejects another port, another host, a non-http page and garbage', () => {
+    expect(isServingDaemonEndpoint('ws://localhost:8765/ws')).toBe(false)
+    expect(isServingDaemonEndpoint('wss://other.example/ws', 'https://host.example/')).toBe(false)
+    expect(isServingDaemonEndpoint('ws://localhost/ws', 'tauri://localhost/')).toBe(false)
+    expect(isServingDaemonEndpoint('not a url')).toBe(false)
   })
 })

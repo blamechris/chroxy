@@ -179,6 +179,45 @@ describe('generic file reads refuse the config directory and its direct children
     } finally { restoreConfigDir(prev) }
   })
 
+  it('a file in the config dir\'s logs subtree is refused, for an existing name and a missing one', async () => {
+    await mkdir(join(cfg, 'logs'), { recursive: true })
+    await writeFile(join(cfg, 'logs', 'service-out.log'), `line ${MARKER}\n`)
+    assertRefused(await read('.chroxy/logs/service-out.log', home), 'logs file from parent cwd')
+    assertRefused(await read('.chroxy/logs/absent.log', home), 'missing logs file')
+    assertRefused(await read('logs/service-out.log', cfg), 'logs file from config dir cwd')
+  })
+
+  it('a logs directory that is a symlink to elsewhere is covered at its target too', { skip: SKIP_NO_SYMLINK }, async () => {
+    const linkedCfg = join(home, '.chroxy-linked')
+    const target = join(home, 'shared-logs')
+    await mkdir(linkedCfg, { recursive: true })
+    await mkdir(target, { recursive: true })
+    await writeFile(join(target, 'service-out.log'), `line ${MARKER}\n`)
+    await symlink(target, join(linkedCfg, 'logs'))
+    const prev = process.env.CHROXY_CONFIG_DIR
+    process.env.CHROXY_CONFIG_DIR = linkedCfg
+    try {
+      assertRefused(await read('.chroxy-linked/logs/service-out.log', home), 'through the link')
+      assertRefused(await read('shared-logs/service-out.log', home), 'at the link target')
+      assertRefused(await read('service-out.log', target), 'from a cwd inside the target')
+      assertRefused(await read('absent.log', target), 'a missing name inside the target')
+    } finally { restoreConfigDir(prev) }
+  })
+
+  it('FAILS CLOSED when the logs subtree cannot be resolved (a symlink loop)', { skip: SKIP_NO_SYMLINK }, async () => {
+    const loopCfg = join(root, 'loop-logs-cfg')
+    const cwd = join(root, 'loop-logs-cwd')
+    await mkdir(loopCfg, { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    await writeFile(join(cwd, 'plain.txt'), 'plain\n')
+    await symlink(join(loopCfg, 'logs'), join(loopCfg, 'logs'))
+    const prev = process.env.CHROXY_CONFIG_DIR
+    process.env.CHROXY_CONFIG_DIR = loopCfg
+    try {
+      assertRefused(await read('plain.txt', cwd), 'unresolvable logs subtree')
+    } finally { restoreConfigDir(prev) }
+  })
+
   // ── POSITIVE CONTROLS: the rule must not widen into ordinary reads ───────────
 
   it('CONTROL: an ordinary file in a project cwd returns its content', async () => {

@@ -18,7 +18,8 @@
  * floor HERE — never reimplement it in the shell hook or a second JS call site
  * (the #6986/#7001 lesson: divergent copies of a security check are how these
  * bugs happen). A leaf module by design (no EventEmitter, no rule
- * store; its one sibling import is the config-dir resolver) so an HTTP handler can import it without pulling in PermissionManager
+ * store; its sibling imports are the config-dir resolvers and the path
+ * helpers, all leaves themselves) so an HTTP handler can import it without pulling in PermissionManager
  * or joining its permission-rule-store import cycle — the same shape as
  * `redaction.js`, the sanitizer both paths already share.
  *
@@ -26,9 +27,15 @@
  * lstat), which FAILS CLOSED — see {@link isProtectedPathValue}.
  */
 import { realpathSync, lstatSync, statSync } from 'node:fs'
+import { tmpdir, homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import path, { resolve, relative, sep, isAbsolute, dirname, basename, join } from 'node:path'
 import { resolveTargetComponentwiseSync } from './utils/componentwise-resolver.js'
 import { claudeConfigDir, claudeHomeDir } from './utils/claude-config-dir.js'
+import { configDir as chroxyConfigDir } from './config-dir.js'
+import { configProtectedSubtreePaths } from './utils/config-protected-subtrees.js'
+import { createLogger } from './logger.js'
+import { isPathWithin } from './utils/path-containment.js'
 
 // #6794 — hardcoded protected-path floor. Even under lenient settings (auto /
 // acceptEdits / a broad `allow` rule) Chroxy must not SILENTLY auto-approve a
@@ -703,6 +710,35 @@ function _hitsConfigRoot(resolved, secretsOnly, call) {
  * @returns {boolean}
  */
 function _scanResolvedTarget(base, resolved, secretsOnly, carved, call) {
+  // A temp dir written with 8.3 short names (see _withExpandedTmpDir): the
+  // paths with that prefix expanded get the full scan, and the paths as given
+  // get every check except the short-name rule, which only the temp dir's own
+  // known names would trip there (the names below the prefix are the same in
+  // both, and the first scan judges them). Floored when either scan floors, so
+  // a protected root spelled either way is still matched. The expanded paths
+  // are rewritten alike; a carve-out whose relative path that changes is
+  // dropped, so the target gets the full scan.
+  const expandedBase = _withExpandedTmpDir(base, call)
+  const expandedResolved = _withExpandedTmpDir(resolved, call)
+  if (expandedBase === base && expandedResolved === resolved) return _scanTargetForm(base, resolved, secretsOnly, carved, true, call)
+  const expandedCarved = carved && relative(expandedBase, expandedResolved) === relative(base, resolved)
+  return _scanTargetForm(expandedBase, expandedResolved, secretsOnly, expandedCarved, true, call) ||
+    _scanTargetForm(base, resolved, secretsOnly, carved, false, call)
+}
+
+/**
+ * One spelling of a target through the segment scan and the protected-root
+ * checks (see {@link _scanResolvedTarget}). `shortNames` applies the 8.3
+ * short-name rule.
+ * @param {string} base
+ * @param {string} resolved
+ * @param {boolean} secretsOnly
+ * @param {boolean} carved
+ * @param {boolean} shortNames
+ * @param {object} call
+ * @returns {boolean}
+ */
+function _scanTargetForm(base, resolved, secretsOnly, carved, shortNames, call) {
   const rel = relative(base, resolved)
   // Target is inside base's own subtree when the relative path neither is nor
   // begins with `..` (and isn't a foreign absolute — a Windows cross-drive
@@ -721,7 +757,7 @@ function _scanResolvedTarget(base, resolved, secretsOnly, carved, call) {
   // PLAIN_COMPONENT (no separator of either kind, never empty or `..`), so its
   // first three native components are also `pieces[0..2]`.
   const start = carved ? 2 : 0
-  for (let i = start; i < names.length; i++) {
+  for (let i = start; shortNames && i < names.length; i++) {
     if (SHORT_NAME_SEGMENT.test(names[i])) return true
   }
   // Each segment is checked as written (lowercased) and in canonical form; a
@@ -736,7 +772,8 @@ function _scanResolvedTarget(base, resolved, secretsOnly, carved, call) {
     _matchesProtectedSegments(canonical, start, secretsOnly) ||
     _hitsConfigRoot(resolved, secretsOnly, call) ||
     _hitsInboxSocketDir(resolved, call) ||
-    _isSessionsDir(resolved, call)
+    _isSessionsDir(resolved, call) ||
+    _hitsChroxyControlState(resolved, secretsOnly, call)
 }
 
 // Claude Code's inbox sockets live under this directory. It is matched by its
@@ -747,6 +784,193 @@ function _scanResolvedTarget(base, resolved, secretsOnly, carved, call) {
 const INBOX_SOCKET_DIR = 'cc-socks'
 const INBOX_SOCKET_PREFIXES = [['tmp', INBOX_SOCKET_DIR], ['private', 'tmp', INBOX_SOCKET_DIR]]
 const CLAUDE_SESSIONS_DIR = 'sessions'
+
+// Chroxy's own per-session control files and state. No lenient mode and no
+// allow rule answers for a tool call aimed at them: they floor like `.git` does.
+//   - The per-session control files under the OS temp dir, under both floors:
+//     everything at or below one of the bases a session class creates
+//     (`CliSession.PERMISSION_MODE_SIDECAR_BASE`, `ClaudeTuiSession.SINK_BASE`,
+//     `DockerByokSession.ENV_FILE_BASE`), at any depth, except the
+//     `attachments/` subtree of a session directory directly below a base, where
+//     a claude-tui session writes the message attachments the agent reads. Names
+//     are compared in canonical form (see `_tmpControlRelation`), so a spelling
+//     the filesystem treats as the same name is the same name; a misspelt
+//     `attachments` is simply not the attachments subtree.
+//     tests/permission-floor-chroxy-control.test.js fails if a base moves.
+//   - The Chroxy config directory (`configDir()`, which follows
+//     CHROXY_CONFIG_DIR), under both floors: the daemon's configuration, tokens,
+//     logs and the scoped hook settings. The session worktrees Chroxy creates
+//     inside it (CHROXY_CONFIG_WORKSPACE_SUBTREES, strictly below a named
+//     worktree) are workspaces and are judged like any other directory.
+//   - The installed `hooks/` directory beside this module, which holds the
+//     permission hook itself: under the full (write) floor. Reading it is benign.
+// A recursive search that can reach any of these is judged too, see
+// `_searchCoversChroxyControl`.
+function chroxyControlTmpRoots () {
+  const base = tmpdir()
+  return [join(base, 'chroxy-claude-cli'), join(base, 'chroxy-claude-tui'), join(base, 'chroxy-byok')]
+}
+export const CHROXY_CONTROL_TMP_DIRS = Object.freeze(chroxyControlTmpRoots().map((p) => basename(p)))
+
+/**
+ * The OS temp dir as written and as the filesystem spells it in full, when the
+ * written form holds an 8.3 short name (a Windows `%TEMP%` under a long user or
+ * profile name, such as `C:\Users\LONGNA~1\AppData\Local\Temp`). The floor's own
+ * resolution keeps short names (Node's `realpathSync` does not expand them), so
+ * without this a target under the temp dir floors in the written spelling for
+ * its short names, and is not recognised under the temp bases in the expanded
+ * one. Null when there is nothing to expand or the expansion fails. Once per call.
+ * @param {object} call
+ * @returns {{ root: string, written: string[], expanded: string }|null}
+ */
+function _expandedTmpDir(call) {
+  if (call.tmpExpansion !== undefined) return call.tmpExpansion
+  call.tmpExpansion = null
+  try {
+    const pathImpl = call.pathImpl ?? path
+    const written = call.tmpDirFn ? call.tmpDirFn() : tmpdir()
+    const pieces = _pathPieces(written, pathImpl)
+    if (!pieces.some((piece) => SHORT_NAME_SEGMENT.test(segmentName(piece)))) return null
+    const expanded = (call.nativeRealpathFn ?? realpathSync.native)(written)
+    if (typeof expanded === 'string' && pathImpl.isAbsolute(expanded) && expanded !== written) {
+      call.tmpExpansion = { root: _pathRoot(written, pathImpl), written: pieces, expanded }
+    }
+  } catch { /* no expansion: the written spelling is judged as it is */ }
+  return call.tmpExpansion
+}
+
+/**
+ * The absolute `p` with a leading temp-dir prefix in its written short-name
+ * spelling replaced by the expanded one (see _expandedTmpDir); otherwise `p`
+ * unchanged. A piece matches only as the same name: exactly, or on Windows
+ * differing in ASCII case alone. Nothing below the prefix is rewritten, so every
+ * name the target adds is judged as written, short names included.
+ * @param {string} p
+ * @param {object} call
+ * @returns {string}
+ */
+function _withExpandedTmpDir(p, call) {
+  const tmp = _expandedTmpDir(call)
+  if (tmp === null) return p
+  const pathImpl = call.pathImpl ?? path
+  const pieces = _pathPieces(p, pathImpl)
+  if (pieces.length < tmp.written.length) return p
+  const same = (a, b) => a === b || (pathImpl.sep === '\\' && ASCII_PRINTABLE.test(a) && ASCII_PRINTABLE.test(b) && a.toLowerCase() === b.toLowerCase())
+  if (!same(_pathRoot(p, pathImpl), tmp.root)) return p
+  for (let i = 0; i < tmp.written.length; i++) {
+    if (!same(pieces[i], tmp.written[i])) return p
+  }
+  return pathImpl.join(tmp.expanded, ...pieces.slice(tmp.written.length))
+}
+const ASCII_PRINTABLE = /^[\x20-\x7e]*$/
+
+/** The root of `p` (`/`, `C:\\`, `\\\\server\\share\\`), with `/` written as `\\` on Windows. */
+function _pathRoot(p, pathImpl) {
+  const root = pathImpl.parse(p).root
+  return pathImpl.sep === '\\' ? root.replace(/\//g, '\\') : root
+}
+
+/** The non-empty pieces of `p`, split on the platform's separators (`/` alone on POSIX). */
+function _pathPieces(p, pathImpl) {
+  return p.split(pathImpl.sep === '\\' ? /[/\\]+/ : /\/+/).filter((piece) => piece.length > 0)
+}
+/**
+ * The installed `hooks/` directory beside the module at `moduleUrl`, or null
+ * when the module was not loaded from a file (a test runner or bundler that
+ * serves modules over another scheme), so that loading this module never
+ * throws. A root that cannot be determined is listed by nothing.
+ * @param {string} moduleUrl
+ * @returns {string|null}
+ */
+function hooksDirFor(moduleUrl) {
+  let parsed
+  try { parsed = new URL(moduleUrl) } catch { return null }
+  if (parsed.protocol !== 'file:') return null
+  return fileURLToPath(new URL('../hooks', parsed))
+}
+export const CHROXY_HOOKS_DIR = hooksDirFor(import.meta.url)
+
+// Reported once per process: the floor could not name the installed hooks
+// directory, so it judges every path through a directory named `hooks` instead.
+const floorLog = createLogger('permission-floor')
+let _unknownHooksDirReports = 0
+function _reportUnknownHooksDir() {
+  if (_unknownHooksDirReports > 0) return
+  _unknownHooksDirReports++
+  floorLog.warn('The installed hooks directory could not be named from the module location; writes to any path through a directory named "hooks" will ask for permission')
+}
+
+/**
+ * Is `resolved` at or below a directory named `hooks` (compared in lowercased
+ * segment form)? The stand-in for the installed hooks directory when that
+ * directory cannot be named.
+ * @param {string} resolved
+ * @returns {boolean}
+ */
+function _throughHooksSegment(resolved) {
+  return resolved.split(/[/\\]+/).some((piece) => piece.length > 0 && segmentName(piece).toLowerCase() === 'hooks')
+}
+const CHROXY_CONFIG_WORKSPACE_SUBTREES = [['worktrees'], ['orchestration', 'worktrees']]
+
+// The one subtree of a session directory that is not control state.
+const TMP_SESSION_ATTACHMENTS_DIR = 'attachments'
+
+/**
+ * The canonical pieces of the absolute `target` below the absolute `root`
+ * (both compared name by name in canonical form, see canonicalName), `[]` when
+ * they are the same path, or null when `target` is not at or below `root`.
+ * Throws when a name has no canonical form computed, so the caller floors.
+ * @param {string} root
+ * @param {string} target
+ * @param {object} call
+ * @returns {string[]|null}
+ */
+function _canonicalPiecesUnder(root, target, call) {
+  const forms = (p) => p.split(/[/\\]+/).filter((piece) => piece.length > 0).map((piece) => {
+    const form = _canonicalNameIn(segmentName(piece), call)
+    if (form === null) throw new Error('name has no canonical form')
+    return form
+  })
+  const rootPieces = forms(root)
+  const targetPieces = forms(target)
+  if (targetPieces.length < rootPieces.length) return null
+  for (let i = 0; i < rootPieces.length; i++) {
+    if (rootPieces[i] !== targetPieces[i]) return null
+  }
+  return targetPieces.slice(rootPieces.length)
+}
+
+/**
+ * How the absolute `resolved` relates to the per-session temp bases:
+ *   'control'      at or below a base, outside an attachments subtree (floors);
+ *   'attachments'  `<base>/<session>/attachments`, or below it;
+ *   'above'        a strict ancestor of a base (a recursive search reaches it);
+ *   null           none of these.
+ * A name whose canonical form cannot be computed answers 'control'.
+ * @param {string} resolved
+ * @param {object} call
+ * @returns {'control'|'attachments'|'above'|null}
+ */
+function _tmpControlRelation(resolved, call) {
+  let above = false
+  try {
+    for (const root of _protectedRoots(call).control.tmp) {
+      const inside = _canonicalPiecesUnder(root, resolved, call)
+      if (inside !== null) {
+        if (inside.length < 2 || inside[1] !== TMP_SESSION_ATTACHMENTS_DIR) return 'control'
+        // The exempt name is compared unstripped, so `attachments.` and
+        // `attachments:x` (which segmentName strips to it) are not the subtree.
+        const raw = resolved.split(/[/\\]+/).filter((piece) => piece.length > 0)
+        return _canonicalNameIn(raw[raw.length - inside.length + 1], call) === TMP_SESSION_ATTACHMENTS_DIR ? 'attachments' : 'control'
+      }
+      const below = _canonicalPiecesUnder(resolved, root, call)
+      if (below !== null && below.length > 0) above = true
+    }
+  } catch {
+    return 'control'
+  }
+  return above ? 'above' : null
+}
 
 /**
  * A path resolved through its deepest existing ancestor. A component that is
@@ -801,7 +1025,46 @@ function _protectedRoots(call) {
   } catch { /* see above */ }
   // The inbox roots are POSIX paths; there is nothing to resolve elsewhere.
   const inbox = _rootEntry(call.inboxDirs ?? (sep === '/' ? ['/tmp/' + INBOX_SOCKET_DIR, '/private/tmp/' + INBOX_SOCKET_DIR] : []), call)
-  call.protectedRoots = { sessions, inbox: { paths: inbox.paths } }
+  // Chroxy's control state. A root that cannot be determined at all is listed
+  // by nothing, and a root that cannot be resolved keeps its written path. A
+  // failure here can only add a prompt: a target whose names have no
+  // canonical form floors, as it does everywhere in the floor.
+  // Each control root is also listed with a short-name temp-dir prefix
+  // expanded, so a target spelled either way is matched against it.
+  const bothSpellings = (roots) => [...new Set([...roots, ...roots.map((root) => _withExpandedTmpDir(root, call))])]
+  let controlTmp = { paths: [], failed: false }
+  let controlConfig = { paths: [], failed: false }
+  let controlConfigSubtrees = { paths: [], failed: false }
+  let controlHooks = { paths: [], failed: false }
+  try {
+    // As written and, when the temp dir is written with short names, as
+    // expanded (see _expandedTmpDir): a target can be spelled either way.
+    const written = call.tmpDirFn ? CHROXY_CONTROL_TMP_DIRS.map((name) => join(call.tmpDirFn(), name)) : chroxyControlTmpRoots()
+    controlTmp = _rootEntry(bothSpellings(written), call)
+  } catch { /* see above */ }
+  try {
+    controlConfig = _rootEntry(bothSpellings([chroxyConfigDir()]), call)
+  } catch { /* see above */ }
+  // The protected subtrees of the config directory (the file-operation rules'
+  // list), each as spelled under the root and as resolved, so a subtree that is
+  // a link to a directory elsewhere (even one inside a worktree or the session's
+  // project) is judged at its target too.
+  try {
+    controlConfigSubtrees = _rootEntry(controlConfig.paths.flatMap(configProtectedSubtreePaths), call)
+  } catch { /* see above */ }
+  // A hooks directory that cannot be named is reported once and judged by name
+  // instead: every path through a directory named `hooks`.
+  const hooksDir = call.hooksDir !== undefined ? call.hooksDir : CHROXY_HOOKS_DIR
+  const hooksUnknown = hooksDir === null
+  if (hooksUnknown) _reportUnknownHooksDir()
+  try {
+    if (!hooksUnknown) controlHooks = _rootEntry(bothSpellings([hooksDir]), call)
+  } catch { /* see above */ }
+  call.protectedRoots = {
+    sessions,
+    inbox: { paths: inbox.paths },
+    control: { tmp: controlTmp.paths, config: controlConfig.paths, configSubtrees: controlConfigSubtrees.paths, hooks: controlHooks.paths, hooksUnknown },
+  }
   return call.protectedRoots
 }
 
@@ -866,6 +1129,84 @@ function _searchReachesSessions(resolved, call) {
     const below = pathPiecesUnder(resolved, root, path)
     return below !== null && below.length > 0
   })
+}
+
+/**
+ * Are `inside` (the lowercased pieces of a path below the Chroxy config
+ * directory) strictly inside one of the session worktrees Chroxy keeps there?
+ * @param {string[]} inside
+ * @returns {boolean}
+ */
+function _insideConfigWorkspace(inside) {
+  return CHROXY_CONFIG_WORKSPACE_SUBTREES.some((subtree) =>
+    inside.length > subtree.length && subtree.every((name, i) => inside[i] === name))
+}
+
+/**
+ * Is the absolute `resolved` Chroxy's per-session control state (at or below a
+ * temp base, outside an attachments subtree, see `_tmpControlRelation`), or
+ * inside its config directory (see the comment above CHROXY_CONTROL_TMP_DIRS)?
+ * Compared against each root as written and as resolved, so a root that is
+ * itself a link, or is reached through one, is recognised from either side.
+ * @param {string} resolved
+ * @param {boolean} secretsOnly  the read floor: the hooks directory is not judged
+ * @param {object} call
+ * @returns {boolean}
+ */
+function _hitsChroxyControlState(resolved, secretsOnly, call) {
+  const { config, configSubtrees, hooks, hooksUnknown } = _protectedRoots(call).control
+  if (_tmpControlRelation(resolved, call) === 'control') return true
+  if (!secretsOnly && hooks.some((root) => pathPiecesUnder(root, resolved, path) !== null)) return true
+  if (!secretsOnly && hooksUnknown && _throughHooksSegment(resolved)) return true
+  if (configSubtrees.some((root) => pathPiecesUnder(root, resolved, path) !== null)) return true
+  return config.some((root) => {
+    const inside = pathPiecesUnder(root, resolved, path)
+    return inside !== null && !_insideConfigWorkspace(inside)
+  })
+}
+
+/**
+ * Can a search rooted at the absolute `resolved` reach Chroxy's per-session
+ * control files or its config directory, where a direct read of them would
+ * floor? A Grep reads every file it reaches, and its `glob` cannot be shown to
+ * avoid them: both hold files of any name. A search rooted at or below a base
+ * (outside an attachments subtree) or inside the config directory floors
+ * through `_hitsChroxyControlState`; one rooted in an attachments subtree does
+ * not. Here: a search rooted above a temp base or above the config directory
+ * (`$HOME`, `/`, the temp dir itself) floors for a Grep (`recursive`). A Glob
+ * returns names only and is not judged there. A project-rooted search reaches
+ * none of these.
+ * @param {string} resolved
+ * @param {boolean} recursive  the search reads the files it reaches (Grep)
+ * @param {object} call
+ * @returns {boolean}
+ */
+function _searchCoversChroxyControl(resolved, recursive, call) {
+  if (!recursive) return false
+  if (_tmpControlRelation(resolved, call) === 'above') return true
+  const { config, configSubtrees } = _protectedRoots(call).control
+  return [...config, ...configSubtrees].some((root) => {
+    const below = pathPiecesUnder(resolved, root, path)
+    return below !== null && below.length > 0
+  })
+}
+
+/**
+ * The home-directory reading of a target the tools expand: `~` and `~/rest`
+ * name the home directory, and `~name/rest` a sibling of it. Null for any
+ * other target.
+ * @param {string} target
+ * @returns {string|null}
+ */
+function _homeExpanded(target) {
+  if (typeof target !== 'string' || !target.startsWith('~')) return null
+  const slash = target.search(/[/\\]/)
+  const head = slash === -1 ? target : target.slice(0, slash)
+  const rest = slash === -1 ? '' : target.slice(slash + 1)
+  const home = homedir()
+  if (typeof home !== 'string' || home.length === 0) return null
+  const dir = head === '~' ? home : join(dirname(home), head.slice(1))
+  return rest.length > 0 ? join(dir, rest) : dir
 }
 
 /**
@@ -1113,6 +1454,12 @@ function _matchesFloor(input, cwd, secretsOnly) {
     if (targets.length + input.changes.length > FLOOR_MAX_CALL_TARGETS) return true
     for (const changePath of collectChangeTargets(input.changes).paths) targets.push(changePath)
     if (targets.length > FLOOR_MAX_CALL_TARGETS) return true
+  }
+  // A target that starts with `~` is judged as written and as the home path the
+  // tools expand it to.
+  for (const target of [...targets]) {
+    const expanded = _homeExpanded(target)
+    if (expanded !== null) targets.push(expanded)
   }
   // The call's component and byte budgets, checked before any target is resolved.
   let components = 0
@@ -1564,6 +1911,142 @@ export function isFlooredTarget(toolName, input, cwd) {
 }
 
 /**
+ * Is every target of a file tool call inside the session's working directory?
+ * `acceptEdits` approves a file tool without a prompt only when this holds (and
+ * the floor does not apply); anything outside prompts. One predicate for both
+ * pipelines: `permission-manager.js` asks it in process, and the hook asks it
+ * through `POST /permission-floor` (see `evaluateHookFloorRequest`).
+ *
+ * The targets are every present {@link PROTECTED_PATH_INPUT_FIELDS} value and
+ * every `changes[]` path and rename destination; for a Grep or Glob, the
+ * directory it searches from (its `path`, or the cwd) plus any other path field.
+ * Each must be inside the cwd both as written (`..` and absolute paths resolved
+ * against the cwd) and as the filesystem resolves it, following each symlink
+ * component by component as open(2) does; the cwd may match in any of its real
+ * spellings. A Glob `pattern` or Grep `glob` is judged by its path segments
+ * after brace expansion: a `..` segment, a leading `~`, or a fixed leading
+ * part (absolute, or relative to the search root) that does not resolve inside
+ * the cwd can reach outside it, so it is not inside.
+ *
+ * Answers false (prompt) whenever it cannot say: no usable cwd, no target, a
+ * present path field that is not a string, a target that starts with `~` or
+ * holds `$` / `%` variable syntax (the tool, not this check, would expand it),
+ * a malformed or incomplete change list, a call over the floor's size limits,
+ * or any resolution error.
+ * @param {string} toolName
+ * @param {object} input
+ * @param {string} cwd  the session cwd (absolute)
+ * @returns {boolean}
+ */
+export function isInsideSessionScope(toolName, input, cwd) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return false
+  if (typeof cwd !== 'string' || cwd.length === 0 || !isAbsolute(cwd)) return false
+  for (const field of PROTECTED_PATH_INPUT_FIELDS) {
+    const value = input[field]
+    if (value !== undefined && value !== null && typeof value !== 'string') return false
+  }
+  let targets
+  let selectors = []
+  if (SEARCH_ROOT_TOOLS.has(toolName)) {
+    targets = _searchTargets(input)
+    if (targets === null) return false
+    selectors = (toolName === 'Glob' ? [input.pattern, input.glob] : [input.glob]).filter((sel) => sel !== undefined && sel !== null)
+    if (selectors.some((sel) => typeof sel !== 'string')) return false
+  } else {
+    targets = []
+    for (const field of PROTECTED_PATH_INPUT_FIELDS) {
+      if (typeof input[field] === 'string' && input[field].length > 0) targets.push(input[field])
+    }
+    if (input.changes !== undefined) {
+      if (!Array.isArray(input.changes) || input.changes.length + targets.length > FLOOR_MAX_CALL_TARGETS) return false
+      const { complete, paths } = collectChangeTargets(input.changes)
+      if (!complete) return false
+      targets.push(...paths)
+    }
+  }
+  if (targets.length === 0 || targets.length > FLOOR_MAX_CALL_TARGETS) return false
+  let bytes = 0
+  for (const target of targets) {
+    if (typeof target !== 'string' || _exceedsTargetBounds(target)) return false
+    if (target.startsWith('~') || SCOPE_VARIABLE_SYNTAX.test(target)) return false
+    bytes += Buffer.byteLength(target, 'utf8')
+    if (bytes > FLOOR_MAX_CALL_BYTES) return false
+  }
+  // The cwd as written and in every real spelling the filesystem has for it:
+  // resolved through its deepest existing ancestor, as the floor resolves it
+  // (which keeps a Windows 8.3 short name), and `realpathSync.native`, which
+  // expands one. A target is inside when it is under any of them.
+  const resolvedBase = resolve(cwd)
+  const walk = { left: FLOOR_MAX_CALL_WALK }
+  try {
+    const realBase = realpathDeepestAncestorSync(resolvedBase)
+    const spellings = [resolvedBase, realBase]
+    try { spellings.push(realpathSync.native(resolvedBase)) } catch { /* a cwd not created yet has no other spelling */ }
+    const underCwd = (p) => spellings.some((b) => isPathWithin(p, b))
+    const inScope = (target) => {
+      // On POSIX `\` is a name character the floor reads as a separator; a
+      // target holding one is not judged.
+      if (sep === '/' && target.includes('\\')) return false
+      return underCwd(resolve(resolvedBase, target)) && underCwd(resolveTargetComponentwiseSync(realBase, target, walk))
+    }
+    if (!targets.every(inScope)) return false
+    const searchRoot = SEARCH_ROOT_TOOLS.has(toolName) ? effectiveSearchRoot(input) : '.'
+    return selectors.every((sel) => _selectorStaysInScope(sel, searchRoot, inScope))
+  } catch {
+    return false
+  }
+}
+
+// `$NAME`, `${NAME}` and `%NAME%`: variable syntax a tool or shell could expand
+// to a path this check never sees.
+const SCOPE_VARIABLE_SYNTAX = /\$(\{|[A-Za-z_])|%[A-Za-z_][A-Za-z0-9_]*%/
+
+/**
+ * Does a Glob `pattern` / Grep `glob` stay inside the session directory?
+ * Judged per brace alternative and per path segment: a `..` segment, a leading
+ * `~`, variable syntax, or a fixed leading part (the segments before the first
+ * wildcard, taken from the filesystem root for an absolute alternative and from
+ * `searchRoot` for a relative one) that `inScope` rejects once resolved, can
+ * select outside. A name that merely contains `..` (`release..notes.txt`) is an
+ * ordinary name. A brace this cannot expand, and on POSIX any `\\` (an escape
+ * can spell `..`), fail closed.
+ * @param {string} selector
+ * @param {string} searchRoot  the call's search root, as `effectiveSearchRoot` reads it
+ * @param {(target: string) => boolean} inScope
+ * @returns {boolean}
+ */
+function _selectorStaysInScope(selector, searchRoot, inScope) {
+  if (selector.length > GLOB_FLOOR_MAX_LENGTH || SCOPE_VARIABLE_SYNTAX.test(selector)) return false
+  if (sep === '/' && selector.includes('\\')) return false
+  const alternatives = expandGlobBraces(selector)
+  if (alternatives === null) return false
+  for (const alternative of alternatives) {
+    const alt = alternative.trimStart()
+    if (alt.startsWith('~')) return false
+    const segments = alt.split(sep === '/' ? '/' : /[/\\]/)
+    if (segments.some((seg) => seg === '..')) return false
+    const absolute = isAbsolute(alt) || /^[/\\]/.test(alt) || /^[A-Za-z]:/.test(alt)
+    // The fixed leading part: every segment before the first wildcard. It is
+    // resolved like any target (symlinks followed), from the filesystem root
+    // for an absolute alternative and from the search root for a relative one.
+    const fixed = []
+    for (const seg of segments) {
+      if (/[*?[\]{}]/.test(seg)) break
+      fixed.push(seg)
+    }
+    if (absolute) {
+      if (!inScope(fixed.join('/') || '/')) return false
+    } else if (fixed.some((seg) => seg.length > 0)) {
+      // Joined without collapsing: `join` would fold `link/..` before the
+      // component walk, judging the prefix from where the root is written
+      // rather than the directory it names on disk.
+      if (!inScope([searchRoot, ...fixed].join('/'))) return false
+    }
+  }
+  return true
+}
+
+/**
  * Does a patch input carry a non-empty, well-formed `changes` array?
  * @param {object} input
  * @returns {boolean}
@@ -1586,6 +2069,20 @@ function _hasCompleteChangeList(input) {
  * @returns {boolean}
  */
 function globAvoidsKeyFiles(glob) {
+  return globAvoidsExtensions(glob, KEY_FILE_EXTENSIONS)
+}
+
+const KEY_FILE_EXTENSIONS = new Set(['key'])
+
+/**
+ * Can the Grep `glob` provably not select a file with one of `banned`
+ * extensions (lowercase, without the dot)? The rule {@link globAvoidsKeyFiles}
+ * describes, for any set of extensions.
+ * @param {unknown} glob
+ * @param {Set<string>} banned
+ * @returns {boolean}
+ */
+function globAvoidsExtensions(glob, banned) {
   if (typeof glob !== 'string' || glob.length === 0 || glob.length > GLOB_FLOOR_MAX_LENGTH) return false
   // Any `!` can turn a piece into an exclusion under one reading of the field
   // and leave it an include under another, so none can be reasoned about.
@@ -1609,7 +2106,7 @@ function globAvoidsKeyFiles(glob) {
       const last = alt.slice(alt.lastIndexOf('/') + 1)
       const dot = last.lastIndexOf('.')
       const ext = dot === -1 ? '' : last.slice(dot + 1)
-      if (ext.length === 0 || /[*?]/.test(ext) || ext.toLowerCase() === 'key') return false
+      if (ext.length === 0 || /[*?]/.test(ext) || banned.has(ext.toLowerCase())) return false
     }
     judged++
   }
@@ -1645,6 +2142,11 @@ function _searchTargets(input) {
   const targets = [root]
   for (const f of PROTECTED_PATH_INPUT_FIELDS) {
     if (f !== 'path' && typeof input[f] === 'string' && input[f].length > 0) targets.push(input[f])
+  }
+  // A `~` target is judged as written and as the home path it expands to.
+  for (const target of [...targets]) {
+    const expanded = _homeExpanded(target)
+    if (expanded !== null) targets.push(expanded)
   }
   return targets
 }
@@ -1717,6 +2219,10 @@ function _searchRootFloored(toolName, input, cwd) {
       for (const form of forms) {
         if (_hitsInboxSocketDir(form, call) || _isSessionsDir(form, call)) return true
         if (toolName === 'Grep' && !globAvoidsKeyFiles(input.glob) && _searchReachesSessions(form, call)) return true
+        // Chroxy's per-session control files and config directory: a search
+        // rooted in them, or one that can reach them (_searchCoversChroxyControl).
+        if (_hitsChroxyControlState(form, true, call)) return true
+        if (_searchCoversChroxyControl(form, toolName === 'Grep', call)) return true
         // A Grep rooted at a directory holding read-floored files reads them
         // unless a `glob` narrows it (the glob analysis floors one that can
         // select a protected file). A Glob returns names only, so it is not
@@ -1783,6 +2289,15 @@ function _searchReachToConfigRoot(input, cwd, statFn) {
  * without making a real directory unreadable.
  */
 export const floorInternalsForTest = {
+  hooksDirFor,
+  hooksVerdict(resolved, { hooksDir, secretsOnly = false } = {}) {
+    const call = _newCall()
+    call.hooksDir = hooksDir
+    return _hitsChroxyControlState(resolved, secretsOnly, call)
+  },
+  unknownHooksDirReports() {
+    return _unknownHooksDirReports
+  },
   sameName(a, b) {
     return _sameName(a, b, _newCall())
   },
@@ -1812,6 +2327,26 @@ export const floorInternalsForTest = {
       sessionsDir: _isSessionsDir(resolved, call),
       reaches: _searchReachesSessions(resolved, call),
     }
+  },
+  // One resolved target through the segment scan, with the temp dir, its
+  // expanded spelling and root resolution injected, so a Windows host's
+  // short-name temp dir can be simulated anywhere.
+  scanVerdict(base, resolved, { secretsOnly = false, tmpDir, nativeRealpath, resolveRootFn, hooksDir } = {}) {
+    const call = _newCall()
+    call.tmpDirFn = tmpDir === undefined ? undefined : () => tmpDir
+    call.nativeRealpathFn = nativeRealpath
+    call.resolveRootFn = resolveRootFn
+    if (hooksDir !== undefined) call.hooksDir = hooksDir
+    return _scanResolvedTarget(base, resolved, secretsOnly, false, call)
+  },
+  // The temp-dir prefix rewrite alone, with the path module injected, so the
+  // Windows spelling rules can be tested from any host.
+  expandTmpPrefix(p, { tmpDir, nativeRealpath, pathImpl }) {
+    const call = _newCall()
+    call.tmpDirFn = () => tmpDir
+    call.nativeRealpathFn = nativeRealpath
+    call.pathImpl = pathImpl
+    return _withExpandedTmpDir(p, call)
   },
   globAvoidsKeyFiles(glob) {
     return globAvoidsKeyFiles(glob)

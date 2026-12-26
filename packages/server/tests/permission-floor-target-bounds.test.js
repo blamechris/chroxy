@@ -28,14 +28,20 @@ const floored = (tool, file_path) => isFlooredTarget(tool, { file_path }, CWD)
 const FS_CALLS = ['realpathSync', 'lstatSync', 'readlinkSync']
 const countFsCalls = (fn) => {
   const calls = Object.fromEntries(FS_CALLS.map((name) => [name, 0]))
+  // The path each realpath call was given, in order.
+  const realpaths = []
   const originals = FS_CALLS.map((name) => fs[name])
   FS_CALLS.forEach((name, k) => {
-    fs[name] = function (...args) { calls[name]++; return originals[k].apply(this, args) }
+    fs[name] = function (...args) {
+      calls[name]++
+      if (name === 'realpathSync') realpaths.push(String(args[0]))
+      return originals[k].apply(this, args)
+    }
   })
   syncBuiltinESMExports()
   try {
     const value = fn()
-    return { value, calls, total: FS_CALLS.reduce((sum, name) => sum + calls[name], 0) }
+    return { value, calls, realpaths, total: FS_CALLS.reduce((sum, name) => sum + calls[name], 0) }
   } finally {
     FS_CALLS.forEach((name, k) => { fs[name] = originals[k] })
     syncBuiltinESMExports()
@@ -271,15 +277,24 @@ describe('floor: one call\'s filesystem work is bounded', () => {
     const depth = 255
     const cwd = join(root, ...Array.from({ length: depth }, () => 'm'))
     const changes = Array.from({ length: FLOOR_MAX_CALL_TARGETS - 1 }, (_, i) => ({ path: `f${i}.js`, kind: 'update' }))
-    const { value, calls, total } = countFsCalls(() => isFlooredTarget('apply_patch', { file_path: 'a.js', changes }, cwd))
+    const call = (targets) => countFsCalls(() => isFlooredTarget('apply_patch', { file_path: 'a.js', changes: targets }, cwd))
+    const { value, realpaths, total } = call(changes)
     assert.equal(value, false)
-    // One realpath per missing component, and one for `root`, which exists; plus a
-    // small constant for resolving the protected directories once per call (how
-    // many depends on which of them exist on the host). Per target it would be
-    // FLOOR_MAX_CALL_TARGETS times `depth`.
-    assert.ok(calls.realpathSync >= depth + 1 && calls.realpathSync <= depth + 1 + 12,
-      `the cwd is resolved once per call (${calls.realpathSync} realpath calls)`)
-    assert.ok(total <= depth + 1 + 4 * FLOOR_MAX_CALL_TARGETS, `${total} filesystem calls for ${FLOOR_MAX_CALL_TARGETS} targets`)
+    // Under `root`: one realpath per missing component, and one for `root`, which
+    // exists. Per target it would be FLOOR_MAX_CALL_TARGETS times `depth`.
+    const underRoot = realpaths.filter((p) => p === root || p.startsWith(root + sep)).length
+    assert.ok(underRoot >= depth + 1 && underRoot <= depth + 1 + 4,
+      `the cwd is resolved once per call (${underRoot} realpath calls under it)`)
+    // Elsewhere: the protected directories, resolved once per call. How many
+    // calls that takes depends on which of them exist on the host (a missing one
+    // is resolved through its ancestors), so it is compared with a one-target
+    // call rather than with a fixed number.
+    const elsewhere = realpaths.length - underRoot
+    const one = call(changes.slice(0, 1))
+    const oneUnderRoot = one.realpaths.filter((p) => p === root || p.startsWith(root + sep)).length
+    assert.equal(elsewhere, one.realpaths.length - oneUnderRoot, 'the protected directories are resolved once per call')
+    assert.ok(elsewhere <= 64, `${elsewhere} realpath calls for the protected directories`)
+    assert.ok(total <= realpaths.length + 4 * FLOOR_MAX_CALL_TARGETS, `${total} filesystem calls for ${FLOOR_MAX_CALL_TARGETS} targets`)
   })
 
   it('one component walked past FLOOR_MAX_CALL_WALK floors', () => {

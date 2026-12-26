@@ -22,13 +22,46 @@
 import QRCode from 'qrcode'
 import { writeConnectionInfo as defaultWriteConnectionInfo } from '../connection-info.js'
 
-// #2339: small display helper, also inlined in supervisor.js + covered by
-// mask-token.test.js. Moved here with displayQr (its only server-cli caller).
+// #2339: the one token-masking helper, shared with supervisor.js and covered by
+// mask-token.test.js. A token of eight characters or fewer is masked completely:
+// showing four characters at each end would show all of it.
+export const SHORT_TOKEN_MASK = '********'
 export function maskToken(token) {
   if (!token) return ''
-  if (token.length <= 8) return token
+  if (token.length <= 8) return SHORT_TOKEN_MASK
   return `${token.slice(0, 4)}...${token.slice(-4)}`
 }
+
+/**
+ * A URL as written to output that is not an interactive terminal: scheme, host,
+ * port and path only. Userinfo, query and fragment are dropped (an
+ * operator-supplied URL can carry credentials in any of them). Unparseable input
+ * is not written at all.
+ */
+export function urlForNonTerminal(raw) {
+  try {
+    const u = new URL(raw)
+    return `${u.protocol}//${u.host}${u.pathname === '/' ? '' : u.pathname}`
+  } catch {
+    return '(URL not shown)'
+  }
+}
+
+/**
+ * Has the supervisor told this child, for this run, that ITS stdout is an
+ * interactive terminal? The supervisor always sets or clears
+ * CHROXY_SUPERVISOR_STDOUT_TTY itself (never inherited), and the child must have
+ * the supervisor's IPC channel; CHROXY_SUPERVISED alone proves nothing.
+ */
+export function supervisorReportsTerminal(env = process.env, hasIpc = typeof process.send === 'function') {
+  return env.CHROXY_SUPERVISED === '1' && env.CHROXY_SUPERVISOR_STDOUT_TTY === '1' && hasIpc === true
+}
+
+// Written instead of a connect QR when stdout is not an interactive terminal
+// (an installed service's stdout is a log file). Names the CLI command that
+// prints a typeable pairing code and the dashboard form that takes it.
+export const NON_TERMINAL_PAIRING_NOTE =
+  'QR code not shown (output is not a terminal). To pair a device, run `chroxy pair-code` on this machine and enter the code under "Have a code?" in the dashboard.'
 
 export class StartupDisplay {
   /**
@@ -39,17 +72,33 @@ export class StartupDisplay {
    *   showToken: boolean,
    *   logger: { info: Function },
    *   writeConnectionInfo?: Function,
+   *   supervised?: boolean,
+   *   supervisorTerminal?: boolean,
+   *   isTerminal?: () => boolean,
    * }} deps
    *   `writeConnectionInfo` is an optional injection seam (defaults to the real
    *   side-car writer) so tests can capture it without touching ~/.chroxy.
+   *   `supervised`: running as the supervisor's child. Its stdout is a pipe that
+   *   the supervisor re-logs, and the supervisor owns the connect display, so no
+   *   QR is rendered.
+   *   `supervisorTerminal`: the supervisor reported that its own stdout is an
+   *   interactive terminal ({@link supervisorReportsTerminal}); it then prints the
+   *   child's --show-token lines raw to that terminal only.
+   *   `isTerminal`: is this process's stdout an interactive terminal (defaults to
+   *   `process.stdout.isTTY`). The full token is written only when this is true
+   *   or `supervisorTerminal` is; URLs are written in full only when this is true.
    */
-  constructor({ pairingManager, tokenManager, apiToken, showToken, logger, writeConnectionInfo }) {
+  constructor({ pairingManager, tokenManager, apiToken, showToken, logger, writeConnectionInfo, supervised, supervisorTerminal, isTerminal }) {
     this._pairingManager = pairingManager || null
     this._tokenManager = tokenManager || null
     this._apiToken = apiToken
     this._showToken = !!showToken
     this._log = logger
     this._writeConnectionInfo = writeConnectionInfo || defaultWriteConnectionInfo
+    this._supervised = !!supervised
+    this._supervisorTerminal = supervisorTerminal === true
+    this._isTerminal = typeof isTerminal === 'function' ? isTerminal : () => process.stdout.isTTY === true
+    this._pairingNoteShown = false
 
     // Current WebSocket URL + mode label, tracked across all modes (tunnel,
     // external, LAN). Set by the mode branches in startCliServer and read by the
@@ -81,19 +130,39 @@ export class StartupDisplay {
   async displayQr(wsUrlStr, httpUrlStr, modeLabel) {
     const pairingUrl = this.buildPairingUrl(wsUrlStr)
     if (pairingUrl) {
+      // The QR encodes the pairing id; the --show-token lines carry the API token;
+      // an operator-supplied URL can carry credentials. None of them is written to
+      // a non-terminal stdout (see the constructor notes). A showToken loaded from
+      // the config file is held to the same rule as the flag.
+      const terminal = this._isTerminal()
+      const showQr = terminal && !this._supervised
+      const revealToken = this._showToken && (terminal || this._supervisorTerminal)
+      const shownWsUrl = terminal ? wsUrlStr : urlForNonTerminal(wsUrlStr)
+      const shownHttpUrl = httpUrlStr && (terminal ? httpUrlStr : urlForNonTerminal(httpUrlStr))
       console.log(`\n[✓] Server ready! (CLI headless mode, ${modeLabel})\n`)
-      console.log('📱 Scan this QR code with the Chroxy app:\n')
-      const qrText = await QRCode.toString(pairingUrl, { type: 'terminal', small: true })
-      process.stdout.write(qrText)
-      const displayToken = this._showToken ? this._apiToken : maskToken(this._apiToken)
-      console.log(`\nOr connect manually:`)
-      console.log(`   URL:   ${wsUrlStr}`)
+      if (showQr) {
+        console.log('📱 Scan this QR code with the Chroxy app:\n')
+        const qrText = await QRCode.toString(pairingUrl, { type: 'terminal', small: true })
+        process.stdout.write(qrText)
+        console.log(`\nOr connect manually:`)
+      } else {
+        // Once per process: the pairing id refreshes often and would repeat it.
+        if (!this._supervised && !this._pairingNoteShown) {
+          console.log(NON_TERMINAL_PAIRING_NOTE)
+          this._pairingNoteShown = true
+        }
+        console.log(`\nConnect manually:`)
+      }
+      const displayToken = revealToken ? this._apiToken : maskToken(this._apiToken)
+      console.log(`   URL:   ${shownWsUrl}`)
       console.log(`   Token: ${displayToken}`)
-      if (httpUrlStr) {
-        if (this._showToken) {
-          console.log(`   Dashboard: ${httpUrlStr}/dashboard?token=${this._apiToken}`)
+      if (shownHttpUrl) {
+        if (revealToken) {
+          console.log(`   Dashboard: ${shownHttpUrl}/dashboard?token=${this._apiToken}`)
+        } else if (this._showToken) {
+          console.log(`   Dashboard: ${shownHttpUrl}/dashboard (full URL not shown: output is not a terminal)`)
         } else {
-          console.log(`   Dashboard: ${httpUrlStr}/dashboard (use --show-token to see full URL)`)
+          console.log(`   Dashboard: ${shownHttpUrl}/dashboard (use --show-token to see full URL)`)
         }
       }
     }
