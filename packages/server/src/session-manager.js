@@ -1880,6 +1880,65 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * The provider a create with these options runs as: an automatic-route
+   * connection id names its runtime, a configured connection names its runtime,
+   * else the named provider, else this daemon's default. The ONE resolution
+   * shared by `_resolveCreateSessionPlan` and {@link classifyCreateRoute}, so
+   * admission and creation cannot disagree about it. Throws what the connection
+   * registry and `getProvider` throw.
+   * @returns {{ connectionResolution: object|null, resolvedProviderType: string, ProviderClass: Function }}
+   */
+  _resolveCreateRoute({ provider, connectionId, restoredAgentConnection = null, model = null } = {}) {
+    // #9747: a client can send the automatic route back as an explicit choice. It
+    // means "no connection", including when an environment has replaced the
+    // provider, so it only fills in a provider nobody named.
+    const automaticRuntime = automaticConnectionRuntime(connectionId)
+    if (automaticRuntime) {
+      connectionId = undefined
+      provider = provider || automaticRuntime
+    }
+    const connectionResolution = connectionId
+      ? this._agentConnectionRegistry.resolve(connectionId, {
+        provider,
+        restoredSnapshot: restoredAgentConnection,
+        model,
+      })
+      : null
+    const resolvedProviderType = connectionResolution?.definition.runtime || provider || this._providerType
+    return { connectionResolution, resolvedProviderType, ProviderClass: getProvider(resolvedProviderType) }
+  }
+
+  /**
+   * The model a create runs with: only an OMITTED model (`undefined`) takes the
+   * server-config default; an explicit `null` survives (see the plan below).
+   */
+  _defaultedCreateModel(model) {
+    return model === undefined ? this._defaultModel : model
+  }
+
+  /**
+   * What would `createSession` with these routing options run? Resolved exactly
+   * as creation resolves it (same provider, connection id, model and restored
+   * connection, an omitted provider being the daemon default), so a request gate
+   * can apply the shell rules to what will actually run rather than to the
+   * provider string it was sent. A route that cannot be resolved is reported as
+   * such, never as "not a shell": the caller refuses before changing anything,
+   * with the error creation would have thrown.
+   * @param {{ provider?: string, connectionId?: string, model?: (string|null), restoredAgentConnection?: object }} options
+   * @returns {{ userShell: boolean, providerType: string } | { error: Error }}
+   */
+  classifyCreateRoute({ provider, connectionId, model, restoredAgentConnection = null } = {}) {
+    try {
+      const { resolvedProviderType, ProviderClass } = this._resolveCreateRoute({
+        provider, connectionId, restoredAgentConnection, model: this._defaultedCreateModel(model),
+      })
+      return { userShell: ProviderClass?.isUserShell === true, providerType: resolvedProviderType }
+    } catch (error) {
+      return { error }
+    }
+  }
+
+  /**
    * Resolve the validated "create plan" for a session (#6036 — the front-half
    * SRP extraction out of {@link SessionManager#createSession}). Owns exactly
    * the preflight + isolation + provider/preset resolution responsibilities:
@@ -1934,7 +1993,7 @@ export class SessionManager extends EventEmitter {
     // the staleness #3403 avoids — so the marker must be reproduced faithfully.
     // (The prior `??` coalesced null too, contradicting this and the comment that
     // claimed null survived; #6064.)
-    let resolvedModel = model === undefined ? this._defaultModel : model
+    let resolvedModel = this._defaultedCreateModel(model)
 
     // Validate cwd exists. #8856: a restored worktree session's cwd IS its
     // worktree, which the agent inside it can delete (`git worktree remove`).
@@ -2004,23 +2063,8 @@ export class SessionManager extends EventEmitter {
     // binary surfaces as an opaque ENOENT after the session has already
     // appeared in the UI. Runs BEFORE worktree creation so a failed preflight
     // doesn't leave an orphan worktree behind. (#2962)
-    // #9747: a client can send the automatic route back as an explicit choice. It
-    // means "no connection", including when an environment has replaced the
-    // provider, so it only fills in a provider nobody named.
-    const automaticRuntime = automaticConnectionRuntime(connectionId)
-    if (automaticRuntime) {
-      connectionId = undefined
-      provider = provider || automaticRuntime
-    }
-    const connectionResolution = connectionId
-      ? this._agentConnectionRegistry.resolve(connectionId, {
-        provider,
-        restoredSnapshot: restoredAgentConnection,
-        model: resolvedModel,
-      })
-      : null
-    const resolvedProviderType = connectionResolution?.definition.runtime || provider || this._providerType
-    const PreflightProviderClass = getProvider(resolvedProviderType)
+    const { connectionResolution, resolvedProviderType, ProviderClass: PreflightProviderClass } =
+      this._resolveCreateRoute({ provider, connectionId, restoredAgentConnection, model: resolvedModel })
     const resolvedPermissionMode = this._resolveSessionPermissionMode(PreflightProviderClass, {
       permissionMode, nativeResume, isRestore, restorePermissionMode, allowAuto,
     })

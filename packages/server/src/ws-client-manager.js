@@ -453,6 +453,26 @@ export class WsClientManager extends EventEmitter {
   }
 
   /**
+   * Unauthenticated, open connections, counted for the upgrade check: `network`
+   * is every one that was not admitted as local (`client.preAuthLocal`, the
+   * pool the global cap limits), `source` every one admitted under `sourceKey`
+   * (`client.preAuthSource`, the per-source share). Both are set when the
+   * client connected.
+   * @param {string} sourceKey
+   * @returns {{ network: number, source: number }}
+   */
+  countPendingFor(sourceKey) {
+    let network = 0
+    let source = 0
+    for (const [ws, client] of this.clients) {
+      if (client.authenticated || ws.readyState !== 1) continue
+      if (client.preAuthLocal !== true) network++
+      if (client.preAuthSource === sourceKey) source++
+    }
+    return { network, source }
+  }
+
+  /**
    * Check if any authenticated client is actively viewing the given session.
    * @param {string} sessionId
    * @returns {boolean}

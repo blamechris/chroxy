@@ -962,7 +962,7 @@ export function sendClientVisible(socket: WebSocket | null, visible: boolean): v
 
 // Re-export encrypt for wsSend (import is used inside the function)
 import { encrypt } from './crypto';
-import { isOwnDaemonUrl } from '../utils/daemon-origin';
+import { isOwnDaemonUrl, isServingDaemonEndpoint } from '../utils/daemon-origin';
 import { detectStaleBundle, getClientBuildId, getClientVersion, handleStaleBundle } from '../utils/stale-bundle';
 
 // ---------------------------------------------------------------------------
@@ -2152,13 +2152,19 @@ function handleTokenRotated(msg: Record<string, unknown>, _get: MsgGet, _set: Ms
   const { token: newToken } = sharedTokenRotated(msg);
   if (newToken) {
     applySettledCredential(_ctx, credentialSettlements.get(_ctx)?.rotate(newToken) ?? null, true);
-    // Update the URL's credential alongside the owned connection stores.
     console.log('[ws] Server token rotated — updating stored token');
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.set('token', newToken);
-      window.history.replaceState(null, '', url.toString());
-    } catch { /* non-critical */ }
+    // The page URL's credential belongs to the daemon serving this page: a reload
+    // and the "this machine" connection send it back to that origin. Only a
+    // connection to that same endpoint (host, port and scheme of the page's own
+    // origin, whether or not it is also a registry entry) updates it; any other
+    // daemon's rotated token stays in that daemon's own records, updated above.
+    if (isServingDaemonEndpoint(_ctx.url)) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('token', newToken);
+        window.history.replaceState(null, '', url.toString());
+      } catch { /* non-critical */ }
+    }
   } else {
     console.log('[ws] Server token rotated — re-authentication required');
   }

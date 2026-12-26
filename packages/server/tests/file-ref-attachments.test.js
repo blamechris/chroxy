@@ -4,7 +4,7 @@
  */
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync, realpathSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { validateAttachments, resolveFileRefAttachments } from '../src/handler-utils.js'
@@ -184,4 +184,77 @@ describe('resolveFileRefAttachments', () => {
     )
     assert.strictEqual(result[0].name, 'readme.md')
   })
+})
+
+describe('resolveFileRefAttachments and the config directory', () => {
+  // The session cwd is an ANCESTOR of a relocated config directory, so every
+  // path below passes the project containment check; only the config-directory
+  // rule can refuse them.
+  const MARKER = 'fixture-marker-3c7d'
+  let root, cfg, savedEnv
+  const text = (att) => Buffer.from(att.data, 'base64').toString('utf-8')
+  const refused = (att) => {
+    assert.ok(!text(att).includes(MARKER), 'the file content is not returned')
+    assert.match(text(att), /config directory is managed by the daemon/)
+  }
+
+  before(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-fileref-cfg-')))
+    cfg = join(root, 'state', 'chroxy')
+    mkdirSync(join(cfg, 'worktrees', 'w1'), { recursive: true })
+    mkdirSync(join(cfg, 'archive'), { recursive: true })
+    writeFileSync(join(cfg, 'info.json'), `{"value":"${MARKER}"}\n`)
+    writeFileSync(join(cfg, 'archive', 'index.json'), `${MARKER} archive\n`)
+    writeFileSync(join(cfg, 'worktrees', 'w1', 'app.js'), 'export const a = 1\n')
+    writeFileSync(join(root, 'notes.txt'), 'ordinary note\n')
+    savedEnv = process.env.CHROXY_CONFIG_DIR
+    process.env.CHROXY_CONFIG_DIR = cfg
+  })
+  after(() => {
+    if (savedEnv === undefined) delete process.env.CHROXY_CONFIG_DIR
+    else process.env.CHROXY_CONFIG_DIR = savedEnv
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it('refuses a file directly in the config directory', () => {
+    const [att] = resolveFileRefAttachments([{ type: 'file_ref', path: 'state/chroxy/info.json' }], root)
+    refused(att)
+  })
+
+  it('refuses a missing name directly in the config directory with the same reply', () => {
+    const [att] = resolveFileRefAttachments([{ type: 'file_ref', path: 'state/chroxy/absent.json' }], root)
+    assert.match(text(att), /config directory is managed by the daemon/)
+  })
+
+  it('refuses a file in the archive subtree', () => {
+    const [att] = resolveFileRefAttachments([{ type: 'file_ref', path: 'state/chroxy/archive/index.json' }], root)
+    refused(att)
+  })
+
+  it('refuses a link in the project that points at a file directly in the config directory', { skip: SKIP_NO_SYMLINK }, () => {
+    symlinkSync(join(cfg, 'info.json'), join(root, 'alias.json'))
+    const [att] = resolveFileRefAttachments([{ type: 'file_ref', path: 'alias.json' }], root)
+    refused(att)
+  })
+
+  it('refuses when the session cwd is the config directory itself', () => {
+    const [att] = resolveFileRefAttachments([{ type: 'file_ref', path: 'info.json' }], cfg)
+    refused(att)
+  })
+
+  it('refuses a differently-cased spelling on a case-insensitive volume', (t) => {
+    if (!existsSync(join(root, 'STATE', 'CHROXY', 'INFO.JSON'))) return t.skip('case-sensitive volume')
+    const [att] = resolveFileRefAttachments([{ type: 'file_ref', path: 'STATE/Chroxy/INFO.json' }], root)
+    refused(att)
+  })
+
+  it('still reads an ordinary file and a file in a config subtree', () => {
+    const [plain, sub] = resolveFileRefAttachments([
+      { type: 'file_ref', path: 'notes.txt' },
+      { type: 'file_ref', path: 'state/chroxy/worktrees/w1/app.js' },
+    ], root)
+    assert.equal(text(plain), 'ordinary note\n')
+    assert.equal(text(sub), 'export const a = 1\n')
+  })
+
 })

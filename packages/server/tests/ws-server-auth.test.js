@@ -1497,13 +1497,33 @@ describe('WsServer with TokenManager', () => {
 
 describe('Pre-auth connection limit', () => {
   let server
+  // Every socket a test opens, terminated after it whatever the outcome.
+  const sockets = []
 
   afterEach(async () => {
+    for (const ws of sockets.splice(0)) ws.terminate()
     if (server) {
       server.close()
       server = null
     }
   })
+
+  // Each connection comes from its own source through the tunnel (a loopback
+  // socket carrying the address Cloudflare reports), so the global pool is the
+  // limit being exercised. Local connections are limited by the per-source
+  // share instead, see ws-server-preauth-per-source.test.js.
+  const viaTunnel = (i) => ({ headers: { 'cf-connecting-ip': `203.0.113.${i + 1}` } })
+
+  /** Open a connection; resolves 'open' or the status of a refused upgrade, bounded by a timeout. */
+  function attempt(port, opts, label) {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`, opts)
+    sockets.push(ws)
+    return withTimeout(new Promise((resolve) => {
+      ws.once('open', () => resolve('open'))
+      ws.once('unexpected-response', (_req, res) => resolve(res.statusCode))
+      ws.once('error', () => resolve('error'))
+    }), 3000, label)
+  }
 
   it('rejects new connections when pre-auth limit is reached', async () => {
     const MAX_PENDING = 3
@@ -1515,31 +1535,10 @@ describe('Pre-auth connection limit', () => {
     })
     const port = await startServerAndGetPort(server)
 
-    // Open MAX_PENDING unauthenticated connections
-    const pending = []
     for (let i = 0; i < MAX_PENDING; i++) {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}`)
-      await new Promise((resolve, reject) => {
-        ws.once('open', resolve)
-        ws.once('error', reject)
-      })
-      pending.push(ws)
+      assert.equal(await attempt(port, viaTunnel(i), `pending connection ${i} should open`), 'open')
     }
-
-    // The next connection should be rejected with 503
-    const rejected = new WebSocket(`ws://127.0.0.1:${port}`)
-    const rejectPromise = new Promise(resolve => {
-      rejected.on('unexpected-response', (_req, res) => resolve({ event: 'unexpected-response', statusCode: res.statusCode }))
-      rejected.on('close', () => resolve({ event: 'close' }))
-      rejected.on('error', () => resolve({ event: 'error' }))
-    })
-    const result = await withTimeout(rejectPromise, 3000, 'Expected rejected connection to close')
-    if (result.event === 'unexpected-response') {
-      assert.strictEqual(result.statusCode, 503, 'Should reject with 503')
-    }
-
-    // Clean up
-    for (const ws of pending) ws.close()
+    assert.equal(await attempt(port, viaTunnel(MAX_PENDING), 'Expected the next connection to be refused'), 503)
   })
 
   it('allows new connections after pending ones authenticate', async () => {
@@ -1552,38 +1551,20 @@ describe('Pre-auth connection limit', () => {
     })
     const port = await startServerAndGetPort(server)
 
-    // Fill up pending slots
-    const ws1 = new WebSocket(`ws://127.0.0.1:${port}`)
-    await new Promise((resolve, reject) => {
-      ws1.once('open', resolve)
-      ws1.once('error', reject)
-    })
-    const ws2 = new WebSocket(`ws://127.0.0.1:${port}`)
-    await new Promise((resolve, reject) => {
-      ws2.once('open', resolve)
-      ws2.once('error', reject)
-    })
+    // Fill the global pool, and prove it is full.
+    assert.equal(await attempt(port, viaTunnel(0), 'first pending connection should open'), 'open')
+    const ws1 = sockets[sockets.length - 1]
+    assert.equal(await attempt(port, viaTunnel(1), 'second pending connection should open'), 'open')
+    assert.equal(await attempt(port, viaTunnel(2), 'a third connection should be refused while the pool is full'), 503)
 
     // Authenticate ws1 to free a slot
     const messages1 = []
     ws1.on('message', (data) => messages1.push(JSON.parse(data.toString())))
     ws1.send(JSON.stringify({ type: 'auth', token: 'test-token' }))
-    await waitForMessage(messages1, 'auth_ok')
+    await withTimeout(waitForMessage(messages1, 'auth_ok'), 3000, 'ws1 should authenticate')
 
-    // Now a new connection should succeed
-    const ws3 = new WebSocket(`ws://127.0.0.1:${port}`)
-    await withTimeout(
-      new Promise((resolve, reject) => {
-        ws3.once('open', resolve)
-        ws3.once('error', reject)
-      }),
-      2000,
-      'New connection should succeed after auth freed a slot'
-    )
-
-    ws1.close()
-    ws2.close()
-    ws3.close()
+    // Now a new connection from another source succeeds
+    assert.equal(await attempt(port, viaTunnel(3), 'New connection should succeed after auth freed a slot'), 'open')
   })
 
   it('does not count authenticated connections toward the limit', async () => {

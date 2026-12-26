@@ -1,7 +1,7 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, symlinkSync, rmSync, realpathSync, readFileSync, writeFileSync, chmodSync } from 'node:fs'
-import path, { join } from 'node:path'
+import path, { join, relative, resolve, isAbsolute, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { PermissionManager } from '../src/permission-manager.js'
@@ -61,16 +61,30 @@ const hookFloors = (tool, input, cwd) => evaluateHookFloorRequest({ tool_name: t
 
 // The same verdict through the in-process manager (both lenient modes) and the
 // function behind the hook's floor probe.
-async function assertBoth(tool, input, expected, label, cwd = project) {
+// Written for these tests, independent of the code under test: is a target
+// outside the session directory as written? (Search tools default to the cwd.)
+function outsideAsWritten(tool, input, cwd) {
+  const target = (tool === 'Grep' || tool === 'Glob') ? (input.path || '.') : (input.file_path ?? input.notebook_path ?? input.path)
+  const rel = relative(cwd, resolve(cwd, target))
+  return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
+}
+
+// `outside`: the target is outside the session directory, by default as written.
+async function assertBoth(tool, input, expected, label, cwd = project, outside = outsideAsWritten(tool, input, cwd)) {
+  // acceptEdits also prompts for a target the floor clears when it lies outside
+  // the session directory (accept-edits-session-directory.test.js); a cleared
+  // target inside it does not prompt.
   for (const mode of ['auto', 'acceptEdits']) {
-    assert.equal(await inProcessPrompts(tool, input, mode, cwd), expected, `${label}: ${tool} in-process ${mode}`)
+    const want = expected || (mode === 'acceptEdits' && outside)
+    assert.equal(await inProcessPrompts(tool, input, mode, cwd), want, `${label}: ${tool} in-process ${mode}`)
   }
   assert.equal(hookFloors(tool, input, cwd), expected, `${label}: ${tool} hook`)
 }
 
-async function assertAllReadTools(target, expected, label, cwd) {
+async function assertAllReadTools(target, expected, label, cwd, outside) {
   for (const tool of READ_TOOLS) {
-    await assertBoth(tool, tool === 'Read' ? { file_path: target } : { path: target }, expected, label, cwd)
+    const input = tool === 'Read' ? { file_path: target } : { path: target }
+    await assertBoth(tool, input, expected, label, cwd ?? project, outside ?? outsideAsWritten(tool, input, cwd ?? project))
   }
 }
 
@@ -204,7 +218,8 @@ describe('inbox socket directory', () => {
   it('does not floor a symlink that leads somewhere else', { skip: SYMLINK_SUPPORTED ? false : SKIP_NO_SYMLINK }, async () => {
     const link = join(project, 'plain-link')
     symlinkSync('/tmp/other-dir/inbox', link)
-    await assertAllReadTools(join(link, 'a1.sock'), false, 'control link')
+    // The link leads out of the project, so acceptEdits prompts for it.
+    await assertAllReadTools(join(link, 'a1.sock'), false, 'control link', project, true)
   })
 })
 

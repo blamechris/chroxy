@@ -11,9 +11,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Chroxy no longer limits how many sessions can be open by default (it used to stop at 5). To keep a cap, set `maxSessions` in your config or `CHROXY_MAX_SESSIONS`; leave it unset or set it to `0` for no limit. With no limit, every saved session is restored at startup.
 
+## [0.11.15] - 2026-12-25
+
+### Added
+
+- Desktop settings has a Default permissions choice, next to the default provider and model, that sets the permission mode new sessions start in when none is chosen. Changing it asks you to confirm in a native dialog, and the starting value is Approve. A session's permission mode change is saved at once, so reopening a session from the sidebar or restoring after a daemon restart brings it back in its saved mode, falling back to the current default for older sessions (#9898).
+- An opt-in local relay can tell you when a session finishes, is blocked or needs you. Notices are saved before delivery, retried per destination and not repeated, and name a session by a generated label unless you allow its display name. They go to a local Indy mailbox and a local Claude mail stub, and the existing push pipeline carries ones that need you. Claude session notices can also be sent through a send-only Gmail connection to the authorized account (#9891, #9893, #9894, #9895, #9896).
+- A Codex startup hook, opt-in, shows shared Indy notices (project, session label, state and time) when Codex starts, without adding anything to the model's context (#9897).
+- Agents that control Chroxy sessions can change a session's permission mode and close it, and get a confirmation that says whether the change was applied, refused or its reply was lost. A reply to a roster or subscription request is now matched to its request, and an answer to a permission request reports whether it was the decision that won (#9866, #9868, #9865).
+- `claude-opus-5-6` is offered in the model pickers in the app and dashboard. A `/model <id>` typed in a Claude Code (SDK or CLI) session now changes the session's model, or is refused with a reason, instead of being sent to Claude Code as a prompt (#9917).
+
+### Changed
+
+- `acceptEdits` auto-approves file tools only inside the session's working directory and asks before anything else (#9964).
+- The permission floor also covers Chroxy's per-session control files and configuration, including Windows short-name temp paths (#9964).
+- Unauthenticated connections are limited per source (#9964).
+- File attachments follow the same daemon-state exclusion as the file viewer (#9964).
+- Token-bearing QR codes are not written to non-interactive output such as the service log (#9964).
+- Admission of a user-shell session is checked against the provider the session actually resolves to (#9964).
+- The dashboard's link rendering runs in linear time (#9964).
+- A rotated token from another registered server no longer changes the serving daemon's page URL (#9964).
+- On connect, the server paces replays as one budget per socket: the session you just opened replays first, and background sessions get their newest entries instead of full history, so a slow link is no longer closed and reconnected into the same burst. The app handles connect bursts in short slices with one store update each, so a tap no longer waits behind them (#9931, #9932).
+- The mobile app on a phone folds the notices above the chat into a one-line bar and caps their height when expanded, so the chat keeps most of the screen. Session tabs, the composer and header controls are more compact on phones and large phones, the expanded status bar closes on a tab switch, and the session overview and tab strip stay still while sessions update (#9913, #9915, #9916, #9919, #9929, #9945).
+- The first-run wizard in the desktop app separates required dependencies from AI providers and checks for Codex and Gemini (#8782).
+- Conversation titles and previews show what you typed: pasted-content wrappers are unwrapped and injected skill and `AGENTS.md` instructions are skipped, including for existing conversations (#9923).
+- The Skills panel shows the reason beside a skill whose toggle the daemon refused, and Anthropic-compatible (BYOK) sessions can now toggle skills (#9826).
+
 ### Fixed
 
 - In a Gemini session, a tool call no longer shows above the "Thought" row that came before it after you switch to another session and back or reload. Each reasoning block now ends before the tool call or reply that follows it, and reasoning that resumes after a tool gets its own "Thought" row, so the rebuilt conversation lists the rows in the order they appeared live. Conversations recorded before this fix keep their old order (#9848).
+- An ACP agent's "Thought" row stays above its reply after a rebuild (#9821).
+- A queued follow-up is a queue entry again after a dashboard or app rebuild, and one you cancelled or edited disappears everywhere; only a daemon drop or refusal reads "Not sent". Cancelling a queued follow-up the daemon no longer holds now clears its Queued badge (#9825, #9824, #9883).
+- A client that connects while the daemon holds many failed session restores gets one notice per connect (a summary when there are several), and can acknowledge or discard them (#9927).
+- A change of a Claude TUI session's permission mode that cannot be written is reported and the previous mode kept, instead of looking applied (#9870).
+- The mobile app's file editor asks for confirmation before saving to a protected path, like the agent's own tools (#8337).
+- Windows: saving a file no longer fails when a scanner or indexer briefly holds the previous copy open (#9961).
+- Dashboard: Close from a session tab's menu by keyboard lands focus on the selected tab, and double-clicking a session tab renames it (#9794, #9789). Notices that no longer need action are cleared from the session, and the dashboard explains session recovery after a daemon starts (#9902, #9903). The permission mode stays visible in the header when model labels crowd it (#9859).
+- Desktop: sending a message stops dictation and clears its transcript, so the sent text no longer reappears (#9899).
+- Dependency updates for the Expo, coverage and dashboard rendering and build tooling (#9873, #9874).
 
 ## [0.11.14] - 2026-12-19
 

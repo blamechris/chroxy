@@ -382,20 +382,34 @@ describe('PermissionManager', () => {
   // -- acceptEdits mode --
 
   describe('acceptEdits permission mode', () => {
+    // acceptEdits approves file tools only for targets inside the session cwd
+    // (accept-edits-session-directory.test.js), so these run with one.
+    beforeEach(() => {
+      pm.destroy()
+      pm = createManager({ cwd: '/work/project' })
+    })
+
     it('auto-approves file operation tools', async () => {
       const events = []
       pm.on('permission_request', (data) => events.push(data))
 
-      const result = await pm.handlePermission('Read', { file_path: '/tmp/x' }, null, 'acceptEdits')
+      const result = await pm.handlePermission('Read', { file_path: '/work/project/x' }, null, 'acceptEdits')
       assert.equal(result.behavior, 'allow')
       assert.equal(events.length, 0, 'Should NOT emit permission_request for file ops')
     })
 
     it('auto-approves all ACCEPT_EDITS_TOOLS', async () => {
-      const tools = ['Read', 'Write', 'Edit', 'NotebookEdit', 'Glob', 'Grep']
+      const inputs = {
+        Read: { file_path: 'src/a.js' },
+        Write: { file_path: 'src/a.js', content: 'x' },
+        Edit: { file_path: 'src/a.js', old_string: 'a', new_string: 'b' },
+        NotebookEdit: { notebook_path: 'n.ipynb', new_source: 'x' },
+        Glob: { pattern: '**/*.js' },
+        Grep: { pattern: 'x' },
+      }
 
-      for (const tool of tools) {
-        const result = await pm.handlePermission(tool, {}, null, 'acceptEdits')
+      for (const [tool, input] of Object.entries(inputs)) {
+        const result = await pm.handlePermission(tool, input, null, 'acceptEdits')
         assert.equal(result.behavior, 'allow', `${tool} should be auto-approved`)
       }
     })
@@ -1179,13 +1193,15 @@ describe('PermissionManager', () => {
     })
 
     it('rules take priority over acceptEdits mode', async () => {
-      // With no rules, acceptEdits auto-allows Read
-      const resultNoRule = await pm.handlePermission('Read', {}, null, 'acceptEdits')
+      pm.destroy()
+      pm = createManager({ cwd: '/work/project' })
+      // With no rules, acceptEdits auto-allows a Read inside the session cwd
+      const resultNoRule = await pm.handlePermission('Read', { file_path: 'a.js' }, null, 'acceptEdits')
       assert.equal(resultNoRule.behavior, 'allow')
 
       // With a deny rule, the rule wins even in acceptEdits mode
       pm.setRules([{ tool: 'Read', decision: 'deny' }])
-      const resultWithRule = await pm.handlePermission('Read', {}, null, 'acceptEdits')
+      const resultWithRule = await pm.handlePermission('Read', { file_path: 'a.js' }, null, 'acceptEdits')
       assert.equal(resultWithRule.behavior, 'deny')
     })
 

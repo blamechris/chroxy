@@ -16,6 +16,7 @@ import { globPatternEscapeReason } from './built-in-tools/tool-transforms.js'
 // importers/tests that took the predicates off this module.
 import {
   isFlooredTarget,
+  isInsideSessionScope,
   isProtectedPathTarget,
   isSecretReadTarget,
   PROTECTED_PATH_INPUT_FIELDS,
@@ -971,7 +972,13 @@ export class PermissionManager extends EventEmitter {
 
     // acceptEdits: auto-approve file operations, prompt for everything else.
     // #6794: the floor takes precedence — a protected target still prompts.
-    if (permissionMode === 'acceptEdits' && ACCEPT_EDITS_TOOLS.has(toolName) && !protectedTarget) {
+    // A file operation is auto-approved only when every target resolves inside
+    // the session cwd (isInsideSessionScope, the predicate the hook path asks
+    // through `POST /permission-floor` too); a target outside it prompts. A
+    // matching `allow` rule above is the user's own grant and has already
+    // answered for an ordinary outside target; only the floor outranks a rule.
+    if (permissionMode === 'acceptEdits' && ACCEPT_EDITS_TOOLS.has(toolName) && !protectedTarget &&
+        isInsideSessionScope(toolName, input, this._cwd)) {
       return Promise.resolve({ behavior: 'allow', updatedInput: input || {} })
     }
 

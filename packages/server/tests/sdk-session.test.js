@@ -383,10 +383,18 @@ describe('SdkSession', () => {
       })
       try {
         s.permissionMode = 'acceptEdits'
-        const tools = ['Read', 'Write', 'Edit', 'NotebookEdit', 'Glob', 'Grep']
+        // Targets inside the session cwd: acceptEdits prompts for any other.
+        const inputs = {
+          Read: { file_path: join(cwd, 'x') },
+          Write: { file_path: join(cwd, 'x'), content: 'x' },
+          Edit: { file_path: join(cwd, 'x'), old_string: 'a', new_string: 'b' },
+          NotebookEdit: { notebook_path: join(cwd, 'n.ipynb'), new_source: 'x' },
+          Glob: { pattern: '*.js' },
+          Grep: { pattern: 'x', path: join(cwd, 'src') },
+        }
 
-        for (const tool of tools) {
-          const result = await s._handlePermission(tool, {}, null)
+        for (const [tool, input] of Object.entries(inputs)) {
+          const result = await s._handlePermission(tool, input, null)
           assert.equal(result.behavior, 'allow', `${tool} should be auto-approved`)
         }
         assert.deepEqual(prompted, [])

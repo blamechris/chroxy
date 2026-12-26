@@ -7,6 +7,19 @@ import { tmpdir } from 'os'
 import { Readable } from 'stream'
 import { createServer as createNetServer } from 'net'
 import { Supervisor, isConnectBlockTokenLine } from '../src/supervisor.js'
+import { StartupDisplay, NON_TERMINAL_PAIRING_NOTE, supervisorReportsTerminal } from '../src/server-cli/startup-display.js'
+import { addLogListener, removeLogListener } from '../src/logger.js'
+
+// A process.stdout.write stand-in that captures string writes and passes
+// anything else (the test runner's own report stream) through, so no test
+// result is lost while a test captures stdout.
+function stringWritesInto(chunks) {
+  const original = process.stdout.write
+  return function (chunk, ...rest) {
+    if (typeof chunk === 'string') { chunks.push(chunk); return true }
+    return original.call(this, chunk, ...rest)
+  }
+}
 
 // Bind without a host arg so these probes match how the supervisor's standby
 // server binds (`listen(port)` → the unspecified address), otherwise an
@@ -218,7 +231,7 @@ describe('Supervisor', () => {
       supervisor._waitForTunnel = () => Promise.reject(err)
 
       const chunks = []
-      mock.method(process.stdout, 'write', (chunk) => { chunks.push(String(chunk)); return true })
+      mock.method(process.stdout, 'write', stringWritesInto(chunks))
       try {
         await supervisor.start()
       } finally {
@@ -251,6 +264,94 @@ describe('Supervisor', () => {
       assert.equal(connInfo.port, supervisor._port, 'local port is still written for loopback CLIs')
     })
 
+    // The connect QR carries the token in its URL. Render the REAL QR here and
+    // capture stdout: block characters in the output mean a QR was written.
+    // Only string writes are captured; anything else (the test runner's own
+    // report stream) is passed through so no result is lost while capturing.
+    function captureStdout(chunks) {
+      mock.method(process.stdout, 'write', stringWritesInto(chunks))
+    }
+    async function startCapturingStdout(supervisor) {
+      supervisor._displayQr = Supervisor.prototype._displayQr
+      const chunks = []
+      captureStdout(chunks)
+      try {
+        await supervisor.start()
+      } finally {
+        mock.restoreAll()
+      }
+      return { chunks, output: () => chunks.join('') }
+    }
+    const QR_BLOCKS = /[\u2580\u2584\u2588]/
+
+    it('writes no connect QR when stdout is not a terminal, and says where to pair instead', async () => {
+      const { supervisor } = setup()
+      supervisor._stdoutIsTerminal = () => false
+      const { output } = await startCapturingStdout(supervisor)
+      supervisor._shuttingDown = true
+      if (supervisor._heartbeatInterval) clearInterval(supervisor._heartbeatInterval)
+      assert.doesNotMatch(output(), QR_BLOCKS, 'no QR block characters on non-terminal stdout')
+      assert.doesNotMatch(output(), /Scan this QR/)
+      assert.ok(!output().includes('test-token-123'), 'the token is not written')
+      assert.ok(output().includes(NON_TERMINAL_PAIRING_NOTE), 'names the pair-code command instead')
+      assert.match(output(), /URL: {3}wss:\/\/test-tunnel\.example\.com/, 'the manual connect block is still shown')
+      assert.equal(supervisor._mockChildren.length, 1, 'the child still starts')
+    })
+
+    it('writes no connect QR for a recovered tunnel URL when stdout is not a terminal', async () => {
+      const { supervisor } = setup()
+      supervisor._stdoutIsTerminal = () => false
+      await startCapturingStdout(supervisor)
+      const chunks = []
+      captureStdout(chunks)
+      try {
+        supervisor._mockTunnel.emit('tunnel_recovered', {
+          httpUrl: 'https://new.example.com', wsUrl: 'wss://new.example.com', attempt: 1,
+        })
+        // The handler is async (QR rendering included): wait for the line it
+        // writes after the QR, so the whole block is captured.
+        for (let i = 0; i < 100 && !chunks.join('').includes('URL:   wss://new.example.com'); i++) {
+          await new Promise((r) => setTimeout(r, 20))
+        }
+      } finally {
+        mock.restoreAll()
+        supervisor._shuttingDown = true
+        if (supervisor._heartbeatInterval) clearInterval(supervisor._heartbeatInterval)
+      }
+      const output = chunks.join('')
+      assert.match(output, /New tunnel URL/, 'the recovery block was written')
+      assert.ok(output.includes('URL:   wss://new.example.com'), 'the whole recovery block was captured')
+      assert.doesNotMatch(output, QR_BLOCKS, 'no QR block characters on non-terminal stdout')
+      assert.ok(!output.includes('test-token-123'), 'the token is not written')
+    })
+
+    it('masks a short token completely and writes no URL credentials when stdout is not a terminal', async () => {
+      const { supervisor } = setup({ apiToken: 'abc123' })
+      supervisor._stdoutIsTerminal = () => false
+      supervisor._mockTunnel.start = mock.fn(async () => ({
+        wsUrl: 'wss://user:pw@host.example:1/x?token=SYNTHETIC#f',
+        httpUrl: 'https://user:pw@host.example:1/x?token=SYNTHETIC#f',
+      }))
+      const { output } = await startCapturingStdout(supervisor)
+      supervisor._shuttingDown = true
+      if (supervisor._heartbeatInterval) clearInterval(supervisor._heartbeatInterval)
+      assert.ok(!output().includes('abc123'), 'the short token is not written')
+      assert.match(output(), /Token: \*{8}/)
+      assert.ok(output().includes('URL:   wss://host.example:1/x\n'), 'scheme, host, port and path only')
+      assert.ok(output().includes('Dashboard: https://host.example:1/x/dashboard'))
+      for (const part of ['user:pw', 'SYNTHETIC', '#f']) assert.ok(!output().includes(part), `no ${part}`)
+    })
+
+    it('CONTROL: still shows the connect QR on an interactive terminal', async () => {
+      const { supervisor } = setup()
+      supervisor._stdoutIsTerminal = () => true
+      const { output } = await startCapturingStdout(supervisor)
+      supervisor._shuttingDown = true
+      if (supervisor._heartbeatInterval) clearInterval(supervisor._heartbeatInterval)
+      assert.match(output(), /Scan this QR/)
+      assert.match(output(), QR_BLOCKS)
+    })
+
     it('#6641: still aborts (stops cloudflared + exits) on a non-routability tunnel error', async () => {
       const { supervisor } = setup()
       supervisor._waitForTunnel = () => Promise.reject(new Error('boom: unexpected tunnel failure'))
@@ -280,7 +381,7 @@ describe('Supervisor', () => {
     it('masks API token in startup output (#1913)', async () => {
       const { supervisor } = setup({ apiToken: 'abcdef1234567890fulltoken' })
       const chunks = []
-      mock.method(process.stdout, 'write', (chunk) => { chunks.push(String(chunk)); return true })
+      mock.method(process.stdout, 'write', stringWritesInto(chunks))
       try {
         await supervisor.start()
       } finally {
@@ -309,10 +410,11 @@ describe('Supervisor', () => {
     // operator's terminal. Push a connect-block line through the child's stdout
     // (a distinct token so the supervisor's own masked banner can't interfere) and
     // inspect what reaches process.stdout.
-    async function driveChildLine(showToken, line) {
+    async function driveChildLine(showToken, line, { terminal = true } = {}) {
       const { supervisor } = setup(showToken ? { showToken: true } : {})
+      supervisor._stdoutIsTerminal = () => terminal
       const chunks = []
-      mock.method(process.stdout, 'write', (chunk) => { chunks.push(String(chunk)); return true })
+      mock.method(process.stdout, 'write', stringWritesInto(chunks))
       try {
         await supervisor.start()
         supervisor.lastChild.stdout.push(line + '\n')
@@ -341,6 +443,94 @@ describe('Supervisor', () => {
       const out = await driveChildLine(false, '   Token: SHOWTOKEN-SECRET-123')
       assert.doesNotMatch(out, /SHOWTOKEN-SECRET-123/, 'the token is redacted when the flag is off')
       assert.match(out, /\[REDACTED\]/, 'the redacting logger still scrubs the token to disk + terminal')
+    })
+
+    it('--show-token does not write the child\'s token lines raw when stdout is not a terminal', async () => {
+      const tokenLine = await driveChildLine(true, '   Token: SHOWTOKEN-SECRET-123', { terminal: false })
+      assert.doesNotMatch(tokenLine, /SHOWTOKEN-SECRET-123/)
+      const dashLine = await driveChildLine(true, '   Dashboard: http://host:8765/dashboard?token=SHOWTOKEN-SECRET-123', { terminal: false })
+      assert.doesNotMatch(dashLine, /SHOWTOKEN-SECRET-123/)
+    })
+
+    // The child's REAL startup output (StartupDisplay, as the supervised child
+    // renders it) pushed through the child's stdout pipe while the supervisor's
+    // own stdout is not a terminal. Neither the captured stdout nor any logger line
+    // may carry a QR, the pairing id or the API token.
+    it('a supervised child\'s real startup output reaches neither stdout nor the log with a QR or a secret', async () => {
+      const childToken = 'CHILD-TOKEN-SECRET-456'
+      const pairingSecret = 'PAIRSECRET-9f3e'
+      // The child's environment exactly as this supervisor (not on a terminal)
+      // builds it, with a stale "terminal" value inherited from the parent env.
+      const inherited = process.env.CHROXY_SUPERVISOR_STDOUT_TTY
+      let childEnv
+      try {
+        process.env.CHROXY_SUPERVISOR_STDOUT_TTY = '1'
+        const probe = setup({ showToken: true })
+        probe.supervisor._stdoutIsTerminal = () => false
+        probe.supervisor.startChild()
+        childEnv = probe.supervisor._lastForkOpts.env
+      } finally {
+        if (inherited === undefined) delete process.env.CHROXY_SUPERVISOR_STDOUT_TTY
+        else process.env.CHROXY_SUPERVISOR_STDOUT_TTY = inherited
+      }
+      assert.equal(childEnv.CHROXY_SUPERVISOR_STDOUT_TTY, '0', 'the supervisor overrides an inherited value')
+      const pm = new EventEmitter()
+      pm.setWsUrl = () => {}
+      pm.refresh = () => {}
+      Object.defineProperty(pm, 'currentPairingUrl', { get: () => `chroxy://localhost:8765?pair=${pairingSecret}` })
+      const childOut = []
+      const display = new StartupDisplay({
+        pairingManager: pm,
+        tokenManager: null,
+        apiToken: childToken,
+        // showToken as loaded by the child from a config file, which the
+        // supervisor's environment cannot clear.
+        showToken: true,
+        logger: { info: () => {} },
+        writeConnectionInfo: () => {},
+        supervised: childEnv.CHROXY_SUPERVISED === '1',
+        supervisorTerminal: supervisorReportsTerminal(childEnv, true),
+        isTerminal: () => false,
+      })
+      const origLog = console.log
+      console.log = (...a) => childOut.push(a.join(' ') + '\n')
+      const origWrite = process.stdout.write
+      process.stdout.write = stringWritesInto(childOut)
+      try {
+        await display.displayQr('ws://localhost:8765', 'http://localhost:8765', 'none')
+      } finally {
+        console.log = origLog
+        process.stdout.write = origWrite
+      }
+      const childText = childOut.join('')
+      assert.match(childText, /Server ready/, 'the child rendered its startup block')
+      assert.ok(!childText.includes(childToken), 'the child itself writes no full token into the pipe')
+
+      const { supervisor } = setup({ showToken: true })
+      supervisor._stdoutIsTerminal = () => false
+      supervisor._displayQr = Supervisor.prototype._displayQr
+      const logLines = []
+      const listener = (entry) => logLines.push(entry.message)
+      addLogListener(listener)
+      const chunks = []
+      captureStdout(chunks)
+      try {
+        await supervisor.start()
+        supervisor.lastChild.stdout.push(childText)
+        for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r))
+      } finally {
+        mock.restoreAll()
+        removeLogListener(listener)
+        supervisor._shuttingDown = true
+        if (supervisor._heartbeatInterval) clearInterval(supervisor._heartbeatInterval)
+      }
+      const everything = chunks.join('') + '\n' + logLines.join('\n')
+      assert.ok(logLines.some((l) => l.includes('[child:out]') && l.includes('Server ready')), 'the child output was relayed')
+      assert.doesNotMatch(everything, QR_BLOCKS, 'no QR block characters')
+      assert.ok(!everything.includes(childToken), 'no child API token')
+      assert.ok(!everything.includes('test-token-123'), 'no supervisor API token')
+      assert.ok(!everything.includes(pairingSecret), 'no pairing id')
+      assert.doesNotMatch(everything, /chroxy:\/\/[^\s]*token=/, 'no token-bearing connect URL')
     })
 
     it('#6566: isConnectBlockTokenLine matches only the connect-block token lines', () => {
@@ -1055,9 +1245,43 @@ describe('Supervisor', () => {
   describe('showToken forwarding to child (#1903)', () => {
     it('forwards CHROXY_SHOW_TOKEN=1 when config.showToken is true', () => {
       const { supervisor } = setup({ showToken: true })
+      supervisor._stdoutIsTerminal = () => true
       supervisor.startChild()
       assert.ok(supervisor._lastForkOpts, 'should have fork opts')
       assert.equal(supervisor._lastForkOpts.env.CHROXY_SHOW_TOKEN, '1')
+    })
+
+    it('always tells the child whether its own stdout is a terminal, never inheriting the value', () => {
+      const inherited = process.env.CHROXY_SUPERVISOR_STDOUT_TTY
+      try {
+        process.env.CHROXY_SUPERVISOR_STDOUT_TTY = '1'
+        const off = setup({})
+        off.supervisor._stdoutIsTerminal = () => false
+        off.supervisor.startChild()
+        assert.equal(off.supervisor._lastForkOpts.env.CHROXY_SUPERVISOR_STDOUT_TTY, '0')
+        process.env.CHROXY_SUPERVISOR_STDOUT_TTY = '0'
+        const on = setup({})
+        on.supervisor._stdoutIsTerminal = () => true
+        on.supervisor.startChild()
+        assert.equal(on.supervisor._lastForkOpts.env.CHROXY_SUPERVISOR_STDOUT_TTY, '1')
+      } finally {
+        if (inherited === undefined) delete process.env.CHROXY_SUPERVISOR_STDOUT_TTY
+        else process.env.CHROXY_SUPERVISOR_STDOUT_TTY = inherited
+      }
+    })
+
+    it('does not forward CHROXY_SHOW_TOKEN when stdout is not a terminal, inherited or configured', () => {
+      const originalShowToken = process.env.CHROXY_SHOW_TOKEN
+      try {
+        process.env.CHROXY_SHOW_TOKEN = '1'
+        const { supervisor } = setup({ showToken: true })
+        supervisor._stdoutIsTerminal = () => false
+        supervisor.startChild()
+        assert.equal(supervisor._lastForkOpts.env.CHROXY_SHOW_TOKEN, undefined)
+      } finally {
+        if (originalShowToken === undefined) delete process.env.CHROXY_SHOW_TOKEN
+        else process.env.CHROXY_SHOW_TOKEN = originalShowToken
+      }
     })
 
     it('does not set CHROXY_SHOW_TOKEN when config.showToken is falsy', () => {
@@ -1145,7 +1369,7 @@ describe('Supervisor', () => {
       await supervisor.start()
 
       const chunks = []
-      mock.method(process.stdout, 'write', (chunk) => { chunks.push(String(chunk)); return true })
+      mock.method(process.stdout, 'write', stringWritesInto(chunks))
 
       try {
         supervisor._mockTunnel.emit('tunnel_recovered', {
@@ -1175,7 +1399,7 @@ describe('Supervisor', () => {
     it('startup banner includes package.json version', async () => {
       const { supervisor } = setup()
       const chunks = []
-      mock.method(process.stdout, 'write', (chunk) => { chunks.push(String(chunk)); return true })
+      mock.method(process.stdout, 'write', stringWritesInto(chunks))
       try {
         await supervisor.start()
       } finally {
@@ -1222,6 +1446,7 @@ describe('Supervisor', () => {
       // pre-fork step (displayQr/writeConnectionInfo), since each runs while
       // cloudflared is up but before the child fork.
       const { supervisor } = setup()
+      supervisor._stdoutIsTerminal = () => true
       supervisor._displayQr = () => Promise.reject(new Error('QR encode failed'))
       await supervisor.start()
       assert.equal(supervisor._mockTunnel.stop.mock.callCount(), 1, 'cloudflared stopped on a pre-fork boot throw')

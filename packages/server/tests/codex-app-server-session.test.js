@@ -1153,10 +1153,24 @@ describe('CodexAppServerSession — approval surfacing (#6605 Phase 2)', () => {
     const { s, cleanup, responded } = mkApprovalSession('acceptEdits')
     const reqs = capture(s, ['permission_request'])
     s._pendingFileChanges.set('fc-accept', [{ path: 'src/a.js', kind: 'update', diff: '+x' }])
-    s._onServerRequest({ id: 30, method: 'item/fileChange/requestApproval', params: { itemId: 'fc-accept', grantRoot: '/repo', reason: 'edit' } })
+    // grantRoot is the session cwd (/tmp): acceptEdits prompts for a root outside it.
+    s._onServerRequest({ id: 30, method: 'item/fileChange/requestApproval', params: { itemId: 'fc-accept', grantRoot: '/tmp', reason: 'edit' } })
     await tick()
     assert.equal(reqs.length, 0, 'acceptEdits does not prompt for a codex edit')
     assert.deepEqual(responded, [[30, { decision: 'approved' }]])
+    cleanup()
+  })
+
+  it('acceptEdits PROMPTS for a codex file edit whose grant root is outside the session cwd', async () => {
+    const { s, cleanup, responded } = mkApprovalSession('acceptEdits')
+    const reqs = capture(s, ['permission_request'])
+    s._pendingFileChanges.set('fc-outside', [{ path: 'src/a.js', kind: 'update', diff: '+x' }])
+    s._onServerRequest({ id: 31, method: 'item/fileChange/requestApproval', params: { itemId: 'fc-outside', grantRoot: '/repo', reason: 'edit' } })
+    await tick()
+    assert.equal(reqs.length, 1, 'a grant root outside the session cwd prompts')
+    assert.equal(responded.length, 0)
+    s.respondToPermission(reqs[0][1].requestId, 'deny')
+    await tick()
     cleanup()
   })
 

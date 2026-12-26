@@ -208,48 +208,6 @@ function handleCreateSession(ws, client, msg, ctx) {
     }
   }
 
-  // #5985b (epic #5982): a user-shell session spawns the operator's $SHELL
-  // (arbitrary host code execution). Require the PRIMARY token class — strictly
-  // NOT any pairing-issued token (an unbound linking-mode pairing token is
-  // host-authority for ordinary ops but must NOT reach a root shell; swarm-audit
-  // finding C1). The `userShell.enabled` flag is separately enforced as the
-  // authoritative gate in SessionManager.createSession (covers every spawn
-  // path); this is the token-class half, surfaced early with a clean code.
-  if (provider === USER_SHELL_PROVIDER && client.isPrimaryToken !== true) {
-    ctx.transport.send(ws, {
-      type: 'session_error',
-      code: 'PRIMARY_TOKEN_REQUIRED',
-      message: 'A user-shell session requires the primary token. Pairing-issued tokens (paired devices) cannot create a shell.',
-      ...rid,
-    })
-    return
-  }
-
-  // #6004 (epic #5982): require the CURRENT token, not a grace/previous one.
-  // After a scheduled rotation the old primary token stays valid through the
-  // grace window, and a connection authed with it keeps isPrimaryToken===true —
-  // so without this check it could create a NEW user-shell with that grace token,
-  // re-establishing shell access the rotation was meant to wind down. (Scheduled
-  // rotation keeps live shells; only revoke severs them — and revoke also
-  // de-auths the connection, so this gate is specifically the scheduled-rotation
-  // residual.) Gate on the connection's auth token still being the current token.
-  // Skipped when no TokenManager exists (--no-auth: local trust, the create
-  // proceeds). The method guard tolerates test ctx mocks that stub
-  // services.tokenManager.
-  if (provider === USER_SHELL_PROVIDER) {
-    const tokenManager = ctx.services?.tokenManager
-    if (tokenManager && typeof tokenManager.isCurrentToken === 'function' &&
-        !tokenManager.isCurrentToken(client.authToken)) {
-      ctx.transport.send(ws, {
-        type: 'session_error',
-        code: 'CURRENT_TOKEN_REQUIRED',
-        message: 'A user-shell session requires the current token. The token was rotated — reconnect with the new token to open a shell.',
-        ...rid,
-      })
-      return
-    }
-  }
-
   // Resolve environment container details if environmentId is specified
   let envOpts = {}
   if (environmentId) {
@@ -290,7 +248,73 @@ function handleCreateSession(ws, client, msg, ctx) {
     ...(requestId !== undefined ? { nameIdempotencyKey: requestId } : {}),
     ...envOpts,
   }
-  const isUserShell = provider === USER_SHELL_PROVIDER
+  // Admission is decided on what the create will actually run: the FINAL create
+  // options (an environment replaces the provider), resolved by the
+  // SessionManager the same way createSession resolves them (an omitted
+  // provider is the daemon default, a connection names its runtime). A route
+  // that cannot be resolved is refused here, before any approval is held, with
+  // the error creation would have thrown.
+  const sessionManager = ctx.sessions.sessionManager
+  let isUserShell
+  if (typeof sessionManager?.classifyCreateRoute === 'function') {
+    const route = sessionManager.classifyCreateRoute({
+      provider: createOptions.provider,
+      connectionId: createOptions.connectionId,
+      model: createOptions.model,
+    })
+    if (route.error) {
+      const payload = { type: 'session_error', message: route.error.message, ...rid }
+      if (route.error.code) payload.code = route.error.code
+      ctx.transport.send(ws, payload)
+      return
+    }
+    isUserShell = route.userShell === true
+  } else {
+    isUserShell = createOptions.provider === USER_SHELL_PROVIDER
+  }
+
+  // #5985b (epic #5982): a user-shell session spawns the operator's $SHELL
+  // (arbitrary host code execution). Require the PRIMARY token class — strictly
+  // NOT any pairing-issued token (an unbound linking-mode pairing token is
+  // host-authority for ordinary ops but must NOT reach a root shell; swarm-audit
+  // finding C1). The `userShell.enabled` flag is separately enforced as the
+  // authoritative gate in SessionManager.createSession (covers every spawn
+  // path); this is the token-class half, surfaced early with a clean code.
+  if (isUserShell && client.isPrimaryToken !== true) {
+    ctx.transport.send(ws, {
+      type: 'session_error',
+      code: 'PRIMARY_TOKEN_REQUIRED',
+      message: 'A user-shell session requires the primary token. Pairing-issued tokens (paired devices) cannot create a shell.',
+      ...rid,
+    })
+    return
+  }
+
+  // #6004 (epic #5982): require the CURRENT token, not a grace/previous one.
+  // After a scheduled rotation the old primary token stays valid through the
+  // grace window, and a connection authed with it keeps isPrimaryToken===true —
+  // so without this check it could create a NEW user-shell with that grace token,
+  // re-establishing shell access the rotation was meant to wind down. (Scheduled
+  // rotation keeps live shells; only revoke severs them — and revoke also
+  // de-auths the connection, so this gate is specifically the scheduled-rotation
+  // residual.) Gate on the connection's auth token still being the current token.
+  // Skipped when no TokenManager exists (--no-auth: local trust, the create
+  // proceeds). The method guard tolerates test ctx mocks that stub
+  // services.tokenManager.
+  if (isUserShell) {
+    const tokenManager = ctx.services?.tokenManager
+    if (tokenManager && typeof tokenManager.isCurrentToken === 'function' &&
+        !tokenManager.isCurrentToken(client.authToken)) {
+      ctx.transport.send(ws, {
+        type: 'session_error',
+        code: 'CURRENT_TOKEN_REQUIRED',
+        message: 'A user-shell session requires the current token. The token was rotated — reconnect with the new token to open a shell.',
+        ...rid,
+      })
+      return
+    }
+  }
+
   // Capture the audit identity at REQUEST time: the deferred (approved) path may
   // run after the requesting socket is gone, so it can't read a live `client`.
   // tokenClass is always 'primary' today — the gate above rejects every

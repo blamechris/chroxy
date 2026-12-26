@@ -205,6 +205,14 @@ describe('renderMarkdown', () => {
       expect(html).toContain('<a href="https://example.com/?a=1&amp;b=2&amp;c=3"')
     })
 
+    it('renders a URL followed by a long run of trailing punctuation promptly', () => {
+      const start = performance.now()
+      const html = renderMarkdown('see http://a' + '.'.repeat(28) + ' end')
+      const elapsed = performance.now() - start
+      expect(html).toContain('<a href="http://a"')
+      expect(elapsed).toBeLessThan(250)
+    })
+
     it('does not autolink URLs inside fenced code blocks', () => {
       const html = renderMarkdown('```\nhttps://example.com\n```')
       // URL appears inside <code>, not wrapped in an anchor

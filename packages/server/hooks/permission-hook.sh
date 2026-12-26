@@ -519,7 +519,17 @@ EOF
 #      (which lists the candidate fixes: probe on any backslash, or a real
 #      structural check). Over-probing here is harmless; a `\n` / `\"`-only
 #      payload keeps the no-round-trip path.
+#
+# `floor_forces_prompt session` is the acceptEdits form. It always probes (the
+# pre-filter's "names no path field" argument says nothing about whether a file
+# tool's target is inside the session directory) and sends the
+# X-Chroxy-Floor-Scope: session header, which makes the daemon also answer
+# floor:true for any target outside the session's working directory
+# (isInsideSessionScope in permission-floor.js, read by ws-permissions.js
+# handlePermissionFloorCheck). The header can only add a reason to prompt.
 floor_forces_prompt() {
+  FLOOR_SCOPE="$1"
+  if [ "$FLOOR_SCOPE" != "session" ]; then
   case "$REQUEST" in
     *'"file_path"'*|*'"path"'*|*'"notebook_path"'*|*'"changes"'*|*'"Grep"'*|*'"Glob"'*) ;;
     # (1) a \uXXXX escape may spell a path-naming key the byte scan cannot see.
@@ -587,12 +597,16 @@ floor_forces_prompt() {
       return 1
       ;;
   esac
+  fi
   # Payload over STDIN, not argv — see route_to_phone's note on MAX_ARG_STRLEN.
   # Here it matters doubly: an argv failure on a large `Write` would fail closed
   # into a prompt for a file the floor never covered.
   FLOOR_ARGS=(-s -X POST "http://${HOOK_HOST}:${PORT}/permission-floor" -H "Content-Type: application/json" --data-binary @- --max-time 10)
   if [ -n "$TOKEN" ]; then
     FLOOR_ARGS+=(-H "Authorization: Bearer ${TOKEN}")
+  fi
+  if [ "$FLOOR_SCOPE" = "session" ]; then
+    FLOOR_ARGS+=(-H "X-Chroxy-Floor-Scope: session")
   fi
   FLOOR_RESPONSE=$(printf '%s' "$REQUEST" | curl "${FLOOR_ARGS[@]}")
   FLOOR_EXIT=$?
@@ -677,14 +691,17 @@ EOF
   exit 0
 fi
 
-# Accept Edits mode — auto-approve file operations, route everything else to phone
+# Accept Edits mode — auto-approve file operations whose targets are inside the
+# session's working directory, route everything else to phone
 if [ "$PERM_MODE" = "acceptEdits" ]; then
   # $REQUEST and $TOOL_NAME already populated at top of script (#4648).
   case "$TOOL_NAME" in
     Read|Write|Edit|NotebookEdit|Glob|Grep)
       # #7004 — same floor precedence as auto above. Mirrors permission-manager.js,
-      # whose acceptEdits short-circuit is likewise gated on the floor.
-      if floor_forces_prompt; then
+      # whose acceptEdits short-circuit is likewise gated on the floor. The
+      # `session` form also routes a target outside the session directory to
+      # the prompt, exactly as permission-manager.js does.
+      if floor_forces_prompt session; then
         route_to_phone
       fi
       cat <<'EOF'

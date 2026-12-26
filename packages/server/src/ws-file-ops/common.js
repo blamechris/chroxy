@@ -1,9 +1,11 @@
 import { realpath, lstat, readlink } from 'fs/promises'
-import { resolve, dirname, basename, join, isAbsolute } from 'path'
-import { resolveTargetComponentwiseAsync, COMPONENTWISE_MAX_SYMLINKS } from '../utils/componentwise-resolver.js'
+import { lstatSync, realpathSync } from 'fs'
+import { resolve, dirname, basename, join, isAbsolute, parse as parsePath } from 'path'
+import { resolveTargetComponentwiseAsync, resolveTargetComponentwiseSync, COMPONENTWISE_MAX_SYMLINKS } from '../utils/componentwise-resolver.js'
 import { isPathWithin } from '../utils/path-containment.js'
 import { configDir } from '../config-dir.js'
 import { isFlooredTarget } from '../permission-floor.js'
+import { CONFIG_ARCHIVE_SUBTREE, CONFIG_LOGS_SUBTREE, configProtectedSubtreePaths } from '../utils/config-protected-subtrees.js'
 
 /**
  * Shared utilities for file operations: CWD resolution, path validation, exec helpers.
@@ -417,8 +419,10 @@ export function writeNeedsProtectedConfirm(cwdReal, ...absTargets) {
 
 const sameDir = (a, b) => isPathWithin(a, b) && isPathWithin(b, a)
 
-// The one config-root subtree that is protected as a whole (the session archive).
-export const CONFIG_ARCHIVE_SUBTREE = 'archive'
+// The config-root subtrees that are protected as a whole (the session archive and
+// the daemon's own log directory) are listed once, in config-protected-subtrees.js,
+// which the permission floor reads too.
+export { CONFIG_ARCHIVE_SUBTREE, CONFIG_LOGS_SUBTREE }
 
 /**
  * The daemon's config directory as a real path (a missing one by its deepest
@@ -432,22 +436,45 @@ export function resolveConfigRoot() {
 }
 
 /**
+ * Real paths of the protected subtrees under an already-resolved config root:
+ * each subtree by its spelling under the root AND by its own real path, so a
+ * subtree that is a symlink to a directory elsewhere is covered at its target
+ * too. Throws when a subtree cannot be resolved (EACCES, a link cycle); callers
+ * fail closed on that, as they do for the root.
+ * @param {string} resolvedRoot - Real path from {@link resolveConfigRoot}
+ * @returns {Promise<string[]>}
+ */
+export async function resolveProtectedSubtrees(resolvedRoot) {
+  const out = new Set()
+  for (const spelled of configProtectedSubtreePaths(resolvedRoot)) {
+    out.add(spelled)
+    out.add(await realpathOfDeepestAncestor(spelled))
+  }
+  return [...out]
+}
+
+/**
  * Is an ALREADY-RESOLVED path the config root itself or a path directly in it?
  * Pure: no filesystem access. `isConfigDirOrDirectChild` is this plus the
  * resolution of both sides; a caller that holds many resolved paths and one root
  * (the IDE walks) calls it per path instead of resolving the root again each time.
  * @param {string} resolvedTarget - Real path of the file or directory in question
  * @param {string} resolvedRoot - Real path from {@link resolveConfigRoot}
+ * @param {string[]|null} [resolvedSubtrees] - From {@link resolveProtectedSubtrees}
  * @returns {boolean}
  */
-export function isConfigRootOrDirectChild(resolvedTarget, resolvedRoot) {
+export function isConfigRootOrDirectChild(resolvedTarget, resolvedRoot, resolvedSubtrees = null) {
   if (sameDir(resolvedTarget, resolvedRoot) || sameDir(dirname(resolvedTarget), resolvedRoot)) return true
-  // The session archive (`<root>/archive`: the index/roster and every gzip record)
-  // is the one subtree protected beyond the direct children. It is daemon-managed
-  // state, not a session file: its records are other sessions' TRANSCRIPTS, read
-  // only through the archive messages (which refuse a pairing-bound client).
+  // Two subtrees are protected beyond the direct children. The session archive
+  // (`<root>/archive`: the index/roster and every gzip record) holds other
+  // sessions' TRANSCRIPTS, read only through the archive messages (which refuse a
+  // pairing-bound client). The log directory (`<root>/logs`) holds the daemon's
+  // own logs, including an installed service's captured stdout and stderr.
   // Worktrees and orchestration stay open — see isConfigDirOrDirectChild.
-  return isPathWithin(resolvedTarget, join(resolvedRoot, CONFIG_ARCHIVE_SUBTREE))
+  // `resolvedSubtrees` (from resolveProtectedSubtrees) also covers a subtree that
+  // is a symlink to elsewhere; without it only the spelling under the root counts.
+  const subtrees = resolvedSubtrees || configProtectedSubtreePaths(resolvedRoot)
+  return subtrees.some((subtree) => isPathWithin(resolvedTarget, subtree))
 }
 
 /**
@@ -461,13 +488,14 @@ export function isConfigRootOrDirectChild(resolvedTarget, resolvedRoot) {
  * @returns {Promise<(realFilePath: string) => boolean>}
  */
 export async function makeConfigDirFilter() {
-  let root
+  let root, subtrees
   try {
     root = await resolveConfigRoot()
+    subtrees = await resolveProtectedSubtrees(root)
   } catch {
     return () => true
   }
-  return (realFilePath) => isConfigRootOrDirectChild(realFilePath, root)
+  return (realFilePath) => isConfigRootOrDirectChild(realFilePath, root, subtrees)
 }
 
 /**
@@ -485,10 +513,12 @@ export async function makeConfigDirFilter() {
  * readable on purpose: chroxy's own session worktrees live at
  * `<configDir>/worktrees/<id>` and orchestration worktrees at
  * `<configDir>/orchestration/worktrees`, and ordinary editing inside them must work.
- * The ONE exception is the session archive, `<configDir>/archive` and everything
+ * The exceptions are the session archive, `<configDir>/archive` and everything
  * under it (the roster index and the gzip transcript records): those are other
  * sessions' transcripts, not session files, and are served only through the
- * archive messages that refuse a pairing-bound client.
+ * archive messages that refuse a pairing-bound client; and the daemon's log
+ * directory, `<configDir>/logs`, which holds an installed service's captured
+ * output.
  *
  * BOTH sides are resolved with `realpathOfDeepestAncestor` (an existing path by
  * `realpath`, a new one by its deepest existing ancestor), so the answer is the same
@@ -509,7 +539,7 @@ export async function isConfigDirOrDirectChild(absPath) {
       realpathOfDeepestAncestor(absPath),
       resolveConfigRoot(),
     ])
-    if (isConfigRootOrDirectChild(target, root)) return true
+    if (isConfigRootOrDirectChild(target, root, await resolveProtectedSubtrees(root))) return true
     // A path that would CREATE, or pass through, a direct child of the root is
     // protected too. For a write that matters because `mkdir -p` would otherwise make
     // a DIRECTORY at a control-file name (`deploy-request.json/x`) and wedge every
@@ -518,18 +548,104 @@ export async function isConfigDirOrDirectChild(absPath) {
     // existence difference for new top-level names. The first segment must already be
     // a directory (`worktrees`, `orchestration`, ...), which is what lets chroxy's own
     // worktrees keep working; no list of names is involved.
-    if (isPathWithin(target, root)) {
-      const segments = target.slice(root.length).split(/[\\/]+/).filter(Boolean)
-      if (segments.length > 1) {
-        let firstIsDirectory = false
-        try { firstIsDirectory = (await lstat(join(root, segments[0]))).isDirectory() } catch { /* absent: not a directory */ }
-        if (!firstIsDirectory) return true
-      }
+    const first = nestedTopLevelName(target, root)
+    if (first !== null) {
+      let firstIsDirectory = false
+      try { firstIsDirectory = (await lstat(join(root, first))).isDirectory() } catch { /* absent: not a directory */ }
+      if (!firstIsDirectory) return true
     }
     return false
   } catch {
     return true
   }
+}
+
+// For a resolved target strictly below the resolved root by more than one
+// segment, the top-level name it passes through; else null.
+function nestedTopLevelName(target, root) {
+  if (!isPathWithin(target, root)) return null
+  const segments = target.slice(root.length).split(/[\\/]+/).filter(Boolean)
+  return segments.length > 1 ? segments[0] : null
+}
+
+// Synchronous counterpart of `realpathOfDeepestAncestor`: an existing path by its
+// native real path (which, like the async `realpath`, also settles the letter case
+// on a case-insensitive volume); a missing one by walking it componentwise from
+// its root (symlinks followed, a dangling one included) and then taking the
+// native real path of its deepest existing ancestor. Only ENOENT is stepped over;
+// anything else throws so the caller fails closed.
+function resolveAbsoluteSync(absPath) {
+  if (!isAbsolute(absPath)) {
+    throw Object.assign(new Error(`an absolute path is required, got: ${absPath}`), { code: 'EINVAL' })
+  }
+  try {
+    return realpathSync.native(absPath)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+  const walked = resolveTargetComponentwiseSync(parsePath(absPath).root, absPath)
+  const tail = []
+  let cursor = walked
+  for (let i = 0; i < 256; i++) {
+    try {
+      const real = realpathSync.native(cursor)
+      return tail.length ? join(real, ...tail.reverse()) : real
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
+    }
+    const parent = dirname(cursor)
+    if (parent === cursor) break
+    tail.push(basename(cursor))
+    cursor = parent
+  }
+  throw Object.assign(new Error(`no existing ancestor for: ${absPath}`), { code: 'ENOENT' })
+}
+
+/**
+ * Synchronous form of the {@link isConfigDirOrDirectChild} rule, for a caller
+ * that must not yield: the chat input handler resolves file references without
+ * awaiting so that inputs keep their arrival order. Both sides are resolved with
+ * the synchronous open(2)-faithful walk instead of `realpathOfDeepestAncestor`.
+ * Answers `'protected'` or `'open'` exactly as the async rule answers true or
+ * false, and `'unresolvable'` where the async rule fails closed (EACCES on an
+ * ancestor, a link cycle), so a caller can word that refusal on its own.
+ * @param {string} absPath - Absolute path of the read target
+ * @returns {'protected'|'open'|'unresolvable'}
+ */
+export function configDirRuleSync(absPath) {
+  let target
+  let root
+  const subtrees = []
+  try {
+    target = resolveAbsoluteSync(absPath)
+    root = resolveAbsoluteSync(resolve(configDir()))
+    // As resolveProtectedSubtrees: each protected subtree by its spelling under
+    // the root and by its own real path, so a subtree that is a symlink elsewhere
+    // is covered at its target; one that cannot be resolved fails closed.
+    for (const spelled of configProtectedSubtreePaths(root)) {
+      subtrees.push(spelled, resolveAbsoluteSync(spelled))
+    }
+  } catch {
+    return 'unresolvable'
+  }
+  if (isConfigRootOrDirectChild(target, root, subtrees)) return 'protected'
+  const first = nestedTopLevelName(target, root)
+  if (first !== null) {
+    let firstIsDirectory = false
+    try { firstIsDirectory = lstatSync(join(root, first)).isDirectory() } catch { /* absent: not a directory */ }
+    if (!firstIsDirectory) return 'protected'
+  }
+  return 'open'
+}
+
+/**
+ * {@link configDirRuleSync} as a boolean with the async rule's fail-closed
+ * answer: true unless the path is known to be outside the protected set.
+ * @param {string} absPath
+ * @returns {boolean}
+ */
+export function isConfigDirOrDirectChildSync(absPath) {
+  return configDirRuleSync(absPath) !== 'open'
 }
 
 /** Cache for resolved workspaceRoot realpaths (key: raw path, value: resolved) */

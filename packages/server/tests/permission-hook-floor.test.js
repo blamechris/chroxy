@@ -1249,7 +1249,14 @@ describe('permission-hook.sh: the whole parity matrix through the REAL shell (#7
     })
   }
 
-  for (const { tool, input, expected, cwd, label, opts } of PARITY_ROWS.filter(({ tool }) => ACCEPT_EDITS_SHELL_TOOLS.has(tool))) {
+  // acceptEdits also prompts for a target outside the session directory, so a
+  // row the floor clears still prompts when it leaves the cwd. Written out by
+  // hand: the one cleared shell row whose target is outside its cwd.
+  const OUTSIDE_SESSION_DIRECTORY = new Set([
+    JSON.stringify(['Read', { file_path: '../other/src/a.js' }]),
+  ])
+  for (const { tool, input, expected: floored, cwd, label, opts } of PARITY_ROWS.filter(({ tool }) => ACCEPT_EDITS_SHELL_TOOLS.has(tool))) {
+    const expected = floored || OUTSIDE_SESSION_DIRECTORY.has(JSON.stringify([tool, input]))
     it(`acceptEdits: ${label}${tool} ${JSON.stringify(input)} → ${expected ? 'PROMPT' : 'auto-allowed'}`, opts, async () => {
       const { stats, out } = await runRow(tool, input, 'acceptEdits', cwd)
       assert.equal(stats.floorRequests, 1)
@@ -1383,8 +1390,15 @@ describe('anti-drift: the floor has exactly ONE implementation (#7004)', () => {
     // subject as the error's `actual`, which is what wedged the runner in #7340.
     assert.ok(/from '\.\/permission-floor\.js'/.test(managerSrc), 'permission-manager imports the shared floor')
     assert.ok(/isFlooredTarget\(toolName, input, this\._cwd\)/.test(managerSrc), 'in-process path calls it')
-    assert.ok(/import \{ isFlooredTarget \} from '\.\/permission-floor\.js'/.test(wsPermSrc), 'hook path imports it')
+    assert.ok(/import \{[^}]*\bisFlooredTarget\b[^}]*\} from '\.\/permission-floor\.js'/.test(wsPermSrc), 'hook path imports it')
     assert.ok(/isFlooredTarget\(tool, input, cwd\)/.test(wsPermSrc), 'hook path calls it')
+  })
+
+  it('both call sites apply the SAME acceptEdits session-directory predicate', () => {
+    assert.ok(/isInsideSessionScope\(toolName, input, this\._cwd\)/.test(managerSrc), 'in-process path calls it')
+    assert.ok(/import \{[^}]*\bisInsideSessionScope\b[^}]*\} from '\.\/permission-floor\.js'/.test(wsPermSrc), 'hook path imports it')
+    assert.ok(/isInsideSessionScope\(tool, input, cwd\)/.test(wsPermSrc), 'hook path calls it')
+    assert.ok(/floor_forces_prompt session/.test(hookCode), 'the hook acceptEdits branch asks for it')
   })
 
   it('the tool-aware read-vs-write choice exists in exactly one file', () => {
