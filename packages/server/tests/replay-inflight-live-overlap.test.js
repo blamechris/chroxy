@@ -9,7 +9,8 @@ import { EventNormalizer } from '../src/event-normalizer.js'
 import { setupForwarding } from '../src/ws-forwarding.js'
 import { WsBroadcaster } from '../src/ws-broadcaster.js'
 import { WsServer } from '../src/ws-server.js'
-import { noteSnapshotCoveredDelta, trimCoveredDelta } from '../src/replay-delta-skip.js'
+import { holdStreamForSnapshot, settleSnapshotHold, trimCoveredDelta, clearStreamRecords, clearSessionRecords } from '../src/replay-delta-skip.js'
+import { WsClientManager } from '../src/ws-client-manager.js'
 import { replayHistory, CAPABILITY_HISTORY_INFLIGHT_REPLY } from '../src/ws-history.js'
 
 /**
@@ -147,11 +148,15 @@ describe('a replay and the live stream do not both send the reconnecting client 
   })
 })
 
-describe('trimCoveredDelta (#9892)', () => {
+describe('replay delta records (#9892)', () => {
   const frame = (delta, messageId = 'm1') => ({ type: 'stream_delta', sessionId: SID, messageId, delta })
+  const written = (client, covered) => {
+    holdStreamForSnapshot(client, SID, 'm1')
+    return settleSnapshotHold(client, SID, 'm1', 'written', covered)
+  }
   it('passes every other frame, stream and client through as the same object', () => {
     const client = {}
-    noteSnapshotCoveredDelta(client, SID, 'm1', 4)
+    written(client, 4)
     const other = frame('x', 'm2')
     assert.equal(trimCoveredDelta(client, other), other)
     const msg = { type: 'tool_start', sessionId: SID, messageId: 'm1' }
@@ -161,21 +166,78 @@ describe('trimCoveredDelta (#9892)', () => {
   })
   it('spreads a skip over several frames and then stops', () => {
     const client = {}
-    noteSnapshotCoveredDelta(client, SID, 'm1', 5)
+    written(client, 5)
     assert.equal(trimCoveredDelta(client, frame('abc')), null)
     assert.equal(trimCoveredDelta(client, frame('de')), null)
     const next = frame('fg')
     assert.equal(trimCoveredDelta(client, next), next)
   })
-  it('a second snapshot replaces the record; zero clears it', () => {
+  it('holds live frames while the snapshot is pending; a written snapshot discards them, a skipped one returns them', () => {
+    const a = {}
+    holdStreamForSnapshot(a, SID, 'm1')
+    assert.equal(trimCoveredDelta(a, frame('abc')), null)
+    assert.deepEqual(settleSnapshotHold(a, SID, 'm1', 'written', 0), [])
+    const f = frame('def')
+    assert.equal(trimCoveredDelta(a, f), f, 'nothing is held or skipped after a written snapshot with nothing buffered')
+    const b = {}
+    holdStreamForSnapshot(b, SID, 'm1')
+    const held = frame('abc')
+    assert.equal(trimCoveredDelta(b, held), null)
+    assert.deepEqual(settleSnapshotHold(b, SID, 'm1', 'deliver'), [held])
+  })
+  it('stream and session clears drop the record, hold included', () => {
     const client = {}
-    noteSnapshotCoveredDelta(client, SID, 'm1', 9)
-    noteSnapshotCoveredDelta(client, SID, 'm1', 2)
-    assert.equal(trimCoveredDelta(client, frame('ab')), null)
-    noteSnapshotCoveredDelta(client, SID, 'm1', 2)
-    noteSnapshotCoveredDelta(client, SID, 'm1', 0)
-    const f = frame('ab')
+    written(client, 9)
+    clearStreamRecords(client, SID, 'm1')
+    const f = frame('NEW-TURN-CONTENT')
     assert.equal(trimCoveredDelta(client, f), f)
+    written(client, 9)
+    clearSessionRecords(client, SID)
+    assert.equal(trimCoveredDelta(client, f), f)
+  })
+})
+
+describe('records follow the stream and the viewer (#9892)', () => {
+  it('a client that stopped viewing the session loses its records, so a reused stream id is not trimmed', async () => {
+    const h = harness()
+    try {
+      const rec = h.add('A')
+      h.emit(1)
+      await h.replay('A', { forceFull: true }) // snapshot written, 9 characters covered
+      assert.ok(rec._replayDeltaSkip.size > 0)
+      const manager = new WsClientManager()
+      manager.setActiveSession(rec, SID)
+      rec.subscribedSessionIds = new Set()
+      manager.setActiveSession(rec, 'other')
+      assert.equal(rec._replayDeltaSkip.size, 0, 'switching away cleared it')
+    } finally { h.destroy() }
+  })
+
+  it('stream_end retires records of clients that never received it', async () => {
+    const h = harness()
+    try {
+      const rec = h.add('A')
+      h.emit(1)
+      await h.replay('A', { forceFull: true })
+      rec.activeSessionId = null; rec.subscribedSessionIds = new Set() // left without the manager
+      h.window()
+      h.session.emit('stream_end', { messageId: 'm1' })
+      assert.equal(rec._replayDeltaSkip.size, 0)
+    } finally { h.destroy() }
+  })
+
+  it('a replay that finds no open stream voids skips an earlier replay left', async () => {
+    const h = harness()
+    try {
+      const rec = h.add('A')
+      h.emit(1)
+      await h.replay('A', { forceFull: true })
+      assert.ok(rec._replayDeltaSkip.size > 0)
+      h.session.emit('stream_end', { messageId: 'm1' })
+      rec._replayDeltaSkip.set(`${SID}:m1`, { holds: 0, skip: 5, held: [], heldChars: 0 }) // a leftover
+      await h.replay('A', { forceFull: true })
+      assert.equal(rec._replayDeltaSkip.size, 0)
+    } finally { h.destroy() }
   })
 })
 

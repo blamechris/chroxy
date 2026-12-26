@@ -1,54 +1,131 @@
 /**
  * #9892 -- keep a reconnect replay's open-reply snapshot and the live stream from
- * sending the same text twice, for the ONE client that took the snapshot.
+ * sending the reconnecting client the same text twice, or from letting live text
+ * overtake the snapshot and be lost.
  *
  * History records a stream delta when the provider emits it; the live frame leaves
- * the event normalizer's micro-batch window (8-25 ms) later. A replay that snapshots
- * the open reply in that gap hands the client text its next live `stream_delta` then
- * repeats. The snapshot is the authority for what it covered, so the text the
- * normalizer still holds at that moment is recorded against the client, and the
- * first live frame(s) for the stream drop exactly that many characters on their way
- * to it. Every other client, and every frame the snapshot did not cover, goes out
- * untouched.
+ * the event normalizer's micro-batch window (8-25 ms) later. A snapshot of the open
+ * reply read from history therefore holds text the live stream has not sent yet.
+ * Per client and stream the replay keeps one record, in two phases:
  *
- * The count is exact, not a guess: the normalizer flushes a stream's whole buffer
- * at once, in order, so the buffered text at snapshot time is a prefix of the next
- * flush for that key.
+ *  1. HOLD, from the moment the replay is planned until its snapshot frame is
+ *     written (the replay may wait in the socket's lane, or be parked on
+ *     backpressure, for as long as it likes). Live deltas for the stream are not
+ *     sent to that client but kept: the snapshot is built at write time from
+ *     history, which already holds all of them.
+ *  2. SKIP, from the write on. The snapshot's content and this record are made in
+ *     one synchronous step: the text the normalizer still buffers at that instant
+ *     is in the snapshot and not yet on the wire, so exactly that many characters
+ *     are trimmed from the next live frame(s) for this client.
+ *
+ * A snapshot that is not written (the stream ended, the entry was too large, the
+ * client left the session) settles the hold without a skip; held frames are sent
+ * after all when the snapshot is not what carries their text. Records are dropped
+ * when their stream starts or ends and when the client stops viewing the session
+ * (`clearStreamRecords`, `clearSessionRecords`), so an id the server reuses never
+ * meets a stale record. Every other client, and every frame no record covers, goes
+ * out untouched.
  */
 
 const keyOf = (sessionId, messageId) => `${sessionId}:${messageId}`
+// Live text held for a snapshot that is still to be written, per stream.
+const MAX_HELD_CHARS = 4 * 1024 * 1024
 
-/**
- * Record that `client`'s snapshot of an open reply already holds `length` characters
- * the live stream has not sent it yet. Replaces an earlier record for the stream (a
- * second snapshot covers the same buffer again); 0 clears it.
- */
-export function noteSnapshotCoveredDelta(client, sessionId, messageId, length) {
-  if (!client || typeof sessionId !== 'string' || typeof messageId !== 'string') return
+function record(client, sessionId, messageId, create) {
   const key = keyOf(sessionId, messageId)
-  if (!(length > 0)) {
-    client._replayDeltaSkip?.delete(key)
-    return
+  let rec = client._replayDeltaSkip?.get(key)
+  if (!rec && create) {
+    if (!client._replayDeltaSkip) client._replayDeltaSkip = new Map()
+    rec = { holds: 0, skip: 0, held: [], heldChars: 0 }
+    client._replayDeltaSkip.set(key, rec)
   }
-  if (!client._replayDeltaSkip) client._replayDeltaSkip = new Map()
-  client._replayDeltaSkip.set(key, length)
+  return rec
+}
+
+function prune(client, sessionId, messageId, rec) {
+  if (rec.holds === 0 && rec.skip === 0) client._replayDeltaSkip?.delete(keyOf(sessionId, messageId))
+}
+
+/** A replay has planned a snapshot of this stream: hold its live deltas for this client. */
+export function holdStreamForSnapshot(client, sessionId, messageId) {
+  if (!client || typeof sessionId !== 'string' || typeof messageId !== 'string') return
+  record(client, sessionId, messageId, true).holds++
 }
 
 /**
- * The frame to send `client` in place of `message`: the same frame, or one trimmed of
- * text its replay snapshot already carried, or null when nothing is left to send.
+ * The replay is done with its snapshot of this stream. `outcome`:
+ *  - `written`: the snapshot frame was just written; `coveredLength` characters of the
+ *    live stream are in it and not yet sent (recorded as the skip).
+ *  - `deliver`: the snapshot did not carry the held text; the held frames are returned.
+ *  - `discard`: the text is covered some other way (the stream ended and its recorded
+ *    entry follows, the client left); the held frames are dropped.
+ * Returns the frames to send to the client now.
+ */
+export function settleSnapshotHold(client, sessionId, messageId, outcome, coveredLength = 0) {
+  const rec = client && record(client, sessionId, messageId, false)
+  if (!rec) return []
+  rec.holds = Math.max(0, rec.holds - 1)
+  if (outcome === 'written') {
+    rec.held = []; rec.heldChars = 0
+    if (rec.holds === 0 && coveredLength > 0) rec.skip = coveredLength
+  }
+  let out = []
+  if (rec.holds === 0) {
+    if (outcome === 'deliver') out = rec.held
+    rec.held = []; rec.heldChars = 0
+  }
+  prune(client, sessionId, messageId, rec)
+  return out
+}
+
+/** The stream started or ended: nothing recorded for it applies to what follows. */
+export function clearStreamRecords(client, sessionId, messageId) {
+  client?._replayDeltaSkip?.delete(keyOf(sessionId, messageId))
+}
+
+/** The client no longer views the session, or the turn is over: forget its records. */
+export function clearSessionRecords(client, sessionId) {
+  const records = client?._replayDeltaSkip
+  if (!records || records.size === 0) return
+  const prefix = `${sessionId}:`
+  for (const key of [...records.keys()]) if (key.startsWith(prefix)) records.delete(key)
+}
+
+/** A new replay plans from scratch: skips left by an earlier one for this session are void (holds stay). */
+export function dropSessionSkips(client, sessionId) {
+  const records = client?._replayDeltaSkip
+  if (!records || records.size === 0) return
+  const prefix = `${sessionId}:`
+  for (const [key, rec] of [...records]) {
+    if (!key.startsWith(prefix)) continue
+    rec.skip = 0
+    if (rec.holds === 0) records.delete(key)
+  }
+}
+
+/**
+ * The frame to send `client` in place of `message`: the same frame, one trimmed of text
+ * its replay snapshot already carried, or null when nothing is left to send now.
  */
 export function trimCoveredDelta(client, message) {
-  const skip = client?._replayDeltaSkip
-  if (!skip || skip.size === 0 || message?.type !== 'stream_delta' || typeof message.delta !== 'string') return message
+  const records = client?._replayDeltaSkip
+  if (!records || records.size === 0 || message?.type !== 'stream_delta' || typeof message.delta !== 'string') return message
   const key = keyOf(message.sessionId, message.messageId)
-  const remaining = skip.get(key)
-  if (remaining === undefined) return message
-  if (message.delta.length <= remaining) {
-    if (message.delta.length === remaining) skip.delete(key)
-    else skip.set(key, remaining - message.delta.length)
+  const rec = records.get(key)
+  if (!rec) return message
+  if (rec.holds > 0) {
+    if (rec.heldChars + message.delta.length <= MAX_HELD_CHARS) {
+      rec.held.push(message)
+      rec.heldChars += message.delta.length
+    }
     return null
   }
-  skip.delete(key)
-  return { ...message, delta: message.delta.slice(remaining) }
+  if (message.delta.length <= rec.skip) {
+    rec.skip -= message.delta.length
+    if (rec.skip === 0) records.delete(key)
+    return null
+  }
+  const out = rec.skip === 0 ? message : { ...message, delta: message.delta.slice(rec.skip) }
+  records.delete(key)
+  return out
 }

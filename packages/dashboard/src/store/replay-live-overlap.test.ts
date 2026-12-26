@@ -106,20 +106,35 @@ describe('a reconnect while a reply streams, daemon frames through the real clie
   /** The normalizer's batch window closing. */
   const window = () => normalizer._flushDeltas()
   const emit = (n: number) => session.emit('stream_delta', { messageId: 'm1', delta: chunk(n) })
-  async function reconnect(opts: Record<string, unknown>) {
+  /** `park`: the new socket's write buffer is over the replay's pause threshold, so its lane really parks. */
+  async function reconnect(opts: Record<string, unknown>, park = false) {
     // A reconnect is a NEW socket with a fresh client record.
     const old = sockets[CLIENT]; if (old) old.readyState = 3
     addSocket(CLIENT)
+    // The auth-time cursor lives on the client record, not in the replay options.
+    if (opts.historyCursors) records[CLIENT].historyCursors = opts.historyCursors
     const ws = sockets[CLIENT]
+    if (park) ws.bufferedAmount = 300_000
     const clients = new Map<any, any>([[ws, records[CLIENT]]])
     for (const n of Object.keys(sockets)) if (n !== CLIENT) clients.set(sockets[n], records[n])
     broadcasterClients.clear(); for (const [k, v] of clients) broadcasterClients.set(k, v)
+    await replayOnCurrent(opts)
+  }
+  /** A replay on the CURRENT socket and client record (a session switch, not a reconnect). */
+  async function replayOnCurrent(opts: Record<string, unknown>) {
+    const ws = sockets[CLIENT]
     replayHistory({
       sessionManager: mgr, clients: broadcasterClients,
       send: (w: any, payload: Frame) => { const n = Object.keys(sockets).find((k) => sockets[k] === w)!; write(n, payload) },
       bufferedDeltaLength: (sid: string, mid: string) => normalizer.bufferedDeltaLength(sid, mid),
       permissions: null,
     }, ws, SID, opts)
+    await turns()
+  }
+  /** The socket drains: the parked replay resumes and writes the rest. */
+  async function release() {
+    sockets[CLIENT].bufferedAmount = 0
+    vi.advanceTimersByTime(1000)
     await turns()
   }
   const broadcasterClients = new Map<any, any>()
@@ -234,5 +249,78 @@ describe('a reconnect while a reply streams, daemon frames through the real clie
     expect(wires.B!.filter((f) => f.type === 'stream_delta').map((f) => f.delta).join('')).toBe(all(1, 10))
     // chunk 3 went to B as the frame of its own, not trimmed or merged away
     expect(wires.B!.some((f) => f.type === 'stream_delta' && f.delta === chunk(3))).toBe(true)
+  })
+
+  // ---- #9892 round 2: the replay lane is REALLY parked (bufferedAmount over the pause threshold) ----
+
+  it('(f) live text that overtakes the parked snapshot is not lost (full replay)', async () => {
+    liveBeforeDrop()
+    emit(3) // buffered
+    await reconnect({ forceFull: true }, true)
+    window() // chunk 3 flushed while the snapshot is not written yet
+    emit(4); window(); vi.advanceTimersByTime(500) // chunk 4 reaches the client and is applied
+    await release()
+    await finish(5)
+    expect(reply()).toBe(all(1, 10))
+  })
+
+  it('(g) the same, incremental replay', async () => {
+    liveBeforeDrop()
+    const cursor = mgr.getLatestHistorySeq(SID)
+    emit(3)
+    await reconnect({ historyCursors: { [SID]: cursor } }, true)
+    window()
+    emit(4); window(); vi.advanceTimersByTime(500)
+    await release()
+    await finish(5)
+    expect(reply()).toBe(all(1, 10))
+  })
+
+  it('(g2) a chunk missed while disconnected, the replay parked, newer chunks overtaking it', async () => {
+    emit(1); window(); vi.advanceTimersByTime(500)
+    const cursor = mgr.getLatestHistorySeq(SID)
+    sockets[CLIENT].readyState = 3
+    emit(2); window() // goes to nobody
+    emit(3) // buffered
+    await reconnect({ historyCursors: { [SID]: cursor } }, true)
+    window()
+    emit(4); window(); vi.advanceTimersByTime(500)
+    await release()
+    await finish(5)
+    expect(reply()).toBe(all(1, 10))
+  })
+
+  it('(h) a snapshot too large to send does not swallow the live tail it never delivered', async () => {
+    const prefix = 'P'.repeat(600 * 1024) + '\n'
+    session.emit('stream_delta', { messageId: 'm1', delta: prefix }); window(); vi.advanceTimersByTime(500)
+    const cursor = mgr.getLatestHistorySeq(SID)
+    emit(1) // the tail: buffered at reconnect
+    await reconnect({ historyCursors: { [SID]: cursor } })
+    window()
+    await finish(2)
+    expect(reply()).toBe(prefix + all(1, 10))
+  })
+
+  it('(i) a record left by a snapshot never trims a later stream that reuses the id', async () => {
+    emit(1); window(); vi.advanceTimersByTime(500)
+    emit(2) // 9 characters buffered
+    await reconnect({ forceFull: true })
+    // The client leaves the session before the flush: it is no longer a viewer.
+    records[CLIENT].activeSessionId = 'other'
+    records[CLIENT].subscribedSessionIds = new Set()
+    window()
+    session.emit('stream_end', { messageId: 'm1' })
+    await turns()
+    // It comes back and replays the finished history, then a new turn reuses the id.
+    records[CLIENT].activeSessionId = SID
+    records[CLIENT].subscribedSessionIds = new Set([SID])
+    await replayOnCurrent({ forceFull: true })
+    mgr._recordHistory(SID, 'message', { type: 'user_input', content: 'again', timestamp: 2 })
+    session.emit('stream_start', { messageId: 'm1' })
+    session.emit('stream_delta', { messageId: 'm1', delta: 'NEW-TURN-CONTENT' }); window()
+    session.emit('stream_end', { messageId: 'm1' })
+    vi.advanceTimersByTime(1000)
+    await turns()
+    expect(reply().split('NEW-TURN-CONTENT').length - 1).toBe(1)
   })
 })
