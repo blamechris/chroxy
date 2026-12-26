@@ -315,20 +315,47 @@ export function isInjectedHeading(text) {
   return SKILLS_HEADING_RE.test(text) || AGENTS_HEADING_RE.test(text)
 }
 
+// Lines that belong to an injected markdown listing: a list item, an indented
+// line (a wrapped item or a nested block), a heading, or a bold lead line.
+const LISTING_LINE_RE = /^(?:\s*(?:[-*\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*)/
+
 /**
  * What follows a leading harness-injected section, for a turn that may carry the
- * person's own words after it; '' when nothing does. Conservative end rules:
- * the skills listing ends at its first blank line, so what comes after that is
- * kept; an AGENTS.md block can contain blank lines and has no end marker this
- * code can anchor on (Codex delivers it as a message of its own, and the Codex
- * preview skips it whole), so the whole turn is treated as injected. Text that
- * does not start with an injected heading is returned unchanged.
+ * person's own words after it; '' when nothing does. A skills listing can hold
+ * blank lines, nested headings, paragraphs and numbered lists, so a blank line
+ * alone does not end it. One pass over the lines: at a blank line, look at the
+ * next non-blank line. If it is listing content (see LISTING_LINE_RE), or it is
+ * the paragraph that follows a heading, the listing goes on; otherwise it ends
+ * there and the rest is the person's text. A listing that runs to the end of the
+ * turn leaves nothing. When in doubt this returns '': a false "skip" costs only a
+ * fallback title, a false "keep" shows machine text as the title. An AGENTS.md
+ * block has no end marker this code can anchor on (Codex delivers it as a
+ * message of its own, and the Codex preview skips it whole), so the whole turn
+ * is treated as injected. Text that does not start with an injected heading is
+ * returned unchanged.
  */
 export function dropInjectedSection(text) {
   if (AGENTS_HEADING_RE.test(text)) return ''
   if (!SKILLS_HEADING_RE.test(text)) return text
-  const blank = text.search(/\r?\n[ \t]*\r?\n/)
-  return blank < 0 ? '' : text.slice(blank).trim()
+  const lines = text.split('\n')
+  let prevHeading = false // the last non-blank line was a heading
+  let sawBlank = false
+  let offset = 0 // index in `text` of lines[i]
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const start = offset
+    offset += line.length + 1
+    if (line.trim() === '') {
+      sawBlank = true
+      continue
+    }
+    if (sawBlank && !prevHeading && !LISTING_LINE_RE.test(line)) {
+      return text.slice(start).trim()
+    }
+    sawBlank = false
+    prevHeading = /^#{1,6}\s/.test(line)
+  }
+  return ''
 }
 
 // `<pasted_content …>` / `</pasted_content>`, attributes in any order. `[^<>]*`
@@ -346,11 +373,12 @@ const MIN_OUTSIDE_CHARS = 12
  * (#9923). Unlike injected blocks a paste is the person's own text, so the
  * wrapper tags are dropped and the content kept. Only a properly closed
  * `<pasted_content …>…</pasted_content>` pair is a wrapper: an opener with no
- * close (a prose mention of the tag) and a stray closing tag are plain text and
- * stay. Pairs nest and repeat. Text outside the pastes wins when it is
+ * close (a prose mention of the tag) and a stray closing tag are plain text, and
+ * stay when the turn has no pair at all; beside a real pair their tokens are cut. Pairs nest and repeat. Text outside the pastes wins when it is
  * informative (12+ characters with a letter or digit); otherwise it is joined,
  * outside first, with the pasted text. A turn that is only paste yields the
  * pasted text. Linear: one regex pass over the tags and a stack to pair them.
+ * Unmatched tag tokens are removed from the result.
  * @param {string} text
  * @returns {string} the unwrapped text, trimmed
  */
@@ -381,16 +409,27 @@ export function unwrapPastedContent(text) {
     const seg = text.slice(last, to).trim()
     if (seg) (depth > 0 ? inside : outside).push(seg)
   }
+  // Every tag token is cut out of the result, matched or not, so a stray
+  // `</pasted_content>` never reaches a title. Literal prose that mentions the
+  // tag next to a real paste loses only that token, which is acceptable.
   for (const t of tags) {
-    if (!t.paired) continue
     emit(t.index)
-    depth += t.close ? -1 : 1
+    if (t.paired) depth += t.close ? -1 : 1
     last = t.end
   }
   emit(text.length)
   const lead = outside.join(' ')
-  if (lead.length >= MIN_OUTSIDE_CHARS && /[\p{L}\p{N}]/u.test(lead)) return lead
+  if (hasAtLeastCodePoints(lead, MIN_OUTSIDE_CHARS) && /[\p{L}\p{N}]/u.test(lead)) return lead
   return [...outside, ...inside].join(' ').trim()
+}
+
+// True when `s` has at least `n` code points; stops counting at `n`.
+function hasAtLeastCodePoints(s, n) {
+  let count = 0
+  for (const _ of s) {
+    if (++count >= n) return true
+  }
+  return false
 }
 
 /**
