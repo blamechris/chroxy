@@ -26,6 +26,29 @@ describe('redactCloudflaredOutput (#9970): what is removed', () => {
     assert.equal(redact('plain line', { hostnames: [null, undefined, ''] }), 'plain line')
   })
 
+  it('removes the whole label run before .trycloudflare.com, whatever comes before it', () => {
+    for (const [input, expected] of [
+      ['%ab.trycloudflare.com', '%[redacted-host]'],
+      ['%face.trycloudflare.com', '%[redacted-host]'],
+      ['%2Fabc.trycloudflare.com', '%[redacted-host]'],
+      ['u=https%3A%2F%2Fa-b.c.trycloudflare.com%2Fp', 'u=https%3A%2F%[redacted-host]%2Fp'],
+      ['x=abc.trycloudflare.com/y', 'x=[redacted-host]/y'],
+    ]) {
+      assert.equal(redact(input), expected, input)
+    }
+  })
+
+  it('removes URL userinfo whatever the length of the scheme', () => {
+    for (const n of [1, 63, 64, 65, 66, 1000, 3000]) {
+      const out = redact(`${'a'.repeat(n)}://alice:SECRETB@proxy.example/x`)
+      assert.ok(!out.includes('SECRETB') && !out.includes('alice'), `${n}: ${out}`)
+      assert.match(out, /@proxy\.example\/x/)
+    }
+    assert.ok(!redact('x ' + 'a.b+c-'.repeat(200) + 'd://u:SECRETB@h').includes('SECRETB'))
+    // not a scheme: glued to an underscore word, so there is no URL to take userinfo from
+    assert.ok(redact('_a://u:KEEPME@h').includes('KEEPME'))
+  })
+
   it('removes tunnel IDs and other UUIDs, in any case, with or without dashes', () => {
     const id = '00000000-0000-0000-0000-000000000000'
     const out = redact(`tunnelID=${id} connIndex=0 event=0`)
@@ -269,8 +292,12 @@ describe('redactCloudflaredOutput (#9970): diagnostics stay readable', () => {
     const opts = { hostnames: ['tun.example.org'] }
     assert.equal(redact('u=https%3A%2F%2Ftun.example.org%2Fp', opts), 'u=https%3A%2F%2F[redacted-host]%2Fp')
     assert.equal(redact('u=%2Ftun.example.org', opts), 'u=%2F[redacted-host]')
-    assert.equal(redact('u=https%3A%2F%2Fsub.tun.example.org', opts), 'u=https%3A%2F%2F[redacted-host]')
-    assert.equal(redact('u=%2Fface.tun.example.org', opts), 'u=%2F[redacted-host]')
+    // A subdomain label is never left in part: its whole run goes, even if that eats a `%2F`.
+    assert.equal(redact('u=https%3A%2F%2Fsub.tun.example.org', opts), 'u=https%3A%2F%[redacted-host]')
+    assert.equal(redact('u=%2Fface.tun.example.org', opts), 'u=%[redacted-host]')
+    assert.equal(redact('%2Fabc.tun.example.org', opts), '%[redacted-host]')
+    assert.equal(redact('100%abc.tun.example.org', opts), '100%[redacted-host]')
+    assert.equal(redact('100%ab.cd.tun.example.org', opts), '100%[redacted-host]')
     assert.equal(redact('xtun.example.org', opts), 'xtun.example.org')
     // a bare `%` that is not a percent-escape does not shield the host
     assert.equal(redact('100%tun.example.org', opts), '100%[redacted-host]')
@@ -329,7 +356,7 @@ describe('redaction cost grows linearly with line length (#9970)', () => {
   const cost = (text) => {
     redactCloudflaredOutput(text, opts) // warm up
     const runs = []
-    for (let i = 0; i < 9; i++) {
+    for (let i = 0; i < 5; i++) {
       const t0 = process.hrtime.bigint()
       redactCloudflaredOutput(text, opts)
       runs.push(Number(process.hrtime.bigint() - t0) / 1e6)
@@ -349,13 +376,15 @@ describe('redaction cost grows linearly with line length (#9970)', () => {
     'many short quoted values': (n) => 'credentials-file="a" '.repeat(n / 21),
     'many short JSON-escaped values': (n) => 'credentials-file \\"a\\" '.repeat(n / 22),
     'url-ish scheme runs': (n) => 'a.'.repeat(n / 2) + '://',
+    'long scheme then userinfo': (n) => 'a'.repeat(n) + '://u:p@h',
     'dotted then a real path': (n) => `${'a.'.repeat(n / 2 - 8)}/x/y.json`,
   }
   for (const [name, make] of Object.entries(shapes)) {
-    it(`4 KB costs less than about 3x 2 KB: ${name}`, () => {
-      const small = cost(make(2048))
-      const large = cost(make(4096))
-      assert.ok(large < 3 * small + 5, `2KB ${small.toFixed(2)}ms, 4KB ${large.toFixed(2)}ms`)
+    it(`32 KB costs less than about 3x 16 KB: ${name}`, () => {
+      // Called directly, so the 4 KB tail cut does not hide the growth.
+      const small = cost(make(16384))
+      const large = cost(make(32768))
+      assert.ok(large < 3 * small + 1, `16KB ${small.toFixed(2)}ms, 32KB ${large.toFixed(2)}ms`)
     })
   }
 })

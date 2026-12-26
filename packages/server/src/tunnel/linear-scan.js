@@ -33,31 +33,22 @@ function buildChains(lower) {
 }
 
 /**
- * Where a hostname match whose core begins at `idx` starts, counting any dotted subdomain
- * labels before it: the leftmost position (not before `floor`, not after `maxP`) that is not
- * inside a longer name. A start right after a percent-escape (`%2F`) counts. -1 if none.
+ * Where a match of the configured hostname that begins at `idx` starts. Any dotted subdomain
+ * labels in front of it are part of the match, and a label is never left in part: the whole
+ * run goes, even if that takes a `%2F` that sits in front of it. With no subdomain, the host
+ * must not sit inside a longer name, but a real `%XX` escape directly before it is kept.
+ * -1 if this occurrence is not a match (or would reach back into an earlier one).
  */
-function hostStart(lower, chain, idx, maxP, floor) {
-  const ok = (p) => {
-    if (p < floor || p > maxP) return false
-    if (p !== idx && !isLabelCode(lower.charCodeAt(p))) return false
-    if (p === 0) return true
-    const prev = lower.charCodeAt(p - 1)
-    if (!isLabelCode(prev) && prev !== CH_PERCENT) return true
-    // Right after a `%`: a start unless it would take the two hex digits of a percent-escape.
-    if (prev === CH_PERCENT && !(isHexCode(lower.charCodeAt(p)) && isHexCode(lower.charCodeAt(p + 1)))) return true
-    return p >= 3 && lower.charCodeAt(p - 3) === CH_PERCENT
-      && isHexCode(lower.charCodeAt(p - 2)) && isHexCode(lower.charCodeAt(p - 1))
-  }
-  const s0 = Math.max(chain[idx], floor)
-  for (let p = s0; p <= s0 + 2 && p <= maxP; p++) if (ok(p)) return p
-  for (let q = s0; q < idx; q++) {
-    if (lower.charCodeAt(q) === CH_DOT) {
-      if (ok(q + 1)) return q + 1
-      break
-    }
-  }
-  return ok(idx) ? idx : -1
+function hostStart(lower, chain, idx, floor) {
+  const s = chain[idx]
+  if (s < idx) return s >= floor ? s : -1
+  if (idx < floor) return -1
+  if (idx === 0) return idx
+  const prev = lower.charCodeAt(idx - 1)
+  if (!isLabelCode(prev)) return idx
+  const escaped = idx >= 3 && lower.charCodeAt(idx - 3) === CH_PERCENT
+    && isHexCode(lower.charCodeAt(idx - 2)) && isHexCode(prev)
+  return escaped ? idx : -1
 }
 
 /** Replace the configured hostname (and subdomains of it), case-insensitively, with `mark`. */
@@ -74,7 +65,7 @@ export function replaceHostname(text, host, mark) {
     const end = idx + h.length
     const c = lower.charCodeAt(end)
     const rightBlocked = isLabelCode(c) || (c === CH_DOT && isLabelCode(lower.charCodeAt(end + 1)))
-    const start = rightBlocked ? -1 : hostStart(lower, chain, idx, idx, last)
+    const start = rightBlocked ? -1 : hostStart(lower, chain, idx, last)
     if (start < 0) { from = idx + 1; continue }
     out += text.slice(last, start) + mark
     last = end
@@ -99,8 +90,9 @@ export function replaceTryCloudflare(text, mark) {
     const prev = spans.length > 0 ? spans[spans.length - 1] : null
     // Another suffix reached through dotted labels from the previous match belongs to it.
     if (prev && chain[run[t - 1]] < prev[1]) { prev[1] = end; continue }
-    const start = hostStart(lower, chain, run[t - 1], t - 1, prev ? prev[1] : 0)
-    if (start >= 0) spans.push([start, end])
+    // The whole run of labels in front of the suffix, whatever comes before it.
+    const start = Math.max(chain[run[t - 1]], prev ? prev[1] : 0)
+    spans.push([start, end])
   }
   if (spans.length === 0) return text
   let out = ''
@@ -114,9 +106,10 @@ export function replaceTryCloudflare(text, mark) {
 
 // --- credentials paths ---------------------------------------------------------------------
 
-const isDelimiter = (c) => c === 34 || c === 39 || c === 60 || c === 62 || c === 58 || c === 124 // " ' < > : |
-  || c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0x2028 || c === 0x2029 || c === 0xfeff
+/** Whitespace as `\s` has it. */
+const isSpaceCode = (c) => c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0x2028 || c === 0x2029 || c === 0xfeff
   || (c >= 0x2000 && c <= 0x200a) || c === 0x1680 || c === 0x202f || c === 0x205f || c === 0x3000
+const isDelimiter = (c) => c === 34 || c === 39 || c === 60 || c === 62 || c === 58 || c === 124 || isSpaceCode(c) // " ' < > : |
 const isSeparator = (c) => c === 92 || c === 47 || c === 126 // \ / ~
 const isAsciiLetter = (c) => (c >= 97 && c <= 122)
 
@@ -175,35 +168,42 @@ export function replaceCredentialPaths(text, mark) {
 
 const isSchemeChar = (c) => (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 45 || c === 46
 
-/** `scheme://user:pass@host` -> `scheme://<mark>@host`. */
+/**
+ * `scheme://user:pass@host` -> `scheme://<mark>@host`. One forward pass: it tracks whether the
+ * current run of scheme characters (letters, digits, `+`, `-`, `.`) holds a start of a scheme,
+ * a letter that does not follow a letter, digit or underscore, so any length of scheme works.
+ */
 export function replaceUrlUserinfo(text, mark) {
-  let i = text.indexOf('://')
-  if (i === -1) return text
+  if (text.indexOf('://') === -1) return text
   const lower = asciiLower(text)
+  const n = lower.length
   let out = ''
   let last = 0
-  for (; i !== -1; i = text.indexOf('://', i + 1)) {
-    if (i < last) continue
-    // a scheme: a letter, then letters, digits, + - . (looked at over a short window)
-    let j = i
-    while (j > 0 && i - j < 64 && isSchemeChar(lower.charCodeAt(j - 1))) j--
-    let hasLetter = false
-    for (let k = j; k < i; k++) {
-      // a letter that starts a word: not glued to a preceding letter, digit or underscore
-      if (isAsciiLetter(lower.charCodeAt(k)) && (k === 0 || !isWordCode(lower.charCodeAt(k - 1)))) { hasLetter = true; break }
+  let inRun = false
+  let hasStart = false
+  for (let i = 0; i < n; i++) {
+    const c = lower.charCodeAt(i)
+    if (isSchemeChar(c)) {
+      if (!hasStart && isAsciiLetter(c) && (i === 0 || !isWordCode(lower.charCodeAt(i - 1)))) hasStart = true
+      inRun = true
+      continue
     }
-    if (!hasLetter) continue
-    const from = i + 3
-    let k = from
-    while (k < text.length) {
-      const c = text.charCodeAt(k)
-      if (c === 47 || c === 64 || isDelimiter(c) && (c === 32 || (c >= 9 && c <= 13))) break
-      k++
+    if (c === 58 && inRun && hasStart && lower.startsWith('://', i)) {
+      const from = i + 3
+      let k = from
+      while (k < n) {
+        const d = text.charCodeAt(k)
+        if (d === 47 || d === 64 || isSpaceCode(d)) break
+        k++
+      }
+      if (text.charCodeAt(k) === 64 && k > from) {
+        out += `${text.slice(last, from)}${mark}`
+        last = k // keeps the `@`
+        i = k // the userinfo and `@` are consumed
+      }
     }
-    if (text.charCodeAt(k) === 64 && k > from) {
-      out += `${text.slice(last, from)}${mark}`
-      last = k // keeps the `@`
-    }
+    inRun = false
+    hasStart = false
   }
   return last === 0 ? text : out + text.slice(last)
 }
