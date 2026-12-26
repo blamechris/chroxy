@@ -5,7 +5,8 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager, SessionLimitError } from '../src/session-manager.js'
-import { normalizeSessionLimit, formatSessionCount } from '../src/session-limit.js'
+import { normalizeSessionLimit, formatSessionCount, formatSessionCountBare } from '../src/session-limit.js'
+import { createDaemonSessionManager } from '../src/server-cli.js'
 import { registerProvider } from '../src/providers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
 import { addLogListener, removeLogListener } from '../src/logger.js'
@@ -124,9 +125,34 @@ describe('no default session limit', () => {
 
   it('the limit helpers: only a positive finite number is a cap', () => {
     assert.equal(normalizeSessionLimit(5), 5)
-    for (const v of [0, -1, NaN, Infinity, null, undefined, '5']) assert.equal(normalizeSessionLimit(v), null)
+    for (const v of [0, -1, NaN, Infinity, null, undefined, '0', '-3', 'Infinity', 'NaN', '', '  ', 'many', {}, [], true]) {
+      assert.equal(normalizeSessionLimit(v), null, String(v))
+    }
+    assert.equal(normalizeSessionLimit('12'), 12)
+    assert.equal(normalizeSessionLimit(' 7 '), 7)
+    assert.equal(formatSessionCountBare(3, null), '3')
+    assert.equal(formatSessionCountBare(3, 5), '3/5')
     assert.equal(formatSessionCount(3, null), '(3)')
     assert.equal(formatSessionCount(3, 5), '(3/5)')
+  })
+})
+
+describe('the daemon session manager reads maxSessions from the raw config', () => {
+  const build = (config) => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sm-nolimit-daemon-')))
+    dirs.push(dir)
+    const { sessionManager } = createDaemonSessionManager(config, {
+      skipPreflight: true, defaultCwd: dir, stateFilePath: join(dir, 'state.json'), providerType: PROVIDER,
+    })
+    managers.push(sessionManager)
+    return sessionManager
+  }
+
+  it('absent and 0 mean no limit; a positive number is the cap', () => {
+    assert.equal(build({}).maxSessions, null)
+    assert.equal(build({ maxSessions: 0 }).maxSessions, null)
+    assert.equal(build({ maxSessions: 12 }).maxSessions, 12)
+    assert.equal(build({ maxSessions: '12' }).maxSessions, 12)
   })
 })
 

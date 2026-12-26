@@ -1159,6 +1159,9 @@ async function handleInput(ws, client, msg, ctx) {
     })
     releaseInputRequest(ctx, inputRecord)
   }
+  // A boot-restored session whose provider start is still waiting for a slot is
+  // started now: someone is using it.
+  ctx.sessions?.sessionManager?.promoteQueuedStart?.(targetSessionId)
   try {
     sendResult = entry.session.sendMessage(dispatchText, attachments, {
       isVoice: !!msg.isVoice,

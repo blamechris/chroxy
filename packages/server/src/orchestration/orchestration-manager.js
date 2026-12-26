@@ -36,7 +36,7 @@ import {
   buildExecutePrompt, buildResultReviewPrompt, buildSynthesisPrompt,
 } from './role-prompts.js'
 import { createGitOps } from './git-ops.js'
-import { normalizeSessionLimit, formatSessionCount } from '../session-limit.js'
+import { normalizeSessionLimit, formatSessionCountBare } from '../session-limit.js'
 import { TurnError } from './turn-driver.js'
 import { hasSpend } from './run-record.js'
 import { recordToRunSummary, recordToRunDetail, gateToWire } from './to-wire.js'
@@ -992,7 +992,7 @@ export class OrchestrationManager extends EventEmitter {
     // (and `resource_paused -> resource_paused` is illegal by design).
     if (run.phase === 'resource_paused') return
     const live = this._liveSessionCount()
-    const detail = `${formatSessionCount(live, this._maxSessions).slice(1, -1)} daemon sessions live (${this._cfg.reserveSessions} reserved) — no slot for the next worker`
+    const detail = `${formatSessionCountBare(live, this._maxSessions)} daemon sessions live (${this._cfg.reserveSessions} reserved) — no slot for the next worker`
     this._setRunStatus(run, 'resource_paused', 'SESSION_POOL_EXHAUSTED')
     this._appendTimeline(run, { kind: 'resource_paused', summary: 'waiting for session capacity', detail })
     this.emit('run_resource_paused', {

@@ -319,6 +319,10 @@ authorized by a live credential, the grant's constraints, the kill switch and a
 need no lease. §5.2 and §9 reference this table. Test per row: each extra field is refused
 and a positive control with exactly the allowed fields reaches the handler.
 
+A create rate limit does not bound how many sessions exist, and the daemon no longer has a
+default cap on open sessions behind it. Scoped-agent `create_session` support must therefore
+also carry a per-principal ceiling on concurrent sessions, refusing a create past it.
+
 #### 4.1.2 Create is a closed allowlist with a v1 ceiling (S12)
 
 The create envelope above is the allowlist. The real fields it excludes include `sandbox`
