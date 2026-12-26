@@ -29,7 +29,7 @@
 import { realpathSync, lstatSync, statSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import path, { resolve, relative, sep, isAbsolute, dirname, basename, join } from 'node:path'
+import path, { resolve, relative, sep, isAbsolute, dirname, basename, join, parse } from 'node:path'
 import { resolveTargetComponentwiseSync } from './utils/componentwise-resolver.js'
 import { claudeConfigDir, claudeHomeDir } from './utils/claude-config-dir.js'
 import { configDir as chroxyConfigDir } from './config-dir.js'
@@ -710,6 +710,14 @@ function _hitsConfigRoot(resolved, secretsOnly, call) {
  * @returns {boolean}
  */
 function _scanResolvedTarget(base, resolved, secretsOnly, carved, call) {
+  // A temp dir written with 8.3 short names is judged in its expanded spelling
+  // (see _withExpandedTmpDir). Both paths are rewritten the same way; a carve-out
+  // whose relative path that changes is dropped, so the target gets the full scan.
+  const expandedBase = _withExpandedTmpDir(base, call)
+  const expandedResolved = _withExpandedTmpDir(resolved, call)
+  if (carved && relative(expandedBase, expandedResolved) !== relative(base, resolved)) carved = false
+  base = expandedBase
+  resolved = expandedResolved
   const rel = relative(base, resolved)
   // Target is inside base's own subtree when the relative path neither is nor
   // begins with `..` (and isn't a foreign absolute — a Windows cross-drive
@@ -782,6 +790,56 @@ function chroxyControlTmpRoots () {
   return [join(base, 'chroxy-claude-cli'), join(base, 'chroxy-claude-tui'), join(base, 'chroxy-byok')]
 }
 export const CHROXY_CONTROL_TMP_DIRS = Object.freeze(chroxyControlTmpRoots().map((p) => basename(p)))
+
+/**
+ * The OS temp dir as written and as the filesystem spells it in full, when the
+ * written form holds an 8.3 short name (a Windows `%TEMP%` under a long user or
+ * profile name, such as `C:\Users\LONGNA~1\AppData\Local\Temp`). The floor's own
+ * resolution keeps short names (Node's `realpathSync` does not expand them), so
+ * without this a target under the temp dir floors in the written spelling for
+ * its short names, and is not recognised under the temp bases in the expanded
+ * one. Null when there is nothing to expand or the expansion fails. Once per call.
+ * @param {object} call
+ * @returns {{ root: string, written: string[], expanded: string }|null}
+ */
+function _expandedTmpDir(call) {
+  if (call.tmpExpansion !== undefined) return call.tmpExpansion
+  call.tmpExpansion = null
+  try {
+    const written = call.tmpDirFn ? call.tmpDirFn() : tmpdir()
+    const pieces = written.split(/[/\\]+/).filter((piece) => piece.length > 0)
+    if (!pieces.some((piece) => SHORT_NAME_SEGMENT.test(segmentName(piece)))) return null
+    const expanded = (call.nativeRealpathFn ?? realpathSync.native)(written)
+    if (typeof expanded === 'string' && isAbsolute(expanded) && expanded !== written) {
+      call.tmpExpansion = { root: parse(written).root, written: pieces, expanded }
+    }
+  } catch { /* no expansion: the written spelling is judged as it is */ }
+  return call.tmpExpansion
+}
+
+/**
+ * The absolute `p` with a leading temp-dir prefix in its written short-name
+ * spelling replaced by the expanded one (see _expandedTmpDir); otherwise `p`
+ * unchanged. A piece matches only as the same name: exactly, or on Windows
+ * differing in ASCII case alone. Nothing below the prefix is rewritten, so every
+ * name the target adds is judged as written, short names included.
+ * @param {string} p
+ * @param {object} call
+ * @returns {string}
+ */
+function _withExpandedTmpDir(p, call) {
+  const tmp = _expandedTmpDir(call)
+  if (tmp === null) return p
+  const pieces = p.split(/[/\\]+/).filter((piece) => piece.length > 0)
+  if (pieces.length < tmp.written.length) return p
+  const same = (a, b) => a === b || (sep === '\\' && ASCII_PRINTABLE.test(a) && ASCII_PRINTABLE.test(b) && a.toLowerCase() === b.toLowerCase())
+  if (!same(parse(p).root, tmp.root)) return p
+  for (let i = 0; i < tmp.written.length; i++) {
+    if (!same(pieces[i], tmp.written[i])) return p
+  }
+  return join(tmp.expanded, ...pieces.slice(tmp.written.length))
+}
+const ASCII_PRINTABLE = /^[\x20-\x7e]*$/
 /**
  * The installed `hooks/` directory beside the module at `moduleUrl`, or null
  * when the module was not loaded from a file (a test runner or bundler that
@@ -942,7 +1000,10 @@ function _protectedRoots(call) {
   let controlConfigSubtrees = { paths: [], failed: false }
   let controlHooks = { paths: [], failed: false }
   try {
-    controlTmp = _rootEntry(chroxyControlTmpRoots(), call)
+    // As written and, when the temp dir is written with short names, as
+    // expanded (see _expandedTmpDir): a target can be spelled either way.
+    const written = call.tmpDirFn ? CHROXY_CONTROL_TMP_DIRS.map((name) => join(call.tmpDirFn(), name)) : chroxyControlTmpRoots()
+    controlTmp = _rootEntry([...new Set([...written, ...written.map((root) => _withExpandedTmpDir(root, call))])], call)
   } catch { /* see above */ }
   try {
     controlConfig = _rootEntry([chroxyConfigDir()], call)
@@ -2229,6 +2290,16 @@ export const floorInternalsForTest = {
       sessionsDir: _isSessionsDir(resolved, call),
       reaches: _searchReachesSessions(resolved, call),
     }
+  },
+  // One resolved target through the segment scan, with the temp dir, its
+  // expanded spelling and root resolution injected, so a Windows host's
+  // short-name temp dir can be simulated anywhere.
+  scanVerdict(base, resolved, { secretsOnly = false, tmpDir, nativeRealpath, resolveRootFn } = {}) {
+    const call = _newCall()
+    call.tmpDirFn = tmpDir === undefined ? undefined : () => tmpDir
+    call.nativeRealpathFn = nativeRealpath
+    call.resolveRootFn = resolveRootFn
+    return _scanResolvedTarget(base, resolved, secretsOnly, false, call)
   },
   globAvoidsKeyFiles(glob) {
     return globAvoidsKeyFiles(glob)

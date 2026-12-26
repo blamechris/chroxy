@@ -1,7 +1,7 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, realpathSync, symlinkSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 
@@ -189,6 +189,63 @@ describe('a session directory\'s attachments subtree is ordinary', () => {
   })
   it('a lookalike sibling of a base is ordinary', async () => {
     await assertDecision('Write', { file_path: join(tmpdir(), 'chroxy-claude-cli-other', 's-1', 'settings.json'), content: 'x' }, project, false)
+  })
+})
+
+describe('the temp dir in the spelling the filesystem expands it to', () => {
+  // On a Windows host whose temp dir is written with 8.3 short names this is a
+  // different spelling of the same directory; elsewhere it may be the same one.
+  const expanded = () => realpathSync.native(tmpdir())
+  it('a control file prompts', async () => {
+    await assertDecision('Write', { file_path: join(expanded(), 'chroxy-claude-cli', 's-1', 'permission-mode'), content: 'x' }, project, true)
+    await assertDecision('Read', { file_path: join(expanded(), 'chroxy-claude-tui', 's-1', 'settings.json') }, project, true)
+  })
+  it('an attachment is ordinary', async () => {
+    await assertDecision('Read', { file_path: join(expanded(), 'chroxy-claude-tui', 's-1', 'attachments', 'm', 'a.png') }, project, false)
+  })
+})
+
+describe('a temp dir written with 8.3 short names (simulated)', () => {
+  // A Windows `%TEMP%` under a long profile name is written with short names,
+  // and the floor's own resolution keeps them: the root resolver here returns
+  // its input. The expanded spelling is what `realpathSync.native` returns.
+  const root = resolve(sep, 'chroxy-floor-short-tmp')
+  const written = join(root, 'Users', 'LONGNA~1', 'AppData', 'Local', 'Temp')
+  const longForm = join(root, 'Users', 'Long Name', 'AppData', 'Local', 'Temp')
+  const cwd = join(root, 'work', 'project')
+  const opts = (extra = {}) => ({ tmpDir: written, nativeRealpath: (p) => (p === written ? longForm : p), resolveRootFn: (p) => p, ...extra })
+  const verdict = (target, extra) => floorInternalsForTest.scanVerdict(cwd, target, opts(extra))
+
+  it('an attachment in the written spelling is ordinary, for reads and writes', () => {
+    const target = join(written, 'chroxy-claude-tui', 's-1', 'attachments', 'm', 'a.png')
+    assert.equal(verdict(target, { secretsOnly: true }), false)
+    assert.equal(verdict(target), false)
+  })
+  it('a control file prompts in either spelling', () => {
+    for (const tmp of [written, longForm]) {
+      assert.equal(verdict(join(tmp, 'chroxy-claude-cli', 's-1', 'permission-mode'), { secretsOnly: true }), true, tmp)
+      assert.equal(verdict(join(tmp, 'chroxy-claude-tui', 's-1', 'settings.json')), true, tmp)
+      assert.equal(verdict(join(tmp, 'chroxy-byok', 's-1', 's-1.env'), { secretsOnly: true }), true, tmp)
+    }
+  })
+  it('a lookalike sibling of a base is ordinary', () => {
+    assert.equal(verdict(join(written, 'chroxy-claude-cli-other', 's-1', 'settings.json')), false)
+  })
+  it('a short name below the temp dir still prompts', () => {
+    assert.equal(verdict(join(written, 'chroxy-claude-tui', 's-1', 'ATTACH~1', 'm', 'a.png'), { secretsOnly: true }), true)
+    assert.equal(verdict(join(written, 'CHROXY~1', 's-1', 'notes.txt'), { secretsOnly: true }), true)
+    assert.equal(verdict(join(longForm, 'chroxy-claude-tui', 's-1', 'attachments', 'CLAUDE~1', 'settings.json')), true)
+  })
+  it('a prefix that is not the temp dir is not expanded', () => {
+    const other = join(root, 'Users', 'LONGNA~2', 'AppData', 'Local', 'Temp', 'chroxy-claude-tui', 's-1', 'attachments', 'a.png')
+    assert.equal(verdict(other, { secretsOnly: true }), true)
+    // A name the filesystem strips to the temp dir's is not the same name.
+    const stripped = join(root, 'Users', 'LONGNA~1.', 'AppData', 'Local', 'Temp', 'chroxy-claude-tui', 's-1', 'attachments', 'a.png')
+    assert.equal(verdict(stripped, { secretsOnly: true }), true)
+  })
+  it('when the expansion fails, the written spelling prompts as before', () => {
+    const target = join(written, 'chroxy-claude-tui', 's-1', 'attachments', 'm', 'a.png')
+    assert.equal(verdict(target, { secretsOnly: true, nativeRealpath: () => { throw new Error('EPERM') } }), true)
   })
 })
 

@@ -97,9 +97,15 @@ directory's documents and application data), none of the name shapes above occur
 and no name folded onto a protected name it did not already match. Hard links are
 rarer still in a checkout, though not absent: in this repository's `node_modules`, two
 installed binaries have more than one link, so a write to either prompts. One known cost is on Windows: a target outside the cwd is
-scanned as its absolute path, so an absolute path that itself holds a short name (a
-temp directory reported as `C:\Users\RUNNER~1\…`) floors. A target under the cwd
-is scanned relative to it, so a cwd spelled with short names costs nothing.
+scanned as its absolute path, so an absolute path that itself holds a short name
+floors. A target under the cwd is scanned relative to it, so a cwd spelled with short
+names costs nothing. The OS temp directory is the exception: when it is reported with
+short names (`C:\Users\RUNNER~1\…`), a target that begins with that spelling (on Windows, in any ASCII case) is
+judged with the temp directory in the spelling `realpathSync.native` expands it to, and
+the per-session temp bases are matched in both spellings. Only the temp directory's
+own names are expanded; a short name below it still floors. If the expansion fails, the
+written spelling is judged as it is (and floors), and the temp bases are matched in
+their written and resolved spellings only.
 
 **Claude Code's own worktrees are workspaces, not agent config (#8741).**
 `EnterWorktree` and `claude --worktree <name>` check a worktree out at
