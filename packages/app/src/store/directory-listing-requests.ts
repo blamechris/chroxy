@@ -35,7 +35,12 @@ const PROBE_TIMEOUT_MS = 8000;
 /** Puts a `list_directory` on the wire; false when it could not be sent. */
 export type Sender = (path: string | undefined) => boolean;
 
-interface Entry { id: string; key: string | null }
+/**
+ * `key` is the exact comparison key. `rooted` is set for a drive-less rooted
+ * request: a Windows daemon answers it on ITS current drive, unknown here, so a
+ * reply `<any drive>:\foo` may match it, but only after exact keys fail.
+ */
+interface Entry { id: string; key: string | null; rooted: string | null }
 interface Held { id: string; rest: string; send: Sender; abs?: string }
 interface Probe { nonce: string; sentAt: number }
 
@@ -53,31 +58,50 @@ export function nextDirectoryListingRequestId(): string {
   return `dl-${seq}`;
 }
 
-const WIN_ABS = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/;
-
-/** `//server/share...` (either slash): UNC on a Windows daemon, POSIX elsewhere. */
-const AMBIGUOUS_UNC = /^\/\/[^\\/]+[\\/][^\\/]+/;
+/**
+ * Windows UNC as Node's win32 reads it: exactly TWO leading separators (either
+ * slash), a server, one or more separators, then a share. Three or more leading
+ * separators are not UNC; they root at the daemon's current drive.
+ */
+const WIN_UNC = /^[\\/]{2}(?![\\/])[^\\/]+[\\/]+[^\\/]+/;
+const WIN_DRIVE = /^[A-Za-z]:[\\/]/;
 
 function styleOf(p: string): Style | null {
+  if (WIN_DRIVE.test(p)) return 'win';
   if (p.startsWith('/')) return 'posix';
-  if (WIN_ABS.test(p)) return 'win';
+  if (WIN_UNC.test(p)) return 'win'; // starts with a backslash
   return null;
+}
+
+/** `/foo`, `\foo`, `///x`, `//server`: on a Windows daemon, rooted at its current (unknown) drive. */
+function isRooted(p: string): boolean {
+  return /^[\\/]/.test(p) && !WIN_UNC.test(p);
+}
+
+/** Drive-less key: `\` + collapsed, lowercased segments (of a rooted request, or of a `<drive>:\..` reply). */
+function driveless(p: string): string {
+  return '\\' + resolveSegments(p.split(/[\\/]/), '\\').toLowerCase();
 }
 
 /**
  * Normalise like the daemon's `normalize(resolve(..))`; null when not absolute.
- * `winDaemon` (the learned home is Windows-style) makes `//server/share/..` a
- * UNC path, as the daemon reads it; otherwise it stays POSIX.
+ * `winDaemon` (the learned home is Windows-style) reads the path as win32 does:
+ * `//server/share/..` is UNC and a rooted `/foo` stays drive-less (`\foo`, the
+ * daemon supplies the drive). Otherwise `//x/y` stays POSIX, as before.
  */
 export function normalizeListingPath(p: string, winDaemon = false): string | null {
-  const style = winDaemon && AMBIGUOUS_UNC.test(p) ? 'win' : styleOf(p);
+  const style = winDaemon && !WIN_DRIVE.test(p) && WIN_UNC.test(p) ? 'win' : styleOf(p);
+  if (winDaemon && style !== 'win' && isRooted(p)) {
+    return '\\' + resolveSegments(p.split(/[\\/]/), '\\');
+  }
   if (style === null) return null;
   if (style === 'posix') return '/' + resolveSegments(p.split('/'), '/');
   const s = p.replace(/\//g, '\\');
   let root: string;
   let rest: string;
-  if (s.startsWith('\\\\')) {
-    const [server, share, ...more] = s.slice(2).split('\\').filter(Boolean);
+  if (WIN_UNC.test(p)) {
+    // Repeated separators collapse (`//server//share` is `\\server\share`).
+    const [server, share, ...more] = s.split('\\').filter(Boolean);
     root = `\\\\${server}\\${share}`;
     rest = more.join('\\');
   } else {
@@ -97,20 +121,27 @@ function resolveSegments(segs: string[], sep: string): string {
   return out.join(sep);
 }
 
-/** Comparison key: Windows paths are case-insensitive. */
+/**
+ * Comparison key: Windows paths are case-insensitive. Input is a normalised
+ * wire path or a daemon reply, never raw user input: a raw `//x/y` is read as
+ * POSIX here (win32 UNC reading needs the learned home, see
+ * `normalizeListingPath(p, true)`), so callers normalise with the home first.
+ */
 function keyOf(p: string): string | null {
   const n = normalizeListingPath(p);
   return n === null ? null : styleOf(n) === 'win' ? n.toLowerCase() : n;
 }
 
-function remember(id: string, wire: string): void {
-  entries.push({ id, key: keyOf(wire) });
+/** Send `raw` normalised for the learned home (if any) and remember it for attribution. */
+function dispatch(id: string, raw: string, send: Sender): void {
+  const winHome = home !== null && styleOf(home) === 'win';
+  const abs = normalizeListingPath(raw, winHome);
+  const wire = abs ?? raw;
+  // POSIX home: no drive-agnostic matching at all.
+  const rooted = (home === null || winHome) && isRooted(raw) ? driveless(raw) : null;
+  if (!send(wire)) return;
+  entries.push({ id, key: keyOf(wire), rooted });
   if (entries.length > MAX_LEGACY_PENDING) entries.shift();
-}
-
-/** Absolute path normalised in the style of the learned home. */
-function absoluteForHome(p: string): string | null {
-  return normalizeListingPath(p, home !== null && styleOf(home) === 'win');
 }
 
 /** `home` joined with a relative remainder, in home's own style. */
@@ -139,25 +170,25 @@ export function sendUntaggedDirectoryListing(requestId: string, path: string | u
   if (needsHome) {
     const rest = tilde ? tilde[1] : '';
     if (home) {
-      const abs = underHome(rest);
-      if (send(abs)) remember(requestId, abs);
+      dispatch(requestId, underHome(rest), send);
       return;
     }
     held.push({ id: requestId, rest, send });
     startProbe(send);
     return;
   }
-  // `//server/share/..` means UNC on a Windows daemon and POSIX otherwise:
-  // classify it with the learned home, so hold it until home is known.
-  if (AMBIGUOUS_UNC.test(trimmed) && !home) {
+  // `//server/share/..` (exactly two leading slashes) is UNC on a Windows
+  // daemon and POSIX otherwise: classify it with the learned home, so hold it
+  // until home is known. Other rooted paths (`/foo`) are the same wire string
+  // either way, so they are sent now and matched drive-agnostically.
+  if (!home && trimmed.startsWith('/') && WIN_UNC.test(trimmed)) {
     held.push({ id: requestId, rest: '', send, abs: trimmed });
     startProbe(send);
     return;
   }
-  // Absolute: normalise. Anything else (`~user`, relative) can never match a
-  // reply exactly, so its reply stays unattributed.
-  const abs = absoluteForHome(trimmed);
-  if (send(abs ?? trimmed)) remember(requestId, abs ?? trimmed);
+  // Anything non-absolute (`~user`, relative) can never match a reply exactly,
+  // so its reply stays unattributed.
+  dispatch(requestId, trimmed, send);
 }
 
 function learnHome(h: string): void {
@@ -166,8 +197,7 @@ function learnHome(h: string): void {
   const release = held;
   held = [];
   for (const r of release) {
-    const abs = r.abs !== undefined ? (absoluteForHome(r.abs) ?? r.abs) : underHome(r.rest);
-    if (r.send(abs)) remember(r.id, abs);
+    dispatch(r.id, r.abs !== undefined ? r.abs : underHome(r.rest), r.send);
   }
 }
 
@@ -203,6 +233,17 @@ export function attributeDirectoryListing(listing: DirectoryListing): DirectoryL
     if (entries[i].key === key) {
       const [entry] = entries.splice(i, 1);
       return { ...listing, requestId: entry.id };
+    }
+  }
+  // No exact match: a drive-less rooted request is answered on the daemon's
+  // own drive, so accept `<any drive>:` + its path. Exact keys always win above.
+  if (WIN_DRIVE.test(path)) {
+    const dl = driveless(path.slice(2));
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].rooted === dl) {
+        const [entry] = entries.splice(i, 1);
+        return { ...listing, requestId: entry.id };
+      }
     }
   }
   return { ...listing, requestId: null };
