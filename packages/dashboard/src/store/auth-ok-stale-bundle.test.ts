@@ -79,6 +79,7 @@ afterEach(() => {
   restore()
   setClientBuild(null)
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   vi.useRealTimers()
 })
 
@@ -117,6 +118,21 @@ describe('stale bundle on connect (#8268)', () => {
     await connectAndAuth(REMOTE, { serverVersion: '99.0.0', dashboardBuildId: 'new-build' })
     expect(reload).not.toHaveBeenCalled()
     expect(useConnectionStore.getState().staleBundle).toBeNull()
+  })
+
+  it.each([
+    ['127.0.0.1', '[::1]'],
+    ['[::1]', '127.0.0.1'],
+  ])('does not judge the build from %s against the listener on %s', async (pageHost, otherHost) => {
+    vi.stubGlobal('window', new Proxy(window, {
+      get: (target, key) => key === 'location'
+        ? new URL(`http://${pageHost}:3000/dashboard`)
+        : Reflect.get(target, key),
+    }))
+    setClientBuild('old-build')
+    await connectAndAuth(`ws://${otherHost}:3000/ws`, { serverVersion: '99.0.0', dashboardBuildId: 'new-build' })
+    expect(useConnectionStore.getState().staleBundle).toBeNull()
+    expect(reload).not.toHaveBeenCalled()
   })
 
   it('a second connect that is still stale after the reload shows the banner instead of looping', async () => {
