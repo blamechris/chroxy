@@ -356,7 +356,7 @@ fn get_startup_logs(
 #[tauri::command]
 async fn get_qr_code_svg(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     // Blocking (keychain, `GET /connect`): keep it off the command's async thread.
-    let (svg, url) = tauri::async_runtime::spawn_blocking(move || qr_for_reachable_daemon(&app))
+    let (svg, url) = tauri::async_runtime::spawn_blocking(move || qr_svg_for_reachable_daemon(&app))
         .await
         .map_err(|e| format!("QR task failed: {e}"))??;
     Ok(serde_json::json!({
@@ -3159,7 +3159,7 @@ fn handle_console(app: &tauri::AppHandle) {
 /// externally managed daemon is asked directly (`GET /connect`) rather than
 /// assumed to share this app's on-disk state. Blocking (keychain, HTTP): never
 /// call it from the main thread. The URL is a credential: never log it.
-fn qr_url_for_reachable_daemon(app: &tauri::AppHandle) -> Result<String, String> {
+fn qr_for_reachable_daemon(app: &tauri::AppHandle) -> Result<String, String> {
     // Verify a server is reachable (menu state can become stale on crash/restart)
     let (port, external) =
         reachable_target(app).ok_or_else(|| "Server is not running".to_string())?;
@@ -3178,8 +3178,8 @@ fn qr_url_for_reachable_daemon(app: &tauri::AppHandle) -> Result<String, String>
 }
 
 /// `(svg, connection_url)` for the dashboard's QR command.
-fn qr_for_reachable_daemon(app: &tauri::AppHandle) -> Result<(String, String), String> {
-    let url = qr_url_for_reachable_daemon(app)?;
+fn qr_svg_for_reachable_daemon(app: &tauri::AppHandle) -> Result<(String, String), String> {
+    let url = qr_for_reachable_daemon(app)?;
     let svg = qrcode::generate_qr_svg(&url)?;
     Ok((svg, url))
 }
@@ -3285,7 +3285,7 @@ fn spawn_qr_refresher(app: &tauri::AppHandle, mut shown: String) {
         loop {
             std::thread::sleep(QR_POPUP_REFRESH_INTERVAL);
             let win = app.get_webview_window("qr_popup");
-            match qr_refresh_step(win.is_some(), &shown, || qr_url_for_reachable_daemon(&app)) {
+            match qr_refresh_step(win.is_some(), &shown, || qr_for_reachable_daemon(&app)) {
                 QrRefresh::Stop => {
                     if slot.handoff(|| app.get_webview_window("qr_popup").is_some()) {
                         shown.clear(); // force a render of the new popup next tick
@@ -3321,7 +3321,7 @@ fn handle_show_qr(app: &tauri::AppHandle) {
 fn show_qr_popup(app: &tauri::AppHandle) {
     // Fetched fresh on every "Show QR", also when the popup is already open: the
     // pairing id it shows may have expired or been used (#9941).
-    let url = match qr_url_for_reachable_daemon(app) {
+    let url = match qr_for_reachable_daemon(app) {
         Ok(v) => v,
         Err(e) => {
             send_notification(app, "QR Code Error", &e);
