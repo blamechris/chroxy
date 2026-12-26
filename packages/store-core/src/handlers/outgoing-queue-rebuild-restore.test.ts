@@ -149,7 +149,7 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     expect(flush.reconcileMessages).toBeUndefined()
   })
 
-  it('the snapshot removes a held bubble for a cancelled departure and for cancelledClientMessageIds; dropped ids are marked and named in one notice (#9793)', () => {
+  it('the snapshot removes a held bubble for a cancelled departure and for cancelledClientMessageIds; dropped ids are marked, with no notice because the snapshot cannot say why (#9793)', () => {
     const viaRecord = snap({ recentlyDequeued: [{ clientMessageId: 'q1', reason: 'cancelled' }] })
     expect(viaRecord.reconcileMessages!([user('u'), user('q1')]).map((m) => m.id)).toEqual(['u'])
 
@@ -161,9 +161,9 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     // The daemon's record says `cancelled` for a dropped follow-up too: the history list decides.
     const dropped = snap({ recentlyDequeued: [{ clientMessageId: 'd', reason: 'cancelled' }], droppedClientMessageIds: ['d'] })
     const out3 = dropped.reconcileMessages!([user('u'), user('d')])
-    expect(out3.map((m) => m.id)).toEqual(['u', 'd', 'queue-discarded-replayed-d'])
+    expect(out3.map((m) => m.id)).toEqual(['u', 'd'])
     expect(out3[1]!.notSent).toBe('start_failed')
-    expect(out3.filter((m) => m.discardedFollowUps)).toHaveLength(1)
+    expect(out3.filter((m) => m.discardedFollowUps)).toHaveLength(0)
   })
 
   it('departed entries leave the queue, a Stop id in the same snapshot still gets its notice, a removed bubble is not restored', () => {
@@ -178,8 +178,8 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     expect(out.find((m) => m.id === 'c')).toBeUndefined()
     expect(out.find((m) => m.id === 'd')!.notSent).toBe('start_failed')
     expect(out.find((m) => m.id === 's1')!.notSent).toBe('interrupted')
-    // One notice for the Stop's follow-up, one for the dropped one: each says its own reason.
-    expect(out.filter((m) => m.discardedFollowUps).map((m) => m.discardedCause ?? 'stop').sort()).toEqual(['start_failed', 'stop'])
+    // Only the Stop's follow-up is named; the snapshot's dropped id is marked without a notice.
+    expect(out.filter((m) => m.discardedFollowUps).map((m) => m.discardedCause ?? 'stop')).toEqual(['stop'])
   })
 
   it('an older daemon (no lists, no cancelled record) gives no reconcile', () => {

@@ -267,7 +267,7 @@ export function previewQueuedText(text: string | undefined): string {
 /**
  * Notice wording: the follow-ups were NOT sent. A Stop says so; #9793: a follow-up the
  * daemon dropped because the agent exited or failed to start says the session could not
- * send it (the error row names the exact cause).
+ * send it. That wording deliberately omits the cause; the daemon's own error row carries it.
  */
 export function buildDiscardNoticeContent(items: { preview: string }[], cause: string = NOT_SENT_INTERRUPTED): string {
   const n = items.length
@@ -355,7 +355,9 @@ export function lastSentUserInput<T extends { type: string; notSent?: string }>(
  * #9795 — once a replay is over, give each Stop whose follow-ups the history marks as
  * not sent its one "Not sent" notice, worded and previewed like the live one. The
  * replayed bubbles carry the mark; a notice that already names a follow-up (the live one,
- * an earlier settle) is not repeated, so this is idempotent.
+ * an earlier settle) is not repeated, so this is idempotent. #9793: a `start_failed` bubble
+ * gets a notice of its own ("the session could not send ..."), apart from a Stop's; a
+ * refused one, and one marked only from a snapshot's dropped ids, get none.
  *
  * Known limits (cosmetic, no message is ever lost or named twice): the grouping can
  * differ from the live page in three cases. A follow-up cancelled on its own between two
@@ -384,6 +386,9 @@ export function settleReplayedDiscardNotices(messages: readonly ChatMessage[]): 
     // sent" and no notice names it. It neither joins a group nor ends one: a later Stop
     // needs a new turn, which starts unmarked.
     if (isNotSentWithoutStop(m.notSent) && m.notSent !== NOT_SENT_START_FAILED) continue
+    // The snapshot's dropped ids mix refused and start_failed, so a bubble it marked cannot
+    // be told apart: it keeps its mark and gets no notice (the live frame and a replay can tell).
+    if (m.notSentUnattributed === true) continue
     if (hasDiscardNoticeFor(messages, m.id)) continue
     const cause = m.notSent === NOT_SENT_START_FAILED ? NOT_SENT_START_FAILED : NOT_SENT_INTERRUPTED
     let group = open.get(cause)
@@ -842,7 +847,12 @@ export function handleOutgoingQueueSnapshot(
           reconcileMessages: (messages: ChatMessage[]) => {
             let marked = messages
             for (const id of removeIds) marked = removeFollowUpBubble(marked, id)
-            for (const id of droppedIds) marked = markFollowUpNotSent(marked, id, NOT_SENT_START_FAILED)
+            for (const id of droppedIds) {
+              const before = marked
+              marked = markFollowUpNotSent(marked, id, NOT_SENT_START_FAILED)
+              // Marked only because of this list: the list does not say refused or start_failed.
+              if (marked !== before) marked = marked.map((m) => (m.id === id && m.type === 'user_input' ? { ...m, notSentUnattributed: true } : m))
+            }
             for (const id of notSentIds) marked = markFollowUpNotSent(marked, id)
             return settleReplayedDiscardNotices(marked) ?? marked
           },

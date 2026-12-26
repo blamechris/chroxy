@@ -106,14 +106,28 @@ describe('a rebuilt transcript and a reconnect snapshot give the same notice (#9
     expect(settleReplayedDiscardNotices(out)).toBeNull()
   })
 
-  it('the snapshot marks a dropped follow-up and adds the notice once', () => {
+  it('the snapshot\'s dropped ids mix refused and start_failed: the bubble keeps its mark but no notice names it, now or after a later settle', () => {
+    // A client reconnects, its cursor passes the input, it disconnects before admission refuses
+    // the follow-up: the snapshot lists it as dropped without saying why. A refused follow-up
+    // gets no notice live or in a replay, so this one must not either.
     const snap = handleOutgoingQueueSnapshot(
-      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], droppedClientMessageIds: ['a'] },
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [{ clientMessageId: 'a', reason: 'cancelled' }], droppedClientMessageIds: ['a'] },
       's',
     )!
     const out = snap.reconcileMessages!([bubble('u'), bubble('a')])
     expect(out.find((m) => m.id === 'a')!.notSent).toBe('start_failed')
+    expect(out.filter(isDiscardNotice)).toHaveLength(0)
+    expect(snap.reconcileMessages!(out)).toBe(out)
+    expect(settleReplayedDiscardNotices(out)).toBeNull()
+    expect(snap.discardNotice!(state(out, ['a']), 1)).toBeNull()
+  })
+
+  it('a bubble a replay already marked start_failed still gets its notice from the snapshot', () => {
+    const snap = handleOutgoingQueueSnapshot(
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], droppedClientMessageIds: ['a'] },
+      's',
+    )!
+    const out = snap.reconcileMessages!([bubble('u'), bubble('a', 'text a', { notSent: 'start_failed' })])
     expect(out.filter(isDiscardNotice)).toHaveLength(1)
-    expect(snap.reconcileMessages!(out)).toEqual(out)
   })
 })

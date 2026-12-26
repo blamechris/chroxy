@@ -235,8 +235,8 @@ describe('a follow-up cancelled by hand disappears everywhere; one the daemon dr
     expect(bubbleOf(a)).toBeUndefined()
     expect(bubbleOf(d)!.notSent).toBe('start_failed')
     expect(queueIds()).toEqual([])
-    // #9793: the dropped one is named in a notice; the hand-cancelled one is not.
-    expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 the session could not send 1 queued message: \u201cdropped while away\u201d'])
+    // #9793: the snapshot's dropped ids do not say why, so no notice names either one.
+    expect(notices()).toHaveLength(0)
   })
 
   it('a Stop and a start failure in one rebuild: a notice for each, saying its own reason (#9793)', () => {

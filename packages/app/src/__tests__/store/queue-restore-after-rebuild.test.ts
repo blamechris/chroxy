@@ -137,8 +137,8 @@ describe('a follow-up cancelled by hand disappears and one whose start failed re
     expect(bubble('q1')).toBeUndefined();
     expect(bubble('q2')!.notSent).toBe('start_failed');
     expect(queueIds()).toEqual([]);
-    // #9793: the dropped one is named in a notice; the hand-cancelled one is not.
-    expect(notices().map((n) => n.content)).toEqual(['Not sent — the session could not send 1 queued message: “dropped away”']);
+    // #9793: the snapshot's dropped ids do not say why, so no notice names either one.
+    expect(notices()).toHaveLength(0);
   });
 
   it('a start that failed: a rebuild shows the replayed entry marked, with no queue entry and a "could not send" notice, not a Stop one (#9793)', () => {

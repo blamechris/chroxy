@@ -470,6 +470,12 @@ export interface ChatMessage {
    * whole text and shows a "Not sent" label where a queued one shows "Queued".
    */
   notSent?: string;
+  /**
+   * #9793 — set when `notSent` was written from a reconnect snapshot's dropped ids, which
+   * do not say whether the daemon refused the follow-up or its start failed. Such a bubble
+   * keeps its "Not sent" mark and is never named in a "could not send" notice.
+   */
+  notSentUnattributed?: boolean;
 }
 
 /**

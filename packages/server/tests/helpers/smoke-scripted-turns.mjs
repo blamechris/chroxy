@@ -25,6 +25,9 @@
  */
 
 import { EventEmitter, once } from 'node:events'
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 export const SCRIPTED_PROVIDER = 'smoke-acp'
 
@@ -37,9 +40,12 @@ export const PROMPTS = {
   deny: 'Smoke deny turn WITH_PERMISSION',
   hold: 'Smoke held turn HANG_UNTIL_CANCEL',
   stream: 'Smoke stream turn STREAM_SLOWLY',
-  // The agent streams "Partial answer", then exits 10 s later with the prompt unanswered (#9793).
-  exit: 'Smoke exit turn EXIT_MID_TURN:3:10000',
 }
+
+// The agent streams "Partial answer" and then waits for this file to exist before it exits
+// with the prompt unanswered (#9793): the harness creates it once it has seen the queue
+// it needs, so the exit never races the browser. The fixture's own 60 s cap is only a safety net.
+export const exitPrompt = (file) => `Smoke exit turn EXIT_WHEN_FILE:${file}`
 
 // The follow-ups the exit check queues behind the dying turn; the middle one is cancelled by hand.
 export const EXIT_FOLLOW_UPS = ['Smoke queued one', 'Smoke queued two (cancelled by hand)', 'Smoke queued three']
@@ -365,6 +371,7 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
     // and on a second page viewing the same session, and none of it may name the cancelled one.
     await step('Scripted agent exit with queued follow-ups', async () => {
       const second = await context.newPage()
+      const exitDir = mkdtempSync(join(tmpdir(), 'chroxy-smoke-exit-'))
       try {
         const url2 = new URL('/dashboard/', origin)
         url2.searchParams.set('token', token)
@@ -372,7 +379,8 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
         await until('the second page to connect', second.locator('.footer-status-dot.connected'), 'attached')
         await until('the second page to show the scripted session', second.getByRole('tab', { selected: true }).filter({ hasText: sessionName }), 'visible', RECONNECT_TIMEOUT_MS)
 
-        await send(PROMPTS.exit)
+        const exitFile = join(exitDir, 'exit-now')
+        await send(exitPrompt(exitFile))
         await until('the dying turn to be under way ("Partial answer")', assistant.getByText('Partial answer').last())
         await until('the Stop button while the turn is under way', stopButton)
         const [one, two, three] = EXIT_FOLLOW_UPS
@@ -385,8 +393,14 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
         const middle = conversation.locator('.msg.user', { hasText: two })
         await middle.locator('.msg-queued-cancel').click()
         await until('the hand-cancelled follow-up to disappear', middle, 'detached')
-
-        // The agent exits 10 s after it started the turn.
+        // The daemon must have processed the cancel too: the other two are still queued and the
+        // cancelled one is gone, so the agent is told to exit only now.
+        const queuedLabels = (where) => where.locator('.msg-queued-label', { hasText: /^Queued$/ })
+        await until('the first and third follow-ups to still show as queued', queuedLabels(conversation).nth(1))
+        if (await queuedLabels(conversation).count() !== 2) throw new Error('expected exactly 2 follow-ups still queued before the agent exits')
+        await until('the second page to show the two remaining follow-ups as queued', queuedLabels(second.getByRole('region', { name: 'Conversation' })).nth(1))
+        writeFileSync(exitFile, 'exit')
+        // The agent exits as soon as it sees the file.
         const notice = conversation.getByText(/^Not sent .* the session could not send 2 queued messages/)
         const noticeFor = async (where, label) => {
           const n = where.getByText(/^Not sent .* the session could not send 2 queued messages/)
@@ -411,6 +425,7 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
         return text
       } finally {
         await second.close().catch(() => {})
+        rmSync(exitDir, { recursive: true, force: true })
       }
     })
 
