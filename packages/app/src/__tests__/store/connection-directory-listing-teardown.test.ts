@@ -19,6 +19,7 @@ import {
   resetDirectoryListingRequests,
 } from '../../store/directory-listing-requests';
 import { installMockWebSocket, flushPromises, mockHealthyFetch } from '../../test-utils/mock-socket-connection';
+import { HANDSHAKE_TIMEOUT_MS } from '../../store/message-handler';
 import type { FakeSocket } from '../../test-utils/mock-socket-connection';
 import type { DirectoryListing } from '../../store/types';
 
@@ -59,29 +60,41 @@ async function connected(url = 'wss://tunnel.example.com'): Promise<FakeSocket> 
 }
 
 const request = (id: string, path: string) => useConnectionStore.getState().requestDirectoryListing(path, id);
+const wirePaths = () => (messageHandler.sendIfOpen as jest.Mock).mock.calls.map(([m]) => m.path);
+
+/** Each case ends the transport a different way, with a request still in flight. */
+const TEARDOWNS: [string, (sock: FakeSocket) => Promise<void> | void][] = [
+  ['socket.onclose (automatic drop)', (sock) => { sock.onclose?.({ code: 1006 }); }],
+  ['socket.onerror', (sock) => { sock.onerror?.({}); }],
+  ['connect() replacing a live socket', () => {
+    useConnectionStore.getState().connect('wss://tunnel.example.com', 'tok', { silent: true });
+  }],
+  ['handshake timeout', async () => {
+    jest.advanceTimersByTime(HANDSHAKE_TIMEOUT_MS);
+    await flushPromises();
+  }],
+];
 
 describe('untagged directory-listing ledger is per transport (#9951)', () => {
-  it.each([
-    ['socket.onclose (automatic drop)', (sock: FakeSocket) => { sock.onclose?.({ code: 1006 }); }],
-    ['socket.onerror', (sock: FakeSocket) => { sock.onerror?.({}); }],
-    ['connect() replacing a live socket', () => {
+  it.each(TEARDOWNS)('%s: a lost request leaves nothing behind for a same-folder retry', async (name, drop) => {
+    let sock: FakeSocket;
+    if (name === 'handshake timeout') {
       useConnectionStore.getState().connect('wss://tunnel.example.com', 'tok', { silent: true });
-    }],
-  ])('%s: a lost request does not capture the retry reply', async (_name, drop) => {
-    const sock = await connected();
-    request('a1', '~/a'); // reply lost with the transport
-    drop(sock);
-    request('b1', '~');
-    expect(attributeDirectoryListing(reply('/Users/me')).requestId).toBe('b1');
-  });
-
-  it('a same-folder retry after a reconnect gets its own id', async () => {
-    const sock = await connected();
-    request('a1', '~');
-    sock.onclose?.({ code: 1006 });
-    request('b1', '~');
-    expect(attributeDirectoryListing(reply('/Users/me')).requestId).toBe('b1');
-    // Nothing is left behind for a stray extra reply.
-    expect(attributeDirectoryListing(reply('/Users/me')).requestId).toBeNull();
+      await flushPromises();
+      sock = instances[instances.length - 1]!;
+      sock.readyState = 1;
+      sock.onopen?.();
+      await flushPromises();
+    } else {
+      sock = await connected();
+    }
+    request('a1', '/x'); // its reply is lost with the transport
+    await drop(sock);
+    // The retry, relative to the new transport's home.
+    request('b2', '~/b');
+    // Home must be learnable: the lost `/x` may not hold the gate shut.
+    expect(wirePaths()).toContain('~');
+    expect(attributeDirectoryListing(reply('/Users/me')).requestId).not.toBeNull();
+    expect(wirePaths()).toContain('/Users/me/b');
   });
 });

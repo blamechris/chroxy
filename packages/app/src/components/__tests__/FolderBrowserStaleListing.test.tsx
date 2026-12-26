@@ -10,7 +10,7 @@ import { FolderBrowser } from '../FolderBrowser';
 import { useConnectionStore, _testMessageHandler } from '../../store/connection';
 import * as messageHandler from '../../store/message-handler';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
-import { resetDirectoryListingRequests } from '../../store/directory-listing-requests';
+import { resetDirectoryListingRequests, normalizeListingPath } from '../../store/directory-listing-requests';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 
 type Sent = Record<string, unknown>;
@@ -26,6 +26,13 @@ function listing(path: string, requestId?: string, extra: Record<string, unknown
     ...(requestId ? { requestId } : {}),
     ...extra,
   };
+}
+/** What the daemon reports for a request path (browser.js: kernelForm + normalize(resolve)). */
+const HOME = '/Users/me';
+function serverPath(p: string): string {
+  const t = p.trim();
+  const raw = !t ? HOME : t.startsWith('~') ? HOME + '/' + t.slice(1).replace(/^[\\/]+/, '') : t;
+  return normalizeListingPath(raw);
 }
 const deliver = (msg: Record<string, unknown>) => act(() => { _testMessageHandler.handle(msg); });
 
@@ -138,10 +145,8 @@ describe.each([
     const c = render({ visible: true, initialPath: '~/a', onSelectPath: onSelect });
     update(c, { visible: false, initialPath: '~/a', onSelectPath: onSelect });
     update(c, { visible: true, initialPath: '~', onSelectPath: onSelect });
-    // The daemon answers every request it received, in order; B's is the last.
-    sent.slice(0, -1).forEach((r) => deliver(reply(capable, r, r.path === '~' ? '/Users/me' : '/Users/me/a')));
-    expect(selectButton(c).props.disabled).toBe(true);
-    deliver(reply(capable, sent[sent.length - 1], '/Users/me'));
+    // The daemon answers every request it received, in order.
+    sent.forEach((r) => deliver(reply(capable, r, serverPath(r.path as string))));
     act(() => selectButton(c).props.onPress());
     expect(onSelect).toHaveBeenCalledWith('/Users/me');
   });
@@ -201,22 +206,6 @@ describe('FolderBrowser legacy daemon, ambiguous replies (#9951)', () => {
     expect(onSelect).toHaveBeenCalledWith('/Users/me');
   });
 
-  it('an ambiguous reply never enables Select, whichever request it belongs to', () => {
-    legacy();
-    const onSelect = jest.fn();
-    const c = render({ visible: true, initialPath: '~/a', onSelectPath: onSelect });
-    update(c, { visible: false, initialPath: '~/a', onSelectPath: onSelect });
-    update(c, { visible: true, initialPath: '~', onSelectPath: onSelect });
-    // `/Users/me/a` could be `~/a` or (if home were that) `~`: unprovable.
-    deliver(listing('/Users/me/a'));
-    expect(selectButton(c).props.disabled).toBe(true);
-    expect(texts(c)).not.toContain('in-Users/me/a');
-    deliver(listing('/Users/me'));
-    expect(selectButton(c).props.disabled).toBe(false);
-    act(() => selectButton(c).props.onPress());
-    expect(onSelect).toHaveBeenCalledWith('/Users/me');
-  });
-
   it('matches a reply whose path differs only by a trailing slash', () => {
     legacy();
     const c = render({ visible: true, initialPath: '/A/' });
@@ -244,5 +233,80 @@ describe('FolderBrowser legacy daemon, ambiguous replies (#9951)', () => {
     const c = render({ visible: true, initialPath: '~' });
     deliver(listing('/Users/me'));
     expect(selectButton(c).props.disabled).toBe(false);
+  });
+});
+
+describe('FolderBrowser legacy daemon, exact attribution (#9951)', () => {
+  const legacy = () => useConnectionStore.setState({ serverCapabilities: {} });
+  const replayAll = () => sent.forEach((r) => deliver(listing(serverPath((r.path as string) ?? ''))));
+
+  it('a cancelled `~//a` then `~`: the daemon-normalised stale reply never enables Select', () => {
+    legacy();
+    const onSelect = jest.fn();
+    const c = render({ visible: true, initialPath: '~//a', onSelectPath: onSelect });
+    update(c, { visible: false, initialPath: '~//a', onSelectPath: onSelect });
+    update(c, { visible: true, initialPath: '~', onSelectPath: onSelect });
+    // `~//a` is never sent unresolved; replay whatever the daemon received.
+    sent.forEach((r) => {
+      deliver(listing(serverPath((r.path as string) ?? '')));
+      expect(texts(c)).not.toContain('in-Users/me/a');
+    });
+    act(() => selectButton(c).props.onPress());
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('/Users/me');
+  });
+
+  it('a cancelled `/Users/me//a` then `~`: its normalised late reply never enables Select', () => {
+    legacy();
+    const onSelect = jest.fn();
+    const c = render({ visible: true, initialPath: '/Users/me//a', onSelectPath: onSelect });
+    update(c, { visible: false, initialPath: '/Users/me//a', onSelectPath: onSelect });
+    update(c, { visible: true, initialPath: '~', onSelectPath: onSelect });
+    // A's reply arrives while only `~` requests are outstanding.
+    sent.forEach((r) => {
+      deliver(listing(serverPath((r.path as string) ?? '')));
+      expect(texts(c)).not.toContain('in-Users/me/a');
+    });
+    expect(onSelect).not.toHaveBeenCalled();
+    deliver(listing(HOME));
+    act(() => selectButton(c).props.onPress());
+    expect(onSelect).toHaveBeenCalledWith('/Users/me');
+  });
+
+  it('a `~` that timed out does not starve a later `~/b`', () => {
+    legacy();
+    const onSelect = jest.fn();
+    const c = render({ visible: true, initialPath: '~', onSelectPath: onSelect });
+    act(() => { jest.advanceTimersByTime(8001); });
+    update(c, { visible: false, initialPath: '~', onSelectPath: onSelect });
+    update(c, { visible: true, initialPath: '~/b', onSelectPath: onSelect });
+    replayAll();
+    // `~/b` is sent absolute once home is known, and its reply is attributed.
+    expect(sent.some((r) => r.path === '/Users/me/b')).toBe(true);
+    replayAll();
+    act(() => selectButton(c).props.onPress());
+    expect(onSelect).toHaveBeenCalledWith('/Users/me/b');
+  });
+
+  it('a late reply from an abandoned request survives cap eviction without passing for home', () => {
+    legacy();
+    const onSelect = jest.fn();
+    const first = render({ visible: true, initialPath: '/x', onSelectPath: onSelect });
+    act(() => first.unmount());
+    // Push the abandoned request out of the ledger, then answer all the others.
+    for (let i = 0; i < 32; i++) useConnectionStore.getState().requestDirectoryListing(`/f${i}`, `dl-flood-${i}`);
+    for (let i = 0; i < 32; i++) deliver(listing(`/f${i}`));
+    const c = render({ visible: true, initialPath: '~', onSelectPath: onSelect });
+    deliver(listing('/x')); // the abandoned request's late reply
+    expect(selectButton(c).props.disabled).toBe(true);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('a daemon that echoes request ids is sent `~/x` as is, with its id, and nothing is held', () => {
+    useConnectionStore.setState({ serverCapabilities: { directoryListingRequestIdV1: true } });
+    render({ visible: true, initialPath: '~/x' });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].path).toBe('~/x');
+    expect(typeof sent[0].requestId).toBe('string');
   });
 });

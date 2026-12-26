@@ -215,7 +215,7 @@ import {
 } from '@chroxy/store-core';
 import type { InputSettings, QueuedSessionMessage, ProviderModelRoster, PermissionMode } from '@chroxy/store-core';
 import { setCallback as setImperativeCallback, getCallback, clearAllCallbacks } from './imperative-callbacks';
-import { noteUntaggedDirectoryListingRequest, resetDirectoryListingRequests } from './directory-listing-requests';
+import { sendUntaggedDirectoryListing, resetDirectoryListingRequests } from './directory-listing-requests';
 import { useMultiClientStore } from './multi-client';
 import { useWebStore } from './web';
 import { useCostStore } from './cost';
@@ -2864,14 +2864,20 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   },
 
   requestDirectoryListing: (path?: string, requestId?: string) => {
-    const msg: Record<string, string> = { type: 'list_directory' };
-    if (path) msg.path = path;
-    // #9951: tag the request only for a daemon that echoes it; an older one
-    // would reject or ignore the field, so its reply is attributed by order.
-    const tagged = !!requestId && get().serverCapabilities.directoryListingRequestIdV1 === true;
-    if (tagged) msg.requestId = requestId!;
-    const sent = sendIfOpen(msg);
-    if (sent && requestId && !tagged) noteUntaggedDirectoryListingRequest(requestId, path);
+    const wire = (p?: string, id?: string): boolean => {
+      const msg: Record<string, string> = { type: 'list_directory' };
+      if (p) msg.path = p;
+      if (id) msg.requestId = id;
+      return sendIfOpen(msg);
+    };
+    // #9951: a daemon that echoes `requestId` gets one; an older one would
+    // reject or ignore the field, so its replies are attributed by exact path
+    // (see directory-listing-requests.ts).
+    if (!requestId || get().serverCapabilities.directoryListingRequestIdV1 === true) {
+      wire(path, requestId);
+      return;
+    }
+    sendUntaggedDirectoryListing(requestId, path, (p) => wire(p));
   },
 
   // #8972 — git-repo check for the New Session worktree switch

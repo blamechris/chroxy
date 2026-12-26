@@ -9,7 +9,7 @@ import {
 } from 'react-native';
 import { useConnectionStore } from '../store/connection';
 import type { DirectoryListing } from '../store/connection';
-import { nextDirectoryListingRequestId } from '../store/directory-listing-requests';
+import { nextDirectoryListingRequestId, abandonDirectoryListingRequest } from '../store/directory-listing-requests';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
 
@@ -95,6 +95,7 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
     const timer = setTimeout(() => {
       if (activeRequestRef.current === id) {
         activeRequestRef.current = null;
+        abandonDirectoryListingRequest(id);
         setLoading(false);
         setError('Request timed out');
         setEntries([]);
@@ -105,6 +106,7 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
       clearTimeout(timer);
       // Navigated away or closed: this request's reply is no longer wanted.
       if (activeRequestRef.current === id) activeRequestRef.current = null;
+      abandonDirectoryListingRequest(id);
     };
   }, [visible, currentPath, requestDirectoryListing]);
 
