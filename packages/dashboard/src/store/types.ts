@@ -2481,6 +2481,8 @@ export interface ConnectionState {
     action?: ServerErrorAction,
     severity?: ServerError['severity'],
     partialCostLine?: string,
+    /** #9844: id prefix, so a notice can be found again (the Stop-not-sent sweep). */
+    idPrefix?: string,
   ) => void;
   dismissServerError: (id: string) => void;
 

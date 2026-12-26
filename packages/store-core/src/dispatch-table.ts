@@ -2989,7 +2989,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           const previous = session.inputDeliveries?.[msg.clientMessageId]
           const refused = delivery?.status === 'rejected' && delivery.delivery === 'not_dispatched'
             && delivery.reason !== 'payload_mismatch'
-            && previous?.status !== 'accepted' && previous?.status !== 'queued' && previous?.status !== 'duplicate'
+            && previous?.admitted !== true
           const markedMessages = refused
             ? markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
             : session.messages

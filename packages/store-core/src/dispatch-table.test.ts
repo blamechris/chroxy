@@ -3055,6 +3055,24 @@ describe('shared dispatch table', () => {
           expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
         })
 
+        it('admission outlasts any number of later refusals of the same id (dispatched, then refused twice)', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'accepted', 'dispatch_started', { acceptedAt: 5 }))
+          for (let i = 0; i < 3; i++) {
+            dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'budget_paused' }))
+            expect(marks(env), `refusal ${i + 1}`).toEqual([['a', undefined], ['b', undefined]])
+          }
+        })
+
+        it('admission outlasts later refusals when the first word was queued', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))
+          for (let i = 0; i < 3; i++) {
+            dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'budget_paused' }))
+            expect(marks(env), `refusal ${i + 1}`).toEqual([['a', undefined], ['b', undefined]])
+          }
+        })
+
         it('a refusal for an id the daemon had already admitted does not mark it', () => {
           const env = seed()
           dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))

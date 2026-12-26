@@ -4822,16 +4822,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         const shown = get().serverErrors;
         if (shown.length === 0 || shown[shown.length - 1]!.message !== message) {
           // #9844: its own id prefix is what the reconnect sweep finds it by.
-          set((state) => ({
-            serverErrors: [...state.serverErrors, {
-              id: nextMessageId(STOP_NOT_SENT_ID_PREFIX),
-              category: 'general' as const,
-              message,
-              recoverable: true,
-              timestamp: Date.now(),
-              severity: 'warning' as const,
-            }].slice(-10),
-          }));
+          get().addServerError(message, undefined, 'warning', undefined, STOP_NOT_SENT_ID_PREFIX);
         }
       }
       return false;
@@ -6763,10 +6754,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     set({ logEntries: [] });
   },
 
-  addServerError: (message, action, severity, partialCostLine) => {
+  addServerError: (message, action, severity, partialCostLine, idPrefix) => {
     const now = Date.now();
     const err = {
-      id: nextMessageId('info'),
+      id: nextMessageId(idPrefix ?? 'info'),
       category: 'general' as const,
       message,
       recoverable: true,
@@ -7073,8 +7064,8 @@ export function installStopNotSentSweep(): void {
   stopNotSentSweepInstalled = true;
   useConnectionStore.subscribe((state, prev) => {
     if (state.connectionPhase !== 'connected' || prev.connectionPhase === 'connected') return;
-    if (!state.serverErrors.some(isStopNotSentNotice)) return;
-    useConnectionStore.setState((s) => ({ serverErrors: s.serverErrors.filter((e) => !isStopNotSentNotice(e)) }));
+    const kept = state.serverErrors.filter((e) => !isStopNotSentNotice(e));
+    if (kept.length !== state.serverErrors.length) useConnectionStore.setState({ serverErrors: kept });
   });
 }
 installStopNotSentSweep();
