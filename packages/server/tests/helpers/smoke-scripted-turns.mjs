@@ -37,7 +37,12 @@ export const PROMPTS = {
   deny: 'Smoke deny turn WITH_PERMISSION',
   hold: 'Smoke held turn HANG_UNTIL_CANCEL',
   stream: 'Smoke stream turn STREAM_SLOWLY',
+  // The agent streams "Partial answer", then exits 10 s later with the prompt unanswered (#9793).
+  exit: 'Smoke exit turn EXIT_MID_TURN:3:10000',
 }
+
+// The follow-ups the exit check queues behind the dying turn; the middle one is cancelled by hand.
+export const EXIT_FOLLOW_UPS = ['Smoke queued one', 'Smoke queued two (cancelled by hand)', 'Smoke queued three']
 
 // What STREAM_SLOWLY sends: CHUNK-01 .. CHUNK-10. Mirrors the constants in the fixture.
 export const STREAM_CHUNKS = 10
@@ -56,6 +61,7 @@ export const SCRIPTED_CHECK_LABELS = [
   'Scripted permission Deny',
   'Scripted Stop',
   'Scripted reply across a reconnect',
+  'Scripted agent exit with queued follow-ups',
 ]
 
 const STEP_TIMEOUT_MS = 10_000
@@ -145,7 +151,7 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
     }
   }
 
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block', colorScheme: 'dark' })
   context.setDefaultTimeout(STEP_TIMEOUT_MS)
   const wsOrigin = origin.replace(/^http/, 'ws')
   const sockets = new EventEmitter()
@@ -350,6 +356,62 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
       await untilIdle('the later turn ended')
       await verify('after a later turn')
       return `reconnected to the same session, all ${STREAM_CHUNKS} chunks once and in order, again after a later turn`
+    })
+
+    // ---- Check 9: the agent exits mid-turn with follow-ups queued (#9793) ----
+    // LAST: the session's agent is gone afterwards. Two follow-ups stay queued and one is
+    // cancelled by hand (it just disappears). When the agent exits the daemon drops the
+    // other two: the transcript must keep a "Not sent" notice naming both, on this page
+    // and on a second page viewing the same session, and none of it may name the cancelled one.
+    await step('Scripted agent exit with queued follow-ups', async () => {
+      const second = await context.newPage()
+      try {
+        const url2 = new URL('/dashboard/', origin)
+        url2.searchParams.set('token', token)
+        await second.goto(url2.href, { waitUntil: 'domcontentloaded', timeout: STEP_TIMEOUT_MS })
+        await until('the second page to connect', second.locator('.footer-status-dot.connected'), 'attached')
+        await until('the second page to show the scripted session', second.getByRole('tab', { selected: true }).filter({ hasText: sessionName }), 'visible', RECONNECT_TIMEOUT_MS)
+
+        await send(PROMPTS.exit)
+        await until('the dying turn to be under way ("Partial answer")', assistant.getByText('Partial answer').last())
+        await until('the Stop button while the turn is under way', stopButton)
+        const [one, two, three] = EXIT_FOLLOW_UPS
+        for (const text of EXIT_FOLLOW_UPS) {
+          await input.fill(text)
+          await page.getByRole('button', { name: 'Send follow-up', exact: true }).click()
+          await until(`"${text}" to show as queued`, conversation.locator('.msg.user', { hasText: text }).locator('[data-testid^="msg-queued-"]').first())
+        }
+        // The owner cancels the middle one: its bubble goes, with no notice.
+        const middle = conversation.locator('.msg.user', { hasText: two })
+        await middle.locator('.msg-queued-cancel').click()
+        await until('the hand-cancelled follow-up to disappear', middle, 'detached')
+
+        // The agent exits 10 s after it started the turn.
+        const notice = conversation.getByText(/^Not sent .* the session could not send 2 queued messages/)
+        const noticeFor = async (where, label) => {
+          const n = where.getByText(/^Not sent .* the session could not send 2 queued messages/)
+          await until(`${label} to show the "Not sent" notice for 2 messages`, n.first(), 'visible', 40_000)
+          const text = (await n.first().innerText()).trim()
+          if (!text.includes(`\u201c${one}\u201d`) || !text.includes(`\u201c${three}\u201d`)) throw new Error(`${label}: the notice does not name both follow-ups: ${text}`)
+          if (text.includes('cancelled by hand')) throw new Error(`${label}: the notice names the follow-up the owner cancelled: ${text}`)
+          if (/stop/i.test(text)) throw new Error(`${label}: the notice talks about Stop: ${text}`)
+          return text
+        }
+        const text = await noticeFor(conversation, 'this page')
+        await noticeFor(second.getByRole('region', { name: 'Conversation' }), 'the second page')
+        if (await notice.count() !== 1) throw new Error('more than one notice on this page')
+        const marked = await conversation.locator('[data-testid^="msg-not-sent-"]').count()
+        if (marked !== 2) throw new Error(`expected 2 bubbles marked "Not sent", saw ${marked}`)
+        if (await conversation.locator('[data-testid^="msg-queued-"]').count() !== 0) throw new Error('a follow-up still shows as queued')
+        if (await conversation.locator('.msg.user', { hasText: two }).count() !== 0) throw new Error('the hand-cancelled follow-up is back')
+        if (screenshot) {
+          await screenshot(page, '22-agent-exit-not-sent-notice').catch(() => {})
+          await screenshot(second, '23-agent-exit-not-sent-notice-second-page').catch(() => {})
+        }
+        return text
+      } finally {
+        await second.close().catch(() => {})
+      }
     })
 
     if (screenshot) await screenshot(page, '21-scripted-turns-end').catch(() => {})

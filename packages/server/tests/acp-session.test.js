@@ -1065,6 +1065,8 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
     cleanup()
     const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason])
     assert.deepEqual(deq, [['held', 'cancelled']])
+    // #9793: the frame says the daemon dropped it, so clients name it in a "Not sent" notice.
+    assert.equal(ev.find(([e]) => e === 'message_dequeued')[1].notSentReason, 'start_failed')
     const errors = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
     assert.ok(errors.some((m) => /Message not sent: the ACP agent failed to start/.test(m) && /protocol version/.test(m)),
       'an error names the start failure')
@@ -1421,6 +1423,8 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
     assert.equal(errs[1].recoverable, false)
     const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.queueLength])
     assert.deepEqual(deq, [['q1', 'cancelled', 1], ['q2', 'cancelled', 0]])
+    // #9793: the frame says the daemon dropped them (not the person), so clients name them in a "Not sent" notice.
+    assert.deepEqual(ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => p.notSentReason), ['start_failed', 'start_failed'])
     const order = ev.map(([e]) => e).filter((e) => e === 'error' || e === 'message_dequeued')
     assert.deepEqual(order, ['error', 'message_dequeued', 'message_dequeued', 'error'])
     assert.equal(ev.filter(([e]) => e === 'result').length, 0, 'nothing delivered')

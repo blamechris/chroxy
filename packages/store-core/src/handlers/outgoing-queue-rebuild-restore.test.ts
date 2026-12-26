@@ -103,7 +103,7 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     expect('notSent' in r.chatMessage).toBe(false)
   })
 
-  it('no Stop notice names a start_failed or refused bubble, and it does not split a Stop group', () => {
+  it('no Stop notice names a start_failed or refused bubble, and it does not split a Stop group; a start_failed one has its own notice (#9793)', () => {
     const msgs = [
       user('u'),
       user('a', 'a', { notSent: 'interrupted' }),
@@ -113,9 +113,11 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     ]
     const out = settleReplayedDiscardNotices(msgs)!
     const notices = out.filter((m) => m.discardedFollowUps)
-    expect(notices).toHaveLength(1)
-    expect(notices[0]!.discardedFollowUps!.map((i) => i.id)).toEqual(['a', 'b'])
-    expect(settleReplayedDiscardNotices([user('u'), user('f', 'f', { notSent: 'start_failed' })])).toBeNull()
+    expect(notices.map((n) => n.discardedFollowUps!.map((i) => i.id))).toEqual([['f'], ['a', 'b']])
+    expect(notices[0]!.content).not.toContain('Stop')
+    expect(notices[1]!.content).toContain('Stop discarded')
+    // A refused follow-up alone is marked on its bubble only.
+    expect(settleReplayedDiscardNotices([user('u'), user('r', 'r', { notSent: 'refused' })])).toBeNull()
   })
 
   it('the live cancelled frame REMOVES the held bubble on every page; start_failed marks it; flush and an unknown id change nothing', () => {
@@ -147,7 +149,7 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     expect(flush.reconcileMessages).toBeUndefined()
   })
 
-  it('the snapshot removes a held bubble for a cancelled departure and for cancelledClientMessageIds; dropped ids are marked, no notice', () => {
+  it('the snapshot removes a held bubble for a cancelled departure and for cancelledClientMessageIds; dropped ids are marked and named in one notice (#9793)', () => {
     const viaRecord = snap({ recentlyDequeued: [{ clientMessageId: 'q1', reason: 'cancelled' }] })
     expect(viaRecord.reconcileMessages!([user('u'), user('q1')]).map((m) => m.id)).toEqual(['u'])
 
@@ -159,9 +161,9 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     // The daemon's record says `cancelled` for a dropped follow-up too: the history list decides.
     const dropped = snap({ recentlyDequeued: [{ clientMessageId: 'd', reason: 'cancelled' }], droppedClientMessageIds: ['d'] })
     const out3 = dropped.reconcileMessages!([user('u'), user('d')])
-    expect(out3.map((m) => m.id)).toEqual(['u', 'd'])
+    expect(out3.map((m) => m.id)).toEqual(['u', 'd', 'queue-discarded-replayed-d'])
     expect(out3[1]!.notSent).toBe('start_failed')
-    expect(out3.filter((m) => m.discardedFollowUps)).toHaveLength(0)
+    expect(out3.filter((m) => m.discardedFollowUps)).toHaveLength(1)
   })
 
   it('departed entries leave the queue, a Stop id in the same snapshot still gets its notice, a removed bubble is not restored', () => {
@@ -176,7 +178,8 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     expect(out.find((m) => m.id === 'c')).toBeUndefined()
     expect(out.find((m) => m.id === 'd')!.notSent).toBe('start_failed')
     expect(out.find((m) => m.id === 's1')!.notSent).toBe('interrupted')
-    expect(out.filter((m) => m.discardedFollowUps)).toHaveLength(1)
+    // One notice for the Stop's follow-up, one for the dropped one: each says its own reason.
+    expect(out.filter((m) => m.discardedFollowUps).map((m) => m.discardedCause ?? 'stop').sort()).toEqual(['start_failed', 'stop'])
   })
 
   it('an older daemon (no lists, no cancelled record) gives no reconcile', () => {

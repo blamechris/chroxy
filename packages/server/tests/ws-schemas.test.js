@@ -489,6 +489,16 @@ describe('simple server schemas', () => {
     })
   }
 
+  it('ServerMessageDequeuedSchema carries the additive notSentReason and tolerates a value it does not know (#9793)', () => {
+    const base = { type: 'message_dequeued', sessionId: 'sess-1', clientMessageId: 'q1', queueLength: 0, reason: 'cancelled' }
+    for (const notSentReason of [undefined, 'start_failed', 'refused', 'cancelled', 'something-new']) {
+      const result = ServerMessageDequeuedSchema.safeParse({ ...base, ...(notSentReason ? { notSentReason } : {}) })
+      assert.ok(result.success, `notSentReason ${notSentReason}`)
+      assert.equal(result.data.notSentReason, notSentReason)
+    }
+    assert.equal(ServerMessageDequeuedSchema.safeParse({ ...base, reason: 'agent_exited' }).success, false, 'the wire reason stays a closed set: no new reason value')
+  })
+
   it('ServerToolStartSchema accepts with serverName', () => {
     const result = ServerToolStartSchema.safeParse({
       type: 'tool_start', messageId: 'm2', toolUseId: 'tu2',

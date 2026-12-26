@@ -264,11 +264,18 @@ export function previewQueuedText(text: string | undefined): string {
   return points.length > DISCARD_PREVIEW_MAX ? `${points.slice(0, DISCARD_PREVIEW_MAX - 1).join('').trimEnd()}…` : flat
 }
 
-/** Notice wording: the follow-ups were NOT sent. */
-export function buildDiscardNoticeContent(items: { preview: string }[]): string {
+/**
+ * Notice wording: the follow-ups were NOT sent. A Stop says so; #9793: a follow-up the
+ * daemon dropped because the agent exited or failed to start says the session could not
+ * send it (the error row names the exact cause).
+ */
+export function buildDiscardNoticeContent(items: { preview: string }[], cause: string = NOT_SENT_INTERRUPTED): string {
   const n = items.length
   const list = items.map((i) => `\u201c${i.preview}\u201d`).join(', ')
-  return `Not sent \u2014 Stop discarded ${n} queued message${n === 1 ? '' : 's'}: ${list}`
+  const what = `${n} queued message${n === 1 ? '' : 's'}`
+  return cause === NOT_SENT_START_FAILED
+    ? `Not sent \u2014 the session could not send ${what}: ${list}`
+    : `Not sent \u2014 Stop discarded ${what}: ${list}`
 }
 
 /** Id prefix of a notice rebuilt after a replay from the discarded follow-ups it holds (#9795). */
@@ -362,41 +369,52 @@ export function lastSentUserInput<T extends { type: string; notSent?: string }>(
  * group's last bubble. Returns null when nothing changes.
  */
 export function settleReplayedDiscardNotices(messages: readonly ChatMessage[]): ChatMessage[] | null {
-  const groups: ChatMessage[][] = []
-  let group: ChatMessage[] = []
+  // #9793: a follow-up the daemon dropped because its turn failed to start gets a notice of
+  // its own, kept apart from a Stop's, over the same unmarked-message boundaries.
+  type Group = { cause: string; bubbles: ChatMessage[] }
+  const groups: Group[] = []
+  let open = new Map<string, Group>()
   for (const m of messages) {
     if (m.type !== 'user_input') continue
     if (m.notSent === undefined) {
-      group = []
+      open = new Map()
       continue
     }
-    // #9824: a follow-up cancelled by hand (or that failed to start) was not a Stop's
-    // discard: its bubble says "Not sent" and no Stop notice names it. It neither joins a
-    // Stop's group nor ends one: a later Stop needs a new turn, which starts unmarked.
-    if (isNotSentWithoutStop(m.notSent)) continue
+    // #9824: a follow-up that was refused was not a Stop's discard: its bubble says "Not
+    // sent" and no notice names it. It neither joins a group nor ends one: a later Stop
+    // needs a new turn, which starts unmarked.
+    if (isNotSentWithoutStop(m.notSent) && m.notSent !== NOT_SENT_START_FAILED) continue
     if (hasDiscardNoticeFor(messages, m.id)) continue
-    if (group.length === 0) groups.push(group)
-    group.push(m)
+    const cause = m.notSent === NOT_SENT_START_FAILED ? NOT_SENT_START_FAILED : NOT_SENT_INTERRUPTED
+    let group = open.get(cause)
+    if (!group) {
+      group = { cause, bubbles: [] }
+      open.set(cause, group)
+      groups.push(group)
+    }
+    group.bubbles.push(m)
   }
   if (groups.length === 0) return null
-  const after = new Map<ChatMessage, ChatMessage>()
-  for (const g of groups) {
+  const after = new Map<ChatMessage, ChatMessage[]>()
+  for (const { cause, bubbles: g } of groups) {
     const items = g.map((m) => ({ id: m.id, preview: previewQueuedText(m.content) }))
     const last = g[g.length - 1]!
-    after.set(last, {
+    const notice: ChatMessage = {
       id: `${REPLAYED_DISCARD_NOTICE_ID_PREFIX}${g[0]!.id}`,
       type: 'system',
-      content: buildDiscardNoticeContent(items),
+      content: buildDiscardNoticeContent(items, cause),
       timestamp: last.timestamp,
       discardedFollowUps: items,
       discardedLastAt: last.timestamp,
-    })
+      ...(cause !== NOT_SENT_INTERRUPTED ? { discardedCause: cause } : {}),
+    }
+    after.set(last, [...(after.get(last) ?? []), notice])
   }
   const out: ChatMessage[] = []
   for (const m of messages) {
     out.push(m)
-    const notice = after.get(m)
-    if (notice) out.push(notice)
+    const notices = after.get(m)
+    if (notices) out.push(...notices)
   }
   return out
 }
@@ -436,7 +454,7 @@ export function stashClearedQueue(
  * last extension was at most COALESCE_MS ago (the window slides, so one Stop's
  * slow burst stays one notice).
  */
-function buildDiscardNotice(clientMessageId: string | undefined) {
+function buildDiscardNotice(clientMessageId: string | undefined, cause: string = NOT_SENT_INTERRUPTED) {
   return (state: DiscardNoticeState, now: number): DiscardNoticePatch | null => {
     // A dequeue with no id (FIFO head) is only meaningful against the live
     // queue; the stash is keyed by id and must never be consumed positionally.
@@ -454,10 +472,19 @@ function buildDiscardNotice(clientMessageId: string | undefined) {
     // (the replay arrives before the queue snapshot that reports the same Stop). It is
     // never named twice; only the entry's leftovers are cleared.
     if (clientMessageId !== undefined && hasDiscardNoticeFor(state.messages, clientMessageId)) {
-      const messages = markFollowUpNotSent(state.messages, clientMessageId)
+      const messages = markFollowUpNotSent(state.messages, clientMessageId, cause)
       return messages === state.messages && stash === state.interruptedQueued ? null : { messages, interruptedQueued: stash }
     }
-    const item = { id: clientMessageId, preview: entry ? previewQueuedText(entry.text) : '(text unavailable)' }
+    // #9793: a page that holds the bubble but not the queue entry (a rebuilt transcript)
+    // still names the text; the Stop path keeps its wording for an entry it cannot find.
+    const held =
+      entry === undefined && cause !== NOT_SENT_INTERRUPTED && clientMessageId !== undefined
+        ? state.messages.find((m) => m.type === 'user_input' && m.id === clientMessageId)
+        : undefined
+    const item = {
+      id: clientMessageId,
+      preview: entry ? previewQueuedText(entry.text) : held ? previewQueuedText(held.content) : '(text unavailable)',
+    }
 
     let idx = -1
     for (let i = state.messages.length - 1; i >= 0; i--) {
@@ -471,8 +498,10 @@ function buildDiscardNotice(clientMessageId: string | undefined) {
     const atTail =
       idx !== -1 &&
       state.messages.slice(idx + 1).every((m) => isDiscardNotice(m) || (m.type === 'system' && m.turnOutcome !== undefined))
+    // A Stop's notice and a "could not send" notice never merge: each says its own reason.
     const extend =
       existing !== undefined &&
+      (existing.discardedCause ?? NOT_SENT_INTERRUPTED) === cause &&
       atTail &&
       now - (existing.discardedLastAt ?? existing.timestamp) <= DISCARD_NOTICE_COALESCE_MS
     const prior = extend ? (existing.discardedFollowUps ?? []) : []
@@ -482,17 +511,18 @@ function buildDiscardNotice(clientMessageId: string | undefined) {
     const notice: ChatMessage = {
       id: extend ? existing.id : `${QUEUE_DISCARD_NOTICE_ID_PREFIX}${now}`,
       type: 'system',
-      content: buildDiscardNoticeContent(items),
+      content: buildDiscardNoticeContent(items, cause),
       timestamp: extend ? existing.timestamp : now,
       discardedFollowUps: items,
       discardedLastAt: now,
+      ...(cause !== NOT_SENT_INTERRUPTED ? { discardedCause: cause } : {}),
     }
     const placed = extend
       ? [...state.messages.slice(0, idx), notice, ...state.messages.slice(idx + 1)]
       : [...state.messages, notice]
     // #9795: the sender's own bubble keeps the whole text and is marked "Not sent", the
     // same as the bubble a rebuild of the transcript brings back.
-    return { messages: markFollowUpNotSent(placed, clientMessageId), interruptedQueued: stash }
+    return { messages: markFollowUpNotSent(placed, clientMessageId, cause), interruptedQueued: stash }
   }
 }
 
@@ -638,6 +668,11 @@ export function handleMessageDequeued(
     sessionId: resolveSessionId(msg, activeSessionId),
     // #9069 — only an interrupt (Stop) means "discarded, not sent".
     ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId) } : {}),
+    // #9793 — a `cancelled` frame the daemon sent because the agent exited or failed to start
+    // names the follow-up in a notice too (a person's own cancel carries no reason: no notice).
+    ...(msg.reason === 'cancelled' && droppedReasonOf(msg.notSentReason) === NOT_SENT_START_FAILED
+      ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_START_FAILED) }
+      : {}),
     // #9795 — a discarded follow-up must never be re-sent by a delivery retry.
     ...(msg.reason === 'interrupted' && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
     // #9824 — `cancelled` means the follow-up never reached the provider. When the daemon

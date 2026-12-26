@@ -137,15 +137,16 @@ describe('a follow-up cancelled by hand disappears and one whose start failed re
     expect(bubble('q1')).toBeUndefined();
     expect(bubble('q2')!.notSent).toBe('start_failed');
     expect(queueIds()).toEqual([]);
-    expect(notices()).toHaveLength(0);
+    // #9793: the dropped one is named in a notice; the hand-cancelled one is not.
+    expect(notices().map((n) => n.content)).toEqual(['Not sent — the session could not send 1 queued message: “dropped away”']);
   });
 
-  it('a start that failed: a rebuild shows the replayed entry marked, with no queue entry and no Stop notice', () => {
+  it('a start that failed: a rebuild shows the replayed entry marked, with no queue entry and a "could not send" notice, not a Stop one (#9793)', () => {
     seed({ fresh: true });
     rebuild([...base(), userEntry('q1', 'never started', 3, 'start_failed')]);
     expect(bubble('q1')!.notSent).toBe('start_failed');
     expect(queueIds()).toEqual([]);
-    expect(notices()).toHaveLength(0);
+    expect(notices().map((n) => n.content)).toEqual(['Not sent — the session could not send 1 queued message: “never started”']);
   });
 
   it('sendCancelQueued keeps the bubble and the entry until the daemon answers', () => {

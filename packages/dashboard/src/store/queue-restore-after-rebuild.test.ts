@@ -207,19 +207,19 @@ describe('a follow-up cancelled by hand disappears everywhere; one the daemon dr
     expect(queueIds()).toEqual([b])
   })
 
-  it('a start that failed: the live frame and a rebuild both show the bubble marked, with no queue entry and no Stop notice', () => {
+  it('a start that failed: the live frame and a rebuild both show the bubble marked, with no queue entry and one "could not send" notice, never a Stop one (#9793)', () => {
     boot()
     const a = queueFollowUp('never started', 1)
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: a, queueLength: 0, reason: 'cancelled', notSentReason: 'start_failed' })
     expect(bubbleOf(a)!.notSent).toBe('start_failed')
     expect(queueIds()).toEqual([])
-    expect(notices()).toHaveLength(0)
+    expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 the session could not send 1 queued message: \u201cnever started\u201d'])
 
     boot({ fresh: true })
     rebuild([...base(), userEntry('q1', 'never started', 3, 'start_failed')])
     expect(bubbleOf('q1')!.notSent).toBe('start_failed')
     expect(queueIds()).toEqual([])
-    expect(notices()).toHaveLength(0)
+    expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 the session could not send 1 queued message: \u201cnever started\u201d'])
   })
 
   it('a page whose replay cursor is past the entry removes a hand-cancelled bubble and marks a dropped one, from the snapshot ids', () => {
@@ -235,18 +235,21 @@ describe('a follow-up cancelled by hand disappears everywhere; one the daemon dr
     expect(bubbleOf(a)).toBeUndefined()
     expect(bubbleOf(d)!.notSent).toBe('start_failed')
     expect(queueIds()).toEqual([])
-    expect(notices()).toHaveLength(0)
+    // #9793: the dropped one is named in a notice; the hand-cancelled one is not.
+    expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 the session could not send 1 queued message: \u201cdropped while away\u201d'])
   })
 
-  it('a Stop and a start failure in one rebuild: one notice naming the Stop discard only', () => {
+  it('a Stop and a start failure in one rebuild: a notice for each, saying its own reason (#9793)', () => {
     boot({ fresh: true })
     rebuild([
       ...base(),
       userEntry('failed', 'start failed', 3, 'start_failed'),
       userEntry('stopped', 'by a Stop', 4, 'interrupted'),
     ])
-    expect(notices()).toHaveLength(1)
-    expect(notices()[0]!.content).toBe('Not sent \u2014 Stop discarded 1 queued message: \u201cby a Stop\u201d')
+    expect(notices().map((n) => n.content)).toEqual([
+      'Not sent \u2014 the session could not send 1 queued message: \u201cstart failed\u201d',
+      'Not sent \u2014 Stop discarded 1 queued message: \u201cby a Stop\u201d',
+    ])
     expect(bubbleOf('failed')!.notSent).toBe('start_failed')
   })
 

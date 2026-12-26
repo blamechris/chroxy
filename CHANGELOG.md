@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A message the daemon refused and that is not safe to retry now reads "Not sent" on its bubble in the app and the dashboard, so scrolling back no longer shows it as delivered. A message dispatched normally shows no mark. The dashboard's "Stop was not sent" notice is removed when the connection comes back, as the app's already is (#9844).
+- When an agent exits during a turn, or fails to start while messages were queued, the app and the dashboard now leave a "Not sent" notice in the transcript naming each message that was not sent ("the session could not send N queued messages"), instead of only marking the bubbles. A queued message you cancelled yourself still just disappears. Older apps and daemons behave as before.
 
 ## [0.11.15] - 2026-12-25
 

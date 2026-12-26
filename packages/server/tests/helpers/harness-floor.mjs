@@ -73,7 +73,7 @@ export function requireIdeFrom(env) {
  * mode adds them to the floor, so a run that skipped the section, or lost a check
  * from it, is HARNESS BROKEN rather than a pass.
  */
-export const SCRIPTED_MIN_CASES = 8
+export const SCRIPTED_MIN_CASES = 9
 
 /**
  * Whether the scripted provider is required, decided exactly as requireIdeFrom decides
