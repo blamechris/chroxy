@@ -28,7 +28,7 @@ import { codexHomeDir } from './codex-model-catalog.js'
 import { readContainedBytes } from './utils/regular-file.js'
 import { runWithConcurrency } from './utils/concurrency.js'
 import { assertSafeArgvValue } from './utils/argv-safety.js'
-import { dropInjectedSection, stripInjectedBlocks, unwrapPastedContent } from './jsonl-reader.js'
+import { dropInjectedSection, removeInjectedBlocks, unwrapPastedContent } from './jsonl-reader.js'
 
 const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/
@@ -102,7 +102,8 @@ function userTextOf(rec) {
     // Claude previews use.
     // Codex injects AGENTS.md and environment context as user-role messages;
     // an injected heading section is dropped (its AGENTS.md block whole).
-    const stripped = dropInjectedSection(stripInjectedBlocks(c.text))
+    // Preserve leading indentation until Markdown context has been scanned.
+    const stripped = dropInjectedSection(removeInjectedBlocks(c.text)).trim()
     if (!stripped || (stripped.startsWith('<') && !stripped.startsWith('<pasted_content'))) continue
     const text = unwrapPastedContent(stripped)
     if (!text) continue

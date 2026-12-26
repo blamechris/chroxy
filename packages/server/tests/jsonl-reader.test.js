@@ -19,6 +19,7 @@ import {
   typedTextOf,
   stripInjectedBlocks,
   dropInjectedSection,
+  isInjectedHeading,
 } from '../src/jsonl-reader.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
 
@@ -1087,6 +1088,45 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           assert.equal(typedTextOf(`${request}\n\n${SKILLS}`), request)
         })
 
+        for (const [name, indent] of [
+          ['four spaces', '    '],
+          ['tab', '\t'],
+          ['space and tab', ' \t'],
+          ['three spaces and tab', '   \t'],
+        ]) {
+          it(`does not open comment context before a listing with ${name}`, () => {
+            const example = `${indent}<!-- literal comment syntax`
+            assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), example.trimStart())
+          })
+          it(`keeps the request after literal comment syntax indented by ${name} in a listing`, () => {
+            assert.equal(typedTextOf(`${SKILLS}\n${indent}<!-- literal comment syntax\n\nPlease fix my login bug`),
+              'Please fix my login bug')
+          })
+        }
+
+        for (const indent of ['', ' ', '  ', '   ']) {
+          it(`opens comment context with ${indent.length} leading spaces`, () => {
+            const example = `${indent}<!--\n\n${SKILLS}\n-->`
+            assert.equal(typedTextOf(example), example.trimStart())
+            assert.equal(typedTextOf(`${SKILLS}\n${indent}<!--\n\nPlease fix my login bug`), null)
+          })
+        }
+
+        for (const indent of ['', '   ']) {
+          it(`closes <!--> immediately with ${indent.length} leading spaces`, () => {
+            assert.equal(typedTextOf(`${indent}<!-->\n\n${SKILLS}`), '<!-->')
+            assert.equal(typedTextOf(`${SKILLS}\n${indent}<!-->\n\nPlease fix my login bug`),
+              'Please fix my login bug')
+          })
+        }
+
+        it('recognizes an AGENTS.md heading after leading whitespace consistently', () => {
+          const text = ' \n\t# AGENTS.md instructions for /x\n\nbe nice'
+          assert.equal(isInjectedHeading(text), true)
+          assert.equal(typedTextOf(text), null)
+          assert.equal(isInjectedHeading(' \n\t# My plan'), false)
+        })
+
         for (const [name, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
           it(`preserves leading indented code without hiding a real listing (${name})`, () => {
             const example = '    ```\n    sample\n    ```'
@@ -1110,6 +1150,16 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           const example = `~~~example \`code\`\n${SKILLS}\n~~~`
           assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), example)
         })
+
+        for (const char of ['`', '~']) {
+          for (const [name, suffix] of [['NBSP', '\u00a0'], ['em space', '\u2003'], ['line separator', '\u2028']]) {
+            it(`does not close a ${char} fence with trailing ${name}`, () => {
+              const marker = char.repeat(3)
+              const text = `${SKILLS}\n${marker}text\n${marker}${suffix}\n\nStill part of the fenced example\n${marker}\n\nPlease fix my login bug`
+              assert.equal(typedTextOf(text), 'Please fix my login bug')
+            })
+          }
+        }
 
         it('ends a multiline comment at its first close without reopening on the same line', () => {
           const prefix = '   <!--\nComment text\n--> <!--'
