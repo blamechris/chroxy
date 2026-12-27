@@ -33,6 +33,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ChatMessage, SessionInfo } from './types';
 import { encryptForStorage, decryptForStorage } from './persist-crypto';
 import { namespaceForIdentity } from './cache-namespace-id';
+import { readForgetJournalNow, writeForgetJournalNow } from './forget-journal';
 
 const KEY_PREFIX = 'chroxy_persist_';
 const KEY_VIEW_MODE = `${KEY_PREFIX}view_mode`;
@@ -90,7 +91,14 @@ function nsEpoch(ns: string): number {
   return _nsEpochs.get(ns) ?? 0;
 }
 
-/** The one serial queue for namespace lifecycle (retention passes and deletions). */
+/**
+ * The one serial lifecycle queue: every mutation of the saved connection record
+ * (SecureStore), the pending-Forget journal and the cache namespaces runs here as
+ * one step — record saves, Forget, startup recovery, namespace entry, retention
+ * passes and deletions. A step reads the live state it acts on inside itself. A
+ * step never awaits another queued step (that would deadlock): inside a step,
+ * call the `...Now` variants. A failed step rejects its own caller only.
+ */
 let _lifecycleTail: Promise<unknown> = Promise.resolve();
 
 function runSerial<T>(op: () => Promise<T>): Promise<T> {
@@ -98,6 +106,19 @@ function runSerial<T>(op: () => Promise<T>): Promise<T> {
   _lifecycleTail = run.catch(() => {});
   return run;
 }
+
+/** Queue `op` as one lifecycle step (see `runSerial`). */
+export function runLifecycleStep<T>(op: () => Promise<T>): Promise<T> {
+  return runSerial(op);
+}
+
+/**
+ * Namespaces whose cache writes are disabled for the rest of this process: a
+ * pending Forget deletion of the namespace could not be finished when it was
+ * entered, so nothing written now could be told apart from the data to delete.
+ * Lifted once a later entry finishes the deletion.
+ */
+const _gatedNamespaces = new Set<string>();
 
 /** Resolves once every lifecycle operation queued so far has finished. */
 function cacheLifecycleIdle(): Promise<void> {
@@ -192,7 +213,7 @@ function writeTicket(): WriteTicket | null {
 async function writeMayLand(t: WriteTicket): Promise<boolean> {
   await prepareCacheStorage();
   await cacheLifecycleIdle();
-  return t.wipe === _wipeEpoch && t.nsEpoch === nsEpoch(t.ns);
+  return t.wipe === _wipeEpoch && t.nsEpoch === nsEpoch(t.ns) && !_gatedNamespaces.has(t.ns);
 }
 
 // Separate debounce instances per namespace and data stream — prevents
@@ -539,140 +560,44 @@ export function deleteCacheNamespace(ns: string): Promise<boolean> {
 }
 
 // ---------------------------------------------------------------------------
-// Pending Forget cache deletions (#9938)
+// Namespace entry and deletion steps (#9938)
 // ---------------------------------------------------------------------------
 
-/**
- * The cache namespaces a Forget is deleting: written before the credential wipe
- * and removed once the namespace is gone, so a kill in between is finished at the
- * next start (the record that named the namespace may already be gone). `fp`, the
- * forgotten credential's fingerprint (as the rejected-credential marker keeps it,
- * never the token), is present only until the credential wipe is confirmed: a
- * start that finds it and a saved record with that credential and namespace
- * finishes the whole Forget. Kept apart from the rejected-credential marker,
- * which a user Forget never writes (#9600).
- */
-const KEY_PENDING_FORGET = `${KEY_PREFIX}pending_forget`;
-
-export interface PendingForget {
-  ns: string;
-  /** Fingerprint of the forgotten credential while its wipe is unconfirmed. */
-  fp?: string;
+/** Remove `ns`'s keys now. Only inside a lifecycle step. False when storage refused. */
+export function removeNamespaceKeysNow(ns: string): Promise<boolean> {
+  return removeNamespaceKeys(ns);
 }
 
-let pendingForgetChain: Promise<unknown> = Promise.resolve();
-function withPendingForgetChain<T>(fn: () => Promise<T>): Promise<T> {
-  const run = pendingForgetChain.then(fn, fn);
-  pendingForgetChain = run.catch(() => undefined);
-  return run;
-}
-
-async function readPendingForgets(): Promise<PendingForget[]> {
-  try {
-    const parsed: unknown = JSON.parse((await AsyncStorage.getItem(KEY_PENDING_FORGET)) ?? '[]');
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((p) => typeof p?.ns === 'string' && /^[0-9a-f]{24}$/.test(p.ns))
-      .map((p) => (typeof p.fp === 'string' && p.fp ? { ns: p.ns as string, fp: p.fp as string } : { ns: p.ns as string }));
-  } catch {
-    return [];
-  }
-}
-
-async function writePendingForgets(list: PendingForget[]): Promise<boolean> {
-  try {
-    if (list.length > 0) await AsyncStorage.setItem(KEY_PENDING_FORGET, JSON.stringify(list));
-    else await AsyncStorage.removeItem(KEY_PENDING_FORGET);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Record that a Forget is about to delete namespace `ns`; `fp` is the forgotten
- * credential's fingerprint (null when none). False when storage refused.
- */
-export function recordPendingForget(ns: string, fp: string | null): Promise<boolean> {
-  return withPendingForgetChain(async () => {
-    const list = (await readPendingForgets()).filter((p) => p.ns !== ns);
-    return writePendingForgets([...list, fp ? { ns, fp } : { ns }]);
-  });
-}
-
-/**
- * The credential is no longer the Forget's to wipe (wiped, or a re-pairing now
- * owns the namespace): keep only the cache deletion pending.
- */
-export function disarmPendingForget(ns: string): Promise<boolean> {
-  return withPendingForgetChain(async () => {
-    const list = await readPendingForgets();
-    if (!list.some((p) => p.ns === ns && p.fp)) return true;
-    return writePendingForgets(list.map((p) => (p.ns === ns ? { ns } : p)));
-  });
-}
-
-/** The deletion of namespace `ns` is done: drop its record. */
-export function clearPendingForget(ns: string): Promise<boolean> {
-  return withPendingForgetChain(async () => {
-    const list = await readPendingForgets();
-    if (!list.some((p) => p.ns === ns)) return true;
-    return writePendingForgets(list.filter((p) => p.ns !== ns));
-  });
-}
-
-export function loadPendingForgets(): Promise<PendingForget[]> {
-  return withPendingForgetChain(readPendingForgets);
-}
-
-async function isPendingForget(ns: string): Promise<boolean> {
-  return (await loadPendingForgets()).some((p) => p.ns === ns);
-}
-
-/** Void every write to `ns` scheduled so far (a Forget starting). */
+/** Void every write to `ns` scheduled so far (a Forget starting, or deleting). */
 export function voidCacheWritesTo(ns: string): void {
   voidWritesTo(ns);
 }
 
 /**
- * A daemon is entering namespace `ns` (it is about to write there). If a Forget of
- * `ns` is still pending, its deletion is finished first, in the lifecycle queue:
- * every write of this entry waits for the queue, so the re-pairing sees none of
- * the forgotten data and nothing it writes is deleted afterwards. The credential
- * part is disarmed at once: the namespace is a live record's now. A refused
- * removal leaves the cache deletion pending for the next start.
+ * A daemon is entering namespace `ns`. If the journal still holds a Forget of
+ * `ns`, this entry's step finishes it before anything of the entry lands (every
+ * write of the entry waits for the queue): the credential part is disarmed (the
+ * namespace is a live record's now), the namespace deleted, the entry cleared.
+ * When the deletion or the clear fails, writes to `ns` stay disabled for the rest
+ * of the process (the journal entry is kept; the next entry or start retries), so
+ * nothing written now can be deleted with, or mistaken for, the forgotten data.
  */
 export function finishPendingForgetOnEntry(ns: string): void {
-  // A Forget of `ns` begun after this entry voids it: that Forget deletes on its own.
-  const epoch = nsEpoch(ns);
-  void disarmPendingForget(ns);
   void runSerial(async () => {
     try {
+      const entries = await readForgetJournalNow();
+      const entry = entries.find((e) => e.ns === ns);
+      if (!entry) {
+        _gatedNamespaces.delete(ns);
+        return;
+      }
       await prepareCacheStorage();
-      if (nsEpoch(ns) !== epoch || !(await isPendingForget(ns))) return;
-      if (nsEpoch(ns) !== epoch) return;
-      if (await removeNamespaceKeys(ns)) await clearPendingForget(ns);
+      if (entry.fp) await writeForgetJournalNow(entries.map((e) => (e.ns === ns ? { ns } : e)));
+      if (!(await removeNamespaceKeys(ns))) throw new Error('namespace removal refused');
+      await writeForgetJournalNow((await readForgetJournalNow()).filter((e) => e.ns !== ns));
+      _gatedNamespaces.delete(ns);
     } catch {
-      // retried at the next start
-    }
-  });
-}
-
-/**
- * Startup recovery of an interrupted Forget: delete namespace `ns`, in the
- * lifecycle queue. Skipped (false) when it is no longer pending, is the write
- * namespace (a re-entry, which finishes it itself), or `skip()` says so (a Forget
- * of it is in flight). Resolves true once deleted, false otherwise.
- */
-export function finishForgottenNamespace(ns: string, skip: () => boolean): Promise<boolean> {
-  return runSerial(async () => {
-    try {
-      await prepareCacheStorage();
-      if (ns === _writeNamespace || skip() || !(await isPendingForget(ns))) return false;
-      if (ns === _writeNamespace || skip()) return false;
-      return await removeNamespaceKeys(ns);
-    } catch {
-      return false;
+      _gatedNamespaces.add(ns);
     }
   });
 }
@@ -691,7 +616,7 @@ export function touchCacheNamespace(ns: string, inUse: () => ReadonlyArray<strin
   return runSerial(async () => {
     try {
       await prepareCacheStorage();
-      if (scheduled.wipe !== _wipeEpoch || scheduled.nsEpoch !== nsEpoch(ns)) return;
+      if (scheduled.wipe !== _wipeEpoch || scheduled.nsEpoch !== nsEpoch(ns) || _gatedNamespaces.has(ns)) return;
       await AsyncStorage.setItem(nsKey(ns, FIELD_TOUCHED), String(Date.now()));
       const keys = await AsyncStorage.getAllKeys();
       const namespaces = new Set<string>();
@@ -783,6 +708,7 @@ export function _resetForTesting(): void {
   _storageReady = null;
   _writeNamespace = null;
   _lifecycleTail = Promise.resolve();
+  _gatedNamespaces.clear();
   for (const persister of Object.values(_persisters)) {
     persister.cancel();
   }

@@ -244,8 +244,8 @@ import type {
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
 import { verifiedCacheNamespace, withCacheNamespace, shownCacheNamespace, enterCacheNamespace, isCacheNamespaceId } from './cache-namespace';
-import { clearPersistedSession, persistActiveSession, persistLastConversationId, loadLastConversationId } from './persistence';
-import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
+import { clearPersistedSession, persistActiveSession, persistLastConversationId, loadLastConversationId, runLifecycleStep } from './persistence';
+import { liftRejectedCredential, markRejectedCredential, tokenFingerprint } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
 import { attributeDirectoryListing } from './directory-listing-requests';
 import type { CallbackName } from './imperative-callbacks';
@@ -1790,15 +1790,51 @@ export type SavedConnectionExtras = Pick<
   'lanUrl' | 'lanVerified' | 'tunnelUrl' | 'pinnedIdentityKey' | 'cacheNamespace'
 >;
 
-let connectionStorageWrite: Promise<void> | null = null;
-
+/**
+ * #9938 — every saved-record write is one step of the lifecycle queue (see
+ * persistence `runLifecycleStep`), ordered with Forget, startup recovery and the
+ * namespace steps. A failed write rejects its own caller only.
+ */
 function serializeConnectionWrite(write: () => Promise<void>): Promise<void> {
-  // #9600 — a failed write rejects its own caller only; it must not poison the queue.
-  const run = connectionStorageWrite ? connectionStorageWrite.catch(() => {}).then(write) : write();
-  connectionStorageWrite = run;
-  const settle = () => { if (connectionStorageWrite === run) connectionStorageWrite = null; };
-  void run.then(settle, settle);
-  return run;
+  return runLifecycleStep(write);
+}
+
+/**
+ * The metadata blob of a record: its extra fields, bound to its credential by
+ * `credFp` (the token's fingerprint, never the token). #9938: a blob whose
+ * `credFp` is not the stored token's belongs to another credential (a save cut
+ * off between the token and the blob), so none of it is the record's.
+ */
+function metadataFor(token: string, extras?: SavedConnectionExtras): Record<string, unknown> | null {
+  const meta: Record<string, unknown> = {};
+  if (extras?.lanUrl) meta.lanUrl = extras.lanUrl;
+  if (extras?.lanVerified) meta.lanVerified = true;
+  if (extras?.tunnelUrl) meta.tunnelUrl = extras.tunnelUrl;
+  // #5536 — the pinned E2E identity travels in the same metadata blob.
+  if (extras?.pinnedIdentityKey) meta.pinnedIdentityKey = extras.pinnedIdentityKey;
+  // #9938 — the record's cache namespace (a hash) travels with it too.
+  if (isCacheNamespaceId(extras?.cacheNamespace)) meta.cacheNamespace = extras.cacheNamespace;
+  if (Object.keys(meta).length === 0) return null;
+  meta.credFp = tokenFingerprint(token);
+  return meta;
+}
+
+/** Write a record now. Only inside a lifecycle step. */
+async function writeConnectionNow(url: string, token: string, extras?: SavedConnectionExtras): Promise<void> {
+  try {
+    await SecureStore.setItemAsync(STORAGE_KEY_URL, url);
+    await SecureStore.setItemAsync(STORAGE_KEY_TOKEN, token);
+    // Only persist a metadata blob when there's something to store; otherwise
+    // delete any stale one so a fresh server (no LAN) can't inherit old fields.
+    const meta = metadataFor(token, extras);
+    if (meta) {
+      await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
+    } else {
+      await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
+    }
+  } catch {
+    // Storage not available (e.g. Expo Go limitations)
+  }
 }
 
 export async function saveConnection(
@@ -1806,100 +1842,112 @@ export async function saveConnection(
   token: string,
   extras?: SavedConnectionExtras,
 ): Promise<void> {
-  return serializeConnectionWrite(async () => {
-    try {
-      await SecureStore.setItemAsync(STORAGE_KEY_URL, url);
-      await SecureStore.setItemAsync(STORAGE_KEY_TOKEN, token);
-      // Only persist a metadata blob when there's something to store; otherwise
-      // delete any stale one so a fresh server (no LAN) can't inherit old fields.
-      const meta: SavedConnectionExtras = {};
-      if (extras?.lanUrl) meta.lanUrl = extras.lanUrl;
-      if (extras?.lanVerified) meta.lanVerified = true;
-      if (extras?.tunnelUrl) meta.tunnelUrl = extras.tunnelUrl;
-      // #5536 — the pinned E2E identity travels in the same metadata blob.
-      if (extras?.pinnedIdentityKey) meta.pinnedIdentityKey = extras.pinnedIdentityKey;
-      // #9938 — the record's cache namespace (a hash) travels with it too.
-      if (isCacheNamespaceId(extras?.cacheNamespace)) meta.cacheNamespace = extras.cacheNamespace;
-      if (Object.keys(meta).length > 0) {
-        await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
-      } else {
-        await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
-      }
-    } catch {
-      // Storage not available (e.g. Expo Go limitations)
-    }
-  });
+  return serializeConnectionWrite(() => writeConnectionNow(url, token, extras));
 }
 
-export async function loadConnection(): Promise<SavedConnection | null> {
+/**
+ * #9938 — whether a metadata blob written before `credFp` existed is the record's
+ * own: only when it names the record's url as one of its endpoints (every whole
+ * record a verified connection or a tunnel rotation wrote does). Anything else may
+ * be another server's blob left by a save cut off midway: not trusted.
+ */
+function legacyMetadataIsRecords(url: string, meta: Record<string, unknown>): boolean {
+  return (typeof meta.lanUrl === 'string' && meta.lanUrl === url)
+    || (typeof meta.tunnelUrl === 'string' && meta.tunnelUrl === url);
+}
+
+/** A saved record as read, with what is needed to bind it to its credential. */
+export interface LoadedConnectionRecord {
+  record: SavedConnection;
+  /** The metadata blob as stored (compare-and-set baseline). */
+  rawMeta: string | null;
+  /** The blob carries this credential's fingerprint. */
+  bound: boolean;
+}
+
+/** Read the saved record. Null when none (or storage refused). Never rejects. */
+export async function loadConnectionRecord(): Promise<LoadedConnectionRecord | null> {
   try {
     const url = await SecureStore.getItemAsync(STORAGE_KEY_URL);
     const token = await SecureStore.getItemAsync(STORAGE_KEY_TOKEN);
     if (!url || !token) return null;
     const conn: SavedConnection = { url, token };
+    let rawMeta: string | null = null;
+    let bound = false;
     try {
-      const rawMeta = await SecureStore.getItemAsync(STORAGE_KEY_LAN_META);
+      rawMeta = await SecureStore.getItemAsync(STORAGE_KEY_LAN_META);
       if (rawMeta) {
-        const meta = JSON.parse(rawMeta) as SavedConnectionExtras;
-        // Validate types defensively — a tampered/stale blob must not flow
-        // unverified LAN state through to the endpoint selector.
-        if (typeof meta.lanUrl === 'string' && /^ws:\/\//i.test(meta.lanUrl)) {
-          conn.lanUrl = meta.lanUrl;
+        const meta = JSON.parse(rawMeta) as Record<string, unknown>;
+        const owned = typeof meta.credFp === 'string'
+          ? meta.credFp === tokenFingerprint(token)
+          : legacyMetadataIsRecords(url, meta);
+        bound = owned && typeof meta.credFp === 'string';
+        if (owned) {
+          // Validate types defensively — a tampered/stale blob must not flow
+          // unverified LAN state through to the endpoint selector.
+          if (typeof meta.lanUrl === 'string' && /^ws:\/\//i.test(meta.lanUrl)) {
+            conn.lanUrl = meta.lanUrl;
+          }
+          if (meta.lanVerified === true && conn.lanUrl) conn.lanVerified = true;
+          if (typeof meta.tunnelUrl === 'string') conn.tunnelUrl = meta.tunnelUrl;
+          // #5536 — restore the pinned identity (base64 string) if present.
+          if (typeof meta.pinnedIdentityKey === 'string' && meta.pinnedIdentityKey) {
+            conn.pinnedIdentityKey = meta.pinnedIdentityKey;
+          }
+          if (isCacheNamespaceId(meta.cacheNamespace)) conn.cacheNamespace = meta.cacheNamespace;
         }
-        if (meta.lanVerified === true && conn.lanUrl) conn.lanVerified = true;
-        if (typeof meta.tunnelUrl === 'string') conn.tunnelUrl = meta.tunnelUrl;
-        // #5536 — restore the pinned identity (base64 string) if present.
-        if (typeof meta.pinnedIdentityKey === 'string' && meta.pinnedIdentityKey) {
-          conn.pinnedIdentityKey = meta.pinnedIdentityKey;
-        }
-        if (isCacheNamespaceId(meta.cacheNamespace)) conn.cacheNamespace = meta.cacheNamespace;
       }
     } catch {
       // Corrupt metadata — drop it, keep the legacy url+token.
     }
-    return conn;
+    return { record: conn, rawMeta, bound };
   } catch {
     // Storage not available
   }
   return null;
 }
 
-/** Write a whole saved record (url, token and every extra field). */
-function saveConnectionRecord(record: SavedConnection): Promise<void> {
-  return saveConnection(record.url, record.token, {
+export async function loadConnection(): Promise<SavedConnection | null> {
+  return (await loadConnectionRecord())?.record ?? null;
+}
+
+function extrasOf(record: SavedConnection): SavedConnectionExtras {
+  return {
     lanUrl: record.lanUrl,
     lanVerified: record.lanVerified,
     tunnelUrl: record.tunnelUrl,
     pinnedIdentityKey: record.pinnedIdentityKey,
     cacheNamespace: record.cacheNamespace,
-  });
+  };
 }
 
 /**
- * #9938 — store the cache namespace assigned to a record saved without one:
- * compare-and-set on absence. Written only while the stored record is still that
- * one (same url and token) and still has no namespace; a pairing or a verified
- * connection saved meanwhile wins. Never rejects.
+ * #9938 — persist a whole saved record (url, token and every extra field) as one
+ * lifecycle step. Queue order decides: a Forget called after this save runs after
+ * it (and wipes it only while it still holds the forgotten token); a later save
+ * replaces it.
  */
-export function saveCacheNamespaceIfOwned(record: SavedConnection): Promise<void> {
-  if (!isCacheNamespaceId(record.cacheNamespace)) return Promise.resolve();
+function saveLiveConnectionRecord(record: SavedConnection): Promise<void> {
+  return serializeConnectionWrite(() => writeConnectionNow(record.url, record.token, extrasOf(record)));
+}
+
+/**
+ * #9938 — bind a record read without its credential binding (an older build's, or
+ * one whose blob was not its own) as `record` now carries it: compare-and-set, as
+ * one lifecycle step. The blob is rewritten from `record` (namespace and `credFp`
+ * included) only while the stored url, token and blob are still exactly what was
+ * read; any save meanwhile wins. Never rejects.
+ */
+export function bindSavedRecordIfUnchanged(read: LoadedConnectionRecord, record: SavedConnection): Promise<void> {
   return serializeConnectionWrite(async () => {
     try {
-      if (await SecureStore.getItemAsync(STORAGE_KEY_URL) !== record.url) return;
-      if (await SecureStore.getItemAsync(STORAGE_KEY_TOKEN) !== record.token) return;
-      let meta: Record<string, unknown> = {};
-      try {
-        const raw = await SecureStore.getItemAsync(STORAGE_KEY_LAN_META);
-        const parsed: unknown = raw ? JSON.parse(raw) : null;
-        if (parsed && typeof parsed === 'object') meta = parsed as Record<string, unknown>;
-      } catch {
-        // corrupt: replaced below
-      }
-      if (isCacheNamespaceId(meta.cacheNamespace)) return;
-      meta.cacheNamespace = record.cacheNamespace;
-      await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
+      if (await SecureStore.getItemAsync(STORAGE_KEY_URL) !== read.record.url) return;
+      if (await SecureStore.getItemAsync(STORAGE_KEY_TOKEN) !== read.record.token) return;
+      if (await SecureStore.getItemAsync(STORAGE_KEY_LAN_META) !== read.rawMeta) return;
+      const meta = metadataFor(record.token, extrasOf(record));
+      if (meta) await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
     } catch {
-      // Storage not available: derived again on the next start
+      // Storage not available: bound again on the next start
     }
   }).catch(() => {});
 }
@@ -1949,8 +1997,8 @@ export function persistVerifiedConnection(
   if (pinnedIdentityKey) {
     next.pinnedIdentityKey = pinnedIdentityKey;
   }
-  void saveConnectionRecord(next);
   useConnectionLifecycleStore.getState().setSavedConnection(next);
+  void saveLiveConnectionRecord(next);
   return next;
 }
 
@@ -1999,8 +2047,8 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
   // #9938 — the same record, so the same cache namespace (fixed on it here if it
   // was saved without one).
   next.cacheNamespace = withCacheNamespace(prev).cacheNamespace;
-  void saveConnectionRecord(next);
   useConnectionLifecycleStore.getState().setSavedConnection(next);
+  void saveLiveConnectionRecord(next);
   if (_connectionContext?.token === next.token && connectionMatchesEndpoint(_connectionContext.savedConnection, prev.url)) _connectionContext.savedConnection = next;
   return true;
 }
@@ -2014,22 +2062,24 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
  * to close the live socket + reset in-memory state.
  */
 export async function clearSavedCredentials(opts?: { onlyIfToken?: string }): Promise<boolean> {
-  let deleted = false;
-  await serializeConnectionWrite(async () => {
-    // #9600 — with `onlyIfToken`, re-check ownership inside the serialized write: a
-    // pairing saved since the caller decided must survive. No-op (false) otherwise.
-    if (opts?.onlyIfToken !== undefined) {
-      const current = await SecureStore.getItemAsync(STORAGE_KEY_TOKEN);
-      if (current !== opts.onlyIfToken) return;
-    }
-    // A failed delete throws: the record survives and the caller must know.
-    // Token first: a partial failure then leaves no dialable record behind.
-    await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
-    await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
-    await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
-    deleted = true;
-  });
-  return deleted;
+  return runLifecycleStep(() => wipeSavedCredentialsNow(opts));
+}
+
+/**
+ * The wipe itself, now. Only inside a lifecycle step. #9600 — with `onlyIfToken`,
+ * ownership is re-checked here: a pairing saved since the caller decided survives
+ * (false). A failed delete rejects: the record survives and the caller must know.
+ */
+export async function wipeSavedCredentialsNow(opts?: { onlyIfToken?: string }): Promise<boolean> {
+  if (opts?.onlyIfToken !== undefined) {
+    const current = await SecureStore.getItemAsync(STORAGE_KEY_TOKEN);
+    if (current !== opts.onlyIfToken) return false;
+  }
+  // Token first: a partial failure then leaves no dialable record behind.
+  await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
+  await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
+  await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
+  return true;
 }
 
 /**

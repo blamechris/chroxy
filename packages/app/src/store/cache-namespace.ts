@@ -18,16 +18,20 @@
  */
 import { connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
 import { namespaceForIdentity, randomCacheNamespace } from './cache-namespace-id';
-import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace, finishPendingForgetOnEntry, voidCacheWritesTo } from './persistence';
+import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace, finishPendingForgetOnEntry, voidCacheWritesTo, removeNamespaceKeysNow } from './persistence';
 
 /** Namespace of the cached state in memory; null when memory holds nothing attributable. */
 let shownNamespace: string | null = null;
 
-/** Namespaces a Forget in this process is deleting right now. */
-const forgetsInFlight = new Set<string>();
+/** How many times each namespace was entered in this process (counted at entry). */
+const entryCounts = new Map<string, number>();
 
-/** Whether this process has run the startup recovery of interrupted Forgets. */
-let startupForgetRecoveryClaimed = false;
+export function namespaceEntryCount(ns: string): number {
+  return entryCounts.get(ns) ?? 0;
+}
+
+/** This process's startup recovery of interrupted Forgets (run once, awaited by every load). */
+let startupRecovery: Promise<void> | null = null;
 
 /** A stored `cacheNamespace` value is a 24-hex-digit hash. */
 export function isCacheNamespaceId(value: unknown): value is string {
@@ -155,6 +159,7 @@ export function holdCacheWrites(): void {
 export function enterCacheNamespace(ns: string): void {
   shownNamespace = ns;
   setPersistNamespace(ns);
+  entryCounts.set(ns, namespaceEntryCount(ns) + 1);
   finishPendingForgetOnEntry(ns);
   void touchCacheNamespace(ns, () => [shownNamespace]);
 }
@@ -162,27 +167,30 @@ export function enterCacheNamespace(ns: string): void {
 /**
  * A Forget of namespace `ns` starts: writes to it stop and every write scheduled
  * so far is void (a touch or save queued behind slow storage included), before
- * anything is recorded. Marked in flight until `endForget`.
+ * anything is recorded.
  */
 export function beginForget(ns: string): void {
-  forgetsInFlight.add(ns);
   if (getPersistNamespace() === ns) setPersistNamespace(null);
   voidCacheWritesTo(ns);
 }
 
-export function endForget(ns: string): void {
-  forgetsInFlight.delete(ns);
+/**
+ * This process's startup recovery: `run` the first time, the same promise after.
+ * Every cold-start load awaits it before it reads the saved record or the cache.
+ */
+export function runStartupRecoveryOnce(run: () => Promise<void>): Promise<void> {
+  if (!startupRecovery) startupRecovery = run().catch(() => {});
+  return startupRecovery;
 }
 
-export function isForgetInFlight(ns: string): boolean {
-  return forgetsInFlight.has(ns);
-}
-
-/** True the first time in this process: the cold start runs the Forget recovery once. */
-export function claimStartupForgetRecovery(): boolean {
-  if (startupForgetRecoveryClaimed) return false;
-  startupForgetRecoveryClaimed = true;
-  return true;
+/**
+ * Delete namespace `ns` now. Only inside a lifecycle step. Writes to it stop and
+ * pending ones are void. False when storage refused.
+ */
+export function forgetCacheNamespaceNow(ns: string): Promise<boolean> {
+  if (getPersistNamespace() === ns) setPersistNamespace(null);
+  voidCacheWritesTo(ns);
+  return removeNamespaceKeysNow(ns);
 }
 
 /**
@@ -200,7 +208,7 @@ export function forgetCacheNamespace(ns: string): Promise<boolean> {
 /** Test-only: a fresh process. */
 export function _resetCacheNamespaceForTesting(): void {
   shownNamespace = null;
-  forgetsInFlight.clear();
-  startupForgetRecoveryClaimed = false;
+  startupRecovery = null;
+  entryCounts.clear();
   setPersistNamespace(null);
 }
