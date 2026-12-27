@@ -108,7 +108,7 @@ function boundFields(obj, depth = 0) {
 // event has to be cut down to MAX_EVENT_BYTES — small, bounded
 // identity/outcome metadata a consumer needs to know WHAT the event was even
 // if its body had to be dropped.
-const IDENTITY_FIELDS = ['requestId', 'toolUseId', 'messageId', 'tool', 'decision', 'status', 'delivery', 'code', 'reason']
+const IDENTITY_FIELDS = ['requestId', 'toolUseId', 'messageId', 'kind', 'messageType', 'tool', 'decision', 'status', 'delivery', 'code', 'reason']
 // "Whole" is capped, not unconditional — an identity field is normally tiny
 // (an id, a status word), but nothing upstream GUARANTEES that, and this
 // function is the last line of defense before an event enters retained
@@ -144,7 +144,7 @@ export function truncateEventData(data, type, maxBytes = MAX_EVENT_BYTES) {
     if (data[key] !== undefined) kept[key] = boundIdentityValue(data[key])
   }
   // Per-field bounding still leaves a THEORETICAL total-budget hole if many
-  // identity fields are each near the cap (9 fields * 512B can still exceed
+  // identity fields are each near the cap (their combined size can exceed
   // a small MAX_EVENT_BYTES in a future retune) — check the real total
   // rather than assuming the per-field cap times the field count fits.
   if (Buffer.byteLength(JSON.stringify(kept), 'utf8') > maxBytes) {

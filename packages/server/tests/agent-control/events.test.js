@@ -201,6 +201,38 @@ describe('SessionEventLog total event byte budget', () => {
     assert.equal(retained.data.truncated, true)
   })
 
+  for (const [label, fields, expectedKind] of [
+    ['recorded reasoning', { messageType: 'response', messageId: 'opaque-1', kind: 'thinking' }, 'thinking'],
+    ['legacy numbered reasoning', { messageType: 'response', messageId: 'turn-thinking-0' }, 'thinking'],
+    ['legacy unnumbered reasoning', { messageType: 'response', messageId: 'turn-thinking' }, 'thinking'],
+    ['thinking message', { messageType: 'thinking', messageId: 'opaque-2' }, undefined],
+    ['reasoning message', { messageType: 'reasoning', messageId: 'opaque-3' }, undefined],
+    ['ordinary reply', { messageType: 'response', messageId: 'reply-1' }, undefined],
+  ]) {
+    it(`preserves ${label} labels through classification, oversized retention, and read`, () => {
+      const content = '思'.repeat(4000)
+      const [event] = classifyBroadcast({
+        type: 'message', sessionId: 's', content, replay: true, ...fields,
+      }, new StreamAccumulator(), { includeThinking: true })
+      assert.ok(Buffer.byteLength(JSON.stringify(event.data), 'utf8') > MAX_EVENT_BYTES, 'fixture must trigger retention truncation')
+
+      const log = new SessionEventLog()
+      log.push(event.sessionId, event.type, event.data)
+      const { events } = log.read('s')
+      assert.equal(events.length, 1)
+      const [retained] = events
+      assert.equal(retained.type, 'message')
+      assert.equal(retained.data.truncated, true)
+      assert.ok(retained.data.content.length > 0 && retained.data.content.length < content.length)
+      assert.ok(content.startsWith(retained.data.content), 'retention must keep a useful content prefix')
+      assert.ok(Buffer.byteLength(JSON.stringify(retained.data), 'utf8') <= MAX_EVENT_BYTES)
+      assert.equal(retained.data.kind, expectedKind)
+      assert.equal(retained.data.messageType, fields.messageType)
+      assert.equal(retained.data.messageId, fields.messageId)
+      assert.equal(retained.data.replay, undefined, 'unrelated metadata must still be discarded')
+    })
+  }
+
   it('identity-only truncation (no usable text field) still obeys the total byte cap', () => {
     const log = new SessionEventLog()
     log.push('s', 'permission_request', { requestId: 'x'.repeat(16_000), tool: 'y'.repeat(16_000) })
