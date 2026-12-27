@@ -245,6 +245,7 @@ export declare const ServerResultSchema: z.ZodObject<{
         stopped_before_output: "stopped_before_output";
     }>>;
     interrupted: z.ZodOptional<z.ZodBoolean>;
+    endedByStop: z.ZodOptional<z.ZodBoolean>;
     timestamp: z.ZodOptional<z.ZodNumber>;
     historySeq: z.ZodOptional<z.ZodNumber>;
     replayed: z.ZodOptional<z.ZodBoolean>;

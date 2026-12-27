@@ -306,6 +306,14 @@ describe('background completion notification wording follows the outcome (#10061
     expect(dispatched()).toBe(1);
   });
 
+  it('a requested Stop as the server sends it (endedByStop, interrupted, no outcome) says "Task stopped"', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    end(send, BG, { interrupted: true, endedByStop: true });
+    expect(messages()).toEqual(['Task stopped']);
+    expect(dispatched()).toBe(1);
+  });
+
   it('an explicit outcome wins over the interrupted flag', () => {
     const { send, messages } = boot();
     turn(send, BG);

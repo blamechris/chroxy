@@ -86,11 +86,17 @@ describe('turnCompletionNoticeText (#10061)', () => {
     assert.equal(turnCompletionNoticeText(undefined, false), 'Task completed')
     assert.equal(turnCompletionNoticeText('refused', true), 'Request refused')
   })
+  it('endedByStop says stopped, below an explicit outcome and above interrupted', () => {
+    assert.equal(turnCompletionNoticeText(undefined, true, true), 'Task stopped')
+    assert.equal(turnCompletionNoticeText(undefined, undefined, true), 'Task stopped')
+    assert.equal(turnCompletionNoticeText('refused', true, true), 'Request refused')
+    assert.equal(turnCompletionNoticeText('stopped_before_output', true, true), null)
+  })
   it('falls back to completed for unknown outcomes', () => {
     assert.equal(turnCompletionNoticeText('paused_for_review'), 'Task completed')
   })
   it('the result schema accepts the interrupted flag', () => {
-    const r = ServerResultSchema.safeParse({ type: 'result', cost: null, duration: 1, usage: null, interrupted: true })
+    const r = ServerResultSchema.safeParse({ type: 'result', cost: null, duration: 1, usage: null, interrupted: true, endedByStop: true })
     assert.equal(r.success, true)
   })
 })

@@ -657,6 +657,8 @@ Object.assign(EVENT_MAP, {
           // #10061: a result that ended its turn early with no outcome (the SDK
           // stall recovery's synthetic one); clients word a notice from it.
           ...(data.interrupted === true ? { interrupted: true } : {}),
+          // #10061: the Stop the user asked for ended this turn (no chip, no outcome).
+          ...(data.endedByStop === true ? { endedByStop: true } : {}),
           // The marker's identity (see BaseSession.emit): the replayed history
           // entry carries the same value.
           ...(Number.isFinite(data.timestamp) ? { timestamp: data.timestamp } : {}),

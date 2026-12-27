@@ -4223,8 +4223,8 @@ export class SdkSession extends BaseSession {
     // previously missing the `result` half of the pair. cost:null skips
     // session-manager billing accumulation (mirrors CLI).
     const message = `Stream stalled — no response for ${friendly}. Try sending again.`
-    // #7072: `interrupted` + `failureMessage` are internal (event-normalizer
-    // whitelists the wire fields). An orchestration TurnDriver settles on the FIRST
+    // #7072: `failureMessage` is internal (event-normalizer whitelists the
+    // wire fields); `interrupted` is forwarded (#10061). An orchestration TurnDriver settles on the FIRST
     // terminal event, this result, and drops the `error` below at its epoch guard;
     // without the mark a stalled turn reads as a completed one and the caller never
     // sees TURN_ERROR. The result itself stays: it is what clears activeTools.

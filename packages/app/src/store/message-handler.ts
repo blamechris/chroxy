@@ -3840,7 +3840,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const liveResult = !!targetId && msg.replayed !== true && typeof msg.historySeq !== 'number';
       const sawLiveTurn = liveResult && _ctx.liveTurnSessions.delete(targetId);
       // #10061: the text follows how the turn ended (null = raise nothing).
-      const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted);
+      const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
       if (targetId && sawLiveTurn && noticeText !== null) {
         pushSessionNotification(targetId, 'completed', noticeText);
       }

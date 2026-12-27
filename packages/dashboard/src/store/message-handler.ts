@@ -6838,7 +6838,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const queueReconcile = handleResultQueueReconcile(msg, get().activeSessionId);
       // Notify if a background session just finished (was streaming)
       // #10061: the text follows how the turn ended (null = raise nothing).
-      const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted);
+      const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
       if (targetId && noticeText !== null && get().sessionStates[targetId]?.streamingMessageId) {
         pushSessionNotification(targetId, 'completed', noticeText);
       }

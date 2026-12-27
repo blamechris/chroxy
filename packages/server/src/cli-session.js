@@ -2668,7 +2668,7 @@ export class CliSession extends BaseSession {
       this.emit('stream_end', { messageId })
     }
     this._clearMessageState({ terminatedReason })
-    // #7072: terminal but not a completed turn (internal; not on the wire).
+    // #7072: terminal but not a completed turn (`interrupted` reaches clients, #10061; `stopRequested` does not).
     this.emit('result', { cost: null, duration, usage: null, sessionId, interrupted: true, ...(stopSignal ? { stopRequested: true } : {}) })
   }
 

@@ -2962,7 +2962,7 @@ export class BaseSession extends EventEmitter {
       // `stopped` that follows it (acknowledgement below, or a provider's own) lands
       // after the driver has already settled. Mark it here, before the chip is
       // dropped for a requested Stop, so every provider that maps an abort onto a
-      // result gets it. Internal only: event-normalizer whitelists the wire fields.
+      // result gets it. Forwarded to clients as `interrupted` by event-normalizer (#10061); `stopRequested` stays internal.
       if (payload && typeof payload === 'object' && payload.turnOutcome === 'stopped' && payload.interrupted !== true) {
         payload = { ...payload, interrupted: true }
       }
@@ -2976,6 +2976,9 @@ export class BaseSession extends EventEmitter {
         // BYOK upstream error that raced the abort also arrives as `stopped`).
         if (payload.stopRequested === true && this._shouldMintStopBeforeReply()) {
           payload = { ...payload, turnOutcome: 'stopped_before_output' }
+        } else {
+          // #10061: no chip, but clients still word a background notice from it.
+          payload = { ...payload, endedByStop: true }
         }
       } else if (payload && typeof payload === 'object' && payload.stopRequested === true
         && payload.turnOutcome === undefined && this._shouldMintStopBeforeReply()) {
@@ -2984,6 +2987,12 @@ export class BaseSession extends EventEmitter {
         // says by `stopRequested` that the Stop is why (its stall watchdogs use the
         // same shape and do not).
         payload = { ...payload, turnOutcome: 'stopped_before_output' }
+      } else if (payload && typeof payload === 'object' && payload.stopRequested === true
+        && payload.turnOutcome === undefined && this._stopRequestedThisTurn) {
+        // #10061: the same synthetic Stop result after output was seen. No outcome
+        // (no chip), but the wire says the Stop ended it, so a client does not word
+        // it like a stall (which has the same shape without `stopRequested`).
+        payload = { ...payload, endedByStop: true }
       }
       if (payload && typeof payload === 'object' && 'stopRequested' in payload) {
         const { stopRequested: _signal, ...rest } = payload
@@ -3018,8 +3027,8 @@ export class BaseSession extends EventEmitter {
 
   /**
    * #9241: emit the stop-before-reply marker as the turn's own `result`. Not billed
-   * (`cost: null`), and internal-only `interrupted` as on every synthetic terminal
-   * result (#7072). Goes through emit() so it is stamped, normalised, recorded in
+   * (`cost: null`), and `interrupted` as on every synthetic terminal
+   * result (#7072, on the wire since #10061). Goes through emit() so it is stamped, normalised, recorded in
    * history and idles the client like any other result.
    */
   _emitStopBeforeReplyResult() {
