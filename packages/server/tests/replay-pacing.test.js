@@ -1,19 +1,22 @@
 /**
- * #9924 — the paced replay loop keeps at most REPLAY_PACE_TARGET_MS of link time
- * queued on a socket (replay-pacing.js), so a frame that is not paced (the answer
- * to a tap) does not wait seconds behind a replay on a slow link, while a fast
- * link keeps the fixed byte thresholds and its throughput.
+ * #9924 — the paced replay loop's pause threshold per socket (replay-pacing.js):
+ * it starts at the floor, doubles when the link proves fast by emptying the
+ * buffer, and is cut to REPLAY_PACE_TARGET_MS of a measured slow link. A frame
+ * that is not paced (the answer to a tap) then does not wait seconds behind a
+ * replay on a slow link, while a fast link keeps the fixed byte thresholds and
+ * its throughput.
  *
  * The end-to-end case (12 sessions over 1 Mbit/s with a 500 ms round trip, a tap
- * answered within 2 s) is in connect-bootstrap-budget.test.js.
+ * answered within 2 s) is in connect-bootstrap-budget.test.js; the real `ws`
+ * sender with permessage-deflate is in replay-pacing-ws-deflate.test.js.
  */
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  noteReplayDrainRate, beginReplayDrainWait, observeReplayDrain, replayPauseThreshold, replayDrainRate, replayDrainLevel,
-  REPLAY_PACE_MIN_BYTES, REPLAY_PACE_TARGET_MS, REPLAY_PACE_FALLBACK_MS,
+  growReplayPace, capReplayPace, beginReplayDrainWait, observeReplayDrain, endReplayDrainWait,
+  replayPauseThreshold, replayDrainLevel, REPLAY_PACE_MIN_BYTES, REPLAY_PACE_TARGET_MS, REPLAY_PACE_FALLBACK_MS,
 } from '../src/replay-pacing.js'
-import { scheduleAfterDrain, sendChunkedWithBackpressure, REPLAY_ADMIT_CEILING } from '../src/ws-history.js'
+import { sendChunkedWithBackpressure, REPLAY_ADMIT_CEILING } from '../src/ws-history.js'
 import { REPLAY_BACKPRESSURE_MAX_WAIT_MS } from '@chroxy/protocol'
 import { replayLaneDepth } from '../src/replay-lane.js'
 import { installVirtualClock } from './virtual-clock.js'
@@ -21,67 +24,66 @@ import { installVirtualClock } from './virtual-clock.js'
 const MAX_PAUSE = 256 * 1024
 const KB = 1024
 
-describe('#9924 — replay pacing: the drain-rate estimate and the thresholds it gives', () => {
-  it('a socket that has not been measured starts at the floor', () => {
-    assert.equal(replayDrainRate({}), null)
+describe('#9924 — replay pacing: the per-socket pause threshold', () => {
+  it('starts at the floor, never above the threshold it replaces', () => {
     assert.equal(replayPauseThreshold({}, MAX_PAUSE), REPLAY_PACE_MIN_BYTES)
-    assert.equal(replayPauseThreshold({}, 16 * KB), 16 * KB, 'never above the threshold it replaces')
+    assert.equal(replayPauseThreshold({}, 16 * KB), 16 * KB)
   })
 
-  it('keeps REPLAY_PACE_TARGET_MS of the measured rate queued, between the floor and the fixed threshold', () => {
-    const cases = [
-      { bytesPerMs: 125, expected: REPLAY_PACE_MIN_BYTES }, // 1 Mbit/s: 31 KB, held at the floor
-      { bytesPerMs: 500, expected: 500 * REPLAY_PACE_TARGET_MS }, // 4 Mbit/s: 125 KB
-      { bytesPerMs: 12_500, expected: MAX_PAUSE }, // 100 Mbit/s: the fixed threshold
-    ]
-    for (const { bytesPerMs, expected } of cases) {
-      const ws = {}
-      noteReplayDrainRate(ws, bytesPerMs)
-      noteReplayDrainRate(ws, bytesPerMs)
-      assert.equal(replayPauseThreshold(ws, MAX_PAUSE), expected, `${bytesPerMs} bytes/ms`)
-    }
-  })
-
-  it('the estimate is the lower of the last two windows: faster must show twice running, slower is believed at once', () => {
+  it('grows by doubling up to the fixed threshold; a cap only ever lowers it, never below the floor', () => {
     const ws = {}
-    noteReplayDrainRate(ws, 125)
-    assert.equal(replayDrainRate(ws), null, 'one window is not an estimate')
-    noteReplayDrainRate(ws, 125)
-    assert.equal(replayDrainRate(ws), 125)
-    noteReplayDrainRate(ws, 5000) // one burst (a kernel buffer swallowing it, say)
-    assert.equal(replayDrainRate(ws), 125, 'a single fast window does not raise it')
-    noteReplayDrainRate(ws, 5000)
-    assert.equal(replayDrainRate(ws), 5000, 'two running do')
-    noteReplayDrainRate(ws, 100)
-    assert.equal(replayDrainRate(ws), 100, 'a slow window lowers it at once')
-    noteReplayDrainRate(ws, NaN)
-    noteReplayDrainRate(ws, Infinity)
-    noteReplayDrainRate(ws, -1)
-    assert.equal(replayDrainRate(ws), 100)
+    for (const expected of [64 * KB, 128 * KB, 256 * KB, 256 * KB]) {
+      growReplayPace(ws, MAX_PAUSE)
+      assert.equal(replayPauseThreshold(ws, MAX_PAUSE), expected)
+    }
+    capReplayPace(ws, 500, MAX_PAUSE) // 4 Mbit/s: 125 KB of link in 250 ms
+    assert.equal(replayPauseThreshold(ws, MAX_PAUSE), 500 * REPLAY_PACE_TARGET_MS)
+    capReplayPace(ws, 12_500, MAX_PAUSE)
+    assert.equal(replayPauseThreshold(ws, MAX_PAUSE), 500 * REPLAY_PACE_TARGET_MS, 'a cap never raises it')
+    capReplayPace(ws, 10, MAX_PAUSE)
+    assert.equal(replayPauseThreshold(ws, MAX_PAUSE), REPLAY_PACE_MIN_BYTES)
+    capReplayPace(ws, NaN, MAX_PAUSE)
+    capReplayPace(ws, -1, MAX_PAUSE)
+    assert.equal(replayPauseThreshold(ws, MAX_PAUSE), REPLAY_PACE_MIN_BYTES)
   })
 
-  it('reads the socket\'s own writable queue, not bufferedAmount, when there is one', () => {
+  it('reads the socket\'s own write queue, not bufferedAmount, when there is one', () => {
     // bufferedAmount also counts messages waiting for deflate, at their uncompressed size.
     assert.equal(replayDrainLevel({ bufferedAmount: 9000, _socket: { writableLength: 1200 } }), 1200)
     assert.equal(replayDrainLevel({ bufferedAmount: 9000 }), 9000)
     assert.equal(replayDrainLevel({}), 0)
   })
 
-  it('a buffer that stays flat and then drops by a whole write is measured from the drop before, never from the last poll', () => {
-    // 125 bytes/ms; six 100 KB writes queued at t=0. The level reads 600 KB until the
-    // first write has gone (819 ms), then 500 KB until 1638 ms, and so on.
+  it('a wait that empties the buffer quickly after a real burst grows it; slowly, or after a small burst, it does not', () => {
+    const run = ({ burst, emptyAt }) => {
+      const ws = { bufferedAmount: 40 * KB }
+      const wait = beginReplayDrainWait(ws, { now: 0, burst, max: MAX_PAUSE })
+      ws.bufferedAmount = 0
+      observeReplayDrain(wait, emptyAt)
+      endReplayDrainWait(wait, emptyAt)
+      return replayPauseThreshold(ws, MAX_PAUSE)
+    }
+    assert.equal(run({ burst: 40 * KB, emptyAt: 20 }), 64 * KB, 'emptied within one poll: grow')
+    assert.equal(run({ burst: 40 * KB, emptyAt: REPLAY_PACE_TARGET_MS / 2 }), REPLAY_PACE_MIN_BYTES, 'took 125 ms: no proof the doubled threshold drains in time')
+    assert.equal(run({ burst: 2 * KB, emptyAt: 20 }), REPLAY_PACE_MIN_BYTES, 'a 2 KB burst leaving quickly proves little')
+  })
+
+  it('a buffer that stays flat and then drops by whole writes is measured from the drop before, and cuts a grown threshold', () => {
+    // 125 bytes/ms; six 100 KB writes queued. The level stays at 600 KB until the
+    // first write has gone (819 ms), then 500 KB until 1638 ms, and so on. A drop
+    // read against the last 20 ms poll would be 5,000 bytes/ms.
     const WRITE = 100 * KB
     const ws = { bufferedAmount: 6 * WRITE }
-    const wait = beginReplayDrainWait(ws, 0)
-    for (let t = 20; t <= 6 * WRITE / 125 + 40; t += 20) {
+    for (let i = 0; i < 3; i++) growReplayPace(ws, MAX_PAUSE)
+    const wait = beginReplayDrainWait(ws, { now: 0, burst: 0, max: MAX_PAUSE })
+    let t = 0
+    for (t = 20; ws.bufferedAmount > 2 * WRITE; t += 20) {
       ws.bufferedAmount = Math.max(0, 6 * WRITE - Math.floor((t * 125) / WRITE) * WRITE)
       observeReplayDrain(wait, t)
-      // A drop read against the last 20 ms would be 5,000 bytes/ms.
-      const rate = replayDrainRate(ws)
-      assert.ok(rate === null || rate <= 125, `t=${t}: rate ${rate} bytes/ms for a 125 bytes/ms link`)
     }
-    const rate = replayDrainRate(ws)
-    assert.ok(rate !== null && rate > 110, `rate ${rate} bytes/ms for a 125 bytes/ms link`)
+    endReplayDrainWait(wait, t)
+    // The measured rate is at most 125 bytes/ms: 31 KB in 250 ms, held at the floor.
+    assert.equal(replayPauseThreshold(ws, MAX_PAUSE), REPLAY_PACE_MIN_BYTES)
   })
 })
 
@@ -97,101 +99,84 @@ describe('#9924 — replay pacing in the paced loop', () => {
    */
   function makeLink(bytesPerMs, { wholeWrites = false } = {}) {
     const queue = []
+    let partial = 0
     const ws = {
       readyState: 1,
       bufferedAmount: 0,
       peak: 0,
-      peakAfterMeasured: 0,
       written: 0,
       closes: [],
       send(data) {
         queue.push(data.length)
         ws.written += data.length
-        ws.sync()
+        sync()
         ws.peak = Math.max(ws.peak, ws.bufferedAmount)
-        if (replayDrainRate(ws) !== null) ws.peakAfterMeasured = Math.max(ws.peakAfterMeasured, ws.bufferedAmount)
       },
       close(code) { ws.closes.push(code); ws.readyState = 3 },
-      sync() {
-        ws.bufferedAmount = wholeWrites ? queue.reduce((n, w) => n + w, 0) : ws.left()
-      },
-      left: () => queue.reduce((n, w) => n + w, 0) - ws.partial,
-      partial: 0,
       step(ms = 20) {
         let budget = bytesPerMs * ms
         while (budget > 0 && queue.length) {
-          const rest = queue[0] - ws.partial
-          if (rest <= budget) { budget -= rest; queue.shift(); ws.partial = 0 } else { ws.partial += budget; budget = 0 }
+          const rest = queue[0] - partial
+          if (rest <= budget) { budget -= rest; queue.shift(); partial = 0 } else { partial += budget; budget = 0 }
         }
-        ws.sync()
+        sync()
         clock.advance(ms)
       },
+      idle: () => queue.length === 0,
+    }
+    const sync = () => {
+      const total = queue.reduce((n, w) => n + w, 0)
+      ws.bufferedAmount = wholeWrites ? total : total - partial
     }
     return ws
   }
 
-  it('the drain wait measures how fast the buffer falls while it waits', () => {
-    const ws = makeLink(125)
-    // About 3 s of link time: two measurement windows (about 1 s each).
-    for (let i = 0; i < 100; i++) ws.send('x'.repeat(4 * KB))
-    let resumed = false
-    scheduleAfterDrain(ws, () => { resumed = true }, { threshold: 32 * KB })
-    for (let i = 0; i < 400 && !resumed; i++) ws.step()
-    assert.ok(resumed)
-    const rate = replayDrainRate(ws)
-    assert.ok(rate !== null && rate <= 125 && rate > 100, `rate ${rate}`)
-  })
+  /** Run a replay of `entries` to its last byte; returns the simulated ms. */
+  function replay(ws, entries) {
+    let done = false
+    sendChunkedWithBackpressure(ws, entries, { emit: (e) => ws.send(JSON.stringify(e)), onDone: () => { done = true } })
+    let steps = 0
+    for (; steps < 200_000 && (!done || !ws.idle()) && ws.readyState === 1; steps++) ws.step()
+    assert.ok(done, 'the replay finished')
+    return steps * 20
+  }
 
   for (const wholeWrites of [false, true]) {
     const model = wholeWrites ? 'whole-write buffer' : 'byte-wise buffer'
 
-    it(`${model}: on a 1 Mbit/s link the loop keeps about REPLAY_PACE_TARGET_MS queued once it has measured the link`, () => {
+    it(`${model}: on a 1 Mbit/s link the threshold stays at the floor and the link never idles`, () => {
       const ws = makeLink(125, { wholeWrites })
-      const entries = Array.from({ length: 300 }, (_, i) => ({ i, body: 'x'.repeat(3000) }))
-      let done = false
-      sendChunkedWithBackpressure(ws, entries, { emit: (e) => ws.send(JSON.stringify(e)), onDone: () => { done = true } })
-      let steps = 0
-      for (; steps < 100_000 && !done; steps++) ws.step()
-      assert.ok(done)
-      assert.ok(replayDrainRate(ws) !== null && replayDrainRate(ws) <= 125, `measured ${replayDrainRate(ws)} bytes/ms on a 125 bytes/ms link`)
+      const ms = replay(ws, Array.from({ length: 300 }, (_, i) => ({ i, body: 'x'.repeat(3000) })))
+      assert.equal(replayPauseThreshold(ws, MAX_PAUSE), REPLAY_PACE_MIN_BYTES)
       // Pause threshold at the floor (32 KB), ceiling twice that, plus one entry.
       const bound = REPLAY_PACE_MIN_BYTES * (REPLAY_ADMIT_CEILING / MAX_PAUSE) + 3100
-      assert.ok(ws.peakAfterMeasured <= bound, `queued ${ws.peakAfterMeasured} bytes after measuring, bound ${bound}`)
-      // The link never idled for long: the loop finished about when a full-rate link would.
+      assert.ok(ws.peak <= bound, `queued ${ws.peak} bytes, bound ${bound}`)
       const ideal = ws.written / 125
-      assert.ok(steps * 20 <= ideal * 1.05 + 200, `took ${steps * 20} ms; the link needs ${ideal} ms`)
+      assert.ok(ms <= ideal * 1.02 + 40, `took ${ms} ms; the link needs ${ideal} ms`)
     })
 
-    it(`${model}: 100 KB entries over 1 Mbit/s do not inflate the estimate`, () => {
-      // Each entry is on the link for about 820 ms. Read as "dropped 100 KB since the
-      // last 20 ms poll", that is 5,000 bytes/ms and a 256 KB pause threshold.
+    it(`${model}: 100 KB entries over 1 Mbit/s never grow the threshold`, () => {
+      // Each entry is on the link for about 820 ms, then leaves the buffer at once.
       const ws = makeLink(125, { wholeWrites })
-      const entries = Array.from({ length: 12 }, (_, i) => ({ i, body: 'x'.repeat(100 * KB) }))
-      let done = false
-      sendChunkedWithBackpressure(ws, entries, { emit: (e) => ws.send(JSON.stringify(e)), onDone: () => { done = true } })
-      for (let i = 0; i < 100_000 && !done; i++) ws.step()
-      assert.ok(done)
-      assert.ok(replayDrainRate(ws) <= 125, `measured ${replayDrainRate(ws)} bytes/ms on a 125 bytes/ms link`)
+      replay(ws, Array.from({ length: 12 }, (_, i) => ({ i, body: 'x'.repeat(100 * KB) })))
       assert.equal(replayPauseThreshold(ws, MAX_PAUSE), REPLAY_PACE_MIN_BYTES)
-      // One entry onto a buffer at the floor at most, never a 256-512 KB window.
-      assert.ok(ws.peakAfterMeasured <= REPLAY_PACE_MIN_BYTES + 101 * KB, `queued ${ws.peakAfterMeasured} bytes after measuring`)
+      assert.ok(ws.peak <= REPLAY_PACE_MIN_BYTES + 101 * KB, `queued ${ws.peak} bytes`)
     })
 
-    it(`${model}: on a fast link the loop keeps the fixed thresholds`, () => {
-      // 100 Mbit/s with a buffer that does fill (a burst larger than one poll drains).
+    it(`${model}: a threshold grown on a link that then slows to 1 Mbit/s is cut back`, () => {
+      const ws = makeLink(125, { wholeWrites })
+      for (let i = 0; i < 3; i++) growReplayPace(ws, MAX_PAUSE)
+      replay(ws, Array.from({ length: 300 }, (_, i) => ({ i, body: 'x'.repeat(3000) })))
+      assert.equal(replayPauseThreshold(ws, MAX_PAUSE), REPLAY_PACE_MIN_BYTES)
+    })
+
+    it(`${model}: on a 100 Mbit/s link the threshold reaches the fixed one within a few polls and the replay keeps the link's pace`, () => {
       const ws = makeLink(12_500, { wholeWrites })
-      const entries = Array.from({ length: 2000 }, (_, i) => ({ i, body: 'x'.repeat(4000) }))
-      let done = false
-      sendChunkedWithBackpressure(ws, entries, { emit: (e) => ws.send(JSON.stringify(e)), onDone: () => { done = true } })
-      let steps = 0
-      for (; steps < 100_000 && !done; steps++) ws.step()
-      assert.ok(done)
+      const ms = replay(ws, Array.from({ length: 2000 }, (_, i) => ({ i, body: 'x'.repeat(4000) })))
       assert.equal(replayPauseThreshold(ws, MAX_PAUSE), MAX_PAUSE)
-      // 8 MB: the link needs about 640 ms. Before pacing the loop finished at about
-      // 660 ms; measuring the link costs a few polls at the floor once, no more.
+      // 8 MB: the link needs about 640 ms; before pacing the loop took about 660 ms.
       const ideal = ws.written / 12_500
-      assert.ok(steps * 20 <= ideal + 120, `took ${steps * 20} ms; the link needs ${ideal} ms`)
-      assert.ok(ws.peakAfterMeasured > 200 * KB, `the fast link was kept full: peak ${ws.peakAfterMeasured}`)
+      assert.ok(ms <= ideal * 1.2, `took ${ms} ms; the link needs ${ideal} ms`)
     })
   }
 

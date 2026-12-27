@@ -13,7 +13,7 @@ import { EventEmitter } from 'node:events'
 import { runInReplayLane, replayLaneDepth, estimateFrameBytes, REPLAY_LANE_PRIORITY, REPLAY_LANE_MAX_YIELDS, REPLAY_LANE_MAX_PARKED_MS } from '../src/replay-lane.js'
 import { installVirtualClock } from './virtual-clock.js'
 import { sendChunkedWithBackpressure, scheduleAfterDrain, REPLAY_ADMIT_CEILING, REPLAY_OVERSIZE_RESUME_THRESHOLD } from '../src/ws-history.js'
-import { noteReplayDrainRate } from '../src/replay-pacing.js'
+import { growReplayPace } from '../src/replay-pacing.js'
 
 function makeSocket() {
   const ws = new EventEmitter()
@@ -722,11 +722,10 @@ describe('#9924 R10 — a loop waiting for a drain steps aside for the session j
 
   it('an oversized entry waiting for room does not hold the lane against a switch', () => {
     const ws = makeSocket()
-    // A link already measured as fast (two measurement windows, replay-pacing.js),
-    // so the paced thresholds are the fixed ones: B fits beside the 200 KB backlog,
-    // A does not.
-    noteReplayDrainRate(ws, 12_500)
-    noteReplayDrainRate(ws, 12_500)
+    // A link that has already proved fast (replay-pacing.js: 32 -> 64 -> 128 ->
+    // 256 KB), so the paced thresholds are the fixed ones: B fits beside the
+    // 200 KB backlog, A does not.
+    for (let i = 0; i < 3; i++) growReplayPace(ws, 256 * 1024)
     const log = []
     // A: one entry over the admit room, behind a buffer that drains slowly.
     ws.bufferedAmount = 200 * 1024
