@@ -2007,5 +2007,132 @@ describe('foreign daemon state (#9938)', () => {
       expect(await diskHolds('A')).toBe(false);
       expect(await journal()).toBeNull();
     });
+
+    /**
+     * A is saved; a Forget starts and its credential deletion waits; this process's
+     * first load queues startup recovery behind it; A is re-paired with the same
+     * credential meanwhile; then the deletion fails.
+     */
+    async function rePairWhileRecoveryQueuedBehindForget(saveDies: boolean): Promise<void> {
+      await sessionWithA(A);
+      let failWipe: () => void = () => {};
+      const wipeOutcome = new Promise<void>((_, reject) => { failWipe = () => reject(new Error('keychain busy')); });
+      const restoreDelete = interceptSecureDelete(() => wipeOutcome);
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      death.catch(() => {}); // unused when the save is not made to die
+      const realSet = SecureStore.setItemAsync;
+      const spy = saveDies
+        ? jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_url' ? death : realSet(key, value)))
+        : null;
+      let forgetting: Promise<void> = Promise.resolve();
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        forgetting = useConnectionStore.getState().clearSavedConnection().catch(() => {});
+        await settle();
+        expect(await journal()).not.toBeNull();
+        loading = useConnectionStore.getState().loadSavedConnection(); // recovery queues behind the Forget
+        await settle();
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A, same credential
+        authSigned(socket, ID_A);
+        await settle();
+      } finally {
+        failWipe(); // the Forget's deletion fails
+        restoreDelete();
+        dies(); // and, when asked, the re-pairing's own save (queued after recovery) never lands
+      }
+      await forgetting;
+      await loading;
+      await settle();
+      spy?.mockRestore();
+    }
+
+    it('a re-pairing made while startup recovery waits behind a failing Forget keeps its credential and live record', async () => {
+      await rePairWhileRecoveryQueuedBehindForget(false);
+
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(holdsMessagesOf('A')).toBe(false); // the forgotten cache went all the same
+      expect(await journal()).toBeNull();
+    });
+
+    it('a re-pairing made while startup recovery waits behind a failing Forget keeps its credential even if its own save is lost', async () => {
+      await rePairWhileRecoveryQueuedBehindForget(true);
+
+      await crashRestart();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+      expect(holdsMessagesOf('A')).toBe(false);
+    });
+
+    it('a pairing before the first load claims an inherited Forget whose entry step could not finish it', async () => {
+      await sessionWithA(A);
+      await forgetWhoseWipeFailedThenRestart(); // inherited: the journal entry is armed
+      const realGet = SecureStore.getItemAsync;
+      let refusals = 1;
+      const spy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation((k: string) => (k === JOURNAL_KEY && refusals-- > 0
+        ? Promise.reject(new Error('keychain locked')) : realGet(k)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A before any load: its entry step cannot read the journal
+        authSigned(socket, ID_A);
+        await settle();
+      } finally {
+        spy.mockRestore();
+        warn.mockRestore();
+      }
+      expect(await journal()).not.toBeNull();
+
+      await useConnectionStore.getState().loadSavedConnection(); // this process's first load runs recovery
+      await settle();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+      expect(holdsMessagesOf('A')).toBe(false);
+      expect(await journal()).toBeNull();
+    });
+
+    it('a re-pairing while the marker recovery waits in the queue keeps its credential even when lifting the marker failed', async () => {
+      await markerOnlyForgetThenRestart();
+      const releaseRecovery = gateFirstSecureRead(JOURNAL_KEY); // startup recovery holds the queue
+      const removeItem = AsyncStorage.removeItem as unknown as jest.Mock;
+      const realRemove = removeItem.getMockImplementation()!;
+      let liftsFail = true; // the re-pairing's lifts cannot remove the marker; later removals work
+      let refused = 0;
+      removeItem.mockImplementation((key: string) => {
+        if (key === 'chroxy_persist_rejected_credential' && liftsFail) {
+          refused++;
+          return Promise.reject(new Error('storage busy'));
+        }
+        return realRemove(key);
+      });
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A, same credential; the marker stays on disk
+        authSigned(socket, ID_A);
+        await settle();
+        expect(refused).toBeGreaterThan(0); // the marker is still on disk
+        liftsFail = false;
+        releaseRecovery();
+        await settle();
+      } finally {
+        releaseRecovery();
+        removeItem.mockImplementation(realRemove);
+        warn.mockRestore();
+      }
+      await loading;
+      await settle();
+
+      expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
+      expect(useConnectionLifecycleStore.getState().apiToken).toBe('tok-A');
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(holdsMessagesOf('A')).toBe(false);
+      await crashRestart();
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+    });
   });
 });

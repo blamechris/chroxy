@@ -19,6 +19,7 @@
 import { connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
 import { namespaceForIdentity, randomCacheNamespace } from './cache-namespace-id';
 import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace, finishPendingForgetOnEntry, voidCacheWritesTo, removeNamespaceKeysNow } from './persistence';
+import { useConnectionLifecycleStore } from './connection-lifecycle';
 
 /** Namespace of the cached state in memory; null when memory holds nothing attributable. */
 let shownNamespace: string | null = null;
@@ -28,6 +29,41 @@ const entryCounts = new Map<string, number>();
 
 export function namespaceEntryCount(ns: string): number {
   return entryCounts.get(ns) ?? 0;
+}
+
+function savedRecordGenerationNow(): number {
+  return useConnectionLifecycleStore.getState().savedConnectionGeneration;
+}
+
+/**
+ * #9938 — what a journaled Forget is judged against: a namespace entry, or a set
+ * of the live saved record, made after the Forget counts as a claim on what it
+ * forgot (a re-pairing). `entries` is the namespace's entry count and
+ * `generation` the saved-record generation when the Forget was made.
+ */
+export interface ForgetClaimBaseline {
+  entries: number;
+  generation: number;
+}
+
+/** Baselines of the Forgets journaled in this process, by namespace. */
+const journaledForgets = new Map<string, ForgetClaimBaseline>();
+
+/** The saved-record generation when this process started. */
+let processStartGeneration = savedRecordGenerationNow();
+
+/** A Forget of `ns` was journaled in this process; `baseline` is as of that Forget. */
+export function noteForgetJournaled(ns: string, baseline: ForgetClaimBaseline): void {
+  journaledForgets.set(ns, baseline);
+}
+
+/**
+ * The baseline of the journaled Forget of `ns`: as recorded when this process
+ * journaled it; for one inherited from a previous process, this process's start
+ * (no entries, the starting generation): everything this process did came after it.
+ */
+export function forgetClaimBaseline(ns: string): ForgetClaimBaseline {
+  return journaledForgets.get(ns) ?? { entries: 0, generation: processStartGeneration };
 }
 
 /** Each namespace's entry count now (a baseline: entries made after it are new). */
@@ -222,5 +258,7 @@ export function _resetCacheNamespaceForTesting(): void {
   shownNamespace = null;
   startupRecovery = null;
   entryCounts.clear();
+  journaledForgets.clear();
+  processStartGeneration = savedRecordGenerationNow();
   setPersistNamespace(null);
 }
