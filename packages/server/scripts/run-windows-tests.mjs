@@ -53,6 +53,14 @@ const SERVER_ROOT = resolve(HERE, '..')
 // the flags, and growth inside a single batch.
 const DEFAULT_MAX_ARGV_BYTES = 24000
 
+// Node applies --test-timeout to each test (not each file). Five minutes leaves
+// ample headroom over the suite's explicit 120s per-test budgets, including
+// concurrent Windows scheduling. The
+// windows-slow manifest rows (IDE walks/cache) remain exempt; live-cluster K8s
+// tests are opt-in and use their own 840s CLI budget. Bound each batch so a stuck
+// readiness wait or open server cannot hold the required Windows check forever.
+const TEST_TIMEOUT_MS = 300_000
+
 // The collapse floor, on the side that actually EXECUTES the tests. The Linux
 // gate carries one via its .sh wrapper, but that wrapper cannot run on the
 // Windows job — so without this the runner would happily report
@@ -249,6 +257,7 @@ for (let b = 0; b < batches.length; b++) {
   const argv = [
     ...(hasSetup ? ['--import', pathToFileURL(SETUP).href] : []),
     '--experimental-test-module-mocks',
+    `--test-timeout=${TEST_TIMEOUT_MS}`,
     '--test-reporter=tap', '--test-reporter-destination=stdout',
     `--test-reporter=${pathToFileURL(REPORTER).href}`, `--test-reporter-destination=${manifestOut}`,
   ]

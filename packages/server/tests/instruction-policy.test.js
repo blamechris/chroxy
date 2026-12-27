@@ -2,7 +2,6 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { constants as fsConstants, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -35,6 +34,29 @@ import { withEnv } from './test-helpers.js'
 
 const marked = (id, text = 'required text') =>
   `<!-- chroxy-required-rule:start ${id} -->\n${text}\n<!-- chroxy-required-rule:end ${id} -->`
+
+async function waitForSessionReady(manager, sessionId) {
+  const session = manager.getSession(sessionId).session
+  let onReady, onError, onFailed
+  try {
+    await new Promise((resolve, reject) => {
+      onReady = resolve
+      onError = reject
+      onFailed = failure => {
+        if (failure.sessionId === sessionId) {
+          reject(new Error(`${failure.errorCode}: ${failure.errorMessage}`))
+        }
+      }
+      session.once('ready', onReady)
+      session.once('error', onError)
+      manager.on('session_create_failed', onFailed)
+    })
+  } finally {
+    session.off('ready', onReady)
+    session.off('error', onError)
+    manager.off('session_create_failed', onFailed)
+  }
+}
 
 describe('instruction policy compiler', () => {
   it('keeps hashed identities distinct from readable hash-shaped path literals', () => {
@@ -640,7 +662,40 @@ describe('BYOK startup consumer', () => {
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
-  it('delivers authored policy from SessionManager through a configured compatible HTTP request', async () => {
+  it('rejects the readiness wait promptly with the failed start reason', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-start-failure-'))
+    let manager
+    t.after(() => {
+      try { manager?.destroyAll() } finally { rmSync(root, { recursive: true, force: true }) }
+    })
+    const provider = `instruction-start-failure-${process.pid}`
+    const Compatible = createAnthropicCompatibleSessionClass({
+      id: provider,
+      baseUrl: 'http://127.0.0.1:1',
+      defaultModel: 'fixture-model',
+    })
+    class FailingProvider extends Compatible {
+      async start() { throw new Error('forced policy startup failure') }
+    }
+    registerProvider(provider, FailingProvider)
+    manager = new SessionManager({
+      skipPreflight: true,
+      providerType: provider,
+      stateFilePath: join(root, 'session-state.json'),
+    })
+    const sessionId = manager.createSession({ cwd: root, provider })
+    let timer
+    t.after(() => clearTimeout(timer))
+    await assert.rejects(Promise.race([
+      waitForSessionReady(manager, sessionId),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('readiness wait did not settle within 1 second')), 1000)
+      }),
+    ]), /forced policy startup failure/)
+    assert.equal(manager.listenerCount('session_create_failed'), 0)
+  })
+
+  it('delivers authored policy from SessionManager through a configured compatible HTTP request', async (t) => {
     const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-manager-'))
     const home = join(root, 'home')
     const project = join(root, 'project')
@@ -678,55 +733,60 @@ describe('BYOK startup consumer', () => {
     })
 
     let manager = null
-    try {
-      await new Promise((resolve, reject) => {
-        api.once('error', reject)
-        api.listen(0, '127.0.0.1', resolve)
-      })
-      const provider = `instruction-compatible-${process.pid}`
-      const Provider = createAnthropicCompatibleSessionClass({
-        id: provider,
-        baseUrl: `http://127.0.0.1:${api.address().port}`,
-        defaultModel: 'fixture-model',
-      })
-      registerProvider(provider, Provider)
+    t.after(async () => {
+      try {
+        manager?.destroyAll()
+      } finally {
+        try {
+          await new Promise(resolve => api.close(resolve))
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+      }
+    })
+    await new Promise((resolve, reject) => {
+      api.once('error', reject)
+      api.listen(0, '127.0.0.1', resolve)
+    })
+    const provider = `instruction-compatible-${process.pid}`
+    const Provider = createAnthropicCompatibleSessionClass({
+      id: provider,
+      baseUrl: `http://127.0.0.1:${api.address().port}`,
+      defaultModel: 'fixture-model',
+    })
+    registerProvider(provider, Provider)
 
-      await withEnv({
-        HOME: home,
-        CHROXY_CONFIG_DIR: configDir,
-        CHROXY_CLAUDE_CONFIG: mcpConfigPath,
-      }, async () => {
-        manager = new SessionManager({
-          skipPreflight: true,
-          maxSessions: 1,
-          defaultCwd: project,
-          providerType: provider,
-          stateFilePath: join(root, 'session-state.json'),
-        })
-        const sessionId = manager.createSession({
-          cwd: project,
-          provider,
-          model: 'fixture-model',
-        })
-        const session = manager.getSession(sessionId).session
-        await once(session, 'ready')
-
-        assert.equal(session._loadProjectInstructions, true)
-        assert.equal(session.providerInstructionProjection.status, 'delivered')
-        assert.deepEqual(session.providerInstructionProjection.includedRequiredRuleIds, ['compatible-manager-rule'])
-        assert.deepEqual(session.mcpServers, [])
-
-        await session.sendMessage('exercise the local compatible endpoint')
-        assert.ok(requestPath.startsWith('/v1/messages'))
-        assert.equal(typeof requestBody?.system, 'string')
-        assert.ok(requestBody.system.includes(source))
-        assert.ok(requestBody.system.includes('chroxy-instruction-policy compiler=1'))
+    await withEnv({
+      HOME: home,
+      CHROXY_CONFIG_DIR: configDir,
+      CHROXY_CLAUDE_CONFIG: mcpConfigPath,
+    }, async () => {
+      manager = new SessionManager({
+        skipPreflight: true,
+        maxSessions: 1,
+        defaultCwd: project,
+        providerType: provider,
+        stateFilePath: join(root, 'session-state.json'),
       })
-    } finally {
-      manager?.destroyAll()
-      await new Promise(resolve => api.close(resolve))
-      rmSync(root, { recursive: true, force: true })
-    }
+      const sessionId = manager.createSession({
+        cwd: project,
+        provider,
+        model: 'fixture-model',
+      })
+      const session = manager.getSession(sessionId).session
+      await waitForSessionReady(manager, sessionId)
+
+      assert.equal(session._loadProjectInstructions, true)
+      assert.equal(session.providerInstructionProjection.status, 'delivered')
+      assert.deepEqual(session.providerInstructionProjection.includedRequiredRuleIds, ['compatible-manager-rule'])
+      assert.deepEqual(session.mcpServers, [])
+
+      await session.sendMessage('exercise the local compatible endpoint')
+      assert.ok(requestPath.startsWith('/v1/messages'))
+      assert.equal(typeof requestBody?.system, 'string')
+      assert.ok(requestBody.system.includes(source))
+      assert.ok(requestBody.system.includes('chroxy-instruction-policy compiler=1'))
+    })
   })
 
   it('refuses startup before model client use when compilation fails', async () => {

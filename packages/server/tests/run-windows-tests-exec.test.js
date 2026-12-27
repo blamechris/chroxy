@@ -121,6 +121,21 @@ describe('run-windows-tests: the execution path (#7270)', () => {
     assert.doesNotMatch(r.stderr, /does not match the derived set/)
   })
 
+  test('every spawned batch has a generous finite test timeout', () => {
+    const body = `import { test } from 'node:test'
+import assert from 'node:assert/strict'
+test('batch timeout', () => {
+  assert.ok(process.execArgv.includes('--test-timeout=300000'), 'missing five-minute test timeout')
+})
+`
+    const files = {}
+    for (let i = 0; i < 8; i++) files[`timeout-${i}.test.js`] = body
+    const f = fixture({ files })
+    const r = runRunner(f, ['--max-argv-bytes', '220'])
+    assert.equal(r.status, 0, `expected timeout on every batch\n${r.stdout}\n${r.stderr}`)
+    assert.match(r.stdout, /8 tests, 0 failed, 0 cancelled/)
+  })
+
   test('a failure inside a LATER batch is not lost', () => {
     // The accumulators run across batches; a batch that fails after a green one
     // must still turn the whole run red.
