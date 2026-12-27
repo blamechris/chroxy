@@ -3,6 +3,11 @@ import assert from 'node:assert/strict'
 import { inputHandlers, buildHistoryText } from '../../src/handlers/input-handlers.js'
 import { createSpy, createMockSession, nsCtx } from '../test-helpers.js'
 import { boundedRegex, createBoundedRegexMatcher } from '../../src/utils/bounded-regex.js'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { featureHandlers } from '../../src/handlers/feature-handlers.js'
+import { initFileLogging, closeFileLogging, getLogLevel, setLogLevel } from '../../src/logger.js'
 
 function makeCtx(sessions = new Map(), overrides = {}) {
   const sent = []
@@ -59,6 +64,63 @@ function makeClient(overrides = {}) {
 }
 
 function makeWs() { return {} }
+
+describe('input diagnostic log privacy', () => {
+  let logDir
+  let previousLogLevel
+
+  beforeEach(() => {
+    previousLogLevel = getLogLevel()
+    logDir = mkdtempSync(join(tmpdir(), 'chroxy-input-log-'))
+    initFileLogging({ level: 'debug', logDir })
+  })
+
+  afterEach(() => {
+    closeFileLogging()
+    setLogLevel(previousLogLevel)
+    rmSync(logDir, { recursive: true, force: true })
+  })
+
+  for (const { data, clientMessageId, attachments } of [
+    { data: '  confidential orchid acquisition discussion  ', clientMessageId: 'input-log-9936' },
+    { data: 'confidential orchid acquisition discussion' },
+    { attachments: [{ type: 'image', mediaType: 'image/png', data: 'YWJj', name: 'orchid.png' }] },
+  ]) {
+    it(`logs only metadata for ${clientMessageId ? 'identified' : data ? 'legacy' : 'attachment-only'} chat input`, async () => {
+      const session = createMockSession()
+      const ctx = makeCtx(new Map([['s1', { session, name: 'S', cwd: '/tmp' }]]))
+      await inputHandlers.input(makeWs(), makeClient({ activeSessionId: 's1' }), {
+        data, clientMessageId, attachments,
+      }, ctx)
+
+      assert.equal(session.sendMessage.callCount, 1, 'input must reach the provider')
+      const output = readFileSync(join(logDir, 'chroxy.log'), 'utf8')
+      assert.ok(!output.includes('confidential orchid acquisition discussion'), 'prompt content must never enter debug logs')
+      assert.ok(!output.includes('YWJj') && !output.includes('orchid.png'), 'attachment content and names must stay out of logs')
+      assert.ok(output.includes('[DEBUG]'), 'debug logging must actually be enabled')
+      assert.ok(output.includes('client=client-1'))
+      assert.ok(output.includes('sessionId=s1'))
+      assert.ok(output.includes(`messageId=${clientMessageId || 'none'}`))
+      assert.ok(output.includes(`textLength=${data?.length || 0}`))
+      assert.ok(output.includes(`attachmentCount=${attachments?.length || 0}`))
+    })
+  }
+
+  it('logs web-task launch metadata without the user prompt', () => {
+    const prompt = 'confidential orchid acquisition discussion'
+    const launchTask = createSpy(() => ({ taskId: 'task-9936' }))
+    featureHandlers.launch_web_task(makeWs(), makeClient(), { prompt }, makeCtx(new Map(), {
+      webTaskManager: { launchTask },
+    }))
+
+    assert.equal(launchTask.callCount, 1)
+    const output = readFileSync(join(logDir, 'chroxy.log'), 'utf8')
+    assert.ok(!output.includes(prompt), 'web-task prompt content must never enter logs')
+    assert.ok(output.includes('taskId=task-9936'))
+    assert.ok(output.includes('client=client-1'))
+    assert.ok(output.includes(`textLength=${prompt.length}`))
+  })
+})
 
 // #3186: helper to build a session entry with a configurable promptEvaluator
 // flag and capture broadcastToSession calls. Auto-evaluation tests need both.

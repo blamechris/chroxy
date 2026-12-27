@@ -582,7 +582,7 @@ async function handleInput(ws, client, msg, ctx) {
   const attCount = attachments?.length || 0
   const directAttachmentCount = attachmentsWithoutContext?.length || 0
   const contextCount = preparedContext?.context.items.length || 0
-  log.debug(`Message from ${client.id} to session ${targetSessionId}: "${trimmed.slice(0, 80)}"${attCount ? ` (+${attCount} attachment(s))` : ''}`)
+  log.debug(`Message from client=${client.id} sessionId=${targetSessionId} messageId=${msg.clientMessageId || 'none'} textLength=${text?.length || 0} attachmentCount=${attCount}`)
 
   // #4733 — wire-arrival fingerprint. Logs the byte/codepoint/whitespace
   // shape of the inbound `data` so a corrupted-text reproduction can be
