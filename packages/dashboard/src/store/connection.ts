@@ -163,7 +163,7 @@ import { cancelPermissionModeNotice } from './permission-mode-notice';
 import type { EvaluatorResultPayload, ArchivePolicy } from './types';
 // #6871: the scheduled-task create/update payload shape (wire contract).
 import type { ScheduledTaskInput } from '@chroxy/protocol';
-import { CLIENT_CAPABILITIES, DEFAULT_PROVIDER } from '@chroxy/protocol';
+import { CLIENT_CAPABILITIES, DEFAULT_PROVIDER, INPUT_DATA_MAX_CHARS } from '@chroxy/protocol';
 import {
   migrateSessionDefaults,
   persistSessionDefault,
@@ -4694,6 +4694,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   sendInput: (input, wireAttachments, options) => {
+    // Check the expanded text before any wire, queue, or optimistic update so
+    // every caller gets the same refusal and can retain its unsent input.
+    if (input.length > INPUT_DATA_MAX_CHARS) {
+      get().addServerError(
+        `This message is too long to send (${input.length.toLocaleString('en-US')} characters with everything attached; the limit is ${INPUT_DATA_MAX_CHARS.toLocaleString('en-US')}). Shorten it or remove an attachment.`,
+      );
+      return false;
+    }
     const { socket, activeSessionId, serverCapabilities, sessions } = get();
 
     // An older server would accept InputSchema's passthrough field and silently
