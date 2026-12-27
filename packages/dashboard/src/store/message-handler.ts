@@ -1741,7 +1741,7 @@ export function enqueueMessage(type: string, payload: unknown): 'queued' | false
 export function drainMessageQueue(socket: WebSocket): void {
   if (messageQueue.length === 0) return;
   const now = Date.now();
-  const valid = messageQueue.filter((m) => now - m.queuedAt < m.maxAge);
+  const valid = messageQueue.filter((m) => now - m.queuedAt < m.maxAge && !isCancelledInput(m));
   messageQueue.length = 0;
   if (valid.length === 0) return;
   console.log(`[queue] Draining ${valid.length} queued message(s)`);
@@ -1752,6 +1752,41 @@ export function drainMessageQueue(socket: WebSocket): void {
       console.warn(`[queue] Failed to send queued ${m.type}:`, err);
     }
   }
+}
+
+/** #9955: the clientMessageId an `input` frame carries, if any. */
+function inputFrameId(m: QueuedMessage): string | null {
+  if (m.type !== 'input') return null;
+  const id = (m.payload as { clientMessageId?: unknown } | null)?.clientMessageId;
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+/**
+ * #9955: true when the person cancelled this buffered input (its delivery record says
+ * `cancelled`). A drain must never send it: the daemon would queue a message the page
+ * already removed.
+ */
+function isCancelledInput(m: QueuedMessage): boolean {
+  const id = inputFrameId(m);
+  if (id === null) return false;
+  const states = _store?.getState().sessionStates ?? {};
+  return Object.values(states).some((ss) => ss?.inputDeliveries?.[id]?.status === 'cancelled');
+}
+
+/**
+ * #9955: take the offline-buffered `input` frame for `clientMessageId` out of the buffer.
+ * True when one was removed: the daemon never saw that message, so cancelling it is
+ * purely local (no `cancel_queued` is needed and none of the daemon's snapshots speak
+ * for it).
+ */
+export function removeBufferedInput(clientMessageId: string): boolean {
+  const buf = messageQueue;
+  const before = buf.length;
+  const kept = buf.filter((m) => inputFrameId(m) !== clientMessageId);
+  if (kept.length === before) return false;
+  buf.length = 0;
+  buf.push(...kept);
+  return true;
 }
 
 export function clearMessageQueue(): void {

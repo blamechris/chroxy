@@ -132,6 +132,7 @@ import {
   clearDeltaBuffers,
   clearMessageQueue,
   enqueueMessage,
+  removeBufferedInput,
   updateActiveSession,
   updateSession,
   clearSavedCredentials,
@@ -215,6 +216,8 @@ import {
   // send-while-busy path + per-item cancel.
   enqueueOptimisticQueuedMessage,
   markQueuedCancelRequested,
+  removeQueuedMessage,
+  removeFollowUpBubble,
   // #7603: the one place the container-lost fields are cleared, shared with
   // the app so a dismiss means the same thing on both clients.
   clearContainerLostPatch,
@@ -4903,6 +4906,21 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   sendCancelQueued: (clientMessageId: string, sessionId?: string) => {
     const { socket, activeSessionId } = get();
     const sid = sessionId ?? activeSessionId;
+    // #9955: an input still in the offline buffer (a send made while disconnected, held back
+    // until `claude_ready`) never reached the daemon, so there is nothing to cancel there. Take
+    // it out of the buffer so it can never be sent, and settle the page locally: the delivery
+    // record is cancelled, the Queued entry and the bubble go (what a cancel the daemon
+    // answers does). No `cancel_queued` frame goes out, and no snapshot speaks for this entry.
+    if (removeBufferedInput(clientMessageId)) {
+      if (sid && get().sessionStates[sid]) {
+        updateSession(sid, (ss) => ({
+          inputDeliveries: cancelInputDelivery(ss.inputDeliveries, clientMessageId),
+          queuedMessages: removeQueuedMessage(ss.queuedMessages ?? [], clientMessageId),
+          messages: removeFollowUpBubble(ss.messages, clientMessageId),
+        }));
+      }
+      return 'sent';
+    }
     if (!(socket && socket.readyState === WebSocket.OPEN)) return false;
     const payload: Record<string, unknown> = { type: 'cancel_queued', clientMessageId };
     if (sid) payload.sessionId = sid;

@@ -18,13 +18,20 @@ jest.mock('../../utils/haptics', () => ({
   hapticSuccess: jest.fn(),
 }));
 
-import { useConnectionStore } from '../../store/connection';
+import { useConnectionStore, _testQueueInternals } from '../../store/connection';
 import { _testMessageHandler } from '../../store/message-handler';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import { createEmptySessionState } from '../../store/utils';
 import type { SessionState } from '../../store/types';
 
 const sent: string[] = [];
+function seedBusy(): void {
+  useConnectionStore.setState({
+    activeSessionId: 's1',
+    sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk' }],
+    sessionStates: { s1: { ...createEmptySessionState(), isIdle: false, streamingMessageId: 'r-hold' } as unknown as SessionState },
+  } as never);
+}
 
 beforeEach(() => {
   sent.length = 0;
@@ -77,3 +84,55 @@ describe('cancelling a queued follow-up that was never acknowledged (#9955)', ()
     expect(queued()).toEqual([['q2', 'pending']]);
   });
 });
+
+describe('cancelling a follow-up still in the offline buffer (#9955)', () => {
+  /** Offline send while busy, then the socket comes back without `claude_ready` (a busy session omits it). */
+  function offlineSendThenReconnect(text: string) {
+    const frames: Array<Record<string, unknown>> = []
+    const offline = { send: jest.fn(), readyState: 3 }
+    useConnectionStore.setState({ socket: offline } as never)
+    _testQueueInternals.clear()
+    useConnectionStore.getState().addUserMessage(text, undefined, { clientMessageId: 'off1', queued: true })
+    useConnectionStore.getState().sendInput(text, undefined, { clientMessageId: 'off1' })
+    const id = 'off1'
+    expect(_testQueueInternals.getQueue()).toHaveLength(1)
+    const live = { send: jest.fn((raw: string) => { frames.push(JSON.parse(raw)) }), readyState: 1 }
+    useConnectionStore.setState({ socket: live } as never)
+    return { id, frames }
+  }
+  const inputsFor = (frames: Array<Record<string, unknown>>, id: string) =>
+    frames.filter((f) => f.type === 'input' && f.clientMessageId === id)
+
+  it('removes the buffered input, the entry and the bubble, and a later claude_ready sends nothing for it', () => {
+    seedBusy()
+    const { id, frames } = offlineSendThenReconnect('typed offline')
+    useConnectionStore.getState().sendCancelQueued(id)
+    expect(_testQueueInternals.getQueue()).toHaveLength(0)
+    expect(frames.some((f) => f.type === 'cancel_queued')).toBe(false) // local: the daemon never saw it
+    expect(queued()).toEqual([])
+    expect(useConnectionStore.getState().sessionStates.s1!.messages.some((m: { id: string }) => m.id === id)).toBe(false)
+    expect(useConnectionStore.getState().sessionStates.s1!.inputDeliveries?.[id]?.status).toBe('cancelled')
+
+    snapshot([]) // the daemon holds nothing
+    _testMessageHandler.handle({ type: 'claude_ready', sessionId: 's1' } as never)
+    expect(inputsFor(frames, id)).toEqual([])
+    expect(queued()).toEqual([])
+  })
+
+  it('a drain skips a buffered input whose delivery is cancelled (defence in depth)', () => {
+    seedBusy()
+    const { id, frames } = offlineSendThenReconnect('typed offline')
+    useConnectionStore.setState(((st: any) => ({
+      sessionStates: { ...st.sessionStates, ['s1']: { ...st.sessionStates['s1']!, inputDeliveries: { ...st.sessionStates['s1']!.inputDeliveries, [id]: { ...st.sessionStates['s1']!.inputDeliveries![id]!, status: 'cancelled' } } } },
+    })) as never)
+    _testMessageHandler.handle({ type: 'claude_ready', sessionId: 's1' } as never)
+    expect(inputsFor(frames, id)).toEqual([])
+  })
+
+  it('still sends an uncancelled buffered input on claude_ready', () => {
+    seedBusy()
+    const { id, frames } = offlineSendThenReconnect('typed offline')
+    _testMessageHandler.handle({ type: 'claude_ready', sessionId: 's1' } as never)
+    expect(inputsFor(frames, id)).toHaveLength(1)
+  })
+})
