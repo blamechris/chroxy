@@ -95,6 +95,7 @@ export {
   AGENT_CONNECTION_VERSION,
   AgentConnectionSchema,
   agentConnectionOptionLabel,
+  agentConnectionTerms,
 } from './agent-connection.ts'
 export type {
   AgentConnection,

@@ -24,6 +24,7 @@ import {
   CODEX_SANDBOX_MODE_META,
   FOLDER_PATH_MAX_LENGTH,
   SESSION_NAME_MAX_LENGTH,
+  agentConnectionTerms,
   type CodexSandboxMode,
 } from '@chroxy/protocol';
 
@@ -186,6 +187,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
     (p) => provider && p.name === provider,
   )?.connections || [];
   const selectedConnection = selectedProviderConnections.find((c) => c.id === connectionId);
+  const selectedConnectionTerms = selectedConnection ? agentConnectionTerms(selectedConnection) : [];
   const selectedProviderDetail = connectionBillingText(selectedConnection)
     ?? providerChips.find((p) => p.id === provider)?.detail ?? '';
   const selectedConnectionUnavailable = (connectionId !== '' && !selectedConnection) || selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported';
@@ -458,9 +460,9 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                     );
                   })}
                 </View>
-                {selectedConnection ? (
+                {selectedConnectionTerms.length > 0 ? (
                   <Text style={styles.providerBillingHint} testID="agent-connection-route">
-                    {selectedConnection.authentication.requested} · {selectedConnection.entitlement.route} · {selectedConnection.runtime.id}
+                    {selectedConnectionTerms.join(' · ')}
                   </Text>
                 ) : null}
               </View>

@@ -78,16 +78,23 @@ export declare const AgentConnectionSchema: z.ZodObject<{
 }, z.core.$strict>;
 export type AgentConnection = z.infer<typeof AgentConnectionSchema>;
 export type AgentConnectionAuthRoute = AgentConnection['authentication']['requested'];
-/**
- * The text a client shows for one connection choice (#8611): the operator's
- * label followed by which login (`native`, `api`, ...) and how it is billed
- * (`subscription`, `api`, ...). A term that the label already says, or that an
- * earlier term here already said, is dropped — the label is operator-written,
- * so "Codex — ChatGPT subscription" must not become
- * "... · native · subscription", and `api · api` / `local · local` must
- * collapse. One implementation, shared by every client and the server test.
- */
-export declare function agentConnectionOptionLabel(connection: Pick<AgentConnection, 'label'> & {
+type AgentConnectionTermsInput = Pick<AgentConnection, 'label'> & {
     authentication: Pick<AgentConnection['authentication'], 'requested'>;
     entitlement: Pick<AgentConnection['entitlement'], 'route'>;
-}): string;
+};
+/**
+ * The login (`native`, `api`, ...) and billing (`subscription`, `api`, ...)
+ * terms a client should show beside a connection's label (#8611, #9658). A term
+ * the label already says, or that an earlier term here already said, is
+ * dropped — the label is operator-written, so "Codex — ChatGPT subscription"
+ * must not gain "subscription", and `api · api` / `local · local` collapse.
+ * Clients that print the label elsewhere (a chip) show just these terms.
+ */
+export declare function agentConnectionTerms(connection: AgentConnectionTermsInput): string[];
+/**
+ * The text a client shows for one connection choice (#8611): the operator's
+ * label followed by `agentConnectionTerms`. One implementation, shared by every
+ * client and the server test.
+ */
+export declare function agentConnectionOptionLabel(connection: AgentConnectionTermsInput): string;
+export {};
