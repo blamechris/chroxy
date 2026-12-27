@@ -116,4 +116,35 @@ describe('a superseded turn ending while the next turn checks its folder (#10069
     assert.equal(session._isBusy, true, 'C is now running')
     session.destroy()
   })
+
+  for (const how of ['refused', 'stopped']) {
+    it(`a claim ${how} before the older turn ends hands cleanup back to it, so its Stop flag does not leak`, async () => {
+      const { session, h } = setup()
+      await aliveAThenBVerifying(session, h)
+      session._intentionalStop = true // A's Stop raced A's result
+      if (how === 'refused') session._admitPreparedSend = () => false
+      else session._pendingDecision = null // what interrupt() does to a Stop during the verification
+      verifications[1](true)
+      await until(() => !session._isBusy)
+      h.endA()
+      await until(() => session._liveTurnIds.size === 0)
+      assert.equal(session._intentionalStop, false, "A's own cleanup cleared its Stop flag")
+      session.destroy()
+    })
+
+    it(`a claim ${how} after the older turn ended clears the stale Stop flag itself`, async () => {
+      const { session, h } = setup()
+      await aliveAThenBVerifying(session, h)
+      session._intentionalStop = true
+      h.endA()
+      await until(() => session._liveTurnIds.size === 0)
+      assert.equal(session._intentionalStop, true, 'premise: A left the flag to the pending turn')
+      if (how === 'refused') session._admitPreparedSend = () => false
+      else session._pendingDecision = null
+      verifications[1](true)
+      await until(() => !session._isBusy)
+      assert.equal(session._intentionalStop, false, 'no turn is left to own the flag, so it is cleared')
+      session.destroy()
+    })
+  }
 })

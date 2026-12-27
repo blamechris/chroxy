@@ -514,9 +514,12 @@ export class SdkSession extends BaseSession {
   /**
    * #10069: a newer turn has claimed the session (set busy) since turn `turnSeq`
    * started, even if it is still verifying its folder and has no token of its own yet.
+   * `_claimOwner` is the claim holding the session; a claim that never became a
+   * turn (refused, stopped, destroyed) hands it back, so the older turn is then
+   * not superseded and does its own cleanup.
    */
   _isTurnSuperseded(turnSeq) {
-    return this._turnSeq !== turnSeq || this._claimSeq !== turnSeq
+    return this._turnSeq !== turnSeq || this._claimOwner !== turnSeq
   }
 
   /**
@@ -1294,10 +1297,21 @@ export class SdkSession extends BaseSession {
     // an older turn whose loop ends inside that window already reads as superseded
     // (`_isTurnSuperseded`): it neither flushes a queued follow-up beside this turn
     // nor clears this turn's Stop flag. A turn refused or stopped during the window
-    // releases busy and flushes the queue itself (below), so the older turn's
-    // skipped flush strands nothing. `_turnSeq` stays where it was, so a live-turn
+    // releases busy, hands the claim back (`releaseClaim`) and flushes the queue
+    // itself (below), so nothing the older turn skipped is stranded. `_turnSeq` stays where it was, so a live-turn
     // check made by this turn's own admission (`stillWanted`) is not disturbed.
     const claimSeq = (this._claimSeq = (this._claimSeq || 0) + 1)
+    this._claimOwner = claimSeq
+    // A claim that ends before its turn starts hands the session back: to the turn
+    // that held it (so a still-running older loop does its own cleanup, including
+    // clearing its Stop flag), and, when no loop is left at all, clears a Stop flag
+    // nothing would otherwise clear before it leaked into the next turn's error path.
+    // Only while this claim still holds it: a later claim keeps its ownership.
+    const releaseClaim = () => {
+      if (this._claimOwner !== claimSeq) return
+      this._claimOwner = this._turnSeq
+      if (this._liveTurnIds.size === 0) this._clearIntentionalStop()
+    }
     // The project-settings decision for this turn, taken before any query state is
     // set up. A folder with no trust record is decided at once; a trusted one is
     // verified by a fresh scan in a worker thread (busy is already set, so a
@@ -1313,6 +1327,7 @@ export class SdkSession extends BaseSession {
       if (stopped && !this._destroying) {
         // Stopped before the query started: the turn does not run.
         this._isBusy = false
+        releaseClaim()
         this._permissions.clearUserStopInFlight()
         this.emit('stopped', { stopRequested: true }) // #9241
         // A send that arrived during the verification was queued: deliver it now, as the
@@ -1323,12 +1338,14 @@ export class SdkSession extends BaseSession {
     }
     if (this._destroying) {
       this._isBusy = false
+      releaseClaim()
       return
     }
     // #9242: the verification above is an await; re-ask admission before any turn state
     // or the query exists. Refused: no dispatch; follow-ups that queued meanwhile go on.
     if (!this._admitPreparedSend(sendOptions)) {
       this._isBusy = false
+      releaseClaim()
       this._permissions.clearUserStopInFlight()
       reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
       if (this._outgoingQueue.length) this.dequeueNextOutgoing()
