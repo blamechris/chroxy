@@ -148,7 +148,9 @@ function SessionPill({ session, isActive, health, notificationCount, pendingShel
           {SESSION_STARTING_TEXT}
         </Text>
       )}
-      {providerInfo && (
+      {/* #9689 — while starting, the pill's width goes to the name and "Starting…"; the
+          provider stays in the accessibility label and the badges return once it opens. */}
+      {providerInfo && !session.starting && (
         <View
           style={styles.providerBadge}
           accessibilityElementsHidden
@@ -159,7 +161,7 @@ function SessionPill({ session, isActive, health, notificationCount, pendingShel
           </Text>
         </View>
       )}
-      {session.worktree && (
+      {session.worktree && !session.starting && (
         <View style={styles.worktreeBadge} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
           <Text style={styles.worktreeBadgeText} accessibilityLabel="">W</Text>
         </View>
@@ -646,6 +648,7 @@ const styles = StyleSheet.create({
     opacity: 0.5,
   },
   startingText: {
+    marginLeft: 4,
     color: COLORS.textMuted,
     fontSize: 11,
     fontStyle: 'italic',

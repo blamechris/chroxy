@@ -13,7 +13,7 @@ import { useConnectionStore } from '../../store/connection';
 import { SessionPicker } from '../SessionPicker';
 
 const store = useConnectionStore as unknown as { setState: (p: Record<string, any>) => void };
-const sess = (sessionId: string, starting = false) => ({ sessionId, name: `Name ${sessionId}`, createdAt: 1, isBusy: false, model: null, cwd: '/tmp', ...(starting ? { starting: true } : {}) });
+const sess = (sessionId: string, starting = false) => ({ sessionId, name: `Name ${sessionId}`, createdAt: 1, isBusy: false, model: null, cwd: '/tmp', provider: 'claude-sdk', worktree: true, ...(starting ? { starting: true } : {}) });
 let tree: ReactTestRenderer;
 
 function mount(starting: boolean) {
@@ -39,9 +39,16 @@ describe('starting session pill (#9689)', () => {
     expect(tab('s2').props.accessibilityState.disabled).toBe(true);
     expect(textsIn('s1')).not.toContain(SESSION_STARTING_TEXT);
   });
-  it('shows nothing once it has started', () => {
+  it('gives the name the badges\' width while starting: no provider or worktree badge on the pill', () => {
+    mount(true);
+    expect(textsIn('s2')).toEqual([`Name s2`, SESSION_STARTING_TEXT]);
+    expect(tab('s2').props.accessibilityLabel).toMatch(/provider/);
+    expect(textsIn('s1')).toEqual(expect.arrayContaining(['Name s1', 'W']));
+  });
+  it('shows nothing once it has started, and the badges are back', () => {
     mount(false);
     expect(textsIn('s2')).not.toContain(SESSION_STARTING_TEXT);
+    expect(textsIn('s2')).toContain('W');
     expect(tab('s2').props.accessibilityHint ?? '').not.toContain(SESSION_STARTING_REASON);
   });
 });
