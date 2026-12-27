@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
 import WebSocket from 'ws'
 import yaml from 'js-yaml'
-import { AgentConnectionSchema, ServerPermissionRequestSchema } from '@chroxy/protocol'
+import { AgentConnectionSchema, ServerPermissionRequestSchema, ServerProviderListSchema } from '@chroxy/protocol'
 import { isMaestroControlPeer } from '../../app/.maestro/scripts/maestro-control-loopback.mjs'
 
 const root = resolve(import.meta.dirname, '../../..')
@@ -82,6 +82,8 @@ describe('Maestro mock list_providers (#10065)', () => {
   it('answers with a default ready set', { timeout: 20000 }, async t => {
     const { port } = await startMock(t)
     const list = await listProviders(t, port)
+    // The whole frame, auth descriptors included, as a client that validates would see it.
+    ServerProviderListSchema.parse(list)
     assert.equal(list.defaultProvider, null)
     assert.deepEqual(list.providers.map(p => p.name), ['claude-sdk', 'codex'])
     assert.ok(list.providers.every(p => p.auth.ready === true))
@@ -93,7 +95,9 @@ describe('Maestro mock list_providers (#10065)', () => {
     const armed = await post(base, 'arm')
     assert.equal(armed.status, 200)
     assert.deepEqual(await armed.json(), { ok: true })
-    const providers = byName(await listProviders(t, port))
+    const armedList = await listProviders(t, port)
+    ServerProviderListSchema.parse(armedList)
+    const providers = byName(armedList)
 
     assert.equal(providers['claude-sdk'].auth.ready, true)
     assert.equal(providers.codex.auth.ready, false)

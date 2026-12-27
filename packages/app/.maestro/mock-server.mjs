@@ -204,14 +204,20 @@ function providersBlockedActive() {
   return true
 }
 
+// A complete ProviderAuthSchema descriptor, as the real listProviders() emits:
+// every field is required whenever `auth` is present.
+function mockAuth(ready, { source = 'oauth', envVar = null, envVars = [], hint = '', detail = '' } = {}) {
+  return { ready, source, envVar, envVars, hint, detail }
+}
+
 // The provider_list frame list_providers is answered with.
 function providerListFrame() {
   if (!providersBlockedActive()) {
     return {
       type: 'provider_list',
       providers: [
-        { name: 'claude-sdk', capabilities: {}, auth: { ready: true, detail: 'Subscription' } },
-        { name: 'codex', capabilities: {}, auth: { ready: true } },
+        { name: 'claude-sdk', capabilities: {}, auth: mockAuth(true, { detail: 'Subscription' }) },
+        { name: 'codex', capabilities: {}, auth: mockAuth(true, { detail: 'Logged in' }) },
       ],
       defaultProvider: null,
     }
@@ -221,12 +227,12 @@ function providerListFrame() {
   return {
     type: 'provider_list',
     providers: [
-      { name: 'claude-sdk', capabilities: {}, auth: { ready: true, detail: 'Subscription' } },
-      { name: 'codex', capabilities: {}, auth: { ready: false, hint: 'Run codex login on the host.', detail: 'not logged in' } },
+      { name: 'claude-sdk', capabilities: {}, auth: mockAuth(true, { detail: 'Subscription' }) },
+      { name: 'codex', capabilities: {}, auth: mockAuth(false, { source: 'none', hint: 'Run codex login on the host.', detail: 'not logged in' }) },
       {
         name: 'claude-byok',
         capabilities: {},
-        auth: { ready: true },
+        auth: mockAuth(true, { source: 'env', envVar: 'ANTHROPIC_API_KEY', envVars: ['ANTHROPIC_API_KEY'], detail: 'ANTHROPIC_API_KEY' }),
         connections: [
           byok('blk-a', 'Work account', 'api', 'api', 'blocked', 'ANTHROPIC_API_KEY is not set on the host.'),
           byok('blk-b', 'Backup API key', 'api', 'api', 'blocked', 'Key was revoked.'),
@@ -1343,6 +1349,27 @@ wss.on('connection', (ws) => {
           break
         }
 
+        // #10065: trigger phrase 'show-permission-request' raises a real
+        // tool-permission prompt (`permission_request`), not an AskUserQuestion
+        // card. Wire shape: ServerPermissionRequestSchema in
+        // packages/protocol/src/schemas/server/stream.ts; the app answers with
+        // `permission_response { requestId, decision }`, logged below. A counter
+        // keeps repeated triggers on distinct requestIds.
+        if (text.trim() === 'show-permission-request') {
+          showPermissionRequestCounter += 1
+          secureSend(ws, {
+            type: 'permission_request',
+            sessionId: 'mock-sess-1',
+            requestId: `perm-mock-${showPermissionRequestCounter}`,
+            tool: 'Bash',
+            description: 'Run the staging deploy check',
+            input: { command: 'npm run deploy:check' },
+            remainingMs: 300_000,
+            floored: false,
+          })
+          break
+        }
+
         // #4697: trigger phrase 'show-ask-user-question' emits a
         // single-question AskUserQuestion `user_question` wire event so
         // the Maestro ask-user-question{,-deny} flows can exercise the
@@ -1374,27 +1401,6 @@ wss.on('connection', (ws) => {
         // the model and are usually capitalized; the lowercase here is
         // a deliberate fixture choice so the testID format matches the
         // canonical selectors exactly.)
-        // #10065: trigger phrase 'show-permission-request' raises a real
-        // tool-permission prompt (`permission_request`), not an AskUserQuestion
-        // card. Wire shape: ServerPermissionRequestSchema in
-        // packages/protocol/src/schemas/server/stream.ts; the app answers with
-        // `permission_response { requestId, decision }`, logged below. A counter
-        // keeps repeated triggers on distinct requestIds.
-        if (text.trim() === 'show-permission-request') {
-          showPermissionRequestCounter += 1
-          secureSend(ws, {
-            type: 'permission_request',
-            sessionId: 'mock-sess-1',
-            requestId: `perm-mock-${showPermissionRequestCounter}`,
-            tool: 'Bash',
-            description: 'Run the staging deploy check',
-            input: { command: 'npm run deploy:check' },
-            remainingMs: 300_000,
-            floored: false,
-          })
-          break
-        }
-
         if (text.trim() === 'show-ask-user-question') {
           showAskUserQuestionCounter += 1
           const toolUseId = `tu-askuserquestion-mock-${showAskUserQuestionCounter}`
