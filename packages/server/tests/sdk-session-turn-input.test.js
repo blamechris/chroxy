@@ -980,7 +980,7 @@ describe('SdkSession turn input (#8300)', () => {
   })
 
   describe('a turn superseded during its stops', () => {
-    it('reports its own loss and spend but leaves the newer turn\'s busy state alone', async () => {
+    it('stops its own work and reports its spend but leaves the newer turn\'s busy state and clients alone', async () => {
       SdkSession.ORPHAN_NOTICE_CONFIRM_MS = 30
       state.stopDelayMs = 80
       const events = capture(session)
@@ -1013,7 +1013,10 @@ describe('SdkSession turn input (#8300)', () => {
       assert.equal(bBusyAfterA, true, 'A\'s finish did not clear B\'s busy state')
       assert.equal(state.closeCalls, 1, 'A closed its own query')
       assert.equal(bState.closeCalls, undefined, 'and never B\'s')
-      assert.ok(events.some((e) => e.name === 'error' && e.code === 'background_task_ended_with_turn'))
+      assert.deepEqual(state.stopCalls.map((c) => c.taskId), ['t-x'], 'A stopped its own task')
+      // #10082: A's loss report would surface in B's turn (and count as B's output), so it is logged, not emitted.
+      assert.ok(!events.some((e) => e.name === 'error' && e.code === 'background_task_ended_with_turn'))
+      assert.ok(events.some((e) => e.name === 'late_turn_cost'), "A's spend is still reported")
     })
 
     it('leaves the successor\'s task roster and in-flight tools alone, and stays superseded after the successor ends', async () => {
