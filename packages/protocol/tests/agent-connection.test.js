@@ -59,3 +59,29 @@ describe('AgentConnection wire contract (#7821)', () => {
     assert.equal(AgentConnectionSchema.safeParse({ ...CONNECTION, label: 'x'.repeat(201) }).success, false)
   })
 })
+
+describe('agentConnectionTerms (#9658)', () => {
+  const conn = (label, requested, route) => ({
+    label,
+    authentication: { requested },
+    entitlement: { route },
+  })
+
+  it('drops a billing term the label already says', async () => {
+    const { agentConnectionTerms } = await import('../src/agent-connection.ts')
+    assert.deepEqual(agentConnectionTerms(conn('Codex — ChatGPT subscription', 'native', 'subscription')), ['native'])
+  })
+
+  it('collapses a login and billing term that are the same word', async () => {
+    const { agentConnectionTerms } = await import('../src/agent-connection.ts')
+    assert.deepEqual(agentConnectionTerms(conn('Plain', 'api', 'api')), ['api'])
+    assert.deepEqual(agentConnectionTerms(conn('Plain', 'local', 'local')), ['local'])
+  })
+
+  it('returns no terms when the label says them all, and keeps the option label consistent', async () => {
+    const { agentConnectionTerms, agentConnectionOptionLabel } = await import('../src/agent-connection.ts')
+    const c = conn('Native subscription', 'native', 'subscription')
+    assert.deepEqual(agentConnectionTerms(c), [])
+    assert.equal(agentConnectionOptionLabel(c), 'Native subscription')
+  })
+})
