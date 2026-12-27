@@ -103,10 +103,13 @@ test('late old SDK oversized helper error cannot veto a successor declaration or
     await a
     assert.equal(writes.mock.calls.at(-1)?.arguments[1]?.durable, true)
     assert.equal(h.saved().cumulativeUsage.costApproximate, true)
-    const error = h.errors.find((entry) => entry.message?.includes('Tool input too large'))
-    assert.ok(error, 'the late old query must actually reach the helper error')
-    assert.equal(error.declarationTurnId, originA)
-    assert.notEqual(error.declarationTurnId, originB)
+    // #10082: A was superseded by B, so its late assistant message is dropped with
+    // the rest of its query's traffic and its helper error never reaches the session.
+    assert.equal(h.errors.find((entry) => entry.message?.includes('Tool input too large')), undefined,
+      "a superseded turn's late helper error is not surfaced")
+    // The manager's own guard still holds for an old turn's error that does arrive.
+    h.session.emit('error', { message: 'Tool input too large (>256KB) for Read — tool use was skipped', declarationTurnId: originA })
+    assert.notEqual(originA, originB)
     assert.equal(h.entry().declaredStatus.decision, 'Keep')
     assert.equal(h.entry()._pendingDeclaredStatus.decision, 'B choice')
     assert.equal(h.session._isBusy, true)

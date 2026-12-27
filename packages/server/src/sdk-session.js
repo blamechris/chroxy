@@ -125,6 +125,11 @@ const DEFAULT_MAX_TOOL_INPUT_LENGTH = 262144
 // Symbol-keyed so it cannot collide with consumer code or test stubs.
 const SIDECAR_LISTENERS_ATTACHED = Symbol('sdk-session.sidecarListenersAttached')
 
+// #10082: the system messages a superseded turn's loop still handles (see
+// `supersededPassesThrough`); every other message of its query but the result is
+// dropped, as a stall-ended turn's is.
+const SUPERSEDED_TURN_SYSTEM_SUBTYPES = new Set(['init', 'task_started', 'task_notification', 'task_updated'])
+
 // Cumulative byte threshold for escalating stdin_dropped to error (#3506).
 // Defaults to 10 MiB — equivalent to ten full pre-dial-cap chunks.  Once the
 // running total of dropped bytes meets or exceeds this, a single error log
@@ -1427,8 +1432,20 @@ export class SdkSession extends BaseSession {
     // `sdk_billing_identity` (cost classification needs it), `models_updated`
     // (a global model-cache correction, not turn traffic), and the stall
     // handler's own emits (it is what ends the turn).
+    // #10082: the same holds for a turn a newer one has superseded (its hard
+    // timeout already ended it for the client, and the session's live events are
+    // the newer turn's): an `error` from its background-work cleanup would surface
+    // in that turn and count as its output (`_turnOutputSeen`). Decided at each
+    // emit, never cached, because a claim that never became a turn hands the
+    // session back (`releaseClaim`). Read directly: `supersededByNewerTurn` is
+    // declared further down.
     const emitGuarded = (event, payload) => {
-      if (stalled() && event !== 'late_turn_cost') return false
+      if (event === 'late_turn_cost') return this.emit(event, payload)
+      if (stalled()) return false
+      if (this._isTurnSuperseded(turnSeq)) {
+        if (event === 'error') (this._log || log).warn(`Superseded turn's ${payload?.code || 'error'} not surfaced: ${payload?.message}`)
+        return false
+      }
       return this.emit(event, payload)
     }
     const emitTurnEvent = (event, payload) => emitGuarded(event, { ...payload, declarationTurnId: messageId })
@@ -1567,21 +1584,30 @@ export class SdkSession extends BaseSession {
         // #10059: a stall-ended turn is over; a prompt from its lingering query is refused, not raised.
         this._stallEndedTurns.has(messageId)
           ? Promise.resolve({ behavior: 'deny', message: 'The turn ended (stream stalled).' })
-          : this._handlePermission(toolName, input, signal, suggestions, toolUseID)
+          // #10082: so is a turn a newer one superseded; its prompt would be raised in that turn.
+          : this._isTurnSuperseded(turnSeq)
+            ? Promise.resolve({ behavior: 'deny', message: 'The turn ended (a newer turn started).' })
+            : this._handlePermission(toolName, input, signal, suggestions, toolUseID)
     } else {
       options.hooks = {
         PreToolUse: [{
           // #10059: a stall-ended turn is over; a lingering query's tool call is refused, not raised.
-          hooks: [(input, toolUseId, { signal }) => this._stallEndedTurns.has(messageId)
-            ? Promise.resolve({
-              continue: true,
-              hookSpecificOutput: {
-                hookEventName: 'PreToolUse',
-                permissionDecision: 'deny',
-                permissionDecisionReason: 'The turn ended (stream stalled).',
-              },
-            })
-            : this._handleAutoPreToolUse(input, signal, toolUseId)],
+          // #10082: so is a turn a newer one superseded; its prompt would be raised in that turn.
+          hooks: [(input, toolUseId, { signal }) => {
+            const ended = this._stallEndedTurns.has(messageId)
+              ? 'The turn ended (stream stalled).'
+              : this._isTurnSuperseded(turnSeq) ? 'The turn ended (a newer turn started).' : null
+            return ended
+              ? Promise.resolve({
+                continue: true,
+                hookSpecificOutput: {
+                  hookEventName: 'PreToolUse',
+                  permissionDecision: 'deny',
+                  permissionDecisionReason: ended,
+                },
+              })
+              : this._handleAutoPreToolUse(input, signal, toolUseId)
+          }],
           // PermissionManager's default human-decision timeout is 300s. Give
           // its hook callback a small completion margin so the manager owns the
           // timeout result instead of the SDK aborting it first.
@@ -2222,6 +2248,24 @@ export class SdkSession extends BaseSession {
         if (stopWork.length) closeTurnQuery()
       }
 
+      // #10082: a superseded turn's messages that still run through the switch
+      // below, whose branches leave the newer turn's state alone for it: its
+      // `init` (its own query identity and billing), its `task_started` (rostered
+      // so its own end stops the task, but no agent node or cancel mapping), and
+      // the notifications that close its own tasks and shells (keyed by its own
+      // task ids; its agents were completed by its hard timeout, so finalizing
+      // one again is a no-op).
+      const supersededPassesThrough = (msg) => msg?.type === 'system' && SUPERSEDED_TURN_SYSTEM_SUBTYPES.has(msg.subtype)
+      // #10082: what a superseded turn still records from a message it otherwise
+      // drops. Only turn-local state and work its own end must stop: a background
+      // shell its tool_result announced (the process that could stop it is this
+      // turn's) and the held-notice evidence (`promptActivitySeen`).
+      const supersededTurnBookkeeping = (msg) => {
+        if (msg?.type !== 'stream_event' && msg?.type !== 'assistant' && msg?.type !== 'user') return
+        promptActivitySeen = true
+        confirmHeldNotice('output followed it') // emits nothing for a superseded turn
+        if (msg.type === 'user') this._recordBackgroundShellsFromToolResults(msg.message?.content, turnShellIds)
+      }
       for await (const msg of this._query) {
         if (this._destroying) break
         // #8300: a finished turn expects nothing more; a message after the
@@ -2248,6 +2292,19 @@ export class SdkSession extends BaseSession {
         // passes, to report its spend in `finishTurn`.
         if (this._stallEndedTurns.has(messageId) && msg?.type !== 'result') continue
         receivedAnyMessage = true // #8030: gates the spawn-failure backstop below
+        // #10082: a turn a newer one superseded is over for the client too (its
+        // hard timeout ended it), and the session's live events and shared state
+        // (in-flight tools, plan state, fork boundary, agents, the task-id map)
+        // are the newer turn's. Its query's remaining traffic is dropped like a
+        // stall-ended turn's, except what this turn's own end and accounting
+        // need: the provider result (spend, `finishTurn`), the system messages in
+        // `supersededPassesThrough` (its own query identity, billing and task
+        // roster), and `supersededTurnBookkeeping`. Decided per message, never
+        // cached: a claim that never became a turn hands the session back.
+        if (msg?.type !== 'result' && supersededByNewerTurn() && !supersededPassesThrough(msg)) {
+          supersededTurnBookkeeping(msg)
+          continue
+        }
         // A superseded turn's traffic must not re-arm the session's
         // inactivity timers against the successor.
         if (!supersededByNewerTurn() && !stalled()) resetResultTimeout() // Any SDK event = activity, reset inactivity timer
@@ -2308,7 +2365,10 @@ export class SdkSession extends BaseSession {
               // Capture the mapping so cancelActivity() can translate an
               // activity id back to a stoppable task. No client-facing emit —
               // the agent node already exists via agent_spawned.
-              this._captureTaskId(msg.tool_use_id, msg.task_id)
+              // #10082: a superseded turn's task gets no mapping: the map is the
+              // newer turn's, and a cancel would reach that turn's query.
+              const supersededNow = supersededByNewerTurn()
+              if (!supersededNow) this._captureTaskId(msg.tool_use_id, msg.task_id)
               // #8300: remember the task until its `task_notification`. Only a
               // task the CLI itself flags `is_backgrounded` counts as live work
               // at the prompt's result: a foreground Bash is ALSO reported as a
@@ -2337,7 +2397,8 @@ export class SdkSession extends BaseSession {
               // `task_type` distinguishes a subagent (`local_agent`) from a
               // backgrounded Bash (`local_bash`), which is #4307's surface and
               // must not be tracked as an agent.
-              if (msg.task_type === 'local_agent') {
+              // #10082: nor an agent node, which would be spawned into the newer turn.
+              if (msg.task_type === 'local_agent' && !supersededNow) {
                 this._trackAgent({
                   toolUseId: msg.tool_use_id,
                   description: typeof msg.description === 'string' && msg.description
