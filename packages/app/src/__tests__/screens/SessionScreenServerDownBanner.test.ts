@@ -46,4 +46,8 @@ describe('SessionScreen server_down banner (#5725)', () => {
     expect(SessionScreenSrc).toMatch(/onPress=\{retryConnection\}/);
     expect(SessionScreenSrc).toMatch(/<Text style=\{styles\.reconnectDisconnectText\}>Reconnect<\/Text>/);
   });
+
+  it('pads the banner row horizontally like the other banners (#10056)', () => {
+    expect(SessionScreenSrc).toMatch(/reconnectingRow: \{[^}]*paddingHorizontal: 12/);
+  });
 });
