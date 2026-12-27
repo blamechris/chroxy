@@ -144,8 +144,10 @@ export class ConnectionRefusedError extends Error {
 
 /** A bounded wait (connect / request / handshake) elapsed with no reply. */
 export class TimeoutError extends Error {
-  constructor(what, ms) {
-    super(`timed out after ${ms}ms waiting for: ${what}`)
+  constructor(what, ms, { connectBudgetMs } = {}) {
+    super(ms <= 0 && connectBudgetMs !== undefined
+      ? `connect budget (connectTimeoutMs=${connectBudgetMs}ms) was used up before the wait began for: ${what}`
+      : `timed out after ${ms}ms waiting for: ${what}`)
     this.name = 'TimeoutError'
     this.code = 'TIMEOUT'
   }
@@ -1437,6 +1439,9 @@ export class AgentControlClient extends EventEmitter {
   }
 
   _waitForOpen(ws, timeoutMs) {
+    if (timeoutMs <= 0) {
+      return Promise.reject(new TimeoutError('WebSocket open', timeoutMs, { connectBudgetMs: this._connectTimeoutMs }))
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         cleanup()
@@ -1463,6 +1468,9 @@ export class AgentControlClient extends EventEmitter {
    *   value becomes the resolved value; a thrown error rejects.
    */
   _waitForOneOf(types, timeoutMs, opts = {}) {
+    if (timeoutMs <= 0) {
+      return Promise.reject(new TimeoutError(types.join('|'), timeoutMs, { connectBudgetMs: this._connectTimeoutMs }))
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         cleanup()
