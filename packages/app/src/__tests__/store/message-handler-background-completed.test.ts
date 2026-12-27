@@ -346,3 +346,56 @@ describe('background completion notification wording follows the outcome (#10061
     expect(messages()).toEqual(['Response cut off']);
   });
 });
+
+describe('a Stop after output: the notice comes from the synthesized result, never from session_stopped (#10076)', () => {
+  const stopped = (sessionId: string, extra = {}) => ({ type: 'session_stopped', sessionId, ...extra });
+  // What BaseSession synthesizes for a user Stop that ended the turn after output.
+  const stopResult = { interrupted: true, endedByStop: true };
+
+  it('the synthesized result, then session_stopped, then a busy snapshot: exactly one "Task stopped"', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    end(send, BG, stopResult);
+    send(stopped(BG));
+    send({ type: 'session_list', sessions: [{ sessionId: BG, name: 'Background', isBusy: true }] });
+    send(stopped(BG));
+    expect(messages()).toEqual(['Task stopped']);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('session_stopped alone raises nothing and does not consume the mark', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    send(stopped(BG));
+    send(stopped(BG, { endedByStop: true }));
+    expect(dispatched()).toBe(0);
+    end(send, BG);
+    expect(messages()).toEqual(['Task completed']);
+  });
+
+  it('a stopped_before_output result then session_stopped: none', () => {
+    const { send, dispatched } = boot();
+    turn(send, BG);
+    end(send, BG, { turnOutcome: 'stopped_before_output' });
+    send(stopped(BG));
+    expect(dispatched()).toBe(0);
+  });
+
+  it('a replayed session_stopped raises none', () => {
+    const { send, dispatched } = boot();
+    replay(send, BG, () => {
+      send(stopped(BG, { replayed: true }));
+      send(stopped(BG, { historySeq: 2 }));
+    });
+    expect(dispatched()).toBe(0);
+  });
+
+  it('the active session and a session with no live turn raise none', () => {
+    const { send, dispatched } = boot();
+    turn(send, ACTIVE);
+    end(send, ACTIVE, stopResult);
+    send(stopped(ACTIVE));
+    send(stopped(BG));
+    expect(dispatched()).toBe(0);
+  });
+});

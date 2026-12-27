@@ -736,6 +736,7 @@ export class BaseSession extends EventEmitter {
     this._turnOutputSeen = false
     this._stopMarkerMinted = false
     this._stopMarkerEmitted = false
+    this._turnResultEmitted = false // #10076: any terminal `result` went out this turn
     // #4307/#5177/#5247/#5265: pending background-shell tracking + the reaping
     // sweep live in BackgroundShellTracker (#5376). BaseSession composes one and
     // delegates the public surface (trackBackgroundShell / clearBackgroundShell /
@@ -1168,6 +1169,7 @@ export class BaseSession extends EventEmitter {
       this._turnOutputSeen = false
       this._stopMarkerMinted = false
       this._stopMarkerEmitted = false
+      this._turnResultEmitted = false
     }
     this.emit('turn_state', { active: next })
   }
@@ -2188,6 +2190,17 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
+   * #10061 / #10076: did the user's Stop end this turn? The provider confirms the
+   * interrupt is why it ended (`stopRequested` on its event) AND the user asked for
+   * it (`_stopMarkerArmed`, set only by `markStopRequested()` from the `interrupt`
+   * message and reset by a new turn): a scheduler / orchestration interrupt or a
+   * connection error is neither. Shared by the `result` and `stopped` paths.
+   */
+  _stopEndedByUser(payload) {
+    return !!payload && typeof payload === 'object' && payload.stopRequested === true && this._stopMarkerArmed
+  }
+
+  /**
    * #9241: a provider's own evidence that the model began answering, for output that
    * does not reach `emit` as a classified event (claude-tui's structured events lag
    * its screen, see ClaudeTuiSession's hook drain).
@@ -2928,6 +2941,15 @@ export class BaseSession extends EventEmitter {
         args[0] = rest // internal: never on the wire
       }
       if (explicit && this._shouldMintStopBeforeReply()) this._emitStopBeforeReplyResult()
+      else if (this._stopEndedByUser(stoppedPayload) && !this._turnResultEmitted && !this._destroying) {
+        // #10076: the user's Stop ended the turn AFTER output and the provider sent no
+        // `result` for it (an SDK AbortError, an ACP `cancelled`, a jsonl child exit):
+        // answer it with one, so a background phone raises its "Task stopped" notice
+        // from the result like any other turn end. Only when the provider confirmed
+        // (`stopRequested`) and the user asked (`_stopMarkerArmed`); a scheduler /
+        // watchdog interrupt, or a provider that ended the turn some other way, gets none.
+        this._emitStopAfterOutputResult()
+      }
       this._stoppedSinceStopRequest = true
     }
     let ackStop = false
@@ -2976,7 +2998,7 @@ export class BaseSession extends EventEmitter {
         // BYOK upstream error that raced the abort also arrives as `stopped`).
         if (payload.stopRequested === true && this._shouldMintStopBeforeReply()) {
           payload = { ...payload, turnOutcome: 'stopped_before_output' }
-        } else if (payload.stopRequested === true && this._stopMarkerArmed) {
+        } else if (this._stopEndedByUser(payload)) {
           // #10061: no chip, but clients still word a background notice from it.
           // Only when the provider confirms (`stopRequested`) that the interrupt
           // ended the turn AND the user asked for it (`markStopRequested`, the
@@ -2992,7 +3014,7 @@ export class BaseSession extends EventEmitter {
         // same shape and do not).
         payload = { ...payload, turnOutcome: 'stopped_before_output' }
       } else if (payload && typeof payload === 'object' && payload.stopRequested === true
-        && payload.turnOutcome === undefined && this._stopMarkerArmed) {
+        && payload.turnOutcome === undefined && this._stopEndedByUser(payload)) {
         // #10061: the same synthetic Stop result after output was seen. No outcome
         // (no chip), but the wire says the Stop ended it, so a client does not word
         // it like a stall (which has the same shape without `stopRequested`). Not
@@ -3012,6 +3034,7 @@ export class BaseSession extends EventEmitter {
       // #9241: the turn's terminal `result` settles the marker, minted or not, so a
       // `stopped` that follows it never mints a second one.
       if (this._stopMarkerArmed) this._stopMarkerMinted = true
+      this._turnResultEmitted = true
       // #7326: a marked outcome (anything but `completed`) becomes a chip in the
       // transcript, and the chip needs an identity that the live `result` frame
       // and the history entry replayed later AGREE on -- a `result` has no id, and
@@ -3043,6 +3066,21 @@ export class BaseSession extends EventEmitter {
     this.emit('result', {
       cost: null, duration: null, usage: null, sessionId: this._sessionId,
       turnOutcome: 'stopped_before_output', interrupted: true,
+    })
+  }
+
+  /**
+   * #10076: the result for a user Stop that ended the turn after output with no
+   * `result` of its own. `stopRequested` takes the `endedByStop` branch of the
+   * result path above (no chip, `interrupted`, like claude-cli's synthetic Stop
+   * result). Sets `_stopMarkerEmitted` so jsonl's close handler does not follow it
+   * with a fallback result of its own.
+   */
+  _emitStopAfterOutputResult() {
+    this._stopMarkerEmitted = true
+    this.emit('result', {
+      cost: null, duration: null, usage: null, sessionId: this._sessionId,
+      interrupted: true, stopRequested: true,
     })
   }
 
