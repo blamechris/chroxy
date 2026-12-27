@@ -11,10 +11,13 @@ import {
   Animated,
   LayoutChangeEvent,
 } from 'react-native';
+import { useShallow } from 'zustand/react/shallow';
 import { useConnectionStore } from '../store/connection';
-import type { SessionInfo, SessionHealth } from '../store/connection';
-// #5759 — shared with the dashboard so the "live permission prompt" rule can't
-// drift between clients (it operates on the shared ChatMessage).
+import type { ConnectionState, SessionInfo, SessionHealth } from '../store/connection';
+// #5759 — the "live permission prompt" rule is store-core's, shared with the
+// dashboard so it can't drift between clients. The app's wrapper remembers each
+// count per messages array, so only a session whose messages changed is scanned
+// again (#9925, #9947).
 import { countLivePermissionPrompts } from '../utils/pendingPermissions';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
@@ -174,10 +177,66 @@ export const USER_SCROLL_QUIET_MS = 1500;
 /** #9926 — momentum this soon after a drag ends is the user's fling. */
 const FLING_START_MS = 250;
 
+/** #9925 — what one tab shows from its session's live state. */
+interface PillLiveState {
+  health: SessionHealth;
+  pendingShellCount: number;
+  isIdle: boolean;
+  pendingPermissionCount: number;
+}
+
+const PILL_FIELDS = 5;
+
+/**
+ * #9925 — per session `[id, health, pendingShellCount, isIdle, pendingPermissionCount]`,
+ * flattened to primitives so the strip's shallow compare ignores everything
+ * else in `sessionStates`. Every replayed or streamed entry of ANY session
+ * replaces `sessionStates`; subscribed to the whole map, the strip re-rendered
+ * after every slice of a connect burst. Now it re-renders only when something
+ * a tab shows changes.
+ */
+export function selectPillLiveStates(s: ConnectionState): Array<string | number | boolean | undefined> {
+  const now = Date.now();
+  const out: Array<string | number | boolean | undefined> = [];
+  for (const id in s.sessionStates) {
+    const ss = s.sessionStates[id]!;
+    out.push(
+      id,
+      ss.health || 'healthy',
+      ss.pendingBackgroundShells?.length ?? 0,
+      ss.isIdle,
+      ss.messages && ss.messages.length > 0 ? countLivePermissionPrompts(ss.messages, now) : 0,
+    );
+  }
+  return out;
+}
+
+/**
+ * The `{ isIdle }` `isSessionBusy` reads: undefined when the session has no
+ * live state yet, so the tab falls back to the session list's `isBusy`.
+ */
+function liveTurnState(p: PillLiveState | undefined): { isIdle: boolean } | undefined {
+  return p ? { isIdle: p.isIdle } : undefined;
+}
+
+function toPillLiveStates(flat: ReadonlyArray<string | number | boolean | undefined>): Map<string, PillLiveState> {
+  const out = new Map<string, PillLiveState>();
+  for (let i = 0; i + PILL_FIELDS - 1 < flat.length; i += PILL_FIELDS) {
+    out.set(flat[i] as string, {
+      health: flat[i + 1] as SessionHealth,
+      pendingShellCount: flat[i + 2] as number,
+      isIdle: flat[i + 3] as boolean,
+      pendingPermissionCount: flat[i + 4] as number,
+    });
+  }
+  return out;
+}
+
 export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   const sessions = useConnectionStore((s) => s.sessions);
   const activeSessionId = useConnectionStore((s) => s.activeSessionId);
-  const sessionStates = useConnectionStore((s) => s.sessionStates);
+  const pillLiveFlat = useConnectionStore(useShallow(selectPillLiveStates));
+  const pillLive = useMemo(() => toPillLiveStates(pillLiveFlat), [pillLiveFlat]);
   const switchSession = useConnectionStore((s) => s.switchSession);
   const destroySession = useConnectionStore((s) => s.destroySession);
   const renameSession = useConnectionStore((s) => s.renameSession);
@@ -265,7 +324,7 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
 
   const handleLongPress = (session: SessionInfo) => {
     hapticMedium();
-    const health = sessionStates[session.sessionId]?.health || 'healthy';
+    const health = pillLive.get(session.sessionId)?.health || 'healthy';
     const isCrashed = health === 'crashed';
 
     if (isCrashed) {
@@ -389,22 +448,18 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   }, [sessionNotifications]);
 
   // #5750 — per-session live permission-prompt counts, for the "needs your
-  // permission" tab dot. Recomputes when any session's messages change (which
-  // is also when a prompt is answered or its expiry handler fires, clearing
-  // the dot). `Date.now()` is read at compute time; an unanswered prompt that
-  // simply times out clears on the next message change via the `expiresAt >
-  // now` check — matching the dashboard's behavior.
+  // permission" tab dot. Taken in `selectPillLiveStates` whenever the store
+  // changes (which is also when a prompt is answered or its expiry handler
+  // fires, clearing the dot). `Date.now()` is read at selection time; an
+  // unanswered prompt that simply times out clears on the next store change
+  // via the `expiresAt > now` check — matching the dashboard's behavior.
   const pendingPermissionCounts = useMemo(() => {
-    const now = Date.now();
     const counts = new Map<string, number>();
-    for (const id in sessionStates) {
-      const messages = sessionStates[id]?.messages;
-      if (!messages || messages.length === 0) continue;
-      const c = countLivePermissionPrompts(messages, now);
-      if (c > 0) counts.set(id, c);
-    }
+    pillLive.forEach((p, id) => {
+      if (p.pendingPermissionCount > 0) counts.set(id, p.pendingPermissionCount);
+    });
     return counts;
-  }, [sessionStates]);
+  }, [pillLive]);
 
   return (
     <View style={styles.container}>
@@ -429,15 +484,15 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
             key={session.sessionId}
             session={session}
             isActive={session.sessionId === activeSessionId}
-            health={sessionStates[session.sessionId]?.health || 'healthy'}
+            health={pillLive.get(session.sessionId)?.health || 'healthy'}
             notificationCount={notificationCounts.get(session.sessionId) || 0}
-            // #4422 — project the per-session pendingBackgroundShells count
-            // from sessionStates. `?? 0` covers both pre-#4307 servers (field
-            // is undefined) and sessions whose state slot hasn't been seeded
-            // yet (no entry in sessionStates).
-            pendingShellCount={sessionStates[session.sessionId]?.pendingBackgroundShells?.length ?? 0}
+            // #4422 — the per-session pendingBackgroundShells?.length, projected
+            // from sessionStates in `selectPillLiveStates`. `?? 0` covers
+            // sessions whose state slot hasn't been seeded yet (no entry in
+            // sessionStates); pre-#4307 servers (field undefined) give 0 there.
+            pendingShellCount={pillLive.get(session.sessionId)?.pendingShellCount ?? 0}
             // #8261 — live turn state, not the session_list snapshot.
-            isBusy={isSessionBusy(session, sessionStates[session.sessionId])}
+            isBusy={isSessionBusy(session, liveTurnState(pillLive.get(session.sessionId)))}
             pendingPermissionCount={pendingPermissionCounts.get(session.sessionId) || 0}
             onPress={() => switchSession(session.sessionId)}
             onLongPress={() => handleLongPress(session)}

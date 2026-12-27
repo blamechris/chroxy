@@ -28,6 +28,15 @@ export interface BurstOptions {
   deltaFor?: number[];
   /** Id prefix, so two bursts in one test do not collide. */
   prefix?: string;
+  /**
+   * Put a `permission_request` before each replayed `permission_outcome`
+   * (default true, the shape the earlier #9925 suites were written against).
+   * The daemon never replays one (`permission_request` is transient and never
+   * enters the history ring, see ws-history.js), so pass false for the shape a
+   * real replay has: each replayed request a client sees pushes a background
+   * "permission" notification.
+   */
+  historicalPermissionRequests?: boolean;
 }
 
 export const sessionId = (i: number, prefix = 'sess'): string => `${prefix}-${i}`;
@@ -60,7 +69,9 @@ export function sessionEntries(sid: string, n: number, opts: BurstOptions): Fram
       push({ type: 'tool_start', messageId: toolUseId, toolUseId, tool: 'Bash', input: { command: `echo step ${toolCount}` } });
       if (turn % 7 === 0 && t === 0) {
         const requestId = `${sid}-perm-${turn}`;
-        push({ type: 'permission_request', requestId, tool: 'Bash', description: `Run step ${toolCount}`, input: { command: `echo step ${toolCount}` } });
+        if (opts.historicalPermissionRequests !== false) {
+          push({ type: 'permission_request', requestId, tool: 'Bash', description: `Run step ${toolCount}`, input: { command: `echo step ${toolCount}` } });
+        }
         push({ type: 'permission_outcome', requestId, outcome: 'allowed', tool: 'Bash' });
       }
       const large = largeEvery > 0 && toolCount % largeEvery === 0;
