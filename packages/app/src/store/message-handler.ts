@@ -243,6 +243,7 @@ import type {
 } from './types';
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
+import { setCachedStateOwner } from './cached-state-owner';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
@@ -2229,6 +2230,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!ctx.isReconnect) hapticSuccess();
       // Track this URL as successfully connected
       lastConnectedUrl = ctx.url;
+      // #9938 — everything cached from here on belongs to this daemon.
+      setCachedStateOwner(ctx.url);
       // #4766: full wire-shape decode lives in the shared parser
       // (handleAuthOk + parseConnectedClients). The shared handler narrows
       // serverMode to `'cli' | null` (#4810: the wire protocol only emits

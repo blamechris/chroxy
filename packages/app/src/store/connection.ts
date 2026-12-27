@@ -239,6 +239,7 @@ import {
   clearPersistedState,
   loadRejectedCredential,
 } from './persistence';
+import { isCachedStateForeign, setCachedStateOwner, loadCachedStateOwner } from './cached-state-owner';
 import {
   dropRejectedMarkerByFp,
   dropRejectedMarkerFor,
@@ -1188,6 +1189,10 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       if (persisted.activeSessionId) updates.activeSessionId = persisted.activeSessionId;
       if (persisted.terminalBuffer) updates.terminalBuffer = persisted.terminalBuffer;
       if (cachedSessions.length > 0) updates.sessions = cachedSessions;
+      // #9938 — remember which daemon this cache came from. A cache written before
+      // the owner was recorded is attributed to the saved server.
+      const owner = await loadCachedStateOwner();
+      if (!owner && cachedSessions.length > 0 && saved?.url) setCachedStateOwner(saved.url);
       if (Object.keys(updates).length > 0) set(updates);
 
       // Load cached messages for all sessions (not just active)
@@ -1365,8 +1370,13 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       Date.now() - options.healthPrecheck.ts <= HEALTH_PRECHECK_MAX_AGE_MS;
 
     // Detect if connecting to a different server — clear old session data + queue
+    // #9938 — wsUrl is null after disconnect() and on cold start while the cached
+    // state is still on screen, so also compare the persisted owner of that state.
     const currentUrl = useConnectionLifecycleStore.getState().wsUrl;
-    if (_retryCount === 0 && currentUrl !== null && currentUrl !== url) {
+    if (_retryCount === 0 && (
+      (currentUrl !== null && currentUrl !== url)
+      || isCachedStateForeign(url, useConnectionLifecycleStore.getState().savedConnection)
+    )) {
       get().forgetSession();
       clearMessageQueue();
     }
@@ -2137,6 +2147,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
 
   forgetSession: () => {
     setLastConnectedUrl(null);
+    setCachedStateOwner(null);
     clearPersistedState().catch(() => {});
     set({
       terminalBuffer: '',
