@@ -17,7 +17,7 @@ function ctx() {
 }
 
 /** Run a turn, return the `result` wire frame the normalizer produces. */
-function wire({ output = true, stop = false, result }) {
+function wire({ output = true, stop = false, internalStop = false, result }) {
   const s = new BaseSession()
   s.on('error', () => {})
   const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
@@ -26,6 +26,8 @@ function wire({ output = true, stop = false, result }) {
   s._isBusy = true
   if (output) s.emit('stream_delta', { messageId: 'm', delta: 'hi' })
   if (stop) { s.markStopRequested(); s._noteTurnStopRequested() }
+  // A scheduler / orchestration interrupt: the provider's interrupt() notes it, nobody pressed Stop.
+  if (internalStop) s._noteTurnStopRequested()
   s.emit('result', result)
   return frame
 }
@@ -112,7 +114,7 @@ describe('real provider paths (#10061)', () => {
   })
 
   /** A BYOK turn that streams text, is Stopped, and whose stream then rejects with `err`. */
-  async function byokFrame(err) {
+  async function byokFrame(err, { userStop = true } = {}) {
     const session = new ClaudeByokSession({ cwd: '/tmp' })
     session.setPermissionMode('auto')
     session._client = {
@@ -120,7 +122,7 @@ describe('real provider paths (#10061)', () => {
         stream: () => ({
           async *[Symbol.asyncIterator]() {
             yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'half' } }
-            session.markStopRequested()
+            if (userStop) session.markStopRequested()
             session.interrupt()
             throw err
           },
@@ -149,5 +151,32 @@ describe('real provider paths (#10061)', () => {
     const frames = await byokFrame(new Error('socket hang up'))
     assert.equal(frames.length, 1)
     assert.equal('endedByStop' in frames[0], false)
+  })
+
+  it('BYOK: a genuine abort from an interrupt nobody pressed Stop for (scheduler / orchestration) is not endedByStop', async () => {
+    const frames = await byokFrame(new APIUserAbortError({ message: 'Request was aborted.' }), { userStop: false })
+    assert.equal(frames.length, 1)
+    assert.equal('endedByStop' in frames[0], false)
+  })
+
+  it('a confirmed stopped result from an internal interrupt (no user Stop) has no endedByStop', () => {
+    const f = wire({ internalStop: true, result: { ...base, turnOutcome: 'stopped', interrupted: true, stopRequested: true } })
+    assert.equal('endedByStop' in f, false)
+    assert.equal(f.interrupted, true)
+  })
+
+  it('claude-cli: a confirmed interrupted result with no user Stop is not endedByStop', () => {
+    const s = new CliSession({ cwd: '/tmp' })
+    s.on('error', () => {})
+    const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
+    let frame
+    s.on('result', (d) => { frame = normalizer.normalize('result', d, ctx()).messages[0].msg })
+    s._isBusy = true
+    s._currentMessageId = 'm1'
+    s.emit('stream_delta', { messageId: 'm1', delta: 'hi' })
+    s._noteTurnStopRequested()
+    s._emitInterruptedTurnResult(5, 'user_stop', { stopSignal: true })
+    assert.equal(frame.interrupted, true)
+    assert.equal('endedByStop' in frame, false)
   })
 })
