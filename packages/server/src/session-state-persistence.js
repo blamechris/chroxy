@@ -507,6 +507,18 @@ export class SessionStatePersistence {
   }
 
   /**
+   * #9802: write now through the same one-in-flight, coalescing path the debounce
+   * uses, without waiting out the debounce. For a change that is rare and whose loss
+   * on a crash matters (a follow-up entering or leaving the outgoing queue), never for
+   * a per-delta event. A pending debounce is left alone: it adds one later write.
+   * @param {() => (Promise<unknown>|void)} serializeFn
+   */
+  persistNow(serializeFn) {
+    this._lastPersistFn = serializeFn
+    this._runPersist(serializeFn)
+  }
+
+  /**
    * Cancel any pending debounced persist.
    */
   cancelPersist() {
