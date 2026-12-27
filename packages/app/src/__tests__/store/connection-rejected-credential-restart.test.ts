@@ -22,7 +22,7 @@ import { forgetWithFailureAlert, isCredentialRejected } from '../../store/reject
 import { useConnectionStore, __resetDeviceIdCacheForTests } from '../../store/connection';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { resetReconnectAttempt, setLastConnectedUrl, handleMessage } from '../../store/message-handler';
-import { clearPersistedState, loadRejectedCredential } from '../../store/persistence';
+import { removePersistedSessionData, loadRejectedCredential } from '../../store/persistence';
 import { _resetRejectedCredentialForTests, liftRejectedCredential, markRejectedCredential, tokenFingerprint } from '../../store/rejected-credential';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 
@@ -445,10 +445,10 @@ describe('rejected credential across a restart (#9600)', () => {
   });
 
   // F2 — clearing session history never erases the durable block.
-  it('clearPersistedState leaves the rejected-credential marker', async () => {
+  it('wiping the session cache leaves the rejected-credential marker', async () => {
     await markRejectedCredential(TOKEN, 'forget');
     asyncStore()['chroxy_persist_view_mode'] = 'chat';
-    await clearPersistedState();
+    await removePersistedSessionData();
     expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
     expect(asyncStore()['chroxy_persist_view_mode']).toBeUndefined();
   });

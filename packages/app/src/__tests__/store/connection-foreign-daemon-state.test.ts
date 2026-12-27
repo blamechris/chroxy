@@ -17,8 +17,8 @@ import { createKeyPair } from '../../utils/crypto';
 import { useConnectionStore, createEmptySessionState, __resetDeviceIdCacheForTests } from '../../store/connection';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
-import { applyRotatedTunnelUrl, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt } from '../../store/message-handler';
-import { persistSessionMessages, persistSessionList, persistTerminalBuffer, loadSessionList, loadPersistedState, cancelPendingPersists } from '../../store/persistence';
+import { saveConnection, applyRotatedTunnelUrl, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt } from '../../store/message-handler';
+import { persistSessionMessages, persistSessionList, persistTerminalBuffer, persistLastConversationId, loadSessionList, loadPersistedState, cancelPendingPersists } from '../../store/persistence';
 import { getCachedStateOwner, getCachedStateOwnerIdentity, loadCachedStateOwner, _resetCachedStateOwnerForTesting } from '../../store/cached-state-owner';
 
 const OWNER_KEY = 'chroxy_persist_cached_state_owner';
@@ -569,6 +569,135 @@ describe('foreign daemon state (#9938)', () => {
       expect(shows('A')).toBe(false);
       expect(await diskHolds('A')).toBe(false); // wiped again, this time for good
       expect(getCachedStateOwnerIdentity()).toBe(ID_B.identityKey);
+    });
+  });
+
+  describe('the previous owner is invalidated durably before anything new is written', () => {
+    const backing = (): Record<string, string> => (global as unknown as { __asyncStorageBackingStore: Record<string, string> }).__asyncStorageBackingStore;
+
+    /** Only the first AsyncStorage call of `method` (for `onlyKey`, if given) fails, or with `hold` waits until released. */
+    function onFirstCall(method: 'getAllKeys' | 'multiRemove' | 'setItem', mode: 'fail' | 'hold', onlyKey?: string): () => void {
+      const mock = AsyncStorage[method] as unknown as jest.Mock;
+      const real = mock.getMockImplementation()!;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => { release = r; });
+      let first = true;
+      mock.mockImplementation(async (...args: unknown[]) => {
+        if (first && (onlyKey === undefined || args[0] === onlyKey)) {
+          first = false;
+          if (mode === 'fail') throw new Error('storage busy');
+          const value = (real as (...a: unknown[]) => unknown)(...args);
+          await gate;
+          return value;
+        }
+        return (real as (...a: unknown[]) => unknown)(...args);
+      });
+      return () => { release(); mock.mockImplementation(real); };
+    }
+
+    it('a wipe whose dirty mark fails too: what B streams never lands under A\'s owner record', async () => {
+      await sessionWithA(A);
+      const restoreRemove = onFirstCall('multiRemove', 'fail');
+      const restoreMark = onFirstCall('setItem', 'fail', OWNER_KEY);
+      try {
+        const socket = await dial(B, 'tok-b', ID_B.identityKey); // a QR scan of B
+        authSigned(socket, ID_B);
+        await settle();
+        await receiveCache('B'); // B streams sessions, messages and terminal
+        await persistLastConversationId('conv-b');
+      } finally {
+        restoreRemove();
+        restoreMark();
+      }
+      expect(await diskHolds('B')).toBe(false);
+      expect(await AsyncStorage.getItem('chroxy_persist_last_conversation_id')).not.toBe('conv-b');
+      useConnectionStore.getState().disconnect();
+      await useConnectionStore.getState().clearSavedConnection(); // Forget keeps the cache
+
+      await freshProcess();
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+      expect(shows('B')).toBe(false);
+      useConnectionStore.getState().connect(A, 'tok-a', { silent: true });
+      expect(shows('B')).toBe(false);
+    });
+
+    it('a kill while the wipe is pending, after B wrote: B\'s data is never shown as A\'s', async () => {
+      await sessionWithA(A);
+      const release = onFirstCall('getAllKeys', 'hold'); // the wipe's key listing is slow
+      let atKill: Record<string, string> = {};
+      try {
+        const socket = await dial(B, 'tok-b', ID_B.identityKey);
+        authSigned(socket, ID_B);
+        await settle();
+        await receiveCache('B'); // lands while the wipe is pending
+        expect(await diskHolds('B')).toBe(true);
+        atKill = { ...backing() }; // the process dies here
+      } finally {
+        release();
+      }
+      await freshProcess();
+      for (const k of Object.keys(backing())) delete backing()[k];
+      Object.assign(backing(), atKill);
+      (SecureStore as unknown as { __reset: () => void }).__reset(); // B's record never saved either
+
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+      expect(shows('B')).toBe(false);
+      useConnectionStore.getState().connect(A, 'tok-a', { silent: true });
+      expect(shows('B')).toBe(false);
+    });
+
+    it('a kill after the wipe, before B\'s owner record lands: B\'s data is never shown as A\'s', async () => {
+      await sessionWithA(A);
+      const mark = AsyncStorage.setItem as unknown as jest.Mock;
+      const real = mark.getMockImplementation()!;
+      let ownerWrites = 0;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => { release = r; });
+      mark.mockImplementation(async (k: string, v: string) => {
+        if (k === OWNER_KEY && ++ownerWrites === 2) await gate; // the dirty mark lands; B's owner record waits
+        return real(k, v);
+      });
+      let atKill: Record<string, string> = {};
+      try {
+        const socket = await dial(B, 'tok-b', ID_B.identityKey);
+        authSigned(socket, ID_B);
+        await settle();
+        await receiveCache('B');
+        expect(await diskHolds('B')).toBe(true);
+        atKill = { ...backing() }; // the process dies here
+      } finally {
+        release();
+        mark.mockImplementation(real);
+      }
+      await freshProcess();
+      for (const k of Object.keys(backing())) delete backing()[k];
+      Object.assign(backing(), atKill);
+      // B's record never saved: A is still the saved server.
+      (SecureStore as unknown as { __reset: () => void }).__reset();
+      await saveConnection(A, 'tok-a', { pinnedIdentityKey: ID_A.identityKey });
+
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+      expect(shows('B')).toBe(false);
+      useConnectionStore.getState().connect(A, 'tok-a', { silent: true });
+      expect(shows('B')).toBe(false);
+    });
+
+    it('a cache the saved server would wipe at its connect is not shown at start', async () => {
+      await sessionWithA(A);
+      // A crash after B's record was saved, before A's cache was wiped.
+      await saveConnection(B, 'tok-b', { pinnedIdentityKey: ID_B.identityKey });
+      await freshProcess();
+
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(B);
+      expect(shows('A')).toBe(false);
+      await dial(B, 'tok-b');
+      expect(shows('A')).toBe(false);
     });
   });
 

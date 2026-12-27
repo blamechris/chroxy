@@ -1200,7 +1200,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       if (stale()) return;
       const updates: Partial<ReturnType<typeof get>> = {};
       if (persisted.viewMode) updates.viewMode = persisted.viewMode;
-      if (!mayApplyCachedState(ticket)) {
+      // Nor is a cache shown at start that the saved record's own server would
+      // wipe at its connect (a crash between saving a new server and wiping the
+      // previous one's cache).
+      const foreignToSaved = !!saved && isCachedStateForeign(saved.url, saved, saved.pinnedIdentityKey ?? null);
+      if (foreignToSaved || !mayApplyCachedState(ticket)) {
         if (Object.keys(updates).length > 0) set(updates);
         return;
       }

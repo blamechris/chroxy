@@ -57,6 +57,16 @@ interface DebouncedPersister {
 // past its timer) before the wipe must not write once the wipe has happened.
 let _wipeEpoch = 0;
 
+// #9938 — resolves whether cache writes may land: false until the previous owner
+// of the stored cache is durably invalidated (see cancelPendingPersists), so
+// nothing a new daemon writes can ever sit under another daemon's owner record.
+let _cacheWritesMayLand: Promise<boolean> = Promise.resolve(true);
+
+/** Whether a cache write scheduled at `epoch` may land now. */
+async function cacheWriteMayLand(epoch: number): Promise<boolean> {
+  return (await _cacheWritesMayLand) && epoch === _wipeEpoch;
+}
+
 /** Create an independent debounced persister with its own timer */
 function createDebouncedPersist(delayMs: number): DebouncedPersister {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -111,7 +121,7 @@ export function persistSessionMessages(sessionId: string, messages: ChatMessage[
     const trimmed = messages.slice(-MAX_MESSAGES).map(stripLargeData);
     // Encrypt at rest — message bodies can echo secrets (#5644).
     const blob = await encryptForStorage(JSON.stringify(trimmed));
-    if (epoch !== _wipeEpoch) return;
+    if (!(await cacheWriteMayLand(epoch))) return;
     await AsyncStorage.setItem(sessionMessagesKey(sessionId), blob);
   });
 }
@@ -128,6 +138,7 @@ export async function persistViewMode(mode: ViewMode): Promise<void> {
 /** Persist the active session ID */
 export async function persistActiveSession(sessionId: string | null): Promise<void> {
   try {
+    if (!(await cacheWriteMayLand(_wipeEpoch))) return;
     if (sessionId) {
       await AsyncStorage.setItem(KEY_ACTIVE_SESSION, sessionId);
     } else {
@@ -147,7 +158,7 @@ export function persistTerminalBuffer(buffer: string): void {
       : buffer;
     // Encrypt at rest — terminal output can echo secrets (#5644).
     const blob = await encryptForStorage(trimmed);
-    if (epoch !== _wipeEpoch) return;
+    if (!(await cacheWriteMayLand(epoch))) return;
     await AsyncStorage.setItem(KEY_TERMINAL_BUFFER, blob);
   });
 }
@@ -158,7 +169,7 @@ export function persistSessionList(sessions: SessionInfo[]): void {
   _sessionListPersister.schedule(async () => {
     // Encrypt at rest — session metadata carries cwd / names (#5644).
     const blob = await encryptForStorage(JSON.stringify(sessions));
-    if (epoch !== _wipeEpoch) return;
+    if (!(await cacheWriteMayLand(epoch))) return;
     await AsyncStorage.setItem(KEY_SESSION_LIST, blob);
   });
 }
@@ -166,6 +177,7 @@ export function persistSessionList(sessions: SessionInfo[]): void {
 /** Persist the last active conversation ID for auto-resume on reconnect */
 export async function persistLastConversationId(conversationId: string | null): Promise<void> {
   try {
+    if (!(await cacheWriteMayLand(_wipeEpoch))) return;
     if (conversationId) {
       await AsyncStorage.setItem(KEY_LAST_CONVERSATION_ID, conversationId);
     } else {
@@ -348,9 +360,14 @@ export async function clearPersistedSession(sessionId: string): Promise<void> {
   }
 }
 
-/** Discard every debounced write not yet flushed, and void any already encrypting. */
-export function cancelPendingPersists(): void {
+/**
+ * Discard every debounced write not yet flushed, and void any already encrypting.
+ * #9938 — with `writesMayLand`, every later cache write waits for it and is
+ * dropped if it resolves false.
+ */
+export function cancelPendingPersists(writesMayLand?: Promise<boolean>): void {
   _wipeEpoch++;
+  if (writesMayLand) _cacheWritesMayLand = writesMayLand;
   for (const persister of Object.values(_messagePersisters)) persister.cancel();
   _terminalPersister.cancel();
   _sessionListPersister.cancel();
@@ -376,18 +393,13 @@ export async function removePersistedSessionData(): Promise<boolean> {
   }
 }
 
-/** Clear all persisted session data (e.g., on "Clear Session History") */
-export async function clearPersistedState(): Promise<void> {
-  cancelPendingPersists();
-  await removePersistedSessionData();
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 /** Reset module-level debounce state for deterministic testing */
 export function _resetForTesting(): void {
+  _cacheWritesMayLand = Promise.resolve(true);
   for (const persister of Object.values(_messagePersisters)) {
     persister.cancel();
   }

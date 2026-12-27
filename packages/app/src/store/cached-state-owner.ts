@@ -226,22 +226,35 @@ export function repointCachedStateOwner(oldUrls: Array<string | null | undefined
 
 /**
  * The cached state is being wiped: nothing is owned. Writes queued (or already
- * encrypting) for the old data are voided, and the stored data and owner record
- * are removed before any later owner record is written. If the data could not be
- * removed, the owner record says so (dirty) instead: whatever survived is
- * attributed to no daemon, and the next connect or start wipes it again.
+ * encrypting) for the old data are voided. In order: the owner record is first
+ * made durably dirty (attributed to no daemon), and only then may new cache
+ * writes land; the stored data is removed; the record stays dirty until the next
+ * owner is recorded over it. If the data could not be removed, no owner is
+ * recorded in this process. If the record could not be made dirty, no cache
+ * write lands until a later wipe makes it dirty.
  */
 export function discardCachedStateStorage(): void {
-  cancelPendingPersists();
+  // Settles once the previous owner record is durably invalidated (true), or
+  // could not be (false). Cache writes wait for it and are dropped on false: a
+  // cache that cannot be attributed is lost, never misattributed.
+  let invalidated: (ok: boolean) => void = () => {};
+  cancelPendingPersists(new Promise<boolean>((resolve) => { invalidated = resolve; }));
   setOwnerState({ kind: 'empty' });
   wipeSerial++;
   pendingWipes++;
   enqueueStorage(async () => {
+    let dirty = false;
     try {
+      try {
+        await AsyncStorage.setItem(KEY_CACHED_STATE_OWNER, DIRTY_RECORD);
+        dirty = true;
+      } catch {
+        // The previous owner record may survive: nothing new may be written under it.
+      }
+      invalidated(dirty);
       lastWipeFailed = !(await removePersistedSessionData());
-      if (lastWipeFailed) await AsyncStorage.setItem(KEY_CACHED_STATE_OWNER, DIRTY_RECORD);
-      else await AsyncStorage.removeItem(KEY_CACHED_STATE_OWNER);
     } finally {
+      invalidated(false); // no-op once settled
       pendingWipes--;
     }
   });
@@ -252,4 +265,5 @@ export function _resetCachedStateOwnerForTesting(): void {
   setOwnerState({ kind: 'loading' });
   ownerRead = null;
   lastWipeFailed = false;
+  cancelPendingPersists(Promise.resolve(true)); // a fresh process: cache writes are allowed
 }

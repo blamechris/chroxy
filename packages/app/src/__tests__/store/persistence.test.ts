@@ -15,7 +15,7 @@ import {
   loadSessionMessages,
   loadSessionList,
   loadAllSessionMessages,
-  clearPersistedState,
+  removePersistedSessionData,
   _resetForTesting,
 } from '../../store/persistence';
 import type { ChatMessage, SessionInfo } from '../../store/types';
@@ -235,16 +235,16 @@ describe('loadPersistedState', () => {
 });
 
 // ---------------------------------------------------------------------------
-// clearPersistedState
+// removePersistedSessionData
 // ---------------------------------------------------------------------------
 
-describe('clearPersistedState', () => {
+describe('removePersistedSessionData', () => {
   it('removes only chroxy_persist_ keys', async () => {
     await AsyncStorage.setItem('chroxy_persist_view_mode', 'chat');
     await AsyncStorage.setItem('chroxy_persist_active_session_id', 's1');
     await AsyncStorage.setItem('unrelated_key', 'keep me');
 
-    await clearPersistedState();
+    expect(await removePersistedSessionData()).toBe(true);
 
     const allKeys = await AsyncStorage.getAllKeys();
     expect(allKeys).toContain('unrelated_key');
@@ -255,14 +255,14 @@ describe('clearPersistedState', () => {
   it('keeps the rejected-credential marker (#9600)', async () => {
     await AsyncStorage.setItem('chroxy_persist_rejected_credential', '{"fp":"x","kind":"forget"}');
     await AsyncStorage.setItem('chroxy_persist_view_mode', 'chat');
-    await clearPersistedState();
+    await removePersistedSessionData();
     const allKeys = await AsyncStorage.getAllKeys();
     expect(allKeys).toContain('chroxy_persist_rejected_credential');
     expect(allKeys).not.toContain('chroxy_persist_view_mode');
   });
 
   it('does not fail when no persist keys exist', async () => {
-    await expect(clearPersistedState()).resolves.not.toThrow();
+    await expect(removePersistedSessionData()).resolves.toBe(true);
   });
 });
 
