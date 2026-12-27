@@ -65,7 +65,7 @@ describe('SDK: admission is re-asked after the project-settings verification (#9
     let owned = true
     const admissions = []
     const turn = session.sendMessage('scheduled', [], { admitAtFlush: () => owned, onInputAdmission: (a) => admissions.push(a) })
-    assert.ok(session._pendingDecision, 'premise: inside the verification window')
+    assert.equal(session._pendingDecisions.size, 1, 'premise: inside the verification window')
     owned = false // the person takes over meanwhile
     const followUps = []
     session.sendMessage('person', [], { onInputAdmission: (a) => followUps.push(a) }) // queues: busy

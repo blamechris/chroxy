@@ -10,7 +10,7 @@ import { join } from 'node:path'
  * `result` of its own. It is the requested stop, so it leaves the marker.
  *
  * The verification is held open by replacing the one module that decides it, so the
- * Stop lands inside the real window (`_pendingDecision`) and not a copy of it.
+ * Stop lands inside the real window (`_pendingDecisions`) and not a copy of it.
  */
 
 const realSources = await import('../src/claude-setting-sources.js')
@@ -36,7 +36,7 @@ describe('claude-sdk: Stop during the project-settings verification (#9241)', ()
     session.on('result', (r) => seen.push(`result:${r.turnOutcome ?? '-'}`))
     session.on('stopped', () => seen.push('stopped'))
     const turn = session.sendMessage('go')
-    assert.ok(session._pendingDecision, 'premise: the turn is inside the verification window')
+    assert.equal(session._pendingDecisions.size, 1, 'premise: the turn is inside the verification window')
     session.markStopRequested()
     await session.interrupt()
     release(true)
