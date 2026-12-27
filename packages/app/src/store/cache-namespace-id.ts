@@ -5,6 +5,7 @@
  */
 import nacl from 'tweetnacl';
 import { decodeUTF8 } from 'tweetnacl-util';
+import { canonicalDaemonEndpoint } from '@chroxy/store-core';
 
 function hashId(input: string): string {
   const digest = nacl.hash(decodeUTF8(input));
@@ -13,28 +14,17 @@ function hashId(input: string): string {
   return hex;
 }
 
-/**
- * Canonical endpoint for a URL namespace: scheme + host lowercased, default port,
- * query, fragment and trailing slash dropped (so `wss://h/`, `wss://H` and
- * `wss://h:443` are one daemon). Only its hash is ever stored.
- */
-function canonicalEndpoint(url: string): string {
-  const bare = url.trim().split('#')[0].split('?')[0];
-  const m = /^([a-z][a-z0-9+.-]*):\/\/([^/]*)(.*)$/i.exec(bare);
-  if (!m) return bare;
-  const scheme = m[1].toLowerCase();
-  let host = m[2].toLowerCase();
-  const defaultPort = ({ ws: '80', wss: '443', http: '80', https: '443' } as Record<string, string>)[scheme];
-  if (defaultPort && host.endsWith(`:${defaultPort}`)) host = host.slice(0, -(defaultPort.length + 1));
-  return `${scheme}://${host}${m[3].replace(/\/+$/, '')}`;
-}
-
 /** The namespace of a daemon with a verified E2E identity key. */
 export function namespaceForIdentity(identityKey: string): string {
   return hashId(`id:${identityKey}`);
 }
 
-/** The namespace of a daemon without an identity (legacy / plaintext), by endpoint. */
+/**
+ * The namespace of a daemon without an identity (legacy / plaintext), by endpoint.
+ * Two URLs share it exactly when `connectionMatchesEndpoint` takes them for the
+ * same daemon: the same canonical form (path, query and fragment significant), or
+ * for an unparseable URL the same raw string.
+ */
 export function namespaceForUrl(url: string): string {
-  return hashId(`url:${canonicalEndpoint(url)}`);
+  return hashId(`url:${canonicalDaemonEndpoint(url) ?? url}`);
 }

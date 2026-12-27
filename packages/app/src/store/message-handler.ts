@@ -243,8 +243,7 @@ import type {
 } from './types';
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
-import { verifiedCacheNamespace, namespaceOfSavedRecord, shownCacheNamespace, enterCacheNamespace, followCacheNamespace } from './cache-namespace';
-import { namespaceForIdentity } from './cache-namespace-id';
+import { verifiedCacheNamespace, namespaceOfSavedRecord, shownCacheNamespace, enterCacheNamespace, isCacheNamespaceId } from './cache-namespace';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
@@ -719,6 +718,9 @@ export function _testClearPendingPermissionModeRequests(): void {
 // ---------------------------------------------------------------------------
 let _connectionContext: ConnectionContext | null = null;
 const credentialSettlements = new WeakMap<ConnectionContext, CredentialSettlement>();
+// #9938 — the cache namespace settled for a connection at identity verification;
+// the saved record written for that connection carries it.
+const settledCacheNamespaces = new WeakMap<ConnectionContext, string>();
 
 function adoptReconnectToken(ctx: ConnectionContext, token: string): void {
   ctx.token = token;
@@ -729,7 +731,7 @@ function applySettledCredential(ctx: ConnectionContext, credential: SettledCrede
   clearHandshakeTimer();
   adoptReconnectToken(ctx, credential.token);
   useConnectionLifecycleStore.getState().setConnectionDetails(ctx.url, credential.token);
-  ctx.savedConnection = persistVerifiedConnection(rotation ? ctx.savedConnection?.url ?? ctx.url : ctx.url, credential.token, credential.pin, ctx.savedConnection);
+  ctx.savedConnection = persistVerifiedConnection(rotation ? ctx.savedConnection?.url ?? ctx.url : ctx.url, credential.token, credential.pin, ctx.savedConnection, settledCacheNamespaces.get(ctx));
   getStore().setState({ socket: ctx.socket });
   useConnectionLifecycleStore.getState().setConnectionPhase('connected');
   flushPushRegistration(ctx);
@@ -1785,7 +1787,7 @@ const STORAGE_KEY_LAN_META = 'chroxy_last_lan_meta';
 /** Optional dual-endpoint fields persisted alongside the legacy url+token. */
 export type SavedConnectionExtras = Pick<
   SavedConnection,
-  'lanUrl' | 'lanVerified' | 'tunnelUrl' | 'pinnedIdentityKey'
+  'lanUrl' | 'lanVerified' | 'tunnelUrl' | 'pinnedIdentityKey' | 'cacheNamespace'
 >;
 
 let connectionStorageWrite: Promise<void> | null = null;
@@ -1816,6 +1818,8 @@ export async function saveConnection(
       if (extras?.tunnelUrl) meta.tunnelUrl = extras.tunnelUrl;
       // #5536 — the pinned E2E identity travels in the same metadata blob.
       if (extras?.pinnedIdentityKey) meta.pinnedIdentityKey = extras.pinnedIdentityKey;
+      // #9938 — the record's cache namespace (a hash) travels with it too.
+      if (isCacheNamespaceId(extras?.cacheNamespace)) meta.cacheNamespace = extras.cacheNamespace;
       if (Object.keys(meta).length > 0) {
         await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
       } else {
@@ -1848,6 +1852,7 @@ export async function loadConnection(): Promise<SavedConnection | null> {
         if (typeof meta.pinnedIdentityKey === 'string' && meta.pinnedIdentityKey) {
           conn.pinnedIdentityKey = meta.pinnedIdentityKey;
         }
+        if (isCacheNamespaceId(meta.cacheNamespace)) conn.cacheNamespace = meta.cacheNamespace;
       }
     } catch {
       // Corrupt metadata — drop it, keep the legacy url+token.
@@ -1857,6 +1862,45 @@ export async function loadConnection(): Promise<SavedConnection | null> {
     // Storage not available
   }
   return null;
+}
+
+/** Write a whole saved record (url, token and every extra field). */
+function saveConnectionRecord(record: SavedConnection): Promise<void> {
+  return saveConnection(record.url, record.token, {
+    lanUrl: record.lanUrl,
+    lanVerified: record.lanVerified,
+    tunnelUrl: record.tunnelUrl,
+    pinnedIdentityKey: record.pinnedIdentityKey,
+    cacheNamespace: record.cacheNamespace,
+  });
+}
+
+/**
+ * #9938 — store the cache namespace derived for a record saved without one, only
+ * while the stored record is still that one (a pairing saved meanwhile wins).
+ * Never rejects.
+ */
+export function saveCacheNamespaceIfOwned(record: SavedConnection): Promise<void> {
+  if (!isCacheNamespaceId(record.cacheNamespace)) return Promise.resolve();
+  return serializeConnectionWrite(async () => {
+    try {
+      if (await SecureStore.getItemAsync(STORAGE_KEY_URL) !== record.url) return;
+      if (await SecureStore.getItemAsync(STORAGE_KEY_TOKEN) !== record.token) return;
+      let meta: Record<string, unknown> = {};
+      try {
+        const raw = await SecureStore.getItemAsync(STORAGE_KEY_LAN_META);
+        const parsed: unknown = raw ? JSON.parse(raw) : null;
+        if (parsed && typeof parsed === 'object') meta = parsed as Record<string, unknown>;
+      } catch {
+        // corrupt: replaced below
+      }
+      if (meta.cacheNamespace === record.cacheNamespace) return;
+      meta.cacheNamespace = record.cacheNamespace;
+      await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
+    } catch {
+      // Storage not available: derived again on the next start
+    }
+  }).catch(() => {});
 }
 
 /**
@@ -1876,10 +1920,17 @@ export function persistVerifiedConnection(
   // record carried (every reconnect re-runs this and must not drop the pin).
   pinnedIdentityKey?: string | null,
   ownedConnection?: SavedConnection | null,
+  // #9938 — the cache namespace settled for this connection at verification. The
+  // record keeps it from now on, whatever its URLs become. Omitted: the base
+  // record's own (fixed before `url` changes below).
+  cacheNamespace?: string | null,
 ): SavedConnection {
   const prev = useConnectionLifecycleStore.getState().savedConnection;
   const base: SavedConnection = ownedConnection ?? (connectionMatchesEndpoint(prev, connectedUrl) ? prev! : { url: connectedUrl, token });
+  const ns = cacheNamespace
+    ?? namespaceOfSavedRecord({ ...base, pinnedIdentityKey: pinnedIdentityKey || base.pinnedIdentityKey });
   const next = recordVerifiedLanCandidate(base, connectedUrl, token);
+  if (ns) next.cacheNamespace = ns;
   // `url` tracks the last-dialed endpoint for backward compat / manual flows.
   next.url = connectedUrl;
   // #5536 — a freshly pinned key wins; otherwise keep the prior record's pin.
@@ -1889,12 +1940,7 @@ export function persistVerifiedConnection(
   if (pinnedIdentityKey) {
     next.pinnedIdentityKey = pinnedIdentityKey;
   }
-  void saveConnection(next.url, next.token, {
-    lanUrl: next.lanUrl,
-    lanVerified: next.lanVerified,
-    tunnelUrl: next.tunnelUrl,
-    pinnedIdentityKey: next.pinnedIdentityKey,
-  });
+  void saveConnectionRecord(next);
   useConnectionLifecycleStore.getState().setSavedConnection(next);
   return next;
 }
@@ -1941,17 +1987,11 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
     next.url = newTunnelUrl;
   }
   if (next.url === prev.url && next.tunnelUrl === prev.tunnelUrl) return false;
-  // #9938 — a daemon without an identity keeps its cache under its URL: the live
-  // cache's writes follow the rotation (the rotation came from that daemon).
-  const fromNs = namespaceOfSavedRecord(prev);
-  const toNs = namespaceOfSavedRecord(next);
-  if (fromNs && toNs && fromNs !== toNs) followCacheNamespace(fromNs, toNs);
-  void saveConnection(next.url, next.token, {
-    lanUrl: next.lanUrl,
-    lanVerified: next.lanVerified,
-    tunnelUrl: next.tunnelUrl,
-    pinnedIdentityKey: next.pinnedIdentityKey,
-  });
+  // #9938 — the same record, so the same cache namespace: fixed on the record
+  // before its URL changes (a record saved without one would derive another).
+  const ns = namespaceOfSavedRecord(prev);
+  if (ns) next.cacheNamespace = ns;
+  void saveConnectionRecord(next);
   useConnectionLifecycleStore.getState().setSavedConnection(next);
   if (_connectionContext?.token === next.token && connectionMatchesEndpoint(_connectionContext.savedConnection, prev.url)) _connectionContext.savedConnection = next;
   return true;
@@ -2063,22 +2103,23 @@ function verifyServerIdentityOrRefuse(
 
 /**
  * #9938 — the daemon's identity is settled (verified in the handshake, or none for
- * a legacy daemon): its namespace takes over memory and cache writes. Memory that
- * shows any other namespace is cleared first, before anything from this daemon
- * lands; a verified identity rotation (`continuesFrom`, signed by the old key) is
- * the same daemon, so its cache stays on screen and follows to the new namespace.
+ * a legacy daemon): its namespace takes over memory and cache writes, and the
+ * saved record written for this connection carries it. Memory that shows any
+ * other namespace is cleared first, before anything from this daemon lands. A
+ * verified identity rotation (`continuesFrom`, signed by the pinned key) is the
+ * same daemon on the same record, so it keeps the record's namespace and cache.
  */
 function settleCachedStateOwner(ctx: ConnectionContext, verifiedIdentityKey: string | null, continuesFrom: string | null): void {
-  const ns = verifiedCacheNamespace(verifiedIdentityKey, ctx.url, ctx.savedConnection);
+  // The record this dial belongs to: by endpoint, else the saved record pinned to
+  // the identity just verified (the same daemon reached at a new URL, as vouched).
+  const saved = useConnectionLifecycleStore.getState().savedConnection;
+  const record = ctx.savedConnection
+    ?? (verifiedIdentityKey && saved?.pinnedIdentityKey === verifiedIdentityKey ? saved : null);
+  const ns = verifiedCacheNamespace(verifiedIdentityKey, ctx.url, record, continuesFrom);
+  settledCacheNamespaces.set(ctx, ns);
   const shown = shownCacheNamespace();
   // Nothing attributable in memory (fresh start, or already hidden): nothing to clear.
-  if (shown !== null && shown !== ns) {
-    if (continuesFrom && shown === namespaceForIdentity(continuesFrom)) {
-      followCacheNamespace(shown, ns);
-      return;
-    }
-    getStore().getState().hideCachedState();
-  }
+  if (shown !== null && shown !== ns) getStore().getState().hideCachedState();
   enterCacheNamespace(ns);
 }
 

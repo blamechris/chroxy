@@ -19,9 +19,9 @@ import { useConnectionStore, createEmptySessionState, __resetDeviceIdCacheForTes
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 import { applyRotatedTunnelUrl, saveConnection, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt } from '../../store/message-handler';
-import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists } from '../../store/persistence';
+import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId } from '../../store/persistence';
 import { decryptForStorage } from '../../store/persist-crypto';
-import { _resetCacheNamespaceForTesting } from '../../store/cache-namespace';
+import { _resetCacheNamespaceForTesting, namespaceOfSavedRecord, forgetCacheNamespace } from '../../store/cache-namespace';
 
 /** The unreleased shared-cache owner record; read with a delay in the race tests. */
 const OWNER_KEY = 'chroxy_persist_cached_state_owner';
@@ -104,14 +104,19 @@ function authPlain(socket: FakeSocket): void {
   frame(socket, { type: 'auth_ok', encryption: 'disabled', clientId: 'fixture-client', serverMode: 'cli' });
 }
 
-/** What the connected daemon streams; the persistence subscriber writes it to disk. */
-async function receiveCache(label: string): Promise<void> {
+/** What the connected daemon streams; the persistence subscriber schedules its writes. */
+function streamCache(label: string): void {
   useConnectionStore.setState({
     sessions: [{ sessionId: `s-${label}`, name: `${label} session`, cwd: `/${label}` } as any],
     activeSessionId: `s-${label}`,
     sessionStates: { [`s-${label}`]: { ...createEmptySessionState(), messages: [{ id: `m-${label}`, type: 'response', content: `secret from ${label}`, timestamp: 1 } as any] } },
     terminalBuffer: `${label} terminal`,
   });
+}
+
+/** What the connected daemon streams, flushed to disk by the persistence subscriber. */
+async function receiveCache(label: string): Promise<void> {
+  streamCache(label);
   await jest.advanceTimersByTimeAsync(2000);
   await settle();
 }
@@ -131,6 +136,16 @@ async function diskHolds(label: string): Promise<boolean> {
     if (value === `s-${label}`) return true;
     const plain = await decryptForStorage(value).catch(() => null);
     if (plain && (plain.includes(`secret from ${label}`) || plain.includes(`${label} terminal`) || plain.includes(`"s-${label}"`))) return true;
+  }
+  return false;
+}
+
+/** Whether any encrypted (debounced) value on disk contains `text`. */
+async function diskHoldsText(text: string): Promise<boolean> {
+  for (const [key, value] of Object.entries(backing)) {
+    if (!key.startsWith('chroxy_persist_')) continue;
+    const plain = await decryptForStorage(value).catch(() => null);
+    if (plain && plain.includes(text)) return true;
   }
   return false;
 }
@@ -161,7 +176,7 @@ async function nextStart(): Promise<void> {
 }
 
 /** A storage read that sees storage as it is now but resolves only when released. */
-function gateRead(method: 'getItem' | 'getAllKeys', onlyKey?: string): () => void {
+function gateRead(method: 'getItem' | 'getAllKeys' | 'multiGet', onlyKey?: string): () => void {
   const mock = AsyncStorage[method] as unknown as jest.Mock;
   const real = mock.getMockImplementation()!;
   let release: () => void = () => {};
@@ -560,6 +575,215 @@ describe('foreign daemon state (#9938)', () => {
       expect(await diskHolds('P')).toBe(false);
       expect(await diskHolds('Q')).toBe(true);
       expect(await diskHolds('S')).toBe(true);
+    });
+  });
+  describe('the namespace belongs to the saved record; namespace lifecycle is serial', () => {
+    const GW_A = 'wss://gw.example.test/ws?daemon=a';
+    const GW_B = 'wss://gw.example.test/ws?daemon=b';
+
+    it('endpoints that differ only in the query are different daemons: not vouched, not shared', async () => {
+      const socketA = await dial(GW_A, 'tok-a'); // legacy daemon routed by query
+      authPlain(socketA);
+      await settle();
+      await receiveCache('A');
+      useConnectionStore.getState().disconnect();
+      await settle();
+
+      useConnectionStore.getState().connect(GW_B, 'tok-b', { silent: true });
+      expect(shows('A')).toBe(false); // the saved record does not vouch for ?daemon=b
+      const socketB = await openLatest();
+      authPlain(socketB); // B sends no data
+      await settle();
+
+      await nextStart(); // saved: B
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(GW_B);
+      expect(shows('A')).toBe(false);
+    });
+
+    it('a legacy daemon moving from tunnel to LAN: verify, save, restart and Forget all name one namespace', async () => {
+      const tunnel = 'wss://abc.tunnel.example.test';
+      const lan = 'ws://192.168.1.5:8765';
+      const first = await dial(tunnel, 'tok-a');
+      authPlain(first);
+      await settle();
+      await receiveCache('A');
+      useConnectionStore.getState().disconnect();
+      await settle();
+      const saved = useConnectionLifecycleStore.getState().savedConnection!;
+      useConnectionLifecycleStore.setState({ savedConnection: { ...saved, lanUrl: lan } });
+
+      const socket = await dial(lan, 'tok-a');
+      expect(shows('A')).toBe(true);
+      authPlain(socket); // verified over LAN; persistVerifiedConnection repoints url to the LAN endpoint
+      await settle();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(lan);
+      await receiveCache('L');
+
+      await nextStart();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(lan);
+      expect(shows('L')).toBe(true);
+
+      await useConnectionStore.getState().clearSavedConnection();
+      await settle();
+      expect(await diskHolds('L')).toBe(false);
+      expect(await diskHolds('A')).toBe(false);
+    });
+
+    it('a legacy daemon\'s tunnel rotation keeps its existing cache across a restart with no new data', async () => {
+      const socket = await dial(T1, 'tok-l');
+      authPlain(socket);
+      await settle();
+      await receiveCache('L');
+      expect(applyRotatedTunnelUrl(T2)).toBe(true);
+      await settle();
+      expect(shows('L')).toBe(true);
+
+      await nextStart(); // nothing was written after the rotation
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(T2);
+      expect(shows('L')).toBe(true);
+      useConnectionStore.getState().connect(T2, 'tok-l', { silent: true });
+      expect(shows('L')).toBe(true);
+    });
+
+    it('a signed identity rotation keeps the existing cache and last conversation across a restart with no new data', async () => {
+      const A2 = daemonIdentity(3);
+      const first = await dial(T1, 'tok-a', ID_A.identityKey);
+      authSigned(first, ID_A);
+      await settle();
+      await receiveCache('A');
+      await persistLastConversationId('conv-A');
+      useConnectionStore.getState().disconnect();
+      await settle();
+
+      useConnectionStore.getState().connect(T1, 'tok-a', { silent: true });
+      expect(shows('A')).toBe(true);
+      const socket = await openLatest();
+      authSigned(socket, A2, { newIdentityKey: A2.identityKey, rotationCert: signIdentityRotation(A2.identityKey, ID_A.secretKey) });
+      await settle(); // a fresh auth clears memory; the daemon's data would follow
+
+      await nextStart(); // the daemon sent nothing after rotating
+      const saved = useConnectionLifecycleStore.getState().savedConnection;
+      expect(saved?.pinnedIdentityKey).toBe(A2.identityKey);
+      expect(shows('A')).toBe(true);
+      expect(await loadLastConversationId(namespaceOfSavedRecord(saved))).toBe('conv-A');
+    });
+
+    it('after a signed rotation, a QR re-scan of the rotated identity at a new URL keeps the record\'s cache', async () => {
+      const A2 = daemonIdentity(3);
+      await sessionWithA(T1);
+      useConnectionStore.getState().connect(T1, 'tok-a', { silent: true });
+      const rotating = await openLatest();
+      authSigned(rotating, A2, { newIdentityKey: A2.identityKey, rotationCert: signIdentityRotation(A2.identityKey, ID_A.secretKey) });
+      await settle();
+      await nextStart();
+      expect(shows('A')).toBe(true);
+
+      setPendingPairingIdentityKey(A2.identityKey);
+      useConnectionStore.getState().connect(T2, 'tok-a3', { silent: true });
+      expect(shows('A')).toBe(true); // vouched by the pinned identity
+      const socket = await openLatest();
+      authSigned(socket, A2); // sends nothing
+      await settle();
+
+      await nextStart(); // saved: the T2 record
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(T2);
+      expect(shows('A')).toBe(true);
+    });
+
+    it('a delayed retention pass never evicts the daemon that came back while it was pending', async () => {
+      await sessionWith('B', B, ID_B);
+      await sessionWith('C', 'wss://c.example.test', daemonIdentity(12));
+      await sessionWith('D', 'wss://d.example.test', daemonIdentity(13));
+      const release = gateRead('multiGet'); // the next pass reads its ranking now, resolves later
+      try {
+        const socketA = await dial(A, 'tok-a', ID_A.identityKey);
+        authSigned(socketA, ID_A); // A's pass ranks B oldest, then waits
+        await settle();
+        useConnectionStore.getState().disconnect();
+        await settle();
+        const socketB = await dial(B, 'tok-b2', ID_B.identityKey); // B comes back meanwhile
+        authSigned(socketB, ID_B);
+        await settle();
+        await receiveCache('B2');
+      } finally {
+        release();
+      }
+      await settle();
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+
+      await nextStart(); // saved: B
+      expect(useConnectionStore.getState().terminalBuffer).toBe('B2 terminal');
+      expect(shows('B2')).toBe(true);
+    });
+
+    it('a pending Forget never deletes what a re-pairing of the same daemon writes', async () => {
+      await sessionWithA(A);
+      const release = gateRead('getAllKeys');
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        forgetting = useConnectionStore.getState().clearSavedConnection();
+        await settle(); // credentials cleared; the namespace deletion has read its key list and waits
+        expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+        const socket = await dial(A, 'tok-a2', ID_A.identityKey); // re-pair A: the same namespace
+        authSigned(socket, ID_A);
+        await settle();
+        await receiveCache('A2');
+      } finally {
+        release();
+      }
+      await forgetting;
+      await settle();
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+
+      await nextStart(); // saved: A, re-paired
+      expect(useConnectionStore.getState().terminalBuffer).toBe('A2 terminal');
+      expect(shows('A2')).toBe(true);
+      expect(shows('A')).toBe(false);
+    });
+
+    it('forgetting A keeps another daemon\'s pending writes', async () => {
+      const socketB = await dial(B, 'tok-b', ID_B.identityKey);
+      authSigned(socketB, ID_B);
+      await settle();
+      streamCache('B'); // B's writes are still in their debounce window
+      await settle();
+      useConnectionStore.getState().disconnect();
+      await settle();
+      const socketA = await dial(A, 'tok-a', ID_A.identityKey); // A sends nothing; saved: A
+      authSigned(socketA, ID_A);
+      await settle();
+
+      await useConnectionStore.getState().clearSavedConnection();
+      await settle();
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+
+      // B's debounced writes landed: transcript, session list and terminal buffer.
+      expect(await diskHoldsText('secret from B')).toBe(true);
+      expect(await diskHoldsText('"s-B"')).toBe(true);
+      expect(await diskHoldsText('B terminal')).toBe(true);
+    });
+
+    it.each([
+      ['active session', () => persistActiveSession('s-late')],
+      ['last conversation', () => persistLastConversationId('s-late')],
+    ])('an in-flight %s write never recreates a just-deleted namespace', async (_name, write) => {
+      await sessionWithA(A);
+      const ns = namespaceOfSavedRecord(useConnectionLifecycleStore.getState().savedConnection)!;
+      const socket = await dial(A, 'tok-a', ID_A.identityKey);
+      authSigned(socket, ID_A);
+      await settle();
+
+      const writing = write(); // in flight
+      const forgetting = forgetCacheNamespace(ns);
+      await writing;
+      await forgetting;
+      await settle();
+
+      expect(Object.keys(backing).filter((k) => k.startsWith(`chroxy_persist_ns_${ns}_`))).toEqual([]);
+      expect(Object.values(backing)).not.toContain('s-late');
     });
   });
 });

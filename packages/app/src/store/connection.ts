@@ -137,6 +137,7 @@ import {
   saveConnection,
   clearSavedCredentials,
   loadConnection,
+  saveCacheNamespaceIfOwned,
   drainMessageQueue,
   notifyStopNotSent,
   installStopNotSentSweep,
@@ -240,7 +241,7 @@ import {
   prepareCacheStorage,
   clearPersistedState,
 } from './persistence';
-import { cacheMayStayFor, vouchedCacheNamespace, namespaceOfSavedRecord, noteCacheHidden, noteCacheLoaded, forgetCacheNamespace } from './cache-namespace';
+import { cacheMayStayFor, vouchedCacheNamespace, namespaceOfSavedRecord, withCacheNamespace, noteCacheHidden, noteCacheLoaded, holdCacheWrites, forgetCacheNamespace } from './cache-namespace';
 
 // #9938 — bumped when a connection starts or the cached state is hidden; an
 // in-flight cache rehydrate captured before the bump must not apply what it read.
@@ -1173,6 +1174,12 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       }
     }
     if (saved) {
+      // #9938 — a record saved without a cache namespace (an older build) gets the
+      // one it derives now; the record keeps it from here on.
+      if (!saved.cacheNamespace) {
+        saved = withCacheNamespace(saved);
+        void saveCacheNamespaceIfOwned(saved);
+      }
       useConnectionLifecycleStore.getState().setSavedConnection(saved);
     }
     // Load persisted input settings
@@ -1423,6 +1430,10 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       resetForServerSwitch(get);
       clearMessageQueue();
     }
+    // Whatever stays on screen, no cache write lands until this dial's daemon is
+    // verified (identity settlement enters its namespace again); writes already
+    // scheduled keep the namespace they were scheduled for.
+    holdCacheWrites();
 
     // Robust reconnect detection: check if we've successfully connected to this URL before
     const isReconnect = lastConnectedUrl === url;

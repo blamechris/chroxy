@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest'
-import { captureConnectionIdentity, reconnectConnectionIdentity, effectiveConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint } from './connection-identity'
+import { describe, it, expect, vi } from 'vitest'
+import { captureConnectionIdentity, reconnectConnectionIdentity, effectiveConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint, canonicalDaemonEndpoint } from './connection-identity'
 
 const saved = { url: 'wss://own.example.test/ws', token: 'fixture-original', pinnedIdentityKey: 'fixture-pin', lanUrl: 'ws://192.168.1.50/ws', tunnelUrl: 'wss://own.example.test/ws' }
 
@@ -60,6 +60,24 @@ describe('daemon endpoint canonicalisation (#9486)', () => {
     expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://host/ws')).toBe(false)
     expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://a:pw1@host/ws')).toBe(true)
     expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://a:pw1@host/ws/')).toBe(false)
+  })
+  it('canonical form keeps path, query and fragment; null when unparseable or with userinfo', () => {
+    expect(canonicalDaemonEndpoint('WSS://Host.Test:443/ws/?daemon=A#x')).toBe('wss://host.test/ws?daemon=A#x')
+    expect(canonicalDaemonEndpoint('not a url')).toBeNull()
+    expect(canonicalDaemonEndpoint('wss://a:pw@host/ws')).toBeNull()
+  })
+  it('lowercases scheme and host itself when the URL implementation does not', () => {
+    const Real = URL
+    class NonLowercasing extends Real {
+      get hostname() { return 'Host.Test' }
+      get protocol() { return 'WSS:' }
+    }
+    vi.stubGlobal('URL', NonLowercasing)
+    try {
+      expect(canonicalDaemonEndpoint('wss://host.test/ws')).toBe('wss://host.test/ws')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
   it('connectionMatchesEndpoint uses the same compare', () => {
     expect(connectionMatchesEndpoint({ url: 'wss://Own.test/ws/', token: 't' }, 'wss://own.test/ws')).toBe(true)

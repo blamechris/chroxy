@@ -2,44 +2,55 @@
  * #9938 — which daemon's cached session state (sessions, transcript, terminal
  * buffer) is in memory, and which namespace persistence writes to.
  *
- * Storage is per daemon (see persistence.ts): a namespace is derived from the
- * daemon's verified identity key, or from its endpoint URL when it has none, so
- * stored data is never relabelled from one daemon to another. This module only
- * tracks what memory holds:
+ * Storage is per daemon (see persistence.ts). The namespace belongs to the saved
+ * connection record: `cacheNamespace` is assigned once when the record is created
+ * for a daemon (from its verified identity key, else from the endpoint first
+ * verified) and kept while the record's URLs change, its tunnel rotates or its
+ * identity rotates under a cert from the pinned key. Reads, writes and Forget of a
+ * record's cache all name that one namespace, so nothing is ever stranded under
+ * an old name or relabelled from one daemon to another. This module only tracks
+ * what memory holds:
  *   - before verification, memory may show only the namespace the saved
  *     connection record vouches for, and only when the dial matches that record;
- *   - at verification, the verified namespace takes over (memory holding anything
- *     else is cleared first) and writes start;
+ *   - at verification, the verified daemon's namespace takes over (memory holding
+ *     anything else is cleared first) and writes start;
  *   - writes never go anywhere while no daemon is verified.
  */
 import { connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
 import { namespaceForIdentity, namespaceForUrl } from './cache-namespace-id';
-import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace, cancelPendingPersists } from './persistence';
+import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace } from './persistence';
 
 /** Namespace of the cached state in memory; null when memory holds nothing attributable. */
 let shownNamespace: string | null = null;
 
-/** The namespace a saved connection record's daemon keeps its cache in. */
-export function namespaceOfSavedRecord(saved: SavedConnection | null | undefined): string | null {
-  if (!saved?.url) return null;
-  return saved.pinnedIdentityKey ? namespaceForIdentity(saved.pinnedIdentityKey) : namespaceForUrl(saved.url);
+/** A stored `cacheNamespace` value is a 24-hex-digit hash. */
+export function isCacheNamespaceId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
 }
 
 /**
- * One of the record's endpoints. Also compares canonical forms: React Native's URL
- * polyfill does not lowercase the host for `connectionMatchesEndpoint`.
+ * The namespace a saved connection record's daemon keeps its cache in: the
+ * record's own `cacheNamespace`. A record from before that field derives it from
+ * its pin, else its `url` (then stores it: see `withCacheNamespace`).
  */
-function recordHasEndpoint(saved: SavedConnection, url: string): boolean {
-  if (connectionMatchesEndpoint(saved, url)) return true;
-  const target = namespaceForUrl(url);
-  return [saved.url, saved.lanUrl, saved.tunnelUrl].some((c) => typeof c === 'string' && namespaceForUrl(c) === target);
+export function namespaceOfSavedRecord(saved: SavedConnection | null | undefined): string | null {
+  if (!saved?.url) return null;
+  if (isCacheNamespaceId(saved.cacheNamespace)) return saved.cacheNamespace;
+  return saved.pinnedIdentityKey ? namespaceForIdentity(saved.pinnedIdentityKey) : namespaceForUrl(saved.url);
+}
+
+/** The record with its namespace fixed on it (the same object when it already was). */
+export function withCacheNamespace(saved: SavedConnection): SavedConnection {
+  const ns = namespaceOfSavedRecord(saved);
+  return !ns || saved.cacheNamespace === ns ? saved : { ...saved, cacheNamespace: ns };
 }
 
 /**
  * The namespace that may be shown while dialing `url`, before the daemon is
  * verified: the saved record's, when the record vouches for this dial (same
  * identity when both the record and the dial have one, otherwise one of the
- * record's endpoints). Null when nothing may be shown.
+ * record's endpoints, compared as `connectionMatchesEndpoint` does). Null when
+ * nothing may be shown.
  */
 export function vouchedCacheNamespace(
   saved: SavedConnection | null | undefined,
@@ -49,22 +60,35 @@ export function vouchedCacheNamespace(
   if (!saved) return null;
   const vouches = saved.pinnedIdentityKey && targetIdentityKey
     ? saved.pinnedIdentityKey === targetIdentityKey
-    : recordHasEndpoint(saved, url);
+    : connectionMatchesEndpoint(saved, url);
   return vouches ? namespaceOfSavedRecord(saved) : null;
 }
 
 /**
- * The namespace of a daemon whose identity was settled in the handshake: its
- * verified identity, or for a daemon without one the endpoint of the saved record
- * the dial belongs to (so LAN and tunnel share it), else the dialed URL.
+ * The namespace of a daemon whose identity was settled in the handshake.
+ * `dialRecord` is the saved record this dial belongs to (or none); its namespace
+ * is the daemon's when the record's daemon is the one verified:
+ *   - a verified identity equal to the record's pin, or a rotation chained from
+ *     it (`continuesFrom`): the record's namespace;
+ *   - any other verified identity (a new pairing, or a first pin on a record that
+ *     had none): that identity's own namespace;
+ *   - no identity, on an unpinned record: the record's namespace (LAN and tunnel
+ *     share it);
+ *   - otherwise: the dialed endpoint's.
  */
 export function verifiedCacheNamespace(
   verifiedIdentityKey: string | null,
   url: string,
   dialRecord: SavedConnection | null | undefined,
+  continuesFrom: string | null = null,
 ): string {
-  if (verifiedIdentityKey) return namespaceForIdentity(verifiedIdentityKey);
-  return dialRecord?.url ? namespaceForUrl(dialRecord.url) : namespaceForUrl(url);
+  const pin = dialRecord?.pinnedIdentityKey ?? null;
+  if (verifiedIdentityKey) {
+    if (pin && (pin === verifiedIdentityKey || pin === continuesFrom)) return namespaceOfSavedRecord(dialRecord)!;
+    return namespaceForIdentity(verifiedIdentityKey);
+  }
+  if (dialRecord?.url && !pin) return namespaceOfSavedRecord(dialRecord)!;
+  return namespaceForUrl(url);
 }
 
 /**
@@ -92,35 +116,33 @@ export function noteCacheLoaded(ns: string): void {
   shownNamespace = ns;
 }
 
+/** A dial started: memory may stay, but no cache write lands until the daemon is verified. */
+export function holdCacheWrites(): void {
+  setPersistNamespace(null);
+}
+
 /**
  * The verified daemon owns namespace `ns`: memory shows it and writes go to it.
- * The caller clears memory first when it showed another namespace.
+ * The caller clears memory first when it showed another namespace. Writes wait in
+ * persistence for any deletion of `ns` still queued (a Forget just before a
+ * re-pairing), and the retention pass keeps whatever is shown or written when its
+ * deletions are due.
  */
 export function enterCacheNamespace(ns: string): void {
   shownNamespace = ns;
   setPersistNamespace(ns);
-  void touchCacheNamespace(ns);
+  void touchCacheNamespace(ns, () => [shownNamespace]);
 }
 
 /**
- * The same daemon moved namespace without changing what it is: a URL-only
- * daemon's tunnel rotated, or a daemon rotated its identity under a cert from the
- * old one. Memory stays, and writes follow to the new namespace.
- */
-export function followCacheNamespace(from: string, to: string): void {
-  if (shownNamespace !== from) return;
-  enterCacheNamespace(to);
-}
-
-/**
- * A server was forgotten: delete its namespace. Writes to it stop first (memory
- * may still show it until the next dial hides it), and pending writes are voided.
- * Resolves false when storage refused; that daemon's data is then left alone,
- * and nothing shows it to another daemon.
+ * A server was forgotten: delete its namespace. Writes to it stop (memory may
+ * still show it until the next dial hides it), and its pending writes are voided;
+ * other daemons' pending writes are not touched. Resolves false when storage
+ * refused; that daemon's data is then left alone, and nothing shows it to another
+ * daemon.
  */
 export function forgetCacheNamespace(ns: string): Promise<boolean> {
   if (getPersistNamespace() === ns) setPersistNamespace(null);
-  cancelPendingPersists();
   return deleteCacheNamespace(ns);
 }
 

@@ -21,6 +21,12 @@
  * name the namespace explicitly. A namespace is never relabelled or shared, so a
  * wipe, a failed wipe or a slow wipe of one daemon's data cannot touch or expose
  * another's. Only the view mode and the rejected-credential marker are global.
+ *
+ * Namespace lifecycle (retention passes and deletions: Forget, eviction, Clear
+ * Session History) runs on one serial queue, and every write waits for the queue
+ * before it lands, so a deletion queued before a write can never remove it. A
+ * deletion bumps the namespace's epoch at once; a write scheduled before that
+ * bump is dropped instead of recreating what was deleted.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ChatMessage, SessionInfo } from './types';
@@ -76,6 +82,27 @@ function sessionMessagesKey(ns: string, sessionId: string): string {
 
 let _writeNamespace: string | null = null;
 
+/** Per-namespace deletion counter; a write scheduled under an older value is void. */
+const _nsEpochs = new Map<string, number>();
+
+function nsEpoch(ns: string): number {
+  return _nsEpochs.get(ns) ?? 0;
+}
+
+/** The one serial queue for namespace lifecycle (retention passes and deletions). */
+let _lifecycleTail: Promise<unknown> = Promise.resolve();
+
+function runSerial<T>(op: () => Promise<T>): Promise<T> {
+  const run = _lifecycleTail.then(op, op);
+  _lifecycleTail = run.catch(() => {});
+  return run;
+}
+
+/** Resolves once every lifecycle operation queued so far has finished. */
+function cacheLifecycleIdle(): Promise<void> {
+  return _lifecycleTail.then(() => {}, () => {});
+}
+
 /** Where persistence writes go from now on; null drops them (no verified daemon). */
 export function setPersistNamespace(ns: string | null): void {
   _writeNamespace = ns;
@@ -90,8 +117,11 @@ export function getPersistNamespace(): string | null {
 // ---------------------------------------------------------------------------
 
 interface DebouncedPersister {
-  schedule: (fn: () => Promise<void>) => void;
+  /** Schedule `fn`, a write to namespace `ns` (replaces any save still waiting). */
+  schedule: (fn: () => Promise<void>, ns: string) => void;
   cancel: () => void;
+  /** Cancel the waiting save only when it writes to `ns`. */
+  cancelFor: (ns: string) => void;
 }
 
 // #9938 — bumped by every wipe; a save that was scheduled (or already in flight
@@ -102,15 +132,24 @@ let _wipeEpoch = 0;
 function createDebouncedPersist(delayMs: number): DebouncedPersister {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: (() => Promise<void>) | null = null;
+  let pendingNs: string | null = null;
+
+  const cancel = (): void => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    pending = null;
+    pendingNs = null;
+  };
 
   return {
-    schedule(fn: () => Promise<void>): void {
+    schedule(fn: () => Promise<void>, ns: string): void {
       pending = fn;
+      pendingNs = ns;
       if (timer) return;
       timer = setTimeout(async () => {
         timer = null;
         const save = pending;
         pending = null;
+        pendingNs = null;
         if (save) {
           try {
             await save();
@@ -120,11 +159,35 @@ function createDebouncedPersist(delayMs: number): DebouncedPersister {
         }
       }, delayMs);
     },
-    cancel(): void {
-      if (timer) { clearTimeout(timer); timer = null; }
-      pending = null;
+    cancel,
+    cancelFor(ns: string): void {
+      if (pendingNs === ns) cancel();
     },
   };
+}
+
+/** Where a write goes, and the epochs it was scheduled under. */
+interface WriteTicket {
+  ns: string;
+  wipe: number;
+  nsEpoch: number;
+}
+
+/** A ticket for the current write namespace, or null when writes are dropped. */
+function writeTicket(): WriteTicket | null {
+  const ns = _writeNamespace;
+  return ns ? { ns, wipe: _wipeEpoch, nsEpoch: nsEpoch(ns) } : null;
+}
+
+/**
+ * Wait until a write may land: after the storage upgrade and after every queued
+ * lifecycle operation. False when its namespace (or everything) was deleted since
+ * it was scheduled. The caller issues its write synchronously after a true.
+ */
+async function writeMayLand(t: WriteTicket): Promise<boolean> {
+  await prepareCacheStorage();
+  await cacheLifecycleIdle();
+  return t.wipe === _wipeEpoch && t.nsEpoch === nsEpoch(t.ns);
 }
 
 // Separate debounce instances per data stream — prevents cross-clobbering
@@ -132,12 +195,20 @@ const _messagePersisters: Record<string, DebouncedPersister> = {};
 const _terminalPersister = createDebouncedPersist(1000);
 const _sessionListPersister = createDebouncedPersist(500);
 
-/** Get or create a per-session message debouncer */
-function getMessagePersister(sessionId: string): DebouncedPersister {
-  if (!_messagePersisters[sessionId]) {
-    _messagePersisters[sessionId] = createDebouncedPersist(500);
+/** Get or create a per-session message debouncer (per namespace: session ids are per daemon) */
+function getMessagePersister(ns: string, sessionId: string): DebouncedPersister {
+  const key = `${ns}:${sessionId}`;
+  if (!_messagePersisters[key]) {
+    _messagePersisters[key] = createDebouncedPersist(500);
   }
-  return _messagePersisters[sessionId];
+  return _messagePersisters[key];
+}
+
+/** Cancel the waiting writes to namespace `ns` only. */
+function cancelPendingPersistsFor(ns: string): void {
+  for (const persister of Object.values(_messagePersisters)) persister.cancelFor(ns);
+  _terminalPersister.cancelFor(ns);
+  _sessionListPersister.cancelFor(ns);
 }
 
 // ---------------------------------------------------------------------------
@@ -146,18 +217,16 @@ function getMessagePersister(sessionId: string): DebouncedPersister {
 
 /** Persist messages for a specific session (per-session debounce to prevent cross-clobbering) */
 export function persistSessionMessages(sessionId: string, messages: ChatMessage[]): void {
-  const ns = _writeNamespace;
-  if (!ns) return;
-  const epoch = _wipeEpoch;
-  getMessagePersister(sessionId).schedule(async () => {
+  const t = writeTicket();
+  if (!t) return;
+  getMessagePersister(t.ns, sessionId).schedule(async () => {
     // Keep only the last N messages, strip large base64 data
     const trimmed = messages.slice(-MAX_MESSAGES).map(stripLargeData);
     // Encrypt at rest — message bodies can echo secrets (#5644).
     const blob = await encryptForStorage(JSON.stringify(trimmed));
-    await prepareCacheStorage();
-    if (epoch !== _wipeEpoch) return;
-    await AsyncStorage.setItem(sessionMessagesKey(ns, sessionId), blob);
-  });
+    if (!(await writeMayLand(t))) return;
+    await AsyncStorage.setItem(sessionMessagesKey(t.ns, sessionId), blob);
+  }, t.ns);
 }
 
 /** Persist the active view mode */
@@ -171,14 +240,14 @@ export async function persistViewMode(mode: ViewMode): Promise<void> {
 
 /** Set (or with null, remove) one plaintext field of the current namespace. */
 async function persistNamespacedField(field: string, value: string | null): Promise<void> {
-  const ns = _writeNamespace;
-  if (!ns) return;
+  const t = writeTicket();
+  if (!t) return;
   try {
-    await prepareCacheStorage();
+    if (!(await writeMayLand(t))) return;
     if (value) {
-      await AsyncStorage.setItem(nsKey(ns, field), value);
+      await AsyncStorage.setItem(nsKey(t.ns, field), value);
     } else {
-      await AsyncStorage.removeItem(nsKey(ns, field));
+      await AsyncStorage.removeItem(nsKey(t.ns, field));
     }
   } catch {
     // Storage not available
@@ -192,33 +261,29 @@ export async function persistActiveSession(sessionId: string | null): Promise<vo
 
 /** Persist terminal buffer (debounced) */
 export function persistTerminalBuffer(buffer: string): void {
-  const ns = _writeNamespace;
-  if (!ns) return;
-  const epoch = _wipeEpoch;
+  const t = writeTicket();
+  if (!t) return;
   _terminalPersister.schedule(async () => {
     const trimmed = buffer.length > MAX_TERMINAL_SIZE
       ? buffer.slice(-MAX_TERMINAL_SIZE)
       : buffer;
     // Encrypt at rest — terminal output can echo secrets (#5644).
     const blob = await encryptForStorage(trimmed);
-    await prepareCacheStorage();
-    if (epoch !== _wipeEpoch) return;
-    await AsyncStorage.setItem(nsKey(ns, FIELD_TERMINAL_BUFFER), blob);
-  });
+    if (!(await writeMayLand(t))) return;
+    await AsyncStorage.setItem(nsKey(t.ns, FIELD_TERMINAL_BUFFER), blob);
+  }, t.ns);
 }
 
 /** Persist the session list (debounced) */
 export function persistSessionList(sessions: SessionInfo[]): void {
-  const ns = _writeNamespace;
-  if (!ns) return;
-  const epoch = _wipeEpoch;
+  const t = writeTicket();
+  if (!t) return;
   _sessionListPersister.schedule(async () => {
     // Encrypt at rest — session metadata carries cwd / names (#5644).
     const blob = await encryptForStorage(JSON.stringify(sessions));
-    await prepareCacheStorage();
-    if (epoch !== _wipeEpoch) return;
-    await AsyncStorage.setItem(nsKey(ns, FIELD_SESSION_LIST), blob);
-  });
+    if (!(await writeMayLand(t))) return;
+    await AsyncStorage.setItem(nsKey(t.ns, FIELD_SESSION_LIST), blob);
+  }, t.ns);
 }
 
 /** Persist the last active conversation ID for auto-resume on reconnect */
@@ -415,26 +480,32 @@ export function cancelPendingPersists(): void {
 /**
  * Clear all persisted session data, every daemon's (e.g., on "Clear Session History").
  * #9600: the rejected-credential marker is not session history; it outlives this wipe.
+ * Writes scheduled before the call are void at once; the removal runs in the
+ * lifecycle queue.
  */
-export async function clearPersistedState(): Promise<void> {
+export function clearPersistedState(): Promise<void> {
   cancelPendingPersists();
-  try {
-    const allKeys = await AsyncStorage.getAllKeys();
-    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL);
-    if (persistKeys.length > 0) {
-      await AsyncStorage.multiRemove(persistKeys);
+  return runSerial(async () => {
+    try {
+      const allKeys = await AsyncStorage.getAllKeys();
+      const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL);
+      if (persistKeys.length > 0) {
+        await AsyncStorage.multiRemove(persistKeys);
+      }
+    } catch {
+      // Storage not available
     }
-  } catch {
-    // Storage not available
-  }
+  });
 }
 
-/**
- * Delete one daemon's namespace. Touches no other key, so it cannot race another
- * daemon's writes; a failure leaves only that daemon's data, which nothing else
- * reads. Resolves false when storage refused.
- */
-export async function deleteCacheNamespace(ns: string): Promise<boolean> {
+/** Void every write to `ns` scheduled so far: the waiting ones and any in flight. */
+function voidWritesTo(ns: string): void {
+  _nsEpochs.set(ns, nsEpoch(ns) + 1);
+  cancelPendingPersistsFor(ns);
+}
+
+/** Remove `ns`'s keys now (inside a lifecycle slot). False when storage refused. */
+async function removeNamespaceKeys(ns: string): Promise<boolean> {
   try {
     const prefix = nsPrefix(ns);
     const keys = (await AsyncStorage.getAllKeys()).filter((k) => k.startsWith(prefix));
@@ -446,30 +517,59 @@ export async function deleteCacheNamespace(ns: string): Promise<boolean> {
 }
 
 /**
- * Mark `ns` as just used and keep at most MAX_CACHE_NAMESPACES namespaces on
- * disk: `ns` plus the most recently used others; the oldest are deleted.
+ * Delete one daemon's namespace (Forget). Writes to it scheduled before the call
+ * are void at once, and only those: another daemon's pending writes stay. The
+ * removal runs in the lifecycle queue, and writes scheduled after the call wait
+ * for it, so a re-pairing of the same daemon keeps what it writes. Touches no
+ * other key. Resolves false when storage refused (that daemon's data is left,
+ * and nothing else reads it).
  */
-export async function touchCacheNamespace(ns: string): Promise<void> {
-  try {
-    await prepareCacheStorage();
-    await AsyncStorage.setItem(nsKey(ns, FIELD_TOUCHED), String(Date.now()));
-    const keys = await AsyncStorage.getAllKeys();
-    const namespaces = new Set<string>();
-    for (const k of keys) {
-      if (!k.startsWith(KEY_NS_PREFIX)) continue;
-      const id = k.slice(KEY_NS_PREFIX.length).split('_')[0];
-      if (id && id !== ns) namespaces.add(id);
+export function deleteCacheNamespace(ns: string): Promise<boolean> {
+  voidWritesTo(ns);
+  return runSerial(() => removeNamespaceKeys(ns));
+}
+
+/**
+ * Mark `ns` as just used and keep at most MAX_CACHE_NAMESPACES namespaces on
+ * disk: `ns` plus the most recently used others; the oldest are deleted. Runs in
+ * the lifecycle queue: the ranking is read inside its slot, and a namespace that
+ * is in use when its deletion is due (the write namespace, or one `inUse` names,
+ * read at that moment) is kept. A pass for a namespace deleted after it was
+ * queued does nothing.
+ */
+export function touchCacheNamespace(ns: string, inUse: () => ReadonlyArray<string | null> = () => []): Promise<void> {
+  const scheduled: WriteTicket = { ns, wipe: _wipeEpoch, nsEpoch: nsEpoch(ns) };
+  const isInUse = (id: string) => id === _writeNamespace || inUse().includes(id);
+  return runSerial(async () => {
+    try {
+      await prepareCacheStorage();
+      if (scheduled.wipe !== _wipeEpoch || scheduled.nsEpoch !== nsEpoch(ns)) return;
+      await AsyncStorage.setItem(nsKey(ns, FIELD_TOUCHED), String(Date.now()));
+      const keys = await AsyncStorage.getAllKeys();
+      const namespaces = new Set<string>();
+      for (const k of keys) {
+        if (!k.startsWith(KEY_NS_PREFIX)) continue;
+        const id = k.slice(KEY_NS_PREFIX.length).split('_')[0];
+        if (id && id !== ns) namespaces.add(id);
+      }
+      if (namespaces.size <= MAX_CACHE_NAMESPACES - 1) return;
+      const others = [...namespaces];
+      const touched = await AsyncStorage.multiGet(others.map((id) => nsKey(id, FIELD_TOUCHED)));
+      const ranked = others
+        .map((id, i) => ({ id, at: Number(touched[i]?.[1]) || 0 }))
+        .sort((a, b) => b.at - a.at);
+      for (const { id } of ranked.slice(MAX_CACHE_NAMESPACES - 1)) {
+        const prefix = nsPrefix(id);
+        const victimKeys = (await AsyncStorage.getAllKeys()).filter((k) => k.startsWith(prefix));
+        // Live check right before the removal: the daemon may have come back meanwhile.
+        if (isInUse(id)) continue;
+        voidWritesTo(id);
+        if (victimKeys.length > 0) await AsyncStorage.multiRemove(victimKeys);
+      }
+    } catch {
+      // Storage not available: retried on the next connect
     }
-    if (namespaces.size <= MAX_CACHE_NAMESPACES - 1) return;
-    const others = [...namespaces];
-    const touched = await AsyncStorage.multiGet(others.map((id) => nsKey(id, FIELD_TOUCHED)));
-    const ranked = others
-      .map((id, i) => ({ id, at: Number(touched[i]?.[1]) || 0 }))
-      .sort((a, b) => b.at - a.at);
-    for (const { id } of ranked.slice(MAX_CACHE_NAMESPACES - 1)) await deleteCacheNamespace(id);
-  } catch {
-    // Storage not available: retried on the next connect
-  }
+  });
 }
 
 /** Parse the unreleased owner record into the namespace it named, or null. */
@@ -531,6 +631,7 @@ export function prepareCacheStorage(): Promise<void> {
 export function _resetForTesting(): void {
   _storageReady = null;
   _writeNamespace = null;
+  _lifecycleTail = Promise.resolve();
   for (const persister of Object.values(_messagePersisters)) {
     persister.cancel();
   }

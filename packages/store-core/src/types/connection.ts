@@ -54,6 +54,13 @@ export interface SavedConnection {
    * first use after upgrade (trust continuity).
    */
   pinnedIdentityKey?: string;
+  /**
+   * #9938 (app) — the storage namespace of this daemon's cached session state.
+   * Assigned once when the record is created for a daemon and kept while its
+   * endpoints change or its identity rotates, so every read, write and Forget of
+   * this record's cache names the same namespace. A hash, never a URL or key.
+   */
+  cacheNamespace?: string;
 }
 
 export interface ConnectedClient {
