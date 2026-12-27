@@ -153,6 +153,16 @@ import {
  * because a stated gap nobody has measured and a closed one look identical from
  * outside.
  *
+ * PLATFORM COVERAGE (#9979)
+ * --------------------------
+ * Only the seven subtests that spawn `vitest list --filesOnly` skip on win32.
+ * They validate shared repo discovery config, not Windows path semantics;
+ * Linux Server Tests runs this same file, including the fail-closed controls.
+ * Windows probes exceeded even the raised 90s timeout under concurrent CI load
+ * (PRs #10022, #10024 and #10026). Every other subtest, including the empty
+ * exemption roster refusal that runs before spawning, still runs on Windows.
+ * Do not exempt this entire file in WINDOWS_EXEMPT.
+ *
  * WHAT THIS DELIBERATELY DOES NOT CLAIM
  * -------------------------------------
  * That the step will RUN. A `run:` inside a job gated by `if:`, reachable only
@@ -253,10 +263,8 @@ function assertVitestDiscovers(entry, configPath, candidates = exemptedSuites(en
     `${entry.tree} has no tracked suites under its exemption; remove the entry rather than pass an empty check`)
   const root = join(REPO_ROOT, entry.tree)
   const cli = join(REPO_ROOT, 'node_modules/vitest/vitest.mjs')
-  // The full Windows server suite runs these probes while hundreds of other
-  // tests contend for the host. Run 40146745239 measured one 30s timeout and
-  // another successful discovery at 28.5s; 90s gives 3x that measured start
-  // while bounding all seven probes well below this job's 20-minute ceiling.
+  // Bound discovery even on non-Windows hosts; the Windows callers skip these
+  // config-only probes because they exceed this limit under CI load (#9979).
   const result = spawnSync(process.execPath, [cli, 'list', '--filesOnly', '--config', configPath], {
     cwd: root, encoding: 'utf8', timeout: 90_000,
   })
@@ -781,7 +789,7 @@ describe('the GLOB_COVERED exemptions are still true (#7637)', () => {
       )
     })
 
-    it(`${entry.tree}'s runner still discovers every exempted suite`, () => {
+    it(`${entry.tree}'s runner still discovers every exempted suite`, { skip: process.platform === 'win32' && 'Vitest config discovery is covered on Linux; Windows probes time out under CI load (#9979)' }, () => {
       // Test discovery, not the spelling of its config, is the exemption's
       // premise. This catches include/exclude/dir/root narrowing while letting
       // coverage.include and coverage.exclude select instrumented sources.
@@ -1842,7 +1850,7 @@ describe('the fail-closed controls go RED — one synthetic collapse at a time (
         }
       }
 
-      it(`${entry.tree}: nested coverage include/exclude preserve the exempted suite`, () => {
+      it(`${entry.tree}: nested coverage include/exclude preserve the exempted suite`, { skip: process.platform === 'win32' && 'Vitest config discovery is covered on Linux; Windows probes time out under CI load (#9979)' }, () => {
         withConfig("{ coverage: { include: ['src/**/*.ts'], exclude: ['src/**/*.test.ts'] } }",
           config => assertVitestDiscovers(entry, config))
       })
@@ -1852,7 +1860,7 @@ describe('the fail-closed controls go RED — one synthetic collapse at a time (
           /has no tracked suites under its exemption/)
       })
 
-      it(`${entry.tree}: discovering one of two exempted suites fails`, () => {
+      it(`${entry.tree}: discovering one of two exempted suites fails`, { skip: process.platform === 'win32' && 'Vitest config discovery is covered on Linux; Windows probes time out under CI load (#9979)' }, () => {
         const root = join(REPO_ROOT, entry.tree)
         const directory = mkdtempSync(join(root, 'scripts/__tests__/coverage-discovery-'))
         const second = join(directory, 'second.test.mjs')
@@ -1880,7 +1888,7 @@ describe('the fail-closed controls go RED — one synthetic collapse at a time (
         ['dir', "'src'"],
         ['root', "'src'"],
       ]) {
-        it(`${entry.tree}: test.${key} narrowing removes the exempted suite`, () => {
+        it(`${entry.tree}: test.${key} narrowing removes the exempted suite`, { skip: process.platform === 'win32' && 'Vitest config discovery is covered on Linux; Windows probes time out under CI load (#9979)' }, () => {
           withConfig(`{ ${key}: ${value} }`, config => {
             assert.throws(() => assertVitestDiscovers(entry, config),
               /does not discover exempted suites/)

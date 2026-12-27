@@ -2060,6 +2060,17 @@ by **no workflow step** (verified), so it would then be discovered by nothing an
 enumerated by nothing. `#7504` reproduced through the block written to prevent
 it.
 
+The exemption now checks native `vitest list --filesOnly` output, with positive
+and negative controls for coverage settings and discovery narrowing. In `#9979`,
+only the seven subtests that spawn Vitest skip on Windows: those probes exceeded
+even a raised 90s timeout under concurrent CI load (PRs `#10022`, `#10024` and
+`#10026`). They check shared repo config, not Windows path semantics. Linux's
+Server Tests still runs every discovery check and its fail-closed controls;
+Windows still runs every other subtest, including the empty-exemption refusal
+before spawning. The file stays outside `WINDOWS_EXEMPT`. The skip is not a
+reason to accept a vacuous exemption: narrowing discovery must still make the
+non-Windows check go red.
+
 **The half a synthetic case cannot reach, and the claim that was wrong about
 it.** Extracting each control into a pure function proves the *assertion* fires.
 It does not prove the assertion is still *called*. The fix threaded each control
