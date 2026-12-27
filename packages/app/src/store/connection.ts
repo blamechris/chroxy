@@ -1159,7 +1159,14 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       } else if (marker.kind === 'forget') {
         try {
           // Only if the record still holds the rejected token when the wipe runs.
-          await clearSavedCredentials({ onlyIfToken: rejected.token });
+          const wiped = await clearSavedCredentials({ onlyIfToken: rejected.token });
+          // #9938 — finish the interrupted Forget: the forgotten record's cache goes
+          // too (not when a new pairing replaced the record: it may be that daemon).
+          const forgottenNs = wiped ? namespaceOfSavedRecord(rejected) : null;
+          if (forgottenNs) {
+            await storageReady;
+            await forgetCacheNamespace(forgottenNs);
+          }
           // Wiped, or a new pairing replaced it meanwhile: either way the marker is spent.
           await dropRejectedMarkerByFp(marker.fp);
           const lifecycle = useConnectionLifecycleStore.getState();

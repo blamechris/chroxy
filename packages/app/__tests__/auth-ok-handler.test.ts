@@ -36,6 +36,7 @@ jest.mock('../src/store/persistence', () => ({
   touchCacheNamespace: jest.fn(() => Promise.resolve()),
   deleteCacheNamespace: jest.fn(() => Promise.resolve(true)),
   prepareCacheStorage: jest.fn(() => Promise.resolve()),
+  persistActiveSession: jest.fn(() => Promise.resolve()),
   persistRejectedCredential: jest.fn(() => Promise.resolve()),
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
@@ -385,6 +386,9 @@ describe('auth_ok handler', () => {
       // Number.isFinite guard so the client never stores an unusable timeout.
       for (const bad of [0, -1, NaN, Infinity, -Infinity, 'twenty minutes', null]) {
         jest.clearAllMocks();
+        // #9938 — each iteration is a separate connection with no saved record, so a
+        // fresh cache namespace; nothing of the previous one is in memory.
+        _resetCacheNamespaceForTesting();
         const ctx = createMockConnectionContext({ url: 'wss://t', token: 'tok', socket: mockSocket });
         handleMessage(createAuthOkMessage({ resultTimeoutMs: bad }), ctx);
         expect(mockSetServerInfo).toHaveBeenCalledWith(expect.objectContaining({

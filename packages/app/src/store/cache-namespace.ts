@@ -4,9 +4,9 @@
  *
  * Storage is per daemon (see persistence.ts). The namespace belongs to the saved
  * connection record: `cacheNamespace` is assigned once when the record is created
- * for a daemon (from its verified identity key, else from the endpoint first
- * verified) and kept while the record's URLs change, its tunnel rotates or its
- * identity rotates under a cert from the pinned key. Reads, writes and Forget of a
+ * for a daemon (from its verified identity key, else a random id: a URL does not
+ * identify a daemon) and kept while the record's URLs change, its tunnel rotates
+ * or its identity rotates under a cert from the pinned key. Reads, writes and Forget of a
  * record's cache all name that one namespace, so nothing is ever stranded under
  * an old name or relabelled from one daemon to another. This module only tracks
  * what memory holds:
@@ -17,7 +17,7 @@
  *   - writes never go anywhere while no daemon is verified.
  */
 import { connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
-import { namespaceForIdentity, namespaceForUrl } from './cache-namespace-id';
+import { namespaceForIdentity, randomCacheNamespace } from './cache-namespace-id';
 import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace } from './persistence';
 
 /** Namespace of the cached state in memory; null when memory holds nothing attributable. */
@@ -30,27 +30,33 @@ export function isCacheNamespaceId(value: unknown): value is string {
 
 /**
  * The namespace a saved connection record's daemon keeps its cache in: the
- * record's own `cacheNamespace`. A record from before that field derives it from
- * its pin, else its `url` (then stores it: see `withCacheNamespace`).
+ * record's own `cacheNamespace`. A record from before that field has one only
+ * when it is pinned (its identity's); an unpinned one has none yet, so nothing
+ * stored is attributed to it (see `withCacheNamespace`).
  */
 export function namespaceOfSavedRecord(saved: SavedConnection | null | undefined): string | null {
   if (!saved?.url) return null;
   if (isCacheNamespaceId(saved.cacheNamespace)) return saved.cacheNamespace;
-  return saved.pinnedIdentityKey ? namespaceForIdentity(saved.pinnedIdentityKey) : namespaceForUrl(saved.url);
+  return saved.pinnedIdentityKey ? namespaceForIdentity(saved.pinnedIdentityKey) : null;
 }
 
-/** The record with its namespace fixed on it (the same object when it already was). */
+/**
+ * The record with its namespace fixed on it (the same object when it already
+ * was): its own, else a fresh random one for an unpinned record.
+ */
 export function withCacheNamespace(saved: SavedConnection): SavedConnection {
-  const ns = namespaceOfSavedRecord(saved);
-  return !ns || saved.cacheNamespace === ns ? saved : { ...saved, cacheNamespace: ns };
+  const ns = namespaceOfSavedRecord(saved) ?? randomCacheNamespace();
+  return saved.cacheNamespace === ns ? saved : { ...saved, cacheNamespace: ns };
 }
 
 /**
  * The namespace that may be shown while dialing `url`, before the daemon is
- * verified: the saved record's, when the record vouches for this dial (same
- * identity when both the record and the dial have one, otherwise one of the
- * record's endpoints, compared as `connectionMatchesEndpoint` does). Null when
- * nothing may be shown.
+ * verified: the saved record's, when the record vouches for this dial. A pinned
+ * record vouches for a dial with the same identity; a dial that carries an
+ * identity (a QR pairing) is vouched for by nothing else, since an unpinned
+ * record cannot say which daemon it was. Otherwise one of the record's endpoints
+ * must match, compared as `connectionMatchesEndpoint` does. Null when nothing may
+ * be shown.
  */
 export function vouchedCacheNamespace(
   saved: SavedConnection | null | undefined,
@@ -58,9 +64,9 @@ export function vouchedCacheNamespace(
   targetIdentityKey: string | null,
 ): string | null {
   if (!saved) return null;
-  const vouches = saved.pinnedIdentityKey && targetIdentityKey
-    ? saved.pinnedIdentityKey === targetIdentityKey
-    : connectionMatchesEndpoint(saved, url);
+  let vouches: boolean;
+  if (targetIdentityKey) vouches = saved.pinnedIdentityKey === targetIdentityKey;
+  else vouches = connectionMatchesEndpoint(saved, url);
   return vouches ? namespaceOfSavedRecord(saved) : null;
 }
 
@@ -73,12 +79,11 @@ export function vouchedCacheNamespace(
  *   - any other verified identity (a new pairing, or a first pin on a record that
  *     had none): that identity's own namespace;
  *   - no identity, on an unpinned record: the record's namespace (LAN and tunnel
- *     share it);
- *   - otherwise: the dialed endpoint's.
+ *     share it), or a fresh one if it has none yet;
+ *   - otherwise: a fresh random namespace (a new record's).
  */
 export function verifiedCacheNamespace(
   verifiedIdentityKey: string | null,
-  url: string,
   dialRecord: SavedConnection | null | undefined,
   continuesFrom: string | null = null,
 ): string {
@@ -87,8 +92,8 @@ export function verifiedCacheNamespace(
     if (pin && (pin === verifiedIdentityKey || pin === continuesFrom)) return namespaceOfSavedRecord(dialRecord)!;
     return namespaceForIdentity(verifiedIdentityKey);
   }
-  if (dialRecord?.url && !pin) return namespaceOfSavedRecord(dialRecord)!;
-  return namespaceForUrl(url);
+  if (dialRecord?.url && !pin) return namespaceOfSavedRecord(dialRecord) ?? randomCacheNamespace();
+  return randomCacheNamespace();
 }
 
 /**

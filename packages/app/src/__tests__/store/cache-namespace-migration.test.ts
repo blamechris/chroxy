@@ -12,7 +12,7 @@ import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { saveConnection } from '../../store/message-handler';
 import { encryptForStorage } from '../../store/persist-crypto';
 import { _resetForTesting, prepareCacheStorage } from '../../store/persistence';
-import { namespaceForIdentity, namespaceForUrl } from '../../store/cache-namespace-id';
+import { namespaceForIdentity } from '../../store/cache-namespace-id';
 import { _resetCacheNamespaceForTesting } from '../../store/cache-namespace';
 
 const P = 'chroxy_persist_';
@@ -66,15 +66,16 @@ describe('shared cache upgrade (#9938)', () => {
     expect(await AsyncStorage.getItem(`${P}view_mode`)).toBe('terminal'); // global, stays
   });
 
-  it('a URL-only owner record moves it into that endpoint\'s namespace', async () => {
+  it('a URL-only owner record: discarded (a URL does not identify a daemon)', async () => {
     await writeSharedCache('A');
     await AsyncStorage.setItem(OWNER, JSON.stringify({ url: URL_A, identityKey: null }));
     await saveConnection(`${URL_A}/`, 'tok-a');
 
     await useConnectionStore.getState().loadSavedConnection();
 
-    expect(shownA()).toBe(true);
-    expect(await AsyncStorage.getItem(`${P}ns_${namespaceForUrl(URL_A)}_active_session_id`)).toBe('s-A');
+    expect(shownA()).toBe(false);
+    const keys = await AsyncStorage.getAllKeys();
+    expect(keys.filter((k) => k.startsWith(P) && k !== `${P}view_mode`)).toEqual([]);
   });
 
   it('the moved cache is not shown for a different saved server', async () => {

@@ -243,8 +243,8 @@ import type {
 } from './types';
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
-import { verifiedCacheNamespace, namespaceOfSavedRecord, shownCacheNamespace, enterCacheNamespace, isCacheNamespaceId } from './cache-namespace';
-import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
+import { verifiedCacheNamespace, withCacheNamespace, shownCacheNamespace, enterCacheNamespace, isCacheNamespaceId } from './cache-namespace';
+import { clearPersistedSession, persistActiveSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
 import { attributeDirectoryListing } from './directory-listing-requests';
@@ -1876,9 +1876,10 @@ function saveConnectionRecord(record: SavedConnection): Promise<void> {
 }
 
 /**
- * #9938 — store the cache namespace derived for a record saved without one, only
- * while the stored record is still that one (a pairing saved meanwhile wins).
- * Never rejects.
+ * #9938 — store the cache namespace assigned to a record saved without one:
+ * compare-and-set on absence. Written only while the stored record is still that
+ * one (same url and token) and still has no namespace; a pairing or a verified
+ * connection saved meanwhile wins. Never rejects.
  */
 export function saveCacheNamespaceIfOwned(record: SavedConnection): Promise<void> {
   if (!isCacheNamespaceId(record.cacheNamespace)) return Promise.resolve();
@@ -1894,7 +1895,7 @@ export function saveCacheNamespaceIfOwned(record: SavedConnection): Promise<void
       } catch {
         // corrupt: replaced below
       }
-      if (meta.cacheNamespace === record.cacheNamespace) return;
+      if (isCacheNamespaceId(meta.cacheNamespace)) return;
       meta.cacheNamespace = record.cacheNamespace;
       await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
     } catch {
@@ -1928,9 +1929,9 @@ export function persistVerifiedConnection(
   const prev = useConnectionLifecycleStore.getState().savedConnection;
   const base: SavedConnection = ownedConnection ?? (connectionMatchesEndpoint(prev, connectedUrl) ? prev! : { url: connectedUrl, token });
   const ns = cacheNamespace
-    ?? namespaceOfSavedRecord({ ...base, pinnedIdentityKey: pinnedIdentityKey || base.pinnedIdentityKey });
+    ?? withCacheNamespace({ ...base, pinnedIdentityKey: pinnedIdentityKey || base.pinnedIdentityKey }).cacheNamespace;
   const next = recordVerifiedLanCandidate(base, connectedUrl, token);
-  if (ns) next.cacheNamespace = ns;
+  next.cacheNamespace = ns;
   // `url` tracks the last-dialed endpoint for backward compat / manual flows.
   next.url = connectedUrl;
   // #5536 — a freshly pinned key wins; otherwise keep the prior record's pin.
@@ -1987,10 +1988,9 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
     next.url = newTunnelUrl;
   }
   if (next.url === prev.url && next.tunnelUrl === prev.tunnelUrl) return false;
-  // #9938 — the same record, so the same cache namespace: fixed on the record
-  // before its URL changes (a record saved without one would derive another).
-  const ns = namespaceOfSavedRecord(prev);
-  if (ns) next.cacheNamespace = ns;
+  // #9938 — the same record, so the same cache namespace (fixed on it here if it
+  // was saved without one).
+  next.cacheNamespace = withCacheNamespace(prev).cacheNamespace;
   void saveConnectionRecord(next);
   useConnectionLifecycleStore.getState().setSavedConnection(next);
   if (_connectionContext?.token === next.token && connectionMatchesEndpoint(_connectionContext.savedConnection, prev.url)) _connectionContext.savedConnection = next;
@@ -2115,12 +2115,21 @@ function settleCachedStateOwner(ctx: ConnectionContext, verifiedIdentityKey: str
   const saved = useConnectionLifecycleStore.getState().savedConnection;
   const record = ctx.savedConnection
     ?? (verifiedIdentityKey && saved?.pinnedIdentityKey === verifiedIdentityKey ? saved : null);
-  const ns = verifiedCacheNamespace(verifiedIdentityKey, ctx.url, record, continuesFrom);
+  const ns = verifiedCacheNamespace(verifiedIdentityKey, record, continuesFrom);
   settledCacheNamespaces.set(ctx, ns);
   const shown = shownCacheNamespace();
   // Nothing attributable in memory (fresh start, or already hidden): nothing to clear.
   if (shown !== null && shown !== ns) getStore().getState().hideCachedState();
   enterCacheNamespace(ns);
+  // Writes were held while unverified: a session switch made meanwhile (on a
+  // reconnect, memory stays) is persisted now. A fresh connect cleared memory
+  // before this point, and the stored values stay until the daemon's data lands.
+  const { activeSessionId, sessions } = getStore().getState();
+  if (activeSessionId) {
+    void persistActiveSession(activeSessionId);
+    const conversationId = sessions.find((x) => x.sessionId === activeSessionId)?.conversationId;
+    if (conversationId) void persistLastConversationId(conversationId);
+  }
 }
 
 /**

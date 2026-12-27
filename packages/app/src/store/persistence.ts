@@ -15,7 +15,8 @@
  *
  * #9938 — every daemon's cached state lives in its own namespace:
  * `chroxy_persist_ns_<id>_<field>`, where `<id>` is a hash of the daemon's
- * verified identity key, or of its endpoint URL for a daemon without one. Writes
+ * verified identity key, or for a daemon without one a random id kept on its
+ * saved connection record. Writes
  * go to the namespace set by `setPersistNamespace()` when they are scheduled, and
  * are dropped while none is set (a dial whose daemon is not verified yet). Loads
  * name the namespace explicitly. A namespace is never relabelled or shared, so a
@@ -31,7 +32,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ChatMessage, SessionInfo } from './types';
 import { encryptForStorage, decryptForStorage } from './persist-crypto';
-import { namespaceForIdentity, namespaceForUrl } from './cache-namespace-id';
+import { namespaceForIdentity } from './cache-namespace-id';
 
 const KEY_PREFIX = 'chroxy_persist_';
 const KEY_VIEW_MODE = `${KEY_PREFIX}view_mode`;
@@ -190,25 +191,27 @@ async function writeMayLand(t: WriteTicket): Promise<boolean> {
   return t.wipe === _wipeEpoch && t.nsEpoch === nsEpoch(t.ns);
 }
 
-// Separate debounce instances per data stream — prevents cross-clobbering
-const _messagePersisters: Record<string, DebouncedPersister> = {};
-const _terminalPersister = createDebouncedPersist(1000);
-const _sessionListPersister = createDebouncedPersist(500);
+// Separate debounce instances per namespace and data stream — prevents
+// cross-clobbering, including one daemon's pending save replacing another's.
+const _persisters: Record<string, DebouncedPersister> = {};
 
-/** Get or create a per-session message debouncer (per namespace: session ids are per daemon) */
-function getMessagePersister(ns: string, sessionId: string): DebouncedPersister {
-  const key = `${ns}:${sessionId}`;
-  if (!_messagePersisters[key]) {
-    _messagePersisters[key] = createDebouncedPersist(500);
+/** Get or create the debouncer of one data stream of namespace `ns`. */
+function persisterFor(ns: string, stream: string, delayMs: number): DebouncedPersister {
+  const key = `${ns}:${stream}`;
+  if (!_persisters[key]) {
+    _persisters[key] = createDebouncedPersist(delayMs);
   }
-  return _messagePersisters[key];
+  return _persisters[key];
+}
+
+/** Per-session message debouncer (session ids are per daemon, so per namespace too). */
+function getMessagePersister(ns: string, sessionId: string): DebouncedPersister {
+  return persisterFor(ns, `messages_${sessionId}`, 500);
 }
 
 /** Cancel the waiting writes to namespace `ns` only. */
 function cancelPendingPersistsFor(ns: string): void {
-  for (const persister of Object.values(_messagePersisters)) persister.cancelFor(ns);
-  _terminalPersister.cancelFor(ns);
-  _sessionListPersister.cancelFor(ns);
+  for (const persister of Object.values(_persisters)) persister.cancelFor(ns);
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +266,7 @@ export async function persistActiveSession(sessionId: string | null): Promise<vo
 export function persistTerminalBuffer(buffer: string): void {
   const t = writeTicket();
   if (!t) return;
-  _terminalPersister.schedule(async () => {
+  persisterFor(t.ns, FIELD_TERMINAL_BUFFER, 1000).schedule(async () => {
     const trimmed = buffer.length > MAX_TERMINAL_SIZE
       ? buffer.slice(-MAX_TERMINAL_SIZE)
       : buffer;
@@ -278,7 +281,7 @@ export function persistTerminalBuffer(buffer: string): void {
 export function persistSessionList(sessions: SessionInfo[]): void {
   const t = writeTicket();
   if (!t) return;
-  _sessionListPersister.schedule(async () => {
+  persisterFor(t.ns, FIELD_SESSION_LIST, 500).schedule(async () => {
     // Encrypt at rest — session metadata carries cwd / names (#5644).
     const blob = await encryptForStorage(JSON.stringify(sessions));
     if (!(await writeMayLand(t))) return;
@@ -472,9 +475,7 @@ export async function clearPersistedSession(sessionId: string, ns: string | null
 /** Discard every debounced write not yet flushed, and void any already encrypting. */
 export function cancelPendingPersists(): void {
   _wipeEpoch++;
-  for (const persister of Object.values(_messagePersisters)) persister.cancel();
-  _terminalPersister.cancel();
-  _sessionListPersister.cancel();
+  for (const persister of Object.values(_persisters)) persister.cancel();
 }
 
 /**
@@ -572,13 +573,16 @@ export function touchCacheNamespace(ns: string, inUse: () => ReadonlyArray<strin
   });
 }
 
-/** Parse the unreleased owner record into the namespace it named, or null. */
+/**
+ * Parse the unreleased owner record into the namespace it named, or null. Only
+ * an identity owner names one: a URL-only owner's data cannot be tied to a
+ * per-record namespace (a URL does not identify a daemon), so it is discarded.
+ */
 function legacyOwnerNamespace(raw: string | null): string | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
     if (typeof parsed?.identityKey === 'string' && parsed.identityKey) return namespaceForIdentity(parsed.identityKey);
-    if (typeof parsed?.url === 'string' && parsed.url) return namespaceForUrl(parsed.url);
   } catch {
     // corrupt
   }
@@ -587,7 +591,7 @@ function legacyOwnerNamespace(raw: string | null): string | null {
 
 /**
  * One-time upgrade from the shared, un-namespaced cache. Its data moves into the
- * namespace a readable owner record names (unreleased #9938 builds wrote one);
+ * identity namespace a readable owner record names (unreleased #9938 builds wrote one);
  * without one there is no way to tell whose it is, so it is discarded. A key
  * already present in the namespace is newer and is kept. Never rejects; a
  * failure leaves the old keys for the next start, and nothing reads them.
@@ -632,15 +636,13 @@ export function _resetForTesting(): void {
   _storageReady = null;
   _writeNamespace = null;
   _lifecycleTail = Promise.resolve();
-  for (const persister of Object.values(_messagePersisters)) {
+  for (const persister of Object.values(_persisters)) {
     persister.cancel();
   }
-  // Clear the per-session map so tests start fresh
-  for (const key of Object.keys(_messagePersisters)) {
-    delete _messagePersisters[key];
+  // Clear the map so tests start fresh
+  for (const key of Object.keys(_persisters)) {
+    delete _persisters[key];
   }
-  _terminalPersister.cancel();
-  _sessionListPersister.cancel();
 }
 
 /** Strip base64 image data from messages to keep storage bounded */
