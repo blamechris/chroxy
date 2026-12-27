@@ -108,11 +108,17 @@ const quotedForm = (open, plain, esc, close) =>
 // `-----BEGIN`, and the standalone PEM pattern could no longer find a start.
 const SENSITIVE_PATTERNS = [
   // URL user-info: retain the scheme and user name; only the named group is secret.
-  // The left boundary permits one start per scheme run, preventing quadratic retries on
-  // long near-schemes. Scheme, user name and password runs have disjoint separators;
-  // authority runs exclude '/', so later scheme starts cannot overlap a failed scan.
+  // User-info ends at the LAST '@' in the authority; the FIRST ':' starts the password.
+  // Scheme-relative '//' must start a token: start of input, whitespace, a quote/backtick,
+  // '(', '[', '{', '=' or '<'. No whitespace may follow '//', so '// note: x@y' stays prose;
+  // a path's internal '//' has no token boundary and stays untouched.
+  // Known limits: a raw '/', '?', '#' or '\\' in a password is not RFC-valid and is not
+  // masked. A URL glued to a leading digit or '-', '.', '+', '_' is not masked either.
+  // Linear: one start per scheme run; authority runs exclude '/', so later scheme or
+  // scheme-relative starts cannot overlap a failed scan. The user run stops at the first
+  // colon and the greedy password run backtracks only to the last '@', scanning each once.
   // Run before key assignments so a user named "password" keeps the URL formatting.
-  /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/:@?#"<>`\\]*:(?<urlPassword>[^\s/?#"<>`\\]+)(?=@)/dg,
+  /(?:(?<![A-Za-z0-9+._-])[A-Za-z][A-Za-z0-9+.-]*:|(?<![^\s"'`([{=<]))\/\/[^\s/:?#"<>`\\]*:(?<urlPassword>[^\s/?#"<>`\\]+)(?=@)/dg,
   // Bearer tokens in headers
   /Bearer\s+[A-Za-z0-9_\-./+=]{8,}/gi,
   // API tokens (base64url, UUID, hex) after common key names and the explicit

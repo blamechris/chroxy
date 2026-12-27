@@ -14,6 +14,15 @@ const cases = [
   ['secret-sounding user name', 'https://password:demo-pass@example.test/path', 'https://password:[REDACTED]@example.test/path'],
   ['quoted URL', 'connect "https://alice:demo-pass@example.test/path" now', 'connect "https://alice:[REDACTED]@example.test/path" now'],
   ['multiple URLs', 'https://a:x@one.test https://b:y@two.test', 'https://a:[REDACTED]@one.test https://b:[REDACTED]@two.test'],
+  ['at sign in user name', 'https://alice@team:demo-pass@example.test/path', 'https://alice@team:[REDACTED]@example.test/path'],
+  ['at signs on both sides of the first colon', 'https://alice@team:demo@pass@example.test/path', 'https://alice@team:[REDACTED]@example.test/path'],
+  ['scheme-relative reference', '//alice:demo-pass@example.test/path', '//alice:[REDACTED]@example.test/path'],
+  ['scheme-relative at signs and colons', '//alice@team:demo:pass@word@example.test/path', '//alice@team:[REDACTED]@example.test/path'],
+  ...[' ', '\n', '"', "'", '`', '(', '[', '{', '=', '<'].map(prefix => [
+    `scheme-relative token after ${JSON.stringify(prefix)}`,
+    `${prefix}//alice:demo-pass@example.test/path`,
+    `${prefix}//alice:[REDACTED]@example.test/path`,
+  ]),
 ]
 
 const unchanged = [
@@ -26,6 +35,20 @@ const unchanged = [
   'https://example.test?contact=alice:demo-pass@other.test',
   'https://example.test#alice:demo-pass@other.test',
   'https://alice:demo-pass no URL here@example.test',
+  'https://alice:@example.test/path',
+  '//alice:@example.test/path',
+  '//alice@example.test/path',
+  '//git@example.test:2222/repo',
+  'a:b@c',
+  'https://h//a:b@c',
+  '/path//a:b@c',
+  '// note: x@y',
+  '//note: x@y',
+  '//host/path/a:b@c',
+  '//host?contact=a:b@c',
+  '//host#a:b@c',
+  ...['1', '-', '.', '+'].map(prefix => `${prefix}https://alice:demo-pass@example.test/path`),
+  ...['/', '?', '#', '\\'].map(delimiter => `https://alice:demo${delimiter}pass@example.test/path`),
 ]
 
 for (const [name, redact] of [['bounded', redactBounded], ['unbounded', redactValue]]) {
@@ -57,3 +80,12 @@ it('the escape-aware logger masks only the password, preserving escape bytes', (
     'https://alice:XXXX\x1b[31mXXXXX@example.test/path',
   )
 })
+
+for (const prefix of ['https:', '']) {
+  it(`the escape-aware logger handles raw user-name @ with ${prefix || 'scheme-relative'} URLs`, () => {
+    assert.equal(
+      redactSensitivePreservingEscapes(`${prefix}//alice@team:demo\x1b[31m-pass@example.test/path`),
+      `${prefix}//alice@team:XXXX\x1b[31mXXXXX@example.test/path`,
+    )
+  })
+}
