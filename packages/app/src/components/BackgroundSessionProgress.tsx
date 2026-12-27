@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { useShallow } from 'zustand/react/shallow';
 import { useConnectionStore } from '../store/connection';
+import type { ConnectionState } from '../store/connection';
 import { COLORS } from '../constants/colors';
 import type { ActivityState } from '../store/session-activity';
 
@@ -70,7 +72,9 @@ export interface BackgroundBusySession {
 }
 
 type SessionsArg = ReturnType<typeof useConnectionStore.getState>['sessions'];
-type SessionStatesArg = ReturnType<typeof useConnectionStore.getState>['sessionStates'];
+type FullSessionStates = ReturnType<typeof useConnectionStore.getState>['sessionStates'];
+/** The one field of each session's live state this reads. */
+type SessionStatesArg = Record<string, Pick<FullSessionStates[string], 'activityState'> | undefined>;
 
 /**
  * The other sessions with something to show (not idle). The screen's notices bar
@@ -97,15 +101,34 @@ export function selectBackgroundBusySessions(
     .filter(Boolean) as BackgroundBusySession[];
 }
 
-/** Store hook over selectBackgroundBusySessions. */
+/**
+ * #9925 — each listed session's `activityState`, in `sessions` order. The
+ * object is replaced only when the activity changes, so the shallow compare
+ * holds while sessions merely receive messages.
+ */
+function selectActivityStates(s: ConnectionState): Array<FullSessionStates[string]['activityState'] | undefined> {
+  return s.sessions.map((x) => s.sessionStates[x.sessionId]?.activityState);
+}
+
+/**
+ * Store hook over selectBackgroundBusySessions. #9925 — it selects only each
+ * session's activity, not all of `sessionStates`: SessionScreen calls this, and
+ * every replayed or streamed entry of any session replaces `sessionStates`, so
+ * the whole screen re-rendered after every slice of a connect burst.
+ */
 export function useBackgroundBusySessions(): BackgroundBusySession[] {
   const sessions = useConnectionStore((s) => s.sessions);
   const activeSessionId = useConnectionStore((s) => s.activeSessionId);
-  const sessionStates = useConnectionStore((s) => s.sessionStates);
-  return useMemo(
-    () => selectBackgroundBusySessions(sessions, activeSessionId, sessionStates),
-    [sessions, activeSessionId, sessionStates],
-  );
+  const activities = useConnectionStore(useShallow(selectActivityStates));
+  return useMemo(() => {
+    // `activities` was taken from the same store state as `sessions`, index for index.
+    const states: SessionStatesArg = {};
+    sessions.forEach((x, i) => {
+      const activityState = activities[i];
+      if (activityState) states[x.sessionId] = { activityState };
+    });
+    return selectBackgroundBusySessions(sessions, activeSessionId, states);
+  }, [sessions, activeSessionId, activities]);
 }
 
 export function BackgroundSessionProgress() {

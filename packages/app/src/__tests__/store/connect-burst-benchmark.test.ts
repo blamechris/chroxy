@@ -44,7 +44,8 @@ import {
   connectionNotifyBatcher,
 } from '../../store/connection';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
-import { resetReconnectAttempt } from '../../store/message-handler';
+import { resetReconnectAttempt, setEncryptionState, getEncryptionState } from '../../store/message-handler';
+import { createKeyPair, deriveSharedKey, encrypt, decrypt, DIRECTION_SERVER } from '../../utils/crypto';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 import { persistSessionMessages } from '../../store/persistence';
 import { connectBurst, burstBytes, sessionId, type Frame } from '../../test-utils/connect-burst-fixture';
@@ -212,6 +213,21 @@ function expectFullyApplied(): void {
   }
 }
 
+/**
+ * Turn on encryption for the connection, as the key exchange does, and seal
+ * `frames` the way the daemon does (one nonce per frame, in order). Returns the
+ * wire events and the key, so a test can time decryption alone.
+ */
+function sealBurst(frames: Frame[]): { wire: Array<{ data: string }>; envelopes: Array<{ d: string; n: number }>; clientKey: Uint8Array } {
+  const clientKp = createKeyPair();
+  const serverKp = createKeyPair();
+  const clientKey = deriveSharedKey(serverKp.publicKey, clientKp.secretKey);
+  setEncryptionState({ sharedKey: clientKey, sendNonce: 0, recvNonce: 0 });
+  const serverKey = deriveSharedKey(clientKp.publicKey, serverKp.secretKey);
+  const envelopes = frames.map((f, n) => encrypt(JSON.stringify(f), serverKey, n, DIRECTION_SERVER) as { d: string; n: number });
+  return { wire: envelopes.map((e) => ({ data: JSON.stringify({ type: 'encrypted', ...e }) })), envelopes, clientKey };
+}
+
 describe('#9925 connect burst: 12 sessions x 1,000 entries through the real socket path', () => {
   // ~12,000 frames through the real handler, twice: seconds, not milliseconds.
   jest.setTimeout(300_000);
@@ -235,6 +251,89 @@ describe('#9925 connect burst: 12 sessions x 1,000 entries through the real sock
     expect(m.persistCalls).toBeLessThanOrEqual(m.notifications * SESSIONS);
     // The batch defers rounds, not writes: the state still changes per write.
     expect(m.stateChanges).toBeGreaterThan(m.notifications * 5);
+  });
+
+  it('an encrypted burst, as a daemon sends it: where the time goes (wall clock, report-only)', async () => {
+    // As a daemon replays: no historical `permission_request` (it never enters
+    // the history ring), every frame sealed.
+    const frames = connectBurst({ sessions: SESSIONS, entriesPerSession: ENTRIES, pendingPermissionSessions: PENDING, historicalPermissionRequests: false });
+    const mt = manualTiming(wallMs, BUDGET_MS);
+    __setFrameQueueTimingForTests(mt.timing);
+    const socket = await connectAndAuth();
+    mt.runAll();
+    const { wire, envelopes, clientKey } = sealBurst(frames);
+    const statsBefore = { ...connectionNotifyBatcher.stats };
+    const t0 = wallMs();
+    for (const e of wire) socket.onmessage!(e);
+    let continuations = 0;
+    let slowestContinuationMs = 0;
+    for (;;) {
+      const a = wallMs();
+      if (!mt.runNext()) break;
+      continuations++;
+      slowestContinuationMs = Math.max(slowestContinuationMs, wallMs() - a);
+    }
+    const totalMs = wallMs() - t0;
+    expectFullyApplied();
+    expect(getEncryptionState()!.recvNonce).toBe(frames.length);
+    // The same frames decrypted alone: the part of the burst no store change can save.
+    const d0 = wallMs();
+    envelopes.forEach((e, n) => decrypt(e as never, clientKey, n, DIRECTION_SERVER));
+    const decryptOnlyMs = wallMs() - d0;
+    const m = {
+      frames: frames.length,
+      totalMs: Math.round(totalMs),
+      decryptOnlyMs: Math.round(decryptOnlyMs),
+      continuations,
+      slowestContinuationMs: Math.round(slowestContinuationMs * 10) / 10,
+      stateChanges: connectionNotifyBatcher.stats.stateChanges - statsBefore.stateChanges,
+      notifications: connectionNotifyBatcher.stats.notifications - statsBefore.notifications,
+    };
+    // eslint-disable-next-line no-console
+    console.log(`[#9925 benchmark, encrypted, wall clock] ${JSON.stringify(m)}`);
+    expect(m.continuations).toBeGreaterThan(10);
+  });
+
+  it('Disconnect in the middle of an encrypted burst stops it at once and leaves a clean disconnected state', async () => {
+    const frames = connectBurst({ sessions: SESSIONS, entriesPerSession: ENTRIES, pendingPermissionSessions: PENDING, historicalPermissionRequests: false });
+    const mt = manualTiming(wallMs, BUDGET_MS);
+    __setFrameQueueTimingForTests(mt.timing);
+    const socket = await connectAndAuth();
+    mt.runAll();
+    const { wire } = sealBurst(frames);
+    const base = __frameQueueForTests.stats.framesProcessed; // the queue's stats span the whole file
+    for (const e of wire) socket.onmessage!(e);
+    // Work through about half the burst, then the user taps Disconnect between slices.
+    while (__frameQueueForTests.stats.framesProcessed - base < frames.length / 2 && mt.runNext()) { /* next slice */ }
+    const processed = __frameQueueForTests.stats.framesProcessed;
+    expect(processed - base).toBeGreaterThanOrEqual(frames.length / 2);
+    const queued = __frameQueueForTests.pending;
+    expect(queued).toBeGreaterThan(frames.length / 4);
+    let notifications = 0;
+    const unsub = useConnectionStore.subscribe(() => { notifications++; });
+    const t0 = wallMs();
+    useConnectionStore.getState().disconnect();
+    const disconnectMs = wallMs() - t0;
+    unsub();
+    // eslint-disable-next-line no-console
+    console.log(`[#9925 benchmark, Disconnect mid-burst] ${JSON.stringify({ framesApplied: processed - base, framesDropped: queued, disconnectMs: Math.round(disconnectMs * 100) / 100, notifications })}`);
+
+    // Nothing left to run, nothing scheduled, and nothing processed afterwards.
+    expect(__frameQueueForTests.pending).toBe(0);
+    expect(mt.tasks).toHaveLength(0);
+    mt.runAll();
+    socket.onmessage?.(wire[wire.length - 1]!);
+    expect(__frameQueueForTests.stats.framesProcessed).toBe(processed);
+    // A clean disconnected state: no socket, no keys, the disconnected phase,
+    // and a handful of store notifications, not one per dropped frame.
+    expect(useConnectionStore.getState().socket).toBeNull();
+    expect(getEncryptionState()).toBeNull();
+    expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('disconnected');
+    expect(notifications).toBeLessThanOrEqual(5);
+    // The sessions applied so far keep what they had (no half-applied frame).
+    for (const ss of Object.values(useConnectionStore.getState().sessionStates)) {
+      expect(Array.isArray(ss.messages)).toBe(true);
+    }
   });
 
   it('yields between slices on the wall clock too (timings are logged, report-only)', async () => {
