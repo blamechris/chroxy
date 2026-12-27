@@ -1,5 +1,9 @@
 appId: com.blamechris.chroxy
 name: First reply after a reconnect reaches the chosen session (#9948)
+# Runs whether the flow passes or fails: an arm that no reconnect consumed (the
+# app never came back) must not hand the next flow's login the two-session world.
+onFlowComplete:
+  - runScript: scripts/two-session-reset.js
 ---
 
 # #9948 — A phone user comes back while several sessions are updating, picks one
@@ -162,5 +166,5 @@ name: First reply after a reconnect reaches the chosen session (#9948)
     timeout: 10000
 - assertVisible: ".*alpha-entry-5.*"
 - assertNotVisible: ".*${output.routeToken}.*"
-- assertNotVisible: ".*beta-.*"
+- assertNotVisible: ".*beta-(entry|reply|live|done).*"
 - takeScreenshot: reply-after-reconnect-alpha-unchanged

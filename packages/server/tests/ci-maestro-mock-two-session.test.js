@@ -18,13 +18,14 @@ const maestroDir = resolve(root, 'packages/app/.maestro')
 const mockServer = resolve(maestroDir, 'mock-server.mjs')
 const updateScript = readFileSync(resolve(maestroDir, 'scripts/two-session-update.js'), 'utf8')
 const deliveriesScript = readFileSync(resolve(maestroDir, 'scripts/two-session-deliveries.js'), 'utf8')
+const resetScript = readFileSync(resolve(maestroDir, 'scripts/two-session-reset.js'), 'utf8')
 const A = 'mock-sess-1'
 const B = 'mock-sess-2'
 
-async function startMock(t, fault = '') {
+async function startMock(t, fault = '', extraEnv = {}) {
   const child = spawn(process.execPath, [mockServer, '--port', '0'], {
     cwd: root,
-    env: { ...process.env, MAESTRO_MOCK_TWO_SESSION_FAULT: fault },
+    env: { ...process.env, MAESTRO_MOCK_TWO_SESSION_FAULT: fault, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let logs = ''
@@ -87,6 +88,25 @@ async function reconnectIntoScenario(t, port) {
   return client
 }
 
+/** Arm the scenario and let the drop happen, with no reconnect: the flow gave up. */
+async function armAndAbandon(t, port) {
+  const first = await connect(t, port)
+  first.send({ type: 'auth', token: 'test-token-maestro' })
+  await until(() => first.frames.some(f => f.type === 'session_switched'), 'the ordinary burst')
+  const closed = once(first.ws, 'close', { signal: AbortSignal.timeout(5000) })
+  first.send({ type: 'input', data: 'simulate-two-session-reconnect\r', sessionId: A })
+  await closed
+}
+
+/** The session names a fresh login is offered. */
+async function loginSessionNames(t, port) {
+  const next = await connect(t, port)
+  next.send({ type: 'auth', token: 'test-token-maestro' })
+  await until(() => next.frames.some(f => f.type === 'session_list'), 'the session list')
+  return next.frames.find(f => f.type === 'session_list').sessions.map(s => s.name)
+}
+
+const postReset = base => fetch(`${base}/maestro/two-session/reset`, { method: 'POST', signal: AbortSignal.timeout(3000) })
 const postUpdate = base => fetch(`${base}/maestro/two-session/update`, { method: 'POST', signal: AbortSignal.timeout(3000) })
 const getDeliveries = async base =>
   (await (await fetch(`${base}/maestro/two-session/deliveries`, { signal: AbortSignal.timeout(3000) })).json()).deliveries
@@ -200,15 +220,41 @@ describe('Maestro mock two-session reconnect scenario (#9948)', () => {
     await until(() => next.frames.some(f => f.type === 'session_list'), 'the ordinary burst')
     assert.deepEqual(next.frames.find(f => f.type === 'session_list').sessions.map(s => s.name), ['Mock Session'])
     assert.equal((await postUpdate(base)).status, 409)
+    // Wait for the reply itself, not any agent_idle: the rest of the login burst
+    // can still be arriving after session_list.
     const before = next.frames.length
     next.send({ type: 'input', data: 'hello', sessionId: A })
-    await until(() => next.frames.slice(before).some(f => f.type === 'agent_idle'), 'the ordinary reply')
+    await until(() => next.frames.slice(before).some(f => f.type === 'stream_delta'), 'the ordinary reply')
     assert.match(next.frames.slice(before).find(f => f.type === 'stream_delta').delta, /mock response/)
   })
 
-  it('serves its controls to the local host only, with the right methods', { timeout: 20000 }, async t => {
+  it('drops an arm no reconnect consumed at the flow boundary, so the next login is ordinary', { timeout: 20000 }, async t => {
+    const { base, port } = await startMock(t)
+    await armAndAbandon(t, port)
+    const reset = await postReset(base)
+    assert.equal(reset.status, 200)
+    assert.deepEqual(await reset.json(), { ok: true })
+    assert.deepEqual(await loginSessionNames(t, port), ['Mock Session'])
+    assert.equal((await postUpdate(base)).status, 409)
+  })
+
+  it('without the reset, an abandoned arm still expires before a later login', { timeout: 20000 }, async t => {
+    const { port } = await startMock(t, '', { MAESTRO_MOCK_TWO_SESSION_ARM_MS: '300' })
+    await armAndAbandon(t, port)
+    await delay(400)
+    assert.deepEqual(await loginSessionNames(t, port), ['Mock Session'])
+  })
+
+  it('still runs the scenario for a reconnect inside the arm window', { timeout: 20000 }, async t => {
+    const { port } = await startMock(t, '', { MAESTRO_MOCK_TWO_SESSION_ARM_MS: '5000' })
+    await armAndAbandon(t, port)
+    assert.deepEqual(await loginSessionNames(t, port), ['Alpha', 'Beta'])
+  })
+
+  it('serves its controls with the right methods', { timeout: 20000 }, async t => {
     const { base } = await startMock(t)
     assert.equal((await fetch(`${base}/maestro/two-session/update`)).status, 405)
+    assert.equal((await fetch(`${base}/maestro/two-session/reset`)).status, 405)
     assert.equal((await fetch(`${base}/maestro/two-session/deliveries`, { method: 'POST' })).status, 405)
     assert.deepEqual(await getDeliveries(base), [])
   })
@@ -219,6 +265,11 @@ describe('Maestro mock two-session reconnect scenario (#9948)', () => {
     })
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, /MAESTRO_MOCK_TWO_SESSION_FAULT must be empty, no-update or route-to-a/)
+    const arm = spawnSync(process.execPath, [mockServer, '--port', '0'], {
+      cwd: root, env: { ...process.env, MAESTRO_MOCK_TWO_SESSION_ARM_MS: 'soon' }, encoding: 'utf8', timeout: 10000,
+    })
+    assert.notEqual(arm.status, 0)
+    assert.match(arm.stderr, /MAESTRO_MOCK_TWO_SESSION_ARM_MS must be a positive integer/)
   })
 
   it('accepts only a confirmed update and an exact delivery count in the flow scripts', () => {
@@ -236,6 +287,10 @@ describe('Maestro mock two-session reconnect scenario (#9948)', () => {
     assert.throws(() => deliveries([{ sessionId: B, text: 'route-check-3' }, { sessionId: B, text: 'route-check-3' }]), /saw 2 in Beta/)
     assert.throws(() => deliveries([{ sessionId: B, text: 'route-check-3' }, { sessionId: A, text: 'route-check-3' }]), /1 in Alpha/)
     assert.throws(() => deliveries([], ''), /ROUTE_TOKEN must name/)
+
+    const reset = response => runInNewContext(resetScript, { http: { post: () => response }, Error })
+    assert.doesNotThrow(() => reset({ status: 200, body: '{"ok":true}' }))
+    assert.throws(() => reset({ status: 404, body: '' }), /reset failed \(HTTP 404\)/)
   })
 
   it('runs in the mobile suite after the reconnect flow and uses only the mock controls it pins', () => {
@@ -245,6 +300,9 @@ describe('Maestro mock two-session reconnect scenario (#9948)', () => {
     assert.match(flow, /inputText: "simulate-two-session-reconnect"/)
     assert.match(flow, /runScript: scripts\/two-session-update\.js/)
     assert.match(flow, /file: scripts\/two-session-deliveries\.js/)
+    const header = yaml.loadAll(flow)[0]
+    assert.deepEqual(header.onFlowComplete, [{ runScript: 'scripts/two-session-reset.js' }],
+      'the reset runs at the flow boundary whether the flow passes or fails')
     assert.ok(!/MAESTRO_MOCK_TWO_SESSION_FAULT=/.test(flow.split('\n').filter(l => !l.startsWith('#')).join('\n')),
       'the fault modes stay mock switches, never part of the committed flow')
   })

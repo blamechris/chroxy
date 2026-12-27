@@ -119,8 +119,9 @@ let reconnectHoldUntil = 0
 // #9948: the two-session reconnect scenario (reply-after-reconnect.yaml). The
 // 'simulate-two-session-reconnect' input arms it and drops the socket; the
 // reconnect that follows consumes the arm and runs the scenario on its socket.
-// Any other auth resets the mock to its ordinary single session, so the scenario
-// never leaks into the next flow. Two switchable faults prove the flow can fail:
+// Any other auth resets the mock to its ordinary single session, and an arm no
+// reconnect consumed is dropped at the flow boundary or after
+// TWO_SESSION_ARM_MS, so the scenario never leaks into the next flow. Two switchable faults prove the flow can fail:
 //   no-update   the update the flow asks for while the overview is open never
 //               arrives (session B keeps its "Needs Approval" card).
 //   route-to-a  the first message is delivered to A, whatever session it names,
@@ -136,7 +137,21 @@ const TWO_SESSION_B = { sessionId: 'mock-sess-2', name: 'Beta', cwd: '/tmp/beta-
 // Milliseconds between the frames of the replay that is still running when the
 // user picks B, so the flow watches B's view while A's replay finishes.
 const TWO_SESSION_PACE_MS = 250
+// An arm that no reconnect consumes is dropped at the flow boundary
+// (reply-after-reconnect.yaml's onFlowComplete posts /maestro/two-session/reset)
+// and, as a backstop if the runner kills Maestro before its hook runs, once this
+// long has passed since the trigger. Longer than the flow's own waits for the
+// reconnect, so a slow reconnect inside the flow still runs the scenario.
+// MAESTRO_MOCK_TWO_SESSION_ARM_MS shortens it for the node tests only.
+const TWO_SESSION_ARM_MS = (() => {
+  const raw = process.env.MAESTRO_MOCK_TWO_SESSION_ARM_MS
+  if (raw === undefined || raw === '') return 60_000
+  const ms = Number(raw)
+  if (!Number.isInteger(ms) || ms <= 0) throw new Error('MAESTRO_MOCK_TWO_SESSION_ARM_MS must be a positive integer')
+  return ms
+})()
 let twoSessionArmed = false
+let twoSessionArmedAt = 0
 // The running scenario, bound to the socket that consumed the arm; null otherwise.
 let twoSession = null
 // Every user message the scenario received, with the session it was delivered
@@ -259,16 +274,28 @@ const httpServer = createServer((req, res) => {
   }
   // #9948: host-side controls for reply-after-reconnect.yaml, loopback only like
   // the release route above.
-  if (req.url === '/maestro/two-session/update' || req.url === '/maestro/two-session/deliveries') {
+  if (req.url === '/maestro/two-session/update' || req.url === '/maestro/two-session/deliveries' || req.url === '/maestro/two-session/reset') {
     const isUpdate = req.url === '/maestro/two-session/update'
-    if (req.method !== (isUpdate ? 'POST' : 'GET')) {
-      res.writeHead(405, { Allow: isUpdate ? 'POST' : 'GET' })
+    const isReset = req.url === '/maestro/two-session/reset'
+    const method = isUpdate || isReset ? 'POST' : 'GET'
+    if (req.method !== method) {
+      res.writeHead(405, { Allow: method })
       res.end()
       return
     }
     if (!isMaestroControlPeer(req.socket.remoteAddress)) {
       res.writeHead(403)
       res.end()
+      return
+    }
+    if (isReset) {
+      // The flow boundary: whatever happened in the flow, the next auth gets the
+      // ordinary single session. The delivery record is kept for diagnosis.
+      twoSessionArmed = false
+      stopTwoSession()
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      console.log('[mock] two-session scenario reset by Maestro')
       return
     }
     if (!isUpdate) {
@@ -397,6 +424,10 @@ wss.on('connection', (ws) => {
         // #9948: the reconnect after 'simulate-two-session-reconnect' runs the
         // two-session scenario on this socket; any other auth ends a scenario.
         stopTwoSession()
+        if (twoSessionArmed && Date.now() - twoSessionArmedAt > TWO_SESSION_ARM_MS) {
+          console.log('[mock] two-session arm expired unused — ordinary session')
+          twoSessionArmed = false
+        }
         if (twoSessionArmed) {
           twoSessionArmed = false
           twoSession = {
@@ -780,6 +811,7 @@ wss.on('connection', (ws) => {
         // 'simulate-disconnect'. The reconnect that follows runs the scenario.
         if (text.trim() === 'simulate-two-session-reconnect') {
           twoSessionArmed = true
+          twoSessionArmedAt = Date.now()
           twoSessionDeliveries = []
           setTimeout(() => {
             console.log('[mock] simulate-two-session-reconnect — terminating WS')
