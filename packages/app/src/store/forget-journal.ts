@@ -26,6 +26,12 @@ export interface ForgetJournalEntry {
   ns: string;
   /** Fingerprint of the forgotten credential while its wipe is unconfirmed. */
   fp?: string;
+  /**
+   * #9938 — the namespace part is settled (deleted, or handed over to a
+   * re-pairing of the same daemon that has been writing there): only the
+   * credential wipe is left, and nothing may delete the namespace for this entry.
+   */
+  kept?: true;
 }
 
 function parseEntries(raw: string | null): ForgetJournalEntry[] {
@@ -39,7 +45,10 @@ function parseEntries(raw: string | null): ForgetJournalEntry[] {
   if (!Array.isArray(parsed)) return [];
   return parsed
     .filter((e) => typeof e?.ns === 'string' && /^[0-9a-f]{24}$/.test(e.ns))
-    .map((e) => (typeof e.fp === 'string' && e.fp ? { ns: e.ns as string, fp: e.fp as string } : { ns: e.ns as string }));
+    .map((e): ForgetJournalEntry => {
+      if (typeof e.fp !== 'string' || !e.fp) return { ns: e.ns as string };
+      return e.kept === true ? { ns: e.ns as string, fp: e.fp as string, kept: true } : { ns: e.ns as string, fp: e.fp as string };
+    });
 }
 
 /** The journal. Rejects when storage refused the read. */
@@ -63,7 +72,31 @@ export async function recordForgetNow(ns: string, fp: string | null): Promise<vo
 export async function disarmForgetNow(ns: string): Promise<void> {
   const entries = await readForgetJournalNow();
   if (!entries.some((e) => e.ns === ns && e.fp)) return;
-  await writeForgetJournalNow(entries.map((e) => (e.ns === ns ? { ns } : e)));
+  // A kept entry has nothing left once disarmed.
+  await writeForgetJournalNow(entries.flatMap((e) => (e.ns !== ns ? [e] : e.kept ? [] : [{ ns }])));
+}
+
+/**
+ * #9938 — journal a Forget of `ns` for credential `fp`, unless one for that same
+ * credential is journaled already: that entry is kept as it is (one whose
+ * namespace was settled stays settled). Returns the journaled entry.
+ */
+export async function journalForgetNow(ns: string, fp: string): Promise<ForgetJournalEntry> {
+  const existing = (await readForgetJournalNow()).find((e) => e.ns === ns && e.fp === fp);
+  if (existing) return existing;
+  await recordForgetNow(ns, fp);
+  return { ns, fp };
+}
+
+/**
+ * #9938 — the namespace part of the Forget of `ns` is settled but the credential
+ * wipe is not confirmed: the entry keeps only that (`kept`). With no credential
+ * left to wipe, the entry goes.
+ */
+export async function keepForgetNow(ns: string): Promise<void> {
+  const entries = await readForgetJournalNow();
+  if (!entries.some((e) => e.ns === ns)) return;
+  await writeForgetJournalNow(entries.flatMap((e): ForgetJournalEntry[] => (e.ns !== ns ? [e] : e.fp ? [{ ns, fp: e.fp, kept: true }] : [])));
 }
 
 /** The deletion of `ns` landed: drop its entry. */

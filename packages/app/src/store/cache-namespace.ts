@@ -19,7 +19,6 @@
 import { connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
 import { namespaceForIdentity, randomCacheNamespace } from './cache-namespace-id';
 import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace, finishPendingForgetOnEntry, voidCacheWritesTo, removeNamespaceKeysNow } from './persistence';
-import { useConnectionLifecycleStore } from './connection-lifecycle';
 
 /** Namespace of the cached state in memory; null when memory holds nothing attributable. */
 let shownNamespace: string | null = null;
@@ -31,63 +30,77 @@ export function namespaceEntryCount(ns: string): number {
   return entryCounts.get(ns) ?? 0;
 }
 
-function savedRecordGenerationNow(): number {
-  return useConnectionLifecycleStore.getState().savedConnectionGeneration;
+/**
+ * #9938 — how many times the server accepted each credential (by token
+ * fingerprint) in this process: counted when a verified connection that
+ * authenticated with it enters its namespace (auth_ok). Only that is a claim on a
+ * credential: a load installing a record it read, another credential of the same
+ * daemon, or another server's pairing never counts.
+ */
+const credentialClaims = new Map<string, number>();
+
+export function credentialClaimCount(fp: string): number {
+  return credentialClaims.get(fp) ?? 0;
 }
 
 /**
- * #9938 — what a journaled Forget is judged against: a namespace entry, or a set
- * of the live saved record, made after the Forget counts as a claim on what it
- * forgot (a re-pairing). `entries` is the namespace's entry count and
- * `generation` the saved-record generation when the Forget was made.
+ * #9938 — what a journaled Forget is judged against. `entries` is the forgotten
+ * namespace's entry count when the Forget was made: an entry since (by any
+ * credential of that daemon) hands the namespace over. `claims` is the forgotten
+ * credential's claim count then: a claim since (the server accepted that same
+ * credential again: a re-pairing) owns the credential, which is then not wiped.
  */
 export interface ForgetClaimBaseline {
   entries: number;
-  generation: number;
+  claims: number;
 }
+
+/** What a Forget inherited from a previous process is judged against: all of this process. */
+const PROCESS_START: ForgetClaimBaseline = { entries: 0, claims: 0 };
 
 /** Baselines of the Forgets journaled in this process, by namespace. */
 const journaledForgets = new Map<string, ForgetClaimBaseline>();
-
-/** The saved-record generation when this process started. */
-let processStartGeneration = savedRecordGenerationNow();
 
 /** A Forget of `ns` was journaled in this process; `baseline` is as of that Forget. */
 export function noteForgetJournaled(ns: string, baseline: ForgetClaimBaseline): void {
   journaledForgets.set(ns, baseline);
 }
 
-/**
- * The baseline of the journaled Forget of `ns`: as recorded when this process
- * journaled it; for one inherited from a previous process, this process's start
- * (no entries, the starting generation): everything this process did came after it.
- */
+/** The baseline of the journaled Forget of `ns`: as of that Forget, or this process's start. */
 export function forgetClaimBaseline(ns: string): ForgetClaimBaseline {
-  return journaledForgets.get(ns) ?? { entries: 0, generation: processStartGeneration };
+  return journaledForgets.get(ns) ?? PROCESS_START;
 }
 
-/** Baselines of the 'forget' rejected-credential markers written in this process, by fingerprint. */
-const forgetMarkers = new Map<string, { entries: ReadonlyMap<string, number>; generation: number }>();
+/** Baselines of the 'forget' rejected-credential markers, by credential fingerprint. */
+const forgetMarkers = new Map<string, { entries: ReadonlyMap<string, number>; claims: number }>();
 
 /**
- * #9938 — a 'forget' rejected-credential marker for credential `fp` was written in
- * this process (its latest write counts): every namespace's entry count and the
- * saved-record generation now, which the marker-only recovery judges claims against.
+ * #9938 — a 'forget' marker for credential `fp` was written. Its baseline is
+ * taken only when the marker is new (none recorded for `fp`): a re-write (the
+ * retry after a failed wipe) keeps the original, so it never moves past a
+ * re-pairing made in between. Forgotten when the marker is dropped or lifted.
  */
 export function noteForgetMarkerWritten(fp: string): void {
-  forgetMarkers.set(fp, { entries: new Map(entryCounts), generation: savedRecordGenerationNow() });
+  if (!forgetMarkers.has(fp)) forgetMarkers.set(fp, { entries: new Map(entryCounts), claims: credentialClaimCount(fp) });
+}
+
+/** The marker for `fp` was dropped or lifted: a later one is new. */
+export function forgetMarkerSettled(fp: string): void {
+  forgetMarkers.delete(fp);
 }
 
 /**
  * The baseline of the 'forget' marker for `fp`, for namespace `ns`: as of its
- * write in this process; for one a previous process wrote, this process's start
- * (no entries, the starting generation): everything this process did came after it.
+ * first write in this process. One a previous process wrote is judged against
+ * this process's start, and that is recorded now, so a re-write here keeps it.
  */
 export function forgetMarkerClaimBaseline(fp: string, ns: string): ForgetClaimBaseline {
-  const written = forgetMarkers.get(fp);
-  return written
-    ? { entries: written.entries.get(ns) ?? 0, generation: written.generation }
-    : { entries: 0, generation: processStartGeneration };
+  let written = forgetMarkers.get(fp);
+  if (!written) {
+    written = { entries: new Map(), claims: 0 };
+    forgetMarkers.set(fp, written);
+  }
+  return { entries: written.entries.get(ns) ?? 0, claims: written.claims };
 }
 
 /** Each namespace's entry count now (a baseline: entries made after it are new). */
@@ -227,12 +240,15 @@ export function holdCacheWrites(): void {
  * finished first: its deletion is queued ahead of every write of this entry. Writes
  * wait in persistence for any deletion of `ns` still queued, and the retention
  * pass keeps whatever is shown or written when its deletions are due.
+ * `credentialFp` is the fingerprint of the credential the server just accepted:
+ * a claim on it (see `credentialClaimCount`).
  */
-export function enterCacheNamespace(ns: string): void {
+export function enterCacheNamespace(ns: string, credentialFp: string | null = null): void {
   shownNamespace = ns;
   setPersistNamespace(ns);
   entryCounts.set(ns, namespaceEntryCount(ns) + 1);
-  finishPendingForgetOnEntry(ns);
+  if (credentialFp) credentialClaims.set(credentialFp, credentialClaimCount(credentialFp) + 1);
+  finishPendingForgetOnEntry(ns, credentialFp);
   void touchCacheNamespace(ns, () => [shownNamespace]);
 }
 
@@ -282,8 +298,8 @@ export function _resetCacheNamespaceForTesting(): void {
   shownNamespace = null;
   startupRecovery = null;
   entryCounts.clear();
+  credentialClaims.clear();
   journaledForgets.clear();
   forgetMarkers.clear();
-  processStartGeneration = savedRecordGenerationNow();
   setPersistNamespace(null);
 }

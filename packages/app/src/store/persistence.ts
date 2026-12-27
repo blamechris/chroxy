@@ -609,15 +609,20 @@ export function voidCacheWritesTo(ns: string): void {
 }
 
 /**
- * A daemon is entering namespace `ns`. If the journal still holds a Forget of
- * `ns`, this entry's step finishes it before anything of the entry lands (every
- * write of the entry waits for the queue): the credential part is disarmed (the
- * namespace is a live record's now), the namespace deleted, the entry cleared.
- * When the deletion or the clear fails, writes to `ns` stay disabled for the rest
- * of the process (the journal entry is kept; the next entry or start retries), so
- * nothing written now can be deleted with, or mistaken for, the forgotten data.
+ * A daemon is entering namespace `ns`, with the credential whose fingerprint is
+ * `credentialFp` (accepted by the server). If the journal still holds a Forget of
+ * `ns`, this entry's step finishes its namespace part before anything of the
+ * entry lands (every write of the entry waits for the queue): the namespace is
+ * deleted, then the entry goes. The credential part is settled only by this same
+ * credential (a re-pairing with it owns it: disarmed first). Another credential
+ * of the daemon leaves it owed: the entry stays, as `kept` (its namespace is
+ * settled; only the wipe of the forgotten credential is left). An entry already
+ * `kept` deletes nothing. When the deletion or the journal write fails, writes to
+ * `ns` stay disabled for the rest of the process (the journal entry is kept; the
+ * next entry or start retries), so nothing written now can be deleted with, or
+ * mistaken for, the forgotten data.
  */
-export function finishPendingForgetOnEntry(ns: string): void {
+export function finishPendingForgetOnEntry(ns: string, credentialFp: string | null = null): void {
   void runSerial(async () => {
     let entries: Awaited<ReturnType<typeof readForgetJournalNow>>;
     try {
@@ -635,12 +640,22 @@ export function finishPendingForgetOnEntry(ns: string): void {
       _gatedNamespaces.delete(ns);
       return;
     }
+    const sameCredential = !!entry.fp && entry.fp === credentialFp;
+    if (entry.kept) {
+      // Nothing of the namespace is pending: it works. This credential's own
+      // re-pairing settles the rest (a failed clear is retried at the next start,
+      // which deletes nothing for a kept entry).
+      _gatedNamespaces.delete(ns);
+      if (sameCredential) await writeForgetJournalNow(entries.filter((e) => e.ns !== ns)).catch(() => {});
+      return;
+    }
     // A deletion of `ns` is pending: until it has landed, nothing of the entry lands.
     try {
       await prepareCacheStorage();
-      if (entry.fp) await writeForgetJournalNow(entries.map((e) => (e.ns === ns ? { ns } : e)));
+      if (sameCredential) await writeForgetJournalNow(entries.map((e) => (e.ns === ns ? { ns } : e)));
       if (!(await removeNamespaceKeys(ns))) throw new Error('namespace removal refused');
-      await writeForgetJournalNow((await readForgetJournalNow()).filter((e) => e.ns !== ns));
+      const rest = (await readForgetJournalNow()).filter((e) => e.ns !== ns);
+      await writeForgetJournalNow(entry.fp && !sameCredential ? [...rest, { ns, fp: entry.fp, kept: true }] : rest);
       _gatedNamespaces.delete(ns);
     } catch {
       _gatedNamespaces.add(ns);

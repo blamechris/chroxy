@@ -11,7 +11,7 @@ import nacl from 'tweetnacl';
 import { decodeUTF8, encodeBase64 } from 'tweetnacl-util';
 import { useConnectionLifecycleStore } from './connection-lifecycle';
 import { loadRejectedCredential, persistRejectedCredential, removeRejectedCredentialIf, type RejectedCredentialMarker } from './persistence';
-import { noteForgetMarkerWritten } from './cache-namespace';
+import { noteForgetMarkerWritten, forgetMarkerSettled } from './cache-namespace';
 
 /**
  * Fingerprint of a token: truncated SHA-512, base64. Assumes high-entropy tokens
@@ -45,7 +45,8 @@ export function markRejectedCredential(token: string, kind: RejectedCredentialMa
   // A pending/failed forget must not be weakened to a plain block.
   if (kind === 'blocked' && forgetFp === fp) kind = 'forget';
   if (kind === 'forget') forgetFp = fp;
-  // #9938 — what the marker-only recovery judges a re-pairing's claim against.
+  // #9938 — what the marker-only recovery judges a re-pairing's claim against
+  // (taken at the marker's first write; a re-write keeps it).
   if (kind === 'forget') noteForgetMarkerWritten(fp);
   const lifecycle = useConnectionLifecycleStore.getState();
   if (lifecycle.rejectedCredentialToken !== token) lifecycle.setRejectedCredentialToken(token);
@@ -66,6 +67,7 @@ export function liftRejectedCredential(token: string | null | undefined): void {
   if (lifecycle.rejectedCredentialToken === token) lifecycle.setRejectedCredentialToken(null);
   const fp = tokenFingerprint(token);
   if (forgetFp === fp) forgetFp = null;
+  forgetMarkerSettled(fp);
   void removeRejectedCredentialIf(fp);
 }
 
@@ -77,6 +79,7 @@ export function dropRejectedMarkerFor(token: string): Promise<void> {
 /** Same, by fingerprint (startup, where only the persisted marker is known). */
 export async function dropRejectedMarkerByFp(fp: string): Promise<void> {
   if (forgetFp === fp) forgetFp = null;
+  forgetMarkerSettled(fp);
   await removeRejectedCredentialIf(fp);
 }
 

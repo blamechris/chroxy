@@ -1880,7 +1880,7 @@ describe('foreign daemon state (#9938)', () => {
       expect(shows('A')).toBe(false);
     });
 
-    it('another server paired during recovery\'s token read whose save is lost: the forgotten credential is still wiped at the next start', async () => {
+    it('another server paired during recovery\'s token read whose save is lost: no claim on the forgotten credential, which is wiped at once', async () => {
       await sessionWithA(A);
       await forgetWhoseWipeFailedThenRestart();
       const wipeRead = gateNthSecureRead('chroxy_last_token', 2); // recovery's wipe read
@@ -1905,7 +1905,8 @@ describe('foreign daemon state (#9938)', () => {
         spy.mockRestore();
       }
       await loading;
-      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A'); // B's save was lost
+      // #9938 r15 — only the server accepting tok-A again claims it: B's pairing does not.
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
 
       await crashRestart();
 
@@ -2278,6 +2279,292 @@ describe('foreign daemon state (#9938)', () => {
       expect(holdsMessagesOf('A2')).toBe(true); // then its writes landed
       expect(await diskHoldsText('A2 terminal')).toBe(true);
       expect(await journal()).toBeNull();
+    });
+
+    // #9938 r15 (A) — a load installing the blocked record it read is never a claim.
+    it('a marker recovery that failed once succeeds at the next remount load', async () => {
+      await markerOnlyForgetThenRestart();
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const restore = interceptSecureDelete((key, real) => (key === 'chroxy_last_token' ? Promise.reject(new Error('keychain busy')) : real(key)));
+      try { await useConnectionStore.getState().loadSavedConnection(); await settle(); } finally { restore(); }
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(await loadRejectedCredential()).not.toBeNull();
+      await useConnectionStore.getState().loadSavedConnection(); await settle();
+      const afterSecond = await SecureStore.getItemAsync('chroxy_last_token');
+      await useConnectionStore.getState().loadSavedConnection(); await settle();
+      const afterThird = await SecureStore.getItemAsync('chroxy_last_token');
+      warn.mockRestore();
+      expect({ afterSecond, afterThird }).toEqual({ afterSecond: null, afterThird: null });
+    });
+
+    // #9938 r15 (B) — an entry with another credential is no claim on the forgotten one.
+    it('re-pair with a new credential before the first load, its save dies: the rejected credential still goes', async () => {
+      await markerOnlyForgetThenRestart();
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const spy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_token' ? death : realSet(key, value)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try { const socket = await dial(A, 'tok-a2', ID_A.identityKey); authSigned(socket, ID_A); await settle(); dies(); await settle(); } finally { spy.mockRestore(); }
+      const before = await SecureStore.getItemAsync('chroxy_last_token');
+      await useConnectionStore.getState().loadSavedConnection(); await settle();
+      const after = await SecureStore.getItemAsync('chroxy_last_token');
+      const marker = await loadRejectedCredential();
+      warn.mockRestore();
+      expect({ before, after, marker }).toEqual({ before: 'tok-A', after: null, marker: null });
+    });
+
+    // #9938 r15 (B, journal) — the entry step of another credential leaves the forgotten one owed.
+    it('an interrupted Forget, then a re-pairing with a new credential whose save dies: the forgotten credential still goes at the first load', async () => {
+      await sessionWithA(A);
+      await forgetWhoseWipeFailedThenRestart(); // inherited: the journal entry is armed; no marker
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const spy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_token' ? death : realSet(key, value)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const socket = await dial(A, 'tok-a2', ID_A.identityKey); // re-pair A before the first load, new credential
+        authSigned(socket, ID_A);
+        await settle();
+        dies();
+        await settle();
+      } finally {
+        spy.mockRestore();
+      }
+      await receiveCache('A2'); // lands once its entry step deleted the forgotten cache
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+      warn.mockRestore();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(holdsMessagesOf('A')).toBe(false);
+      expect(holdsMessagesOf('A2')).toBe(true); // the namespace was settled at entry: kept
+      expect(await journal()).toBeNull();
+    });
+
+    // #9938 r15 (C) — a failed delete after a same-credential re-pairing is not re-marked.
+    it('a re-pairing with the same credential while the marker recovery\'s token delete hangs, then fails, keeps its credential, record and new cache', async () => {
+      await markerOnlyForgetThenRestart();
+      let failDelete: () => void = () => {};
+      const outcome = new Promise<void>((_, reject) => { failDelete = () => reject(new Error('keychain busy')); });
+      outcome.catch(() => {});
+      let held = false;
+      const restore = interceptSecureDelete((key, real) => {
+        if (key === 'chroxy_last_token' && !held) {
+          held = true;
+          return outcome;
+        }
+        return real(key);
+      });
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(held).toBe(true); // the marker recovery's token delete is in flight
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // the user re-pairs A, same credential
+        authSigned(socket, ID_A);
+        await settle();
+        await receiveCache('A2'); // its writes wait for the queue
+        void persistLastConversationId('conv-a2');
+        await settle();
+        failDelete(); // then the delete fails
+        await settle();
+      } finally {
+        failDelete();
+        restore();
+      }
+      await loading;
+      await settle();
+      expect(await loadRejectedCredential()).toBeNull();
+
+      await useConnectionStore.getState().loadSavedConnection(); // the next load (a remount)
+      await settle();
+      warn.mockRestore();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+      expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
+      await rePairingCacheOnDisk('A2', 'conv-a2');
+      expect(holdsMessagesOf('A')).toBe(false); // the forgotten cache went
+
+      await crashRestart();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      await rePairingCacheOnDisk('A2', 'conv-a2');
+      expect(holdsMessagesOf('A')).toBe(false);
+    });
+
+    /**
+     * #9938 r15 (D) — what the re-paired daemon streams as `label` after recovery
+     * settled its namespace, then a restart. Returns whether it landed on disk
+     * and whether the restart left it there.
+     */
+    async function streamAfterRecoveryThenRestart(label: string): Promise<{ landed: boolean; survived: boolean }> {
+      await receiveCache(label);
+      const landed = holdsMessagesOf(label);
+      await crashRestart();
+      return { landed, survived: holdsMessagesOf(label) };
+    }
+
+    /** The journal's removal (its last entry going: a SecureStore delete) fails until restored. */
+    function journalRemovalFails(): () => void {
+      return interceptSecureDelete((key, real) => (key === JOURNAL_KEY ? Promise.reject(new Error('keychain busy')) : real(key)));
+    }
+
+    it('(D) a hand-over whose journal removal fails: nothing landing afterwards is deleted at the next start', async () => {
+      await markerOnlyForgetThenRestart();
+      const removeItem = AsyncStorage.removeItem as unknown as jest.Mock;
+      const realRemove = removeItem.getMockImplementation()!;
+      removeItem.mockImplementation((key: string) => (key === 'chroxy_persist_rejected_credential'
+        ? Promise.reject(new Error('storage busy')) : realRemove(key))); // the re-pairing cannot lift the marker
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A before the first load, same credential
+        authSigned(socket, ID_A);
+        await settle();
+        await receiveCache('A2'); // lands: no Forget is journaled yet
+      } finally {
+        removeItem.mockImplementation(realRemove);
+      }
+      expect(await diskHoldsText('A2 terminal')).toBe(true);
+      const restore = journalRemovalFails();
+      try {
+        await useConnectionStore.getState().loadSavedConnection(); // hands the namespace over; the journal stays
+        await settle();
+      } finally {
+        restore();
+      }
+      expect(await journal()).not.toBeNull();
+
+      const { landed, survived } = await streamAfterRecoveryThenRestart('A3');
+      warn.mockRestore();
+
+      expect(!landed || survived).toBe(true); // whatever landed after the hand-over survives
+      expect(holdsMessagesOf('A')).toBe(false); // the forgotten cache is gone
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A'); // the re-pairing's credential
+      expect(await journal()).toBeNull();
+    });
+
+    it('(D) a deletion whose journal removal fails: nothing landing afterwards is deleted at the next start', async () => {
+      await sessionWithA(A);
+      await forgetWhoseWipeFailedThenRestart(); // inherited: the journal entry is armed
+      const realGet = SecureStore.getItemAsync;
+      let refusals = 1;
+      const spy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation((k: string) => (k === JOURNAL_KEY && refusals-- > 0
+        ? Promise.reject(new Error('keychain locked')) : realGet(k)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // its entry step cannot read the journal: writes are off
+        authSigned(socket, ID_A);
+        await settle();
+      } finally {
+        spy.mockRestore();
+      }
+      const restore = journalRemovalFails();
+      try {
+        await useConnectionStore.getState().loadSavedConnection(); // recovery deletes the namespace; the journal stays
+        await settle();
+      } finally {
+        restore();
+      }
+      expect(holdsMessagesOf('A')).toBe(false);
+      expect(await journal()).not.toBeNull();
+
+      const { landed, survived } = await streamAfterRecoveryThenRestart('A3');
+      warn.mockRestore();
+
+      expect(!landed || survived).toBe(true); // whatever landed after the deletion survives
+      expect(holdsMessagesOf('A')).toBe(false);
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A'); // the re-pairing's credential
+      expect(await journal()).toBeNull();
+    });
+
+    it('(D) a deletion with the credential still owed keeps only the credential journaled: what lands afterwards survives the restart', async () => {
+      await sessionWithA(A);
+      await forgetWhoseWipeFailedThenRestart(); // inherited: the journal entry is armed
+      const realGet = SecureStore.getItemAsync;
+      let refusals = 1;
+      const getSpy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation((k: string) => (k === JOURNAL_KEY && refusals-- > 0
+        ? Promise.reject(new Error('keychain locked')) : realGet(k)));
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const setSpy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_token' ? death : realSet(key, value)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        // Re-pair A with a new credential: its entry step cannot read the journal
+        // (writes are off) and its record save dies, so tok-A stays saved.
+        const socket = await dial(A, 'tok-a2', ID_A.identityKey);
+        authSigned(socket, ID_A);
+        await settle();
+        dies();
+        await settle();
+      } finally {
+        getSpy.mockRestore();
+        setSpy.mockRestore();
+      }
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      const restore = interceptSecureDelete((key, real) => (key === 'chroxy_last_token' ? Promise.reject(new Error('keychain busy')) : real(key)));
+      try {
+        await useConnectionStore.getState().loadSavedConnection(); // deletes the namespace; tok-A's wipe fails again
+        await settle();
+      } finally {
+        restore();
+      }
+      expect(holdsMessagesOf('A')).toBe(false);
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+
+      const { landed, survived } = await streamAfterRecoveryThenRestart('A3');
+      warn.mockRestore();
+
+      expect(landed).toBe(true); // the namespace works again once it is settled
+      expect(survived).toBe(true); // and the restart only finishes the credential
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(await journal()).toBeNull();
+    });
+
+    it('(D) a marker recovery whose wipe keeps failing never deletes what the re-paired daemon wrote since, across restarts', async () => {
+      await markerOnlyForgetThenRestart();
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const setSpy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_token' ? death : realSet(key, value)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        // Re-pair A before the first load with a new credential whose record save dies.
+        const socket = await dial(A, 'tok-a2', ID_A.identityKey);
+        authSigned(socket, ID_A);
+        await settle();
+        dies();
+        await settle();
+      } finally {
+        setSpy.mockRestore();
+      }
+      const restore = interceptSecureDelete((key, real) => (key === 'chroxy_last_token' ? Promise.reject(new Error('keychain busy')) : real(key)));
+      try {
+        await useConnectionStore.getState().loadSavedConnection(); // hands the namespace over; tok-A's wipe fails
+        await settle();
+        await receiveCache('A3');
+        expect(holdsMessagesOf('A3')).toBe(true);
+        await crashRestart(); // the next start: tok-A's wipe fails again
+      } finally {
+        restore();
+      }
+      warn.mockRestore();
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(holdsMessagesOf('A3')).toBe(true); // the namespace was settled: only the credential is retried
+
+      await useConnectionStore.getState().loadSavedConnection(); // the wipe works now
+      await settle();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(holdsMessagesOf('A3')).toBe(true);
+      expect(await journal()).toBeNull();
+      expect(await loadRejectedCredential()).toBeNull();
     });
   });
 });

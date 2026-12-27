@@ -2195,7 +2195,8 @@ function settleCachedStateOwner(ctx: ConnectionContext, verifiedIdentityKey: str
   const shown = shownCacheNamespace();
   // Nothing attributable in memory (fresh start, or already hidden): nothing to clear.
   if (shown !== null && shown !== ns) getStore().getState().hideCachedState();
-  enterCacheNamespace(ns);
+  // #9938 — the server accepted this credential: a claim on it (a re-pairing).
+  enterCacheNamespace(ns, ctx.token ? tokenFingerprint(ctx.token) : null);
   // Writes were held while unverified: a session switch made meanwhile (on a
   // reconnect, memory stays) is persisted now. A fresh connect cleared memory
   // before this point, and the stored values stay until the daemon's data lands.
