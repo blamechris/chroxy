@@ -232,7 +232,7 @@ for (const order of ['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA']) {
     const started = [deferred(), deferred(), deferred()]
     const gates = [deferred(), deferred(), deferred()]
     const turns = []
-    const warnings = [], updates = [], delivered = []
+    const warnings = [], updates = [], delivered = [], late = []
     const listen = e => {
       if (e.level === 'warn' && /superseded/i.test(e.message) && /approximate/i.test(e.message)) warnings.push(e)
     }
@@ -246,6 +246,8 @@ for (const order of ['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA']) {
         if (event === 'session_usage') updates.push(data.cumulativeUsage)
         if (event === 'result' && data.usage) delivered.push([data.sessionId, data.cost])
       })
+      // #10075: a superseded turn's late result reports its spend, not a client `result`.
+      x.s.on('late_turn_cost', data => late.push(data.sessionId))
       let ordinal = 0
       x.s._callQuery = () => {
         const i = ordinal++
@@ -273,10 +275,12 @@ for (const order of ['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA']) {
           approximate = true
           assert.deepEqual([entry.lastReportedCost, entry.lastReportedCostSessionId], before)
         }
-        assert.deepEqual(delivered.at(-1), [i === 1 ? 'y' : 'x', i === 2 ? 6 : 0])
+        if (name === 'C') assert.deepEqual(delivered.at(-1), ['x', 6])
+        else assert.equal(late.at(-1), i === 1 ? 'y' : 'x')
+        assert.equal(delivered.length, order.indexOf('C') <= order.indexOf(name) ? 1 : 0, 'only C reaches clients as a result')
         assert.equal(x.s.resumeSessionId, 'x')
         assert.equal(updates.at(-1).inputTokens, tokens)
-        assert.equal(updates.at(-1).turnsBilled, delivered.length)
+        assert.equal(updates.at(-1).turnsBilled, delivered.length + late.length)
         assert.equal(updates.at(-1).costApproximate, approximate || undefined)
         assert.equal(x.saved().cumulativeUsage.costApproximate, approximate || undefined)
       }
@@ -373,7 +377,7 @@ test('late SDK init belongs only to A after B is priced and cannot redirect the 
     assert.equal(x.m.getSession('s').lastReportedCost, 2)
     assert.equal(x.m.getSession('s').lastReportedCostSessionId, 'B')
     await x.s.sendMessage('C')
-    assert.deepEqual(results, ['B', 'A', 'B'])
+    assert.deepEqual(results, ['B', 'B'], "A's late result reports its spend only (#10075)")
     assert.equal(x.m.getSessionCost('s'), 3, 'only the current conversation contributes cost')
     assert.equal(x.m.getSession('s').cumulativeUsage.costApproximate, true)
     assert.equal(x.m.getSession('s').cumulativeUsage.inputTokens, 6)

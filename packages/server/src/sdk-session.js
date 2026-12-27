@@ -2049,7 +2049,10 @@ export class SdkSession extends BaseSession {
         reportTurnShells(shellOnlyResults)
         reapTurnShells()
 
-        if (streamState.hasStreamStarted && !stalled()) {
+        // #10075: a superseded turn's stream was already ended for the client
+        // (its hard timeout emitted `stream_end`); one now would end the
+        // successor's stream on the client.
+        if (streamState.hasStreamStarted && !stalled() && !supersededByNewerTurn()) {
           const outcome = outcomeFromSdkResult(msg)
           emitGuarded('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
           // Ended: a stall firing during the awaits below must not end it again.
@@ -2121,7 +2124,17 @@ export class SdkSession extends BaseSession {
           this._planAllowedPrompts = null
         }
 
-        if (endedByStall) {
+        // #10075: a turn a newer one superseded is over for the client too. It
+        // can only be superseded once its busy state was cleared, which is
+        // after the client saw it end: a hard timeout (error, no result), a
+        // stall (synthetic result), or its own result. Emitted as `result`,
+        // this late one would land as the live result of whichever turn holds
+        // the session now: BaseSession would word it with that turn's Stop
+        // flags (`endedByStop`) and count it as that turn's terminal result,
+        // and a client would take it as that turn's end. Decided here, with no
+        // await between the check and the emit below, so a successor that
+        // claims the session at any earlier point is seen.
+        if (endedByStall || supersededByNewerTurn()) {
           // The provider billed this turn, so its cost and usage are still
           // reported, on an event that is not a turn end. The synthetic stall
           // result carried `cost: null`, so nothing was counted for the turn
@@ -2129,7 +2142,8 @@ export class SdkSession extends BaseSession {
           // would end the turn twice (stream_end, agent_idle, the session_list
           // turn-end refresh, an orchestration TurnDriver's first terminal
           // event). The session manager folds `late_turn_cost` into the same
-          // cost and usage accumulators a `result` feeds.
+          // cost and usage accumulators a `result` feeds (for a superseded
+          // turn: its tokens, no dollar charge, as it did for its `result`).
           emitTurnEvent('late_turn_cost', {
             sessionId: resultSessionId,
             cost: msg.total_cost_usd,
@@ -2147,9 +2161,9 @@ export class SdkSession extends BaseSession {
         // turn-end burst. _clearMessageState (called next) would also
         // clear the in-flight map but without broadcasting synthetic
         // tool_results to the dashboard.
-        // A superseded turn emits its result directly: `_emitResult` would
-        // sweep the shared in-flight tool_starts, which are the successor's.
-        ;(supersededByNewerTurn() ? (payload) => emitTurnEvent('result', payload) : (payload, reason, opts) => this._emitResult(payload, reason, opts))({
+        // Not superseded (checked just above, nothing awaited since), so the
+        // in-flight tool_starts `_emitResult` sweeps are this turn's own.
+        this._emitResult({
           sessionId: resultSessionId,
           cost: msg.total_cost_usd,
           duration: msg.duration_ms,
@@ -2167,7 +2181,7 @@ export class SdkSession extends BaseSession {
           // #7326: why the turn ended (truncated by max_tokens / max turns /
           // budget, refused, ...). Omitted when the SDK reported nothing we map.
           declarationTurnId: messageId,
-          declarationEligible: !supersededByNewerTurn() && !this._stdinForwardingDisabled && sdkDeclarationEligible(msg),
+          declarationEligible: !this._stdinForwardingDisabled && sdkDeclarationEligible(msg),
           ...turnOutcomeField(outcomeFromSdkResult(msg)),
           // #9241: `aborted_*` is the SDK saying the abort ended the turn.
           ...(outcomeFromSdkResult(msg) === 'stopped' ? { stopRequested: true } : {}),
@@ -4233,7 +4247,8 @@ export class SdkSession extends BaseSession {
     // Keyed by messageId, which is unique per turn, so a later turn's real
     // result is never taken for it. From here the turn's loop drops everything
     // its query still sends except the provider result. A hard timeout emits no result, so it does
-    // not register: its late result is the turn's only result and still ends it.
+    // not register: its late result is the turn's only result and still ends it, unless a
+    // newer turn has claimed the session since; it then reports only its spend (#10075).
     if (this._liveTurnIds.has(messageId)) this._stallEndedTurns.add(messageId)
     // The turn's own "background work was stopped with it" mark is not for a turn
     // the client saw end as a stall (it is reset at every turn start).
