@@ -791,6 +791,31 @@ describe('first-browse legacy home discovery (#9994)', () => {
     act(() => c.unmount());
   });
 
+  it('a drive-relative .. path probes on first browse and refuses once Windows home is learned', () => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const onSelect = jest.fn();
+    const raw = 'C:foo\\..\\bar';
+    const c = render({ visible: true, initialPath: raw, onSelectPath: onSelect });
+    expect(sent[0].path).toBe(raw);
+    expect(probes()).toHaveLength(1);
+    deliver(daemonReply(probes()[0].path as string, 'C:\\Users\\me', '\\'));
+    expect(texts(c)).toContain(message);
+    deliver(listing('C:\\bar'));
+    expect(selectButton(c).props.disabled).toBe(true);
+    expect(onSelect).not.toHaveBeenCalled();
+    act(() => { jest.advanceTimersByTime(8001); });
+    expect(texts(c)).not.toContain('Request timed out');
+    act(() => c.unmount());
+  });
+
+  it('a drive-qualified absolute path starts no parallel probe', () => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const c = render({ visible: true, initialPath: 'C:\\Users' });
+    expect(sent[0].path).toBe('C:\\Users');
+    expect(probes()).toHaveLength(0);
+    act(() => c.unmount());
+  });
+
   it('/foo still attributes normally after a POSIX home probe', () => {
     useConnectionStore.setState({ serverCapabilities: {} });
     const onSelect = jest.fn();

@@ -159,10 +159,12 @@ function refusesWindowsPath(raw: string): boolean {
     (abs === null && /(^|[\\/])\.\.($|[\\/])/.test(raw));
 }
 
-/** Paths whose refusal may depend on the daemon's yet-unknown style. */
+/**
+ * Paths whose refusal may depend on the daemon's yet-unknown style: exactly
+ * those a Windows home would refuse, so a first browse and a later one agree.
+ */
 function needsParallelProbe(raw: string): boolean {
-  return !WIN_DEVICE.test(raw) && !/^[A-Za-z]:/.test(raw) &&
-    (/^[\\/]/.test(raw) || /(^|[\\/])\.\.($|[\\/])/.test(raw));
+  return refusesWindowsPath(raw);
 }
 
 /** Send `raw` normalised for the learned home (if any) and remember it for attribution. */
