@@ -180,3 +180,41 @@ describe('real provider paths (#10061)', () => {
     assert.equal('endedByStop' in frame, false)
   })
 })
+
+/** Run a turn that ends with only a `stopped` event (no `result`); return its wire frame. */
+function stoppedWire({ userStop = false, internalStop = false, payload }) {
+  const s = new BaseSession()
+  s.on('error', () => {})
+  const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
+  let frame
+  s.on('stopped', (d) => { frame = normalizer.normalize('stopped', d, ctx()).messages[0].msg })
+  s._isBusy = true
+  s.emit('stream_delta', { messageId: 'm', delta: 'hi' })
+  if (userStop) { s.markStopRequested(); s._noteTurnStopRequested() }
+  if (internalStop) s._noteTurnStopRequested()
+  s.emit('stopped', payload)
+  return frame
+}
+
+describe('session_stopped wire shape for a Stop vs another interrupt (#10076)', () => {
+  it('a confirmed stopped after output, user Stop: session_stopped with endedByStop', () => {
+    const f = stoppedWire({ userStop: true, payload: { stopRequested: true } })
+    assert.equal(f.type, 'session_stopped')
+    assert.equal(f.endedByStop, true)
+    assert.equal('stopRequested' in f, false)
+  })
+  it('a confirmed stopped from a scheduler / watchdog interrupt (no user Stop): no endedByStop', () => {
+    const f = stoppedWire({ internalStop: true, payload: { stopRequested: true } })
+    assert.equal(f.type, 'session_stopped')
+    assert.equal('endedByStop' in f, false)
+  })
+  it('a user Stop the provider did not confirm (no stopRequested): no endedByStop', () => {
+    const f = stoppedWire({ userStop: true, payload: {} })
+    assert.equal('endedByStop' in f, false)
+  })
+  it('endedByStop is forwarded only when exactly true', () => {
+    const n = new EventNormalizer({ flushIntervalMs: 10 })
+    const f = n.normalize('stopped', { endedByStop: 'yes' }, ctx()).messages[0].msg
+    assert.equal('endedByStop' in f, false)
+  })
+})

@@ -905,6 +905,9 @@ Object.assign(EVENT_MAP, {
       msg.sessionId = ctx.sessionId
     }
     if (Number.isInteger(data?.code)) msg.code = data.code
+    // #10076: the user's Stop ended the turn (BaseSession.emit attributes it); a
+    // scheduler / watchdog interrupt or a provider's own cancel leaves it off.
+    if (data?.endedByStop === true) msg.endedByStop = true
     // #8497: a Stop that ended the turn without a `result` must still take the
     // session out of busy. The forwarder sets `announceIdle` only when no
     // `result` already did, so this never repeats one. Opt-in on purpose: the

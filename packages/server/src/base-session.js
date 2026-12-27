@@ -2188,6 +2188,17 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
+   * #10061 / #10076: did the user's Stop end this turn? The provider confirms the
+   * interrupt is why it ended (`stopRequested` on its event) AND the user asked for
+   * it (`_stopMarkerArmed`, set only by `markStopRequested()` from the `interrupt`
+   * message and reset by a new turn): a scheduler / orchestration interrupt or a
+   * connection error is neither. Shared by the `result` and `stopped` paths.
+   */
+  _stopEndedByUser(payload) {
+    return !!payload && typeof payload === 'object' && payload.stopRequested === true && this._stopMarkerArmed
+  }
+
+  /**
    * #9241: a provider's own evidence that the model began answering, for output that
    * does not reach `emit` as a classified event (claude-tui's structured events lag
    * its screen, see ClaudeTuiSession's hook drain).
@@ -2925,7 +2936,10 @@ export class BaseSession extends EventEmitter {
       const explicit = !!stoppedPayload && typeof stoppedPayload === 'object' && stoppedPayload.stopRequested === true
       if (stoppedPayload && typeof stoppedPayload === 'object' && 'stopRequested' in stoppedPayload) {
         const { stopRequested: _signal, ...rest } = stoppedPayload
-        args[0] = rest // internal: never on the wire
+        // #10076: the provider confirms this `stopped` is the Stop's end AND the user
+        // asked for it (not a scheduler / watchdog interrupt): the same attribution a
+        // `result` gets. Computed before `stopRequested` is dropped.
+        args[0] = this._stopEndedByUser(stoppedPayload) ? { ...rest, endedByStop: true } : rest // stopRequested: internal, never on the wire
       }
       if (explicit && this._shouldMintStopBeforeReply()) this._emitStopBeforeReplyResult()
       this._stoppedSinceStopRequest = true
@@ -2976,7 +2990,7 @@ export class BaseSession extends EventEmitter {
         // BYOK upstream error that raced the abort also arrives as `stopped`).
         if (payload.stopRequested === true && this._shouldMintStopBeforeReply()) {
           payload = { ...payload, turnOutcome: 'stopped_before_output' }
-        } else if (payload.stopRequested === true && this._stopMarkerArmed) {
+        } else if (this._stopEndedByUser(payload)) {
           // #10061: no chip, but clients still word a background notice from it.
           // Only when the provider confirms (`stopRequested`) that the interrupt
           // ended the turn AND the user asked for it (`markStopRequested`, the
@@ -2992,7 +3006,7 @@ export class BaseSession extends EventEmitter {
         // same shape and do not).
         payload = { ...payload, turnOutcome: 'stopped_before_output' }
       } else if (payload && typeof payload === 'object' && payload.stopRequested === true
-        && payload.turnOutcome === undefined && this._stopMarkerArmed) {
+        && payload.turnOutcome === undefined && this._stopEndedByUser(payload)) {
         // #10061: the same synthetic Stop result after output was seen. No outcome
         // (no chip), but the wire says the Stop ended it, so a client does not word
         // it like a stall (which has the same shape without `stopRequested`). Not

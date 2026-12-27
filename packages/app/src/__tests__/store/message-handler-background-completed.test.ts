@@ -348,7 +348,7 @@ describe('background completion notification wording follows the outcome (#10061
 });
 
 describe('a Stop that ends a turn with only session_stopped raises one notice (#10076)', () => {
-  const stopped = (sessionId: string, extra = {}) => ({ type: 'session_stopped', sessionId, ...extra });
+  const stopped = (sessionId: string, extra = {}) => ({ type: 'session_stopped', sessionId, endedByStop: true, ...extra });
 
   it('a background turn with output, then only session_stopped: exactly one "Task stopped"', () => {
     const { send, dispatched, messages } = boot();
@@ -422,5 +422,21 @@ describe('a Stop that ends a turn with only session_stopped raises one notice (#
     send(stopped(BG));
     send(stopped(BG));
     expect(dispatched()).toBe(1);
+  });
+
+  it('a session_stopped without endedByStop (scheduler / watchdog interrupt) says "Task interrupted", once', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    send({ type: 'session_stopped', sessionId: BG });
+    send({ type: 'session_stopped', sessionId: BG });
+    expect(messages()).toEqual(['Task interrupted']);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('a session_stopped with endedByStop says "Task stopped"', () => {
+    const { send, messages } = boot();
+    turn(send, BG);
+    send(stopped(BG));
+    expect(messages()).toEqual(['Task stopped']);
   });
 });
