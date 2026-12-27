@@ -6803,12 +6803,29 @@ describe('Send terminal selection to the agent (#8312)', () => {
   // #6975: an attached block fits when it is added, then the person types past the
   // cap. Send checks the message that would really go out (blocks expanded).
   describe('Send checks the expanded message against the input cap (#6975)', () => {
+    // Exercise the real shared send action while keeping the surrounding UI
+    // smoke harness mocked. Socket assertions pin the actual send boundary.
+    const socketSend = vi.fn()
+    let realSendInput: import('./store/connection').ConnectionState['sendInput']
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+      socketSend.mockClear()
+      actual.useConnectionStore.setState({
+        socket: { readyState: WebSocket.OPEN, send: socketSend } as unknown as WebSocket,
+        activeSessionId: 'c1',
+        sessions: [mk('c1', 'Chat One', 'claude-sdk')],
+        sessionStates: { c1: actual.createEmptySessionState() },
+        addServerError: addServerErrorMock,
+      })
+      realSendInput = actual.useConnectionStore.getState().sendInput
+    })
     const H = HEADER.length + 1
     const SEL = 50_000
     const SEND_CAP = 100_000
     const cases = (extra: number) => {
       const ctx = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
       expect(ctx.send({ source: 'tui', target: 'tui', selection: 'x'.repeat(SEL) }).ok).toBe(true)
+      ctx.sendInput.mockImplementation(realSendInput as typeof ctx.sendInput)
       const marker = ctx.box().value
       const typed = 'a'.repeat(SEND_CAP - 1 - H - SEL + extra)
       fireEvent.change(ctx.box(), { target: { value: `${typed} ${marker}` } })
@@ -6819,7 +6836,8 @@ describe('Send terminal selection to the agent (#8312)', () => {
     it('over the cap: nothing reaches the socket, the draft and chip stay, one reason with both numbers', () => {
       const { sendInput, box, draft } = cases(1)
       fireEvent.keyDown(box(), { key: 'Enter' })
-      expect(sendInput).not.toHaveBeenCalled()
+      expect(sendInput).toHaveBeenCalledTimes(1)
+      expect(socketSend.mock.calls.length).toBe(0)
       expect(box().value).toBe(draft)
       expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
       expect(addServerErrorMock).toHaveBeenCalledTimes(1)
@@ -6830,6 +6848,7 @@ describe('Send terminal selection to the agent (#8312)', () => {
 
     it('over the cap with a PASTED block: nothing is sent and the composer is unchanged', () => {
       const ctx = setup([mk('c1', 'Chat One', 'claude-sdk')], 'c1')
+      ctx.sendInput.mockImplementation(realSendInput as typeof ctx.sendInput)
       fireEvent.paste(ctx.box(), { clipboardData: { files: [], items: [], getData: (t: string) => (t === 'text/plain' ? 'p\n'.repeat(40) : '') } })
       expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
       const marker = ctx.box().value
@@ -6837,7 +6856,8 @@ describe('Send terminal selection to the agent (#8312)', () => {
       const draft = ctx.box().value
       addServerErrorMock.mockClear()
       fireEvent.keyDown(ctx.box(), { key: 'Enter' })
-      expect(ctx.sendInput).not.toHaveBeenCalled()
+      expect(ctx.sendInput).toHaveBeenCalledTimes(1)
+      expect(socketSend.mock.calls.length).toBe(0)
       expect(ctx.box().value).toBe(draft)
       expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
       expect(addServerErrorMock).toHaveBeenCalledTimes(1)
@@ -6846,6 +6866,7 @@ describe('Send terminal selection to the agent (#8312)', () => {
     it('over the cap with an MCP RESOURCE block: nothing is sent and the composer is unchanged', () => {
       const settlers: Array<(o: unknown) => void> = []
       const ctx = setup([mk('c1', 'Chat One', 'claude-sdk')], 'c1')
+      ctx.sendInput.mockImplementation(realSendInput as typeof ctx.sendInput)
       stateOverrides = {
         ...stateOverrides,
         filePickerFiles: [],
@@ -6864,7 +6885,8 @@ describe('Send terminal selection to the agent (#8312)', () => {
       const draft = ctx.box().value
       addServerErrorMock.mockClear()
       fireEvent.keyDown(ctx.box(), { key: 'Enter' })
-      expect(ctx.sendInput).not.toHaveBeenCalled()
+      expect(ctx.sendInput).toHaveBeenCalledTimes(1)
+      expect(socketSend.mock.calls.length).toBe(0)
       expect(ctx.box().value).toBe(draft)
       expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
       expect(addServerErrorMock).toHaveBeenCalledTimes(1)
@@ -6875,6 +6897,7 @@ describe('Send terminal selection to the agent (#8312)', () => {
       fireEvent.keyDown(box(), { key: 'Enter' })
       expect(sendInput).toHaveBeenCalledTimes(1)
       expect(sendInput.mock.calls[0]![0]).toHaveLength(SEND_CAP)
+      expect(socketSend).toHaveBeenCalledTimes(1)
       expect(addServerErrorMock).not.toHaveBeenCalled()
     })
   })

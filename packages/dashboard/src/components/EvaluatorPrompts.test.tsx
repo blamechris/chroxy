@@ -61,7 +61,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
         originalDraft="fix"
         clarification="Which file?"
         reasoning="vague"
-        onSubmit={vi.fn()}
+        onSubmit={vi.fn(() => true)}
       />,
     )
     expect(screen.getByTestId('evaluator-clarify-iteration')).toHaveTextContent('Iteration 2/3')
@@ -74,7 +74,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
         originalDraft="fix"
         clarification="What?"
         reasoning=""
-        onSubmit={vi.fn()}
+        onSubmit={vi.fn(() => true)}
       />,
     )
     expect(screen.getByTestId('evaluator-clarify-iteration')).toHaveTextContent('Iteration 1/3')
@@ -87,7 +87,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
         originalDraft="x"
         clarification="y"
         reasoning="z"
-        onSubmit={vi.fn()}
+        onSubmit={vi.fn(() => true)}
       />,
     )
     expect(screen.getByTestId('evaluator-clarify-iteration')).toHaveTextContent('Iteration 3/3')
@@ -104,7 +104,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
         originalDraft="x"
         clarification="y"
         reasoning="z"
-        onSubmit={vi.fn()}
+        onSubmit={vi.fn(() => true)}
       />,
     )
     const counter = screen.getByTestId('evaluator-clarify-iteration')
@@ -128,7 +128,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
         originalDraft="x"
         clarification="Which file should I look at?"
         reasoning="no file specified"
-        onSubmit={vi.fn()}
+        onSubmit={vi.fn(() => true)}
       />,
     )
     const region = screen.getByTestId('evaluator-clarify-question-region')
@@ -150,7 +150,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
         originalDraft="my vague draft"
         clarification="which file should I look at?"
         reasoning="no file specified"
-        onSubmit={vi.fn()}
+        onSubmit={vi.fn(() => true)}
       />,
     )
     expect(screen.getByText('my vague draft')).toBeInTheDocument()
@@ -165,7 +165,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
         originalDraft="x"
         clarification="y"
         reasoning="z"
-        onSubmit={vi.fn()}
+        onSubmit={vi.fn(() => true)}
       />,
     )
     const send = screen.getByTestId('evaluator-clarify-send') as HTMLButtonElement
@@ -180,7 +180,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
   })
 
   it('submitting fires onSubmit with the trimmed answer', () => {
-    const onSubmit = vi.fn()
+    const onSubmit = vi.fn(() => true)
     render(
       <EvaluatorClarifyPrompt
         evaluatorIteration={1}
@@ -198,7 +198,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
   })
 
   it('Enter submits, Shift+Enter inserts a newline', () => {
-    const onSubmit = vi.fn()
+    const onSubmit = vi.fn(() => true)
     render(
       <EvaluatorClarifyPrompt
         evaluatorIteration={1}
@@ -223,7 +223,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
   // #8064 — the Enter that commits an IME composition must not be read as
   // "submit the clarification".
   it('does not submit on Enter during IME composition', () => {
-    const onSubmit = vi.fn()
+    const onSubmit = vi.fn(() => true)
     render(
       <EvaluatorClarifyPrompt
         evaluatorIteration={1}
@@ -240,7 +240,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
   })
 
   it('guards against double-submit (submittedRef)', () => {
-    const onSubmit = vi.fn()
+    const onSubmit = vi.fn(() => true)
     render(
       <EvaluatorClarifyPrompt
         evaluatorIteration={1}
@@ -265,7 +265,7 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
   // pendingEvaluatorClarify synchronously), but this hardens the component
   // against future code paths that keep it mounted across rounds.
   it('resets the double-submit guard when evaluatorIteration changes', () => {
-    const onSubmit = vi.fn()
+    const onSubmit = vi.fn(() => true)
     const { rerender } = render(
       <EvaluatorClarifyPrompt
         evaluatorIteration={1}
@@ -308,8 +308,8 @@ describe('EvaluatorClarifyPrompt (#3188)', () => {
   // pass a fresh closure don't invalidate the textarea/Enter key bindings, but
   // the *latest* onSubmit is still the one invoked (no stale-closure capture).
   it('invokes the latest onSubmit prop after re-render', () => {
-    const firstOnSubmit = vi.fn()
-    const secondOnSubmit = vi.fn()
+    const firstOnSubmit = vi.fn(() => true)
+    const secondOnSubmit = vi.fn(() => true)
     const { rerender } = render(
       <EvaluatorClarifyPrompt
         evaluatorIteration={1}
