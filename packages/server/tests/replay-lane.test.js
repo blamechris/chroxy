@@ -737,7 +737,10 @@ describe('#9924 R10 — a loop waiting for a drain steps aside for the session j
       onDone: () => log.push('B:end'),
     })
     clock.advance(20) // one poll: still above A's threshold, B takes the lane
-    assert.deepEqual(log.slice(0, 2), ['B', 'B:end'], `B went first: ${log.join(',')}`)
+    // B now holds the lane. This buffer is not draining, so the replay pacing
+    // (replay-pacing.js) holds B too until it does: writing B behind 200 KB would
+    // not reach the client any sooner.
+    assert.deepEqual(log, [], `nothing written onto a buffer that is not draining: ${log.join(',')}`)
     for (let i = 0; i < 200 && replayLaneDepth(ws) > 0; i++) { ws.bufferedAmount = 0; clock.advance(20) }
     assert.deepEqual(log, ['B', 'B:end', 'A', 'A:end'])
   })
