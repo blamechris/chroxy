@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The phone no longer buzzes a "success" for a turn you stopped, a turn the server recovered from a stall, or a result replayed from history on reconnect; only a live completion buzzes (#10078)
+
 - On a background session, a Stop you pressed that ended the turn after output with no result of its own (for example a claude-sdk abort, or an ACP cancel) now raises one "Task stopped" notification on the phone. The server answers that Stop with a result with no "Stopped" chip, so the phone's usual one-notice-per-turn path raises it; a scheduler or watchdog interrupt, or a turn the provider ended some other way, raises nothing new (#10076).
 - The background "task finished" notification on the phone now says how the turn ended: "Task completed", "Task stopped" (a Stop you asked for), "Task interrupted" (a turn the stream-stall recovery ended), "Request refused" or "Response cut off", instead of always saying "Task completed". A turn stopped before any reply still raises nothing, and a newer outcome an older app does not know still reads "Task completed" (#10061).
 - A follow-up that was still waiting when the daemon restarted now reads "Not sent — the daemon restarted before N queued messages could be sent" in the app and the dashboard, instead of saying the session could not send it. Older saved sessions that already say a message could not be sent keep their wording, and an older app or dashboard still shows the message as "Not sent". A follow-up with no text is no longer brought back as an empty "Not sent" bubble, a follow-up cut at 4,000 characters now ends with a visible "[... message truncated]" marker (#10063).
