@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { initialWindowMetrics, SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { useConnectionStore } from '../store/connection';
+import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { FolderBrowser } from './FolderBrowser';
 import { COLORS } from '../constants/colors';
 import { getProviderLabel } from '../constants/providers';
@@ -73,6 +74,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   const [showBrowser, setShowBrowser] = useState(false);
   // #9952: set when Create was tapped but nothing was sent (socket not open).
   const [sendError, setSendError] = useState<string | null>(null);
+  const connectionPhase = useConnectionLifecycleStore((s) => s.connectionPhase);
   // #9624: <Modal> can render outside the app's SafeAreaProvider, so fall back
   // to the window metrics captured at startup (same pattern as HintPressable).
   const insets = useContext(SafeAreaInsetsContext) ?? initialWindowMetrics?.insets;
@@ -101,6 +103,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   // Cancel timeout and clear loading state when modal closes or on unmount.
   useEffect(() => {
     if (visible) {
+      setSendError(null);
       setShowBrowser(false);
       setWorktree(false);
       setProvider('');
@@ -124,6 +127,11 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
       }
     };
   }, [visible, fetchProviders, startProvidersTimeout]);
+
+  // #9952: a stale "Not connected" message must not outlive the reconnect.
+  useEffect(() => {
+    if (connectionPhase === 'connected') setSendError(null);
+  }, [connectionPhase]);
 
   // Cancel timeout once providers have loaded; also clears timed-out state if
   // providers arrive late (after the timeout already fired).

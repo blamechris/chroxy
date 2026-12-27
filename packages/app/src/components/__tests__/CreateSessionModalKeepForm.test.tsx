@@ -4,6 +4,7 @@ import renderer from 'react-test-renderer';
 import { Modal, Text, TextInput } from 'react-native';
 import { CreateSessionModal } from '../CreateSessionModal';
 import { useConnectionStore } from '../../store/connection';
+import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 
 jest.mock('../../store/connection', () => ({
   useConnectionStore: jest.fn(),
@@ -21,12 +22,20 @@ jest.mock('../FolderBrowser', () => {
   };
 });
 
+jest.mock('../../store/connection-lifecycle', () => ({
+  useConnectionLifecycleStore: jest.fn(),
+}));
+
+let mockPhase = 'connected';
+const mockUseLifecycle = useConnectionLifecycleStore as unknown as jest.Mock;
 const mockUseConnectionStore = useConnectionStore as unknown as jest.Mock;
 const mockFetchProviders = jest.fn();
 const mockCreateSession = jest.fn();
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockPhase = 'connected';
+  mockUseLifecycle.mockImplementation((selector: any) => selector({ connectionPhase: mockPhase }));
   mockCreateSession.mockReturnValue(true);
   mockUseConnectionStore.mockImplementation((selector: any) =>
     selector({
@@ -43,7 +52,11 @@ function render(onClose = jest.fn()) {
   act(() => {
     component = renderer.create(<CreateSessionModal visible onClose={onClose} />);
   });
-  return { root: component!.root, onClose };
+  const rerender = (visible = true) =>
+    act(() => {
+      component!.update(<CreateSessionModal visible={visible} onClose={onClose} />);
+    });
+  return { root: component!.root, onClose, rerender };
 }
 
 const pressText = (root: renderer.ReactTestInstance, label: string) => {
@@ -125,19 +138,57 @@ describe('CreateSessionModal keeps the form (#9952)', () => {
   });
 
   it('retry after recovery sends exactly once more, with no automatic resend, then closes', () => {
-    mockCreateSession.mockReturnValueOnce(false).mockReturnValue(true);
-    const { root, onClose } = render();
+    jest.useFakeTimers();
+    try {
+      mockCreateSession.mockReturnValueOnce(false).mockReturnValue(true);
+      mockPhase = 'disconnected';
+      const { root, onClose, rerender } = render();
+      fill(root);
+      pressText(root, 'Create');
+      expect(mockCreateSession).toHaveBeenCalledTimes(1);
+
+      mockPhase = 'connected';
+      rerender();
+      act(() => { jest.runOnlyPendingTimers(); });
+      act(() => { jest.advanceTimersByTime(10000); });
+      expect(mockCreateSession).toHaveBeenCalledTimes(1);
+      expect(onClose).not.toHaveBeenCalled();
+
+      pressText(root, 'Create');
+      expect(mockCreateSession).toHaveBeenCalledTimes(2);
+      expect(mockCreateSession.mock.calls[1][0]).toMatchObject({ name: 'my session', cwd: '/work/proj' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(value(root, 'cwd-input')).toBe('');
+      expect(root.findAllByProps({ testID: 'create-session-error' })).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('clears a stale error when the connection returns to connected with the form open', () => {
+    mockCreateSession.mockReturnValue(false);
+    mockPhase = 'disconnected';
+    const { root, rerender } = render();
     fill(root);
     pressText(root, 'Create');
-    expect(mockCreateSession).toHaveBeenCalledTimes(1);
-    act(() => { jest.advanceTimersByTime?.(0); });
-    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+    expect(root.findAllByProps({ testID: 'create-session-error' }).length).toBeGreaterThan(0);
 
+    mockPhase = 'connected';
+    rerender();
+    expect(root.findAllByProps({ testID: 'create-session-error' })).toHaveLength(0);
+    expect(value(root, 'cwd-input')).toBe('/work/proj');
+  });
+
+  it('clears a stale error when the modal becomes visible again', () => {
+    mockCreateSession.mockReturnValue(false);
+    mockPhase = 'disconnected';
+    const { root, rerender } = render();
+    fill(root);
     pressText(root, 'Create');
-    expect(mockCreateSession).toHaveBeenCalledTimes(2);
-    expect(mockCreateSession.mock.calls[1][0]).toMatchObject({ name: 'my session', cwd: '/work/proj' });
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(value(root, 'cwd-input')).toBe('');
+    expect(root.findAllByProps({ testID: 'create-session-error' }).length).toBeGreaterThan(0);
+
+    rerender(false);
+    rerender(true);
     expect(root.findAllByProps({ testID: 'create-session-error' })).toHaveLength(0);
   });
 

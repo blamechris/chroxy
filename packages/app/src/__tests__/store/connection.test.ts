@@ -1513,6 +1513,19 @@ describe('createSession store action', () => {
     useConnectionStore.setState({ socket: null });
   });
 
+  it('returns true when sent on an open socket, false when not (#9952)', () => {
+    const { socket } = makeMockSocket();
+    useConnectionStore.setState({ socket });
+    expect(useConnectionStore.getState().createSession({ name: 'A' })).toBe(true);
+
+    useConnectionStore.setState({ socket: null });
+    expect(useConnectionStore.getState().createSession({ name: 'A' })).toBe(false);
+
+    const closing = { ...(socket as any), readyState: 2 } as WebSocket;
+    useConnectionStore.setState({ socket: closing });
+    expect(useConnectionStore.getState().createSession({ name: 'A' })).toBe(false);
+  });
+
   it('sends create_session with name only when other fields omitted', () => {
     const { socket, sent } = makeMockSocket();
     useConnectionStore.setState({ socket });
