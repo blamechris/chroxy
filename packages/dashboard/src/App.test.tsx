@@ -6659,6 +6659,35 @@ describe('Send terminal selection to the agent (#8312)', () => {
     expect(sendTerminalInput).not.toHaveBeenCalled()
   })
 
+  it('inspecting a terminal excerpt preserves its chip label in the dialog', () => {
+    const ctx = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+    expect(ctx.send({ source: 'tui', target: 'tui' }).ok).toBe(true)
+    fireEvent.click(screen.getByTestId('pasted-text-chip-view-1'))
+    expect(screen.getByRole('dialog')).toHaveAccessibleName(/^Terminal excerpt #1 · Shell · 2026-12-11 14:03:22 · /)
+    expect(screen.getByTestId('pasted-text-modal-body').textContent).toBe(`${HEADER}\n${SELECTION}`)
+  })
+
+  it('inspecting an MCP resource preserves its chip label and resource name in the dialog', () => {
+    const settlers: Array<(o: unknown) => void> = []
+    const ctx = setup([mk('c1', 'Chat One', 'claude-sdk')], 'c1')
+    stateOverrides = {
+      ...stateOverrides,
+      filePickerFiles: [],
+      mcpResources: [{ uri: 'file:///notes.md', name: 'notes', server: 'stub' }],
+      requestMcpResourceRead: vi.fn((_args: unknown, onSettled: (o: unknown) => void) => { settlers.push(onSettled); return { requestId: 'r1', sessionId: 'c1' } }),
+    }
+    ctx.view.rerender(<App />)
+    fireEvent.change(ctx.box(), { target: { value: '@notes' } })
+    fireEvent.keyDown(ctx.box(), { key: 'Enter' })
+    expect(settlers).toHaveLength(1)
+    act(() => settlers[0]!({ ok: true, text: 'Resource content', omittedBinaryParts: 0 }))
+    ctx.view.rerender(<App />)
+    expect(screen.getByTestId('pasted-text-chip-view-1')).toHaveTextContent('MCP resource #1 · stub · notes · 2 lines')
+    fireEvent.click(screen.getByTestId('pasted-text-chip-view-1'))
+    expect(screen.getByRole('dialog')).toHaveAccessibleName(/^MCP resource #1 · stub · notes · 2 lines · \d+ chars$/)
+    expect(screen.getByTestId('pasted-text-modal-body')).toHaveTextContent('Resource content')
+  })
+
   it('from a session that has its own composer: stays there, keeps what was typed, no session switch', () => {
     const { sendInput, switchSession, box, send } = setup([mk('tui', 'Shell', 'claude-tui'), mk('c1', 'Chat One', 'claude-sdk')], 'tui')
     fireEvent.change(box(), { target: { value: 'why does this fail' } })

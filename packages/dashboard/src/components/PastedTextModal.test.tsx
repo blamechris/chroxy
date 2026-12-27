@@ -35,6 +35,15 @@ describe('PastedTextModal', () => {
     expect(screen.getByText(/Pasted text #7/)).toHaveTextContent('1 line')
   })
 
+  it.each([
+    { label: 'notes · file:///notes.md', source: 'mcp-resource' as const, title: 'MCP resource #7 · notes · file:///notes.md' },
+    { label: 'Shell · 2026-12-11 14:03:22', source: undefined, title: 'Terminal excerpt #7 · Shell · 2026-12-11 14:03:22' },
+    { label: undefined, source: undefined, title: 'Pasted text #7' },
+  ])('uses the attachment label in the dialog title: $title', ({ label, source, title }) => {
+    render(<PastedTextModal {...baseProps} {...{ label, source }} />)
+    expect(screen.getByRole('dialog')).toHaveAccessibleName(`${title} · 3 lines · 28 chars`)
+  })
+
   it('calls onClose when the Close button is clicked', () => {
     const onClose = vi.fn()
     render(<PastedTextModal {...baseProps} onClose={onClose} />)

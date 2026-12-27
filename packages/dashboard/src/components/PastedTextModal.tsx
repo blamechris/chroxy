@@ -9,10 +9,13 @@
  */
 import type { CSSProperties } from 'react'
 import { Modal } from './Modal'
+import { pastedTextLabel } from '../lib/pasted-text-label'
 
 export interface PastedTextModalProps {
   id: number
   content: string
+  label?: string
+  source?: 'mcp-resource'
   onClose: () => void
   onRemove: (id: number) => void
 }
@@ -49,7 +52,7 @@ const buttonStyle: CSSProperties = {
   color: 'inherit',
 }
 
-export function PastedTextModal({ id, content, onClose, onRemove }: PastedTextModalProps) {
+export function PastedTextModal({ id, content, label, source, onClose, onRemove }: PastedTextModalProps) {
   // Newline-scan instead of split() so multi-thousand-line pastes don't
   // allocate an N-line array every time the modal opens (#3798 review).
   let lineCount = 1
@@ -57,7 +60,7 @@ export function PastedTextModal({ id, content, onClose, onRemove }: PastedTextMo
     if (content.charCodeAt(i) === 10) lineCount++
   }
 
-  const title = `Pasted text #${id} · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'} · ${content.length} chars`
+  const title = `${pastedTextLabel(id, label, source)} · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'} · ${content.length} chars`
 
   return (
     <Modal open={true} onClose={onClose} title={title} maxWidth="720px">
