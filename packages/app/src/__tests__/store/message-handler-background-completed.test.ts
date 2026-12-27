@@ -346,3 +346,81 @@ describe('background completion notification wording follows the outcome (#10061
     expect(messages()).toEqual(['Response cut off']);
   });
 });
+
+describe('a Stop that ends a turn with only session_stopped raises one notice (#10076)', () => {
+  const stopped = (sessionId: string, extra = {}) => ({ type: 'session_stopped', sessionId, ...extra });
+
+  it('a background turn with output, then only session_stopped: exactly one "Task stopped"', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    send(stopped(BG));
+    expect(messages()).toEqual(['Task stopped']);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('an aborted result (endedByStop) then the quiet session_stopped: exactly one', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    end(send, BG, { interrupted: true, endedByStop: true });
+    send(stopped(BG));
+    expect(messages()).toEqual(['Task stopped']);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('session_stopped first, then the result: exactly one', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    send(stopped(BG));
+    end(send, BG, { interrupted: true, endedByStop: true });
+    expect(messages()).toEqual(['Task stopped']);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('stopped_before_output then session_stopped: none', () => {
+    const { send, dispatched } = boot();
+    turn(send, BG);
+    end(send, BG, { turnOutcome: 'stopped_before_output' });
+    send(stopped(BG));
+    expect(dispatched()).toBe(0);
+  });
+
+  it('a replayed session_stopped raises none and does not consume the live turn\'s mark', () => {
+    const { send, dispatched, messages } = boot();
+    send({ type: 'stream_start', sessionId: BG, messageId: 'm2' });
+    replay(send, BG, () => {
+      send(stopped(BG, { replayed: true }));
+      send(stopped(BG, { historySeq: 2 }));
+    });
+    expect(dispatched()).toBe(0);
+    end(send, BG);
+    expect(messages()).toEqual(['Task completed']);
+  });
+
+  it('the active session\'s session_stopped raises none', () => {
+    const { send, dispatched } = boot();
+    turn(send, ACTIVE);
+    send(stopped(ACTIVE));
+    expect(dispatched()).toBe(0);
+  });
+
+  it('session_stopped with no live turn raises none', () => {
+    const { send, dispatched } = boot();
+    send(stopped(BG));
+    expect(dispatched()).toBe(0);
+  });
+
+  it('a session_stopped with no sessionId raises none', () => {
+    const { send, dispatched } = boot();
+    turn(send, BG);
+    send({ type: 'session_stopped' });
+    expect(dispatched()).toBe(0);
+  });
+
+  it('a second session_stopped for the same Stop raises none', () => {
+    const { send, dispatched } = boot();
+    turn(send, BG);
+    send(stopped(BG));
+    send(stopped(BG));
+    expect(dispatched()).toBe(1);
+  });
+});
