@@ -237,7 +237,7 @@ import {
   findFolderTrustErrorSession,
   FOLDER_TRUST_FALLBACK_ERROR,
 } from '@chroxy/store-core'
-import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS, StartupRestoreReportSchema } from '@chroxy/protocol'
+import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS, StartupRestoreReportSchema, turnCompletionNoticeText } from '@chroxy/protocol'
 import { findConversation } from '../utils/findConversation';
 import { transcriptUnsupportedMessage } from '../lib/conversation-provider'
 import { clearTakeoverTimer } from './takeover-timer';
@@ -1160,7 +1160,14 @@ export function setLastConnectedUrl(url: string | null): void {
 // Set that used to live here was a SECOND answer to the same question, and the
 // two disagreed in both directions — see that function's comment.
 
+// #10074 -- sessions with a LIVE turn in flight. Survives `stream_end` (providers
+// send it before `result`, and it clears `streamingMessageId`), so the background
+// completion notice keys off this instead. Consumed once by the live `result`.
+// Mirrors the app's `liveTurnSessions` (#10057).
+const _liveTurnSessions = new Set<string>()
+
 export function resetReplayFlags(): void {
+  _liveTurnSessions.clear()
   // #7477 — the replay FLAG is the refcount (see `isSessionReplaying`), so
   // resetting the flags has to reset that or this clears nothing at all while
   // reading as a full reset. The one production caller (connection.ts's
@@ -5131,6 +5138,31 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
   // used to read was deleted by the FIRST end. Replay #2's tail then bumped the
   // timestamp and dismissed the chip off REPLAYED events — #4466's own symptom,
   // in the interleave its gate did not cover.
+  // #10074 -- mark a live turn for the completion notice. Replayed frames (stamped
+  // `replayed`/`historySeq`) never mark; `result`/`stream_end`/`tool_result` end or
+  // trail a turn rather than start one.
+  if (msg.type !== 'result' && msg.type !== 'stream_end' && msg.type !== 'tool_result' &&
+    typeof msg.historySeq !== 'number' && msg.replayed !== true && (
+    isActivityEvent(msg.type) ||
+    msg.type === 'agent_busy' ||
+    (msg.type === 'session_activity' && msg.isBusy === true)
+  )) {
+    const liveId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
+    // Deliberately NOT gated on replay state or session existence (mirrors the app):
+    // live frames interleave with a session's history replay, and the replay stamp
+    // above already excludes replayed ones. The result handler gates on the session.
+    if (liveId) _liveTurnSessions.add(liveId);
+  }
+  // A client that connects mid-turn may see no live frame before the result (the
+  // turn so far arrives as replay); the snapshot says the session is busy.
+  if (msg.type === 'session_list' && Array.isArray(msg.sessions)) {
+    for (const entry of msg.sessions as Array<Record<string, unknown>>) {
+      if (entry && entry.isBusy === true && typeof entry.sessionId === 'string') {
+        _liveTurnSessions.add(entry.sessionId);
+      }
+    }
+  }
+
   if (isActivityEvent(msg.type)) {
     const targetId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
     if (targetId && get().sessionStates[targetId] && !isSessionReplaying(targetId)) {
@@ -5681,6 +5713,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         busyStatePatches,
       } = patches;
       // GC persisted messages for sessions that dropped out of the list
+      for (const id of removedIds) _liveTurnSessions.delete(id);
       for (const prevId of removedIds) {
         void clearPersistedSession(prevId);
         // #7456 — and the store-core replay state keyed to the same id. The
@@ -6836,9 +6869,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // so a stale "Queued" bubble (from a dropped/late message_dequeued) self-heals
       // on this turn boundary. Null when the server sent no queueLength (older).
       const queueReconcile = handleResultQueueReconcile(msg, get().activeSessionId);
-      // Notify if a background session just finished (was streaming)
-      if (targetId && get().sessionStates[targetId]?.streamingMessageId) {
-        pushSessionNotification(targetId, 'completed', 'Task completed');
+      // #10074 -- notify when a background session finishes a LIVE turn. The mark
+      // survives `stream_end`; a replayed result never notifies and never consumes
+      // it. Text follows how the turn ended (null = raise nothing, #9241/#10061).
+      const replayedResult = msg.replayed === true || typeof msg.historySeq === 'number';
+      const sawLiveTurn = !!targetId && !replayedResult && _liveTurnSessions.delete(targetId);
+      const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
+      if (targetId && get().sessionStates[targetId] && sawLiveTurn && noticeText !== null) {
+        pushSessionNotification(targetId, 'completed', noticeText);
       }
       if (targetId && get().sessionStates[targetId]) {
         // Force a new messages array reference so selectors detect the change,
