@@ -17,7 +17,21 @@
  * REPLAY_PACE_MIN_BYTES and never more than the old fixed thresholds. A fast
  * link (where the buffer drains in well under the target) keeps the old byte
  * thresholds; a socket that has not been measured yet starts at the floor, which
- * costs a fast link one 20 ms poll and keeps the first burst on a slow link short.
+ * costs a fast link a few 20 ms polls and keeps the first burst on a slow link
+ * short.
+ *
+ * HOW the rate is measured matters. `ws.bufferedAmount` counts Node's writable
+ * queue, which releases a write only when ALL of it has gone: the value stays
+ * flat while a 100 KB frame crawls out for 800 ms, then drops by 100 KB at once.
+ * Dividing that drop by the last poll interval reads a 125 bytes/ms link as
+ * 5,000. So the meter anchors at an observed drop, at the poll BEFORE it: the
+ * write that drop released completed after that poll, so every byte released by
+ * a later drop started out after it. A sample is the bytes released since the
+ * anchor over the time since it, and can only read low, never high. Flat polls
+ * add nothing. The anchor moves on once it is MEASURE_WINDOW_MS old, so the
+ * estimate follows a link that changes speed, and the one poll of slack at its
+ * start costs at most a few percent. A sample is a lower bound on the link rate:
+ * it raises the estimate at once, and a lower one pulls it down gradually.
  *
  * Throughput is not lost: the loop polls every 20 ms, so any threshold above
  * 20 ms of link time keeps the link busy, and the target is 250 ms.
@@ -30,43 +44,100 @@
 /** How much link time the paced loop may keep queued on a socket. */
 export const REPLAY_PACE_TARGET_MS = 250
 /**
- * The smallest pause threshold. Not smaller: on a slow link with live traffic
- * flowing the buffer may rarely read near empty, and the drain wait closes a
- * socket that never gets there (BACKPRESSURE_MAX_WAIT_MS). The same floor the
- * oversized-entry wait already uses (REPLAY_OVERSIZE_RESUME_THRESHOLD).
+ * The smallest pause threshold. The same floor the oversized-entry wait already
+ * uses (REPLAY_OVERSIZE_RESUME_THRESHOLD).
  */
 export const REPLAY_PACE_MIN_BYTES = 32 * 1024
-// Weight of a new drain sample in the running estimate.
+/**
+ * How long a drain wait holds out for its paced threshold before it accepts the
+ * fixed (pre-pacing) one. Well inside BACKPRESSURE_MAX_WAIT_MS (30 s): a socket
+ * whose live traffic keeps the buffer above the paced threshold then resumes as
+ * it did before pacing, instead of being closed 1013 by the drain wait's cap.
+ */
+export const REPLAY_PACE_FALLBACK_MS = 5_000
+// Weight of a sample BELOW the estimate (one above it is adopted at once: it is a
+// lower bound on the link rate).
 const RATE_SMOOTHING = 0.3
-
-/** Per socket: `{ bytesPerMs }`, the estimated drain rate. */
-const meters = new WeakMap()
+// A wait that starts this soon after the previous wait's last observed drop
+// continues measuring from its anchor (the loop resumed, wrote and parked again
+// at once).
+const CARRY_MS = 100
+// How long one anchor measures before the next observed drop starts a new one.
+const MEASURE_WINDOW_MS = 1_000
 
 /**
- * Record one drain-wait poll: the buffer held `fromBytes` and, `elapsedMs` later,
- * `toBytes`, with the paced loop writing nothing in between.
- *
- * A live frame written meanwhile makes the drop look smaller, so the estimate
- * errs low (less queued, never more). A rise says nothing and is ignored. A poll
- * that finds the buffer empty is a lower bound on the rate (it may have emptied
- * early), so it can only raise the estimate.
+ * Per socket: `{ bytesPerMs: number|null, carry: { floorAt, drained, at }|null }`.
+ * `carry` is the anchor as of the previous wait's last observed drop: `floorAt`
+ * (the poll before the drop it was set at), `drained` (bytes released since),
+ * and `at` (when that last drop was seen).
+ */
+const meters = new WeakMap()
+
+function meterFor(ws) {
+  let meter = meters.get(ws)
+  if (!meter) {
+    meter = { bytesPerMs: null, carry: null }
+    meters.set(ws, meter)
+  }
+  return meter
+}
+
+/**
+ * Fold one rate sample (bytes per ms, a lower bound on the link rate) into the
+ * socket's estimate: adopted at once when higher, smoothed in when lower.
  *
  * @param {object} ws
- * @param {{ fromBytes: number, toBytes: number, elapsedMs: number }} sample
+ * @param {number} bytesPerMs
  */
-export function noteReplayDrain(ws, { fromBytes, toBytes, elapsedMs }) {
-  if (!ws || !(elapsedMs > 0) || !(fromBytes > 0) || !(toBytes <= fromBytes)) return
-  const rate = (fromBytes - Math.max(0, toBytes)) / elapsedMs
-  const meter = meters.get(ws)
-  if (!meter) {
-    meters.set(ws, { bytesPerMs: rate })
-    return
+export function noteReplayDrainRate(ws, bytesPerMs) {
+  if (!ws || !(bytesPerMs >= 0) || !Number.isFinite(bytesPerMs)) return
+  const meter = meterFor(ws)
+  if (meter.bytesPerMs === null || bytesPerMs >= meter.bytesPerMs) meter.bytesPerMs = bytesPerMs
+  else meter.bytesPerMs = meter.bytesPerMs * (1 - RATE_SMOOTHING) + bytesPerMs * RATE_SMOOTHING
+}
+
+/**
+ * Start measuring one drain wait. `bytes` is the buffer as the wait starts.
+ *
+ * @param {object} ws
+ * @param {number} bytes
+ * @param {number} now
+ * @returns {{ ws: object, prevBytes: number, prevAt: number, anchor: { floorAt: number, drained: number }|null }}
+ */
+export function beginReplayDrainWait(ws, bytes, now) {
+  const carry = meters.get(ws)?.carry
+  // Continue the previous wait's anchor only when this wait follows its last drop
+  // at once: everything queued now started out after that anchor's floor. A
+  // completion missed in between is never counted, so a sample can only read low.
+  const anchor = carry && now - carry.at <= CARRY_MS ? { floorAt: carry.floorAt, drained: carry.drained } : null
+  return { ws, prevBytes: bytes, prevAt: now, anchor }
+}
+
+/**
+ * One drain-wait poll: the buffer reads `bytes` at `now`.
+ *
+ * A rise (a live frame landed) counts as no drop, which can only make a sample
+ * read low; so does a drop that a live frame partly hid.
+ *
+ * @param {ReturnType<typeof beginReplayDrainWait>} wait
+ * @param {number} bytes
+ * @param {number} now
+ */
+export function observeReplayDrain(wait, bytes, now) {
+  const { ws, prevAt } = wait
+  const drop = wait.prevBytes - bytes
+  wait.prevBytes = bytes
+  wait.prevAt = now
+  if (!(drop > 0)) return
+  const anchor = wait.anchor
+  if (anchor && now > anchor.floorAt) {
+    anchor.drained += drop
+    noteReplayDrainRate(ws, anchor.drained / (now - anchor.floorAt))
   }
-  if (toBytes <= 0) {
-    if (rate > meter.bytesPerMs) meter.bytesPerMs = rate
-    return
-  }
-  meter.bytesPerMs = meter.bytesPerMs * (1 - RATE_SMOOTHING) + rate * RATE_SMOOTHING
+  // A write completed after `prevAt`, so what is queued now started out after it:
+  // the first anchor of a measurement, or the next one once this is old enough.
+  if (!anchor || now - anchor.floorAt >= MEASURE_WINDOW_MS) wait.anchor = { floorAt: prevAt, drained: 0 }
+  meterFor(ws).carry = { floorAt: wait.anchor.floorAt, drained: wait.anchor.drained, at: now }
 }
 
 /**
@@ -79,10 +150,10 @@ export function noteReplayDrain(ws, { fromBytes, toBytes, elapsedMs }) {
  * @returns {number}
  */
 export function replayPauseThreshold(ws, max) {
-  const meter = ws ? meters.get(ws) : undefined
+  const rate = ws ? meters.get(ws)?.bytesPerMs : null
   const floor = Math.min(REPLAY_PACE_MIN_BYTES, max)
-  if (!meter) return floor
-  return Math.max(floor, Math.min(max, Math.floor(meter.bytesPerMs * REPLAY_PACE_TARGET_MS)))
+  if (rate === null || rate === undefined) return floor
+  return Math.max(floor, Math.min(max, Math.floor(rate * REPLAY_PACE_TARGET_MS)))
 }
 
 /**

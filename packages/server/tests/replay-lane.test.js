@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events'
 import { runInReplayLane, replayLaneDepth, estimateFrameBytes, REPLAY_LANE_PRIORITY, REPLAY_LANE_MAX_YIELDS, REPLAY_LANE_MAX_PARKED_MS } from '../src/replay-lane.js'
 import { installVirtualClock } from './virtual-clock.js'
 import { sendChunkedWithBackpressure, scheduleAfterDrain, REPLAY_ADMIT_CEILING, REPLAY_OVERSIZE_RESUME_THRESHOLD } from '../src/ws-history.js'
+import { noteReplayDrainRate } from '../src/replay-pacing.js'
 
 function makeSocket() {
   const ws = new EventEmitter()
@@ -721,6 +722,9 @@ describe('#9924 R10 — a loop waiting for a drain steps aside for the session j
 
   it('an oversized entry waiting for room does not hold the lane against a switch', () => {
     const ws = makeSocket()
+    // A link already measured as fast (replay-pacing.js), so the paced thresholds
+    // are the fixed ones: B fits beside the 200 KB backlog, A does not.
+    noteReplayDrainRate(ws, 12_500)
     const log = []
     // A: one entry over the admit room, behind a buffer that drains slowly.
     ws.bufferedAmount = 200 * 1024
@@ -737,10 +741,7 @@ describe('#9924 R10 — a loop waiting for a drain steps aside for the session j
       onDone: () => log.push('B:end'),
     })
     clock.advance(20) // one poll: still above A's threshold, B takes the lane
-    // B now holds the lane. This buffer is not draining, so the replay pacing
-    // (replay-pacing.js) holds B too until it does: writing B behind 200 KB would
-    // not reach the client any sooner.
-    assert.deepEqual(log, [], `nothing written onto a buffer that is not draining: ${log.join(',')}`)
+    assert.deepEqual(log.slice(0, 2), ['B', 'B:end'], `B went first: ${log.join(',')}`)
     for (let i = 0; i < 200 && replayLaneDepth(ws) > 0; i++) { ws.bufferedAmount = 0; clock.advance(20) }
     assert.deepEqual(log, ['B', 'B:end', 'A', 'A:end'])
   })

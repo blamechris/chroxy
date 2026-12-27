@@ -110,11 +110,20 @@ function jsonBytes(entries) {
  * A socket whose send buffer fills on `send` and empties only on `drain`. Each
  * frame records the simulated time it was WRITTEN (`at`) and the time its last
  * byte left the buffer (`deliveredAt`): what the phone sees, on a FIFO link.
+ *
+ * `wholeWrites`: report `bufferedAmount` the way the real `ws` socket does. It
+ * counts Node's writable queue, which releases a write only once ALL of it has
+ * gone, so the value stays flat while a frame is on the link and then drops by
+ * the whole frame. Without it the value falls smoothly, byte by byte.
  */
-function makeSlowSocket() {
+function makeSlowSocket({ wholeWrites = false } = {}) {
   const frames = []
   let drained = 0
+  let pending = 0
   let nextUndelivered = 0
+  const reported = () => (wholeWrites
+    ? ws.totalBytes - (nextUndelivered > 0 ? frames[nextUndelivered - 1].endOffset : 0)
+    : pending)
   const ws = {
     readyState: 1,
     bufferedAmount: 0,
@@ -125,8 +134,9 @@ function makeSlowSocket() {
     frames,
     send(data) {
       if (ws.readyState !== 1) ws.writesAfterClose++
-      ws.bufferedAmount += data.length
+      pending += data.length
       ws.totalBytes += data.length
+      ws.bufferedAmount = reported()
       if (ws.bufferedAmount > ws.peakBuffered) ws.peakBuffered = ws.bufferedAmount
       frames.push({ msg: JSON.parse(data), bufferedAfter: ws.bufferedAmount, bytes: data.length, at: Date.now(), endOffset: ws.totalBytes, deliveredAt: null })
     },
@@ -135,12 +145,13 @@ function makeSlowSocket() {
       ws.readyState = 3
     },
     drain(bytes) {
-      const n = Math.min(ws.bufferedAmount, bytes)
-      ws.bufferedAmount -= n
+      const n = Math.min(pending, bytes)
+      pending -= n
       drained += n
       while (nextUndelivered < frames.length && frames[nextUndelivered].endOffset <= drained) {
         frames[nextUndelivered++].deliveredAt = Date.now() + STEP_MS
       }
+      ws.bufferedAmount = reported()
     },
   }
   return ws
@@ -166,9 +177,9 @@ function buildDaemon() {
   return { ids, histories, manager }
 }
 
-function makeHarness({ reducedStrikes = 0, cursors } = {}) {
+function makeHarness({ reducedStrikes = 0, cursors, wholeWrites = false } = {}) {
   const daemon = buildDaemon()
-  const ws = makeSlowSocket()
+  const ws = makeSlowSocket({ wholeWrites })
   const clients = new Map()
   const warns = []
   const send = createClientSender({ warn: (m) => warns.push(m), error: () => {}, debug: () => {} })
@@ -598,8 +609,8 @@ describe('#9924 — throttled link (1 Mbit/s, 500 ms RTT): the first switch_sess
    * session `tapAfterListMs` after that list is on screen. Returns phone-side
    * timings for the answer.
    */
-  function connectAndTap(tapAfterListMs) {
-    const h = makeHarness()
+  function connectAndTap(tapAfterListMs, { wholeWrites = false } = {}) {
+    const h = makeHarness({ wholeWrites })
     sendPostAuthInfo(h.historyCtx, h.ws)
     runUntil(h.ws, () => h.ws.frames.some((f) => f.msg.type === 'session_list' && f.deliveredAt !== null))
     const listSeenAt = h.ws.frames.find((f) => f.msg.type === 'session_list').deliveredAt + ONE_WAY_MS
@@ -627,40 +638,46 @@ describe('#9924 — throttled link (1 Mbit/s, 500 ms RTT): the first switch_sess
     }
   }
 
-  it('a tap as soon as the session list is on screen is answered within 2 s, and the phone is never evicted', (t) => {
-    const r = connectAndTap(0)
-    t.diagnostic(`first tap: session_switched seen +${r.answeredMs} ms, first entry of the opened session +${r.firstEntryMs} ms, ${r.bufferedAtArrival} bytes queued when the tap arrived`)
-    assert.deepEqual(r.h.ws.closes, [])
-    assert.ok(r.answeredMs <= SWITCH_ANSWER_BUDGET_MS, `session_switched reached the phone ${r.answeredMs} ms after the tap`)
-    assert.ok(r.firstEntryMs <= SWITCH_ANSWER_BUDGET_MS, `the opened session's first entry reached the phone ${r.firstEntryMs} ms after the tap`)
-    // And the opened session still gets its whole history (its queued tail, if not
-    // yet sent, runs first; the switch replay that follows it is the full one).
-    runUntil(r.h.ws, () => replayLaneDepth(r.h.ws) === 0)
-    const seqs = r.h.ws.frames.slice(r.before)
-      .filter((f) => f.msg.sessionId === r.target && typeof f.msg.historySeq === 'number')
-      .map((f) => (f.msg.historySeq >= TAIL_HISTORY_SEQ_BASE ? f.msg.historySeq - TAIL_HISTORY_SEQ_BASE : f.msg.historySeq))
-    const full = r.h.histories.get(r.target).map((e) => e._seq)
-    assert.deepEqual(seqs.slice(-full.length), full, 'the opened session is replayed in full, in order')
-    assert.deepEqual(r.h.ws.closes, [])
-  })
+  // Both ways a socket can report its buffer: byte by byte, and as the real `ws`
+  // socket does (flat while a frame is on the link, then down by the whole frame),
+  // which is what the pacing's drain measurement has to read correctly.
+  for (const wholeWrites of [false, true]) {
+    const model = wholeWrites ? 'whole-write buffer' : 'byte-wise buffer'
+    it(`${model}: a tap as soon as the session list is on screen is answered within 2 s, and the phone is never evicted`, (t) => {
+      const r = connectAndTap(0, { wholeWrites })
+      t.diagnostic(`${model}: first tap: session_switched seen +${r.answeredMs} ms, first entry of the opened session +${r.firstEntryMs} ms, ${r.bufferedAtArrival} bytes queued when the tap arrived`)
+      assert.deepEqual(r.h.ws.closes, [])
+      assert.ok(r.answeredMs <= SWITCH_ANSWER_BUDGET_MS, `session_switched reached the phone ${r.answeredMs} ms after the tap`)
+      assert.ok(r.firstEntryMs <= SWITCH_ANSWER_BUDGET_MS, `the opened session's first entry reached the phone ${r.firstEntryMs} ms after the tap`)
+      // And the opened session still gets its whole history (its queued tail, if not
+      // yet sent, runs first; the switch replay that follows it is the full one).
+      runUntil(r.h.ws, () => replayLaneDepth(r.h.ws) === 0)
+      const seqs = r.h.ws.frames.slice(r.before)
+        .filter((f) => f.msg.sessionId === r.target && typeof f.msg.historySeq === 'number')
+        .map((f) => (f.msg.historySeq >= TAIL_HISTORY_SEQ_BASE ? f.msg.historySeq - TAIL_HISTORY_SEQ_BASE : f.msg.historySeq))
+      const full = r.h.histories.get(r.target).map((e) => e._seq)
+      assert.deepEqual(seqs.slice(-full.length), full, 'the opened session is replayed in full, in order')
+      assert.deepEqual(r.h.ws.closes, [])
+    })
 
-  it('a tap at any point of the bootstrap is answered within 2 s unless it lands behind one frame too big for the link', (t) => {
-    const late = []
-    let excused = 0
-    let worst = 0
-    const taps = []
-    for (let at = 0; at <= 24_000; at += 600) taps.push(at)
-    for (const at of taps) {
-      const r = connectAndTap(at)
-      assert.deepEqual(r.h.ws.closes, [], `tap at +${at} ms: the phone was closed`)
-      assert.ok(r.h.ws.peakBuffered <= EVICT_LIMIT, `tap at +${at} ms: peak ${r.h.ws.peakBuffered}`)
-      if (r.behindLoneFrame) { excused++; continue }
-      worst = Math.max(worst, r.answeredMs)
-      if (r.answeredMs > SWITCH_ANSWER_BUDGET_MS) late.push(`+${at} ms: answered +${r.answeredMs} ms (${r.bufferedAtArrival} bytes queued)`)
-    }
-    t.diagnostic(`${taps.length} taps, worst answer +${worst} ms, ${excused} behind a lone frame over ${LONE_FRAME_LIMIT} bytes, ${late.length} late`)
-    // The lone 300 KB reply is on the link for about 2.4 s: a few taps land behind it.
-    assert.ok(excused <= taps.length / 8, `${excused} of ${taps.length} taps landed behind an oversized frame`)
-    assert.deepEqual(late, [], 'taps answered later than the budget')
-  })
+    it(`${model}: a tap at any point of the bootstrap is answered within 2 s unless it lands behind one frame too big for the link`, (t) => {
+      const late = []
+      let excused = 0
+      let worst = 0
+      const taps = []
+      for (let at = 0; at <= 24_000; at += 600) taps.push(at)
+      for (const at of taps) {
+        const r = connectAndTap(at, { wholeWrites })
+        assert.deepEqual(r.h.ws.closes, [], `tap at +${at} ms: the phone was closed`)
+        assert.ok(r.h.ws.peakBuffered <= EVICT_LIMIT, `tap at +${at} ms: peak ${r.h.ws.peakBuffered}`)
+        if (r.behindLoneFrame) { excused++; continue }
+        worst = Math.max(worst, r.answeredMs)
+        if (r.answeredMs > SWITCH_ANSWER_BUDGET_MS) late.push(`+${at} ms: answered +${r.answeredMs} ms (${r.bufferedAtArrival} bytes queued)`)
+      }
+      t.diagnostic(`${model}: ${taps.length} taps, worst answer +${worst} ms, ${excused} behind a lone frame over ${LONE_FRAME_LIMIT} bytes, ${late.length} late`)
+      // The lone 300 KB reply is on the link for about 2.4 s: a few taps land behind it.
+      assert.ok(excused <= taps.length / 8, `${excused} of ${taps.length} taps landed behind an oversized frame`)
+      assert.deepEqual(late, [], 'taps answered later than the budget')
+    })
+  }
 })
