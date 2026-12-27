@@ -275,6 +275,49 @@ describe('Skills panel is a popover that closes on Escape (#9775)', () => {
     expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey, repeat: true })).toBe(true)
   })
 
+  it.each([false, true])('keeps absorbing held Tab when Shift is pressed after edge-close (backwards=%s, #9834)', (shiftKey) => {
+    const onClose = vi.fn()
+    render(<Page kind="skills" onClose={onClose} />)
+    const opener = screen.getByTestId('opener')
+    openFrom(opener)
+    const edge = shiftKey ? screen.getByTestId('skills-panel-close') : screen.getByRole('checkbox')
+    edge.focus()
+    // Exit while holding Tab (or Shift+Tab at the first control).
+    expect(fireEvent.keyDown(edge, { key: 'Tab', shiftKey })).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(document.activeElement).toBe(opener)
+    expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey, repeat: true })).toBe(false)
+
+    // Tab stays down while Shift is pressed, or released and pressed again.
+    if (shiftKey) fireEvent.keyUp(opener, { key: 'Shift' })
+    expect(fireEvent.keyDown(opener, { key: 'Shift', shiftKey: true, repeat: false })).toBe(true)
+    for (let i = 0; i < 3; i++) {
+      expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey: true, repeat: true })).toBe(false)
+      expect(document.activeElement).toBe(opener)
+    }
+    fireEvent.keyUp(opener, { key: 'Shift' })
+    expect(fireEvent.keyDown(opener, { key: 'Tab', repeat: true })).toBe(false)
+    fireEvent.keyUp(opener, { key: 'Tab' })
+    expect(fireEvent.keyDown(opener, { key: 'Tab' })).toBe(true)
+  })
+
+  it.each([false, true])('lets a fresh Tab navigate from the opener even without a Tab keyup (backwards=%s, #9834)', (shiftKey) => {
+    render(<Page kind="skills" />)
+    const opener = screen.getByTestId('opener')
+    openFrom(opener)
+    const edge = shiftKey ? screen.getByTestId('skills-panel-close') : screen.getByRole('checkbox')
+    edge.focus()
+    fireEvent.keyDown(edge, { key: 'Tab', shiftKey })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(opener)
+    expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey, repeat: true })).toBe(false)
+    // A missed keyup must never leave the user stuck. jsdom does not perform
+    // native Tab navigation, so an uncancelled keydown proves it can proceed.
+    expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey, repeat: false })).toBe(true)
+    expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey, repeat: true })).toBe(true)
+  })
+
   it('Shift+Tab from the panel root (a click on its empty area) closes it; Tab from the root goes on to the first control', () => {
     const onClose = vi.fn()
     render(<SkillsPanel skills={skills} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={onClose} />)

@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 
 /** Share the activity popover's outside-pointer dismissal with other popovers.
  * Focus moved elsewhere (e.g. by a dashboard shortcut) also dismisses. Listen
@@ -11,16 +11,21 @@ export function usePopoverDismissOutside(
   onDismiss: () => void,
   disclosureRef?: RefObject<HTMLElement | null>,
 ): void {
+  const onDismissRef = useRef(onDismiss)
+  onDismissRef.current = onDismiss
+
   useEffect(() => {
     if (!active) return
     const dismissOutside = (event: Event) => {
       const popover = popoverRef.current
-      if (!popover) return
+      // A logically open popover may be temporarily hidden. Pointer dismissal
+      // still applies; focus restored during ref detach/cleanup must not close it again.
+      if (!popover && event.type !== 'mousedown') return
       const target = event.target
       if (!(target instanceof Node)) return
-      if (popover.contains(target)) return
+      if (popover?.contains(target)) return
       if (disclosureRef?.current?.contains(target)) return
-      onDismiss()
+      onDismissRef.current()
     }
     document.addEventListener('mousedown', dismissOutside)
     document.addEventListener('focusin', dismissOutside)
@@ -28,5 +33,5 @@ export function usePopoverDismissOutside(
       document.removeEventListener('mousedown', dismissOutside)
       document.removeEventListener('focusin', dismissOutside)
     }
-  }, [active, popoverRef, disclosureRef, onDismiss])
+  }, [active, popoverRef, disclosureRef])
 }

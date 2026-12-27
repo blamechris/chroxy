@@ -147,7 +147,7 @@ function SkillMeta({ skill }: { skill: SessionSkillInfo }) {
 
 // After a Tab exit the panel is gone, so absorb the rest of that held key on
 // the opener itself. No document listeners survive the panel. Keyup, a fresh
-// keydown or leaving the opener removes these temporary element listeners.
+// Tab keydown or leaving the opener removes these temporary element listeners.
 function holdTabOnOpener(opener: HTMLElement): void {
   const clear = () => {
     opener.removeEventListener('keydown', onKeyDown)
@@ -155,8 +155,9 @@ function holdTabOnOpener(opener: HTMLElement): void {
     opener.removeEventListener('blur', clear)
   }
   const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== 'Tab') return
     if (!event.repeat) clear()
-    else if (event.key === 'Tab') event.preventDefault()
+    else event.preventDefault()
   }
   const onKeyUp = (event: KeyboardEvent) => {
     if (event.key === 'Tab') clear()
