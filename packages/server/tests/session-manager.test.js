@@ -1333,10 +1333,10 @@ describe('SessionManager auto-persist', () => {
       mgr._sessions.set('s1', { session, type: 'cli', name: 'Test', cwd: '/tmp' })
 
       let writeCount = 0
-      const origSerialize = mgr.serializeState.bind(mgr)
-      mgr.serializeState = () => {
+      // #9928: the debounced path writes asynchronously via serializeStateAsync.
+      mgr.serializeStateAsync = () => {
         writeCount++
-        return origSerialize()
+        return null
       }
 
       // Rapid-fire 5 persist requests

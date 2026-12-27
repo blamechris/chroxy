@@ -1,4 +1,4 @@
-import { writeFileSync, chmodSync, renameSync, unlinkSync, openSync, closeSync, fsyncSync } from 'fs'
+import { writeFileSync, chmodSync, renameSync, unlinkSync, openSync, closeSync, fsyncSync, promises as fsPromises } from 'fs'
 import { dirname } from 'path'
 import { execFileSync } from 'child_process'
 import { createLogger } from './logger.js'
@@ -424,6 +424,18 @@ export function writeFileRestricted(
       throw err
     }
   }
+  return commitTempFile(tmpPath, filePath, { durable, onWindows, _rename, _fsync, strict })
+}
+
+/**
+ * The commit half of an atomic temp-file write: rename `tmpPath` over `filePath`
+ * (one-shot Windows lock retry, orphan cleanup on failure), then confirm the
+ * rename's durability. Shared by `writeFileRestricted` and
+ * `writeFileRestrictedAsync` so the rename-retry policy exists once (#9928).
+ * Synchronous on purpose: a rename is a metadata operation, and keeping it on
+ * the main thread lets an async writer decide to commit and commit in one tick.
+ */
+function commitTempFile(tmpPath, filePath, { durable, onWindows, _rename, _fsync, strict }) {
   try {
     _rename(tmpPath, filePath)
   } catch (err) {
@@ -471,6 +483,77 @@ export function writeFileRestricted(
     // Bind this call's `_fsync` seam into the shared helper's higher-level one.
     fsync: (target, opts) => fsyncForDurability(target, { ...opts, _fsync, strict }),
   })
+}
+
+/**
+ * Asynchronous sibling of {@link writeFileRestricted} for large, hot-path writes
+ * (#9928). The expensive part, writing the temp file, runs on the libuv
+ * threadpool instead of the event loop; the rename that publishes it is the same
+ * synchronous commit step `writeFileRestricted` uses, so atomicity and the
+ * Windows rename retry are unchanged: a crash at any point leaves either the old
+ * or the new complete file at `filePath`.
+ *
+ * No `durable` option: callers that must fsync use the synchronous helper.
+ *
+ * `beforeCommit` runs synchronously immediately before the rename and may return
+ * `false` to abandon the write (the temp file is removed and the destination is
+ * untouched). That is how a caller drops a write that a newer synchronous write
+ * has already superseded, without a stale rename landing after it.
+ *
+ * @returns {Promise<{ written: boolean, durabilityUnconfirmed?: string|null }>}
+ */
+export async function writeFileRestrictedAsync(
+  filePath,
+  data,
+  {
+    tmpSuffix = '.tmp',
+    beforeCommit,
+    _isWindowsOverride,
+    _stampAcl = stampWindowsAcl,
+    _rename = renameSync,
+    _fs = fsPromises,
+  } = {},
+) {
+  const onWindows = _isWindowsOverride ?? isWindows
+  const tmpPath = `${filePath}${tmpSuffix}`
+  const discardTmp = async () => {
+    try {
+      await _fs.unlink(tmpPath)
+    } catch (cleanupErr) {
+      if (cleanupErr && cleanupErr.code !== 'ENOENT') {
+        log.warn(`Failed to remove orphaned ${tmpPath}: ${cleanupErr.message}`)
+      }
+    }
+  }
+  try {
+    if (onWindows) {
+      // Same ordering as the sync helper: DACL before the bytes (#6644).
+      await _fs.writeFile(tmpPath, '')
+      _stampAcl(tmpPath)
+      await _fs.writeFile(tmpPath, data)
+    } else {
+      await _fs.writeFile(tmpPath, data, { mode: 0o600 })
+      await _fs.chmod(tmpPath, 0o600)
+    }
+  } catch (err) {
+    await discardTmp()
+    throw err
+  }
+  if (beforeCommit) {
+    let proceed
+    try {
+      proceed = beforeCommit()
+    } catch (err) {
+      await discardTmp()
+      throw err
+    }
+    if (proceed === false) {
+      await discardTmp()
+      return { written: false }
+    }
+  }
+  const result = commitTempFile(tmpPath, filePath, { durable: false, onWindows, _rename, _fsync: fsyncSync, strict: false })
+  return { written: true, durabilityUnconfirmed: result?.durabilityUnconfirmed ?? null }
 }
 
 /**

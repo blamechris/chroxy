@@ -1,11 +1,20 @@
 import fs from 'fs'
 import { performance } from 'perf_hooks'
-import { dirname } from 'path'
-import { isWindows, writeFileRestricted } from './platform.js'
+import { dirname, basename, join } from 'path'
+import { isWindows, writeFileRestricted, writeFileRestrictedAsync } from './platform.js'
 import { createLogger } from './logger.js'
 import { savedHasHistory } from './session-archive-limits.js'
 
 const log = createLogger('session-state-persistence')
+
+function pidIsAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code !== 'ESRCH'
+  }
+}
 
 // Codes we treat as "destination is temporarily locked" on Windows.
 // EPERM/EACCES: antivirus or another process holds a handle.
@@ -26,8 +35,9 @@ export class SessionStatePersistence {
    * @param {number} [options.persistMaxWaitMs=10000] - Upper bound on how long a pending write may be postponed by a continuous stream of schedulePersist calls
    * @param {() => number} [options.now] - Monotonic millisecond clock for the max-wait window (default: performance.now). Must not be wall-clock time: setTimeout is monotonic, so a wall-clock rollback would otherwise stretch the window
    * @param {boolean} [options.isWindowsOverride] - Test-only: force Windows-specific branches regardless of host platform
+   * @param {object} [options.asyncWriteOptions] - Test-only: seams forwarded to writeFileRestrictedAsync (`_fs`, `_rename`)
    */
-  constructor({ stateFilePath, stateTtlMs, persistDebounceMs = 2000, persistMaxWaitMs = 10_000, now = () => performance.now(), isWindowsOverride } = {}) {
+  constructor({ stateFilePath, stateTtlMs, persistDebounceMs = 2000, persistMaxWaitMs = 10_000, now = () => performance.now(), isWindowsOverride, asyncWriteOptions } = {}) {
     this._stateFilePath = stateFilePath
     this._stateTtlMs = stateTtlMs ?? 24 * 60 * 60 * 1000
     this._persistDebounceMs = persistDebounceMs
@@ -41,6 +51,59 @@ export class SessionStatePersistence {
     this._isWindows = isWindowsOverride ?? isWindows
     /** @type {string|null} the last write's unconfirmed-durability verdict (see serializeState) */
     this.lastDurabilityUnconfirmed = null
+    this._asyncWriteOptions = asyncWriteOptions ?? {}
+    /**
+     * #9928 — bumped by every synchronous write. An async write snapshots it
+     * when it starts and refuses to publish if it moved: a synchronous write
+     * (session-list mutation, shutdown flush) holds newer state, and a stale
+     * rename landing after it would silently roll it back.
+     */
+    this._writeGen = 0
+    /** @type {Promise<void>|null} the one async write in flight, if any */
+    this._inFlight = null
+    /** @type {(() => unknown)|null} serializeFn queued while a write was in flight (coalesced: only the latest) */
+    this._trailingFn = null
+    /** @type {(() => unknown)|null} most recent debounced serializeFn, to re-arm after a failed sync write */
+    this._lastPersistFn = null
+  }
+
+  /** Path of this process's async temp file. */
+  _asyncTmpPath() {
+    return `${this._stateFilePath}.tmp-${process.pid}-async`
+  }
+
+  /**
+   * Best-effort removal of this process's async temp (shutdown, after the final
+   * synchronous write). An in-flight write that loses its temp fails harmlessly:
+   * its generation is already stale, so it would not have published anyway.
+   */
+  discardAsyncTemp() {
+    try { fs.unlinkSync(this._asyncTmpPath()) } catch { /* absent or locked: best effort */ }
+  }
+
+  /**
+   * Remove temp files left by writers that died mid-write (SIGKILL, OOM, power
+   * loss). They are up to ~30 MB each and hold session data, and the pid in the
+   * name is unique so nothing else ever reclaims them. Policy: delete
+   * `<state>.tmp-<pid>` and `<state>.tmp-<pid>-async` only when `<pid>` is not
+   * this process and not a live process (`kill(pid, 0)` fails with ESRCH). A live
+   * pid (another daemon on the same file, or EPERM) is left alone. Age is not
+   * used: a live writer can legitimately hold a temp for a long time.
+   * @param {(pid: number) => boolean} [isAlive] test seam
+   */
+  sweepStaleTemps(isAlive = pidIsAlive) {
+    const dir = dirname(this._stateFilePath)
+    const base = basename(this._stateFilePath)
+    let names
+    try { names = fs.readdirSync(dir) } catch { return }
+    for (const name of names) {
+      if (!name.startsWith(base + '.tmp-')) continue
+      const m = /^\.tmp-(\d+)(?:-async)?$/.exec(name.slice(base.length))
+      if (!m) continue
+      const pid = Number(m[1])
+      if (pid === process.pid || isAlive(pid)) continue
+      try { fs.unlinkSync(join(dir, name)); log.info(`Removed stale state temp ${name}`) } catch { /* best effort */ }
+    }
   }
 
   /**
@@ -85,6 +148,21 @@ export class SessionStatePersistence {
   serializeState(state, { durable = false } = {}) {
     // Reset first: a throw before the write must not leave a previous verdict.
     this.lastDurabilityUnconfirmed = null
+    // Supersede any async write in flight (#9928): this write carries newer state.
+    this._writeGen++
+    try {
+      return this._serializeStateSync(state, { durable })
+    } catch (err) {
+      // The generation bump above invalidated any good in-flight async write, and
+      // this write failed too: re-arm a debounced persist so the data is retried.
+      if (this._lastPersistFn) this.schedulePersist(this._lastPersistFn)
+      throw err
+    }
+  }
+
+  /** @private */
+  _serializeStateSync(state, { durable }) {
+    const startedAt = performance.now()
     const dir = dirname(this._stateFilePath)
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
     const bakPath = this._stateFilePath + '.bak'
@@ -107,13 +185,71 @@ export class SessionStatePersistence {
     // hard-kill mid-write (between writeFileSync and renameSync) is never
     // reused by a later process and no sweeper reclaims it. Accepted: such
     // mid-write hard-kills are rare and the sidecar is tiny (matches models.js).
-    const written = writeFileRestricted(this._stateFilePath, JSON.stringify(state, null, 2), { tmpSuffix: `.tmp-${process.pid}`, durable })
+    const json = JSON.stringify(state)
+    const written = writeFileRestricted(this._stateFilePath, json, { tmpSuffix: `.tmp-${process.pid}`, durable })
     // A post-rename directory-fsync failure does NOT throw: the file is live but
     // its durability is unproven. Keep the verdict for callers that drop another
     // copy on the strength of this write (`SessionManager._flushPersistConfirmedDurable`).
     this.lastDurabilityUnconfirmed = written?.durabilityUnconfirmed ?? null
-    log.info(`Serialized ${state.sessions?.length ?? 0} session(s) to ${this._stateFilePath}`)
+    log.info(`Serialized ${state.sessions?.length ?? 0} session(s) to ${this._stateFilePath} (${Buffer.byteLength(json)} bytes, ${Math.round(performance.now() - startedAt)}ms, sync)`)
     return state
+  }
+
+  /**
+   * #9928 — asynchronous counterpart of {@link serializeState} for the hot,
+   * debounced path. `JSON.stringify` still runs on the event loop (it cannot be
+   * moved off it), but the file write, the dominant cost on a ~30 MB state, does
+   * not. The JSON is produced synchronously BEFORE the first await, so the write
+   * is a consistent snapshot of `state` however the caller mutates it afterwards.
+   *
+   * Same crash-safety contract as the sync path: the new generation is written to
+   * its own temp file, and only then, in one synchronous tick, is the current
+   * file rotated to `.bak` and the temp renamed over it. A crash at any point
+   * leaves the old or the new complete file (or `.bak` between rotate and rename,
+   * which `restoreState` falls back to). The temp name differs from the sync
+   * path's so a concurrent synchronous write never shares a temp file with it.
+   *
+   * Non-durable by design: no fsync, and `lastDurabilityUnconfirmed` is neither
+   * read nor set. Callers needing a durability verdict use the sync path.
+   *
+   * @param {object} state
+   * @returns {Promise<{ written: boolean }>} `written: false` when a synchronous
+   *   write superseded this one before it could publish.
+   */
+  async writeStateAsync(state) {
+    const gen = this._writeGen
+    const startedAt = performance.now()
+    const json = JSON.stringify(state)
+    const stringifyMs = performance.now() - startedAt
+    const dir = dirname(this._stateFilePath)
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+    const bakPath = this._stateFilePath + '.bak'
+    const result = await writeFileRestrictedAsync(this._stateFilePath, json, {
+      tmpSuffix: this._asyncTmpPath().slice(this._stateFilePath.length),
+      _isWindowsOverride: this._isWindows,
+      ...this._asyncWriteOptions,
+      beforeCommit: () => {
+        if (gen !== this._writeGen) return false
+        if (fs.existsSync(this._stateFilePath)) this._rotateToBak(this._stateFilePath, bakPath)
+        return true
+      },
+    })
+    const bytes = Buffer.byteLength(json)
+    if (result.written) {
+      log.info(`Serialized ${state.sessions?.length ?? 0} session(s) to ${this._stateFilePath} (${bytes} bytes, ${Math.round(stringifyMs)}ms blocking stringify, ${Math.round(performance.now() - startedAt)}ms total, async)`)
+    } else {
+      log.info(`Async state write superseded by a synchronous write; discarded (${bytes} bytes)`)
+    }
+    return { written: result.written }
+  }
+
+  /**
+   * Resolves once no async write is in flight (including a coalesced trailing
+   * one it spawns). Does not flush a pending debounce timer.
+   * @returns {Promise<void>}
+   */
+  async whenIdle() {
+    while (this._inFlight) await this._inFlight
   }
 
   /**
@@ -181,6 +317,7 @@ export class SessionStatePersistence {
    * @returns {object|null} The parsed state object, or null if unavailable/stale/invalid
    */
   restoreState() {
+    this.sweepStaleTemps()
     const mainPath = this._stateFilePath
     const bakPath = this._stateFilePath + '.bak'
     // If the main file is missing or unreadable, fall back to the rotated
@@ -316,6 +453,7 @@ export class SessionStatePersistence {
    * @param {() => void} serializeFn - Function to call when the debounce fires
    */
   schedulePersist(serializeFn) {
+    this._lastPersistFn = serializeFn
     const now = this._now()
     if (this._persistTimer === null || this._persistPendingSince === null) {
       this._persistPendingSince = now
@@ -332,18 +470,47 @@ export class SessionStatePersistence {
       this._persistTimer = null
       this._persistPendingSince = null
       this._persistDueAt = null
-      try {
-        serializeFn()
-      } catch (err) {
-        log.error(`Failed to persist session state: ${err?.stack || err}`)
-      }
+      this._runPersist(serializeFn)
     }, delay)
+  }
+
+  /**
+   * Run a debounced persist, allowing only ONE async write in flight (#9928).
+   * `serializeFn` may return a promise (async write) or nothing (sync). If a
+   * write is already in flight the call is queued as a single trailing write
+   * (latest wins): it runs when the current one settles and rebuilds state at
+   * that moment, so a change that arrived mid-write is never lost.
+   * @private
+   */
+  _runPersist(serializeFn) {
+    if (this._inFlight) {
+      this._trailingFn = serializeFn
+      return
+    }
+    let result
+    try {
+      result = serializeFn()
+    } catch (err) {
+      log.error(`Failed to persist session state: ${err?.stack || err}`)
+      return
+    }
+    if (result && typeof result.then === 'function') {
+      this._inFlight = Promise.resolve(result)
+        .catch((err) => { log.error(`Failed to persist session state: ${err?.stack || err}`) })
+        .finally(() => {
+          this._inFlight = null
+          const next = this._trailingFn
+          this._trailingFn = null
+          if (next) this._runPersist(next)
+        })
+    }
   }
 
   /**
    * Cancel any pending debounced persist.
    */
   cancelPersist() {
+    this._trailingFn = null
     clearTimeout(this._persistTimer)
     this._persistTimer = null
     this._persistPendingSince = null
