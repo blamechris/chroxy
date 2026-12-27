@@ -1016,6 +1016,27 @@ describe('handlePairMessage', () => {
       assert.equal(ws.closed, true)
     })
 
+    it('refuses an unsupported version without redeeming the code or counting a failure (#9934)', () => {
+      const pairingManager = { validatePairing: createSpy(() => ({ valid: true, sessionToken: 'st' })), getSessionIdForToken: () => null }
+      const { ctx, ws, client } = makePairCtx({ pairingManager, minProtocolVersion: 3, serverProtocolVersion: 5 })
+      handlePairMessage(ctx, ws, { type: 'pair', pairingId: 'valid-id', protocolVersion: 2 })
+      assert.equal(pairingManager.validatePairing.callCount, 0, 'the one-shot code must not be redeemed')
+      assert.equal(ctx.onAuthSuccess.callCount, 0)
+      assert.equal(client.authenticated, false)
+      assert.equal(ctx.authFailures.size, 0, 'no code was evaluated, so no brute-force failure is recorded')
+      assert.equal(ctx.benignPairAttempts.size, 0)
+    })
+
+    it('a rate-limited source is still refused as rate_limited before the version check (#9934)', () => {
+      const pairingManager = { validatePairing: createSpy(() => ({ valid: true, sessionToken: 'st' })), getSessionIdForToken: () => null }
+      const authFailures = new Map([['127.0.0.1', { count: 3, firstFailure: Date.now(), blockedUntil: Date.now() + 60_000 }]])
+      const { ctx, ws } = makePairCtx({ pairingManager, authFailures, minProtocolVersion: 3, serverProtocolVersion: 5 })
+      handlePairMessage(ctx, ws, { type: 'pair', pairingId: 'valid-id', protocolVersion: 2 })
+      assert.equal(ws.lastSent().reason, 'rate_limited')
+      assert.equal(pairingManager.validatePairing.callCount, 0)
+      assert.equal(authFailures.get('127.0.0.1').count, 3, 'the existing failure record is left as it was')
+    })
+
     it('negotiates protocol version on successful pair', () => {
       const pairingManager = { validatePairing: createSpy(() => ({ valid: true, sessionToken: 'st' })), getSessionIdForToken: () => null }
       const { ctx, ws, client } = makePairCtx({
