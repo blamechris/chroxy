@@ -38,10 +38,11 @@ const providerResult = (cost) => ({ type: 'result', subtype: 'success', session_
 
 /** Each query yields init, optionally streams text, waits on its gate, then yields its result. */
 function harness(session, plans) {
-  const h = { calls: 0, gates: [] }
-  session._callQuery = () => {
+  const h = { calls: 0, gates: [], options: [] }
+  session._callQuery = (args) => {
     const plan = plans[h.calls] || {}
     const index = h.calls++
+    h.options[index] = args?.options
     let release
     h.gates[index] = new Promise((r) => { release = r })
     h.gates[index].release = release
@@ -50,7 +51,15 @@ function harness(session, plans) {
       if (plan.stream) {
         yield { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } } }
       }
+      if (plan.script) {
+        for (const item of plan.script) {
+          if (item === 'GATE') await h.gates[index]
+          else yield item
+        }
+        return
+      }
       if (plan.hang) await h.gates[index]
+      if (plan.throwAfterGate) throw new Error('socket closed')
       for (const m of plan.afterGate || []) yield m
       yield providerResult(plan.cost ?? 0.01)
     })()
@@ -206,5 +215,95 @@ describe('a late provider result after a stalled turn (#10059)', () => {
     assert.equal(session._resultTimeout, null)
     assert.equal(session._hardTimeout, null)
     assert.equal(session._streamStallTimeout, null)
+  })
+
+  it('refuses a permission prompt from a stall-ended turn, with another turn running', async () => {
+    const h = harness(session, [{ hang: true }, { stream: true, hang: true }])
+    const events = []
+    for (const n of ['permission_request', 'user_question', 'error']) session.on(n, (d) => events.push({ name: n, ...d }))
+    session.permissionMode = 'approve'
+    const aDone = session.sendMessage('A')
+    await until(() => h.calls === 1 && session._currentMessageId)
+    session._handleStreamStall(session._currentMessageId, false)
+    const bDone = session.sendMessage('B')
+    await until(() => h.calls === 2)
+    const pauses = session._permissionPauseCount
+    const decision = await h.options[0].canUseTool('AskUserQuestion', { questions: [{ question: 'q', header: 'h', options: [{ label: 'a', description: 'd' }], multiSelect: false }] }, { signal: new AbortController().signal, toolUseID: 'toolu_q' })
+    assert.equal(decision.behavior, 'deny')
+    assert.deepEqual(events.filter((e) => e.name !== 'error'), [])
+    assert.equal(session._permissionPauseCount, pauses)
+    for (const g of h.gates) g.release()
+    await Promise.all([aDone, bDone])
+  })
+
+  it("refuses an Auto-mode tool hook from a stall-ended turn, with another turn running", async () => {
+    session.destroy()
+    session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile(), permissionMode: 'auto' })
+    session._fetchSupportedModels = () => {}
+    const h = harness(session, [{ hang: true }, { stream: true, hang: true }])
+    const events = []
+    for (const n of ['permission_request', 'user_question', 'error']) session.on(n, (d) => events.push({ name: n, ...d }))
+    const aDone = session.sendMessage('A')
+    await until(() => h.calls === 1 && session._currentMessageId)
+    session._handleStreamStall(session._currentMessageId, false)
+    const bDone = session.sendMessage('B')
+    await until(() => h.calls === 2)
+    const pauses = session._permissionPauseCount
+    const hook = h.options[0].hooks.PreToolUse[0].hooks[0]
+    const out = await hook({ tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'q', header: 'h', options: [{ label: 'a', description: 'd' }], multiSelect: false }] } }, 'toolu_q', { signal: new AbortController().signal })
+    assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+    assert.deepEqual(events.filter((e) => e.name !== 'error'), [])
+    assert.equal(session._permissionPauseCount, pauses)
+    for (const g of h.gates) g.release()
+    await Promise.all([aDone, bDone])
+  })
+
+  for (const withB of [false, true]) {
+    it(`a stalled query that throws while tearing down reports nothing more${withB ? ', with another turn running' : ''}`, async () => {
+      const h = harness(session, [{ stream: true, hang: true, throwAfterGate: true }, { stream: true, hang: true }])
+      const events = capture(session)
+      const aDone = session.sendMessage('A')
+      await until(() => h.calls === 1 && count(events, 'stream_start') === 1)
+      const aId = session._currentMessageId
+      session._handleStreamStall(aId, true)
+      let bDone = null
+      if (withB) {
+        bDone = session.sendMessage('B')
+        await until(() => h.calls === 2 && count(events, 'stream_start') === 2)
+      }
+      const before = events.length
+      h.gates[0].release()
+      await aDone
+      await new Promise((r) => setTimeout(r, 30))
+      assert.deepEqual(events.slice(before).map((e) => e.name), [], 'no stream_end, error or result from the torn-down query')
+      if (withB) {
+        assert.equal(session._isBusy, true, 'B is untouched')
+        h.gates[1].release()
+        await bDone
+      }
+    })
+  }
+
+  it('a zero-turn notice held when the stall fires is not taken as the turn result: the real late result still reports its spend', async () => {
+    const saved = SdkSession.ORPHAN_NOTICE_CONFIRM_MS
+    SdkSession.ORPHAN_NOTICE_CONFIRM_MS = 40
+    try {
+      const notice = { type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 1, num_turns: 0, total_cost_usd: 0, usage: {} }
+      const h = harness(session, [{ script: [init, notice, 'GATE', providerResult(0.33)] }])
+      const events = capture(session)
+      const done = session.sendMessage('A')
+      await until(() => h.calls === 1 && session._currentMessageId)
+      await new Promise((r) => setTimeout(r, 10))
+      session._handleStreamStall(session._currentMessageId, false)
+      await new Promise((r) => setTimeout(r, 80))
+      h.gates[0].release()
+      await done
+      await until(() => !session._isBusy)
+      const late = events.filter((e) => e.name === 'late_turn_cost')
+      assert.deepEqual(late.map((e) => e.cost), [0.33])
+      assert.equal(count(events, 'result'), 1)
+    } finally {
+      SdkSession.ORPHAN_NOTICE_CONFIRM_MS = saved
+    }
   })
 })

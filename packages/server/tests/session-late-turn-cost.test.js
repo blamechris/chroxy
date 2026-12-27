@@ -61,3 +61,33 @@ describe('late_turn_cost: spend of a stalled turn whose provider result arrived 
     assert.equal(events.some((e) => e.event === 'result' || e.event === 'late_turn_cost'), false)
   })
 })
+
+describe('late_turn_cost of a superseded turn (#10059)', () => {
+  it('counts the tokens but posts no cost when the turn is no longer the session\'s declared turn', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-late-cost-sup-'))
+    class OwnedSession extends LateCostSession {}
+    OwnedSession.declarationTurnOwnership = true
+    OwnedSession.capabilities = { resume: true }
+    declareUnknownCustomization(OwnedSession)
+    registerProvider('claude-sdk', OwnedSession)
+    const mgr = new SessionManager({
+      skipPreflight: true, providerType: 'claude-sdk', defaultCwd: process.cwd(), costBudget: 5,
+      stateFilePath: join(dir, 'sessions.json'),
+    })
+    try {
+      const id = mgr.createSession({ name: 'Sup' })
+      const entry = mgr.getSession(id)
+      entry._declarationTurnId = 'msg-newer'
+      entry.session.emit('late_turn_cost', {
+        sessionId: 'conversation-1', cost: 0.9, usage: { input_tokens: 10, output_tokens: 5 },
+        declarationTurnId: 'msg-stalled',
+      })
+      assert.equal(mgr.getSessionCost(id), 0, 'no dollar cost for a superseded turn')
+      assert.equal(mgr.listSessions()[0].cumulativeUsage.inputTokens, 10, 'its tokens are still counted')
+    } finally {
+      mgr.destroyAll()
+      registerProvider('claude-sdk', LateCostSession)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

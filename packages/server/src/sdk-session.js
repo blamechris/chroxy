@@ -1506,7 +1506,17 @@ export class SdkSession extends BaseSession {
     } else {
       options.hooks = {
         PreToolUse: [{
-          hooks: [(input, toolUseId, { signal }) => this._handleAutoPreToolUse(input, signal, toolUseId)],
+          // #10059: a stall-ended turn is over; a lingering query's tool call is refused, not raised.
+          hooks: [(input, toolUseId, { signal }) => this._stallEndedTurns.has(messageId)
+            ? Promise.resolve({
+              continue: true,
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: 'The turn ended (stream stalled).',
+              },
+            })
+            : this._handleAutoPreToolUse(input, signal, toolUseId)],
           // PermissionManager's default human-decision timeout is 300s. Give
           // its hook callback a small completion margin so the manager owns the
           // timeout result instead of the SDK aborting it first.
@@ -1881,6 +1891,11 @@ export class SdkSession extends BaseSession {
         // Capture the accepted result before task stops or context sampling
         // can let a successor finish first. Held orphan notices never get here.
         const resultSessionId = msg.session_id || querySessionId
+        // #10059: a stream stall already ended this turn (synthetic result +
+        // stream_end) and aborted the query only best-effort, so the provider's
+        // own result can still arrive. The turn does not end a second time, and
+        // the client hears nothing more about it.
+        const endedByStall = this._stallEndedTurns.has(messageId)
         if (msg.session_id && !supersededByNewerTurn()) {
           this._sdkSessionId = msg.session_id
           this._sessionId = msg.session_id
@@ -1934,7 +1949,7 @@ export class SdkSession extends BaseSession {
         const superseded = supersededByNewerTurn()
         for (const { task, kind, stopped } of stopResults) {
           noteStoppedBackground({ kind, description: task.description, stopped })
-          emitTurnEvent('error', {
+          if (!endedByStall) emitTurnEvent('error', {
             code: 'background_task_ended_with_turn',
             message: stopped
               ? `Background ${kind} "${task.description}" was still running when the turn ended and was stopped with it; a claude-sdk session runs background work only within the turn that started it.`
@@ -1958,13 +1973,8 @@ export class SdkSession extends BaseSession {
         // path uses. The process that could report on it ends with the turn.
         // Before the result is emitted, so the idle snapshot a client takes at
         // the result already reads idle.
-        reportTurnShells(shellOnlyResults)
+        if (!endedByStall) reportTurnShells(shellOnlyResults)
         reapTurnShells()
-
-        // #10059: a stream stall already ended this turn (synthetic result +
-        // stream_end) and aborted the query only best-effort, so the provider's
-        // own result can still arrive. The turn does not end a second time.
-        const endedByStall = this._stallEndedTurns.has(messageId)
 
         if (streamState.hasStreamStarted && !endedByStall) {
           const outcome = outcomeFromSdkResult(msg)
@@ -2610,7 +2620,8 @@ export class SdkSession extends BaseSession {
             // A further result while one is held: the held one was the notice
             // (the CLI ran another turn after it); this one is judged afresh.
             confirmHeldNotice('a further result followed it')
-            if (msg.num_turns === 0 && msg.is_error !== true && !promptActivitySeen) {
+            // #10059: a stall-ended turn holds nothing: its result is reported as late spend.
+            if (msg.num_turns === 0 && msg.is_error !== true && !promptActivitySeen && !this._stallEndedTurns.has(messageId)) {
               heldNoticeResult = msg
               ;(this._log || log).info(`Holding a zero-turn result (${msg.duration_ms ?? '?'}ms): probable orphan-task notice; waiting ${SdkSession.ORPHAN_NOTICE_CONFIRM_MS}ms for the prompt's own init`)
               // On expiry the held result is finished HERE, while the loop is
@@ -2623,6 +2634,10 @@ export class SdkSession extends BaseSession {
                 if (heldNoticeResult === null || this._destroying) return
                 const held = heldNoticeResult
                 heldNoticeResult = null
+                // #10059: a stall ended the turn while this was held. It is not the
+                // prompt's own result; finishing it would use up the turn's one
+                // finish before the real late result, which carries the spend.
+                if (this._stallEndedTurns.has(messageId)) return
                 ;(this._log || log).info('No init followed the zero-turn result within the window; taking it as the prompt\'s own')
                 timerFinish = finishTurn(held, { heldPath: true }).catch((err) => {
                   ;(this._log || log).warn(`Finishing the held result failed: ${err?.message || err}`)
@@ -2641,7 +2656,7 @@ export class SdkSession extends BaseSession {
       if (heldNoticeResult !== null && !this._destroying) {
         const held = heldNoticeResult
         heldNoticeResult = null
-        await finishTurn(held, { heldPath: true })
+        if (!this._stallEndedTurns.has(messageId)) await finishTurn(held, { heldPath: true })
       }
     } catch (err) {
       // #8302: the query threw; its control channel is gone (see `queryFailed`).
@@ -2659,7 +2674,10 @@ export class SdkSession extends BaseSession {
       if (timerFinish) {
         try { await timerFinish } catch { /* logged where it was started */ }
       }
-      if (streamState.hasStreamStarted) {
+      // #10059: a stall already ended this turn for the client (stream_end,
+      // synthetic result, error). Its query's teardown error is not reported.
+      const stallEnded = this._stallEndedTurns.has(messageId)
+      if (streamState.hasStreamStarted && !stallEnded) {
         this.emit('stream_end', { messageId })
       }
       // #4881: capture-and-clear before any branch so the flag never leaks
@@ -2673,7 +2691,7 @@ export class SdkSession extends BaseSession {
       // that had already failed.
       const userStopEndedTurn = this._permissions.isUserStopInFlight()
       if (wasIntentionalStop) endedByUserStop = true
-      if (!this._destroying) {
+      if (!this._destroying && !stallEnded) {
         if (closedAfterResult && isQueryCloseError(err)) {
           // #8300: finishTurn already emitted this turn's result and closed
           // the query on purpose (background work was still live); the abort
@@ -2762,7 +2780,7 @@ export class SdkSession extends BaseSession {
       // and a CLI process that exited under the query leaves them cut off by the
       // exit; neither is a failed command. Any other throw has no considered
       // cause and keeps the generic sweep.
-      if (!supersededByNewerTurn()) {
+      if (!supersededByNewerTurn() && !stallEnded) {
         this._clearMessageState({
           ...(wasIntentionalStop
             ? { terminatedReason: 'user_stop' }
