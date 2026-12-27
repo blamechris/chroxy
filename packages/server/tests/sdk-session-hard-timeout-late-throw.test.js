@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { SdkSession } from '../src/sdk-session.js'
+import { deleteStoredCredential, setStoredCredential } from '../src/credential-store.js'
+import { withEnv } from './test-helpers.js'
 
 /**
  * #10083 — the throw-path counterpart of #10075. A turn A that hard-timed out
@@ -111,6 +113,9 @@ describe("a hard-timed-out turn's late throw (#10083)", () => {
     assert.equal(count(events, 'result'), 1)
   })
 
+  // The second stream_end/error after a hard timeout (which already emitted
+  // both) is existing behaviour, pinned here deliberately: with no successor
+  // the throw is still the turn's own terminal path.
   it("with no successor: A's throw is still its terminal path (stream_end and error)", async () => {
     const h = harness(session, [{ throws: 'query blew up' }])
     const events = capture(session)
@@ -123,5 +128,88 @@ describe("a hard-timed-out turn's late throw (#10083)", () => {
     await tick()
     assert.equal(count(events, 'stream_end'), streamEndsAfterTimeout + 1)
     assert.equal(count(events, 'error'), errorsAfterTimeout + 1)
+  })
+
+  it("a superseded generic throw never reaches container classification or emits an error", async () => {
+    const h = harness(session, [{ throws: 'query blew up' }, completed(0.05)])
+    const events = capture(session)
+    let classified = 0
+    session._classifyContainerFailure = async () => { classified++; return null }
+    const { aDone } = await hardTimeOutA(h, events)
+    const bDone = session.sendMessage('B')
+    await until(() => h.calls === 2 && count(events, 'stream_start') === 2)
+    const errorsBefore = count(events, 'error')
+    h.gates[0].release()
+    await aDone
+    await tick()
+    assert.equal(classified, 0, 'the outer gate skips classification for a superseded turn')
+    assert.equal(count(events, 'error'), errorsBefore)
+    h.gates[1].release()
+    await bDone
+  })
+
+  it("an API-key route refusal that lands after the hard timeout still rejects A's admission, silently for clients", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sdk-throw-key-'))
+    try {
+      await withEnv({ CHROXY_CONFIG_DIR: join(dir, 'chroxy') }, async () => {
+        setStoredCredential('ANTHROPIC_API_KEY', ['sk', 'ant', 'api03', 'x'.repeat(10)].join('-'))
+        try {
+          session._connectionAuthRoute = 'api'
+          const events = capture(session)
+          let releaseA
+          const aCheck = new Promise((r) => { releaseA = r })
+          let calls = 0
+          let releaseB
+          const bGate = new Promise((r) => { releaseB = r })
+          session._callQuery = () => {
+            const index = calls++
+            const gen = (async function* () {
+              yield init
+              yield delta
+              await bGate
+              yield completed(0.05)
+            })()
+            return {
+              [Symbol.asyncIterator]() { return gen },
+              interrupt: async () => {}, close: () => {}, stopTask: async () => {},
+              // A's credential check is held; B's passes.
+              accountInfo: () => (index === 0
+                ? aCheck.then(() => ({ apiKeySource: 'none', apiProvider: 'firstParty' }))
+                : Promise.resolve({ apiKeySource: 'ANTHROPIC_API_KEY', apiProvider: 'firstParty' })),
+            }
+          }
+          const aAdmissions = []
+          const bAdmissions = []
+          const aDone = session.sendMessage('A', undefined, { onInputAdmission: (a) => aAdmissions.push(a) })
+          await until(() => calls === 1)
+          session._handleHardTimeout(session._currentMessageId, false)
+          assert.equal(session._isBusy, false)
+          const bDone = session.sendMessage('B', undefined, { onInputAdmission: (a) => bAdmissions.push(a) })
+          await until(() => calls === 2 && count(events, 'stream_start') === 1)
+          const errorsBefore = count(events, 'error')
+          const endsBefore = count(events, 'stream_end')
+
+          releaseA() // A's check fails after the timeout and B's admission
+          await aDone
+          await tick()
+          const rejected = aAdmissions.filter((a) => a.status === 'rejected')
+          assert.equal(rejected.length, 1, "A's admission is rejected exactly once")
+          assert.equal(rejected[0].reason, 'API_ROUTE_MISMATCH')
+          assert.equal(count(events, 'error'), errorsBefore, 'no client error from A')
+          assert.equal(count(events, 'stream_end'), endsBefore, 'no stream_end from A')
+          assert.equal(session._isBusy, true, 'B is unaffected')
+          assert.equal(bAdmissions.filter((a) => a.status === 'rejected').length, 0)
+
+          releaseB()
+          await bDone
+          await until(() => !session._isBusy)
+          assert.equal(count(events, 'result'), 1)
+        } finally {
+          deleteStoredCredential('ANTHROPIC_API_KEY')
+        }
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

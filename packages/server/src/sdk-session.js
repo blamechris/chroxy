@@ -2785,10 +2785,17 @@ export class SdkSession extends BaseSession {
       // that had already failed.
       const userStopEndedTurn = this._permissions.isUserStopInFlight()
       if (wasIntentionalStop) endedByUserStop = true
-      // #10083: a superseded turn is over for the client (its hard timeout
-      // ended it); its late `error` would surface in the successor's turn.
-      if (!this._destroying && !stalled() && !supersededByNewerTurn()) {
-        if (closedAfterResult && isQueryCloseError(err)) {
+      if (!this._destroying && !stalled()) {
+        if (supersededByNewerTurn()) {
+          // #10083: a superseded turn is over for the client (its hard timeout
+          // ended it); a late `error` would surface in the successor's turn, so
+          // none is emitted. Its admission verdict is bookkeeping, not a turn
+          // event: a refusal that only became known after the timeout (the
+          // API-key route check) is still reported, or the input would stay
+          // unknown and its retries suppressed.
+          if (spawnRefused) reportInputAdmission(sendOptions, spawnRefusalAdmission(err))
+          ;(this._log || log).debug(`Superseded turn's query error not surfaced: ${err?.message || err}`)
+        } else if (closedAfterResult && isQueryCloseError(err)) {
           // #8300: finishTurn already emitted this turn's result and closed
           // the query on purpose (background work was still live); the abort
           // the SDK throws for that is expected, not a turn failure. Any
@@ -2836,6 +2843,7 @@ export class SdkSession extends BaseSession {
           if (this._destroying || supersededByNewerTurn()) {
             // fall through to _clearMessageState below; destroy() owns the UX
             // (#10083: a successor that claimed the session during the await owns it)
+            if (!this._destroying) (this._log || log).debug(`Superseded turn's query error not surfaced: ${err?.message || err}`)
           } else if (containerGone) {
             ;(this._log || log).warn(`Container vanished during turn: ${containerGone.message}`)
             emitTurnEvent('error', containerGone)
