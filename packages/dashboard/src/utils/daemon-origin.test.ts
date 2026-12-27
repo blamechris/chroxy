@@ -1,8 +1,11 @@
 /** #8268 — "is this the daemon that served this page?" (jsdom's page is http://localhost:3000). */
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import { isOwnDaemonUrl, isLocalDaemonUrl, isServingDaemonEndpoint } from './daemon-origin'
 
-afterEach(() => { delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ })
+afterEach(() => {
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  vi.unstubAllGlobals()
+})
 
 describe('isOwnDaemonUrl', () => {
   it('matches the page origin over ws and wss', () => {
@@ -13,6 +16,24 @@ describe('isOwnDaemonUrl', () => {
   it('treats the loopback spellings as one host', () => {
     expect(isOwnDaemonUrl('ws://127.0.0.1:3000/ws')).toBe(true)
     expect(isOwnDaemonUrl('ws://[::1]:3000/ws')).toBe(true)
+  })
+
+  it.each([
+    ['127.0.0.1', '[::1]'],
+    ['[::1]', '127.0.0.1'],
+  ])('distinguishes page host %s from loopback listener %s', (pageHost, otherHost) => {
+    vi.stubGlobal('window', new Proxy(window, {
+      get: (target, key) => key === 'location'
+        ? new URL(`http://${pageHost}:3000/dashboard`)
+        : Reflect.get(target, key),
+    }))
+    expect(isOwnDaemonUrl(`ws://${otherHost}:3000/ws`)).toBe(false)
+    expect(isOwnDaemonUrl(`ws://${pageHost}:3000/ws`)).toBe(true)
+    // Keep localhost's existing alias behavior in the absence of DNS information.
+    expect(isOwnDaemonUrl('ws://localhost:3000/ws')).toBe(true)
+    expect(isLocalDaemonUrl(`ws://${otherHost}:3000/ws`)).toBe(false)
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {}
+    expect(isLocalDaemonUrl(`ws://${otherHost}:3000/ws`)).toBe(true)
   })
 
   it('rejects another port or another host', () => {

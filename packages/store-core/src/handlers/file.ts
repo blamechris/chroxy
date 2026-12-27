@@ -57,6 +57,12 @@ export interface DirectoryListingPayload {
   entries: unknown[]
   /** Error string from the server, if any. Null when missing/non-string. */
   error: string | null
+  /**
+   * Echo of the `list_directory` request's `requestId` (#9951). Null when the
+   * reply carries none (an older peer, or a request sent without one) or the
+   * field is empty/non-string. Lets a client tell which request a reply answers.
+   */
+  requestId: string | null
 }
 
 /**
@@ -70,7 +76,10 @@ export interface DirectoryListingPayload {
 export function handleDirectoryListing(
   msg: Record<string, unknown>,
 ): DirectoryListingPayload {
-  return extractEntriesPayload(msg)
+  return {
+    ...extractEntriesPayload(msg),
+    requestId: parseRawStringField(msg, 'requestId') || null,
+  }
 }
 
 /** Parsed payload for a `git_repo_check_result` message (#8972). */

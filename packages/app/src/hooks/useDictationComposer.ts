@@ -75,6 +75,12 @@ export interface UseDictationComposerReturn {
   consumeUsedVoice: () => boolean;
   /** Restore the corresponding draft's voice marker after a refused send. */
   restoreUsedVoice: (used?: boolean) => void;
+  /**
+   * #9950 — drop the in-flight dictation: late transcripts are ignored until
+   * the next mic press, and the anchor and voice flag are reset. Called when
+   * the composer changes owner so one session's speech cannot reach another.
+   */
+  cancelDictation: () => void;
 }
 
 export function useDictationComposer(
@@ -94,6 +100,8 @@ export function useDictationComposer(
   const dictationStartRef = useRef(0);
   // Whether the pending message used voice (read by the send path).
   const usedVoiceRef = useRef(false);
+  // #9950 — set when dictation is cancelled; blocks late transcripts.
+  const dictationCancelledRef = useRef(false);
 
   // Keep the latest paste callback without re-creating handleChangeText, so the
   // InputBar's onChangeText identity stays stable across streaming re-renders.
@@ -130,6 +138,7 @@ export function useDictationComposer(
       stopListening();
     } else {
       dictationStartRef.current = (inputRef.current?.getValue() ?? '').length;
+      dictationCancelledRef.current = false;
       startListening();
     }
   }, [isRecognizing, startListening, stopListening, inputRef]);
@@ -139,7 +148,7 @@ export function useDictationComposer(
   // `handleChangeText` as a spurious manual edit. Marks the message as
   // voice-originated for the send path.
   useEffect(() => {
-    if (isRecognizing && transcript) {
+    if (isRecognizing && transcript && !dictationCancelledRef.current) {
       const current = inputRef.current?.getValue() ?? '';
       const prefix = current.slice(0, dictationStartRef.current);
       const separator = prefix.length > 0 && !prefix.endsWith(' ') ? ' ' : '';
@@ -160,5 +169,11 @@ export function useDictationComposer(
     usedVoiceRef.current = used;
   }, []);
 
-  return { handleChangeText, handleMicPress, consumeUsedVoice, restoreUsedVoice };
+  const cancelDictation = useCallback(() => {
+    dictationCancelledRef.current = true;
+    dictationStartRef.current = 0;
+    usedVoiceRef.current = false;
+  }, []);
+
+  return { handleChangeText, handleMicPress, consumeUsedVoice, restoreUsedVoice, cancelDictation };
 }

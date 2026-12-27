@@ -33,18 +33,9 @@ function isLoopback(u: URL): boolean {
 }
 
 /**
- * `localhost`, `127.0.0.1` and `[::1]` are one host for this comparison. Decided
- * on the loopback flag, never on a stand-in name, so a real host that happens to
- * be called `loopback` is just that host.
- */
-function sameHostLoopbackAlike(a: URL, b: URL): boolean {
-  if (isLoopback(a) || isLoopback(b)) return isLoopback(a) && isLoopback(b)
-  return a.hostname === b.hostname
-}
-
-/**
- * Same host for a credential decision: equal hostnames, or `localhost` against a
- * loopback literal (it resolves to both). `127.0.0.1` and `[::1]` are NOT equal
+ * Same host for daemon identity: equal hostnames, or `localhost` against a
+ * loopback literal. Keep localhost's existing alias behavior because the page
+ * URL cannot tell us which address family it resolved to. `127.0.0.1` and `[::1]` are NOT equal
  * to each other: two daemons can hold the same port on the two address families.
  */
 function sameHostStrict(a: URL, b: URL): boolean {
@@ -68,7 +59,7 @@ export function isOwnDaemonUrl(wsUrl: string): boolean {
   if (!target || !page) return false
   // A page that is not http(s) (tauri://localhost splash, file://) was not served by a daemon.
   if (page.protocol !== 'http:' && page.protocol !== 'https:') return false
-  return sameHostLoopbackAlike(target, page) && effectivePort(target) === effectivePort(page)
+  return sameHostStrict(target, page) && effectivePort(target) === effectivePort(page)
 }
 
 /** The page scheme a WebSocket scheme is served under: `ws:` by `http:`, `wss:` by `https:`. */

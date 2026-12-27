@@ -3681,6 +3681,7 @@ describe('handleDirectoryListing', () => {
       parentPath: '/',
       entries,
       error: null,
+      requestId: null,
     })
   })
 
@@ -3690,6 +3691,7 @@ describe('handleDirectoryListing', () => {
       parentPath: null,
       entries: [],
       error: null,
+      requestId: null,
     })
   })
 
@@ -3706,6 +3708,7 @@ describe('handleDirectoryListing', () => {
       parentPath: null,
       entries: [],
       error: null,
+      requestId: null,
     })
   })
 
@@ -3716,6 +3719,7 @@ describe('handleDirectoryListing', () => {
       parentPath: null,
       entries: malformed,
       error: null,
+      requestId: null,
     })
   })
 
@@ -3725,6 +3729,7 @@ describe('handleDirectoryListing', () => {
       parentPath: null,
       entries: [],
       error: 'permission denied',
+      requestId: null,
     })
   })
 
@@ -3736,7 +3741,18 @@ describe('handleDirectoryListing', () => {
       parentPath: '',
       entries: [],
       error: null,
+      requestId: null,
     })
+  })
+
+  it('echoes a string requestId (#9951)', () => {
+    expect(handleDirectoryListing({ path: '/a', requestId: 'req-1' }).requestId).toBe('req-1')
+  })
+
+  it('reports requestId null when absent, empty or non-string (#9951)', () => {
+    expect(handleDirectoryListing({ path: '/a' }).requestId).toBeNull()
+    expect(handleDirectoryListing({ requestId: '' }).requestId).toBeNull()
+    expect(handleDirectoryListing({ requestId: 7 }).requestId).toBeNull()
   })
 })
 

@@ -100,6 +100,7 @@ afterEach(() => {
   resetDiagnosticsHolderForTests()
   vi.useRealTimers()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('DiagnosticsSection — fetch and sections', () => {
@@ -450,6 +451,23 @@ describe('DiagnosticsSection — which daemon, and what is never shown', () => {
     const text = screen.getByTestId('diagnostics-other-server').textContent ?? ''
     expect(text).toContain('daemon that served this page')
     expect(text).toContain('other-host.example:9443')
+  })
+
+  it.each([
+    ['127.0.0.1', '[::1]'],
+    ['[::1]', '127.0.0.1'],
+  ])('warns when page host %s is connected to loopback listener %s', async (pageHost, otherHost) => {
+    vi.stubGlobal('window', new Proxy(window, {
+      get: (target, key) => key === 'location'
+        ? new URL(`http://${pageHost}:3000/dashboard`)
+        : Reflect.get(target, key),
+    }))
+    storeState = { wsUrl: `ws://${otherHost}:3000/ws` }
+    renderSection(stubFetch(async () => jsonResponse(snapshot())))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    const warning = screen.getByTestId('diagnostics-other-server')
+    expect(warning.textContent).toContain('daemon that served this page')
+    expect(warning.textContent).toContain(`${otherHost}:3000`)
   })
 
   it('stays silent when connected to the daemon that served the page, or to none', async () => {

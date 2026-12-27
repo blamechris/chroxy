@@ -69,6 +69,12 @@ export interface UseSpeechRecognitionReturn {
 const MAX_CONTINUOUS_RESTARTS = 5;
 
 /**
+ * Longest a new start waits for the previous native attempt's `end` event
+ * before proceeding anyway (#9950). Native abort/stop dispatch asynchronously.
+ */
+const NATIVE_DRAIN_TIMEOUT_MS = 1500;
+
+/**
  * Errors that hard-stop continuous mode rather than letting the `end`
  * handler re-arm recognition. Mirrors `HARD_STOP_ERRORS` in the dashboard's
  * `useVoiceInput`. Without this set, an error event followed by an `end`
@@ -135,8 +141,12 @@ export function useSpeechRecognition(
   // Track whether the component is still mounted
   const mountedRef = useRef(true);
 
-  // Track whether a stop was requested during async permission flow
-  const stopRequestedRef = useRef(false);
+  // Identity of the newest start/cancel. Every `startListening` call captures
+  // its own token and every await continuation re-checks it, so a stop or a
+  // newer start invalidates all older pending starts. A shared boolean flag
+  // cannot do this: a later start resets it and would re-authorise a start
+  // that was already cancelled (#9950).
+  const startGenerationRef = useRef(0);
 
   // Track whether a recogniser session is currently in-flight. Mirrors
   // `isRecognizing` state but stays synchronous so the `startListening`
@@ -145,6 +155,41 @@ export function useSpeechRecognition(
   // start or continuous-mode re-arm), cleared when the session ends or is
   // explicitly torn down.
   const inFlightRef = useRef<boolean>(false);
+
+  // #9950 — native attempt identity. The native module delivers events in
+  // order and offers no per-attempt token, so a replaced attempt's trailing
+  // `result`/`error`/`end` could be mistaken for the next attempt's. True from
+  // native `start()` until that attempt's `end`. While a new start is waiting
+  // for it (`drainingRef`), the handlers ignore `result`/`error` and treat the
+  // `end` purely as the drain signal; events after the new `start()` are the
+  // new attempt's.
+  const nativeActiveRef = useRef<boolean>(false);
+  const drainingRef = useRef<boolean>(false);
+  const drainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const drainWaitersRef = useRef<Array<() => void>>([]);
+  // The replaced attempt is over (its `end`, or the bounded timeout). While
+  // draining, its `end`/`error` were swallowed, so nothing else would clear
+  // `isRecognizing`: restore idle here. A start that proceeds sets it true
+  // again after its own native `start()`; one that bailed leaves the mic idle.
+  const settleDrain = useCallback(() => {
+    if (drainTimerRef.current) {
+      clearTimeout(drainTimerRef.current);
+      drainTimerRef.current = null;
+    }
+    nativeActiveRef.current = false;
+    drainingRef.current = false;
+    inFlightRef.current = false;
+    if (mountedRef.current) setIsRecognizing(false);
+    const waiters = drainWaitersRef.current;
+    drainWaitersRef.current = [];
+    for (const wake of waiters) wake();
+  }, []);
+  const beginDrain = useCallback(() => {
+    drainingRef.current = true;
+    if (!drainTimerRef.current) {
+      drainTimerRef.current = setTimeout(settleDrain, NATIVE_DRAIN_TIMEOUT_MS);
+    }
+  }, [settleDrain]);
 
   useEffect(() => {
     if (SpeechModule) {
@@ -157,6 +202,7 @@ export function useSpeechRecognition(
   }, []);
 
   useSpeechEvent('result', (event: ExpoSpeechRecognitionResultEvent) => {
+    if (drainingRef.current) return;
     const text = event.results[0]?.transcript;
     if (text) {
       setTranscript(text);
@@ -169,6 +215,12 @@ export function useSpeechRecognition(
   });
 
   useSpeechEvent('end', () => {
+    // Replaced attempt finished: wake the waiting start, change nothing else.
+    if (drainingRef.current) {
+      settleDrain();
+      return;
+    }
+    nativeActiveRef.current = false;
     // Continuous mode: silence-triggered end re-arms recognition unless the
     // user explicitly stopped (or unmounted) and we're still under the
     // restart cap. The mic stays lit during the restart blip so the UI
@@ -204,6 +256,7 @@ export function useSpeechRecognition(
         // the fresh-start path byte-for-byte (#4827) — both routes call
         // `buildStartOptions` so a new option can't drift between sites.
         SpeechModule.start(buildStartOptions(lastLangRef.current ?? 'en-US'));
+        nativeActiveRef.current = true;
         inFlightRef.current = true;
         return;
       } catch {
@@ -216,6 +269,7 @@ export function useSpeechRecognition(
   });
 
   useSpeechEvent('error', (event: ExpoSpeechRecognitionErrorEvent) => {
+    if (drainingRef.current) return;
     // Don't treat abort as a user-visible error
     if (event.error !== 'aborted') {
       setError(event.message || event.error);
@@ -261,6 +315,11 @@ export function useSpeechRecognition(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (drainTimerRef.current) {
+        clearTimeout(drainTimerRef.current);
+        drainTimerRef.current = null;
+      }
+      startGenerationRef.current += 1;
       userStoppedRef.current = true;
       inFlightRef.current = false;
       SpeechModule?.abort();
@@ -272,7 +331,9 @@ export function useSpeechRecognition(
 
     setError(null);
     setTranscript('');
-    stopRequestedRef.current = false;
+    // This call's identity; supersedes every older pending start.
+    const generation = ++startGenerationRef.current;
+    const isCurrent = () => mountedRef.current && startGenerationRef.current === generation;
 
     // #4826 / #4789 parity: tear down any prior in-flight recogniser BEFORE
     // resetting the fresh-session bookkeeping. A double-tap on the mic (or
@@ -283,8 +344,11 @@ export function useSpeechRecognition(
     // session's bookkeeping — the dual-mic window the dashboard #4789 fix
     // closed in its start path. `userStoppedRef = true` BEFORE `abort()` so
     // the prior session's `end` handler sees the stop flag and exits cleanly.
-    if (inFlightRef.current) {
+    if (inFlightRef.current || nativeActiveRef.current) {
       userStoppedRef.current = true;
+      // #9950: the replaced attempt's events are inert from here until its
+      // `end` arrives or the bounded timeout (see `nativeActiveRef`).
+      beginDrain();
       try {
         SpeechModule.abort();
       } catch {
@@ -300,8 +364,8 @@ export function useSpeechRecognition(
 
     const { granted } = await SpeechModule.requestPermissionsAsync();
 
-    // If component unmounted or stop requested while awaiting permission, bail out
-    if (!mountedRef.current || stopRequestedRef.current) return;
+    // Unmounted, stopped or superseded while awaiting permission: bail out
+    if (!isCurrent()) return;
 
     if (!granted) {
       Alert.alert(
@@ -313,17 +377,27 @@ export function useSpeechRecognition(
 
     const lang = await getSpeechLang();
 
-    // If component unmounted or stop requested while awaiting language, bail out
-    if (!mountedRef.current || stopRequestedRef.current) return;
+    // Unmounted, stopped or superseded while awaiting language: bail out
+    if (!isCurrent()) return;
+
+    // #9950: never overlap the previous native attempt. Wait (bounded) for its
+    // `end`, then re-check this start is still the newest.
+    if (nativeActiveRef.current) {
+      beginDrain();
+      await new Promise<void>((resolve) => { drainWaitersRef.current.push(resolve); });
+      if (!isCurrent()) return;
+    }
 
     lastLangRef.current = lang;
     SpeechModule.start(buildStartOptions(lang));
+    nativeActiveRef.current = true;
     inFlightRef.current = true;
     setIsRecognizing(true);
-  }, []);
+  }, [beginDrain, settleDrain]);
 
   const stopListening = useCallback(() => {
-    stopRequestedRef.current = true;
+    // Invalidate every start still awaiting permission or language.
+    startGenerationRef.current += 1;
     // Mark the stop as user-initiated BEFORE invoking engine stop so the
     // silence-restart path in `end` sees the flag and exits cleanly rather
     // than re-arming a session the user just cancelled.
