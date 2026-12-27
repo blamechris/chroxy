@@ -6,6 +6,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 import { ShortcutHelp, type ShortcutEntry } from './ShortcutHelp'
+import { buildShortcutEntries } from '../shortcuts/buildShortcutEntries'
+import { createShortcutRegistry } from '../shortcuts/registry'
+import { DEFAULT_SHORTCUTS } from '../shortcuts/defaults'
 
 afterEach(cleanup)
 
@@ -81,5 +84,22 @@ describe('ShortcutHelp', () => {
     } finally {
       topOverlay.remove()
     }
+  })
+})
+
+
+describe('session tab boundary shortcuts (#9790)', () => {
+  it.each([
+    ['Home', 'first'],
+    ['End', 'last'],
+  ])('lists %s next to the other Session tab keys', (key, destination) => {
+    const shortcuts = buildShortcutEntries(createShortcutRegistry(DEFAULT_SHORTCUTS), true, true)
+    render(<ShortcutHelp isOpen onClose={vi.fn()} shortcuts={shortcuts} />)
+    const badge = screen.getByText(key, { selector: 'kbd' })
+    expect(badge.closest('.shortcut-row')).toHaveTextContent(`Focus the ${destination} tab (when a session tab is focused)`)
+    const section = badge.closest('.shortcut-section')
+    expect(section?.querySelector('h3')).toHaveTextContent('Session')
+    expect(section).toHaveTextContent('Lift session tab for keyboard reorder')
+    expect(section).toHaveTextContent('Close the focused session tab')
   })
 })

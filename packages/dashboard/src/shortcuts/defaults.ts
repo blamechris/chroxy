@@ -289,6 +289,21 @@ export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
     category: 'session',
     scope: 'sessionbar',
   },
+  // Focus navigation is owned by SessionBar, like the reorder ladder.
+  {
+    id: 'session.tab.first',
+    defaultBinding: 'home',
+    description: 'Focus the first tab (when a session tab is focused)',
+    category: 'session',
+    scope: 'sessionbar',
+  },
+  {
+    id: 'session.tab.last',
+    defaultBinding: 'end',
+    description: 'Focus the last tab (when a session tab is focused)',
+    category: 'session',
+    scope: 'sessionbar',
+  },
   // #9774 — Delete on a focused session tab starts the same close flow as the
   // tab's × button (for engines where the button is not a Tab stop). Handled
   // by SessionBar.tsx itself, so like the lift entry it is `sessionbar`-scoped

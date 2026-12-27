@@ -704,17 +704,19 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                   stepKeyboard(session.sessionId, -1)
                   return
                 }
+                if (e.key === 'Home' || e.key === 'End') return
               }
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault()
                 if (!isActive && (session.isActive || !session.starting)) onSwitch(session.sessionId)
-              } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+              } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
                 e.preventDefault()
                 const tabs = (e.currentTarget.parentElement as HTMLElement)?.querySelectorAll<HTMLElement>('[role="tab"]')
                 if (!tabs) return
                 const idx = Array.from(tabs).indexOf(e.currentTarget)
-                const next = e.key === 'ArrowRight'
-                  ? (idx + 1) % tabs.length
+                const next = e.key === 'Home' ? 0
+                  : e.key === 'End' ? tabs.length - 1
+                  : e.key === 'ArrowRight' ? (idx + 1) % tabs.length
                   : (idx - 1 + tabs.length) % tabs.length
                 tabs[next]?.focus()
               }
