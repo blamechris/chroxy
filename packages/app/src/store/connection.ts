@@ -238,6 +238,10 @@ import {
   persistTerminalBuffer,
   persistSessionList,
   loadRejectedCredential,
+  finishForgottenNamespace,
+  recordPendingForget,
+  clearPendingForget,
+  loadPendingForgets,
   prepareCacheStorage,
   clearPersistedState,
 } from './persistence';
@@ -1148,7 +1152,21 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // #9938 — app init: the one-time move to per-daemon storage runs alongside the
     // saved-record read; the cache is read only after it. Never rejects.
     const storageReady = prepareCacheStorage();
+    // #9938 — the live record when the load started: if a connection, pairing or
+    // Forget replaces it while this load is pending, what this load read is stale.
+    let liveAtStart = useConnectionLifecycleStore.getState().savedConnection;
     let saved = await loadConnection();
+    // #9938 — finish deleting an interrupted Forget's cache namespace, unless it is
+    // live again: the current saved record's (a Forget killed before its wipe, or
+    // the same daemon re-paired), or touched since the Forget started. True when
+    // nothing is left to do.
+    const finishForgottenCache = async (ns: string, since: number): Promise<boolean> => {
+      await storageReady;
+      return finishForgottenNamespace(ns, since, () => {
+        const live = useConnectionLifecycleStore.getState().savedConnection;
+        return namespaceOfSavedRecord(saved) === ns || namespaceOfSavedRecord(live) === ns;
+      });
+    };
     // #9600 — a credential the server rejected before the restart stays blocked.
     const marker = await loadRejectedCredential();
     if (marker) {
@@ -1172,6 +1190,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
           const lifecycle = useConnectionLifecycleStore.getState();
           if (lifecycle.savedConnection?.token === rejected.token) lifecycle.setSavedConnection(null);
           if (lifecycle.rejectedCredentialToken === rejected.token) lifecycle.setRejectedCredentialToken(null);
+          liveAtStart = useConnectionLifecycleStore.getState().savedConnection;
           saved = await loadConnection();
         } catch {
           void markRejectedCredential(rejected.token, 'forget');
@@ -1180,7 +1199,17 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
         void markRejectedCredential(rejected.token, 'blocked');
       }
     }
-    if (saved) {
+    // #9938 — a Forget killed after its credential wipe left its cache namespace
+    // recorded: delete it now, unless it is live again; its record goes once done
+    // (else the next start retries).
+    for (const pending of await loadPendingForgets()) {
+      if (await finishForgottenCache(pending.ns, pending.at)) await clearPendingForget(pending.ns);
+    }
+    // #9938 — a connection, pairing or Forget changed the live record while this
+    // load was pending: it is newer than what was read here, so keep it, and read
+    // no cache for the stale record below.
+    const superseded = useConnectionLifecycleStore.getState().savedConnection !== liveAtStart;
+    if (saved && !superseded) {
       // #9938 — a record saved without a cache namespace (an older build) gets the
       // one it derives now; the record keeps it from here on.
       if (!saved.cacheNamespace) {
@@ -1224,6 +1253,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // record). A connect() that starts while any of these reads is pending makes
     // everything read here stale.
     try {
+      if (superseded) return;
       await storageReady;
       const ns = namespaceOfSavedRecord(saved);
       const [persisted, cachedSessions] = await Promise.all([
@@ -1288,6 +1318,10 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     const clearing = useConnectionLifecycleStore.getState().savedConnection;
     // While the wipe is pending the saved record is still set: refuse to auto-dial it.
     forgettingToken = clearing?.token ?? null;
+    // #9938 — the cache namespace this Forget deletes, recorded before the wipe so a
+    // kill after it is finished at the next start (an id, never a token or URL).
+    const forgetNs = clearing ? namespaceOfSavedRecord(clearing) : null;
+    if (forgetNs) await recordPendingForget(forgetNs, Date.now());
     try {
       // Ownership is re-checked inside the write; the marker (if any) stays until the
       // delete has landed, so a kill mid-wipe still leaves the record blocked.
@@ -1303,7 +1337,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
         }
       }
     } catch (e) {
-      // The wipe failed: the record survives, so a dead credential must stay blocked.
+      // The wipe failed: the record survives, so a dead credential must stay blocked;
+      // its cache stays with it.
+      if (forgetNs) await clearPendingForget(forgetNs);
       if (priorRejected) useConnectionLifecycleStore.getState().setRejectedCredentialToken(priorRejected);
       forgettingToken = null;
       throw e;
@@ -1316,7 +1352,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // #9938 — a forgotten server's cached state goes with it: only its own namespace,
     // and not when a new pairing replaced the record meanwhile (it may be that daemon).
     const forgottenNs = stillSame ? namespaceOfSavedRecord(clearing) : null;
-    if (forgottenNs) await forgetCacheNamespace(forgottenNs);
+    const cacheDone = forgottenNs ? await forgetCacheNamespace(forgottenNs) : true;
+    // The pending record goes only once the cache is gone (or will not be deleted:
+    // a new pairing replaced the record): a kill or a refused removal before that is
+    // finished at the next start.
+    if (forgetNs && cacheDone) await clearPendingForget(forgetNs);
   },
 
   // #5518 — auto-select the best endpoint for a saved connection, then connect.
@@ -1432,6 +1472,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
         useConnectionLifecycleStore.getState().savedConnection,
         url,
         identityTarget.pinnedIdentityKey ?? identityTarget.pairingIdentityKey,
+        token,
       ))
     )) {
       resetForServerSwitch(get);

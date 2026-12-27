@@ -19,10 +19,11 @@ import { useConnectionStore, createEmptySessionState, __resetDeviceIdCacheForTes
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 import { applyRotatedTunnelUrl, saveConnection, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt } from '../../store/message-handler';
-import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId } from '../../store/persistence';
+import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId, _resetForTesting as _resetPersistenceForTesting } from '../../store/persistence';
 import { decryptForStorage } from '../../store/persist-crypto';
 import { _resetCacheNamespaceForTesting, namespaceOfSavedRecord, forgetCacheNamespace } from '../../store/cache-namespace';
-import { markRejectedCredential } from '../../store/rejected-credential';
+import { markRejectedCredential, _resetRejectedCredentialForTests } from '../../store/rejected-credential';
+import { namespaceForIdentity } from '../../store/cache-namespace-id';
 
 /** The unreleased shared-cache owner record; read with a delay in the race tests. */
 const OWNER_KEY = 'chroxy_persist_cached_state_owner';
@@ -906,6 +907,149 @@ describe('foreign daemon state (#9938)', () => {
 
       expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
       expect(await diskHolds('A')).toBe(false);
+    });
+  });
+  describe('credential ownership, a superseded load, and Forget recovery', () => {
+    /** The record of a Forget's cache deletion still to finish (namespace ids only). */
+    const PENDING_KEY = 'chroxy_persist_pending_forget';
+
+    /** Model a process restart that also loses in-flight storage operations. */
+    async function crashRestart(): Promise<void> {
+      await freshProcess();
+      _resetPersistenceForTesting();
+      _resetRejectedCredentialForTests();
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+    }
+
+    it('an unpinned record dialed at its URL with another token neither vouches nor lends its namespace', async () => {
+      const socketA = await dial(A, 'tok-a'); // legacy daemon, unpinned record with tok-a
+      authPlain(socketA);
+      await settle();
+      await receiveCache('A');
+      const nsA = namespaceOfSavedRecord(useConnectionLifecycleStore.getState().savedConnection);
+      useConnectionStore.getState().disconnect();
+      await settle();
+
+      useConnectionStore.getState().connect(A, 'tok-b', { silent: true }); // manual entry: same URL, other token
+      expect(shows('A')).toBe(false);
+      const socketB = await openLatest();
+      authPlain(socketB); // B sends nothing
+      await settle();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.cacheNamespace).not.toBe(nsA);
+
+      await nextStart();
+      const saved = useConnectionLifecycleStore.getState().savedConnection;
+      expect(saved?.token).toBe('tok-b');
+      expect(saved?.cacheNamespace).not.toBe(nsA);
+      expect(shows('A')).toBe(false);
+    });
+
+    it('a server-driven token rotation keeps the record and its cache', async () => {
+      const socket = await dial(A, 'tok-a');
+      authPlain(socket);
+      await settle();
+      await receiveCache('A');
+      const nsA = namespaceOfSavedRecord(useConnectionLifecycleStore.getState().savedConnection);
+      frame(socket, { type: 'token_rotated', token: 'tok-a2' });
+      await settle();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-a2');
+      expect(useConnectionLifecycleStore.getState().savedConnection?.cacheNamespace).toBe(nsA);
+
+      await nextStart();
+      expect(shows('A')).toBe(true);
+      useConnectionStore.getState().connect(A, 'tok-a2', { silent: true });
+      expect(shows('A')).toBe(true);
+    });
+
+    it('a load superseded by a pairing meanwhile keeps the live record, and the next dial is vouched for its namespace', async () => {
+      await saveConnection(A, 'tok-l'); // a released build's unpinned record, no namespace
+      await freshProcess();
+      const release = gateRead('getItem', 'chroxy_persist_rejected_credential'); // the load waits after reading the record
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        const socket = await dial(A, 'tok-l', ID_A.identityKey); // QR pairing: same URL and token
+        authSigned(socket, ID_A);
+        await settle();
+        await receiveCache('A');
+      } finally {
+        release();
+      }
+      await loading;
+      await settle();
+
+      const live = useConnectionLifecycleStore.getState().savedConnection;
+      expect(live?.pinnedIdentityKey).toBe(ID_A.identityKey);
+      expect(live?.cacheNamespace).toBe(namespaceForIdentity(ID_A.identityKey));
+      useConnectionStore.getState().disconnect();
+      await settle();
+      useConnectionStore.getState().connect(A, 'tok-l', { silent: true }); // reconnect, no QR
+      expect(shows('A')).toBe(true);
+    });
+
+    it('a Forget killed after its credential wipe finishes the cache deletion at the next start', async () => {
+      await sessionWithA(A);
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const real = multiRemove.getMockImplementation()!;
+      multiRemove.mockImplementation(() => new Promise(() => {})); // the app dies during the namespace deletion
+      try {
+        void useConnectionStore.getState().clearSavedConnection();
+        await settle();
+      } finally {
+        multiRemove.mockImplementation(real);
+      }
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull(); // the credential is gone
+      expect(await diskHolds('A')).toBe(true); // its cache is not
+
+      await crashRestart();
+
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(await diskHolds('A')).toBe(false);
+      expect(backing[PENDING_KEY]).toBeUndefined();
+    });
+
+    it('a Forget whose cache removal was refused: a re-pairing of the same daemon keeps what it wrote', async () => {
+      await sessionWithA(A);
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const real = multiRemove.getMockImplementation()!;
+      multiRemove.mockImplementationOnce(() => Promise.reject(new Error('storage busy')));
+      await useConnectionStore.getState().clearSavedConnection();
+      await settle();
+      multiRemove.mockImplementation(real);
+      expect(backing[PENDING_KEY]).toBeDefined(); // kept: the next start retries the deletion
+
+      const socket = await dial(A, 'tok-a2', ID_A.identityKey); // re-pair A: the same namespace
+      authSigned(socket, ID_A);
+      await settle();
+      await receiveCache('A2');
+
+      await nextStart(); // the pending deletion names the live (re-paired) record's namespace
+      expect(useConnectionStore.getState().terminalBuffer).toBe('A2 terminal');
+      expect(backing[PENDING_KEY]).toBeUndefined();
+    });
+
+    it('a Forget whose cache removal was refused: data a re-pairing wrote after it stays when another server is saved', async () => {
+      await sessionWithA(A);
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const real = multiRemove.getMockImplementation()!;
+      multiRemove.mockImplementationOnce(() => Promise.reject(new Error('storage busy')));
+      await useConnectionStore.getState().clearSavedConnection();
+      await settle();
+      multiRemove.mockImplementation(real);
+
+      const socket = await dial(A, 'tok-a2', ID_A.identityKey); // re-pair A after the Forget started
+      authSigned(socket, ID_A);
+      await settle();
+      await receiveCache('A2');
+      useConnectionStore.getState().disconnect();
+      await settle();
+      await sessionWith('B', B, ID_B); // saved: B
+
+      await nextStart();
+      expect(await diskHoldsText('A2 terminal')).toBe(true);
+      expect(backing[PENDING_KEY]).toBeUndefined();
     });
   });
 });

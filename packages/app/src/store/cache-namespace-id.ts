@@ -7,6 +7,9 @@
  */
 import nacl from 'tweetnacl';
 import { decodeUTF8 } from 'tweetnacl-util';
+// Side-effect import: wires the platform PRNG into tweetnacl (initPRNG), so
+// randomBytes works whatever imported this module first.
+import '../utils/crypto';
 
 function toHex(bytes: Uint8Array): string {
   let hex = '';

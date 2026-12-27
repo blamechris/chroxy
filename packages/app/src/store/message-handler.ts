@@ -731,7 +731,7 @@ function applySettledCredential(ctx: ConnectionContext, credential: SettledCrede
   clearHandshakeTimer();
   adoptReconnectToken(ctx, credential.token);
   useConnectionLifecycleStore.getState().setConnectionDetails(ctx.url, credential.token);
-  ctx.savedConnection = persistVerifiedConnection(rotation ? ctx.savedConnection?.url ?? ctx.url : ctx.url, credential.token, credential.pin, ctx.savedConnection, settledCacheNamespaces.get(ctx));
+  ctx.savedConnection = persistVerifiedConnection(rotation ? ctx.savedConnection?.url ?? ctx.url : ctx.url, credential.token, credential.pin, ctx.savedConnection, settledCacheNamespaces.get(ctx), rotation);
   getStore().setState({ socket: ctx.socket });
   useConnectionLifecycleStore.getState().setConnectionPhase('connected');
   flushPushRegistration(ctx);
@@ -1925,9 +1925,17 @@ export function persistVerifiedConnection(
   // record keeps it from now on, whatever its URLs become. Omitted: the base
   // record's own (fixed before `url` changes below).
   cacheNamespace?: string | null,
+  // #9938 — a server-driven token rotation on this verified connection: the same
+  // record continues under the new token.
+  rotation = false,
 ): SavedConnection {
   const prev = useConnectionLifecycleStore.getState().savedConnection;
-  const base: SavedConnection = ownedConnection ?? (connectionMatchesEndpoint(prev, connectedUrl) ? prev! : { url: connectedUrl, token });
+  let owned = ownedConnection ?? (connectionMatchesEndpoint(prev, connectedUrl) ? prev : null);
+  // #9938 — an unpinned record verified with another token (not a rotation) is not
+  // this daemon's record: a record without an identity has only its credential to
+  // go by. Start a new record instead of inheriting its fields and cache.
+  if (owned && !rotation && !owned.pinnedIdentityKey && owned.token !== token) owned = null;
+  const base: SavedConnection = owned ?? { url: connectedUrl, token };
   const ns = cacheNamespace
     ?? withCacheNamespace({ ...base, pinnedIdentityKey: pinnedIdentityKey || base.pinnedIdentityKey }).cacheNamespace;
   const next = recordVerifiedLanCandidate(base, connectedUrl, token);
@@ -2115,7 +2123,7 @@ function settleCachedStateOwner(ctx: ConnectionContext, verifiedIdentityKey: str
   const saved = useConnectionLifecycleStore.getState().savedConnection;
   const record = ctx.savedConnection
     ?? (verifiedIdentityKey && saved?.pinnedIdentityKey === verifiedIdentityKey ? saved : null);
-  const ns = verifiedCacheNamespace(verifiedIdentityKey, record, continuesFrom);
+  const ns = verifiedCacheNamespace(verifiedIdentityKey, record, continuesFrom, ctx.token);
   settledCacheNamespaces.set(ctx, ns);
   const shown = shownCacheNamespace();
   // Nothing attributable in memory (fresh start, or already hidden): nothing to clear.

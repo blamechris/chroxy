@@ -50,23 +50,34 @@ export function withCacheNamespace(saved: SavedConnection): SavedConnection {
 }
 
 /**
- * The namespace that may be shown while dialing `url`, before the daemon is
- * verified: the saved record's, when the record vouches for this dial. A pinned
- * record vouches for a dial with the same identity; a dial that carries an
- * identity (a QR pairing) is vouched for by nothing else, since an unpinned
- * record cannot say which daemon it was. Otherwise one of the record's endpoints
- * must match, compared as `connectionMatchesEndpoint` does. Null when nothing may
- * be shown.
+ * Whether an unpinned record is the daemon behind a dial with `token`: a record
+ * without an identity has only its credential to go by, so another token at the
+ * same URL is another daemon (or a credential it was never given). A pinned
+ * record is decided by its identity instead.
+ */
+function unpinnedRecordOwnsToken(saved: SavedConnection, token: string): boolean {
+  return !saved.pinnedIdentityKey && saved.token === token;
+}
+
+/**
+ * The namespace that may be shown while dialing `url` with `token`, before the
+ * daemon is verified: the saved record's, when the record vouches for this dial.
+ * A pinned record vouches for a dial with the same identity; a dial that carries
+ * an identity (a QR pairing) is vouched for by nothing else, since an unpinned
+ * record cannot say which daemon it was. Otherwise the unpinned record must hold
+ * this very token and one of its endpoints must match (compared as
+ * `connectionMatchesEndpoint` does). Null when nothing may be shown.
  */
 export function vouchedCacheNamespace(
   saved: SavedConnection | null | undefined,
   url: string,
   targetIdentityKey: string | null,
+  token: string,
 ): string | null {
   if (!saved) return null;
   let vouches: boolean;
   if (targetIdentityKey) vouches = saved.pinnedIdentityKey === targetIdentityKey;
-  else vouches = connectionMatchesEndpoint(saved, url);
+  else vouches = unpinnedRecordOwnsToken(saved, token) && connectionMatchesEndpoint(saved, url);
   return vouches ? namespaceOfSavedRecord(saved) : null;
 }
 
@@ -78,21 +89,22 @@ export function vouchedCacheNamespace(
  *     it (`continuesFrom`): the record's namespace;
  *   - any other verified identity (a new pairing, or a first pin on a record that
  *     had none): that identity's own namespace;
- *   - no identity, on an unpinned record: the record's namespace (LAN and tunnel
- *     share it), or a fresh one if it has none yet;
+ *   - no identity, on an unpinned record dialed with its own token: the record's
+ *     namespace (LAN and tunnel share it), or a fresh one if it has none yet;
  *   - otherwise: a fresh random namespace (a new record's).
  */
 export function verifiedCacheNamespace(
   verifiedIdentityKey: string | null,
   dialRecord: SavedConnection | null | undefined,
-  continuesFrom: string | null = null,
+  continuesFrom: string | null,
+  token: string,
 ): string {
   const pin = dialRecord?.pinnedIdentityKey ?? null;
   if (verifiedIdentityKey) {
     if (pin && (pin === verifiedIdentityKey || pin === continuesFrom)) return namespaceOfSavedRecord(dialRecord)!;
     return namespaceForIdentity(verifiedIdentityKey);
   }
-  if (dialRecord?.url && !pin) return namespaceOfSavedRecord(dialRecord) ?? randomCacheNamespace();
+  if (dialRecord?.url && unpinnedRecordOwnsToken(dialRecord, token)) return namespaceOfSavedRecord(dialRecord) ?? randomCacheNamespace();
   return randomCacheNamespace();
 }
 

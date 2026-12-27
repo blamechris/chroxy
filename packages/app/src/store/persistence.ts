@@ -129,8 +129,11 @@ interface DebouncedPersister {
 // past its timer) before the wipe must not write once the wipe has happened.
 let _wipeEpoch = 0;
 
-/** Create an independent debounced persister with its own timer */
-function createDebouncedPersist(delayMs: number): DebouncedPersister {
+/**
+ * Create an independent debounced persister with its own timer. `onIdle` runs
+ * after a flush that left nothing waiting.
+ */
+function createDebouncedPersist(delayMs: number, onIdle?: () => void): DebouncedPersister {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: (() => Promise<void>) | null = null;
   let pendingNs: string | null = null;
@@ -158,6 +161,7 @@ function createDebouncedPersist(delayMs: number): DebouncedPersister {
             console.warn('[persist] Debounced save failed:', err);
           }
         }
+        if (!timer && !pending) onIdle?.();
       }, delayMs);
     },
     cancel,
@@ -199,7 +203,11 @@ const _persisters: Record<string, DebouncedPersister> = {};
 function persisterFor(ns: string, stream: string, delayMs: number): DebouncedPersister {
   const key = `${ns}:${stream}`;
   if (!_persisters[key]) {
-    _persisters[key] = createDebouncedPersist(delayMs);
+    // Pruned once flushed with nothing waiting: the map does not grow per daemon and session.
+    const persister = createDebouncedPersist(delayMs, () => {
+      if (_persisters[key] === persister) delete _persisters[key];
+    });
+    _persisters[key] = persister;
   }
   return _persisters[key];
 }
@@ -528,6 +536,99 @@ async function removeNamespaceKeys(ns: string): Promise<boolean> {
 export function deleteCacheNamespace(ns: string): Promise<boolean> {
   voidWritesTo(ns);
   return runSerial(() => removeNamespaceKeys(ns));
+}
+
+// ---------------------------------------------------------------------------
+// Pending Forget cache deletions (#9938)
+// ---------------------------------------------------------------------------
+
+/**
+ * The cache namespaces a Forget is deleting, each with when that Forget started:
+ * written before the credential wipe and removed once the namespace is gone, so a
+ * kill in between is finished at the next start (the record that named the
+ * namespace may already be gone). Ids only, never a token or URL. Kept apart from
+ * the rejected-credential marker, which a user Forget never writes (#9600).
+ */
+const KEY_PENDING_FORGET = `${KEY_PREFIX}pending_forget`;
+
+export interface PendingForget {
+  ns: string;
+  at: number;
+}
+
+let pendingForgetChain: Promise<unknown> = Promise.resolve();
+function withPendingForgetChain<T>(fn: () => Promise<T>): Promise<T> {
+  const run = pendingForgetChain.then(fn, fn);
+  pendingForgetChain = run.catch(() => undefined);
+  return run;
+}
+
+async function readPendingForgets(): Promise<PendingForget[]> {
+  try {
+    const parsed: unknown = JSON.parse((await AsyncStorage.getItem(KEY_PENDING_FORGET)) ?? '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((p): p is PendingForget => typeof p?.ns === 'string' && /^[0-9a-f]{24}$/.test(p.ns)
+      && typeof p?.at === 'number' && Number.isFinite(p.at));
+  } catch {
+    return [];
+  }
+}
+
+async function writePendingForgets(list: PendingForget[]): Promise<boolean> {
+  try {
+    if (list.length > 0) await AsyncStorage.setItem(KEY_PENDING_FORGET, JSON.stringify(list));
+    else await AsyncStorage.removeItem(KEY_PENDING_FORGET);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Record that a Forget is about to delete namespace `ns`. False when storage refused. */
+export function recordPendingForget(ns: string, at: number): Promise<boolean> {
+  return withPendingForgetChain(async () => {
+    const list = (await readPendingForgets()).filter((p) => p.ns !== ns);
+    return writePendingForgets([...list, { ns, at }]);
+  });
+}
+
+/** The deletion of namespace `ns` is done (or will not happen): drop its record. */
+export function clearPendingForget(ns: string): Promise<boolean> {
+  return withPendingForgetChain(async () => {
+    const list = await readPendingForgets();
+    if (!list.some((p) => p.ns === ns)) return true;
+    return writePendingForgets(list.filter((p) => p.ns !== ns));
+  });
+}
+
+export function loadPendingForgets(): Promise<PendingForget[]> {
+  return withPendingForgetChain(readPendingForgets);
+}
+
+/**
+ * Startup recovery of an interrupted Forget: delete namespace `ns` unless it is
+ * live again — the write namespace, one `keep()` names (shown, or the current
+ * saved record's: the same daemon re-paired), or touched at or after `since`
+ * (the Forget's start: data a re-pairing wrote afterwards stays). Resolves true
+ * when nothing is left to do (deleted, or deliberately kept), false when storage
+ * refused.
+ */
+export function finishForgottenNamespace(ns: string, since: number | null, keep: () => boolean): Promise<boolean> {
+  return runSerial(async () => {
+    try {
+      await prepareCacheStorage();
+      if (ns === _writeNamespace || keep()) return true;
+      if (since !== null) {
+        const touched = Number(await AsyncStorage.getItem(nsKey(ns, FIELD_TOUCHED)));
+        if (touched >= since) return true;
+      }
+      if (ns === _writeNamespace || keep()) return true;
+      voidWritesTo(ns);
+      return await removeNamespaceKeys(ns);
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**
