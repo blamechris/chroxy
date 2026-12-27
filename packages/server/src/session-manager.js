@@ -7706,6 +7706,8 @@ export class SessionManager extends EventEmitter {
       if (owner?.session !== session || !emitted) return
       const superseded = typeof emitted.declarationTurnId === 'string' && !ownsDeclarationEvent(owner, emitted)
       const data = superseded ? { ...emitted, cost: 0 } : this._normalizeTurnCost(sessionId, 'result', emitted)
+      // #10075: a superseded turn's late result arrives here, not as a `result`.
+      if (superseded) sessionLog.warn('Skipped cost for a superseded SDK result. Session cost is approximate.')
       const priced = Number.isFinite(data?.cost)
       this._postTurnSpend(sessionId, session, owner, data, { superseded, priced })
       if (priced) this._flushPersistOrWarn(sessionId, null, { durable: true })

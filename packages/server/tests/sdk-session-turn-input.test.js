@@ -164,7 +164,7 @@ async function until(cond, ms = 2000) {
 
 function capture(session) {
   const events = []
-  for (const name of ['ready', 'stream_start', 'stream_end', 'message', 'tool_start', 'tool_result', 'result', 'error', 'stopped', 'permission_request', 'agent_spawned', 'agent_completed']) {
+  for (const name of ['ready', 'stream_start', 'stream_end', 'message', 'tool_start', 'tool_result', 'result', 'error', 'stopped', 'permission_request', 'agent_spawned', 'agent_completed', 'late_turn_cost']) {
     session.on(name, (d) => events.push({ name, ...d }))
   }
   return events
@@ -980,7 +980,7 @@ describe('SdkSession turn input (#8300)', () => {
   })
 
   describe('a turn superseded during its stops', () => {
-    it('reports its own loss and result but leaves the newer turn\'s busy state alone', async () => {
+    it('reports its own loss and spend but leaves the newer turn\'s busy state alone', async () => {
       SdkSession.ORPHAN_NOTICE_CONFIRM_MS = 30
       state.stopDelayMs = 80
       const events = capture(session)
@@ -1051,12 +1051,15 @@ describe('SdkSession turn input (#8300)', () => {
         { __parkUntilClosed: true },
       ], state)
       await session.sendMessage('A')
-      await until(() => rosterDuringB && events.filter((e) => e.name === 'result').length === 2 && !session._isBusy)
+      await until(() => rosterDuringB && events.filter((e) => e.name === 'result').length === 1 && events.some((e) => e.name === 'late_turn_cost') && !session._isBusy)
       assert.equal(bStartedWhileAOpen, true, 'precondition: B started before A\'s generator could end (the abandon, not the queue)')
       assert.deepEqual(rosterDuringB, ['t-B'], 'A\'s finish removed only its own task')
       const synthetic = events.filter((e) => e.name === 'tool_result' && e.toolUseId === 'tu-B' && e.isError === true)
       assert.equal(synthetic.length, 0, 'A\'s result did not sweep B\'s running tool as failed')
-      assert.equal(events.filter((e) => e.name === 'result').length, 2, 'both turns reported, once each')
+      // #10075: A was superseded (its hard timeout ended it for the client), so its
+      // late result reports only its spend; the one result is B's.
+      assert.equal(events.filter((e) => e.name === 'result').length, 1, "only B's result reaches the client")
+      assert.equal(events.filter((e) => e.name === 'late_turn_cost').length, 1, "A's spend is still reported")
       assert.equal(session._isBusy, false)
     })
   })
