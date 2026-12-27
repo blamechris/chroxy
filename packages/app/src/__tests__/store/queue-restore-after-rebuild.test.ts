@@ -141,6 +141,23 @@ describe('a follow-up cancelled by hand disappears and one whose start failed re
     expect(notices()).toHaveLength(0);
   });
 
+  it('a snapshot naming each dropped id\'s reason: refused is marked with no notice, start_failed is marked with one notice (#9981)', () => {
+    seed({ queued: [{ id: 'q1', text: 'refused away' }, { id: 'q2', text: 'never started away' }] });
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 4 });
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 4 });
+    const snapshot = {
+      type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
+      droppedClientMessageIds: ['q1', 'q2'],
+      droppedNotSent: [{ clientMessageId: 'q1', reason: 'refused' }, { clientMessageId: 'q2', reason: 'start_failed' }],
+    };
+    send(snapshot);
+    expect(bubble('q1')!.notSent).toBe('refused');
+    expect(bubble('q2')!.notSent).toBe('start_failed');
+    expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 the session could not send 1 queued message: \u201cnever started away\u201d']);
+    send(snapshot);
+    expect(notices()).toHaveLength(1);
+  });
+
   it('a start that failed: a rebuild shows the replayed entry marked, with no queue entry and a "could not send" notice, not a Stop one (#9793)', () => {
     seed({ fresh: true });
     rebuild([...base(), userEntry('q1', 'never started', 3, 'start_failed')]);

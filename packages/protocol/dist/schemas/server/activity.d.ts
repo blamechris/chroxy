@@ -336,4 +336,11 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
     notSentClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
     cancelledClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
     droppedClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    droppedNotSent: z.ZodOptional<z.ZodArray<z.ZodObject<{
+        clientMessageId: z.ZodString;
+        reason: z.ZodEnum<{
+            refused: "refused";
+            start_failed: "start_failed";
+        }>;
+    }, z.core.$strip>>>;
 }, z.core.$loose>;

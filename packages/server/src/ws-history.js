@@ -2285,12 +2285,15 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   const notSent = notSentClientMessageIds(history)
   const cancelled = cancelledClientMessageIds(history)
   const dropped = droppedClientMessageIds(history)
+  const droppedNotSent = droppedNotSentEntries(history)
   send(ws, {
     type: 'outgoing_queue_snapshot',
     ...snapshot,
     ...(notSent.length > 0 ? { notSentClientMessageIds: notSent } : {}),
     ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
     ...(dropped.length > 0 ? { droppedClientMessageIds: dropped } : {}),
+    // #9981: the same ids with each one's reason, additive: an older client ignores it.
+    ...(droppedNotSent.length > 0 ? { droppedNotSent } : {}),
     sessionId,
   })
 }
@@ -2323,6 +2326,17 @@ const DROPPED_NOT_SENT_REASONS = new Set(['start_failed', 'refused'])
  * @returns {string[]}
  */
 function markedUserInputIds(history, accepts) {
+  return markedUserInputs(history, accepts).map((e) => e.clientMessageId)
+}
+
+/**
+ * Like {@link markedUserInputIds}, but each entry also carries its `notSentReason`.
+ *
+ * @param {Array|undefined} history
+ * @param {(reason: string) => boolean} accepts
+ * @returns {{clientMessageId: string, reason: string}[]}
+ */
+function markedUserInputs(history, accepts) {
   if (!Array.isArray(history)) return []
   const ids = []
   const seen = new Set()
@@ -2332,7 +2346,7 @@ function markedUserInputIds(history, accepts) {
     const id = entry.messageId
     if (typeof id !== 'string' || id.length < 1 || id.length > 128 || seen.has(id)) continue
     seen.add(id)
-    ids.push(id)
+    ids.push({ clientMessageId: id, reason: entry.notSentReason })
   }
   return ids.slice(-NOT_SENT_IDS_MAX)
 }
@@ -2370,6 +2384,18 @@ export function cancelledClientMessageIds(history) {
  */
 export function droppedClientMessageIds(history) {
   return markedUserInputIds(history, (reason) => DROPPED_NOT_SENT_REASONS.has(reason))
+}
+
+/**
+ * #9981 -- the dropped follow-ups with the reason each was not sent (`start_failed` or
+ * `refused`), oldest first, the newest {@link NOT_SENT_IDS_MAX}. Same entries, same order
+ * as {@link droppedClientMessageIds}, so a client can mark each bubble correctly.
+ *
+ * @param {Array|undefined} history
+ * @returns {{clientMessageId: string, reason: string}[]}
+ */
+export function droppedNotSentEntries(history) {
+  return markedUserInputs(history, (reason) => DROPPED_NOT_SENT_REASONS.has(reason))
 }
 
 /**

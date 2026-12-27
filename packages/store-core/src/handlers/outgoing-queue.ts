@@ -748,6 +748,20 @@ function parseSnapshotIds(raw: unknown, max: number): string[] | null {
   return ids
 }
 
+/** #9981 — the snapshot's `droppedNotSent` as id -> reason; malformed entries and unknown reasons are skipped. */
+function parseDroppedNotSent(value: unknown): Map<string, string> {
+  const out = new Map<string, string>()
+  if (!Array.isArray(value)) return out
+  for (const e of value.slice(0, SNAPSHOT_NOT_SENT_IDS_MAX) as unknown[]) {
+    if (!e || typeof e !== 'object') continue
+    const { clientMessageId, reason } = e as Record<string, unknown>
+    if (typeof clientMessageId !== 'string' || clientMessageId.length === 0) continue
+    if (reason !== NOT_SENT_START_FAILED && reason !== NOT_SENT_REFUSED) continue
+    out.set(clientMessageId, reason)
+  }
+  return out
+}
+
 /**
  * #9734 — reconcile the queue against an `outgoing_queue_snapshot` (wire shape
  * `{ sessionId, queuedClientMessageIds, queueLength, recentlyDequeued }`), which the server sends once the history replay
@@ -818,6 +832,10 @@ export function handleOutgoingQueueSnapshot(
   const cancelledIds = parseSnapshotIds(msg.cancelledClientMessageIds, SNAPSHOT_NOT_SENT_IDS_MAX) ?? []
   for (const id of cancelledIds) if (!reasons.has(id)) reasons.set(id, 'cancelled')
   const droppedIds = parseSnapshotIds(msg.droppedClientMessageIds, SNAPSHOT_NOT_SENT_IDS_MAX) ?? []
+  // #9981 — the per-id reason an up-to-date daemon names. An older daemon sends none: those ids
+  // keep today's reason-less behaviour.
+  const droppedReasons = parseDroppedNotSent(msg.droppedNotSent)
+  for (const id of droppedReasons.keys()) if (!droppedIds.includes(id)) droppedIds.push(id)
   for (const id of droppedIds) if (!reasons.has(id)) reasons.set(id, 'cancelled')
   const droppedSet = new Set(droppedIds)
   // A `cancelled` departure is the person's own cancel unless the history says the daemon dropped it.
@@ -849,9 +867,11 @@ export function handleOutgoingQueueSnapshot(
             for (const id of removeIds) marked = removeFollowUpBubble(marked, id)
             for (const id of droppedIds) {
               const before = marked
-              marked = markFollowUpNotSent(marked, id, NOT_SENT_START_FAILED)
-              // Marked only because of this list: the list does not say refused or start_failed.
-              if (marked !== before) marked = marked.map((m) => (m.id === id && m.type === 'user_input' ? { ...m, notSentUnattributed: true } : m))
+              const known = droppedReasons.get(id)
+              marked = markFollowUpNotSent(marked, id, known ?? NOT_SENT_START_FAILED)
+              // Marked only because of the id list, which does not say refused or start_failed
+              // (an older daemon): a named reason is attributed, so start_failed gets its notice.
+              if (known === undefined && marked !== before) marked = marked.map((m) => (m.id === id && m.type === 'user_input' ? { ...m, notSentUnattributed: true } : m))
             }
             for (const id of notSentIds) marked = markFollowUpNotSent(marked, id)
             return settleReplayedDiscardNotices(marked) ?? marked

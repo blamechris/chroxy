@@ -239,6 +239,49 @@ describe('a follow-up cancelled by hand disappears everywhere; one the daemon dr
     expect(notices()).toHaveLength(0)
   })
 
+  it('a snapshot naming each dropped id\'s reason: refused is marked with no notice, start_failed is marked with one notice (#9981)', () => {
+    boot()
+    const r = queueFollowUp('refused while away', 1)
+    const f = queueFollowUp('never started while away', 2)
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 4 })
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 4 })
+    const snapshot = {
+      type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
+      droppedClientMessageIds: [r, f],
+      droppedNotSent: [{ clientMessageId: r, reason: 'refused' }, { clientMessageId: f, reason: 'start_failed' }],
+    }
+    send(snapshot)
+    vi.runAllTimers()
+    expect(bubbleOf(r)!.notSent).toBe('refused')
+    expect(bubbleOf(f)!.notSent).toBe('start_failed')
+    expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 the session could not send 1 queued message: \u201cnever started while away\u201d'])
+    // a repeated snapshot does not add a second notice
+    send(snapshot)
+    vi.runAllTimers()
+    expect(notices()).toHaveLength(1)
+  })
+
+  it('a snapshot naming each dropped id\'s reason: refused is marked with no notice, start_failed is marked with one notice (#9981)', () => {
+    boot()
+    const r = queueFollowUp('refused while away', 1)
+    const f = queueFollowUp('never started while away', 2)
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 4 })
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 4 })
+    const snapshot = {
+      type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
+      droppedClientMessageIds: [r, f],
+      droppedNotSent: [{ clientMessageId: r, reason: 'refused' }, { clientMessageId: f, reason: 'start_failed' }],
+    }
+    send(snapshot)
+    vi.runAllTimers()
+    expect(bubbleOf(r)!.notSent).toBe('refused')
+    expect(bubbleOf(f)!.notSent).toBe('start_failed')
+    expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 the session could not send 1 queued message: \u201cnever started while away\u201d'])
+    send(snapshot)
+    vi.runAllTimers()
+    expect(notices()).toHaveLength(1)
+  })
+
   it('a Stop and a start failure in one rebuild: a notice for each, saying its own reason (#9793)', () => {
     boot({ fresh: true })
     rebuild([

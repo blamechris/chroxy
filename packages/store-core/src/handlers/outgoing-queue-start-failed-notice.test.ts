@@ -130,4 +130,46 @@ describe('a rebuilt transcript and a reconnect snapshot give the same notice (#9
     const out = snap.reconcileMessages!([bubble('u'), bubble('a', 'text a', { notSent: 'start_failed' })])
     expect(out.filter(isDiscardNotice)).toHaveLength(1)
   })
+
+  // #9981 — an up-to-date daemon names each dropped id's reason in `droppedNotSent`.
+  const snapWith = (droppedNotSent: unknown) =>
+    handleOutgoingQueueSnapshot(
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], droppedClientMessageIds: ['a', 'r'], droppedNotSent },
+      's',
+    )!
+
+  it('a snapshot-only refused follow-up is marked refused with no notice; a start_failed one is marked and noticed once (#9981)', () => {
+    const snap = snapWith([{ clientMessageId: 'a', reason: 'start_failed' }, { clientMessageId: 'r', reason: 'refused' }])
+    const out = snap.reconcileMessages!([bubble('u'), bubble('a'), bubble('r')])
+    expect(out.find((m) => m.id === 'a')!.notSent).toBe('start_failed')
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(out.find((m) => m.id === 'r')!.notSentUnattributed).toBeUndefined()
+    const notices = out.filter(isDiscardNotice)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.content).toBe('Not sent — the session could not send 1 queued message: “text a”')
+    expect(notices[0]!.discardedFollowUps!.map((i) => i.id)).toEqual(['a'])
+    // a second reconcile (a later snapshot) does not repeat the notice
+    expect(snap.reconcileMessages!(out).filter(isDiscardNotice)).toHaveLength(1)
+    expect(settleReplayedDiscardNotices(out)).toBeNull()
+  })
+
+  it('a droppedNotSent entry alone (no id list) still marks, and malformed or unknown entries are ignored (#9981)', () => {
+    const snap = handleOutgoingQueueSnapshot(
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
+        droppedNotSent: [{ clientMessageId: 'r', reason: 'refused' }, { clientMessageId: 'a', reason: 'weird' }, null, { reason: 'refused' }] },
+      's',
+    )!
+    const out = snap.reconcileMessages!([bubble('u'), bubble('a'), bubble('r')])
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(out.find((m) => m.id === 'a')!.notSent).toBeUndefined()
+    expect(out.filter(isDiscardNotice)).toHaveLength(0)
+  })
+
+  it('an id the list names but droppedNotSent omits keeps the reason-less fallback (#9981)', () => {
+    const snap = snapWith([{ clientMessageId: 'r', reason: 'refused' }])
+    const out = snap.reconcileMessages!([bubble('u'), bubble('a'), bubble('r')])
+    expect(out.find((m) => m.id === 'a')!.notSentUnattributed).toBe(true)
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(out.filter(isDiscardNotice)).toHaveLength(0)
+  })
 })
