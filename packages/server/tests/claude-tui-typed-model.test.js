@@ -217,4 +217,10 @@ describe('claude-tui: a typed /model is never written to the TUI (#9958)', () =>
     const rejected = sent.find((m) => m.type === 'input_ack' && m.status === 'rejected')
     assert.equal(rejected?.reason, 'model_command_refused', JSON.stringify(sent.map((m) => [m.type, m.status])))
   })
+  it('a tab is never typed into the TUI, where it completes "/mode" to "/model" (real writer)', async () => {
+    realWriter()
+    await session.sendMessage('/mode\t claude-opus-5-6')
+    assert.equal(written().includes('\t'), false, 'no Tab keystroke reached the PTY')
+    assert.ok(written().includes('/mode  claude-opus-5-6'), JSON.stringify(written()))
+  })
 })

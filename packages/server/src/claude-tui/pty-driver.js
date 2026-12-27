@@ -427,12 +427,16 @@ export function bracketedPasteBody(text) {
   return body.replace(/\n+$/, '')
 }
 
-/** A single-line prompt with control bytes and escape sequences removed (#4805). */
+/**
+ * A single-line prompt with control bytes and escape sequences removed (#4805).
+ * A tab becomes a space: typed into the TUI it is the completion key, and
+ * `/mode` + Tab would complete to `/model` after any check of the text (#9958).
+ */
 export function stripSingleLineControls(text, collected) {
   return text.replace(SINGLE_LINE_CONTROLS_RE, (match) => {
     collected?.push(match)
     return ''
-  })
+  }).replace(/\t/g, ' ')
 }
 
 /**
