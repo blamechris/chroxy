@@ -920,17 +920,32 @@ export class SessionMessageHistory extends EventEmitter {
   markRestoredFollowUpNotSent(sessionId, messageId, text, reason) {
     if (typeof messageId !== 'string' || messageId.length === 0) return false
     if (!NOT_SENT_REASONS.includes(reason)) return false
-    const history = this._messageHistory.get(sessionId)
-    const held = Array.isArray(history)
-      ? history.findLast((e) => e && e.type === 'message' && e.messageType === 'user_input' && e.messageId === messageId)
-      : undefined
-    if (held) {
-      if (held.notSentReason) return false
-      held.notSentReason = reason
-      return true
-    }
+    const outcome = SessionMessageHistory.markHeldFollowUp(this._messageHistory.get(sessionId), messageId, reason)
+    if (outcome === 'marked') return true
+    if (outcome === 'already') return false
     this.recordUserInput(sessionId, typeof text === 'string' ? text : '', undefined, messageId)
     return this.markUserInputNotSent(sessionId, messageId, reason)
+  }
+
+  /**
+   * #9802: the one rule for marking a pending follow-up in a list of history entries, shared
+   * by the live restore (the ring buffer) and by a saved payload that is archived without
+   * being restored (a stale session). Marks, in place, the newest user message with the id
+   * unless it already carries a mark.
+   *
+   * @param {Array|undefined} entries
+   * @param {string} messageId
+   * @param {string} reason
+   * @returns {'marked'|'already'|'missing'}
+   */
+  static markHeldFollowUp(entries, messageId, reason) {
+    const held = Array.isArray(entries)
+      ? entries.findLast((e) => e && e.type === 'message' && e.messageType === 'user_input' && e.messageId === messageId)
+      : undefined
+    if (!held) return 'missing'
+    if (held.notSentReason) return 'already'
+    held.notSentReason = reason
+    return 'marked'
   }
 
   /**

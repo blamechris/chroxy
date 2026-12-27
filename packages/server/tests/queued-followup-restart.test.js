@@ -7,6 +7,7 @@ import { SessionManager } from '../src/session-manager.js'
 import { BaseSession } from '../src/base-session.js'
 import { registerProvider } from '../src/providers.js'
 import { sendOutgoingQueueSnapshot } from '../src/ws-history.js'
+import { buildContinuationSeed } from '../src/archive-continuation.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
 
 /**
@@ -17,6 +18,9 @@ import { declareUnknownCustomization } from './helpers/provider-customization.js
  * is NOT persisted or replayed.
  */
 
+/** Every prompt handed to a provider's `sendMessage`, to prove a restore dispatches none. */
+const dispatched = []
+
 class FakeQueueSession extends BaseSession {
   static get capabilities() { return {} }
   constructor(opts = {}) { super({ cwd: '/tmp', ...opts }) }
@@ -26,6 +30,7 @@ class FakeQueueSession extends BaseSession {
   setModel() {}
   setPermissionMode() {}
   sendMessage(prompt, attachments, sendOptions = {}) {
+    dispatched.push(prompt)
     if (this._isBusy) {
       this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       return
@@ -126,8 +131,13 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
   })
 
   it('does not replay the queue: nothing is sent or queued after the restore', () => {
-    const after = restart(busyWithB())
+    const ctx = busyWithB()
+    ctx.mgr._flushPersist()
+    dispatched.length = 0
+    const after = restore(ctx)
     assert.equal(after.session.outgoingQueueLength, 0)
+    assert.deepEqual(dispatched, [], 'the restore handed nothing to a provider')
+    assert.equal(after.session.turnActive, false)
   })
 
   it('reports it once: a second reconnect and a second restore add nothing', () => {
@@ -214,5 +224,40 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const after = restore(ctx)
       assert.equal(userEntry(after, 'm-A').notSentReason, undefined, `kept sent for ${JSON.stringify(garbled)}`)
     }
+  })
+
+  describe('a session archived without being restored (stale past the inactivity TTL)', () => {
+    /** The state file a daemon left behind, then a boot a day later. */
+    async function bootStale({ trimEntry = false } = {}) {
+      const ctx = busyWithB()
+      ctx.mgr._flushPersist()
+      const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+      const s0 = file.sessions[0]
+      assert.deepEqual(s0.pendingFollowUps, [{ id: 'm-B', text: 'B' }])
+      if (trimEntry) s0.history = s0.history.filter((e) => e.messageId !== 'm-B')
+      s0.lastActivityAt = Date.now() - 25 * 60 * 60 * 1000
+      writeFileSync(ctx.stateFilePath, JSON.stringify(file))
+      const mgr = start(ctx.stateFilePath)
+      mgr.restoreState()
+      assert.equal(mgr.listSessions().length, 0, 'control: stale, not restored')
+      const [row] = mgr.listArchivedSessions().sessions
+      assert.ok(row, 'archived')
+      return (await mgr.getArchivedSessionHistory(row.archiveId)).entries
+    }
+    const bubble = (entries, id) => entries.find((e) => e.messageType === 'user_input' && e.messageId === id)
+
+    it('the archive marks the follow-up not sent, and a continuation seed leaves its text out', async () => {
+      const entries = await bootStale()
+      assert.ok(bubble(entries, 'm-B').notSentReason, 'marked in the archive')
+      assert.equal(bubble(entries, 'm-A').notSentReason, undefined)
+      assert.equal(JSON.stringify(buildContinuationSeed(entries)).includes('"B"'), false)
+      assert.equal(JSON.stringify(buildContinuationSeed(entries)).includes('A'), true, 'control: sent text is seeded')
+    })
+
+    it('a trimmed entry is re-added from the persisted text and marked', async () => {
+      const entries = await bootStale({ trimEntry: true })
+      assert.equal(bubble(entries, 'm-B').content, 'B')
+      assert.ok(bubble(entries, 'm-B').notSentReason)
+    })
   })
 })

@@ -146,6 +146,29 @@ function boundedPendingFollowUps(raw) {
 }
 
 /**
+ * #9802: a saved payload that is archived without being restored (a stale session, a
+ * discarded or expired failed restore) never reaches the live restore that reports its
+ * pending follow-ups, and its history would read them as sent (and a continuation would
+ * hand their text to the provider). Returns the payload with each marked not sent
+ * (re-adding one trimmed from the history) and the field removed. Pure: `saved` is not
+ * changed, so a failed archive keeps the original for the retry. Returns `saved` itself
+ * when it holds none.
+ * @param {object} saved
+ * @returns {object}
+ */
+function withPendingFollowUpsMarked(saved) {
+  const pending = boundedPendingFollowUps(saved?.pendingFollowUps)
+  if (pending.length === 0) return saved
+  const history = Array.isArray(saved.history) ? saved.history.map((e) => (e && typeof e === 'object' ? { ...e } : e)) : []
+  for (const { id, text } of pending) {
+    if (SessionMessageHistory.markHeldFollowUp(history, id, 'start_failed') !== 'missing') continue
+    history.push({ type: 'message', messageType: 'user_input', content: text, timestamp: Date.now(), messageId: id, notSentReason: 'start_failed' })
+  }
+  const { pendingFollowUps: _consumed, ...rest } = saved
+  return { ...rest, history }
+}
+
+/**
  * Session events `_wireSessionEvents` forwards to clients as transient frames
  * (not recorded, not replayed), beside each provider's own `customEvents`.
  * Exported so the #8743 provider-activity classification can be checked against
@@ -5684,7 +5707,7 @@ export class SessionManager extends EventEmitter {
       log.warn(`Could not retain the saved conversation permission mode (${err?.code || 'error'})`)
     }
     try {
-      const status = this._sessionArchive.archiveOutcome(saved, reason)?.status
+      const status = this._sessionArchive.archiveOutcome(withPendingFollowUpsMarked(saved), reason)?.status
       return status === 'archived' || status === 'duplicate' || status === 'skipped' ? status : 'failed'
     } catch (err) {
       log.warn(`Session archive failed (${reason}): ${getErrorMessage(err, 'unknown error')}`)
