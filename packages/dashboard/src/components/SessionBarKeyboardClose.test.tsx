@@ -266,9 +266,27 @@ describe('SessionBar focus after a close, through the real dialog (#9774)', () =
     fireEvent.keyDown(tabB, { key: 'Delete' })
     cancel()
     expect(document.activeElement).toBe(tabB)
-    fireEvent.keyDown(tabB, { key: 'Home' })
+    // A non-navigation key clears the pending close without moving focus.
+    fireEvent.keyDown(tabB, { key: 'Shift' })
+    expect(document.activeElement).toBe(tabB)
     remove('b')
     expect(document.activeElement).toBe(document.body)
+  })
+
+  it.each([
+    ['Home', 'a'],
+    ['End', 'c'],
+  ])('cancel, then %s, then removal keeps focus on tab %s', (key, destination) => {
+    const { remove } = renderHarness()
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    cancel()
+    fireEvent.keyDown(tabB, { key })
+    const target = screen.getByTestId(`session-tab-${destination}`)
+    expect(target).toHaveFocus()
+    remove('b')
+    expect(target).toHaveFocus()
   })
 
   it('cancel, then a pointer press in the tab bar, then a removal: focus is not moved', () => {
