@@ -17,7 +17,7 @@ import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { FolderBrowser } from './FolderBrowser';
 import { COLORS } from '../constants/colors';
 import { getProviderLabel } from '../constants/providers';
-import { buildProviderLimitationNote, connectionBillingText, deriveWorktreeSwitch, resolveConnectionChoice } from '@chroxy/store-core';
+import { buildProviderLimitationNote, connectionBillingText, deriveBlockedConnectionNotes, deriveCreateBlockedByConnectionReason, deriveUnreadyProviderNotes, deriveWorktreeSwitch, resolveConnectionChoice } from '@chroxy/store-core';
 import {
   DEFAULT_PROVIDER,
   CODEX_PROVIDER,
@@ -191,6 +191,16 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   const selectedProviderDetail = connectionBillingText(selectedConnection)
     ?? providerChips.find((p) => p.id === provider)?.detail ?? '';
   const selectedConnectionUnavailable = (connectionId !== '' && !selectedConnection) || selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported';
+  // #9689: why a chip or Create is disabled, as text. The wording is store-core's, shared with the
+  // dashboard. The selected connection's own message is the Create reason, so the notes skip it.
+  const providerById = new Map(availableProviders.map((p) => [p.name, p]));
+  const unreadyProviderNotes = deriveUnreadyProviderNotes(
+    providerChips.map((p) => ({ id: p.id, label: p.label, ready: p.ready, auth: providerById.get(p.id)?.auth })),
+  );
+  const unreadyProviderNoteById = new Map(unreadyProviderNotes.map((n) => [n.id, n.text]));
+  const blockedConnectionNotes = deriveBlockedConnectionNotes(selectedProviderConnections, connectionId);
+  const blockedConnectionNoteById = new Map(blockedConnectionNotes.map((n) => [n.id, n.text]));
+  const createDisabledReason = deriveCreateBlockedByConnectionReason({ connectionId, selectedConnection });
 
   // #6312 / #6352 — mobile parity with the dashboard's session-creation limitation
   // note. When the selected provider reports a capability as `false` (notably
@@ -391,7 +401,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                   onPress={() => p.ready && setProvider(p.id)}
                   disabled={!p.ready}
                   accessibilityRole="button"
-                  accessibilityLabel={`Provider: ${p.label}${p.ready ? '' : ' (credentials missing)'}`}
+                  accessibilityLabel={`Provider: ${p.label}${p.ready ? '' : ` (${unreadyProviderNoteById.get(p.id) ?? 'not ready'})`}`}
                   accessibilityState={{ selected: provider === p.id, disabled: !p.ready }}
                 >
                   <Text style={[
@@ -402,6 +412,11 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                     {p.label}
                   </Text>
                 </TouchableOpacity>
+              ))}
+              {unreadyProviderNotes.map((note) => (
+                <Text key={note.id} style={styles.disabledReasonNote} testID={`provider-unready-note-${note.id}`}>
+                  {note.text}
+                </Text>
               ))}
               {availableProviders.length === 0 && providersLoading && (
                 <Text style={styles.providerHint}>Loading providers…</Text>
@@ -448,6 +463,8 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                         disabled={unavailable}
                         onPress={() => setConnectionId(connection.id)}
                         accessibilityRole="button"
+                        accessibilityLabel={connection.label}
+                        accessibilityHint={unavailable ? (blockedConnectionNoteById.get(connection.id) ?? createDisabledReason ?? undefined) : undefined}
                         accessibilityState={{ selected: connectionId === connection.id, disabled: unavailable }}
                       >
                         <Text style={[
@@ -460,6 +477,11 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                     );
                   })}
                 </View>
+                {blockedConnectionNotes.map((note) => (
+                  <Text key={note.id} style={styles.disabledReasonNote} testID={`connection-blocked-note-${note.id}`}>
+                    {note.text}
+                  </Text>
+                ))}
                 {selectedConnectionTerms.length > 0 ? (
                   <Text style={styles.providerBillingHint} testID="agent-connection-route">
                     {selectedConnectionTerms.join(' · ')}
@@ -530,6 +552,12 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
               </Text>
             ) : null}
 
+            {createDisabledReason ? (
+              <Text style={styles.disabledReasonNote} testID="create-disabled-reason">
+                {createDisabledReason}
+              </Text>
+            ) : null}
+
             <View style={styles.buttons}>
               <TouchableOpacity style={styles.cancelButton} onPress={handleCancel}>
                 <Text style={styles.cancelButtonText}>Cancel</Text>
@@ -540,6 +568,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                 disabled={selectedConnectionUnavailable}
                 accessibilityRole="button"
                 accessibilityLabel="Create session"
+                accessibilityHint={createDisabledReason ?? undefined}
                 accessibilityState={{ disabled: selectedConnectionUnavailable }}
               >
                 <Text style={styles.createButtonText}>Create</Text>
@@ -722,6 +751,13 @@ const styles = StyleSheet.create({
     color: COLORS.textDisabled,
     fontSize: 12,
     paddingVertical: 8,
+  },
+  // #9689 — the visible reason a chip or Create is disabled.
+  disabledReasonNote: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    marginBottom: 8,
+    flexBasis: '100%',
   },
   providerBillingHint: {
     color: COLORS.textMuted,

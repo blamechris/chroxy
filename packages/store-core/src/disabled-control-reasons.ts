@@ -375,6 +375,94 @@ export function deriveStopDisabledReason(phase: ConnectionPhase): string | null 
 }
 
 // ---------------------------------------------------------------------------
+// Check-in chip: why its button is disabled (#9689).
+// ---------------------------------------------------------------------------
+
+/**
+ * One sentence per phase for the "agent has gone quiet" check-in button. A
+ * check-in is a message sent on the person's behalf, so it is never held for a
+ * reconnect; while the app is not connected the button is disabled and this is
+ * why.
+ */
+export const CHECK_IN_DISABLED_REASONS: Readonly<Record<ComposerDisabledPhase, string>> = {
+  disconnected: 'Check-in unavailable: disconnected from the server.',
+  connecting: 'Check-in unavailable: still connecting.',
+  reconnecting: 'Check-in unavailable: reconnecting.',
+  server_restarting: 'Check-in unavailable: the server is restarting.',
+  server_down: 'Check-in unavailable: the server appears to be down.',
+}
+
+/** The reason the check-in button is disabled in `phase`, or null when connected (or the phase is unknown). */
+export function deriveCheckInDisabledReason(phase: ConnectionPhase): string | null {
+  return isComposerDisabledPhase(phase) ? CHECK_IN_DISABLED_REASONS[phase] : null
+}
+
+// ---------------------------------------------------------------------------
+// New Session: a provider that is not ready, and a Create that is blocked (#9689).
+// ---------------------------------------------------------------------------
+
+/** What an unready provider's note says when the server sent no hint or detail. */
+export const PROVIDER_CREDENTIALS_MISSING_TEXT = 'credentials missing'
+
+export interface UnreadyProviderInput {
+  id: string
+  label: string
+  ready: boolean
+  auth?: { hint?: string | null; detail?: string | null } | null
+}
+
+export interface UnreadyProviderNote {
+  id: string
+  text: string
+}
+
+/**
+ * One note per provider that cannot be chosen: its label plus the daemon's
+ * how-to-enable hint (else its detail, else "credentials missing", the
+ * dashboard's own fallback). For a client whose provider chip is disabled and
+ * so cannot show a tooltip.
+ */
+export function deriveUnreadyProviderNotes(
+  providers: ReadonlyArray<UnreadyProviderInput> | undefined | null,
+): UnreadyProviderNote[] {
+  const notes: UnreadyProviderNote[] = []
+  for (const provider of providers ?? []) {
+    if (provider.ready) continue
+    const why = truncateReason(
+      provider.auth?.hint?.trim() || provider.auth?.detail?.trim() || PROVIDER_CREDENTIALS_MISSING_TEXT,
+      CONNECTION_NOTE_MESSAGE_MAX,
+    )
+    notes.push({ id: provider.id, text: `${truncateReason(provider.label, CONNECTION_NOTE_LABEL_MAX)}: ${why}` })
+  }
+  return notes
+}
+
+/** The chosen connection is no longer in the provider's list (the list came back without it). */
+export const CONNECTION_MISSING_REASON = 'The selected connection is no longer available. Choose another.'
+
+export interface CreateBlockedConnectionInput {
+  /** The id the form holds ('' when none). */
+  connectionId: string
+  /** That connection's entry in the provider's list, when it is still there. */
+  selectedConnection: { readiness: { state: string; message?: string | null } } | null | undefined
+}
+
+/**
+ * Why Create is disabled for the selected connection: the daemon's readiness
+ * message when it is blocked or unsupported, or that it is no longer offered.
+ * Null when Create is not held by the connection.
+ */
+export function deriveCreateBlockedByConnectionReason(input: CreateBlockedConnectionInput): string | null {
+  const { connectionId, selectedConnection } = input
+  if (connectionId !== '' && !selectedConnection) return CONNECTION_MISSING_REASON
+  const state = selectedConnection?.readiness.state
+  if (state === 'blocked' || state === 'unsupported') {
+    return connectionReadinessText(state, selectedConnection?.readiness.message)
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
 // Chat composer: why "Restore draft" is disabled.
 // ---------------------------------------------------------------------------
 
