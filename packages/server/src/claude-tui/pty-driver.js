@@ -409,6 +409,45 @@ export function writeHookSettings(sinkDir, { permissionsEnabled, nativeRouteNonc
 }
 
 // --- PTY writer methods (mixed onto ClaudeTuiSession.prototype) ---
+// #9958: the text the PTY writer puts on the wire, as pure functions so a guard
+// can check exactly what the TUI will receive (a carriage return or escape
+// removed here can turn `/model\r opus` into the command `/model opus`).
+// `_writePtyTextThrottled` uses these same functions; do not copy them.
+const SINGLE_LINE_CONTROLS_RE =
+  /\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\]PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b.?|[\x00-\x08\x0b-\x1f\x7f]/g
+
+/**
+ * The body of a multi-line prompt as delivered inside the bracketed paste.
+ * Paste-end markers are removed until none is left: one pass can join the
+ * text around a removed marker into a new one (`\x1b[20` + marker + `1~`).
+ */
+export function bracketedPasteBody(text) {
+  let body = text.replace(/\r\n/g, '\n')
+  while (body.includes('\x1b[201~')) body = body.replace(/\x1b\[201~/g, '')
+  return body.replace(/\n+$/, '')
+}
+
+/**
+ * A single-line prompt with control bytes and escape sequences removed (#4805).
+ * A tab becomes a space: typed into the TUI it is the completion key, and
+ * `/mode` + Tab would complete to `/model` after any check of the text (#9958).
+ */
+export function stripSingleLineControls(text, collected) {
+  return text.replace(SINGLE_LINE_CONTROLS_RE, (match) => {
+    collected?.push(match)
+    return ''
+  }).replace(/\t/g, ' ')
+}
+
+/**
+ * The prompt text `_writePtyTextThrottled` writes for `text` (without the
+ * paste markers and submit key): the paste body for multi-line text, the
+ * stripped line otherwise. Empty when nothing would be written.
+ */
+export function ptyWireText(text) {
+  return /\r?\n/.test(text) ? bracketedPasteBody(text) : stripSingleLineControls(text)
+}
+
 export class PtyDriverMixin {
   /**
    * Write a string to the PTY one character at a time with
@@ -496,10 +535,7 @@ export class PtyDriverMixin {
       // to become "" (empty body → abort), not "\n" (a degenerate
       // one-newline paste). Doing trailing-strip first would keep the
       // newline that the marker was masking.
-      const body = text
-        .replace(/\r\n/g, '\n')
-        .replace(/\x1b\[201~/g, '')
-        .replace(/\n+$/, '')
+      const body = bracketedPasteBody(text)
       if (this._activeTurn?.aborted || this._ptyExited) {
         onAbort?.()
         return finish('paste-abort', false)
@@ -556,13 +592,7 @@ export class PtyDriverMixin {
     //   - RIS \x1b c full-terminal-reset clears the scrollback
     //   - APC payloads (iTerm2 proprietary commands)
     const stripped = []
-    text = text.replace(
-      /\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\]PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b.?|[\x00-\x08\x0b-\x1f\x7f]/g,
-      (match) => {
-        stripped.push(match)
-        return ''
-      },
-    )
+    text = stripSingleLineControls(text, stripped)
     if (stripped.length > 0) {
       // Bounded hex preview (first 32 stripped bytes total) gives an
       // incident-response footprint without blowing the log on a

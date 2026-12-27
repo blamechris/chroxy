@@ -4894,8 +4894,9 @@ describe('ClaudeTuiSession', () => {
     })
 
     it('_writePtyTextThrottled: passes normal printable text through untouched (#4805)', async () => {
-      // Regression guard for the strip — printable ASCII, tabs, and
-      // multi-byte BMP/non-BMP characters must survive byte-for-byte.
+      // Regression guard for the strip — printable ASCII and multi-byte
+      // BMP/non-BMP characters must survive byte-for-byte. A tab is sent as
+      // a space: typed into the TUI it is the completion key (#9958).
       // (Newlines are handled by the multi-line branch, not this one.)
       session = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
       session._activeTurn = { messageId: 'm-clean', startedAt: Date.now(), aborted: false, synthSeq: 0 }
@@ -4907,8 +4908,8 @@ describe('ClaudeTuiSession', () => {
 
       assert.equal(completed, true)
       const charWrites = writes.slice(1, writes.indexOf('\r'))
-      assert.equal(charWrites.join(''), clean,
-        'printable + tab + multi-byte text is preserved byte-for-byte')
+      assert.equal(charWrites.join(''), clean.replace('\t', ' '),
+        'printable + multi-byte text is preserved byte-for-byte; the tab is a space')
     })
 
     // #4805 Wave 2: the original strip regex left three classes of bytes

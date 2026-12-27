@@ -155,8 +155,8 @@ describe('#9912 which providers handle /model natively', () => {
     assert.equal(handlesNativeModelCommand(CliSession), true)
   })
 
-  it('not the TUI (a live REPL keeps its own /model) and not BYOK (no Claude Code)', () => {
-    assert.equal(handlesNativeModelCommand(ClaudeTuiSession), false)
+  it('the TUI too (#9958: its own /model would switch behind chroxy), but not BYOK (no Claude Code)', () => {
+    assert.equal(handlesNativeModelCommand(ClaudeTuiSession), true)
     assert.equal(handlesNativeModelCommand(ClaudeByokSession), false)
     assert.equal(handlesNativeModelCommand(null), false)
   })

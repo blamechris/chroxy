@@ -4,6 +4,7 @@
  * Handles: set_model, set_permission_mode, permission_response,
  *          query_permission_audit, list_providers, set_permission_rules
  */
+import { modelSwitchUnsupportedMessage } from '../model-command.js'
 import { isSafeRegexSource } from '../utils/safe-regex.js'
 import { getErrorMessage } from '../utils/error-message.js'
 import { authorizedFor } from '../connection-authority.js'
@@ -156,7 +157,7 @@ export function resolveModelChangeRequest({ entry, model, config, clientId, sess
       return {
         ok: false,
         code: 'CAPABILITY_NOT_SUPPORTED',
-        message: `The active provider '${entry.provider}' does not support model switching.`,
+        message: modelSwitchUnsupportedMessage(entry.provider),
       }
     }
   }

@@ -10,7 +10,7 @@ import { EventEmitter } from 'events'
 import { stillAuthorized } from './connection-authority.js'
 import { randomBytes } from 'crypto'
 import { resolveModelId } from './models.js'
-import { modelCommandMismatch } from './model-command.js'
+import { modelCommandMismatch, modelSwitchUnsupportedMessage } from './model-command.js'
 import {
   formatSkillsForPrompt,
   SKILLS_PROMPT_HEADER,
@@ -1248,7 +1248,7 @@ export class BaseSession extends EventEmitter {
    * nothing; a `/model <id>` that still reaches `sendMessage` (another route) or
    * CliSession's question answer and is not exactly the session's model id is
    * refused here, before any queueing or dispatch. Returns true when it refused
-   * (the caller returns). claude-tui is not flagged and is not covered.
+   * (the caller returns).
    *
    * A queued item is checked again when it leaves a queue (`dequeueNextOutgoing`,
    * CliSession's startup-queue drains): the session's model can change while it
@@ -1276,6 +1276,10 @@ export class BaseSession extends EventEmitter {
       refusal = modelCommandMismatch(finalText, this.model)
     }
     if (!refusal) return false
+    // #9958: a provider that cannot switch models says so, not "use the model list".
+    if (this.constructor.capabilities?.modelSwitch === false && this.constructor.modelCommandProviderId) {
+      refusal = modelSwitchUnsupportedMessage(this.constructor.modelCommandProviderId)
+    }
     ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
     this.emit('error', { code: 'model_command_refused', message: refusal, recoverable: true })
     // A queued item's admission was already reported (`queued`); the first report is final.
