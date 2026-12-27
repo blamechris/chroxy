@@ -197,24 +197,14 @@ describe('BYOK instruction discovery', () => {
     assert.equal(normalizeWindowsFinalPath('\\\\?\\unc\\Server\\Share\\AGENTS.md'), '\\\\Server\\Share\\AGENTS.md')
 
     const windowsPath = 'C:\\Repo\\AGENTS.md'
-    const windowsStat = { dev: 1n, ino: 7n, isFile: () => true, isSymbolicLink: () => false }
     assert.equal(await resolveOpenedFilePath(7, {
       platform: 'win32',
-      instructionRoot: 'C:\\Repo',
-      expectedPath: windowsPath,
-      fstatFile: async () => windowsStat,
-      lstatFile: async path => path === 'C:\\Repo'
-        ? { ...windowsStat, ino: 2n, isDirectory: () => true }
-        : windowsStat,
-      realpathFile: async () => windowsPath,
-      runProbe: () => assert.fail('Windows must not invoke a helper'),
-      spawnProcess: () => assert.fail('Windows must not spawn a helper'),
+      runProbe: async () => ({ stdout: `\\\\?\\${windowsPath}`, stderr: '' }),
     }), windowsPath)
     await assert.rejects(resolveOpenedFilePath(7, {
       platform: 'win32',
-      runProbe: () => assert.fail('Windows must not invoke a helper'),
-      spawnProcess: () => assert.fail('Windows must not spawn a helper'),
-    }), /requires an instruction root and expected path/)
+      runProbe: async () => { throw new Error('Windows handle query unavailable') },
+    }), /Windows handle query unavailable/)
   })
 
   it('reads an ordinary source only after the host proves the opened descriptor path', async () => {
@@ -232,7 +222,7 @@ describe('BYOK instruction discovery', () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-policy-opened-win-')))
     let handle
     try {
-      const path = join(root, 'AGENTS.md')
+      const path = join(root, 'AGENTS-ü-漢.md')
       writeFileSync(path, 'WINDOWS OPENED FILE POSITIVE')
       const expectedPath = realpathSync.native(path)
       handle = await openNoFollow(path, fsConstants.O_RDONLY)

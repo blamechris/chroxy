@@ -1,211 +1,185 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { lstat, mkdir, mkdtemp, open, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveOpenedFilePath } from '../src/utils/opened-file-path.js'
 import { readRegularInstructionFile } from '../src/instruction-policy.js'
+import { _openNoFollowImpl } from '../src/ws-file-ops/open-nofollow.js'
 
 const root = 'C:\\Repo'
 const parent = `${root}\\nested`
 const expectedPath = `${parent}\\AGENTS.md`
-const fileIndex = 9007199254740993n
-
-function stat(ino = fileIndex, { directory = false, link = false, ...fields } = {}) {
-  return {
-    dev: 42n, ino,
-    isFile: () => !directory && !link,
-    isDirectory: () => directory && !link,
-    isSymbolicLink: () => link,
-    ...fields,
-  }
-}
 
 function fixture(overrides = {}) {
   const calls = []
-  const stats = new Map([
-    [root, stat(10n, { directory: true })],
-    [parent, stat(11n, { directory: true })],
-    [expectedPath, stat()],
-  ])
   return {
-    calls, stats,
+    calls,
     options: {
-      platform: 'win32', instructionRoot: root, expectedPath,
-      fstatFile: async (fd, options) => {
-        assert.equal(fd, 7)
-        assert.deepEqual(options, { bigint: true })
-        calls.push('fstat')
-        return stat()
-      },
-      lstatFile: async (path, options) => {
-        assert.deepEqual(options, { bigint: true })
-        calls.push(path)
-        assert.ok(stats.has(path), `unexpected component ${path}`)
-        return stats.get(path)
-      },
-      realpathFile: async path => path,
-      // An old helper returning the expected path must not mask a stat refusal.
-      runProbe: async () => {
-        calls.push('helper')
+      platform: 'win32',
+      runProbe: async (...args) => {
+        calls.push(args)
         return { stdout: expectedPath, stderr: '' }
       },
-      spawnProcess: () => assert.fail('Windows verification must not spawn a process'),
+      spawnProcess: () => assert.fail('the injected probe must be used'),
       ...overrides,
     },
   }
 }
 
+function readerFixture(options, onRead = () => {}) {
+  const state = { reads: 0, probes: 0, closed: false }
+  return {
+    state,
+    readOptions: {
+      instructionRoot: root,
+      platform: 'win32',
+      openFile: async () => ({
+        fd: 7,
+        stat: async () => ({ isFile: () => true, size: 4 }),
+        read: async buffer => {
+          if (++state.reads !== 1) return { bytesRead: 0 }
+          buffer.write('safe')
+          onRead()
+          return { bytesRead: 4 }
+        },
+        close: async () => { state.closed = true },
+      }),
+      resolveOpenedPath: (fd, context) => {
+        state.probes++
+        assert.deepEqual(context, { instructionRoot: root, expectedPath, platform: 'win32' })
+        return resolveOpenedFilePath(fd, { ...options, ...context })
+      },
+    },
+  }
+}
+
 describe('Windows opened-file identity', () => {
-  it('uses bigint descriptor identity and every component without a helper', async () => {
-    const { options, calls } = fixture()
+  it('queries the inherited descriptor without pathname or inode observations', async () => {
+    const { options, calls } = fixture({
+      fstatFile: () => assert.fail('must not use dev/ino identity'),
+      lstatFile: () => assert.fail('must not walk pathname components'),
+      realpathFile: () => assert.fail('must not resolve the expected pathname'),
+    })
     assert.equal(await resolveOpenedFilePath(7, options), expectedPath)
-    assert.equal(calls.includes('helper'), false)
-    assert.ok(calls.includes('fstat'))
-    for (const path of [root, parent, expectedPath]) {
-      assert.equal(calls.filter(call => call === path).length, 2, `${path} must be rechecked`)
-    }
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0][2].stdio, [7, 'pipe', 'pipe'])
   })
 
-  for (const fields of [{ ino: fileIndex + 1n }, { dev: 43n }]) {
-    it(`refuses a different ${Object.keys(fields)[0]} at the expected path`, async () => {
-      const { options, stats } = fixture()
-      stats.set(expectedPath, stat(fileIndex, fields))
-      await assert.rejects(resolveOpenedFilePath(7, options), /identity mismatch/)
+  for (const actualPath of ['C:\\Repo\\nested\\OTHER.md', 'D:\\Outside\\AGENTS.md']) {
+    it(`refuses a descriptor naming a different file: ${actualPath}`, async () => {
+      const { options } = fixture({ runProbe: async () => ({ stdout: actualPath }) })
+      const { state, readOptions } = readerFixture(options)
+      await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /opened outside its verified instruction path/)
+      assert.equal(state.reads, 0)
+      assert.equal(state.closed, true)
     })
   }
 
-  it('keeps the existing path-escape diagnostic when the descriptor names another file', async () => {
-    const { options, stats } = fixture()
-    stats.set(expectedPath, stat(fileIndex + 1n))
-    await assert.rejects(resolveOpenedFilePath(7, options), /opened outside its verified instruction path/)
+  it('accepts a hard link when the queried descriptor path is the expected in-root path', async () => {
+    const { options } = fixture()
+    const { state, readOptions } = readerFixture(options)
+    assert.equal(await readRegularInstructionFile(expectedPath, readOptions), 'safe')
+    assert.equal(state.probes, 2)
+    assert.equal(state.closed, true)
   })
 
-  it('accepts a hard link with the same descriptor and path identity', async () => {
-    const { options, stats } = fixture({ fstatFile: async () => stat(fileIndex, { nlink: 2n }) })
-    stats.set(expectedPath, stat(fileIndex, { nlink: 2n }))
-    assert.equal(await resolveOpenedFilePath(7, options), expectedPath)
-  })
+  for (const stdout of ['', undefined, null, 0, 'AGENTS.md', '..\\outside', 'C:relative']) {
+    it(`refuses an unavailable or unsupported descriptor path: ${JSON.stringify(stdout)}`, async () => {
+      const { options } = fixture({ runProbe: async () => ({ stdout }) })
+      const { state, readOptions } = readerFixture(options)
+      await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /opened-file identity.*(empty|non-absolute) path/)
+      assert.equal(state.reads, 0)
+      assert.equal(state.closed, true)
+    })
+  }
 
-  for (const side of ['descriptor', 'path', 'parent', 'root']) {
-    for (const ino of [0n, undefined, Number(fileIndex)]) {
-      it(`refuses unreliable ${side} identity (${String(ino)})`, async () => {
-        const { options, stats } = fixture()
-        const bad = stat(fileIndex, { ino, directory: side === 'parent' || side === 'root' })
-        if (side === 'descriptor') options.fstatFile = async () => bad
-        else stats.set(side === 'path' ? expectedPath : side === 'parent' ? parent : root, bad)
-        await assert.rejects(resolveOpenedFilePath(7, options), /unreliable.*identity/)
+  for (const side of ['descriptor', 'path']) {
+    it(`retains the shared no-follow refusal for file index 0 on the ${side}`, async () => {
+      const { options } = fixture()
+      const { state, readOptions } = readerFixture(options)
+      readOptions.openFile = () => _openNoFollowImpl(expectedPath, 0, undefined, {
+        platform: 'win32', hasONoFollow: false,
+        lstat: async () => ({ dev: 1n, ino: side === 'path' ? 0n : 1n, isSymbolicLink: () => false }),
+        fstat: async () => ({ dev: 1n, ino: side === 'descriptor' ? 0n : 1n }),
+        open: async () => ({ close: async () => { state.closed = true } }),
+        log: { warn() {} },
+      })
+      await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /no usable file index/)
+      assert.equal(state.reads, 0)
+      assert.equal(state.probes, 0)
+      assert.equal(state.closed, true)
+    })
+  }
+
+  for (const component of ['root', 'parent', 'leaf']) {
+    for (const type of ['symlink', 'junction']) {
+      it(`refuses a ${type} ${component} redirect reported by the descriptor query`, async () => {
+        const { options } = fixture({ runProbe: async () => ({ stdout: 'D:\\Outside\\AGENTS.md' }) })
+        const { state, readOptions } = readerFixture(options)
+        await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /opened outside its verified instruction path/)
+        assert.equal(state.reads, 0)
+        assert.equal(state.closed, true)
       })
     }
   }
 
-  it('refuses missing volume identity', async () => {
-    const { options } = fixture({ fstatFile: async () => stat(fileIndex, { dev: undefined }) })
-    await assert.rejects(resolveOpenedFilePath(7, options), /unreliable.*identity/)
+  it('refuses the off-root descriptor even when all pathname observations would see a restored parent', async () => {
+    const { options } = fixture({
+      runProbe: async () => ({ stdout: 'D:\\Outside\\AGENTS.md' }),
+      realpathFile: async () => expectedPath,
+      fstatFile: () => assert.fail('a matching legacy file index cannot prove containment'),
+      lstatFile: () => assert.fail('restored parent observations cannot prove containment'),
+    })
+    const { state, readOptions } = readerFixture(options)
+    await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /opened outside its verified instruction path/)
+    assert.equal(state.closed, true)
   })
 
-  for (const path of [root, parent, expectedPath]) {
-    it(`refuses a symlink or junction at ${path}`, async () => {
-      const { options, stats } = fixture()
-      stats.set(path, stat(11n, { link: true }))
-      await assert.rejects(resolveOpenedFilePath(7, options), /symlink or junction/)
+  for (const code of ['ENOTSUP', 'EACCES', 'ENOENT']) {
+    it(`fails closed with the helper error reason (${code})`, async () => {
+      const { options } = fixture({ runProbe: async () => { throw new Error(`${code}: fixture query unavailable`) } })
+      const { state, readOptions } = readerFixture(options)
+      await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), new RegExp(`${code}: fixture query unavailable`))
+      assert.equal(state.reads, 0)
+      assert.equal(state.closed, true)
     })
   }
 
-  it('refuses a parent changed while checking the path', async () => {
-    const { options, stats } = fixture()
-    const lstat = options.lstatFile
-    options.lstatFile = async (...args) => {
-      const result = await lstat(...args)
-      if (args[0] === expectedPath) stats.set(parent, stat(12n, { directory: true }))
-      return result
-    }
-    await assert.rejects(resolveOpenedFilePath(7, options), /component changed/)
-  })
-
-  it('refuses a non-symlink reparse escape reported by native realpath', async () => {
-    const { options } = fixture({ realpathFile: async () => 'D:\\Outside\\AGENTS.md' })
-    await assert.rejects(resolveOpenedFilePath(7, options), /resolved outside|reparse/)
-  })
-
-  for (const operation of ['fstatFile', 'lstatFile', 'realpathFile']) {
-    it(`fails closed with the ${operation} error reason`, async () => {
-      const { options } = fixture({
-        [operation]: async () => { throw Object.assign(new Error('fixture stat unavailable'), { code: 'ENOTSUP' }) },
-      })
-      await assert.rejects(resolveOpenedFilePath(7, options), /ENOTSUP.*fixture stat unavailable/)
-    })
-  }
-
-  for (const context of [{ instructionRoot: undefined }, { expectedPath: undefined }, { expectedPath: 'D:\\Other\\AGENTS.md' }]) {
-    it(`refuses invalid verification context ${JSON.stringify(context)}`, async () => {
-      const { options } = fixture(context)
-      await assert.rejects(resolveOpenedFilePath(7, options), /root|expected path/)
+  for (const fd of [-1, 0.5, NaN]) {
+    it(`refuses an invalid descriptor ${fd} before querying it`, async () => {
+      const { options, calls } = fixture()
+      await assert.rejects(resolveOpenedFilePath(fd, options), /descriptor must be a non-negative safe integer/)
+      assert.equal(calls.length, 0)
     })
   }
 
   it('passes verification context through the reader and rechecks after reading', async () => {
-    const { options, stats } = fixture()
-    let reads = 0
-    let closed = false
-    await assert.rejects(readRegularInstructionFile(expectedPath, {
-      instructionRoot: root,
-      platform: 'win32',
-      openFile: async () => ({
-        fd: 7,
-        stat: async () => ({ isFile: () => true, size: 4 }),
-        read: async buffer => {
-          if (++reads !== 1) return { bytesRead: 0 }
-          buffer.write('safe')
-          stats.set(expectedPath, stat(fileIndex + 1n))
-          return { bytesRead: 4 }
-        },
-        close: async () => { closed = true },
-      }),
-      resolveOpenedPath: (fd, context) => {
-        assert.deepEqual(context, { instructionRoot: root, expectedPath, platform: 'win32' })
-        return resolveOpenedFilePath(fd, { ...options, ...context })
-      },
-    }), /identity mismatch/)
-    assert.equal(reads, 2)
-    assert.equal(closed, true)
+    let finalPath = expectedPath
+    const { options } = fixture({ runProbe: async () => ({ stdout: finalPath }) })
+    const { state, readOptions } = readerFixture(options, () => { finalPath = 'D:\\Outside\\AGENTS.md' })
+    await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /opened outside its verified instruction path/)
+    assert.equal(state.reads, 2)
+    assert.equal(state.probes, 2)
+    assert.equal(state.closed, true)
   })
 
-  it('reads a matching Windows source through the reader without a helper', async () => {
+  it('reads a matching Windows source only after both descriptor queries succeed', async () => {
     const { options, calls } = fixture()
-    let reads = 0
-    let probes = 0
-    let closed = false
-    assert.equal(await readRegularInstructionFile(expectedPath, {
-      instructionRoot: root,
-      platform: 'win32',
-      openFile: async () => ({
-        fd: 7,
-        stat: async () => ({ isFile: () => true, size: 4 }),
-        read: async buffer => {
-          if (++reads !== 1) return { bytesRead: 0 }
-          buffer.write('safe')
-          return { bytesRead: 4 }
-        },
-        close: async () => { closed = true },
-      }),
-      resolveOpenedPath: (fd, context) => {
-        probes++
-        assert.deepEqual(context, { instructionRoot: root, expectedPath, platform: 'win32' })
-        return resolveOpenedFilePath(fd, { ...options, ...context })
-      },
-    }), 'safe')
-    assert.equal(probes, 2)
-    assert.equal(closed, true)
-    assert.equal(calls.includes('helper'), false)
+    const { state, readOptions } = readerFixture(options)
+    assert.equal(await readRegularInstructionFile(expectedPath, readOptions), 'safe')
+    assert.equal(state.probes, 2)
+    assert.equal(state.closed, true)
+    assert.equal(calls.length, 2)
+    for (const call of calls) assert.deepEqual(call[2].stdio, [7, 'pipe', 'pipe'])
   })
 
-  it('recognizes and refuses an actual Windows junction component', {
-    skip: process.platform !== 'win32' ? 'requires Windows junction and lstat semantics' : false,
+  it('recognizes and refuses an actual Windows junction component through the real descriptor probe', {
+    skip: process.platform !== 'win32' ? 'requires Windows junction and handle-query semantics' : false,
   }, async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), 'chroxy-opened-junction-')))
-    let handle
     try {
       const target = join(directory, 'target')
       const junction = join(directory, 'junction')
@@ -213,13 +187,10 @@ describe('Windows opened-file identity', () => {
       await writeFile(join(target, 'AGENTS.md'), 'safe')
       await symlink(target, junction, 'junction')
       assert.equal((await lstat(junction)).isSymbolicLink(), true)
-      handle = await open(join(target, 'AGENTS.md'), 'r')
-      await assert.rejects(resolveOpenedFilePath(handle.fd, {
+      await assert.rejects(readRegularInstructionFile(join(junction, 'AGENTS.md'), {
         instructionRoot: directory,
-        expectedPath: join(junction, 'AGENTS.md'),
-      }), /symlink or junction/)
+      }), /opened outside its verified instruction path/)
     } finally {
-      await handle?.close()
       await rm(directory, { recursive: true, force: true })
     }
   })
@@ -241,5 +212,164 @@ describe('bounded opened-file helper diagnostics', () => {
     child.stderr.emit('data', `helper diagnostic ${'x'.repeat(4000)}`)
     t.mock.timers.tick(5000)
     await rejection
+  })
+})
+
+
+describe('Windows descriptor helper', () => {
+  it('retains Unicode and exact entry points when applying the SetLastError import attribute', async () => {
+    const { options } = fixture({
+      runProbe: async (command, args) => {
+        const script = args.at(-1)
+        for (const field of ['SetLastError', 'CharSet', 'ExactSpelling']) {
+          assert.ok(script.includes(`$attribute.GetField('${field}')`), `missing DllImport ${field}`)
+        }
+        return { stdout: expectedPath }
+      },
+    })
+    assert.equal(await resolveOpenedFilePath(7, options), expectedPath)
+  })
+
+  it('emits P/Invoke in memory and passes only the descriptor and a restricted environment', async () => {
+    let probes = 0
+    const { options } = fixture({
+      systemRoot: 'C:\\Windows',
+      windowsEnv: { TEMP: 'C:\\Temp', TMP: 'C:\\Tmp', USERPROFILE: 'C:\\Users\\runner', PATH: 'C:\\untrusted', API_KEY: 'fixture' },
+      runProbe: async (command, args, opts, spawn, timeout) => {
+        probes++
+        assert.equal(command, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+        assert.deepEqual(args.slice(0, -1), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'])
+        const script = args.at(-1)
+        for (const text of ['DefineDynamicAssembly', 'DefineDynamicModule', 'DefinePInvokeMethod', 'CreateType', 'GetStdHandle', 'GetFinalPathNameByHandleW', 'Unicode', 'SetLastError', 'FullLanguage', 'Constrained Language Mode']) {
+          assert.ok(script.includes(text), `missing ${text}`)
+        }
+        assert.ok(!/Add-Type|csc(?:\.exe)?|TypeDefinition/i.test(script), 'must not compile C#')
+        assert.deepEqual(opts.stdio, [7, 'pipe', 'pipe'])
+        assert.equal(opts.windowsHide, true)
+        assert.deepEqual(opts.env, {
+          SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows',
+          TEMP: 'C:\\Temp', TMP: 'C:\\Tmp', USERPROFILE: 'C:\\Users\\runner',
+          PATH: 'C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+        })
+        assert.equal(spawn, options.spawnProcess)
+        assert.equal(timeout, 20000)
+        return { stdout: '\\\\?\\C:\\Repo\\nested\\AGENTS.md', stderr: '' }
+      },
+    })
+    assert.equal(await resolveOpenedFilePath(7, options), expectedPath)
+    assert.equal(probes, 1)
+  })
+
+  it('keeps the Windows helper alive beyond 5 seconds and includes truncated stderr at 20 seconds', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    let killed = false
+    child.kill = () => { killed = true; child.emit('close', null, 'SIGTERM') }
+    const { options } = fixture({ runProbe: undefined, spawnProcess: () => child })
+    const pending = resolveOpenedFilePath(7, options)
+    const rejection = assert.rejects(pending, err => {
+      assert.match(err.message, /timed out.*Windows diagnostic/s)
+      assert.ok(err.message.length < 2000)
+      return true
+    })
+    child.stderr.emit('data', `Windows diagnostic ${'x'.repeat(4000)}`)
+    t.mock.timers.tick(5000)
+    assert.equal(killed, false)
+    t.mock.timers.tick(15000)
+    await rejection
+    assert.equal(killed, true)
+  })
+
+  it('refuses a failed helper with its Constrained Language Mode reason', async () => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.kill = () => {}
+    const { options } = fixture({ runProbe: undefined, spawnProcess: () => child })
+    const pending = resolveOpenedFilePath(7, options)
+    const rejection = assert.rejects(pending, /Constrained Language Mode.*FullLanguage/)
+    child.stdout.emit('data', expectedPath)
+    child.stderr.emit('data', 'Constrained Language Mode: opened-file query requires FullLanguage')
+    child.emit('close', 1, null)
+    await rejection
+  })
+})
+
+
+describe('Windows descriptor helper failure paths', () => {
+  for (const mode of ['throw', 'error', 'exit', 'signal', 'stdout bound', 'stderr bound', 'pipes']) {
+    it(`fails closed on helper ${mode}`, async () => {
+      const child = new EventEmitter()
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => { child.emit('close', null, 'SIGTERM') }
+      if (mode === 'pipes') child.stdout = null
+      const pending = resolveOpenedFilePath(7, {
+        platform: 'win32',
+        spawnProcess: () => {
+          if (mode === 'throw') throw new Error('fixture start failure')
+          return child
+        },
+      })
+      const pattern = {
+        throw: /fixture start failure/, error: /fixture process failure/,
+        exit: /unsuccessfully.*fixture exit reason/, signal: /SIGTERM.*fixture exit reason/,
+        'stdout bound': /output exceeded its bound/, 'stderr bound': /output exceeded its bound/,
+        pipes: /pipes were unavailable/,
+      }[mode]
+      const rejection = assert.rejects(pending, pattern)
+      if (mode === 'error') child.emit('error', new Error('fixture process failure'))
+      if (mode === 'exit' || mode === 'signal') {
+        child.stderr.emit('data', 'fixture exit reason')
+        child.stdout.emit('data', expectedPath)
+        child.emit('close', mode === 'exit' ? 1 : null, mode === 'signal' ? 'SIGTERM' : null)
+      }
+      if (mode.endsWith('bound')) child[mode.split(' ')[0]].emit('data', 'x'.repeat(65537))
+      if (mode === 'pipes') child.emit('close', null, 'SIGTERM')
+      await rejection
+    })
+  }
+
+  it('uses system defaults without inheriting arbitrary environment keys', async () => {
+    let probes = 0
+    assert.equal(await resolveOpenedFilePath(7, {
+      platform: 'win32', windowsEnv: { WINDIR: 'D:\\Windows', PSModulePath: 'untrusted', API_KEY: 'fixture' },
+      runProbe: async (command, args, { env }) => {
+        probes++
+        assert.equal(command, 'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+        assert.deepEqual(env, {
+          SystemRoot: 'D:\\Windows', WINDIR: 'D:\\Windows',
+          TEMP: 'D:\\Windows\\Temp', TMP: 'D:\\Windows\\Temp',
+          USERPROFILE: 'D:\\Windows\\System32\\config\\systemprofile',
+          PATH: 'D:\\Windows\\System32;D:\\Windows;D:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+        })
+        return { stdout: '\\\\?\\UNC\\server\\share\\AGENTS.md' }
+      },
+    }), '\\\\server\\share\\AGENTS.md')
+    assert.equal(probes, 1)
+  })
+
+  it('fails closed under actual Windows Constrained Language Mode with a clear reason', {
+    skip: process.platform !== 'win32' ? 'requires Windows PowerShell' : false,
+  }, async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), 'chroxy-opened-clm-')))
+    try {
+      const path = join(directory, 'AGENTS.md')
+      await writeFile(path, 'safe')
+      await assert.rejects(readRegularInstructionFile(path, {
+        instructionRoot: directory,
+        resolveOpenedPath: (fd, context) => resolveOpenedFilePath(fd, {
+          ...context,
+          spawnProcess: (command, args, options) => spawn(command, [
+            ...args.slice(0, -1),
+            "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage';\n" + args.at(-1),
+          ], options),
+        }),
+      }), /requires FullLanguage.*Constrained Language Mode/s)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 })

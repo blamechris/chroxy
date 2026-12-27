@@ -1,20 +1,81 @@
 import { spawn } from 'node:child_process'
-import { fstat } from 'node:fs'
-import { lstat, realpath } from 'node:fs/promises'
-import { promisify } from 'node:util'
+import { realpath } from 'node:fs/promises'
 import { posix, win32 } from 'node:path'
-import { makeIsPathWithin } from './path-containment.js'
 
 const PROBE_TIMEOUT_MS = 5000
 const PROBE_OUTPUT_MAX_BYTES = 64 * 1024
-const fstatAsync = promisify(fstat)
-const isWithinWindowsRoot = makeIsPathWithin(win32)
+
+/*
+ * Query the inherited descriptor itself, before and after the caller's read.
+ * Review of the path-based design found two blockers: separate leaf/parent
+ * observations can all pass during a parent swap while the fd is off-root;
+ * and libuv's 64-bit file index is not guaranteed unique on ReFS. Neither
+ * repeated path walks nor bigint dev/ino equality can prove fd containment.
+ * GetFinalPathNameByHandleW supplies the descriptor's final path instead.
+ *
+ * Reflection.Emit declares the P/Invoke in memory, with no C# compiler, temp
+ * source or cached binary to tamper with. Restricted language modes cannot
+ * perform this query and are refused explicitly, without a weaker fallback.
+ * A long-lived child cannot inherit later fds through spawn's stdio; sharing
+ * it would require DuplicateHandle IPC and extra lifecycle/provenance checks.
+ * Keep one child per probe so both checks query exactly the fd being read.
+ *
+ * The 20 s Windows ceiling allows cold/loaded PowerShell startup; it is not
+ * a performance claim. The interop declaration has no compiler startup cost.
+ * TEMP/TMP/USERPROFILE support the runtime; PATH contains only system dirs.
+ * No server credentials, module search paths or profile settings are passed.
+ */
+const WINDOWS_PROBE_TIMEOUT_MS = 20000
+const WINDOWS_FINAL_PATH_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+  throw 'opened-file query requires FullLanguage; Constrained Language Mode or another restricted language mode blocks Reflection.Emit'
+}
+try {
+  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+  $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
+    [Reflection.AssemblyName]::new('OpenedFilePath'), [Reflection.Emit.AssemblyBuilderAccess]::Run)
+  $module = $assembly.DefineDynamicModule('Native')
+  $type = $module.DefineType('OpenedFilePath.Native', [Reflection.TypeAttributes]'Public, Abstract, Sealed')
+  function Define-NativeMethod($name, $returnType, $parameterTypes) {
+    $method = $type.DefinePInvokeMethod($name, 'kernel32.dll', $name,
+      [Reflection.MethodAttributes]'Public, Static, PinvokeImpl',
+      [Reflection.CallingConventions]::Standard, $returnType, [Type[]]$parameterTypes,
+      [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
+    $attribute = [Runtime.InteropServices.DllImportAttribute]
+    $builder = [Reflection.Emit.CustomAttributeBuilder]::new(
+      $attribute.GetConstructor([Type[]]@([string])), [object[]]@('kernel32.dll'),
+      [Reflection.FieldInfo[]]@($attribute.GetField('SetLastError'), $attribute.GetField('CharSet'), $attribute.GetField('ExactSpelling')),
+      [object[]]@($true, [Runtime.InteropServices.CharSet]::Unicode, $true))
+    $method.SetCustomAttribute($builder)
+    $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
+  }
+  Define-NativeMethod 'GetStdHandle' ([IntPtr]) @([int])
+  Define-NativeMethod 'GetFinalPathNameByHandleW' ([uint32]) @([IntPtr], [Text.StringBuilder], [uint32], [uint32])
+  $native = $type.CreateType()
+  $handle = $native.GetMethod('GetStdHandle').Invoke($null, [object[]]@([int]-10))
+  if ($handle -eq [IntPtr]::Zero -or $handle -eq [IntPtr]::new(-1)) {
+    throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  $path = [Text.StringBuilder]::new(32768)
+  $length = $native.GetMethod('GetFinalPathNameByHandleW').Invoke($null,
+    [object[]]@($handle, $path, [uint32]$path.Capacity, [uint32]0))
+  if ($length -eq 0) {
+    throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  if ($length -ge $path.Capacity) { throw 'opened-file path exceeds helper bound' }
+  [Console]::Out.Write($path.ToString())
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}
+`
 
 function probeError(message, code = 'EOPENEDPATH') {
   return Object.assign(new Error(`opened-file identity probe: ${message}`), { code })
 }
 
-function runBoundedProbe(command, args, options, spawnProcess = spawn) {
+function runBoundedProbe(command, args, options, spawnProcess = spawn, timeoutMs = PROBE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let child
     try {
@@ -66,18 +127,21 @@ function runBoundedProbe(command, args, options, spawnProcess = spawn) {
       child.stderr.on('data', collect(stderr, 'stderr'))
     }
     child.once('error', err => finish(probeError(`helper failed (${err.code || err.message})`)))
+    const diagnostic = () => {
+      const text = Buffer.concat(stderr).toString('utf8').slice(0, 1024).trim()
+      return text ? `: ${text}` : ''
+    }
     child.once('close', (code, signal) => {
       if (failure) return finish(failure)
-      if (code !== 0 || signal) return finish(probeError(`helper exited unsuccessfully (${signal || code})`))
+      if (code !== 0 || signal) return finish(probeError(`helper exited unsuccessfully (${signal || code})${diagnostic()}`))
       finish(null, {
         stdout: Buffer.concat(stdout).toString('utf8'),
         stderr: Buffer.concat(stderr).toString('utf8'),
       })
     })
     timer = setTimeout(() => {
-      const diagnostic = Buffer.concat(stderr).toString('utf8').slice(0, 1024).trim()
-      stop(probeError(`helper timed out${diagnostic ? `: ${diagnostic}` : ''}`))
-    }, PROBE_TIMEOUT_MS)
+      stop(probeError(`helper timed out${diagnostic()}`))
+    }, timeoutMs)
     timer.unref?.()
   })
 }
@@ -107,97 +171,14 @@ export function normalizeWindowsFinalPath(path) {
   return win32.normalize(normalized)
 }
 
-/*
- * Windows needs an identity proof, not a descriptor's unique final pathname:
- * instruction-policy only compares that pathname with the expected file under
- * its already-canonical root, before AND after reading the same descriptor.
- * Use native fstat/lstat with bigint dev + ino (volume + file index); zero,
- * missing or non-bigint identities are ambiguous and are refused. This keeps
- * index-less FAT/exFAT and unsupported redirectors closed, like openNoFollow.
- * A hard link at the expected in-root path is the same file, so identity is the
- * relevant property; a restored parent pointing at a different file is not.
- *
- * lstat checks the root and every component, including the leaf, for symlinks
- * and junctions. Node's fs.symlink docs classify Windows 'junction' as a symlink
- * type; the Windows junction test pins lstat().isSymbolicLink() for that type.
- * Native realpath additionally refuses redirects
- * outside the expected path from other reparse types. Recheck component
- * identities in reverse after realpath to refuse observed changes during the
- * walk. Comparing the descriptor with the leaf closes the open/stat window,
- * including a parent swapped for open and restored before verification. No
- * path-based observation locks the namespace against later renames; the fd
- * stays pinned, and the caller repeats this proof after reading before using
- * any bytes. No failure falls back to a path-only or helper-only check.
- *
- * This avoids PowerShell startup, Add-Type, CLM, environment and timeout costs.
- * A cached executable adds a writable-artifact/provenance problem. A persistent
- * PowerShell process cannot consume a later fd via spawn's inherited stdio;
- * it needs native DuplicateHandle IPC and lifecycle management. Neither is
- * safer or simpler than native fs calls, which need no helper at all.
- */
-async function verifyWindowsOpenedFile(fd, { instructionRoot, expectedPath, fstatFile, lstatFile, realpathFile }) {
-  if (typeof instructionRoot !== 'string' || typeof expectedPath !== 'string') {
-    throw probeError('Windows verification requires an instruction root and expected path')
-  }
-  const root = normalizeWindowsFinalPath(instructionRoot)
-  const path = normalizeWindowsFinalPath(expectedPath)
-  if (!isWithinWindowsRoot(path, root) || path.toLowerCase() === root.toLowerCase()) {
-    throw probeError('expected path is not a file inside the instruction root')
-  }
-  const identity = (st) => {
-    if (typeof st.dev !== 'bigint' || st.dev < 0n || typeof st.ino !== 'bigint' || st.ino <= 0n) {
-      throw probeError('unreliable Windows file identity (volume or file index unavailable)')
-    }
-    return st
-  }
-  const sameIdentity = (a, b) => a.dev === b.dev && a.ino === b.ino
-  try {
-    const opened = identity(await fstatFile(fd, { bigint: true }))
-    if (!opened.isFile()) throw probeError('opened descriptor is not a regular file')
-    const components = [root]
-    for (const part of win32.relative(root, path).split(win32.sep)) {
-      components.push(win32.join(components.at(-1), part))
-    }
-    const inspect = async (component, leaf) => {
-      const st = identity(await lstatFile(component, { bigint: true }))
-      if (st.isSymbolicLink()) throw probeError('expected path contains a symlink or junction')
-      if (leaf ? !st.isFile() : !st.isDirectory()) {
-        throw probeError('expected path contains an unsupported file type')
-      }
-      return st
-    }
-    const snapshots = []
-    for (let i = 0; i < components.length; i++) {
-      snapshots.push(await inspect(components[i], i === components.length - 1))
-    }
-    if (!sameIdentity(opened, snapshots.at(-1))) {
-      throw probeError('opened outside its verified instruction path (identity mismatch at expected path)')
-    }
-    const canonical = normalizeWindowsFinalPath(await realpathFile(path))
-    if (canonical.toLowerCase() !== path.toLowerCase()) {
-      throw probeError('expected path resolved outside its verified path (reparse redirect)')
-    }
-    for (let i = components.length - 1; i >= 0; i--) {
-      const current = await inspect(components[i], i === components.length - 1)
-      if (!sameIdentity(current, snapshots[i])) throw probeError('expected path component changed during verification')
-    }
-    return path
-  } catch (err) {
-    if (err.code === 'EOPENEDPATH') throw err
-    throw probeError(`Windows stat verification failed (${err.code || 'unknown'}: ${err.message})`)
-  }
-}
-
 export async function resolveOpenedFilePath(fd, {
   platform = process.platform,
   pid = process.pid,
   realpathFile = realpath,
   runProbe = runBoundedProbe,
   spawnProcess = spawn,
-  instructionRoot,
-  expectedPath,
-  fstatFile = fstatAsync,
-  lstatFile = lstat,
+  windowsEnv = process.env,
+  systemRoot = windowsEnv.SystemRoot || windowsEnv.WINDIR || 'C:\\Windows',
 } = {}) {
   if (!Number.isSafeInteger(fd) || fd < 0) throw probeError('descriptor must be a non-negative safe integer')
   if (platform === 'linux') {
@@ -217,7 +198,27 @@ export async function resolveOpenedFilePath(fd, {
     return parseLsofOpenedFilePath(result.stdout, { pid, fd })
   }
   if (platform === 'win32') {
-    return verifyWindowsOpenedFile(fd, { instructionRoot, expectedPath, fstatFile, lstatFile, realpathFile })
+    const system32 = win32.join(systemRoot, 'System32')
+    const powershellDir = win32.join(system32, 'WindowsPowerShell', 'v1.0')
+    const result = await runProbe(
+      win32.join(powershellDir, 'powershell.exe'),
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_FINAL_PATH_SCRIPT],
+      {
+        env: {
+          SystemRoot: systemRoot,
+          WINDIR: systemRoot,
+          TEMP: windowsEnv.TEMP || windowsEnv.TMP || win32.join(systemRoot, 'Temp'),
+          TMP: windowsEnv.TMP || windowsEnv.TEMP || win32.join(systemRoot, 'Temp'),
+          USERPROFILE: windowsEnv.USERPROFILE || win32.join(system32, 'config', 'systemprofile'),
+          PATH: [system32, systemRoot, powershellDir].join(';'),
+        },
+        windowsHide: true,
+        stdio: [fd, 'pipe', 'pipe'],
+      },
+      spawnProcess,
+      WINDOWS_PROBE_TIMEOUT_MS,
+    )
+    return normalizeWindowsFinalPath(result.stdout)
   }
   throw probeError(`platform '${platform}' has no supported opened-file path query`, 'ENOSYS')
 }
