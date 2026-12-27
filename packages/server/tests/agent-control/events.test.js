@@ -201,6 +201,38 @@ describe('SessionEventLog total event byte budget', () => {
     assert.equal(retained.data.truncated, true)
   })
 
+  for (const [label, fields, expectedKind] of [
+    ['recorded reasoning', { messageType: 'response', messageId: 'opaque-1', kind: 'thinking' }, 'thinking'],
+    ['legacy numbered reasoning', { messageType: 'response', messageId: 'turn-thinking-0' }, 'thinking'],
+    ['legacy unnumbered reasoning', { messageType: 'response', messageId: 'turn-thinking' }, 'thinking'],
+    ['thinking message', { messageType: 'thinking', messageId: 'opaque-2' }, undefined],
+    ['reasoning message', { messageType: 'reasoning', messageId: 'opaque-3' }, undefined],
+    ['ordinary reply', { messageType: 'response', messageId: 'reply-1' }, undefined],
+  ]) {
+    it(`preserves ${label} labels through classification, oversized retention, and read`, () => {
+      const content = '思'.repeat(4000)
+      const [event] = classifyBroadcast({
+        type: 'message', sessionId: 's', content, replay: true, ...fields,
+      }, new StreamAccumulator(), { includeThinking: true })
+      assert.ok(Buffer.byteLength(JSON.stringify(event.data), 'utf8') > MAX_EVENT_BYTES, 'fixture must trigger retention truncation')
+
+      const log = new SessionEventLog()
+      log.push(event.sessionId, event.type, event.data)
+      const { events } = log.read('s')
+      assert.equal(events.length, 1)
+      const [retained] = events
+      assert.equal(retained.type, 'message')
+      assert.equal(retained.data.truncated, true)
+      assert.ok(retained.data.content.length > 0 && retained.data.content.length < content.length)
+      assert.ok(content.startsWith(retained.data.content), 'retention must keep a useful content prefix')
+      assert.ok(Buffer.byteLength(JSON.stringify(retained.data), 'utf8') <= MAX_EVENT_BYTES)
+      assert.equal(retained.data.kind, expectedKind)
+      assert.equal(retained.data.messageType, fields.messageType)
+      assert.equal(retained.data.messageId, fields.messageId)
+      assert.equal(retained.data.replay, undefined, 'unrelated metadata must still be discarded')
+    })
+  }
+
   it('identity-only truncation (no usable text field) still obeys the total byte cap', () => {
     const log = new SessionEventLog()
     log.push('s', 'permission_request', { requestId: 'x'.repeat(16_000), tool: 'y'.repeat(16_000) })
@@ -228,6 +260,42 @@ describe('classifyBroadcast allowlist', () => {
 
     const reasoningMsg = { type: 'message', sessionId: 's', messageType: 'reasoning', content: 'internal reasoning' }
     assert.deepEqual(classifyBroadcast(reasoningMsg, a), [])
+  })
+
+  for (const [label, fields] of [
+    ['recorded kind', { messageId: 'opaque-1', kind: 'thinking' }],
+    ['legacy numbered id', { messageId: 'turn-thinking-0' }],
+    ['legacy unnumbered id', { messageId: 'turn-thinking' }],
+  ]) {
+    const msg = { type: 'message', sessionId: 's', messageType: 'response', content: 'reasoning fixture', replay: true, ...fields }
+
+    it(`omits replayed reasoning by ${label} by default`, () => {
+      assert.deepEqual(classifyBroadcast(msg, new StreamAccumulator()), [])
+    })
+
+    it(`marks replayed reasoning by ${label} when explicitly included`, () => {
+      const events = classifyBroadcast(msg, new StreamAccumulator(), { includeThinking: true })
+      assert.equal(events.length, 1)
+      assert.equal(events[0].type, 'message')
+      assert.equal(events[0].data.kind, 'thinking')
+      assert.equal(events[0].data.content, 'reasoning fixture')
+      assert.equal(events[0].data.messageId, msg.messageId)
+      assert.equal(msg.kind, fields.kind, 'classification must not mutate the frame')
+    })
+  }
+
+  it('keeps replies and non-response messages even with reasoning-like metadata', () => {
+    for (const fields of [
+      { messageType: 'response', messageId: 'reply-1' },
+      { messageType: 'response', messageId: 'reply-2', kind: 'future-kind' },
+      { messageType: 'response', messageId: 'turn-thinking-not-a-suffix' },
+      { messageType: 'user_input', messageId: 'turn-thinking-0', kind: 'thinking' },
+    ]) {
+      const msg = { type: 'message', sessionId: 's', content: 'kept', ...fields }
+      assert.deepEqual(classifyBroadcast(msg, new StreamAccumulator()), [
+        { sessionId: 's', type: 'message', data: { content: 'kept', ...fields } },
+      ])
+    }
   })
 
   it('forwards ordinary message/tool_result/permission_request/result broadcasts', () => {

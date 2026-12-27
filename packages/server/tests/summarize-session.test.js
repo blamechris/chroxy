@@ -44,6 +44,34 @@ describe('flattenHistory leaves out a follow-up a Stop discarded (#9795)', () =>
 })
 
 describe('flattenHistory', () => {
+  for (const [label, fields] of [
+    ['recorded kind', { messageId: 'opaque-1', kind: 'thinking' }],
+    ['legacy numbered id', { messageId: 'turn-thinking-0' }],
+    ['legacy unnumbered id', { messageId: 'turn-thinking' }],
+  ]) {
+    it(`omits reasoning by ${label} while keeping the surrounding conversation`, () => {
+      const out = flattenHistory([
+        { type: 'message', messageType: 'user_input', content: 'the question' },
+        { type: 'message', messageType: 'response', content: 'reasoning fixture', ...fields },
+        { type: 'message', messageType: 'response', content: 'the reply', messageId: 'reply-1' },
+      ])
+      assert.equal(out.includes('reasoning fixture'), false)
+      assert.ok(out.includes('the question'))
+      assert.ok(out.includes('the reply'))
+    })
+  }
+
+  it('keeps replies and non-response entries with reasoning-like metadata', () => {
+    for (const fields of [
+      { messageType: 'response', messageId: 'reply-1' },
+      { messageType: 'response', messageId: 'reply-2', kind: 'future-kind' },
+      { messageType: 'response', messageId: 'turn-thinking-not-a-suffix' },
+      { messageType: 'user_input', messageId: 'turn-thinking-0', kind: 'thinking' },
+    ]) {
+      assert.ok(flattenHistory([{ type: 'message', content: 'kept', ...fields }]).includes('kept'))
+    }
+  })
+
   it('flattens chroxy ring-buffer entries with role labels', () => {
     const history = [
       { type: 'user_input', content: 'add a feature' },
@@ -153,6 +181,22 @@ describe('summarizeSession orchestration', () => {
     { type: 'user_input', content: 'do the thing' },
     { type: 'response', content: 'done the thing' },
   ]
+
+  it('sends only the conversation to the runner, excluding recorded and legacy reasoning', async () => {
+    let receivedPrompt
+    await summarizeSession({
+      history: [
+        { type: 'message', messageType: 'user_input', content: 'the question' },
+        { type: 'message', messageType: 'response', content: 'recorded reasoning fixture', messageId: 'opaque-1', kind: 'thinking' },
+        { type: 'message', messageType: 'response', content: 'legacy reasoning fixture', messageId: 'turn-thinking-0' },
+        { type: 'message', messageType: 'response', content: 'the reply', messageId: 'reply-1' },
+      ],
+      runOneShot: async ({ prompt }) => { receivedPrompt = prompt; return 'brief' },
+    })
+    assert.equal(receivedPrompt.includes('reasoning fixture'), false)
+    assert.ok(receivedPrompt.includes('the question'))
+    assert.ok(receivedPrompt.includes('the reply'))
+  })
 
   it('flattens, windows, prompts, and returns the injected runner output', async () => {
     let receivedPrompt = null
