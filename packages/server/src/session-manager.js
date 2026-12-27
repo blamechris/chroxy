@@ -4263,6 +4263,29 @@ export class SessionManager extends EventEmitter {
    *   session event) cannot overwrite the on-disk state (#3697).
    */
   serializeState({ durable = false } = {}) {
+    const state = this._buildPersistState()
+    if (state === null) return null
+    return this._persistence.serializeState(state, { durable })
+  }
+
+  /**
+   * #9928 — the debounced, hot-path counterpart of {@link serializeState}: builds
+   * the same snapshot, but the file write runs off the event loop. Session-list
+   * mutations and shutdown keep using the synchronous path.
+   * @returns {Promise<{written: boolean}>|null} `null` once `destroyAll()` has run
+   */
+  serializeStateAsync() {
+    const state = this._buildPersistState()
+    if (state === null) return null
+    return this._persistence.writeStateAsync(state)
+  }
+
+  /**
+   * Build the persisted-state snapshot (synchronously), or `null` once
+   * `destroyAll()` has run.
+   * @private
+   */
+  _buildPersistState() {
     // After destroyAll() has cleared the in-memory Map, any further write
     // would persist 0 sessions and overwrite the good state already on disk.
     // Skip silently — the destroyAll() call did the final write itself
@@ -4314,7 +4337,7 @@ export class SessionManager extends EventEmitter {
     state.budgetExceeded = budgetState.budgetExceeded
     state.budgetPaused = budgetState.budgetPaused
 
-    return this._persistence.serializeState(state, { durable })
+    return state
   }
 
   /**
@@ -7304,7 +7327,7 @@ export class SessionManager extends EventEmitter {
    */
   _schedulePersist() {
     if (this._destroying) return
-    this._persistence.schedulePersist(() => this.serializeState())
+    this._persistence.schedulePersist(() => this.serializeStateAsync())
   }
 
   /**
