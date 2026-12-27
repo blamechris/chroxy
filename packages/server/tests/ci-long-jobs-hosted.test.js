@@ -1,6 +1,6 @@
 import { before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { readWorkflows, assertEveryFileParsed, code, stepInput } from './helpers/workflow-reader.js'
+import { readWorkflows, assertEveryFileParsed, code, stepInput, jobShell } from './helpers/workflow-reader.js'
 
 /**
  * The three long Linux jobs run on GitHub-hosted `ubuntu-24.04` (2026-09-27,
@@ -204,6 +204,32 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
       const setupNode = job.steps.find(step => code(step).some(l => l.includes('actions/setup-node@')))
       assert.equal(setupNode && stepInput(setupNode, 'cache'), 'npm', `${job.id} must set 'cache: npm' on setup-node`)
     }
+  })
+
+  it('Server Windows Tests uses the release Windows image for every event without runner-target', () => {
+    const job = ciJobs.find(j => j.id === 'server-tests-windows')
+    assert.ok(job, 'expected the required Windows server job')
+    assert.equal(jobLevelRunsOn(job.body), 'windows-latest')
+    assert.deepEqual(code(job.body).filter(l => /^ {4}(if|needs):/.test(l) || l.includes('runner-target')), [])
+    assert.equal(jobShell(job.body), 'powershell')
+    assert.ok(code(job.body).some(l => /^ {4}timeout-minutes: 20$/.test(l)))
+  })
+
+  it('Server Windows Tests restores the hosted npm cache with the monorepo lockfile key', () => {
+    const job = ciJobs.find(j => j.id === 'server-tests-windows')
+    const setupNode = job?.steps.find(step => code(step).some(l => l.includes('actions/setup-node@')))
+    assert.ok(setupNode, 'expected Windows setup-node step')
+    assert.equal(stepInput(setupNode, 'cache'), 'npm')
+    assert.equal(stepInput(setupNode, 'cache-dependency-path'), '**/package-lock.json')
+  })
+
+  it('Desktop Rust Tests (Windows) stays self-hosted and same-repo only', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests-windows')
+    assert.ok(job, 'expected Windows desktop job')
+    assert.equal(jobLevelRunsOn(job.body), '[self-hosted, Windows, X64, chroxy-win]')
+    assert.deepEqual(code(job.body).filter(l => /^ {4}if:/.test(l)), [
+      "    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository",
+    ])
   })
 
   it('runner-target no longer exposes a longrunner output', () => {

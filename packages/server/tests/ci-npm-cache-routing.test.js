@@ -247,7 +247,11 @@ describe('CI npm cache routing (#7383)', () => {
     // where the 521 MB download was the #7383 cost. ci-long-jobs-hosted.test.js
     // holds them on `ubuntu-24.04`; if they ever route back through runner-target,
     // the routed-cache rule above takes over and these entries must go.
-    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'dashboard-tests'])
+    // #10016: server-tests-windows is also hosted for EVERY event, matching
+    // release.yml's windows-latest image. It needs its own npm restore and can
+    // produce the Windows cache on main. ci-long-jobs-hosted.test.js pins the
+    // runner, unconditional execution and cache/key; routed rules stay intact.
+    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'dashboard-tests', 'server-tests-windows'])
 
     const offenders = setupNodeSteps
       .filter(({ job, step }) => stepInput(step, 'cache') === 'npm' && !ALLOWED_HARDCODED_CACHE.has(job.id))

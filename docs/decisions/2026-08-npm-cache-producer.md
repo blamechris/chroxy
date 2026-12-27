@@ -164,8 +164,8 @@ that tag's scope; `actions/cache` evicts after 7 days without access, and releas
 here are months apart (v0.11.0 on 2026-08-15, v0.9.46 before it on 2026-06-21).
 Any entry the last release wrote aged out long before the list was taken.
 
-No *PR* has ever seen one because: CI's `server-tests-windows` routes through
-`winrunner` to the self-hosted `chroxy-win`, where `npmcache` is empty; a fork PR
+At the time of this decision, no *PR* had seen one because: CI's
+`server-tests-windows` routed through `winrunner` to the self-hosted `chroxy-win`, where `npmcache` is empty; a fork PR
 on `windows-latest` writes to its own isolated ref scope; and `release.yml` runs
 on tag refs, whose caches a PR branch cannot read.
 
@@ -175,3 +175,14 @@ same tag scope and hits what the first run saved — provided the re-dispatch is
 the realistic case, since you re-dispatch to fix a failed release rather than
 months later. Narrow value, not zero. The comment in `release.yml` says so, so the
 next audit does not re-file it as a no-op — which is nearly what happened here.
+
+### 2026-12-26: Windows server CI becomes a producer (#10016)
+
+`server-tests-windows` now runs directly on GitHub-hosted `windows-latest` for
+all events, matching the release image. It declares `cache: npm` with the same
+`**/package-lock.json` dependency key as the Linux producer. It no longer uses
+`runner-target.outputs.npmcache`, whose empty same-repo value is appropriate only
+for the persistent self-hosted pool. Pushes to `main` can therefore produce the
+Windows cache that PRs read; PR writes still stay in their isolated ref scope.
+The earlier Windows cache observations above describe the pre-move routing.
+`Desktop Rust Tests (Windows)` stays self-hosted and same-repo only.
