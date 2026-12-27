@@ -1,4 +1,4 @@
-import { connectionMatchesEndpoint, reconnectConnectionIdentity, captureConnectionIdentity, isSessionStarting, buildFolderTrustRequest, type ConnectionIdentityTarget } from '@chroxy/store-core';
+import { reconnectConnectionIdentity, captureConnectionIdentity, isSessionStarting, buildFolderTrustRequest, type ConnectionIdentityTarget } from '@chroxy/store-core';
 /**
  * Connection store — Zustand store managing WebSocket connection,
  * session state, and all server communication.
@@ -236,14 +236,13 @@ import {
   persistActiveSession,
   persistTerminalBuffer,
   persistSessionList,
-  clearPersistedState,
   loadRejectedCredential,
 } from './persistence';
+import { isCachedStateForeign, loadCachedStateOwner, discardCachedStateStorage } from './cached-state-owner';
 
 // #9938 — bumped when a connection starts or the cache is wiped; an in-flight cache
 // rehydrate captured before the bump must not apply what it read.
 let _cacheLoadGeneration = 0;
-import { isCachedStateForeign, setCachedStateOwner, loadCachedStateOwner, adoptCachedStateOwnerIdentity } from './cached-state-owner';
 import {
   dropRejectedMarkerByFp,
   dropRejectedMarkerFor,
@@ -1126,7 +1125,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   loadSavedConnection: async () => {
     const loadGen = _cacheLoadGeneration;
     const stale = () => loadGen !== _cacheLoadGeneration;
+    // #9938 — app init: read which daemon the cache belongs to alongside the saved
+    // record, so the first connect can compare against it. Never rejects.
+    const ownerRead = loadCachedStateOwner();
     let saved = await loadConnection();
+    await ownerRead;
     // #9600 — a credential the server rejected before the restart stays blocked.
     const marker = await loadRejectedCredential();
     if (marker) {
@@ -1198,12 +1201,6 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       if (persisted.activeSessionId) updates.activeSessionId = persisted.activeSessionId;
       if (persisted.terminalBuffer) updates.terminalBuffer = persisted.terminalBuffer;
       if (cachedSessions.length > 0) updates.sessions = cachedSessions;
-      // #9938 — remember which daemon this cache came from. A cache written before
-      // the owner was recorded is attributed to the saved server.
-      const owner = await loadCachedStateOwner();
-      if (stale()) return;
-      if (!owner && cachedSessions.length > 0 && saved?.url) setCachedStateOwner(saved.url, saved.pinnedIdentityKey);
-      else if (owner && saved && connectionMatchesEndpoint(saved, owner)) adoptCachedStateOwnerIdentity(saved.pinnedIdentityKey);
       if (Object.keys(updates).length > 0) set(updates);
 
       // Load cached messages for all sessions (not just active)
@@ -2159,11 +2156,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     }
   },
 
-  forgetSession: () => {
+  discardCachedState: () => {
     _cacheLoadGeneration++;
-    setLastConnectedUrl(null);
-    setCachedStateOwner(null);
-    clearPersistedState().catch(() => {});
+    discardCachedStateStorage();
     set({
       terminalBuffer: '',
       terminalRawBuffer: '',
@@ -2176,6 +2171,13 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       conversationHistoryLoading: false,
       conversationHistoryError: null,
     });
+    useTerminalStore.getState().reset();
+    useConversationStore.getState().reset();
+  },
+
+  forgetSession: () => {
+    setLastConnectedUrl(null);
+    get().discardCachedState();
     useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
     useConnectionLifecycleStore.getState().setServerInfo({
       serverMode: null,
@@ -2183,8 +2185,6 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       latestVersion: null,
       sessionCwd: null,
     });
-    useTerminalStore.getState().reset();
-    useConversationStore.getState().reset();
   },
 
   setViewMode: (mode) => {

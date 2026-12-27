@@ -243,7 +243,7 @@ import type {
 } from './types';
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
-import { setCachedStateOwner, repointCachedStateOwner } from './cached-state-owner';
+import { recordCachedStateOwner, repointCachedStateOwner, cachedStateBelongsToOtherIdentity } from './cached-state-owner';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
@@ -2033,6 +2033,7 @@ function verifyServerIdentityOrRefuse(
     // Verified against an existing pin, or an old/unpinned daemon — leave the
     // stored record's pin untouched.
     ctx.verifiedIdentityKey = effectiveConnectionIdentity(target, decision);
+    settleCachedStateOwner(ctx, ctx.verifiedIdentityKey, null);
     return { refused: false, pinToPersist: ctx.verifiedIdentityKey };
   }
   if (decision.action === 'pin-and-connect' || decision.action === 'rotate-pin') {
@@ -2042,6 +2043,8 @@ function verifyServerIdentityOrRefuse(
     // 'rotate-pin' arm a rotation would connect but drop the new pin
     // (pinToPersist=null), silently failing to chain it forward (#5978).
     ctx.verifiedIdentityKey = effectiveConnectionIdentity(target, decision);
+    // A rotation was signed by the pinned identity: the same daemon under a new key.
+    settleCachedStateOwner(ctx, ctx.verifiedIdentityKey, decision.action === 'rotate-pin' ? target.pinnedIdentityKey : null);
     return { refused: false, pinToPersist: ctx.verifiedIdentityKey };
   }
   // Exhaustiveness guard (#5978): adding a KeyPinDecision variant without
@@ -2052,6 +2055,18 @@ function verifyServerIdentityOrRefuse(
   const _exhaustive: never = decision;
   void _exhaustive;
   return { refused: true };
+}
+
+/**
+ * #9938 — the daemon's identity is settled (verified in the handshake, or none for
+ * a legacy daemon): from here on the cache belongs to it. A cache known to belong
+ * to a different identity is wiped first, before anything from this daemon lands.
+ */
+function settleCachedStateOwner(ctx: ConnectionContext, verifiedIdentityKey: string | null, continuesFrom: string | null): void {
+  if (cachedStateBelongsToOtherIdentity(verifiedIdentityKey, continuesFrom)) {
+    getStore().getState().discardCachedState();
+  }
+  recordCachedStateOwner(ctx.url, verifiedIdentityKey);
 }
 
 /**
@@ -2232,8 +2247,6 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!ctx.isReconnect) hapticSuccess();
       // Track this URL as successfully connected
       lastConnectedUrl = ctx.url;
-      // #9938 — everything cached from here on belongs to this daemon.
-      setCachedStateOwner(ctx.url, ctx.verifiedIdentityKey);
       // #4766: full wire-shape decode lives in the shared parser
       // (handleAuthOk + parseConnectedClients). The shared handler narrows
       // serverMode to `'cli' | null` (#4810: the wire protocol only emits
@@ -2437,6 +2450,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           // Post-auth messages will be sent after key_exchange_ok arrives
         }
       } else {
+        // #9938 — no handshake verification on this path (legacy daemon, unpinned):
+        // the cache owner is URL-only.
+        settleCachedStateOwner(ctx, null, null);
         // No encryption — send post-auth messages immediately
         sendConnectListRequests();
         useConnectionLifecycleStore.getState().setServerInfo({ isEncrypted: false });

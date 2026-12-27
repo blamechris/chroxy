@@ -24,6 +24,8 @@ const KEY_TERMINAL_BUFFER = `${KEY_PREFIX}terminal_buffer`;
 const KEY_SESSION_LIST = `${KEY_PREFIX}session_list`;
 const KEY_LAST_CONVERSATION_ID = `${KEY_PREFIX}last_conversation_id`;
 const KEY_REJECTED_CREDENTIAL = `${KEY_PREFIX}rejected_credential`;
+/** #9938 — written only by cached-state-owner.ts, which orders it after a wipe. */
+export const KEY_CACHED_STATE_OWNER = `${KEY_PREFIX}cached_state_owner`;
 
 /** Max messages to persist per session (keeps storage bounded) */
 const MAX_MESSAGES = 100;
@@ -354,19 +356,27 @@ export function cancelPendingPersists(): void {
   _sessionListPersister.cancel();
 }
 
-/** Clear all persisted session data (e.g., on "Clear Session History") */
-// #9600: the rejected-credential marker is not session history; it outlives this wipe.
-export async function clearPersistedState(): Promise<void> {
-  cancelPendingPersists();
+/**
+ * Remove the stored session data without touching pending writes.
+ * #9600: the rejected-credential marker is not session history; it outlives this wipe.
+ * #9938: the cache owner record is removed by its own module, in order.
+ */
+export async function removePersistedSessionData(): Promise<void> {
   try {
     const allKeys = await AsyncStorage.getAllKeys();
-    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL);
+    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL && k !== KEY_CACHED_STATE_OWNER);
     if (persistKeys.length > 0) {
       await AsyncStorage.multiRemove(persistKeys);
     }
   } catch {
     // Storage not available
   }
+}
+
+/** Clear all persisted session data (e.g., on "Clear Session History") */
+export async function clearPersistedState(): Promise<void> {
+  cancelPendingPersists();
+  await removePersistedSessionData();
 }
 
 // ---------------------------------------------------------------------------

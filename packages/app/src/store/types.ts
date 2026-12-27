@@ -626,6 +626,12 @@ export interface MultiClientSessionActions {
   destroySession: (sessionId: string) => void;
   renameSession: (sessionId: string, name: string) => void;
   forgetSession: () => void;
+  /**
+   * #9938 — wipe the cached sessions, transcript and terminal buffer (memory and
+   * storage) without touching the connection. forgetSession() is this plus a reset
+   * of the connection details.
+   */
+  discardCachedState: () => void;
   setFollowMode: (enabled: boolean) => void;
   getActiveSessionState: () => SessionState;
 }
