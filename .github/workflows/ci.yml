@@ -473,10 +473,11 @@ jobs:
     # never depends on the required-status roster. THIS JOB IS ALSO REQUIRED
     # (#7502 — an earlier version of this comment claimed otherwise).
     runs-on: windows-latest
-    # Retain the 20-minute budget for the derived set during the hosted move.
-    # Re-size from the first hosted run's checkout, npm ci, protocol build and
-    # test timings; the earlier self-hosted measurement does not size this VM.
-    timeout-minutes: 20
+    # Sized from the first hosted run (2026-12-27, run 52077887034): 17m32s in
+    # total, of which npm ci took 56s, the protocol build 3s and the derived
+    # test set 16m08s. The ceiling is three times that run. A hung batch is
+    # still killed sooner by run-windows-tests.mjs's per-batch idle watchdog.
+    timeout-minutes: 55
     defaults:
       run:
         working-directory: packages/server

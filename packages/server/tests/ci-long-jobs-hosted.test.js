@@ -212,7 +212,8 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     assert.equal(jobLevelRunsOn(job.body), 'windows-latest')
     assert.deepEqual(code(job.body).filter(l => /^ {4}(if|needs):/.test(l) || l.includes('runner-target')), [])
     assert.equal(jobShell(job.body), 'powershell')
-    assert.ok(code(job.body).some(l => /^ {4}timeout-minutes: 20$/.test(l)))
+    assert.ok(code(job.body).some(l => /^ {4}timeout-minutes: 55$/.test(l)),
+      'timeout-minutes must stay at 55, three times the first hosted run (17m32s)')
   })
 
   it('Server Windows Tests restores the hosted npm cache with the monorepo lockfile key', () => {
