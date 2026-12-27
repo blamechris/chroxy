@@ -869,6 +869,15 @@ export function handleOutgoingQueueSnapshot(
               const before = marked
               const known = droppedReasons.get(id)
               marked = markFollowUpNotSent(marked, id, known ?? NOT_SENT_START_FAILED)
+              // A mark an older daemon's legacy list left (unattributed) is upgraded once the named reason
+              // arrives; an attributed mark is never overridden, and a legacy-only snapshot never downgrades one.
+              if (known !== undefined) {
+                marked = marked.map((m) => {
+                  if (m.id !== id || m.type !== 'user_input' || m.notSentUnattributed !== true) return m
+                  const { notSentUnattributed: _drop, ...rest } = m
+                  return { ...rest, notSent: known }
+                })
+              }
               // Marked only because of the id list, which does not say refused or start_failed
               // (an older daemon): a named reason is attributed, so start_failed gets its notice.
               if (known === undefined && marked !== before) marked = marked.map((m) => (m.id === id && m.type === 'user_input' ? { ...m, notSentUnattributed: true } : m))
