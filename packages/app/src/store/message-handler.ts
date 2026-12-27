@@ -1840,14 +1840,20 @@ import type { SavedConnection } from '@chroxy/store-core';
 import {
   decideKeyPinWithPairingIdentity,
   decodeEncryptionGate,
+  isSameDaemonEndpoint,
 } from '@chroxy/store-core';
 
-const STORAGE_KEY_URL = 'chroxy_last_url';
-const STORAGE_KEY_TOKEN = 'chroxy_last_token';
-// #5518 — dual-endpoint metadata (LAN candidate + verification + tunnel URL)
-// kept in a separate JSON blob so the legacy url/token keys stay byte-for-byte
-// compatible with pre-#5518 builds.
-const STORAGE_KEY_LAN_META = 'chroxy_last_lan_meta';
+// #9939 — the saved connection is ONE SecureStore item: a versioned JSON record
+// holding url, token and every optional field. One `setItemAsync` is atomic, so a
+// failed or interrupted write can never pair one server's URL with another
+// server's token (or pin).
+const STORAGE_KEY_CONNECTION = 'chroxy_saved_connection';
+const SAVED_CONNECTION_VERSION = 1;
+// Legacy (pre-#9939) layout: url, token and a #5518 metadata blob in three
+// separate items. Read only to migrate an existing install; never written.
+const LEGACY_KEY_URL = 'chroxy_last_url';
+const LEGACY_KEY_TOKEN = 'chroxy_last_token';
+const LEGACY_KEY_LAN_META = 'chroxy_last_lan_meta';
 
 /** Optional dual-endpoint fields persisted alongside the legacy url+token. */
 export type SavedConnectionExtras = Pick<
@@ -1855,9 +1861,9 @@ export type SavedConnectionExtras = Pick<
   'lanUrl' | 'lanVerified' | 'tunnelUrl' | 'pinnedIdentityKey'
 >;
 
-let connectionStorageWrite: Promise<void> | null = null;
+let connectionStorageWrite: Promise<unknown> | null = null;
 
-function serializeConnectionWrite(write: () => Promise<void>): Promise<void> {
+function serializeConnectionWrite<T>(write: () => Promise<T>): Promise<T> {
   // #9600 — a failed write rejects its own caller only; it must not poison the queue.
   const run = connectionStorageWrite ? connectionStorageWrite.catch(() => {}).then(write) : write();
   connectionStorageWrite = run;
@@ -1866,60 +1872,150 @@ function serializeConnectionWrite(write: () => Promise<void>): Promise<void> {
   return run;
 }
 
+/**
+ * Copy the optional fields onto `conn`, validating types defensively: a
+ * tampered/stale value must not flow unverified LAN state through to the
+ * endpoint selector.
+ */
+function applySavedExtras(conn: SavedConnection, extras: Partial<Record<keyof SavedConnectionExtras, unknown>>): SavedConnection {
+  if (typeof extras.lanUrl === 'string' && /^ws:\/\//i.test(extras.lanUrl)) conn.lanUrl = extras.lanUrl;
+  if (extras.lanVerified === true && conn.lanUrl) conn.lanVerified = true;
+  if (typeof extras.tunnelUrl === 'string' && extras.tunnelUrl) conn.tunnelUrl = extras.tunnelUrl;
+  // #5536 — the pinned identity (base64 string).
+  if (typeof extras.pinnedIdentityKey === 'string' && extras.pinnedIdentityKey) {
+    conn.pinnedIdentityKey = extras.pinnedIdentityKey;
+  }
+  return conn;
+}
+
+/** Parse the single-item record; anything incomplete or unknown is no record. */
+function parseSavedConnectionRecord(raw: string): SavedConnection | null {
+  try {
+    const rec = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!rec || typeof rec !== 'object' || rec.v !== SAVED_CONNECTION_VERSION) return null;
+    if (typeof rec.url !== 'string' || !rec.url || typeof rec.token !== 'string' || !rec.token) return null;
+    return applySavedExtras({ url: rec.url, token: rec.token }, rec);
+  } catch {
+    return null;
+  }
+}
+
+function serializeSavedConnectionRecord(url: string, token: string, extras?: SavedConnectionExtras): string {
+  // Only truthy optional fields are kept, so a fresh server (no LAN) can't
+  // inherit old fields and a later load sees exactly what was saved.
+  const rec: Record<string, unknown> = { v: SAVED_CONNECTION_VERSION, url, token };
+  if (extras?.lanUrl) rec.lanUrl = extras.lanUrl;
+  if (extras?.lanVerified) rec.lanVerified = true;
+  if (extras?.tunnelUrl) rec.tunnelUrl = extras.tunnelUrl;
+  if (extras?.pinnedIdentityKey) rec.pinnedIdentityKey = extras.pinnedIdentityKey;
+  return JSON.stringify(rec);
+}
+
+/**
+ * Read the legacy three-item layout as one record, or null when it cannot be
+ * trusted. The old writer stored url, then token, then metadata, so an
+ * interrupted write left the new URL beside the previous server's token and
+ * metadata. Fail safe: a missing url or token, an unreadable metadata blob, or
+ * metadata whose endpoints do not include the url is no record at all. A pair
+ * with no metadata blob, or metadata naming no usable endpoint, carries nothing
+ * to check the url against, so it cannot be told from a url written beside the
+ * previous server's token; it is
+ * `UNVERIFIABLE_LEGACY` and the caller discards it rather than trusting it.
+ */
+const UNVERIFIABLE_LEGACY = Symbol('unverifiable-legacy-connection');
+
+async function readLegacyConnection(): Promise<SavedConnection | null | typeof UNVERIFIABLE_LEGACY> {
+  const url = await SecureStore.getItemAsync(LEGACY_KEY_URL);
+  const token = await SecureStore.getItemAsync(LEGACY_KEY_TOKEN);
+  if (!url || !token) return null;
+  const rawMeta = await SecureStore.getItemAsync(LEGACY_KEY_LAN_META);
+  if (!rawMeta) return UNVERIFIABLE_LEGACY;
+  let meta: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(rawMeta) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    meta = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  // Every legacy save set `url` to the endpoint it had just verified, which it
+  // also recorded as `lanUrl` or `tunnelUrl`.
+  const endpoints = [meta.lanUrl, meta.tunnelUrl].filter((e): e is string => typeof e === 'string' && !!e);
+  // Metadata with no usable endpoint (pin-only, empty, wrong types) cannot bind
+  // the url to the token, exactly like no metadata at all.
+  if (endpoints.length === 0) return UNVERIFIABLE_LEGACY;
+  if (!endpoints.some((e) => isSameDaemonEndpoint(e, url))) return null;
+  return applySavedExtras({ url, token }, meta);
+}
+
+/**
+ * Delete whichever legacy items are present (a migrated install has none, so
+ * this costs no keychain write). Token first: a partial failure then leaves no
+ * dialable legacy pair behind. Throws on a failed delete.
+ */
+async function deleteLegacyConnectionKeys(): Promise<void> {
+  for (const key of [LEGACY_KEY_TOKEN, LEGACY_KEY_URL, LEGACY_KEY_LAN_META]) {
+    if ((await SecureStore.getItemAsync(key)) !== null) await SecureStore.deleteItemAsync(key);
+  }
+}
+
+/**
+ * Move a legacy install to the single record. Runs inside the write queue so a
+ * concurrent save cannot be overwritten by the older legacy data. Order: write
+ * the record, then delete the legacy items. A crash before the write leaves the
+ * legacy items for the next launch; a crash after it leaves a record that wins
+ * over any legacy leftovers, which the next save or clear deletes.
+ */
+async function migrateLegacyConnection(): Promise<SavedConnection | null> {
+  const raw = await SecureStore.getItemAsync(STORAGE_KEY_CONNECTION);
+  if (raw !== null) return parseSavedConnectionRecord(raw);
+  const legacy = await readLegacyConnection();
+  if (legacy === UNVERIFIABLE_LEGACY) {
+    // Never pair a url with a token we cannot prove belongs to it (it could be
+    // a new server's url beside the old server's token). Drop the pair so it is
+    // not retried every launch and the stale token does not linger; the user
+    // re-pairs once.
+    await deleteLegacyConnectionKeys().catch(() => {});
+    return null;
+  }
+  if (!legacy) return null;
+  try {
+    await SecureStore.setItemAsync(STORAGE_KEY_CONNECTION, serializeSavedConnectionRecord(legacy.url, legacy.token, legacy));
+  } catch {
+    // Not migrated: the legacy items stay untouched and are retried next launch.
+    return legacy;
+  }
+  await deleteLegacyConnectionKeys().catch(() => {});
+  return legacy;
+}
+
+/**
+ * Persist the connection record as one atomic SecureStore write. Rejects when
+ * the write fails, so the caller can report it; the previous record then stays
+ * whole.
+ */
 export async function saveConnection(
   url: string,
   token: string,
   extras?: SavedConnectionExtras,
 ): Promise<void> {
   return serializeConnectionWrite(async () => {
-    try {
-      await SecureStore.setItemAsync(STORAGE_KEY_URL, url);
-      await SecureStore.setItemAsync(STORAGE_KEY_TOKEN, token);
-      // Only persist a metadata blob when there's something to store; otherwise
-      // delete any stale one so a fresh server (no LAN) can't inherit old fields.
-      const meta: SavedConnectionExtras = {};
-      if (extras?.lanUrl) meta.lanUrl = extras.lanUrl;
-      if (extras?.lanVerified) meta.lanVerified = true;
-      if (extras?.tunnelUrl) meta.tunnelUrl = extras.tunnelUrl;
-      // #5536 — the pinned E2E identity travels in the same metadata blob.
-      if (extras?.pinnedIdentityKey) meta.pinnedIdentityKey = extras.pinnedIdentityKey;
-      if (Object.keys(meta).length > 0) {
-        await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
-      } else {
-        await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
-      }
-    } catch {
-      // Storage not available (e.g. Expo Go limitations)
-    }
+    await SecureStore.setItemAsync(STORAGE_KEY_CONNECTION, serializeSavedConnectionRecord(url, token, extras));
+    // Legacy leftovers are ignored once the record exists; drop them if we can.
+    await deleteLegacyConnectionKeys().catch(() => {});
   });
+}
+
+function warnSaveConnectionFailed(err: unknown): void {
+  console.warn('[persist] Saved connection was not written:', err instanceof Error ? err.message : err);
 }
 
 export async function loadConnection(): Promise<SavedConnection | null> {
   try {
-    const url = await SecureStore.getItemAsync(STORAGE_KEY_URL);
-    const token = await SecureStore.getItemAsync(STORAGE_KEY_TOKEN);
-    if (!url || !token) return null;
-    const conn: SavedConnection = { url, token };
-    try {
-      const rawMeta = await SecureStore.getItemAsync(STORAGE_KEY_LAN_META);
-      if (rawMeta) {
-        const meta = JSON.parse(rawMeta) as SavedConnectionExtras;
-        // Validate types defensively — a tampered/stale blob must not flow
-        // unverified LAN state through to the endpoint selector.
-        if (typeof meta.lanUrl === 'string' && /^ws:\/\//i.test(meta.lanUrl)) {
-          conn.lanUrl = meta.lanUrl;
-        }
-        if (meta.lanVerified === true && conn.lanUrl) conn.lanVerified = true;
-        if (typeof meta.tunnelUrl === 'string') conn.tunnelUrl = meta.tunnelUrl;
-        // #5536 — restore the pinned identity (base64 string) if present.
-        if (typeof meta.pinnedIdentityKey === 'string' && meta.pinnedIdentityKey) {
-          conn.pinnedIdentityKey = meta.pinnedIdentityKey;
-        }
-      }
-    } catch {
-      // Corrupt metadata — drop it, keep the legacy url+token.
-    }
-    return conn;
+    const raw = await SecureStore.getItemAsync(STORAGE_KEY_CONNECTION);
+    // The record, once present, is authoritative: never fall back to legacy items.
+    if (raw !== null) return parseSavedConnectionRecord(raw);
+    return await serializeConnectionWrite(migrateLegacyConnection);
   } catch {
     // Storage not available
   }
@@ -1961,7 +2057,7 @@ export function persistVerifiedConnection(
     lanVerified: next.lanVerified,
     tunnelUrl: next.tunnelUrl,
     pinnedIdentityKey: next.pinnedIdentityKey,
-  });
+  }).catch(warnSaveConnectionFailed);
   useConnectionLifecycleStore.getState().setSavedConnection(next);
   return next;
 }
@@ -2015,7 +2111,7 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
     lanVerified: next.lanVerified,
     tunnelUrl: next.tunnelUrl,
     pinnedIdentityKey: next.pinnedIdentityKey,
-  });
+  }).catch(warnSaveConnectionFailed);
   useConnectionLifecycleStore.getState().setSavedConnection(next);
   if (_connectionContext?.token === next.token && connectionMatchesEndpoint(_connectionContext.savedConnection, prev.url)) _connectionContext.savedConnection = next;
   return true;
@@ -2035,14 +2131,18 @@ export async function clearSavedCredentials(opts?: { onlyIfToken?: string }): Pr
     // #9600 — with `onlyIfToken`, re-check ownership inside the serialized write: a
     // pairing saved since the caller decided must survive. No-op (false) otherwise.
     if (opts?.onlyIfToken !== undefined) {
-      const current = await SecureStore.getItemAsync(STORAGE_KEY_TOKEN);
+      // #9939 — the record is authoritative; legacy items count only before migration.
+      const raw = await SecureStore.getItemAsync(STORAGE_KEY_CONNECTION);
+      const current = raw !== null
+        ? parseSavedConnectionRecord(raw)?.token ?? null
+        : await SecureStore.getItemAsync(LEGACY_KEY_TOKEN);
       if (current !== opts.onlyIfToken) return;
     }
     // A failed delete throws: the record survives and the caller must know.
-    // Token first: a partial failure then leaves no dialable record behind.
-    await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
-    await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
-    await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
+    // Legacy items first: were the record deleted first, a failure after it would
+    // leave legacy items that the next load migrates back into a record.
+    await deleteLegacyConnectionKeys();
+    await SecureStore.deleteItemAsync(STORAGE_KEY_CONNECTION);
     deleted = true;
   });
   return deleted;
