@@ -5776,7 +5776,7 @@ export class SessionManager extends EventEmitter {
     try {
       const saved = this._serializeSessionEntry(sessionId, entry)
       if (saved && saved.createdAt == null && typeof entry.createdAt === 'number') saved.createdAt = entry.createdAt
-      const status = this._sessionArchive.enqueue(saved, reason)?.status
+      const status = this._sessionArchive.enqueue(withPendingFollowUpsMarked(saved), reason)?.status
       if (status === 'failed') log.warn(`Session ${sessionId} was closed but could not be archived`)
       return status
     } catch (err) {
@@ -6331,7 +6331,8 @@ export class SessionManager extends EventEmitter {
         message: `No failed-restore entry for session ${sessionId}`,
       }
     }
-    return { ok: true, ...pageHistory(parked.saved?.history, { offset, limit }, this._history) }
+    // #9802: read a marked copy so a queued follow-up shows as not sent; the parked payload stays as-is for retry.
+    return { ok: true, ...pageHistory(withPendingFollowUpsMarked(parked.saved)?.history, { offset, limit }, this._history) }
   }
 
   /**

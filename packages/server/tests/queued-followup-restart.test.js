@@ -50,6 +50,7 @@ registerProvider('fake-queue-9802', FakeQueueSession)
 const dir = mkdtempSync(join(tmpdir(), 'chroxy-9802-'))
 after(() => rmSync(dir, { recursive: true, force: true }))
 let n = 0
+const QUEUED = 'zq-distinctive-follow-up-7731'
 const tick = () => new Promise((resolve) => process.nextTick(resolve))
 
 describe('a follow-up still queued across a daemon restart (#9802)', () => {
@@ -228,12 +229,14 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
 
   describe('a session archived without being restored (stale past the inactivity TTL)', () => {
     /** The state file a daemon left behind, then a boot a day later. */
-    async function bootStale({ trimEntry = false } = {}) {
-      const ctx = busyWithB()
+    async function bootStale({ trimEntry = false, text = 'B' } = {}) {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, text, 'm-B')
       ctx.mgr._flushPersist()
       const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
       const s0 = file.sessions[0]
-      assert.deepEqual(s0.pendingFollowUps, [{ id: 'm-B', text: 'B' }])
+      assert.deepEqual(s0.pendingFollowUps, [{ id: 'm-B', text }])
       if (trimEntry) s0.history = s0.history.filter((e) => e.messageId !== 'm-B')
       s0.lastActivityAt = Date.now() - 25 * 60 * 60 * 1000
       writeFileSync(ctx.stateFilePath, JSON.stringify(file))
@@ -254,10 +257,63 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       assert.equal(JSON.stringify(buildContinuationSeed(entries)).includes('A'), true, 'control: sent text is seeded')
     })
 
+    it('the continuation seed omits a distinctive queued text and counts only the sent message', async () => {
+      const entries = await bootStale({ text: QUEUED })
+      const seed = buildContinuationSeed(entries)
+      assert.equal(seed.text.includes(QUEUED), false)
+      assert.equal(seed.text.includes('User: A'), true, 'control: sent text is seeded')
+      assert.equal(seed.messagesIncluded, 1)
+    })
+
     it('a trimmed entry is re-added from the persisted text and marked', async () => {
       const entries = await bootStale({ trimEntry: true })
       assert.equal(bubble(entries, 'm-B').content, 'B')
       assert.ok(bubble(entries, 'm-B').notSentReason)
+    })
+  })
+
+  describe('a session closed live with a follow-up still queued', () => {
+    it('archives it as not sent and keeps its text out of the continuation seed', async () => {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, QUEUED, 'm-B')
+      ctx.mgr.destroySession(ctx.sid)
+      await ctx.mgr.whenArchiveIdle()
+      const [row] = ctx.mgr.listArchivedSessions().sessions
+      assert.ok(row, 'archived')
+      const { entries } = await ctx.mgr.getArchivedSessionHistory(row.archiveId)
+      const b = entries.find((e) => e.messageType === 'user_input' && e.messageId === 'm-B')
+      assert.ok(b?.notSentReason, 'marked not sent in the archive')
+      const seed = buildContinuationSeed(entries)
+      assert.equal(seed.text.includes(QUEUED), false)
+      assert.equal(seed.messagesIncluded, 1)
+    })
+  })
+
+  describe('a parked failed restore with a follow-up still queued', () => {
+    function parked({ trimEntry = false } = {}) {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, QUEUED, 'm-B')
+      ctx.mgr._flushPersist()
+      const payload = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8')).sessions[0]
+      if (trimEntry) payload.history = payload.history.filter((e) => e.messageId !== 'm-B')
+      const mgr = start(join(dir, `state-${++n}.json`))
+      mgr._registerFailedRestore({ ...payload, id: 'parked-1' }, Object.assign(new Error('cwd gone'), { code: 'CWD_MISSING' }))
+      return mgr
+    }
+    const b = (mgr) => mgr.getFailedRestoreHistory('parked-1').entries.find((e) => e.messageId === 'm-B')
+
+    it('shows it as not sent in the history view and keeps the parked payload for retry', () => {
+      const mgr = parked()
+      assert.ok(b(mgr)?.notSentReason)
+      assert.deepEqual(mgr._failedRestores.get('parked-1').saved.pendingFollowUps, [{ id: 'm-B', text: QUEUED }])
+    })
+
+    it('shows a trimmed one from the persisted text', () => {
+      const mgr = parked({ trimEntry: true })
+      assert.equal(b(mgr)?.content, QUEUED)
+      assert.ok(b(mgr)?.notSentReason)
     })
   })
 })
