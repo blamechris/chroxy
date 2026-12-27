@@ -404,3 +404,167 @@ describe('what the second and third review rounds found (#9892)', () => {
     } finally { h.destroy() }
   })
 })
+
+describe('follow-ups from the #9983 review (#9986)', () => {
+  /** What the client ends up showing for reply m1: the last snapshot written, plus every live delta after it. */
+  const shown = (h, name) => {
+    const frames = h.wires[name]
+    const at = frames.map((f) => f.type === 'message' && f.messageType === 'response').lastIndexOf(true)
+    return frames.slice(Math.max(at, 0)).map((f) => (f.type === 'stream_delta' ? f.delta : f.type === 'message' && f.messageType === 'response' ? f.content : '')).join('')
+  }
+
+  it('a client that unsubscribes and resubscribes while its first replay is parked is neither duplicated nor short', async () => {
+    const h = harness()
+    try {
+      const rec = h.add('A')
+      const manager = new WsClientManager()
+      manager.subscribe(rec, SID)
+      h.emit(1)
+      h.sockets.A.bufferedAmount = 300_000 // parks the replay lane
+      await h.replay('A', { forceFull: true }) // replay 1 holds m1
+      rec.activeSessionId = null
+      manager.unsubscribe(rec, SID) // leaves the session while replay 1 is queued
+      assert.equal(rec._replayDeltaSkip?.get(`${SID}:m1`)?.holds, 1, 'replay 1 still owes its hold')
+      manager.subscribe(rec, SID)
+      rec.activeSessionId = SID
+      await h.replay('A', { forceFull: true }) // replay 2, queued behind replay 1
+      h.emit(2); h.window()
+      h.sockets.A.bufferedAmount = 0
+      await sleep(120)
+      h.emit(3); h.window()
+      assert.equal(shown(h, 'A'), chunk(1) + chunk(2) + chunk(3))
+      assert.deepEqual(h.closes.A, [])
+    } finally { h.destroy() }
+  })
+
+  it('two concurrent holds set no skip until the last snapshot is written, and the last one covers the buffer', () => {
+    const client = {}
+    holdStreamForSnapshot(client, SID, 'm1')
+    holdStreamForSnapshot(client, SID, 'm1')
+    const f = (d) => ({ type: 'stream_delta', sessionId: SID, messageId: 'm1', delta: d })
+    assert.equal(trimCoveredDelta(client, f('aa')), null, 'held while either snapshot is pending')
+    assert.equal(settleSnapshotHold(client, SID, 'm1', 'written', 4), false)
+    assert.equal(client._replayDeltaSkip.get(`${SID}:m1`).skip, 0, 'the first write leaves no skip')
+    assert.equal(trimCoveredDelta(client, f('bb')), null, 'still held for the second')
+    assert.equal(settleSnapshotHold(client, SID, 'm1', 'written', 6), false)
+    assert.equal(trimCoveredDelta(client, f('abc')), null)
+    const tail = f('defghi')
+    assert.deepEqual(trimCoveredDelta(client, tail), f('ghi'), 'the second snapshot is what the client keeps: only its 6 are skipped')
+  })
+
+  it('two concurrent replays for one client: the reply is shown once', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      await h.replay('A', { forceFull: true })
+      h.emit(2); h.window()
+      h.sockets.A.bufferedAmount = 0
+      await sleep(150)
+      h.emit(3); h.window()
+      assert.equal(shown(h, 'A'), chunk(1) + chunk(2) + chunk(3))
+    } finally { h.destroy() }
+  })
+
+  it('two clients, one reconnecting: the other keeps its live frames whole', async () => {
+    const h = harness()
+    try {
+      h.add('A'); h.add('B')
+      h.emit(1)
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      h.emit(2); h.window()
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      h.emit(3); h.window()
+      assert.equal(h.liveText('B'), chunk(1) + chunk(2) + chunk(3))
+      assert.equal(shown(h, 'A'), chunk(1) + chunk(2) + chunk(3))
+    } finally { h.destroy() }
+  })
+
+  it('a second replay that cannot hold the stream (oversize) does not duplicate the first snapshot\'s tail', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      await h.replay('A', { forceFull: true }) // snapshot 1 carries chunk 1, skip 9
+      h.session.emit('stream_delta', { messageId: 'm1', delta: 'P'.repeat(600 * 1024) })
+      await h.replay('A', { forceFull: true }) // replay 2: reply is oversize, not held, placeholder
+      h.window()
+      h.emit(2); h.window()
+      const text = shown(h, 'A')
+      // Exactly: the not-replayed placeholder (it carries no reply text), then the one live chunk after it.
+      // Chunk 1 was in the first snapshot and trimmed from the live frame, so it appears nowhere twice.
+      assert.match(text, /^\[Not replayed: this entry is about \d+ KB[^\]]*\]CHUNK-02\n$/)
+    } finally { h.destroy() }
+  })
+
+  it('a reply that ends normally while its snapshot waits is delivered once by catch-up, with no resync', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      h.window() // on the wire before the replay: nothing is buffered, so nothing is dropped
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      h.session.emit('stream_end', { messageId: 'm1' }) // the recorded reply is in the ring
+      h.sockets.A.bufferedAmount = 0
+      await sleep(150)
+      assert.deepEqual(h.closes.A, [], 'no spurious resync')
+      const copies = h.wires.A.filter((f) => f.type === 'message' && f.messageType === 'response' && f.content.includes(chunk(1)))
+      assert.equal(copies.length, 1, 'the reply is delivered exactly once')
+      const afterStart = h.wires.A.slice(h.wires.A.map((f) => f.type).lastIndexOf('history_replay_start'))
+      assert.equal(afterStart.some((f) => f.type === 'stream_delta' && f.delta.includes(chunk(1))), false)
+    } finally { h.destroy() }
+  })
+
+  it('a thinking stream on its own id neither takes nor is trimmed by the reply\'s skip', () => {
+    const client = {}
+    holdStreamForSnapshot(client, SID, 'm1')
+    settleSnapshotHold(client, SID, 'm1', 'written', 9)
+    const thinking = { type: 'stream_delta', sessionId: SID, messageId: 'm1-thinking-1', delta: 'hmm', thinking: true }
+    assert.equal(trimCoveredDelta(client, thinking), thinking)
+    const sameId = { type: 'stream_delta', sessionId: SID, messageId: 'm1', delta: 'hmm', thinking: true }
+    assert.equal(trimCoveredDelta(client, sameId), sameId, 'a thinking frame is never trimmed by a reply skip')
+    assert.equal(client._replayDeltaSkip.get(`${SID}:m1`).skip, 9)
+  })
+
+  it('a reply that ends while its snapshot waits with nothing dropped still resyncs when catch-up cannot carry it', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      h.window() // chunk 1 is on the wire: nothing will be dropped
+      for (let i = 0; i < 100; i++) h.mgr._recordHistory(SID, 'message', { type: 'user_input', content: `later ${i}`, timestamp: 10 + i })
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      h.session.emit('stream_end', { messageId: 'm1' }) // nothing was held, so nothing dropped
+      h.hooks.frame = (name, frame) => { if (name === 'A' && frame.content === 'later 0') h.sockets.A.bufferedAmount = 300_000 }
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      for (let i = 0; i < 1100; i++) h.mgr._recordHistory(SID, 'message', { type: 'user_input', content: `newer ${i}`, timestamp: 1000 + i })
+      assert.equal(h.mgr.getHistory(SID).some((e) => e.messageType === 'response' && e.messageId === 'm1'), false, 'precondition: the recorded reply left the ring')
+      h.sockets.A.bufferedAmount = 0
+      await sleep(80)
+      assert.deepEqual(h.closes.A, [1013])
+    } finally { h.destroy() }
+  })
+
+  it('a non-terminal error leaves a stale skip that the next stream_start of that id clears', async () => {
+    const h = harness()
+    try {
+      const rec = h.add('A')
+      h.emit(1)
+      await h.replay('A', { forceFull: true })
+      h.broadcaster._broadcastToSession(SID, { type: 'message', messageType: 'error', content: 'boom' })
+      assert.equal(rec._replayDeltaSkip.size, 1, 'the error retires nothing')
+      h.window()
+      h.session.emit('stream_end', { messageId: 'm1' })
+      h.session.emit('stream_start', { messageId: 'm1' })
+      h.session.emit('stream_delta', { messageId: 'm1', delta: 'NEW' }); h.window()
+      assert.equal(h.liveText('A'), 'NEW')
+    } finally { h.destroy() }
+  })
+})

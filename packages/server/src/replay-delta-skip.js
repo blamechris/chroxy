@@ -19,8 +19,9 @@
  *     are trimmed from the next live frame(s) for this client.
  *
  * A snapshot that is not written (the stream ended, the entry was too large, the
- * client left the session) settles the hold without a skip; held frames are sent
- * after all when the snapshot is not what carries their text. Records are dropped
+ * client left the session) settles the hold without a skip. When frames were held back and
+ * the snapshot is not what carries their text, the replay closes the socket (1013) so the
+ * client reconnects and resyncs; held frames are never released. Records are dropped
  * when their stream starts or ends and when the client stops viewing the session
  * (`clearStreamRecords`, `clearSessionRecords`), so an id the server reuses never
  * meets a stale record. Every other client, and every frame no record covers, goes
@@ -119,6 +120,9 @@ export function dropSessionSkips(client, sessionId) {
 export function trimCoveredDelta(client, message) {
   const records = client?._replayDeltaSkip
   if (!records || records.size === 0 || message?.type !== 'stream_delta' || typeof message.delta !== 'string') return message
+  // The normalizer buffers no length for a thinking stream, so nothing is ever recorded for one; this
+  // keeps that true even if a thinking frame ever shared a reply's id.
+  if (message.thinking === true) return message
   const key = keyOf(message.sessionId, message.messageId)
   const rec = records.get(key)
   if (!rec) return message
