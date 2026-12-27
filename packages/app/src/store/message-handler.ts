@@ -3781,8 +3781,17 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // so a stale "Queued" bubble (from a dropped/late message_dequeued) self-heals
       // on this turn boundary. Null when the server sent no queueLength (older).
       const queueReconcile = handleResultQueueReconcile(msg, get().activeSessionId);
-      // Notify if a background session just finished (was streaming)
-      if (targetId && get().sessionStates[targetId]?.streamingMessageId) {
+      // #10054 — notify when a background session just finished a live turn.
+      // The daemon ends a turn with stream_end -> result -> agent_idle, and
+      // stream_end already nulled `streamingMessageId`, so that cannot be the
+      // signal. `isIdle === false` (set by agent_busy at turn start) survives
+      // until the trailing agent_idle, which also makes this fire once per turn.
+      // A replayed result is history, never a fresh completion.
+      if (
+        targetId &&
+        get().sessionStates[targetId]?.isIdle === false &&
+        !isSessionReplaying(targetId)
+      ) {
         pushSessionNotification(targetId, 'completed', 'Task completed');
       }
       {
