@@ -26,6 +26,7 @@
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 import { resolveSessionId } from './_shared'
 import { getReplayWindowDepth } from '../replay-reconcile'
+import { isRefusedNotSent, type InputDeliveryMap } from '../input-delivery'
 
 /**
  * Subset of session-state the queue handlers read to reconcile a faked-fresh
@@ -336,6 +337,49 @@ export function markFollowUpNotSent(
   const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id)
   if (at === -1 || messages[at]!.notSent !== undefined) return messages
   return messages.map((m, i) => (i === at ? { ...m, notSent: reason } : m))
+}
+
+/**
+ * #9972 — re-apply "Not sent" to the messages the daemon refused, after a history replay.
+ *
+ * The daemon records a user message at admission, so a refused one is not in its history. A full
+ * rebuild drops the page's own bubble with the rest of the old prefix; a replay that does hold
+ * the entry brings it back unmarked. Either way the person would see a message that was never
+ * delivered read as delivered, or vanish. The page still knows: the input delivery record says
+ * which ids were refused, and a bubble already marked `refused` says so itself (what a reload
+ * restores from storage, where the record is gone).
+ *
+ * `messages` is the transcript after the replay; `previous` the one before it (the bubbles a
+ * rebuild discarded). A refused id present in `messages` unmarked is marked; one absent is
+ * carried from `previous` at the end, marked. A bubble with another mark keeps it. Returns
+ * `messages` itself when nothing changes, and never touches a message that was not refused.
+ */
+export function restoreRefusedNotSent(
+  messages: ChatMessage[],
+  previous: readonly ChatMessage[],
+  deliveries: InputDeliveryMap | undefined,
+): ChatMessage[] {
+  const refused = new Set<string>()
+  for (const m of previous) if (m.type === 'user_input' && m.notSent === NOT_SENT_REFUSED) refused.add(m.id)
+  for (const [id, record] of Object.entries(deliveries ?? {})) if (isRefusedNotSent(record)) refused.add(id)
+  if (refused.size === 0) return messages
+  const present = new Set<string>()
+  let changed = false
+  const marked = messages.map((m) => {
+    if (m.type !== 'user_input' || !refused.has(m.id)) return m
+    present.add(m.id)
+    if (m.notSent !== undefined) return m
+    changed = true
+    return { ...m, notSent: NOT_SENT_REFUSED }
+  })
+  const carried: ChatMessage[] = []
+  for (const m of previous) {
+    if (m.type !== 'user_input' || !refused.has(m.id) || present.has(m.id)) continue
+    present.add(m.id)
+    carried.push(m.notSent === NOT_SENT_REFUSED ? m : { ...m, notSent: m.notSent ?? NOT_SENT_REFUSED })
+  }
+  if (!changed && carried.length === 0) return messages
+  return [...marked, ...carried]
 }
 
 /**

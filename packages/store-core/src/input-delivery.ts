@@ -44,6 +44,21 @@ export function isRetrySafeNotDispatched(record: InputDeliveryRecord | undefined
     && record.retrySafe === true
 }
 
+/**
+ * #9844 / #9972 — the daemon REFUSED this input and it is not safe to retry: its bubble reads
+ * "Not sent". Not for a retry-safe refusal (the bubble goes and the draft returns), nor an ack
+ * about a different payload (`payload_mismatch`: the id was re-used), nor an id the daemon had
+ * already admitted (`admitted` is kept across later acks of the same id). One predicate for the
+ * live `input_ack` and for re-applying the mark after a history replay.
+ */
+export function isRefusedNotSent(record: InputDeliveryRecord | undefined): boolean {
+  return record?.status === 'rejected'
+    && record.delivery === 'not_dispatched'
+    && record.retrySafe !== true
+    && record.reason !== 'payload_mismatch'
+    && record.admitted !== true
+}
+
 function bounded(records: InputDeliveryMap): InputDeliveryMap {
   const entries = Object.entries(records)
   if (entries.length <= MAX_INPUT_DELIVERY_RECORDS) return records

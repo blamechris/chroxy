@@ -78,6 +78,7 @@ export {
   cancelInputDelivery,
   rejectInputDeliveryForConflict,
   isRetrySafeNotDispatched,
+  isRefusedNotSent,
   MAX_INPUT_DELIVERY_RECORDS,
 } from './input-delivery'
 export type {
@@ -815,6 +816,7 @@ export {
   // #9824 — a follow-up whose start failed / that was refused is marked; one cancelled by hand is removed
   NOT_SENT_START_FAILED,
   NOT_SENT_REFUSED,
+  restoreRefusedNotSent,
   removeFollowUpBubble,
   isNotSentWithoutStop,
   hasDiscardNoticeFor,
