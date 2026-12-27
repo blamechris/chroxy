@@ -3947,7 +3947,7 @@ describe('App', () => {
   // #9914: the restore notice (and the billing and "Decision needed" banners) was a bare grid
   // child of #app.with-sidebar with no placement, so it auto-placed into the sidebar's `auto`
   // column and stretched it to the banner's width. jsdom computes no layout, so assert the
-  // contract instead: every in-flow direct child of the grid has an explicit placement rule.
+  // contract instead: every in-flow direct child of the grid has explicit placement styles.
   it('places every banner that is a direct child of the sidebar grid (#9914)', async () => {
     stateOverrides = {
       connectionPhase: 'connected',
@@ -3955,6 +3955,7 @@ describe('App', () => {
       activeSessionId: 's1',
       startupRestoreReport: { id: 'c'.repeat(32), archivedInactive: 0, failedRestore: 2, unavailableDirectory: 0 },
       billingCanary: { warnings: [{ message: 'billing warning' }] },
+      serverExposure: { lanBind: true, quickTunnel: true },
     }
     const { container } = render(<App />)
     const app = container.querySelector('#app')!
@@ -3962,19 +3963,42 @@ describe('App', () => {
     const fs = await import('node:fs')
     const path = await import('node:path')
     const css = fs.readFileSync(path.resolve(__dirname, 'theme/components.css'), 'utf8')
-    const placed = (el: Element) => [...el.classList].some((cls) => {
-      const rule = css.match(new RegExp(`#app\\.with-sidebar\\s*>\\s*\\.${cls}\\s*\\{([^}]+)\\}`))?.[1]
-      return !!rule && /grid-column:/.test(rule) && /grid-row:/.test(rule)
-    }) || el.tagName === 'HEADER' || ['connection-announcer', 'toast-container'].includes(el.getAttribute('data-testid') ?? '') // out of flow
-    const unplaced = [...app.children].filter((el) => !placed(el)).map((el) => `${el.tagName}.${el.className}[${el.getAttribute('data-testid') ?? ''}]`)
-    expect(unplaced).toEqual([])
-    // The notice itself must sit inside a placed, full-width region.
-    for (const id of ['startup-restore-notice', 'billing-warning-banner']) {
-      let el: Element = screen.getByTestId(id)
-      while (el.parentElement !== app) el = el.parentElement!
-      const cls = [...el.classList].find((c) => new RegExp(`#app\\.with-sidebar\\s*>\\s*\\.${c}\\s*\\{`).test(css))!
-      const body = css.match(new RegExp(`#app\\.with-sidebar\\s*>\\s*\\.${cls}\\s*\\{([^}]+)\\}`))![1]
-      expect(body, id).toMatch(/grid-column:\s*1\s*\/\s*-1/)
+    const style = document.createElement('style')
+    style.textContent = css
+    document.head.append(style)
+    try {
+      // jsdom exposes grid shorthands without expanding their longhands.
+      const placement = (el: Element) => {
+        const computed = getComputedStyle(el)
+        const area = computed.gridArea.split('/').map((part) => part.trim())
+        const row = computed.gridRow.split('/').map((part) => part.trim())
+        const column = computed.gridColumn.split('/').map((part) => part.trim())
+        return {
+          rowStart: computed.gridRowStart || row[0] || area[0],
+          columnStart: computed.gridColumnStart || column[0] || area[1],
+          columnEnd: computed.gridColumnEnd || column[1] || area[3],
+        }
+      }
+      const unplaced = [...app.children].filter((el) => {
+        const { position } = getComputedStyle(el)
+        if (position === 'absolute' || position === 'fixed') return false
+        const { rowStart, columnStart } = placement(el)
+        return !rowStart || rowStart === 'auto' || !columnStart || columnStart === 'auto'
+      }).map((el) => `${el.tagName}.${el.className}[${el.getAttribute('data-testid') ?? ''}]`)
+      expect(unplaced).toEqual([])
+
+      // Billing shares the exposure banner's class, so placement alone cannot
+      // catch it moving out of this region and overlapping the exposure warning.
+      expect(screen.getByTestId('exposure-warning-banner')).toBeInTheDocument()
+      const region = screen.getByTestId('app-banner-region')
+      expect(region).toHaveClass('app-banner-region')
+      expect(region.parentElement).toBe(app)
+      for (const id of ['startup-restore-notice', 'billing-warning-banner']) {
+        expect(region, id).toContainElement(screen.getByTestId(id))
+      }
+      expect(placement(region)).toMatchObject({ columnStart: '1', columnEnd: '-1' })
+    } finally {
+      style.remove()
     }
   })
 
