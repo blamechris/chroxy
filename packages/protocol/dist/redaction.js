@@ -101,6 +101,12 @@ const quotedForm = (open, plain, esc, close) => String.raw `${open}(?:${plain}|$
 // matched here as well, in front of the unquoted form, which would otherwise take only
 // `-----BEGIN`, and the standalone PEM pattern could no longer find a start.
 const SENSITIVE_PATTERNS = [
+    // URL user-info: retain the scheme and user name; only the named group is secret.
+    // The left boundary permits one start per scheme run, preventing quadratic retries on
+    // long near-schemes. Scheme, user name and password runs have disjoint separators;
+    // authority runs exclude '/', so later scheme starts cannot overlap a failed scan.
+    // Run before key assignments so a user named "password" keeps the URL formatting.
+    /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/:@?#"<>`\\]*:(?<urlPassword>[^\s/?#"<>`\\]+)(?=@)/dg,
     // Bearer tokens in headers
     /Bearer\s+[A-Za-z0-9_\-./+=]{8,}/gi,
     // API tokens (base64url, UUID, hex) after common key names and the explicit
@@ -297,7 +303,7 @@ export function resetRedactionFallbackWarningForTest() {
  * existing redaction behavior, hoisted so the tool-broadcast path reuses the
  * exact same patterns and replacement rules.
  *
- * - `SENSITIVE_PATTERNS` keep the key name and redact only the value.
+ * - `SENSITIVE_PATTERNS` keep the key name or URL prefix and redact only the secret.
  * - `API_KEY_PATTERNS` redact the whole match (bare `[REDACTED]`).
  *
  * @param {string} msg
@@ -323,7 +329,11 @@ export function redactValue(msg) {
 function applyRedaction(msg) {
     let result = msg;
     for (const pattern of SENSITIVE_PATTERNS) {
-        result = result.replace(pattern, (match) => {
+        result = result.replace(pattern, (match, ...captures) => {
+            const groups = captures.at(-1);
+            if (groups?.urlPassword !== undefined) {
+                return match.slice(0, match.length - groups.urlPassword.length) + '[REDACTED]';
+            }
             // Keep the key name, redact the value
             const colonIdx = match.indexOf(':');
             const eqIdx = match.indexOf('=');

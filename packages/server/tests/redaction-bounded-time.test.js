@@ -47,8 +47,15 @@ const cpuMs = (fn) => {
 const dashes = (label) => ['-----', label, '-----'].join('')
 
 const GRAMMAR = [
-  [SENSITIVE_PATTERNS[0], ['Bearer ' + ' '.repeat(64), 'Bearer\t', 'Bearer ab', 'Bearer abcdefg ', 'Bearer Bearer ']],
-  [SENSITIVE_PATTERNS[1], [
+  [SENSITIVE_PATTERNS[0], [
+    'a', 'a-', 'a.b+', 'a://', 'a://user', 'a://user:', 'a://user:near-miss',
+    'a://user:with:colons:', 'a://user:demo@host ', 'a://user:demo/path ',
+    'a://user:demo?query ', 'a://user:demo#fragment ', 'a://user@host:1234 ',
+    "a://user:it's-demo@host ", 'a://user:demo@pass@host ', 'a://user:demo@',
+    'a://user:demo '.repeat(2), 'a://user:demo:a://user:',
+  ]],
+  [SENSITIVE_PATTERNS[1], ['Bearer ' + ' '.repeat(64), 'Bearer\t', 'Bearer ab', 'Bearer abcdefg ', 'Bearer Bearer ']],
+  [SENSITIVE_PATTERNS[2], [
     'token' + ' '.repeat(64), 'token=' + ' '.repeat(64), 'secret:\t', 'token= ',
     'token="', "token='", 'token=\\"', 'token="' + 'x'.repeat(1100), "password='" + 'y'.repeat(1030),
     'token=\\"' + 'z'.repeat(1030), 'api_key": "a\\"', 'token=abcdefg', 'token=' + 'a'.repeat(7) + ' ',
@@ -500,7 +507,7 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
   })
 
   it('a non-string is masked without using the one warning a real failure needs', async () => {
-    const pattern = SENSITIVE_PATTERNS[0]
+    const pattern = SENSITIVE_PATTERNS[1]
     await settle()
     resetRedactionFallbackWarningForTest()
     const seen = []
@@ -525,7 +532,7 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
   })
 
   it('redactValue masks everything when a pattern throws', () => {
-    const pattern = SENSITIVE_PATTERNS[0]
+    const pattern = SENSITIVE_PATTERNS[1]
     Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
     try {
       assert.equal(redactValue('anything at all'), '[REDACTED]')
@@ -538,7 +545,7 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
   it('a fallback says so once: one process warning with a code and the error name only, none for the second', async () => {
     const warnings = []
     const onWarning = (w) => warnings.push(w)
-    const pattern = SENSITIVE_PATTERNS[0]
+    const pattern = SENSITIVE_PATTERNS[1]
     const forceThrow = () => {
       Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('secret-looking message abcdefgh12345') } })
       try {

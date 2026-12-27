@@ -142,7 +142,8 @@ export function redactSensitivePreservingEscapes(s, fill = 'X') {
       pattern.lastIndex = 0
       let match
       while ((match = pattern.exec(stripped)) !== null) {
-        for (let k = match.index; k < match.index + match[0].length; k++) chars[map[k]] = fill
+        const [start, end] = match.indices?.groups?.urlPassword ?? [match.index, match.index + match[0].length]
+        for (let k = start; k < end; k++) chars[map[k]] = fill
         changed = true
         if (match[0].length === 0) pattern.lastIndex++ // guard against a zero-width match
       }
