@@ -2769,7 +2769,9 @@ export class SdkSession extends BaseSession {
       }
       // #10059: a stall already ended this turn for the client (stream_end,
       // synthetic result, error). Its query's teardown error is not reported.
-      if (streamState.hasStreamStarted) {
+      // #10083: not for a superseded turn: its stream already ended for the
+      // client (hard timeout), and this one would end the successor's.
+      if (streamState.hasStreamStarted && !supersededByNewerTurn()) {
         emitGuarded('stream_end', { messageId })
       }
       // #4881: capture-and-clear before any branch so the flag never leaks
@@ -2783,7 +2785,9 @@ export class SdkSession extends BaseSession {
       // that had already failed.
       const userStopEndedTurn = this._permissions.isUserStopInFlight()
       if (wasIntentionalStop) endedByUserStop = true
-      if (!this._destroying && !stalled()) {
+      // #10083: a superseded turn is over for the client (its hard timeout
+      // ended it); its late `error` would surface in the successor's turn.
+      if (!this._destroying && !stalled() && !supersededByNewerTurn()) {
         if (closedAfterResult && isQueryCloseError(err)) {
           // #8300: finishTurn already emitted this turn's result and closed
           // the query on purpose (background work was still live); the abort
@@ -2829,8 +2833,9 @@ export class SdkSession extends BaseSession {
           // session down and removed its listeners, so emitting here would fire
           // on a dead EventEmitter (Node throws on an unhandled 'error'). Re-check
           // teardown after the await before surfacing anything.
-          if (this._destroying) {
+          if (this._destroying || supersededByNewerTurn()) {
             // fall through to _clearMessageState below; destroy() owns the UX
+            // (#10083: a successor that claimed the session during the await owns it)
           } else if (containerGone) {
             ;(this._log || log).warn(`Container vanished during turn: ${containerGone.message}`)
             emitTurnEvent('error', containerGone)
