@@ -1,4 +1,4 @@
-import { reconnectConnectionIdentity, captureConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint, type ConnectionIdentityTarget } from '@chroxy/store-core';
+import { isWireMessage, reconnectConnectionIdentity, captureConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint, type ConnectionIdentityTarget } from '@chroxy/store-core';
 /**
  * Connection store — Zustand store managing WebSocket connection,
  * session state, and all server communication.
@@ -227,7 +227,7 @@ import {
   // again (the app's used to sweep only the active session).
   clearTransientSessionState as clearSharedTransientStreamAndPlanState,
 } from '@chroxy/store-core';
-import { decrypt, DIRECTION_SERVER, type EncryptedEnvelope } from './crypto';
+import { decrypt, DIRECTION_SERVER } from './crypto';
 import { beginHistoryRequest, settleHistoryViewsOnDrop, HISTORY_PAGE_SIZE } from './history-views';
 // #5184: header cost-badge mode union, default, and runtime guard. Lives in
 // a plain `lib/` module (no React dependency) so the store layer doesn't
@@ -3706,6 +3706,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       } catch {
         return;
       }
+      if (!isWireMessage(msg)) return;
       let encryptedFrame = false;
       // Decrypt incoming encrypted messages
       const encState = getEncryptionState();
@@ -3716,8 +3717,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
           return;
         }
         try {
-          msg = decrypt(msg as EncryptedEnvelope, encState.sharedKey, encState.recvNonce, DIRECTION_SERVER);
+          msg = decrypt({ type: 'encrypted', d: msg.d, n: msg.n }, encState.sharedKey, encState.recvNonce, DIRECTION_SERVER);
           setEncryptionState({ ...encState, recvNonce: encState.recvNonce + 1 });
+          // The authenticated envelope consumes its nonce even if its body is
+          // malformed, so the next valid encrypted frame can still be read.
+          if (!isWireMessage(msg)) return;
           encryptedFrame = true;
         } catch (err) {
           console.error('[crypto] Decryption failed:', err);
