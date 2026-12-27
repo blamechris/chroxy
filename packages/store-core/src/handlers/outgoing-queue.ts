@@ -532,6 +532,27 @@ function buildDiscardNotice(clientMessageId: string | undefined, cause: string =
 }
 
 /**
+ * #9955 — record that the person pressed Cancel on the entry (call it once the
+ * `cancel_queued` frame has gone out). The entry stays; the daemon's answer settles
+ * it. A snapshot that does not list a marked entry removes it even while it is
+ * still `'pending'` (never acknowledged): the cancel travelled the same socket
+ * after the send, so the daemon had seen the send before it answered. An entry
+ * nobody cancelled keeps the in-flight protection. Returns `current` unchanged when
+ * no entry matches or it is already marked.
+ */
+export function markQueuedCancelRequested(
+  current: QueuedSessionMessage[],
+  id: string,
+): QueuedSessionMessage[] {
+  const idx = current.findIndex((m) => m.clientMessageId === id)
+  const hit = idx === -1 ? undefined : current[idx]
+  if (!hit || hit.cancelRequested) return current
+  const next = current.slice()
+  next[idx] = { ...hit, cancelRequested: true }
+  return next
+}
+
+/**
  * #5937 — remove a queued entry by `clientMessageId`. Used by the dequeue
  * handler and available for a client-initiated cancel. Returns `current`
  * unchanged when no entry matches (so the patch is a no-op). When `id` is
@@ -765,7 +786,12 @@ function parseSnapshotIds(raw: unknown, max: number): string[] | null {
  *     sent" notice and `flush` / `cancelled` the same removal). A pending entry
  *     counts: the cut can swallow the acknowledgement as well as the dequeue.
  *   - NOT listed, no record, `'pending'`: untouched. It may never have reached
- *     the server; the send path owns it.
+ *     the server; the send path owns it. Exception (#9955): an entry the
+ *     person cancelled (`cancelRequested`) leaves quietly, as a flush does. The cancel
+ *     was sent on the same socket after the send, so a snapshot the daemon answers to
+ *     it is taken after the daemon saw the send; absence then means it holds nothing.
+ *     An entry nobody cancelled is still protected from a snapshot that predates its
+ *     arrival.
  *   - NOT listed, no record, `'confirmed'`: the daemon knows nothing about it
  *     (it restarted, which empties the in-memory queue and record, or the record
  *     rolled over). The entry may well have run while the page was away, so it
@@ -829,7 +855,7 @@ export function handleOutgoingQueueSnapshot(
       (m) =>
         hasId(m) &&
         !queuedIds.has(m.clientMessageId) &&
-        (m.status === 'confirmed' || reasons.has(m.clientMessageId)),
+        (m.status === 'confirmed' || m.cancelRequested === true || reasons.has(m.clientMessageId)),
     )
   const dequeueFor = (m: QueuedSessionMessage) =>
     handleMessageDequeued(

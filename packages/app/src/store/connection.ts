@@ -191,6 +191,7 @@ import {
   // table); these only seed/clear the local bubble so the queued state renders
   // immediately without waiting on the round-trip.
   enqueueOptimisticQueuedMessage,
+  markQueuedCancelRequested,
   removeQueuedMessage,
   // #7603: the one place the container-lost fields are cleared, shared with the
   // dashboard so a dismiss means the same thing on both clients.
@@ -2426,8 +2427,13 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // bubble here, before the answer, made the pressing page differ from both. Only the
     // delivery record is cancelled now: a cancelled message must never be re-sent.
     if (sid && get().sessionStates[sid]) {
+      // #9955: mark the entry as cancelled by the person. If the daemon never acknowledged
+      // it (still 'pending') and answers this cancel with a snapshot that does not list it,
+      // the snapshot reconcile removes it on that evidence; an uncancelled pending entry
+      // (in flight) is still left alone.
       updateSession(sid, (ss) => ({
         inputDeliveries: cancelInputDelivery(ss.inputDeliveries, clientMessageId),
+        queuedMessages: markQueuedCancelRequested(ss.queuedMessages ?? [], clientMessageId),
       }));
     }
     return 'sent';

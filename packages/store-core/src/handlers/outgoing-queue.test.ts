@@ -7,6 +7,7 @@ import {
   enqueueOptimisticQueuedMessage,
   removeQueuedMessage,
   reconcileQueueLength,
+  markQueuedCancelRequested,
 } from './outgoing-queue'
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 
@@ -449,5 +450,34 @@ describe('handleOutgoingQueueSnapshot — the reply to a cancel the daemon canno
     )
     expect(b!.applyTo([confirmed('m1', 'sent')]).queuedMessages).toEqual([])
     expect(b!.reconcileMessages).toBeUndefined() // no bubble is removed for a flush
+  })
+})
+
+describe('a cancelled entry that was never acknowledged (#9955)', () => {
+  const snap = (queued: string[]) =>
+    handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: queued, queueLength: queued.length, recentlyDequeued: [] }, 's1')!
+
+  it('markQueuedCancelRequested marks only the named entry, and is a no-op for an unknown or already-marked one', () => {
+    const q = [pending('m1', 'a'), pending('m2', 'b')]
+    const marked = markQueuedCancelRequested(q, 'm1')
+    expect(marked.map((m) => m.cancelRequested)).toEqual([true, undefined])
+    expect(markQueuedCancelRequested(marked, 'm1')).toBe(marked)
+    expect(markQueuedCancelRequested(q, 'nope')).toBe(q)
+  })
+
+  it('a snapshot that does not list a cancelled pending entry removes it', () => {
+    const q = markQueuedCancelRequested([pending('m1', 'a')], 'm1')
+    expect(snap([]).applyTo(q).queuedMessages).toEqual([])
+  })
+
+  it('keeps a pending entry nobody cancelled (in flight: the snapshot may predate its arrival)', () => {
+    const q = markQueuedCancelRequested([pending('m1', 'a'), pending('m2', 'b')], 'm1')
+    expect(snap([]).applyTo(q).queuedMessages.map((m) => m.clientMessageId)).toEqual(['m2'])
+  })
+
+  it('keeps a cancelled entry the daemon still lists (it confirms instead)', () => {
+    const q = markQueuedCancelRequested([pending('m1', 'a')], 'm1')
+    const next = snap(['m1']).applyTo(q).queuedMessages
+    expect(next.map((m) => [m.clientMessageId, m.status])).toEqual([['m1', 'confirmed']])
   })
 })
