@@ -278,7 +278,10 @@ function clearLiveRecordIfStill(token: string, generation: number): void {
  * #9600 is kept: no rejected-credential marker is written here.
  */
 async function recoverInterruptedForgets(storageReady: Promise<void>): Promise<void> {
+  // Taken before the first await: a pairing from here on claims the record; an
+  // entry this process made before recovery started does not.
   const generationAtStart = savedRecordGeneration();
+  const entriesAtStart = namespaceEntriesSnapshot();
   await adoptLegacyForgetJournalNow();
   let entries: Awaited<ReturnType<typeof readForgetJournalNow>>;
   try {
@@ -292,7 +295,7 @@ async function recoverInterruptedForgets(storageReady: Promise<void>): Promise<v
       const disk = (await loadConnectionRecord())?.record ?? null;
       forgotten = disk && tokenFingerprint(disk.token) === entry.fp && namespaceOfSavedRecord(disk) === entry.ns ? disk : null;
     }
-    await finishJournaledForget(entry, forgotten, storageReady, generationAtStart);
+    await finishJournaledForget(entry, forgotten, storageReady, generationAtStart, entriesAtStart.get(entry.ns) ?? 0);
   }
 }
 
@@ -301,13 +304,14 @@ async function recoverInterruptedForgets(storageReady: Promise<void>): Promise<v
  * (startup recovery, or the marker-only recovery of an interrupted Forget).
  * `forgotten` is the saved record still holding the forgotten credential (null:
  * nothing left to wipe). The record is claimed once a pairing in this process
- * entered the namespace (more often than `entriesAtStart`; startup recovery counts
- * every entry of the process) or set the live record since `generationAtStart`:
+ * entered the namespace more often than `entriesAtStart` (both callers take it when
+ * their step starts) or set the live record since `generationAtStart`:
  *   - the credential is wiped unless claimed, re-checked synchronously right
  *     before each delete (the wipe awaits a token read first);
  *   - it counts as done once wiped, or once this daemon's re-pairing (it entered
- *     the namespace) owns it; a claim by the live record alone (another server's
- *     pairing, whose save may still fail) keeps the entry armed for the next start;
+ *     the namespace) owns it, whether that claim came before the wipe or during
+ *     it; a claim by the live record alone (another server's pairing, whose save
+ *     may still fail) keeps the entry armed for the next start;
  *   - the namespace is deleted unless a pairing in this process entered it: then
  *     the entry stays for that entry's own step (queued after this one), which
  *     finishes the deletion;
@@ -319,7 +323,7 @@ async function finishJournaledForget(
   forgotten: SavedConnection | null,
   storageReady: Promise<void>,
   generationAtStart: number,
-  entriesAtStart = 0,
+  entriesAtStart: number,
 ): Promise<boolean> {
   const entered = (): boolean => namespaceEntryCount(entry.ns) > entriesAtStart;
   const claimed = (): boolean => entered() || savedRecordGeneration() !== generationAtStart;
@@ -334,6 +338,10 @@ async function finishJournaledForget(
       } catch {
         // The wipe failed again: the cache still goes; the entry stays armed.
       }
+    } else {
+      // Claimed before the wipe: done if this daemon's re-pairing owns the
+      // credential now; a claim by the live record alone keeps the entry armed.
+      credentialDone = entered();
     }
   }
   if (entry.fp && credentialDone) {

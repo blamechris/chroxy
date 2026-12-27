@@ -19,7 +19,7 @@ import { useConnectionStore, createEmptySessionState, __resetDeviceIdCacheForTes
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 import { applyRotatedTunnelUrl, saveConnection, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt, getEncryptionState, lastConnectedUrl } from '../../store/message-handler';
-import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId, getPersistNamespace, _resetForTesting as _resetPersistenceForTesting } from '../../store/persistence';
+import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId, getPersistNamespace, loadRejectedCredential, _resetForTesting as _resetPersistenceForTesting } from '../../store/persistence';
 import { decryptForStorage } from '../../store/persist-crypto';
 import { _resetCacheNamespaceForTesting, namespaceOfSavedRecord, forgetCacheNamespace } from '../../store/cache-namespace';
 import { markRejectedCredential, _resetRejectedCredentialForTests, tokenFingerprint } from '../../store/rejected-credential';
@@ -1944,6 +1944,68 @@ describe('foreign daemon state (#9938)', () => {
       authSigned(later, ID_A);
       await settle();
       expect(await loadLastConversationId()).toBe('conv-a');
+    });
+
+    /** Cold start with only a 'forget' marker for tok-A; the settle step pauses at `gate`; A is re-paired with tok-A meanwhile. */
+    async function rePairDuringMarkerSettle(gate: { release: () => void; hit: () => boolean }): Promise<void> {
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(gate.hit()).toBe(true);
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // auth_ok lifts the marker, then enters A's namespace
+        authSigned(socket, ID_A);
+        await settle();
+        gate.release();
+        await settle();
+      } finally {
+        gate.release();
+      }
+      await loading;
+      await settle();
+    }
+
+    async function expectRePairingKept(): Promise<void> {
+      const lifecycle = useConnectionLifecycleStore.getState();
+      expect(lifecycle.rejectedCredentialToken).toBeNull();
+      expect(lifecycle.apiToken).toBe('tok-A');
+      expect(await loadRejectedCredential()).toBeNull();
+      await crashRestart();
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+      expect(holdsMessagesOf('A')).toBe(false); // the forgotten cache went all the same
+    }
+
+    it('a re-pairing with the same credential during the marker recovery\'s record read is never re-marked or wiped', async () => {
+      await markerOnlyForgetThenRestart();
+      await rePairDuringMarkerSettle(gateNthSecureRead('chroxy_last_token', 1)); // the record's read, before any claim check
+      await expectRePairingKept();
+    });
+
+    it('a re-pairing with the same credential while the marker recovery journals its deletion is never re-marked or wiped', async () => {
+      await markerOnlyForgetThenRestart();
+      // The journal's first read is startup recovery's; the second is the marker recovery's journaling.
+      await rePairDuringMarkerSettle(gateNthSecureRead(JOURNAL_KEY, 2));
+      await expectRePairingKept();
+    });
+
+    it('an entry this process made before startup recovery began is not a claim: the interrupted Forget is still finished', async () => {
+      await sessionWithA(A); // enters A's namespace in this process
+      const restore = interceptSecureDelete(() => Promise.reject(new Error('keychain busy')));
+      try {
+        await expect(useConnectionStore.getState().clearSavedConnection()).rejects.toThrow('keychain busy');
+      } finally {
+        restore();
+      }
+      expect(await journal()).not.toBeNull(); // armed: the credential wipe never landed
+
+      await useConnectionStore.getState().loadSavedConnection(); // this process's first load runs recovery
+      await settle();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(await diskHolds('A')).toBe(false);
+      expect(await journal()).toBeNull();
     });
   });
 });
