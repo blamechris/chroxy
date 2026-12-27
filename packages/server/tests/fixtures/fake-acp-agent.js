@@ -61,11 +61,11 @@
 //                                  messages behind the turn first. Stdout ends and
 //                                  the process exits together, so which of the two
 //                                  the client sees first is not predictable.
-//   EXIT_WHEN_FILE:<path>[:<code>] — stream "Partial answer", then exit with <code>
-//                                  (default 3) as soon as the file <path> exists (polled
+//   EXIT_WHEN_FILE:<base64url-path>[:<code>] — stream "Partial answer", then exit with <code>
+//                                  (default 3) as soon as the decoded UTF-8 path exists (polled
 //                                  every 50 ms): the harness decides WHEN the agent dies,
 //                                  after it has seen what it needs to see (#9793). The
-//                                  path has no whitespace or colon. If the file never appears the
+//                                  encoded marker has no whitespace or colon. If the file never appears the
 //                                  agent exits after 60 s, a safety net and never the
 //                                  intended trigger.
 //   CLOSE_STDOUT_ALIVE            — stream "Partial answer", close stdout and stay
@@ -164,10 +164,10 @@ async function handlePrompt(id, params) {
   const MAX_EXIT_DELAY_MS = 60000
   const delayOf = (v) => Math.min(Number(v), MAX_EXIT_DELAY_MS)
 
-  const exitWhen = text.match(/EXIT_WHEN_FILE:([^\s:]+)(?::(\d+))?/)
+  const exitWhen = text.match(/EXIT_WHEN_FILE:([A-Za-z0-9_-]+)(?::(\d+))?/)
   if (exitWhen) {
     chunk()
-    const file = exitWhen[1]
+    const file = Buffer.from(exitWhen[1], 'base64url').toString('utf8')
     const code = exitWhen[2] ? Number(exitWhen[2]) : 3
     const started = Date.now()
     setInterval(() => {
