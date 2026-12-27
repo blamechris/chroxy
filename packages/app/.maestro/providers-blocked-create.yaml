@@ -1,0 +1,91 @@
+appId: com.blamechris.chroxy
+name: New Session shows a disabled Create and blocked-connection notes (#10065)
+# Runs whether the flow passes or fails: a mock still armed for the blocked
+# scenario must not hand the next flow's New Session the blocked providers.
+onFlowComplete:
+  - runScript: scripts/providers-blocked-reset.js
+---
+
+# #10065 — New Session in a host whose providers are not all ready. The mock's
+# providers-blocked scenario (mock-server.mjs, loopback POST
+# /maestro/providers-blocked/arm) answers list_providers with:
+#   - claude-sdk   ready
+#   - codex        not ready, hint "Run codex login on the host."
+#   - claude-byok  ready provider with three connections: "Work account"
+#                  (blocked: ANTHROPIC_API_KEY is not set on the host.),
+#                  "Backup API key" (blocked: Key was revoked.) and
+#                  "Personal login" (ready)
+# Picking the BYOK provider selects its first connection, the blocked one, so
+# Create is dimmed with the reason shown, and the second blocked connection gets
+# its own note.
+#
+# Selectors:
+#   id: provider-unready-note-<provider>   — why a provider chip is disabled
+#   id: agent-connection-chip-<id>         — connection chips
+#   id: connection-blocked-note-<id>       — note for a blocked, unselected connection
+#   id: create-disabled-reason             — why Create is disabled
+#
+# Requires: the selected client (setup/launch-app.yaml) + mock server on 9876
+#   bash packages/app/.maestro/scripts/start-mock-server.sh
+
+- runFlow: setup/ensure-session-screen.yaml
+
+# Arm the scenario before the sheet opens: it asks for providers when it shows.
+- runScript: scripts/providers-blocked-arm.js
+
+- tapOn: "Create new session"
+- waitForAnimationToEnd
+- tapOn: "New Session"
+- waitForAnimationToEnd
+
+# The unready provider is explained.
+- extendedWaitUntil:
+    visible:
+      id: "provider-unready-note-codex"
+    timeout: 15000
+- assertVisible:
+    id: "provider-unready-note-codex"
+    text: ".*Run codex login on the host.*"
+
+# With a ready provider selected, Create is enabled and carries no reason.
+- assertVisible:
+    text: "Create session"
+    enabled: true
+- assertNotVisible:
+    id: "create-disabled-reason"
+
+# Pick the BYOK provider: its first connection is blocked.
+- tapOn:
+    text: ".*BYOK.*"
+- waitForAnimationToEnd
+- scrollUntilVisible:
+    element:
+      id: "connection-blocked-note-blk-b"
+- assertVisible:
+    id: "connection-blocked-note-blk-b"
+    text: "Backup API key: Key was revoked."
+# The selected connection's own message is not repeated as a note.
+- assertNotVisible:
+    id: "connection-blocked-note-blk-a"
+
+# Create is dimmed, and says why.
+- scrollUntilVisible:
+    element:
+      id: "create-disabled-reason"
+- assertVisible:
+    id: "create-disabled-reason"
+    text: "ANTHROPIC_API_KEY is not set on the host."
+- assertVisible:
+    text: "Create session"
+    enabled: false
+- takeScreenshot: providers-blocked-create-disabled
+
+# The ready connection restores Create.
+- tapOn:
+    id: "agent-connection-chip-ok-c"
+- waitForAnimationToEnd
+- assertNotVisible:
+    id: "create-disabled-reason"
+- assertVisible:
+    text: "Create session"
+    enabled: true

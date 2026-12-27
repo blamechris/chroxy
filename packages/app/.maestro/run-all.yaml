@@ -181,3 +181,7 @@ name: All E2E flows
 # asserts Send is reachable. Run again at an accessibility text size for the
 # second trigger (see the flow's header).
 - runFlow: chat-composer-above-keyboard.yaml
+
+# Flow 26: New Session with blocked providers/connections (#10065) — mock
+# providers-blocked scenario; dimmed Create + blocked-connection notes.
+- runFlow: providers-blocked-create.yaml
