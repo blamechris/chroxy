@@ -1848,8 +1848,9 @@ function serializeSavedConnectionRecord(url: string, token: string, extras?: Sav
  * interrupted write left the new URL beside the previous server's token and
  * metadata. Fail safe: a missing url or token, an unreadable metadata blob, or
  * metadata whose endpoints do not include the url is no record at all. A pair
- * with no metadata blob at all carries nothing to check against, so it cannot
- * be told from a url written beside the previous server's token; it is
+ * with no metadata blob, or metadata naming no usable endpoint, carries nothing
+ * to check the url against, so it cannot be told from a url written beside the
+ * previous server's token; it is
  * `UNVERIFIABLE_LEGACY` and the caller discards it rather than trusting it.
  */
 const UNVERIFIABLE_LEGACY = Symbol('unverifiable-legacy-connection');
@@ -1871,7 +1872,10 @@ async function readLegacyConnection(): Promise<SavedConnection | null | typeof U
   // Every legacy save set `url` to the endpoint it had just verified, which it
   // also recorded as `lanUrl` or `tunnelUrl`.
   const endpoints = [meta.lanUrl, meta.tunnelUrl].filter((e): e is string => typeof e === 'string' && !!e);
-  if (endpoints.length > 0 && !endpoints.some((e) => isSameDaemonEndpoint(e, url))) return null;
+  // Metadata with no usable endpoint (pin-only, empty, wrong types) cannot bind
+  // the url to the token, exactly like no metadata at all.
+  if (endpoints.length === 0) return UNVERIFIABLE_LEGACY;
+  if (!endpoints.some((e) => isSameDaemonEndpoint(e, url))) return null;
   return applySavedExtras({ url, token }, meta);
 }
 

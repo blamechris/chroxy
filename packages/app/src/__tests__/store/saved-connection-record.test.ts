@@ -176,6 +176,33 @@ describe('legacy migration (#9939)', () => {
     expect(mockStore.mem).toEqual({});
   });
 
+  // Metadata that names no usable endpoint cannot bind the url to the token, so
+  // it is as unverifiable as no metadata at all (url=B beside A's token, e.g. an
+  // interrupted save of B after A was saved with a pin but no endpoints).
+  it.each([
+    ['pin only', { pinnedIdentityKey: A.pinnedIdentityKey }],
+    ['empty object', {}],
+    ['lanVerified only', { lanVerified: true }],
+    ['empty-string endpoints', { lanUrl: '', tunnelUrl: '', pinnedIdentityKey: A.pinnedIdentityKey }],
+    ['non-string endpoints', { lanUrl: 42, tunnelUrl: { x: 1 }, pinnedIdentityKey: A.pinnedIdentityKey }],
+    ['array', [A.tunnelUrl]],
+  ])('legacy metadata with no usable endpoint (%s) is discarded, not migrated', async (_label, meta) => {
+    mockStore.mem = { [LEGACY_URL]: B.url, [LEGACY_TOKEN]: A.token, [LEGACY_META]: JSON.stringify(meta) };
+    expect(await loadConnection()).toBeNull();
+    expect(mockStore.mem).toEqual({});
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalledWith(RECORD_KEY, expect.anything());
+  });
+
+  it('a wrong-typed endpoint beside a valid one is ignored and the valid one is still checked', async () => {
+    mockStore.mem = { [LEGACY_URL]: A.url, [LEGACY_TOKEN]: A.token, [LEGACY_META]: JSON.stringify({ lanUrl: 42, tunnelUrl: A.tunnelUrl }) };
+    const got = await loadConnection();
+    expect(got?.url).toBe(A.url);
+    expect(got?.token).toBe(A.token);
+    mockStore.mem = { [LEGACY_URL]: B.url, [LEGACY_TOKEN]: A.token, [LEGACY_META]: JSON.stringify({ lanUrl: 42, tunnelUrl: A.tunnelUrl }) };
+    restart();
+    expect(await loadConnection()).toBeNull();
+  });
+
   // Migration makes four mutations: write the record, delete token, url, meta.
   it.each([0, 1, 2, 3, 4])('a migration interrupted after %i writes loses nothing and mixes nothing', async (n) => {
     seedLegacy(A);
