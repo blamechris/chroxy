@@ -14,16 +14,17 @@ import * as SecureStore from 'expo-secure-store';
 import nacl from 'tweetnacl';
 import { decodeBase64, encodeBase64 } from 'tweetnacl-util';
 import { signIdentityRotation } from '@chroxy/store-core';
-import { createKeyPair } from '../../utils/crypto';
+import { createKeyPair, encrypt, decrypt, DIRECTION_SERVER, DIRECTION_CLIENT } from '../../utils/crypto';
 import { useConnectionStore, createEmptySessionState, __resetDeviceIdCacheForTests } from '../../store/connection';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
-import { applyRotatedTunnelUrl, saveConnection, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt } from '../../store/message-handler';
+import { applyRotatedTunnelUrl, saveConnection, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt, getEncryptionState, lastConnectedUrl } from '../../store/message-handler';
 import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId, getPersistNamespace, _resetForTesting as _resetPersistenceForTesting } from '../../store/persistence';
 import { decryptForStorage } from '../../store/persist-crypto';
 import { _resetCacheNamespaceForTesting, namespaceOfSavedRecord, forgetCacheNamespace } from '../../store/cache-namespace';
 import { markRejectedCredential, _resetRejectedCredentialForTests, tokenFingerprint } from '../../store/rejected-credential';
 import { namespaceForIdentity } from '../../store/cache-namespace-id';
+import { recordForgetNow, readForgetJournalNow } from '../../store/forget-journal';
 
 /** The unreleased shared-cache owner record; read with a delay in the race tests. */
 const OWNER_KEY = 'chroxy_persist_cached_state_owner';
@@ -1119,7 +1120,11 @@ describe('foreign daemon state (#9938)', () => {
         await settle();
         useConnectionStore.getState().disconnect();
         await settle();
-        await useConnectionStore.getState().clearSavedConnection(); // ... and Forgets it
+        // ... and Forgets it (queued behind the load's record read, which is one step).
+        const forgetting = useConnectionStore.getState().clearSavedConnection();
+        await settle();
+        release();
+        await forgetting;
         await settle();
         expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
       } finally {
@@ -1353,7 +1358,7 @@ describe('foreign daemon state (#9938)', () => {
       await settle();
       expect(useConnectionLifecycleStore.getState().savedConnection?.pinnedIdentityKey).toBe(ID_A.identityKey);
       expect(namespaceOfSavedRecord(useConnectionLifecycleStore.getState().savedConnection)).toBe(nsA);
-      expect(JSON.parse((await SecureStore.getItemAsync(META))!).credFp).toBe(tokenFingerprint('tok-A'));
+      expect(JSON.parse((await SecureStore.getItemAsync(META))!).recordFp).toBe(tokenFingerprint(`${A}\ntok-A`));
 
       // Not provably whole: B's url and token beside a blob that names A.
       await freshProcess();
@@ -1366,7 +1371,7 @@ describe('foreign daemon state (#9938)', () => {
       expect(saved?.token).toBe('tok-b');
       expect(saved?.pinnedIdentityKey).toBeUndefined();
       expect(namespaceOfSavedRecord(saved)).not.toBe(nsA);
-      expect(JSON.parse((await SecureStore.getItemAsync(META))!).credFp).toBe(tokenFingerprint('tok-b'));
+      expect(JSON.parse((await SecureStore.getItemAsync(META))!).recordFp).toBe(tokenFingerprint(`${B}\ntok-b`));
     });
 
     it('a re-pairing with the same credential while startup recovery is pending keeps its credential and live record', async () => {
@@ -1537,6 +1542,278 @@ describe('foreign daemon state (#9938)', () => {
       useConnectionStore.getState().viewCachedSession();
       expect(useConnectionStore.getState().viewingCachedSession).toBe(false);
       expect(shows('A')).toBe(false);
+    });
+
+    /** A server frame sealed with the live connection's key (plaintext is refused once encryption is up). */
+    function sealedFrame(socket: FakeSocket, message: Record<string, unknown>): void {
+      const state = getEncryptionState()!;
+      frame(socket, encrypt(JSON.stringify(message), state.sharedKey, state.recvNonce, DIRECTION_SERVER) as unknown as Record<string, unknown>);
+    }
+
+    /** What the app sent on `socket`, opened with the live connection's key. */
+    function sentOn(socket: FakeSocket): Array<Record<string, unknown>> {
+      const state = getEncryptionState();
+      return (socket.send as jest.Mock).mock.calls.map(([data]: [string]) => {
+        const envelope = JSON.parse(data);
+        return envelope.type === 'encrypted' && state ? decrypt(envelope, state.sharedKey, envelope.n, DIRECTION_CLIENT) : envelope;
+      });
+    }
+
+    /** Only the `nth` SecureStore read of `key` (counted from now) waits until released. */
+    function gateNthSecureRead(key: string, nth: number): { release: () => void; hit: () => boolean } {
+      const realGet = SecureStore.getItemAsync;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => { release = r; });
+      let seen = 0;
+      let hit = false;
+      const spy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation(async (k: string) => {
+        const value = realGet(k);
+        if (k === key && ++seen === nth) {
+          hit = true;
+          await gate;
+        }
+        return value;
+      });
+      return { release: () => { release(); spy.mockRestore(); }, hit: () => hit };
+    }
+
+    it('a save cut off between the url and the token never lends the old record\'s namespace or pin under the new url', async () => {
+      await sessionWithA(A);
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const spy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_token'
+        ? death : realSet(key, value)));
+      try {
+        const socket = await dial(B, 'tok-b', ID_B.identityKey); // B's save stops after its url
+        authSigned(socket, ID_B);
+        await settle();
+        expect(await SecureStore.getItemAsync('chroxy_last_url')).toBe(B);
+        expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      } finally {
+        dies();
+        spy.mockRestore();
+      }
+
+      await crashRestart();
+
+      const saved = useConnectionLifecycleStore.getState().savedConnection;
+      expect(saved?.url).toBe(B);
+      expect(saved?.pinnedIdentityKey).toBeUndefined();
+      expect(namespaceOfSavedRecord(saved)).not.toBe(namespaceForIdentity(ID_A.identityKey));
+      expect(shows('A')).toBe(false);
+    });
+
+    it('a re-pairing with the same credential during startup recovery\'s token read keeps its credential', async () => {
+      await sessionWithA(A);
+      await forgetWhoseWipeFailedThenRestart();
+      // Recovery reads the token twice: matching the record, then inside its wipe.
+      const wipeRead = gateNthSecureRead('chroxy_last_token', 2);
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const spy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_url'
+        ? death : realSet(key, value))); // the re-pairing's own save never lands
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(wipeRead.hit()).toBe(true); // recovery is inside its wipe, past its ownership check
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // the user re-pairs A meanwhile
+        authSigned(socket, ID_A);
+        await settle();
+        wipeRead.release();
+        await settle();
+      } finally {
+        wipeRead.release();
+        dies();
+        spy.mockRestore();
+      }
+      await loading;
+
+      await crashRestart();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+    });
+
+    it('a Forget while connected, then a re-pairing during its wipe: none of the forgotten state is shown or saved again', async () => {
+      const socket = await dial(A, 'tok-A', ID_A.identityKey);
+      authSigned(socket, ID_A);
+      await settle();
+      await receiveCache('A'); // still connected
+      let releaseWipe: () => void = () => {};
+      const wipeGate = new Promise<void>((r) => { releaseWipe = r; });
+      const restore = interceptSecureDelete(async (key, realDelete) => {
+        if (key === 'chroxy_last_lan_meta') await wipeGate;
+        return realDelete(key);
+      });
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        forgetting = useConnectionStore.getState().clearSavedConnection();
+        await settle(); // the wipe's last delete waits
+        expect(lastConnectedUrl).toBeNull(); // a re-pairing is a new connection, not a reconnect
+        const again = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A
+        authSigned(again, ID_A);
+        await settle();
+        expect(shows('A')).toBe(false);
+      } finally {
+        releaseWipe();
+        restore();
+      }
+      await forgetting;
+      await settle();
+      // The daemon's next output lands in memory and is saved.
+      useConnectionStore.setState({ terminalBuffer: `${useConnectionStore.getState().terminalBuffer}new output` });
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+
+      expect(shows('A')).toBe(false);
+      expect(await diskHolds('A')).toBe(false);
+      expect(holdsMessagesOf('A')).toBe(false);
+    });
+
+    it('a reconnect never resumes the forgotten daemon\'s last conversation while its deletion is pending', async () => {
+      const socket = await dial(A, 'tok-A', ID_A.identityKey);
+      authSigned(socket, ID_A);
+      await settle();
+      await persistLastConversationId('conv-forgotten');
+      await settle();
+      useConnectionStore.getState().disconnect();
+      await settle();
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const realRemove = multiRemove.getMockImplementation()!;
+      multiRemove.mockImplementation(() => Promise.reject(new Error('storage busy')));
+      try {
+        await useConnectionStore.getState().clearSavedConnection(); // the removal is refused
+        await settle();
+      } finally {
+        multiRemove.mockImplementation(realRemove);
+      }
+      expect(Object.values(backing)).toContain('conv-forgotten'); // left for the journal to retry
+
+      const releaseJournal = gateFirstSecureRead(JOURNAL_KEY); // the re-pairing's entry step waits
+      let reconnected: FakeSocket | null = null;
+      try {
+        const again = await dial(A, 'tok-a2', ID_A.identityKey); // re-pair A
+        authSigned(again, ID_A);
+        await settle();
+        reconnected = await dial(A, 'tok-a2'); // the server restarts: a reconnect to the same url
+        authSigned(reconnected, ID_A);
+        await settle();
+        sealedFrame(reconnected, { type: 'session_list', sessions: [] }); // nothing running after the restart
+        await settle();
+        releaseJournal();
+        await settle();
+      } finally {
+        releaseJournal();
+      }
+
+      const resumed = sentOn(reconnected!).filter((m) => m.type === 'resume_conversation');
+      expect(resumed).toEqual([]);
+      expect(Object.values(backing).includes('conv-forgotten')).toBe(false);
+    });
+
+    it('the pending-Forget journal never drops an outstanding deletion', async () => {
+      const ids = Array.from({ length: 12 }, (_, i) => (i + 1).toString(16).padStart(24, '0'));
+      for (const ns of ids) await recordForgetNow(ns, null);
+      expect((await readForgetJournalNow()).map((e) => e.ns)).toEqual(ids);
+    });
+
+    it('a rejected-credential Forget whose cache removal is refused keeps the deletion for the next start', async () => {
+      await sessionWithA(A);
+      await markRejectedCredential('tok-A', 'forget'); // killed before the wipe
+      await freshProcess();
+      _resetPersistenceForTesting();
+      _resetRejectedCredentialForTests();
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const realRemove = multiRemove.getMockImplementation()!;
+      multiRemove.mockImplementation(() => Promise.reject(new Error('storage busy')));
+      try {
+        await useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+        expect(await diskHolds('A')).toBe(true); // refused this time
+      } finally {
+        multiRemove.mockImplementation(realRemove);
+      }
+
+      await crashRestart(); // storage works again
+
+      expect(await diskHolds('A')).toBe(false);
+      expect(await journal()).toBeNull();
+    });
+
+    it('a Forget during a remount\'s record read clears the record that load reads', async () => {
+      await sessionWithA(A); // the live record is A's
+      const releaseMeta = gateFirstSecureRead('chroxy_last_lan_meta');
+      let releaseWipe: () => void = () => {};
+      const wipeGate = new Promise<void>((r) => { releaseWipe = r; });
+      const restore = interceptSecureDelete(async (key, realDelete) => {
+        if (key === 'chroxy_last_token') await wipeGate;
+        return realDelete(key);
+      });
+      let loading: Promise<void> = Promise.resolve();
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection(); // the connect screen remounts
+        await settle(); // its record read waits
+        forgetting = useConnectionStore.getState().clearSavedConnection();
+        await settle();
+        releaseMeta();
+        await settle();
+        releaseWipe();
+        await settle();
+      } finally {
+        releaseMeta();
+        releaseWipe();
+        restore();
+      }
+      await loading;
+      await forgetting;
+      await settle();
+
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(await diskHolds('A')).toBe(false);
+    });
+
+    it('a Forget while the cold start\'s cache load is still reading never shows the forgotten cache', async () => {
+      await sessionWithA(A);
+      const nsA = namespaceForIdentity(ID_A.identityKey);
+      await freshProcess();
+      _resetPersistenceForTesting();
+      _resetRejectedCredentialForTests();
+      const release = gateRead('getItem', `chroxy_persist_ns_${nsA}_session_list`);
+      let releaseWipe: () => void = () => {};
+      const wipeGate = new Promise<void>((r) => { releaseWipe = r; });
+      const restore = interceptSecureDelete(async (key, realDelete) => {
+        if (key === 'chroxy_last_token') await wipeGate; // the Forget's own step is slow
+        return realDelete(key);
+      });
+      let loading: Promise<void> = Promise.resolve();
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle(); // installed; its cache read waits, nothing shown yet
+        expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+        expect(shows('A')).toBe(false);
+        forgetting = useConnectionStore.getState().clearSavedConnection();
+        await settle();
+        release(); // the cache read finishes before the Forget's step does
+        await settle();
+        expect(shows('A')).toBe(false);
+      } finally {
+        release();
+        releaseWipe();
+        restore();
+      }
+      await loading;
+      await forgetting;
+      await settle();
+
+      expect(shows('A')).toBe(false);
+      expect(await diskHolds('A')).toBe(false);
     });
   });
 });

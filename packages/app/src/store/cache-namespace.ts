@@ -30,6 +30,13 @@ export function namespaceEntryCount(ns: string): number {
   return entryCounts.get(ns) ?? 0;
 }
 
+/** How many namespace entries this process made in all (any change: a namespace was entered). */
+export function totalEntryCount(): number {
+  let total = 0;
+  for (const n of entryCounts.values()) total += n;
+  return total;
+}
+
 /** This process's startup recovery of interrupted Forgets (run once, awaited by every load). */
 let startupRecovery: Promise<void> | null = null;
 

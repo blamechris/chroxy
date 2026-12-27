@@ -7,7 +7,8 @@
  *
  * An entry is a namespace id plus, while the credential wipe is unconfirmed, the
  * forgotten credential's fingerprint (`fp`, as the rejected-credential marker keeps
- * it; never the token). One key, a bounded list.
+ * it; never the token). One key. Nothing caps it: an entry leaves only once its
+ * deletion has landed, so the list stays as small as the deletions still due.
  *
  * Every function here is a raw storage access: call it only inside a lifecycle
  * step (persistence `runLifecycleStep`), so journal reads and writes never
@@ -20,9 +21,6 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 const KEY_FORGET_JOURNAL = 'chroxy_pending_forget';
 /** Where development builds of #9938 kept the journal (AsyncStorage); moved once. */
 const KEY_LEGACY_FORGET_JOURNAL = 'chroxy_persist_pending_forget';
-
-/** Entries kept; the oldest go first. Entries are cleared as soon as their deletion lands. */
-export const MAX_FORGET_JOURNAL_ENTRIES = 8;
 
 export interface ForgetJournalEntry {
   ns: string;
@@ -49,10 +47,9 @@ export async function readForgetJournalNow(): Promise<ForgetJournalEntry[]> {
   return parseEntries(await SecureStore.getItemAsync(KEY_FORGET_JOURNAL));
 }
 
-/** Replace the journal (bounded). Rejects when storage refused the write. */
+/** Replace the journal. Rejects when storage refused the write. */
 export async function writeForgetJournalNow(entries: ForgetJournalEntry[]): Promise<void> {
-  const kept = entries.slice(-MAX_FORGET_JOURNAL_ENTRIES);
-  if (kept.length > 0) await SecureStore.setItemAsync(KEY_FORGET_JOURNAL, JSON.stringify(kept));
+  if (entries.length > 0) await SecureStore.setItemAsync(KEY_FORGET_JOURNAL, JSON.stringify(entries));
   else await SecureStore.deleteItemAsync(KEY_FORGET_JOURNAL);
 }
 

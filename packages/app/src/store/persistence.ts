@@ -120,6 +120,27 @@ export function runLifecycleStep<T>(op: () => Promise<T>): Promise<T> {
  */
 const _gatedNamespaces = new Set<string>();
 
+/**
+ * A deletion of `ns` is still pending and could not be finished (startup recovery,
+ * or a rejected-credential Forget): no write lands there and no read returns its
+ * data until a later entry finishes the deletion.
+ */
+export function disableNamespaceUntilDeleted(ns: string): void {
+  _gatedNamespaces.add(ns);
+}
+
+/**
+ * #9938 — whether namespace `ns` may be read now: after the storage upgrade and
+ * every lifecycle step queued so far (an entry's pending deletion included), and
+ * only while no unfinished deletion disables it. A namespace that may not be read
+ * reads as empty.
+ */
+async function namespaceReadable(ns: string): Promise<boolean> {
+  await prepareCacheStorage();
+  await cacheLifecycleIdle();
+  return !_gatedNamespaces.has(ns);
+}
+
 /** Resolves once every lifecycle operation queued so far has finished. */
 function cacheLifecycleIdle(): Promise<void> {
   return _lifecycleTail.then(() => {}, () => {});
@@ -327,6 +348,7 @@ export async function persistLastConversationId(conversationId: string | null): 
 export async function loadLastConversationId(ns: string | null = _writeNamespace): Promise<string | null> {
   if (!ns) return null;
   try {
+    if (!(await namespaceReadable(ns))) return null;
     return await AsyncStorage.getItem(nsKey(ns, FIELD_LAST_CONVERSATION_ID));
   } catch {
     return null;
@@ -419,6 +441,7 @@ export interface PersistedState {
  */
 export async function loadPersistedState(ns: string | null = _writeNamespace): Promise<PersistedState> {
   try {
+    if (ns && !(await namespaceReadable(ns))) ns = null;
     const [viewMode, activeSessionId, terminalBuffer] = await AsyncStorage.multiGet(ns
       ? [KEY_VIEW_MODE, nsKey(ns, FIELD_ACTIVE_SESSION), nsKey(ns, FIELD_TERMINAL_BUFFER)]
       : [KEY_VIEW_MODE]);
@@ -446,6 +469,7 @@ export async function loadPersistedState(ns: string | null = _writeNamespace): P
 export async function loadSessionMessages(sessionId: string, ns: string | null = _writeNamespace): Promise<ChatMessage[]> {
   if (!ns) return [];
   try {
+    if (!(await namespaceReadable(ns))) return [];
     const blob = await AsyncStorage.getItem(sessionMessagesKey(ns, sessionId));
     // Decrypt at rest — legacy-plaintext / undecryptable → null → empty (#5644).
     const raw = await decryptForStorage(blob);
@@ -461,6 +485,7 @@ export async function loadSessionMessages(sessionId: string, ns: string | null =
 export async function loadSessionList(ns: string | null = _writeNamespace): Promise<SessionInfo[]> {
   if (!ns) return [];
   try {
+    if (!(await namespaceReadable(ns))) return [];
     const blob = await AsyncStorage.getItem(nsKey(ns, FIELD_SESSION_LIST));
     // Decrypt at rest — legacy-plaintext / undecryptable → null → empty (#5644).
     const raw = await decryptForStorage(blob);

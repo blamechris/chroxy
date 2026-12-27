@@ -1800,12 +1800,22 @@ function serializeConnectionWrite(write: () => Promise<void>): Promise<void> {
 }
 
 /**
- * The metadata blob of a record: its extra fields, bound to its credential by
- * `credFp` (the token's fingerprint, never the token). #9938: a blob whose
- * `credFp` is not the stored token's belongs to another credential (a save cut
- * off between the token and the blob), so none of it is the record's.
+ * #9938 — the fingerprint binding a metadata blob to its record: both the url and
+ * the token (never either value itself). A blob whose `recordFp` is not the stored
+ * url and token's belongs to another record — a save cut off after the url, or
+ * after the token, before its own blob — so none of it is the record's.
+ *
+ * Intended consequence: a record write cut off before its blob (a token rotation,
+ * a tunnel rotation that moved `url`) leaves a blob for the previous url or token,
+ * so the next start trusts none of it: the pin is dropped (the next verified
+ * connection pins on first use again) and the record gets a fresh namespace.
  */
-function metadataFor(token: string, extras?: SavedConnectionExtras): Record<string, unknown> | null {
+function recordFingerprint(url: string, token: string): string {
+  return tokenFingerprint(`${url}\n${token}`);
+}
+
+/** The metadata blob of a record: its extra fields, bound to its url and token. */
+function metadataFor(url: string, token: string, extras?: SavedConnectionExtras): Record<string, unknown> | null {
   const meta: Record<string, unknown> = {};
   if (extras?.lanUrl) meta.lanUrl = extras.lanUrl;
   if (extras?.lanVerified) meta.lanVerified = true;
@@ -1815,7 +1825,7 @@ function metadataFor(token: string, extras?: SavedConnectionExtras): Record<stri
   // #9938 — the record's cache namespace (a hash) travels with it too.
   if (isCacheNamespaceId(extras?.cacheNamespace)) meta.cacheNamespace = extras.cacheNamespace;
   if (Object.keys(meta).length === 0) return null;
-  meta.credFp = tokenFingerprint(token);
+  meta.recordFp = recordFingerprint(url, token);
   return meta;
 }
 
@@ -1826,7 +1836,7 @@ async function writeConnectionNow(url: string, token: string, extras?: SavedConn
     await SecureStore.setItemAsync(STORAGE_KEY_TOKEN, token);
     // Only persist a metadata blob when there's something to store; otherwise
     // delete any stale one so a fresh server (no LAN) can't inherit old fields.
-    const meta = metadataFor(token, extras);
+    const meta = metadataFor(url, token, extras);
     if (meta) {
       await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
     } else {
@@ -1846,7 +1856,7 @@ export async function saveConnection(
 }
 
 /**
- * #9938 — whether a metadata blob written before `credFp` existed is the record's
+ * #9938 — whether a metadata blob written before `recordFp` existed is the record's
  * own: only when it names the record's url as one of its endpoints (every whole
  * record a verified connection or a tunnel rotation wrote does). Anything else may
  * be another server's blob left by a save cut off midway: not trusted.
@@ -1878,10 +1888,10 @@ export async function loadConnectionRecord(): Promise<LoadedConnectionRecord | n
       rawMeta = await SecureStore.getItemAsync(STORAGE_KEY_LAN_META);
       if (rawMeta) {
         const meta = JSON.parse(rawMeta) as Record<string, unknown>;
-        const owned = typeof meta.credFp === 'string'
-          ? meta.credFp === tokenFingerprint(token)
+        const owned = typeof meta.recordFp === 'string'
+          ? meta.recordFp === recordFingerprint(url, token)
           : legacyMetadataIsRecords(url, meta);
-        bound = owned && typeof meta.credFp === 'string';
+        bound = owned && typeof meta.recordFp === 'string';
         if (owned) {
           // Validate types defensively — a tampered/stale blob must not flow
           // unverified LAN state through to the endpoint selector.
@@ -1934,7 +1944,7 @@ function saveLiveConnectionRecord(record: SavedConnection): Promise<void> {
 /**
  * #9938 — bind a record read without its credential binding (an older build's, or
  * one whose blob was not its own) as `record` now carries it: compare-and-set, as
- * one lifecycle step. The blob is rewritten from `record` (namespace and `credFp`
+ * one lifecycle step. The blob is rewritten from `record` (namespace and `recordFp`
  * included) only while the stored url, token and blob are still exactly what was
  * read; any save meanwhile wins. Never rejects.
  */
@@ -1944,7 +1954,7 @@ export function bindSavedRecordIfUnchanged(read: LoadedConnectionRecord, record:
       if (await SecureStore.getItemAsync(STORAGE_KEY_URL) !== read.record.url) return;
       if (await SecureStore.getItemAsync(STORAGE_KEY_TOKEN) !== read.record.token) return;
       if (await SecureStore.getItemAsync(STORAGE_KEY_LAN_META) !== read.rawMeta) return;
-      const meta = metadataFor(record.token, extrasOf(record));
+      const meta = metadataFor(record.url, record.token, extrasOf(record));
       if (meta) await SecureStore.setItemAsync(STORAGE_KEY_LAN_META, JSON.stringify(meta));
     } catch {
       // Storage not available: bound again on the next start
@@ -2068,16 +2078,23 @@ export async function clearSavedCredentials(opts?: { onlyIfToken?: string }): Pr
 /**
  * The wipe itself, now. Only inside a lifecycle step. #9600 — with `onlyIfToken`,
  * ownership is re-checked here: a pairing saved since the caller decided survives
- * (false). A failed delete rejects: the record survives and the caller must know.
+ * (false). #9938 — `stillOwned`, when given, is re-checked synchronously after
+ * every await and right before each delete: once it says no, nothing more is
+ * deleted (false). A failed delete rejects: the record survives and the caller
+ * must know.
  */
-export async function wipeSavedCredentialsNow(opts?: { onlyIfToken?: string }): Promise<boolean> {
+export async function wipeSavedCredentialsNow(opts?: { onlyIfToken?: string; stillOwned?: () => boolean }): Promise<boolean> {
+  const owned = (): boolean => !opts?.stillOwned || opts.stillOwned();
   if (opts?.onlyIfToken !== undefined) {
     const current = await SecureStore.getItemAsync(STORAGE_KEY_TOKEN);
     if (current !== opts.onlyIfToken) return false;
   }
   // Token first: a partial failure then leaves no dialable record behind.
+  if (!owned()) return false;
   await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
+  if (!owned()) return false;
   await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
+  if (!owned()) return false;
   await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
   return true;
 }
