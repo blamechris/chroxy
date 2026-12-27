@@ -199,7 +199,7 @@ import {
   mergePermissionModesByProvider,
   type PermissionModesByProvider,
 } from './permission-modes-by-provider'
-import { applyInputAcknowledgement, cancelInputDelivery, isRetrySafeNotDispatched, type InputDeliveryMap } from './input-delivery'
+import { applyInputAcknowledgement, cancelInputDelivery, isRetrySafeNotDispatched, isRefusedNotSent, type InputDeliveryMap } from './input-delivery'
 import type { ProviderRuntimeInfo } from '@chroxy/protocol'
 import { parseDevPreviewStatus } from './handlers/dev-preview'
 import { markFollowUpNotSent, NOT_SENT_REFUSED } from './handlers/outgoing-queue'
@@ -2986,10 +2986,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // not read as a delivered one when the person scrolls back: mark its bubble "not sent". Not
           // for an acknowledgement about a different payload (the id was re-used: `payload_mismatch`),
           // nor for an id the daemon had already admitted (accepted, queued or a duplicate of one).
-          const previous = session.inputDeliveries?.[msg.clientMessageId]
-          const refused = delivery?.status === 'rejected' && delivery.delivery === 'not_dispatched'
-            && delivery.reason !== 'payload_mismatch'
-            && previous?.admitted !== true
+          const refused = isRefusedNotSent(delivery)
           const markedMessages = refused
             ? markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
             : session.messages

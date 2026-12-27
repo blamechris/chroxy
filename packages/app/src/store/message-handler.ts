@@ -86,6 +86,7 @@ import {
   recordHistorySeq,
   reconcileReplayStart,
   reconcileReplayEnd,
+  restoreRefusedNotSent,
   noteTurnEnded,
   applyPendingRestoreNotice,
   settlePendingRestoreNotice,
@@ -3097,10 +3098,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
                 .filter((id): id is string => typeof id === 'string'),
             },
           );
-          if (swappedMessages) {
-            updateSession(endTargetId, () => ({
-              messages: swappedMessages as SessionState['messages'],
-            }));
+          // #9972 — a message the daemon refused is not in its history: the rebuild drops
+          // the page's bubble, or the replay brings it back unmarked. Mark it again from the
+          // delivery record (or from the bubble's own mark), on a delta replay too.
+          const afterSwap = (swappedMessages ?? endSession.messages) as SessionState['messages'];
+          const restored = restoreRefusedNotSent(afterSwap, endSession.messages, endSession.inputDeliveries);
+          if (swappedMessages || restored !== endSession.messages) {
+            updateSession(endTargetId, () => ({ messages: restored }));
           }
         } else {
           reconcileReplayEnd(endTargetId, [], endLatestSeq);
