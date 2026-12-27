@@ -1,12 +1,13 @@
 jest.mock('../../notifications', () => ({ registerForPushNotifications: jest.fn(async () => 'fixture-push-registration'), sendLocalNotification: jest.fn() }));
 /**
  * #9938 — cached session state belonging to another daemon must never be shown
- * while connecting to a different server: after an explicit disconnect(), on a
- * cold start, and while the cache owner's record is still being read or is
- * unreadable.
+ * while connecting to a different server, and must never be restored as another
+ * daemon's: after an explicit disconnect(), on a cold start, while storage is
+ * slow, and when storage refuses a removal.
  *
- * The owner of the cached state is recorded only through the production
- * connect → auth_ok → identity verification path; no test seeds it directly.
+ * Every test drives the production connect → auth_ok → identity verification
+ * path and the real persistence subscriber. Assertions are about what is shown
+ * (now, and after a restart) and what is on disk, not about the storage layout.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
@@ -17,10 +18,12 @@ import { createKeyPair } from '../../utils/crypto';
 import { useConnectionStore, createEmptySessionState, __resetDeviceIdCacheForTests } from '../../store/connection';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
-import { applyRotatedTunnelUrl, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt } from '../../store/message-handler';
-import { persistSessionMessages, persistSessionList, persistTerminalBuffer, loadSessionList, loadPersistedState, cancelPendingPersists } from '../../store/persistence';
-import { getCachedStateOwner, getCachedStateOwnerIdentity, loadCachedStateOwner, _resetCachedStateOwnerForTesting } from '../../store/cached-state-owner';
+import { applyRotatedTunnelUrl, saveConnection, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt } from '../../store/message-handler';
+import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists } from '../../store/persistence';
+import { decryptForStorage } from '../../store/persist-crypto';
+import { _resetCacheNamespaceForTesting } from '../../store/cache-namespace';
 
+/** The unreleased shared-cache owner record; read with a delay in the race tests. */
 const OWNER_KEY = 'chroxy_persist_cached_state_owner';
 
 function daemonIdentity(seed: number) {
@@ -47,6 +50,7 @@ interface FakeSocket {
 const instances: FakeSocket[] = [];
 const OriginalWebSocket = global.WebSocket;
 const originalFetch = global.fetch;
+const backing = (global as unknown as { __asyncStorageBackingStore: Record<string, string> }).__asyncStorageBackingStore;
 
 function flush(): Promise<void> {
   return new Promise((resolve) => jest.requireActual<typeof globalThis>('timers').setImmediate(resolve));
@@ -117,15 +121,18 @@ function shows(label: string): boolean {
   return s.sessions.some((x) => x.sessionId === `s-${label}`)
     || !!s.sessionStates[`s-${label}`]
     || s.activeSessionId === `s-${label}`
-    || s.terminalBuffer.includes(label);
+    || s.terminalBuffer.includes(`${label} terminal`);
 }
 
+/** Whether any of `label`'s cached data is on disk, under any key. */
 async function diskHolds(label: string): Promise<boolean> {
-  const keys = await AsyncStorage.getAllKeys();
-  if (keys.includes(`chroxy_persist_messages_s-${label}`)) return true;
-  if ((await AsyncStorage.getItem('chroxy_persist_active_session_id')) === `s-${label}`) return true;
-  if ((await loadSessionList()).some((x) => x.sessionId === `s-${label}`)) return true;
-  return ((await loadPersistedState()).terminalBuffer ?? '').includes(label);
+  for (const [key, value] of Object.entries(backing)) {
+    if (!key.startsWith('chroxy_persist_') || key === OWNER_KEY) continue;
+    if (value === `s-${label}`) return true;
+    const plain = await decryptForStorage(value).catch(() => null);
+    if (plain && (plain.includes(`secret from ${label}`) || plain.includes(`${label} terminal`) || plain.includes(`"s-${label}"`))) return true;
+  }
+  return false;
 }
 
 /**
@@ -135,9 +142,8 @@ async function diskHolds(label: string): Promise<boolean> {
  */
 async function freshProcess(): Promise<void> {
   await settle();
-  const backing = (global as unknown as { __asyncStorageBackingStore: Record<string, string> }).__asyncStorageBackingStore;
   const snapshot = { ...backing };
-  _resetCachedStateOwnerForTesting();
+  _resetCacheNamespaceForTesting();
   useConnectionStore.setState({ sessions: [], activeSessionId: null, sessionStates: {}, terminalBuffer: '', socket: null });
   useConnectionLifecycleStore.setState({ connectionPhase: 'disconnected', connectionError: null, wsUrl: null, apiToken: null, savedConnection: null, userDisconnected: false });
   await settle();
@@ -146,29 +152,38 @@ async function freshProcess(): Promise<void> {
   Object.assign(backing, snapshot);
 }
 
-/** The owner record read sees storage as it is now, but resolves only when released. */
-function gateOwnerRead(): () => void {
-  const getItem = AsyncStorage.getItem as unknown as jest.Mock;
-  const real = getItem.getMockImplementation()!;
+/** Restart and run the cold-start loader. */
+async function nextStart(): Promise<void> {
+  useConnectionStore.getState().disconnect();
+  await freshProcess();
+  await useConnectionStore.getState().loadSavedConnection();
+  await settle();
+}
+
+/** A storage read that sees storage as it is now but resolves only when released. */
+function gateRead(method: 'getItem' | 'getAllKeys', onlyKey?: string): () => void {
+  const mock = AsyncStorage[method] as unknown as jest.Mock;
+  const real = mock.getMockImplementation()!;
   let release: () => void = () => {};
   const gate = new Promise<void>((r) => { release = r; });
-  getItem.mockImplementation(async (k: string) => {
-    const value = real(k);
-    if (k === OWNER_KEY) await gate;
+  mock.mockImplementation(async (...args: unknown[]) => {
+    const value = (real as (...a: unknown[]) => unknown)(...args);
+    if (onlyKey === undefined || args[0] === onlyKey) await gate;
     return value;
   });
-  return () => { release(); getItem.mockImplementation(real); };
+  return () => { release(); mock.mockImplementation(real); };
 }
 
 /** Daemon A authenticates at `url` (verified identity), streams its cache, then the user disconnects. */
-async function sessionWithA(url: string): Promise<void> {
-  const socket = await dial(url, 'tok-a', ID_A.identityKey);
-  authSigned(socket, ID_A);
+async function sessionWith(label: string, url: string, id: DaemonIdentity): Promise<void> {
+  const socket = await dial(url, `tok-${label}`, id.identityKey);
+  authSigned(socket, id);
   await settle();
-  await receiveCache('A');
+  await receiveCache(label);
   useConnectionStore.getState().disconnect();
   await settle();
 }
+const sessionWithA = (url: string) => sessionWith('A', url, ID_A);
 
 beforeEach(async () => {
   jest.useFakeTimers();
@@ -179,7 +194,7 @@ beforeEach(async () => {
   setPendingPairingIdentityKey(null);
   (SecureStore as unknown as { __reset: () => void }).__reset();
   await AsyncStorage.clear();
-  _resetCachedStateOwnerForTesting();
+  _resetCacheNamespaceForTesting();
   instances.length = 0;
   cancelPendingPersists(); // a debounce timer left by a previous test's fake clock never fires
   // @ts-expect-error — mock WebSocket constructor
@@ -207,6 +222,8 @@ afterEach(() => {
 
 const A = 'wss://daemon-a.example.test';
 const B = 'wss://daemon-b.example.test';
+const T1 = 'wss://t1.tunnel.example.test';
+const T2 = 'wss://t2.tunnel.example.test';
 
 describe('foreign daemon state (#9938)', () => {
   it('A -> disconnect -> connect(B) shows none of A while connecting', async () => {
@@ -238,7 +255,7 @@ describe('foreign daemon state (#9938)', () => {
   it('switching between the saved record\'s LAN and tunnel endpoints keeps the cache', async () => {
     const tunnel = 'wss://abc.tunnel.example.test';
     const lan = 'ws://192.168.1.5:8765';
-    const socket = await dial(tunnel, 'tok-a'); // legacy daemon: URL-only owner
+    const socket = await dial(tunnel, 'tok-a'); // legacy daemon: no identity
     authPlain(socket);
     await settle();
     await receiveCache('A');
@@ -250,26 +267,22 @@ describe('foreign daemon state (#9938)', () => {
     expect(shows('A')).toBe(true);
   });
 
-  it('a legacy daemon without identity records a URL-only owner', async () => {
+  it('a legacy daemon\'s cache comes back on the next start for the saved server', async () => {
     const socket = await dial(A, 'tok-a');
     authPlain(socket);
-    expect(getCachedStateOwner()).toBe(A);
-    expect(getCachedStateOwnerIdentity()).toBeNull();
+    await settle();
+    await receiveCache('A');
+    await nextStart();
+    expect(shows('A')).toBe(true);
   });
 
-  describe('identity recorded through the handshake', () => {
-    const T1 = 'wss://t1.tunnel.example.test';
-    const T2 = 'wss://t2.tunnel.example.test';
-
-    it.each(['eager', 'discrete'])('records the verified identity (%s handshake)', async (path) => {
+  describe('identity settled in the handshake', () => {
+    it.each(['eager', 'discrete'])('A (%s), disconnect, QR re-scan of A\'s rotated URL with the same identity: kept', async (path) => {
       const socket = await dial(T1, 'tok-a', ID_A.identityKey);
       if (path === 'eager') authSigned(socket, ID_A); else authSignedDiscrete(socket, ID_A);
-      expect(getCachedStateOwner()).toBe(T1);
-      expect(getCachedStateOwnerIdentity()).toBe(ID_A.identityKey);
-    });
-
-    it('A, disconnect, QR re-scan of A\'s rotated URL with the same identity: kept', async () => {
-      await sessionWithA(T1);
+      await settle();
+      await receiveCache('A');
+      useConnectionStore.getState().disconnect();
       expect(shows('A')).toBe(true);
 
       setPendingPairingIdentityKey(ID_A.identityKey);
@@ -278,7 +291,7 @@ describe('foreign daemon state (#9938)', () => {
       expect(shows('A')).toBe(true);
     });
 
-    it('a different daemon at the same endpoint (QR re-pair): wiped before render', async () => {
+    it('a different daemon at the same endpoint (QR re-pair): hidden before render, never restored as B\'s', async () => {
       await sessionWithA(T1);
 
       setPendingPairingIdentityKey(ID_B.identityKey);
@@ -287,31 +300,13 @@ describe('foreign daemon state (#9938)', () => {
       expect(shows('A')).toBe(false);
       const socket = await openLatest();
       authSigned(socket, ID_B);
-      await jest.advanceTimersByTimeAsync(2000);
       await settle();
-      expect(getCachedStateOwnerIdentity()).toBe(ID_B.identityKey);
-      expect(await diskHolds('A')).toBe(false);
+      await nextStart();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.pinnedIdentityKey).toBe(ID_B.identityKey);
+      expect(shows('A')).toBe(false);
     });
 
-    it('verified identity differs from the cache owner\'s at the verification point: wiped', async () => {
-      await sessionWithA(T1); // owner on disk: T1 / identity A
-      await freshProcess();
-      // The saved record vouches for the dial (pin B), so connect() keeps the cache;
-      // the owner record, read just after, says A; B then proves its identity.
-      useConnectionLifecycleStore.setState({ savedConnection: { url: T1, token: 'tok-b', pinnedIdentityKey: ID_B.identityKey } as any });
-      useConnectionStore.getState().connect(T1, 'tok-b', { silent: true });
-      await loadCachedStateOwner();
-      const socket = await openLatest();
-
-      authSigned(socket, ID_B);
-      await jest.advanceTimersByTimeAsync(2000);
-      await settle();
-
-      expect(await diskHolds('A')).toBe(false);
-      expect(getCachedStateOwnerIdentity()).toBe(ID_B.identityKey);
-    });
-
-    it('an identity rotation chained from the owner\'s identity keeps the cache', async () => {
+    it('an identity rotation chained from the pinned identity keeps writing the same daemon\'s cache', async () => {
       const A2 = daemonIdentity(3);
       await sessionWithA(T1);
       expect(useConnectionLifecycleStore.getState().savedConnection?.pinnedIdentityKey).toBe(ID_A.identityKey);
@@ -321,56 +316,127 @@ describe('foreign daemon state (#9938)', () => {
       const socket = await openLatest();
       authSigned(socket, A2, { newIdentityKey: A2.identityKey, rotationCert: signIdentityRotation(A2.identityKey, ID_A.secretKey) });
       await settle();
+      await receiveCache('R');
 
-      expect(getCachedStateOwnerIdentity()).toBe(A2.identityKey);
-      expect(await diskHolds('A')).toBe(true);
+      await nextStart();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.pinnedIdentityKey).toBe(A2.identityKey);
+      expect(shows('R')).toBe(true);
     });
 
-    it('rotation, then cold start on the new URL keeps the cache', async () => {
+    it('tunnel rotation, then cold start on the new URL keeps the cache', async () => {
       await sessionWithA(T1);
       expect(applyRotatedTunnelUrl(T2)).toBe(true);
-      expect(getCachedStateOwner()).toBe(T2);
       await settle();
 
-      await freshProcess();
-      await useConnectionStore.getState().loadSavedConnection();
+      await nextStart();
       expect(shows('A')).toBe(true);
       useConnectionStore.getState().connect(T2, 'tok-a', { silent: true });
       expect(shows('A')).toBe(true);
     });
+
+    it('a legacy daemon\'s tunnel rotation: later writes follow it to the new URL', async () => {
+      const socket = await dial(T1, 'tok-l');
+      authPlain(socket);
+      await settle();
+      expect(applyRotatedTunnelUrl(T2)).toBe(true);
+      await receiveCache('L');
+      await nextStart();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(T2);
+      expect(shows('L')).toBe(true);
+    });
   });
 
-  describe('owner record read on cold start', () => {
-    it('a delayed owner read racing B\'s auth does not overwrite B', async () => {
-      await sessionWithA(A); // owner on disk: A
+  describe('cold start and slow or failing storage', () => {
+    it('a saved B record does not relabel A\'s cache while the owner read is delayed', async () => {
+      await sessionWithA(A); // A's cache on disk
+      await saveConnection(B, 'tok-b', { pinnedIdentityKey: ID_B.identityKey }); // B is the saved server
       await freshProcess();
-      const release = gateOwnerRead();
-      const loading = loadCachedStateOwner(); // app init read, parked
+      const release = gateRead('getItem', OWNER_KEY);
+      useConnectionLifecycleStore.setState({ savedConnection: { url: B, token: 'tok-b', pinnedIdentityKey: ID_B.identityKey } as any });
+      const loading = useConnectionStore.getState().loadSavedConnection();
+      await settle();
+
+      useConnectionStore.getState().connect(B, 'tok-b', { silent: true }); // vouched by the saved record
+      const socket = await openLatest();
+      authSigned(socket, ID_B); // verified while the read is still pending; B sends no data
+      await settle();
+      release();
+      await loading;
+      await settle();
+
+      await nextStart();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(B);
+      expect(shows('A')).toBe(false);
+    });
+
+    it('a slow removal during A -> B does not delete B\'s newly written cache', async () => {
+      await sessionWithA(A);
+      const release = gateRead('getAllKeys');
+      const socket = await dial(B, 'tok-b', ID_B.identityKey);
+      authSigned(socket, ID_B);
+      await settle();
+      await receiveCache('B'); // B's persistence flushes while any removal is still pending
+      release();
+      await settle();
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+
+      await nextStart();
+      expect(shows('B')).toBe(true);
+      expect(useConnectionStore.getState().terminalBuffer).toBe('B terminal');
+      expect(shows('A')).toBe(false);
+    });
+
+    it('a refused removal during A -> B never lets A\'s cache come back as B\'s', async () => {
+      await sessionWithA(A);
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const real = multiRemove.getMockImplementation()!;
+      let refused = false;
+      multiRemove.mockImplementation((keys: string[]) => {
+        if (refused) return real(keys);
+        refused = true;
+        return Promise.reject(new Error('storage busy'));
+      });
+      const socket = await dial(B, 'tok-b', ID_B.identityKey);
+      authSigned(socket, ID_B); // B sends no data
+      await settle();
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+      multiRemove.mockImplementation(real);
+
+      await nextStart();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.url).toBe(B);
+      expect(shows('A')).toBe(false);
+    });
+
+    it('a delayed owner read racing B\'s auth: nothing of either daemon is taken for the other', async () => {
+      await sessionWithA(A);
+      await freshProcess();
+      const release = gateRead('getItem', OWNER_KEY);
+      const loading = useConnectionStore.getState().loadSavedConnection();
 
       const socket = await dial(B, 'tok-b', ID_B.identityKey);
       authSigned(socket, ID_B);
       await settle();
       release();
       await loading;
-      await settle();
-
-      expect(getCachedStateOwner()).toBe(B); // not A, from the stale read
-      expect(getCachedStateOwnerIdentity()).toBe(ID_B.identityKey);
-
-      // The consequence: B's cache is not taken for A's.
       await receiveCache('B');
       useConnectionStore.getState().disconnect();
       setPendingPairingIdentityKey(ID_A.identityKey);
       useConnectionStore.getState().connect(A, 'tok-a', { silent: true });
       expect(shows('B')).toBe(false);
+
+      await nextStart(); // saved: B
+      expect(shows('B')).toBe(true);
+      expect(shows('A')).toBe(false);
     });
 
-    it('cold-start connect(B) before the owner loads wipes A\'s disk cache; nothing of A comes back next start', async () => {
+    it('cold-start connect(B) before the cache loads: nothing of A shown, nor on the next start', async () => {
       await sessionWithA(A);
       expect(await diskHolds('A')).toBe(true);
 
       await freshProcess();
-      const release = gateOwnerRead();
+      const release = gateRead('getItem', OWNER_KEY);
       const loading = useConnectionStore.getState().loadSavedConnection();
       await settle();
 
@@ -383,49 +449,15 @@ describe('foreign daemon state (#9938)', () => {
       await jest.advanceTimersByTimeAsync(2000);
       await settle();
       expect(shows('A')).toBe(false);
-      useConnectionStore.getState().disconnect();
-      await settle();
 
-      // Next start.
-      await freshProcess();
-      await useConnectionStore.getState().loadSavedConnection();
-      await settle();
+      await nextStart();
       expect(shows('A')).toBe(false);
       expect(useConnectionStore.getState().terminalBuffer).toBe('');
-      expect(await diskHolds('A')).toBe(false);
-    });
-
-    it.each([
-      ['saved record kept', false],
-      ['server forgotten (no saved record)', true],
-    ])('a corrupt owner record fails safe: connect(B) wipes (%s)', async (_name, forget) => {
-      await sessionWithA(A);
-      if (forget) await useConnectionStore.getState().clearSavedConnection(); // Forget keeps the cache
-      await AsyncStorage.setItem(OWNER_KEY, '{not json');
-      await freshProcess();
-      await useConnectionStore.getState().loadSavedConnection();
-      expect(shows('A')).toBe(true);
-
-      useConnectionStore.getState().connect(B, 'tok-b', { silent: true });
-
-      expect(shows('A')).toBe(false);
-    });
-
-    it('a corrupt owner record still keeps the cache for the saved server that vouches for it', async () => {
-      await sessionWithA(A);
-      await AsyncStorage.setItem(OWNER_KEY, '{"url":42}');
-      await freshProcess();
-      await useConnectionStore.getState().loadSavedConnection();
-
-      useConnectionStore.getState().connect(A, 'tok-a', { silent: true });
-
-      expect(shows('A')).toBe(true);
     });
 
     it('cold start with A cached then connect(A) keeps it', async () => {
       await sessionWithA(A);
-      await freshProcess();
-      await useConnectionStore.getState().loadSavedConnection();
+      await nextStart();
       expect(shows('A')).toBe(true);
       useConnectionStore.getState().connect(A, 'tok-a', { silent: true });
       expect(shows('A')).toBe(true);
@@ -447,24 +479,87 @@ describe('foreign daemon state (#9938)', () => {
       multiGet.mockImplementation(real);
       expect(shows('A')).toBe(false);
     });
+
+    it('writes still pending for A when B connects stay A\'s', async () => {
+      await sessionWithA(A);
+      persistSessionMessages('s-A', [{ id: 'm2', type: 'response', content: 'secret from A, late', timestamp: 2 } as any]);
+      persistSessionList([{ sessionId: 's-A', name: 'A session', cwd: '/a' } as any]);
+      persistTerminalBuffer('A terminal late');
+
+      const socket = await dial(B, 'tok-b', ID_B.identityKey);
+      authSigned(socket, ID_B);
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+
+      await nextStart(); // saved: B
+      expect(shows('A')).toBe(false);
+    });
   });
 
-  it('forgetSession drops the owner', async () => {
-    await sessionWithA(A);
-    useConnectionStore.getState().forgetSession();
-    expect(getCachedStateOwner()).toBeNull();
-  });
+  describe('each daemon keeps its own cache', () => {
+    it('A\'s cache survives a session with B and is back for A after a re-pair', async () => {
+      await sessionWithA(A);
+      await sessionWith('B', B, ID_B);
+      const socket = await dial(A, 'tok-a', ID_A.identityKey); // re-pair A; A sends nothing yet
+      authSigned(socket, ID_A);
+      await settle();
 
-  it('a pending debounced persist of A does not land after the wipe', async () => {
-    await sessionWithA(A);
-    persistSessionMessages('s-A', [{ id: 'm2', type: 'response', content: 'late from A', timestamp: 2 } as any]);
-    persistSessionList([{ sessionId: 's-A', name: 'A session', cwd: '/a' } as any]);
-    persistTerminalBuffer('A terminal late');
+      await nextStart(); // saved: A
+      expect(shows('A')).toBe(true);
+      expect(shows('B')).toBe(false);
+    });
 
-    useConnectionStore.getState().connect(B, 'tok-b', { silent: true }); // wipes
-    await jest.advanceTimersByTimeAsync(2000);
-    await settle();
+    it('forgetting a server deletes only its cache', async () => {
+      await sessionWith('B', B, ID_B);
+      await sessionWithA(A); // saved: A
+      await useConnectionStore.getState().clearSavedConnection();
+      await settle();
+      expect(await diskHolds('A')).toBe(false);
+      expect(await diskHolds('B')).toBe(true);
+    });
 
-    expect(await diskHolds('A')).toBe(false);
+    it('a slow forget of A never touches B\'s writes', async () => {
+      await sessionWithA(A);
+      const release = gateRead('getAllKeys');
+      const forgetting = useConnectionStore.getState().clearSavedConnection();
+      await settle(); // the removal has read the key list and is parked
+      const socket = await dial(B, 'tok-b', ID_B.identityKey);
+      authSigned(socket, ID_B);
+      await settle();
+      await receiveCache('B');
+      release();
+      await forgetting;
+      await settle();
+
+      expect(await diskHolds('A')).toBe(false);
+      await nextStart();
+      expect(shows('B')).toBe(true);
+      expect(useConnectionStore.getState().terminalBuffer).toBe('B terminal');
+    });
+
+    it('Clear Session History erases every daemon\'s cache', async () => {
+      await sessionWith('B', B, ID_B);
+      await sessionWithA(A);
+      useConnectionStore.getState().forgetSession();
+      await settle();
+      expect(shows('A')).toBe(false);
+      expect(await diskHolds('A')).toBe(false);
+      expect(await diskHolds('B')).toBe(false);
+    });
+
+    it('keeps at most three daemons\' caches, dropping the least recently used', async () => {
+      await sessionWith('P', 'wss://p.example.test', daemonIdentity(11));
+      await sessionWith('Q', 'wss://q.example.test', daemonIdentity(12));
+      await sessionWith('R', 'wss://r.example.test', daemonIdentity(13));
+      await sessionWith('S', 'wss://s.example.test', daemonIdentity(14));
+      await settle();
+      const namespaces = new Set(Object.keys(backing)
+        .map((k) => /^chroxy_persist_ns_([0-9a-f]+)_/.exec(k)?.[1])
+        .filter(Boolean));
+      expect(namespaces.size).toBe(3);
+      expect(await diskHolds('P')).toBe(false);
+      expect(await diskHolds('Q')).toBe(true);
+      expect(await diskHolds('S')).toBe(true);
+    });
   });
 });

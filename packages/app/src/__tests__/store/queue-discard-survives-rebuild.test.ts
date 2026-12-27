@@ -25,7 +25,7 @@ import { _testMessageHandler } from '../../store/message-handler';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import { createEmptySessionState } from '../../store/utils';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { persistSessionMessages, loadSessionMessages, _resetForTesting as resetPersistence } from '../../store/persistence';
+import { persistSessionMessages, loadSessionMessages, setPersistNamespace, _resetForTesting as resetPersistence } from '../../store/persistence';
 import type { SessionState } from '../../store/types';
 
 const SID = 's1';
@@ -264,6 +264,7 @@ describe('the marked bubble survives the persisted message list (#9795)', () => 
     try {
       await AsyncStorage.clear();
       resetPersistence();
+      setPersistNamespace('fixture-daemon'); // #9938 — writes go to a verified daemon's namespace
       seed({ fresh: true });
       rebuild([...base(), userEntry('q1', LONG, 3), userEntry('q2', 'follow-up two', 4)]);
       persistSessionMessages(SID, state().messages);

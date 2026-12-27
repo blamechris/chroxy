@@ -42,6 +42,13 @@ jest.mock('../src/utils/haptics', () => ({
 }));
 
 jest.mock('../src/store/persistence', () => ({
+  // #9938 — per-daemon cache namespaces.
+  setPersistNamespace: jest.fn(),
+  getPersistNamespace: jest.fn(() => null),
+  touchCacheNamespace: jest.fn(() => Promise.resolve()),
+  deleteCacheNamespace: jest.fn(() => Promise.resolve(true)),
+  prepareCacheStorage: jest.fn(() => Promise.resolve()),
+  cancelPendingPersists: jest.fn(),
   persistRejectedCredential: jest.fn(() => Promise.resolve()),
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
@@ -147,7 +154,7 @@ import {
   resetAllHandlerState,
 } from '../src/store/message-handler';
 import type { ConnectionContext, ConnectionState } from '../src/store/types';
-import { _resetCachedStateOwnerForTesting } from '../src/store/cached-state-owner';
+import { _resetCacheNamespaceForTesting } from '../src/store/cache-namespace';
 import { createMockConnectionContext } from '../src/test-utils/mock-connection-context';
 
 // jest-expo does not auto-mock react-native's Alert; spy so we can assert on it.
@@ -231,7 +238,7 @@ describe('auth_ok encryption / identity refusal gate (#5635 / #5536 / #5614)', (
     mockSavedConnection = null;
     // #9938 — the cache owner recorded at verification is module state too; a
     // previous test's daemon identity must not read as this test's cached state.
-    _resetCachedStateOwnerForTesting();
+    _resetCacheNamespaceForTesting();
 
     // Stash an ephemeral keypair the way socket.onopen's prepareEagerKeyExchange
     // would, so the `auth_ok` handler enters the EAGER encryption branch (the one

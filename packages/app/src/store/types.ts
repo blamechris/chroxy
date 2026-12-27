@@ -625,13 +625,15 @@ export interface MultiClientSessionActions {
   createSession: (opts: CreateSessionOptions) => void;
   destroySession: (sessionId: string) => void;
   renameSession: (sessionId: string, name: string) => void;
+  /** "Clear Session History": reset the connection details and delete every daemon's stored cache. */
   forgetSession: () => void;
   /**
-   * #9938 — wipe the cached sessions, transcript and terminal buffer (memory and
-   * storage) without touching the connection. forgetSession() is this plus a reset
-   * of the connection details.
+   * #9938 — clear the cached sessions, transcript and terminal buffer from memory
+   * and stop cache writes, without touching storage or the connection. Used when
+   * memory holds a namespace that may not be shown for the daemon being dialed or
+   * just verified.
    */
-  discardCachedState: () => void;
+  hideCachedState: () => void;
   setFollowMode: (enabled: boolean) => void;
   getActiveSessionState: () => SessionState;
 }

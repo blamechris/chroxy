@@ -16,6 +16,8 @@ import {
   loadSessionList,
   loadAllSessionMessages,
   clearPersistedState,
+  setPersistNamespace,
+  deleteCacheNamespace,
   _resetForTesting,
 } from '../../store/persistence';
 import type { ChatMessage, SessionInfo } from '../../store/types';
@@ -30,9 +32,14 @@ function makeMsg(id: string, overrides?: Partial<ChatMessage>): ChatMessage {
   };
 }
 
+// #9938 — cached state is written to the verified daemon's namespace.
+const NS = 'fixture-daemon';
+const nsKey = (field: string, ns = NS) => `chroxy_persist_ns_${ns}_${field}`;
+
 beforeEach(async () => {
   jest.useFakeTimers();
   _resetForTesting();
+  setPersistNamespace(NS);
   await AsyncStorage.clear();
   jest.clearAllMocks();
 });
@@ -180,13 +187,13 @@ describe('persistSessionMessages', () => {
   });
 
   it('returns empty array for corrupt JSON', async () => {
-    await AsyncStorage.setItem('chroxy_persist_messages_s1', 'not json');
+    await AsyncStorage.setItem(nsKey('messages_s1'), 'not json');
     const loaded = await loadSessionMessages('s1');
     expect(loaded).toEqual([]);
   });
 
   it('returns empty array when stored value is not an array', async () => {
-    await AsyncStorage.setItem('chroxy_persist_messages_s1', JSON.stringify({ bad: true }));
+    await AsyncStorage.setItem(nsKey('messages_s1'), JSON.stringify({ bad: true }));
     const loaded = await loadSessionMessages('s1');
     expect(loaded).toEqual([]);
   });
@@ -315,7 +322,7 @@ describe('persistSessionList', () => {
   });
 
   it('returns empty array for corrupt JSON', async () => {
-    await AsyncStorage.setItem('chroxy_persist_session_list', 'not json');
+    await AsyncStorage.setItem(nsKey('session_list'), 'not json');
     const loaded = await loadSessionList();
     expect(loaded).toEqual([]);
   });
@@ -334,7 +341,7 @@ describe('at-rest encryption', () => {
     persistSessionMessages('s1', [makeMsg('secret', { content: 'sk-LIVE-TOKEN-xyz' })]);
     await jest.advanceTimersByTimeAsync(500);
 
-    const onDisk = await AsyncStorage.getItem('chroxy_persist_messages_s1');
+    const onDisk = await AsyncStorage.getItem(nsKey('messages_s1'));
     expect(onDisk).toBeTruthy();
     expect(onDisk!.startsWith('v1:')).toBe(true);
     expect(onDisk).not.toContain('sk-LIVE-TOKEN-xyz');
@@ -348,7 +355,7 @@ describe('at-rest encryption', () => {
     persistTerminalBuffer('export API_KEY=sk-LIVE-9999');
     await jest.advanceTimersByTimeAsync(1000);
 
-    const onDisk = await AsyncStorage.getItem('chroxy_persist_terminal_buffer');
+    const onDisk = await AsyncStorage.getItem(nsKey('terminal_buffer'));
     expect(onDisk!.startsWith('v1:')).toBe(true);
     expect(onDisk).not.toContain('sk-LIVE-9999');
 
@@ -359,7 +366,7 @@ describe('at-rest encryption', () => {
   it('migrates a legacy-plaintext message blob to empty without crashing', async () => {
     // A blob written before the encryption change — raw JSON, no v1: prefix.
     await AsyncStorage.setItem(
-      'chroxy_persist_messages_legacy',
+      nsKey('messages_legacy'),
       JSON.stringify([makeMsg('old')]),
     );
     const loaded = await loadSessionMessages('legacy');
@@ -367,14 +374,14 @@ describe('at-rest encryption', () => {
   });
 
   it('migrates a legacy-plaintext terminal buffer to null without crashing', async () => {
-    await AsyncStorage.setItem('chroxy_persist_terminal_buffer', 'legacy plaintext output');
+    await AsyncStorage.setItem(nsKey('terminal_buffer'), 'legacy plaintext output');
     const state = await loadPersistedState();
     expect(state.terminalBuffer).toBeNull();
   });
 
   it('migrates a legacy-plaintext session list to empty without crashing', async () => {
     await AsyncStorage.setItem(
-      'chroxy_persist_session_list',
+      nsKey('session_list'),
       JSON.stringify([makeSession('old')]),
     );
     const loaded = await loadSessionList();
@@ -404,5 +411,49 @@ describe('loadAllSessionMessages', () => {
   it('handles empty session list', async () => {
     const result = await loadAllSessionMessages([]);
     expect(Object.keys(result)).toHaveLength(0);
+  });
+});
+
+describe('per-daemon namespaces (#9938)', () => {
+  it('drops writes while no daemon is verified', async () => {
+    setPersistNamespace(null);
+    persistSessionMessages('s1', [makeMsg('m1')]);
+    persistSessionList([makeSession('s1')]);
+    persistTerminalBuffer('output');
+    await persistActiveSession('s1');
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(await AsyncStorage.getAllKeys()).toEqual([]);
+  });
+
+  it('a write lands in the namespace set when it was scheduled', async () => {
+    persistSessionList([makeSession('s1')]);
+    setPersistNamespace('other-daemon');
+    await jest.advanceTimersByTimeAsync(500);
+    expect(await loadSessionList(NS)).toHaveLength(1);
+    expect(await loadSessionList('other-daemon')).toEqual([]);
+  });
+
+  it('loads read only the namespace they name', async () => {
+    await persistActiveSession('s1');
+    expect((await loadPersistedState(NS)).activeSessionId).toBe('s1');
+    expect((await loadPersistedState('other-daemon')).activeSessionId).toBeNull();
+    expect((await loadPersistedState(null)).activeSessionId).toBeNull();
+  });
+
+  it('deleteCacheNamespace removes only that namespace and reports a refused removal', async () => {
+    await persistActiveSession('s1');
+    setPersistNamespace('other-daemon');
+    await persistActiveSession('s2');
+    await persistViewMode('terminal');
+
+    (AsyncStorage.multiRemove as jest.Mock).mockImplementationOnce(() => Promise.reject(new Error('busy')));
+    expect(await deleteCacheNamespace(NS)).toBe(false);
+    expect(await AsyncStorage.getItem(nsKey('active_session_id'))).toBe('s1');
+
+    expect(await deleteCacheNamespace(NS)).toBe(true);
+    const keys = await AsyncStorage.getAllKeys();
+    expect(keys).not.toContain(nsKey('active_session_id'));
+    expect(keys).toContain(nsKey('active_session_id', 'other-daemon'));
+    expect(keys).toContain('chroxy_persist_view_mode');
   });
 });

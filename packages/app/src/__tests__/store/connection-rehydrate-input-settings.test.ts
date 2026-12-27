@@ -31,6 +31,13 @@ jest.mock('expo-secure-store', () => ({
 // path under test isn't entangled with session-state / session-list
 // loading, both of which have their own dedicated test files.
 jest.mock('../../store/persistence', () => ({
+  // #9938 — per-daemon cache namespaces.
+  setPersistNamespace: jest.fn(),
+  getPersistNamespace: jest.fn(() => null),
+  touchCacheNamespace: jest.fn(() => Promise.resolve()),
+  deleteCacheNamespace: jest.fn(() => Promise.resolve(true)),
+  prepareCacheStorage: jest.fn(() => Promise.resolve()),
+  cancelPendingPersists: jest.fn(),
   loadPersistedState: jest.fn().mockResolvedValue({}),
   loadSessionMessages: jest.fn().mockResolvedValue([]),
   loadSessionList: jest.fn().mockResolvedValue([]),

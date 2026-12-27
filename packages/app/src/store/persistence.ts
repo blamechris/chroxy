@@ -12,20 +12,38 @@
  * (view mode, active/last session IDs) stay plaintext.
  *
  * Data is debounced to avoid excessive writes on rapid message streams.
+ *
+ * #9938 — every daemon's cached state lives in its own namespace:
+ * `chroxy_persist_ns_<id>_<field>`, where `<id>` is a hash of the daemon's
+ * verified identity key, or of its endpoint URL for a daemon without one. Writes
+ * go to the namespace set by `setPersistNamespace()` when they are scheduled, and
+ * are dropped while none is set (a dial whose daemon is not verified yet). Loads
+ * name the namespace explicitly. A namespace is never relabelled or shared, so a
+ * wipe, a failed wipe or a slow wipe of one daemon's data cannot touch or expose
+ * another's. Only the view mode and the rejected-credential marker are global.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ChatMessage, SessionInfo } from './types';
 import { encryptForStorage, decryptForStorage } from './persist-crypto';
+import { namespaceForIdentity, namespaceForUrl } from './cache-namespace-id';
 
 const KEY_PREFIX = 'chroxy_persist_';
 const KEY_VIEW_MODE = `${KEY_PREFIX}view_mode`;
-const KEY_ACTIVE_SESSION = `${KEY_PREFIX}active_session_id`;
-const KEY_TERMINAL_BUFFER = `${KEY_PREFIX}terminal_buffer`;
-const KEY_SESSION_LIST = `${KEY_PREFIX}session_list`;
-const KEY_LAST_CONVERSATION_ID = `${KEY_PREFIX}last_conversation_id`;
 const KEY_REJECTED_CREDENTIAL = `${KEY_PREFIX}rejected_credential`;
-/** #9938 — written only by cached-state-owner.ts, which orders it after a wipe. */
-export const KEY_CACHED_STATE_OWNER = `${KEY_PREFIX}cached_state_owner`;
+const KEY_NS_PREFIX = `${KEY_PREFIX}ns_`;
+/** Unreleased #9938 development builds kept one shared cache labelled by this record. */
+const KEY_LEGACY_CACHE_OWNER = `${KEY_PREFIX}cached_state_owner`;
+
+// Per-daemon fields, suffixed to the namespace prefix.
+const FIELD_ACTIVE_SESSION = 'active_session_id';
+const FIELD_TERMINAL_BUFFER = 'terminal_buffer';
+const FIELD_SESSION_LIST = 'session_list';
+const FIELD_LAST_CONVERSATION_ID = 'last_conversation_id';
+const FIELD_TOUCHED = 'touched';
+const LEGACY_FIELDS = [FIELD_ACTIVE_SESSION, FIELD_TERMINAL_BUFFER, FIELD_SESSION_LIST, FIELD_LAST_CONVERSATION_ID];
+
+/** Cached daemons kept on disk: the current one plus the most recently used others. */
+export const MAX_CACHE_NAMESPACES = 3;
 
 /** Max messages to persist per session (keeps storage bounded) */
 const MAX_MESSAGES = 100;
@@ -40,8 +58,31 @@ type ViewMode = (typeof VALID_VIEW_MODES)[number];
 /** View modes that should not be restored on cold start (transient views) */
 const TRANSIENT_VIEW_MODES: ReadonlySet<string> = new Set(['system']);
 
-function sessionMessagesKey(sessionId: string): string {
-  return `${KEY_PREFIX}messages_${sessionId}`;
+function nsPrefix(ns: string): string {
+  return `${KEY_NS_PREFIX}${ns}_`;
+}
+
+function nsKey(ns: string, field: string): string {
+  return `${nsPrefix(ns)}${field}`;
+}
+
+function sessionMessagesKey(ns: string, sessionId: string): string {
+  return nsKey(ns, `messages_${sessionId}`);
+}
+
+// ---------------------------------------------------------------------------
+// Namespaces (#9938)
+// ---------------------------------------------------------------------------
+
+let _writeNamespace: string | null = null;
+
+/** Where persistence writes go from now on; null drops them (no verified daemon). */
+export function setPersistNamespace(ns: string | null): void {
+  _writeNamespace = ns;
+}
+
+export function getPersistNamespace(): string | null {
+  return _writeNamespace;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,14 +146,17 @@ function getMessagePersister(sessionId: string): DebouncedPersister {
 
 /** Persist messages for a specific session (per-session debounce to prevent cross-clobbering) */
 export function persistSessionMessages(sessionId: string, messages: ChatMessage[]): void {
+  const ns = _writeNamespace;
+  if (!ns) return;
   const epoch = _wipeEpoch;
   getMessagePersister(sessionId).schedule(async () => {
     // Keep only the last N messages, strip large base64 data
     const trimmed = messages.slice(-MAX_MESSAGES).map(stripLargeData);
     // Encrypt at rest — message bodies can echo secrets (#5644).
     const blob = await encryptForStorage(JSON.stringify(trimmed));
+    await prepareCacheStorage();
     if (epoch !== _wipeEpoch) return;
-    await AsyncStorage.setItem(sessionMessagesKey(sessionId), blob);
+    await AsyncStorage.setItem(sessionMessagesKey(ns, sessionId), blob);
   });
 }
 
@@ -125,21 +169,31 @@ export async function persistViewMode(mode: ViewMode): Promise<void> {
   }
 }
 
-/** Persist the active session ID */
-export async function persistActiveSession(sessionId: string | null): Promise<void> {
+/** Set (or with null, remove) one plaintext field of the current namespace. */
+async function persistNamespacedField(field: string, value: string | null): Promise<void> {
+  const ns = _writeNamespace;
+  if (!ns) return;
   try {
-    if (sessionId) {
-      await AsyncStorage.setItem(KEY_ACTIVE_SESSION, sessionId);
+    await prepareCacheStorage();
+    if (value) {
+      await AsyncStorage.setItem(nsKey(ns, field), value);
     } else {
-      await AsyncStorage.removeItem(KEY_ACTIVE_SESSION);
+      await AsyncStorage.removeItem(nsKey(ns, field));
     }
   } catch {
     // Storage not available
   }
 }
 
+/** Persist the active session ID */
+export async function persistActiveSession(sessionId: string | null): Promise<void> {
+  await persistNamespacedField(FIELD_ACTIVE_SESSION, sessionId);
+}
+
 /** Persist terminal buffer (debounced) */
 export function persistTerminalBuffer(buffer: string): void {
+  const ns = _writeNamespace;
+  if (!ns) return;
   const epoch = _wipeEpoch;
   _terminalPersister.schedule(async () => {
     const trimmed = buffer.length > MAX_TERMINAL_SIZE
@@ -147,39 +201,36 @@ export function persistTerminalBuffer(buffer: string): void {
       : buffer;
     // Encrypt at rest — terminal output can echo secrets (#5644).
     const blob = await encryptForStorage(trimmed);
+    await prepareCacheStorage();
     if (epoch !== _wipeEpoch) return;
-    await AsyncStorage.setItem(KEY_TERMINAL_BUFFER, blob);
+    await AsyncStorage.setItem(nsKey(ns, FIELD_TERMINAL_BUFFER), blob);
   });
 }
 
 /** Persist the session list (debounced) */
 export function persistSessionList(sessions: SessionInfo[]): void {
+  const ns = _writeNamespace;
+  if (!ns) return;
   const epoch = _wipeEpoch;
   _sessionListPersister.schedule(async () => {
     // Encrypt at rest — session metadata carries cwd / names (#5644).
     const blob = await encryptForStorage(JSON.stringify(sessions));
+    await prepareCacheStorage();
     if (epoch !== _wipeEpoch) return;
-    await AsyncStorage.setItem(KEY_SESSION_LIST, blob);
+    await AsyncStorage.setItem(nsKey(ns, FIELD_SESSION_LIST), blob);
   });
 }
 
 /** Persist the last active conversation ID for auto-resume on reconnect */
 export async function persistLastConversationId(conversationId: string | null): Promise<void> {
-  try {
-    if (conversationId) {
-      await AsyncStorage.setItem(KEY_LAST_CONVERSATION_ID, conversationId);
-    } else {
-      await AsyncStorage.removeItem(KEY_LAST_CONVERSATION_ID);
-    }
-  } catch {
-    // Storage not available
-  }
+  await persistNamespacedField(FIELD_LAST_CONVERSATION_ID, conversationId);
 }
 
 /** Load the last active conversation ID (used for auto-resume on server restart) */
-export async function loadLastConversationId(): Promise<string | null> {
+export async function loadLastConversationId(ns: string | null = _writeNamespace): Promise<string | null> {
+  if (!ns) return null;
   try {
-    return await AsyncStorage.getItem(KEY_LAST_CONVERSATION_ID);
+    return await AsyncStorage.getItem(nsKey(ns, FIELD_LAST_CONVERSATION_ID));
   } catch {
     return null;
   }
@@ -265,14 +316,15 @@ export interface PersistedState {
   terminalBuffer: string | null;
 }
 
-/** Load all persisted state on app startup */
-export async function loadPersistedState(): Promise<PersistedState> {
+/**
+ * Load persisted state on app startup: the (global) view mode, and the active
+ * session and terminal buffer of namespace `ns` (none when `ns` is null).
+ */
+export async function loadPersistedState(ns: string | null = _writeNamespace): Promise<PersistedState> {
   try {
-    const [viewMode, activeSessionId, terminalBuffer] = await AsyncStorage.multiGet([
-      KEY_VIEW_MODE,
-      KEY_ACTIVE_SESSION,
-      KEY_TERMINAL_BUFFER,
-    ]);
+    const [viewMode, activeSessionId, terminalBuffer] = await AsyncStorage.multiGet(ns
+      ? [KEY_VIEW_MODE, nsKey(ns, FIELD_ACTIVE_SESSION), nsKey(ns, FIELD_TERMINAL_BUFFER)]
+      : [KEY_VIEW_MODE]);
     // Validate viewMode against allowed values (guards against stale/corrupt data)
     // Transient views (e.g. 'system') reset to 'chat' on cold start
     const rawViewMode = viewMode[1];
@@ -282,10 +334,10 @@ export async function loadPersistedState(): Promise<PersistedState> {
         : null;
     // Terminal buffer is encrypted at rest — decrypt; a legacy-plaintext or
     // undecryptable value yields null (treated as absent, re-populates live).
-    const terminalBuffer_decrypted = await decryptForStorage(terminalBuffer[1]);
+    const terminalBuffer_decrypted = terminalBuffer ? await decryptForStorage(terminalBuffer[1]) : null;
     return {
       viewMode: validatedViewMode,
-      activeSessionId: activeSessionId[1] || null,
+      activeSessionId: activeSessionId?.[1] || null,
       terminalBuffer: terminalBuffer_decrypted,
     };
   } catch {
@@ -293,10 +345,11 @@ export async function loadPersistedState(): Promise<PersistedState> {
   }
 }
 
-/** Load persisted messages for a specific session */
-export async function loadSessionMessages(sessionId: string): Promise<ChatMessage[]> {
+/** Load persisted messages for a specific session of namespace `ns` */
+export async function loadSessionMessages(sessionId: string, ns: string | null = _writeNamespace): Promise<ChatMessage[]> {
+  if (!ns) return [];
   try {
-    const blob = await AsyncStorage.getItem(sessionMessagesKey(sessionId));
+    const blob = await AsyncStorage.getItem(sessionMessagesKey(ns, sessionId));
     // Decrypt at rest — legacy-plaintext / undecryptable → null → empty (#5644).
     const raw = await decryptForStorage(blob);
     if (!raw) return [];
@@ -307,10 +360,11 @@ export async function loadSessionMessages(sessionId: string): Promise<ChatMessag
   }
 }
 
-/** Load persisted session list */
-export async function loadSessionList(): Promise<SessionInfo[]> {
+/** Load the persisted session list of namespace `ns` */
+export async function loadSessionList(ns: string | null = _writeNamespace): Promise<SessionInfo[]> {
+  if (!ns) return [];
   try {
-    const blob = await AsyncStorage.getItem(KEY_SESSION_LIST);
+    const blob = await AsyncStorage.getItem(nsKey(ns, FIELD_SESSION_LIST));
     // Decrypt at rest — legacy-plaintext / undecryptable → null → empty (#5644).
     const raw = await decryptForStorage(blob);
     if (!raw) return [];
@@ -324,11 +378,12 @@ export async function loadSessionList(): Promise<SessionInfo[]> {
 /** Load cached messages for multiple sessions at once */
 export async function loadAllSessionMessages(
   sessionIds: string[],
+  ns: string | null = _writeNamespace,
 ): Promise<Record<string, ChatMessage[]>> {
   const result: Record<string, ChatMessage[]> = {};
   await Promise.all(
     sessionIds.map(async (id) => {
-      result[id] = await loadSessionMessages(id);
+      result[id] = await loadSessionMessages(id, ns);
     }),
   );
   return result;
@@ -339,9 +394,10 @@ export async function loadAllSessionMessages(
 // ---------------------------------------------------------------------------
 
 /** Clear persisted data for a specific destroyed/timed-out session (#797) */
-export async function clearPersistedSession(sessionId: string): Promise<void> {
+export async function clearPersistedSession(sessionId: string, ns: string | null = _writeNamespace): Promise<void> {
+  if (!ns) return;
   try {
-    const key = sessionMessagesKey(sessionId);
+    const key = sessionMessagesKey(ns, sessionId);
     await AsyncStorage.removeItem(key);
   } catch {
     // Storage not available
@@ -357,14 +413,14 @@ export function cancelPendingPersists(): void {
 }
 
 /**
- * Remove the stored session data without touching pending writes.
+ * Clear all persisted session data, every daemon's (e.g., on "Clear Session History").
  * #9600: the rejected-credential marker is not session history; it outlives this wipe.
- * #9938: the cache owner record is removed by its own module, in order.
  */
-export async function removePersistedSessionData(): Promise<void> {
+export async function clearPersistedState(): Promise<void> {
+  cancelPendingPersists();
   try {
     const allKeys = await AsyncStorage.getAllKeys();
-    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL && k !== KEY_CACHED_STATE_OWNER);
+    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL);
     if (persistKeys.length > 0) {
       await AsyncStorage.multiRemove(persistKeys);
     }
@@ -373,10 +429,98 @@ export async function removePersistedSessionData(): Promise<void> {
   }
 }
 
-/** Clear all persisted session data (e.g., on "Clear Session History") */
-export async function clearPersistedState(): Promise<void> {
-  cancelPendingPersists();
-  await removePersistedSessionData();
+/**
+ * Delete one daemon's namespace. Touches no other key, so it cannot race another
+ * daemon's writes; a failure leaves only that daemon's data, which nothing else
+ * reads. Resolves false when storage refused.
+ */
+export async function deleteCacheNamespace(ns: string): Promise<boolean> {
+  try {
+    const prefix = nsPrefix(ns);
+    const keys = (await AsyncStorage.getAllKeys()).filter((k) => k.startsWith(prefix));
+    if (keys.length > 0) await AsyncStorage.multiRemove(keys);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mark `ns` as just used and keep at most MAX_CACHE_NAMESPACES namespaces on
+ * disk: `ns` plus the most recently used others; the oldest are deleted.
+ */
+export async function touchCacheNamespace(ns: string): Promise<void> {
+  try {
+    await prepareCacheStorage();
+    await AsyncStorage.setItem(nsKey(ns, FIELD_TOUCHED), String(Date.now()));
+    const keys = await AsyncStorage.getAllKeys();
+    const namespaces = new Set<string>();
+    for (const k of keys) {
+      if (!k.startsWith(KEY_NS_PREFIX)) continue;
+      const id = k.slice(KEY_NS_PREFIX.length).split('_')[0];
+      if (id && id !== ns) namespaces.add(id);
+    }
+    if (namespaces.size <= MAX_CACHE_NAMESPACES - 1) return;
+    const others = [...namespaces];
+    const touched = await AsyncStorage.multiGet(others.map((id) => nsKey(id, FIELD_TOUCHED)));
+    const ranked = others
+      .map((id, i) => ({ id, at: Number(touched[i]?.[1]) || 0 }))
+      .sort((a, b) => b.at - a.at);
+    for (const { id } of ranked.slice(MAX_CACHE_NAMESPACES - 1)) await deleteCacheNamespace(id);
+  } catch {
+    // Storage not available: retried on the next connect
+  }
+}
+
+/** Parse the unreleased owner record into the namespace it named, or null. */
+function legacyOwnerNamespace(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.identityKey === 'string' && parsed.identityKey) return namespaceForIdentity(parsed.identityKey);
+    if (typeof parsed?.url === 'string' && parsed.url) return namespaceForUrl(parsed.url);
+  } catch {
+    // corrupt
+  }
+  return null;
+}
+
+/**
+ * One-time upgrade from the shared, un-namespaced cache. Its data moves into the
+ * namespace a readable owner record names (unreleased #9938 builds wrote one);
+ * without one there is no way to tell whose it is, so it is discarded. A key
+ * already present in the namespace is newer and is kept. Never rejects; a
+ * failure leaves the old keys for the next start, and nothing reads them.
+ */
+async function migrateSharedCache(): Promise<void> {
+  try {
+    const allKeys = await AsyncStorage.getAllKeys();
+    const legacy = allKeys.filter((k) => k.startsWith(KEY_PREFIX) && !k.startsWith(KEY_NS_PREFIX)
+      && (LEGACY_FIELDS.some((f) => k === `${KEY_PREFIX}${f}`) || k.startsWith(`${KEY_PREFIX}messages_`)));
+    const hasOwner = allKeys.includes(KEY_LEGACY_CACHE_OWNER);
+    if (legacy.length === 0 && !hasOwner) return;
+    const ns = hasOwner ? legacyOwnerNamespace(await AsyncStorage.getItem(KEY_LEGACY_CACHE_OWNER)) : null;
+    if (ns && legacy.length > 0) {
+      const values = await AsyncStorage.multiGet(legacy);
+      const moves = values
+        .filter(([, v]) => v !== null)
+        .map(([k, v]) => [nsKey(ns, k.slice(KEY_PREFIX.length)), v as string] as [string, string])
+        .filter(([target]) => !allKeys.includes(target));
+      if (moves.length > 0) await AsyncStorage.multiSet(moves);
+      await AsyncStorage.setItem(nsKey(ns, FIELD_TOUCHED), String(Date.now()));
+    }
+    await AsyncStorage.multiRemove([...legacy, ...(hasOwner ? [KEY_LEGACY_CACHE_OWNER] : [])]);
+  } catch {
+    // retried on the next start
+  }
+}
+
+let _storageReady: Promise<void> | null = null;
+
+/** Run the one-time storage upgrade (memoised); writes and loads wait for it. Start it at app init. */
+export function prepareCacheStorage(): Promise<void> {
+  if (!_storageReady) _storageReady = migrateSharedCache();
+  return _storageReady;
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +529,8 @@ export async function clearPersistedState(): Promise<void> {
 
 /** Reset module-level debounce state for deterministic testing */
 export function _resetForTesting(): void {
+  _storageReady = null;
+  _writeNamespace = null;
   for (const persister of Object.values(_messagePersisters)) {
     persister.cancel();
   }

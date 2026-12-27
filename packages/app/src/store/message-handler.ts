@@ -243,7 +243,8 @@ import type {
 } from './types';
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
-import { recordCachedStateOwner, repointCachedStateOwner, cachedStateBelongsToOtherIdentity } from './cached-state-owner';
+import { verifiedCacheNamespace, namespaceOfSavedRecord, shownCacheNamespace, enterCacheNamespace, followCacheNamespace } from './cache-namespace';
+import { namespaceForIdentity } from './cache-namespace-id';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
@@ -1940,8 +1941,11 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
     next.url = newTunnelUrl;
   }
   if (next.url === prev.url && next.tunnelUrl === prev.tunnelUrl) return false;
-  // #9938 — the cached state's owner follows the rotation, so a cold start on the new URL is the same daemon.
-  repointCachedStateOwner([oldTunnelUrl, prev.url], newTunnelUrl);
+  // #9938 — a daemon without an identity keeps its cache under its URL: the live
+  // cache's writes follow the rotation (the rotation came from that daemon).
+  const fromNs = namespaceOfSavedRecord(prev);
+  const toNs = namespaceOfSavedRecord(next);
+  if (fromNs && toNs && fromNs !== toNs) followCacheNamespace(fromNs, toNs);
   void saveConnection(next.url, next.token, {
     lanUrl: next.lanUrl,
     lanVerified: next.lanVerified,
@@ -2059,14 +2063,23 @@ function verifyServerIdentityOrRefuse(
 
 /**
  * #9938 — the daemon's identity is settled (verified in the handshake, or none for
- * a legacy daemon): from here on the cache belongs to it. A cache known to belong
- * to a different identity is wiped first, before anything from this daemon lands.
+ * a legacy daemon): its namespace takes over memory and cache writes. Memory that
+ * shows any other namespace is cleared first, before anything from this daemon
+ * lands; a verified identity rotation (`continuesFrom`, signed by the old key) is
+ * the same daemon, so its cache stays on screen and follows to the new namespace.
  */
 function settleCachedStateOwner(ctx: ConnectionContext, verifiedIdentityKey: string | null, continuesFrom: string | null): void {
-  if (cachedStateBelongsToOtherIdentity(verifiedIdentityKey, continuesFrom)) {
-    getStore().getState().discardCachedState();
+  const ns = verifiedCacheNamespace(verifiedIdentityKey, ctx.url, ctx.savedConnection);
+  const shown = shownCacheNamespace();
+  // Nothing attributable in memory (fresh start, or already hidden): nothing to clear.
+  if (shown !== null && shown !== ns) {
+    if (continuesFrom && shown === namespaceForIdentity(continuesFrom)) {
+      followCacheNamespace(shown, ns);
+      return;
+    }
+    getStore().getState().hideCachedState();
   }
-  recordCachedStateOwner(ctx.url, verifiedIdentityKey);
+  enterCacheNamespace(ns);
 }
 
 /**

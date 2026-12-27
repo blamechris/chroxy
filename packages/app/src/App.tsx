@@ -20,7 +20,7 @@ import { HintHost } from './components/HintPressable';
 import { useConnectionStore } from './store/connection';
 import { HeaderDisconnectButton } from './components/HeaderDisconnectButton';
 import { useConnectionLifecycleStore } from './store/connection-lifecycle';
-import { loadCachedStateOwner } from './store/cached-state-owner';
+import { prepareCacheStorage } from './store/persistence';
 import { setupNotificationResponseListener, handleColdStartNotificationResponse } from './notifications';
 import { useBiometricLock } from './hooks/useBiometricLock';
 import { useNotificationStore } from './store/notifications';
@@ -80,9 +80,9 @@ export default function App() {
     void handleColdStartNotificationResponse();
     // Load persistent activity history on mount
     void useNotificationStore.getState().loadActivityHistory();
-    // #9938 — start reading which daemon the cached state belongs to (memoised;
-    // loadSavedConnection awaits the same read before any auto-connect).
-    void loadCachedStateOwner();
+    // #9938 — start the one-time move to per-daemon cache storage (memoised;
+    // loadSavedConnection and every cache write wait for the same run).
+    void prepareCacheStorage();
     return () => sub.remove();
   }, []);
 

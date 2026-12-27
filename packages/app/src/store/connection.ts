@@ -237,11 +237,13 @@ import {
   persistTerminalBuffer,
   persistSessionList,
   loadRejectedCredential,
+  prepareCacheStorage,
+  clearPersistedState,
 } from './persistence';
-import { isCachedStateForeign, loadCachedStateOwner, discardCachedStateStorage } from './cached-state-owner';
+import { cacheMayStayFor, vouchedCacheNamespace, namespaceOfSavedRecord, noteCacheHidden, noteCacheLoaded, forgetCacheNamespace } from './cache-namespace';
 
-// #9938 — bumped when a connection starts or the cache is wiped; an in-flight cache
-// rehydrate captured before the bump must not apply what it read.
+// #9938 — bumped when a connection starts or the cached state is hidden; an
+// in-flight cache rehydrate captured before the bump must not apply what it read.
 let _cacheLoadGeneration = 0;
 import {
   dropRejectedMarkerByFp,
@@ -812,6 +814,23 @@ function redialFromGiveUpAlert(
   }
 }
 
+/**
+ * #9938 — the cached state on screen may not be shown for the server being dialed:
+ * hide it (memory only; every daemon's stored cache stays in its own namespace)
+ * and reset the previous connection's details.
+ */
+function resetForServerSwitch(get: () => ConnectionState): void {
+  setLastConnectedUrl(null);
+  get().hideCachedState();
+  useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
+  useConnectionLifecycleStore.getState().setServerInfo({
+    serverMode: null,
+    serverVersion: null,
+    latestVersion: null,
+    sessionCwd: null,
+  });
+}
+
 export const useConnectionStore = create<ConnectionState>(withNotifyBatching<ConnectionState>(connectionNotifyBatcher, (set, get) => ({
   socket: null,
   queuedMessageCount: 0,
@@ -1125,11 +1144,10 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   loadSavedConnection: async () => {
     const loadGen = _cacheLoadGeneration;
     const stale = () => loadGen !== _cacheLoadGeneration;
-    // #9938 — app init: read which daemon the cache belongs to alongside the saved
-    // record, so the first connect can compare against it. Never rejects.
-    const ownerRead = loadCachedStateOwner();
+    // #9938 — app init: the one-time move to per-daemon storage runs alongside the
+    // saved-record read; the cache is read only after it. Never rejects.
+    const storageReady = prepareCacheStorage();
     let saved = await loadConnection();
-    await ownerRead;
     // #9600 — a credential the server rejected before the restart stays blocked.
     const marker = await loadRejectedCredential();
     if (marker) {
@@ -1188,12 +1206,15 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // Storage not available or corrupt — use defaults
     }
     // Load persisted session state (view mode, active session, terminal buffer, session list)
-    // #9938 — a connect() or wipe that starts while any of these reads is pending
-    // makes everything read here stale: it may be another daemon's cache.
+    // #9938 — only the saved server's own namespace is read (nothing without a saved
+    // record). A connect() that starts while any of these reads is pending makes
+    // everything read here stale.
     try {
+      await storageReady;
+      const ns = namespaceOfSavedRecord(saved);
       const [persisted, cachedSessions] = await Promise.all([
-        loadPersistedState(),
-        loadSessionList(),
+        loadPersistedState(ns),
+        loadSessionList(ns),
       ]);
       if (stale()) return;
       const updates: Partial<ReturnType<typeof get>> = {};
@@ -1201,6 +1222,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       if (persisted.activeSessionId) updates.activeSessionId = persisted.activeSessionId;
       if (persisted.terminalBuffer) updates.terminalBuffer = persisted.terminalBuffer;
       if (cachedSessions.length > 0) updates.sessions = cachedSessions;
+      if (ns && (updates.activeSessionId || updates.terminalBuffer || updates.sessions)) noteCacheLoaded(ns);
       if (Object.keys(updates).length > 0) set(updates);
 
       // Load cached messages for all sessions (not just active)
@@ -1209,7 +1231,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
         sessionIds.push(persisted.activeSessionId);
       }
       if (sessionIds.length > 0) {
-        const allMessages = await loadAllSessionMessages(sessionIds);
+        const allMessages = await loadAllSessionMessages(sessionIds, ns);
         if (stale()) return;
         const sessionStates: Record<string, ReturnType<typeof createEmptySessionState>> = {};
         for (const [id, messages] of Object.entries(allMessages)) {
@@ -1277,6 +1299,10 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     const stillSame = current === clearing
       || (current != null && clearing != null && current.url === clearing.url && current.token === clearing.token);
     if (stillSame) useConnectionLifecycleStore.getState().setSavedConnection(null);
+    // #9938 — a forgotten server's cached state goes with it: only its own namespace,
+    // and not when a new pairing replaced the record meanwhile (it may be that daemon).
+    const forgottenNs = stillSame ? namespaceOfSavedRecord(clearing) : null;
+    if (forgottenNs) await forgetCacheNamespace(forgottenNs);
   },
 
   // #5518 — auto-select the best endpoint for a saved connection, then connect.
@@ -1380,15 +1406,21 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
 
     // Detect if connecting to a different server — clear old session data + queue
     // #9938 — wsUrl is null after disconnect() and on cold start while the cached
-    // state is still on screen, so also compare the persisted owner of that state.
+    // state is still on screen. Until the daemon is verified, memory may keep only
+    // the namespace the saved record vouches for this dial (the identity is known
+    // before auth: the record's pin or the QR pairing key); anything else is hidden.
+    // Hiding touches memory only: each daemon's stored cache stays its own.
     const currentUrl = useConnectionLifecycleStore.getState().wsUrl;
     if (_retryCount === 0) _cacheLoadGeneration++;
     if (_retryCount === 0 && (
       (currentUrl !== null && currentUrl !== url)
-      // The identity is known before auth: the saved record's pin or the QR pairing key.
-      || isCachedStateForeign(url, useConnectionLifecycleStore.getState().savedConnection, identityTarget.pinnedIdentityKey ?? identityTarget.pairingIdentityKey)
+      || !cacheMayStayFor(vouchedCacheNamespace(
+        useConnectionLifecycleStore.getState().savedConnection,
+        url,
+        identityTarget.pinnedIdentityKey ?? identityTarget.pairingIdentityKey,
+      ))
     )) {
-      get().forgetSession();
+      resetForServerSwitch(get);
       clearMessageQueue();
     }
 
@@ -2156,9 +2188,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     }
   },
 
-  discardCachedState: () => {
+  hideCachedState: () => {
+    noteCacheHidden();
     _cacheLoadGeneration++;
-    discardCachedStateStorage();
     set({
       terminalBuffer: '',
       terminalRawBuffer: '',
@@ -2176,15 +2208,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   },
 
   forgetSession: () => {
-    setLastConnectedUrl(null);
-    get().discardCachedState();
-    useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
-    useConnectionLifecycleStore.getState().setServerInfo({
-      serverMode: null,
-      serverVersion: null,
-      latestVersion: null,
-      sessionCwd: null,
-    });
+    resetForServerSwitch(get);
+    // "Clear Session History": every daemon's stored cache, not only the one shown.
+    clearPersistedState().catch(() => {});
   },
 
   setViewMode: (mode) => {

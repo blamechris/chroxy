@@ -30,6 +30,12 @@ jest.mock('../src/utils/haptics', () => ({
 }));
 
 jest.mock('../src/store/persistence', () => ({
+  // #9938 — per-daemon cache namespaces.
+  setPersistNamespace: jest.fn(),
+  getPersistNamespace: jest.fn(() => null),
+  touchCacheNamespace: jest.fn(() => Promise.resolve()),
+  deleteCacheNamespace: jest.fn(() => Promise.resolve(true)),
+  prepareCacheStorage: jest.fn(() => Promise.resolve()),
   persistRejectedCredential: jest.fn(() => Promise.resolve()),
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
@@ -125,6 +131,7 @@ import {
   stopHeartbeat,
   resetAllHandlerState,
 } from '../src/store/message-handler';
+import { _resetCacheNamespaceForTesting } from '../src/store/cache-namespace';
 import type { ConnectionState } from '../src/store/types';
 import { hapticSuccess } from '../src/utils/haptics';
 import { createKeyPair } from '../src/utils/crypto';
@@ -203,6 +210,8 @@ describe('auth_ok handler', () => {
     // clean slate. Without this, a pendingKeyPair leaked from a prior test makes
     // the fallback skip createKeyPair() and the call-count assertion fails.
     resetAllHandlerState();
+    // #9938 — the shown cache namespace is module state; one test's daemon is not the next's.
+    _resetCacheNamespaceForTesting();
 
     mockSocket = createMockSocket();
     store = createMockStore({

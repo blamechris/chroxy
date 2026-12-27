@@ -47,6 +47,13 @@ jest.mock('../src/utils/haptics', () => ({
 }));
 
 jest.mock('../src/store/persistence', () => ({
+  // #9938 — per-daemon cache namespaces.
+  setPersistNamespace: jest.fn(),
+  getPersistNamespace: jest.fn(() => null),
+  touchCacheNamespace: jest.fn(() => Promise.resolve()),
+  deleteCacheNamespace: jest.fn(() => Promise.resolve(true)),
+  prepareCacheStorage: jest.fn(() => Promise.resolve()),
+  cancelPendingPersists: jest.fn(),
   persistRejectedCredential: jest.fn(() => Promise.resolve()),
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
