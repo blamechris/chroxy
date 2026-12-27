@@ -434,6 +434,22 @@ export function handlePairMessage(ctx, ws, msg) {
     return true
   }
 
+  // Refuse an unsupported protocol version BEFORE the code is redeemed (#9934).
+  // validatePairing is not a lookup: it spends the one-shot code, mints and
+  // persists a session token and rotates the on-screen QR. Any refusal that
+  // depends only on the frame itself must therefore run first, so a client on
+  // an old build gets pair_fail with the code still valid (it can update and
+  // retry the same QR) and no token is left in the store that no device holds.
+  // No code was evaluated, so neither rate-limit bucket is touched.
+  const hasVersion = typeof msg.protocolVersion === 'number' && Number.isInteger(msg.protocolVersion)
+  const clientVersion = hasVersion ? msg.protocolVersion : null
+  if (clientVersion !== null && clientVersion < minProtocolVersion) {
+    log.info(`Pair refused for ${rateLimitKey}: unsupported protocol version ${clientVersion} (minimum: ${minProtocolVersion}); pairing code not redeemed`)
+    send(ws, { type: 'pair_fail', reason: `unsupported protocol version ${clientVersion} (minimum: ${minProtocolVersion})` })
+    ws.close()
+    return true
+  }
+
   // Linking-mode default (#3079): WsServer's activeSessionId getter always
   // returns null, so the issued token is NOT auto-bound to a session. The QR
   // shown by the dashboard is a general "link this device" code; the app can
@@ -444,22 +460,12 @@ export function handlePairMessage(ctx, ws, msg) {
   // rationale.
   const result = pairingManager.validatePairing(msg.pairingId, activeSessionId || null)
   if (result.valid) {
-    // Check protocol version BEFORE marking authenticated
-    const hasVersion = typeof msg.protocolVersion === 'number' && Number.isInteger(msg.protocolVersion)
-    const clientVersion = hasVersion ? msg.protocolVersion : null
-
-    if (clientVersion !== null && clientVersion < minProtocolVersion) {
-      send(ws, { type: 'pair_fail', reason: `unsupported protocol version ${clientVersion} (minimum: ${minProtocolVersion})` })
-      ws.close()
-      return true
-    }
-
     // Scope the connection to the session the issued token is bound to, before
     // it is marked authenticated and before onAuthSuccess builds the session
     // list and subscriptions. The scope validatePairing reported and the
     // token's own binding must agree; if they do not, refuse the connection.
     if (!applySessionScope(client, pairingManager, result.sessionToken, result.sessionId ?? null)) {
-      log.error(`Pairing ${JSON.stringify(msg.pairingId)} not completed: redemption result and issued token disagree on session`)
+      log.error(`Pairing for client ${client.id} not completed: redemption result and issued token disagree on session`)
       try { pairingManager.revokeSessionToken?.(result.sessionToken) } catch { /* best effort */ }
       send(ws, { type: 'pair_fail', reason: 'pairing_unavailable' })
       ws.close()

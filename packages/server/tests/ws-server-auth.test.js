@@ -4,7 +4,7 @@ import { once, EventEmitter } from 'node:events'
 import { WsServer as _WsServer, MIN_PROTOCOL_VERSION, SERVER_PROTOCOL_VERSION } from '../src/ws-server.js'
 import { MAX_AUTH_FAILURE_ENTRIES } from '../src/ws-auth.js'
 import { createMockSession, createMockSessionManager, waitFor } from './test-helpers.js'
-import { setLogListener } from '../src/logger.js'
+import { setLogListener, addLogListener, removeLogListener } from '../src/logger.js'
 
 // Wrapper that defaults noEncrypt: true for all tests (avoids 5s key exchange timeouts)
 // Also clears the log listener that WsServer.start() registers, so log_entry broadcasts
@@ -1754,6 +1754,110 @@ describe('WsServer session scope of a redeemed pairing', () => {
     assert.equal(redeemingConnection().boundSessionId, undefined)
     assert.deepEqual(sessionList.sessions.map(s => s.sessionId).sort(), ['session-1', 'session-2'])
     ws.close()
+  })
+})
+
+describe('WsServer pairing refusals leave the code redeemable (#9934)', () => {
+  let server
+  let pm
+  let logListener = null
+
+  afterEach(() => {
+    if (logListener) { removeLogListener(logListener); logListener = null }
+    if (server) { server.close(); server = null }
+    if (pm) { pm.destroy(); pm = null }
+  })
+
+  async function start() {
+    const { PairingManager } = await import('../src/pairing.js')
+    pm = new PairingManager({ wsUrl: 'wss://example.com' })
+    const { manager } = createMockSessionManager([
+      { id: 'session-1', name: 'Project 1', cwd: '/tmp/project-1' },
+    ])
+    server = new WsServer({
+      port: 0,
+      apiToken: 'primary-tok',
+      sessionManager: manager,
+      authRequired: true,
+      pairingManager: pm,
+    })
+    return startServerAndGetPort(server)
+  }
+
+  function captureLogs() {
+    const lines = []
+    logListener = (entry) => { lines.push(String(entry?.message ?? '')) }
+    addLogListener(logListener)
+    return lines
+  }
+
+  async function pairOnce(port, pairingId, protocolVersion) {
+    const { ws, messages } = await createClient(port, false)
+    const frame = { type: 'pair', pairingId }
+    if (protocolVersion !== undefined) frame.protocolVersion = protocolVersion
+    send(ws, frame)
+    const reply = await waitFor(
+      () => messages.find(m => m.type === 'auth_ok' || m.type === 'pair_fail'),
+      { timeoutMs: 2000, label: 'auth_ok or pair_fail' },
+    )
+    return { ws, messages, reply }
+  }
+
+  const CODES = {
+    'a linking-mode code': () => pm.currentPairingId,
+    'a session-bound code': () => pm.generateBoundPairing('session-1').pairingId,
+  }
+
+  for (const [label, makeCode] of Object.entries(CODES)) {
+    it(`an unsupported protocol version is refused without spending ${label} or minting a token, and the retry succeeds`, async () => {
+      const port = await start()
+      const logs = captureLogs()
+      const pairingId = makeCode()
+      const currentBefore = pm.currentPairingId
+
+      const refused = await pairOnce(port, pairingId, MIN_PROTOCOL_VERSION - 1)
+      assert.equal(refused.reply.type, 'pair_fail')
+      assert.match(refused.reply.reason, /unsupported protocol version/)
+      assert.equal(refused.messages.some(m => m.type === 'auth_ok'), false)
+      assert.deepEqual(pm.listSessionTokens(), [], 'a refused pair must leave no session token behind')
+      assert.equal(pm.currentPairingId, currentBefore, 'the code on screen must not have been rotated')
+      refused.ws.close()
+
+      const retry = await pairOnce(port, pairingId, SERVER_PROTOCOL_VERSION)
+      assert.equal(retry.reply.type, 'auth_ok', `retry got ${JSON.stringify(retry.reply)}`)
+      assert.ok(retry.reply.sessionToken, 'the retry is issued a token')
+      assert.equal(pm.listSessionTokens().length, 1, 'exactly one token, the delivered one')
+      assert.equal(pm.isSessionTokenLive(retry.reply.sessionToken), true)
+
+      for (const line of logs) {
+        assert.equal(line.includes(pairingId), false, `log line leaks the pairing code: ${line}`)
+        assert.equal(line.includes(retry.reply.sessionToken), false, `log line leaks the session token: ${line}`)
+      }
+      retry.ws.close()
+    })
+  }
+
+  it('two concurrent redemptions of the same code produce exactly one winner', async () => {
+    const port = await start()
+    const pairingId = pm.currentPairingId
+    const a = await createClient(port, false)
+    const b = await createClient(port, false)
+    // Send both frames back-to-back before either reply can arrive.
+    send(a.ws, { type: 'pair', pairingId, protocolVersion: SERVER_PROTOCOL_VERSION })
+    send(b.ws, { type: 'pair', pairingId, protocolVersion: SERVER_PROTOCOL_VERSION })
+    const replyOf = (c) => waitFor(
+      () => c.messages.find(m => m.type === 'auth_ok' || m.type === 'pair_fail'),
+      { timeoutMs: 2000, label: 'auth_ok or pair_fail' },
+    )
+    const replies = await Promise.all([replyOf(a), replyOf(b)])
+    const winners = replies.filter(r => r.type === 'auth_ok')
+    const losers = replies.filter(r => r.type === 'pair_fail')
+    assert.equal(winners.length, 1, `expected one winner, got ${JSON.stringify(replies)}`)
+    assert.equal(losers.length, 1)
+    assert.equal(losers[0].reason, 'already_used')
+    assert.equal(pm.listSessionTokens().length, 1, 'only the winner holds a token')
+    a.ws.close()
+    b.ws.close()
   })
 })
 
