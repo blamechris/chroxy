@@ -1248,7 +1248,7 @@ export class BaseSession extends EventEmitter {
    * nothing; a `/model <id>` that still reaches `sendMessage` (another route) or
    * CliSession's question answer and is not exactly the session's model id is
    * refused here, before any queueing or dispatch. Returns true when it refused
-   * (the caller returns). claude-tui is not flagged and is not covered.
+   * (the caller returns).
    *
    * A queued item is checked again when it leaves a queue (`dequeueNextOutgoing`,
    * CliSession's startup-queue drains): the session's model can change while it

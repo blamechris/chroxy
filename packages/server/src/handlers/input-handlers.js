@@ -399,7 +399,9 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
     sessionId,
   })
   if (!decision.ok) {
-    return refuse('model_command_refused', `"/model ${parsed.arg}" was not applied: ${decision.message} Pick a model from the model list.`)
+    // A provider that cannot switch models has no list to pick from (#9958).
+    const hint = decision.code === 'CAPABILITY_NOT_SUPPORTED' ? '' : ' Pick a model from the model list.'
+    return refuse('model_command_refused', `"/model ${parsed.arg}" was not applied: ${decision.message}${hint}`)
   }
   // A running turn, one still draining, or prompts already queued behind it
   // would run on a model the person did not have when they queued them.

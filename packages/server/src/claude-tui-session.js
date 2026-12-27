@@ -255,6 +255,14 @@ export class ClaudeTuiSession extends BaseSession {
     return 'Claude Code (TUI · subscription)'
   }
 
+  // #9958: runs Claude Code, so a typed `/model <id>` would switch the TUI's own
+  // model behind Chroxy's back while the session's model, cost and context
+  // figures keep naming the old one. Chroxy cannot switch a live TUI's model
+  // (`capabilities.modelSwitch` is false), so the input handler refuses the
+  // command with the capability refusal and `sendMessage` backstops any other
+  // route (model-command.js).
+  static nativeModelCommand = true
+
   static get dataDir() {
     return claudeConfigDir()
   }
@@ -4874,6 +4882,11 @@ export class ClaudeTuiSession extends BaseSession {
   }
 
   async sendMessage(prompt, attachments, sendOptions = {}) {
+    // #9958: a `/model <id>` that reaches here (not through the input handler)
+    // would switch the TUI's own model only. Refused before anything is written.
+    if (this._refuseMismatchedModelCommand(prompt, sendOptions)) {
+      return { ok: false, reason: 'model_command_refused' }
+    }
     // #5800: these two guards signal failure to callers via a typed result
     // ({ ok: false, reason }) IN ADDITION to the legacy emit('error', ...).
     // The emit is unchanged (existing error surfacing relies on it); the
