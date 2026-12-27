@@ -2402,6 +2402,15 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     const targetId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
     if (targetId && !isSessionReplaying(targetId)) _ctx.liveTurnSessions.add(targetId);
   }
+  // A phone that connects mid-turn may see no live frame before the result
+  // (the turn's output so far arrives as replay); the snapshot says it's busy.
+  if (msg.type === 'session_list' && Array.isArray(msg.sessions)) {
+    for (const entry of msg.sessions as Array<Record<string, unknown>>) {
+      if (entry && entry.isBusy === true && typeof entry.sessionId === 'string') {
+        _ctx.liveTurnSessions.add(entry.sessionId);
+      }
+    }
+  }
 
   // #5556 — shared dispatch table first. A hit handles the message and returns;
   // a miss falls through to the switch below, keeping migration incremental.
@@ -3809,9 +3818,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // `streamingMessageId` nor `isIdle` still says "in a turn" here; the
       // live-turn mark does. Only a LIVE result consumes it, so a historical
       // result replayed mid-turn (session switch, reconnect) leaves the current
-      // turn's mark for its own result. A turn stopped before any reply
-      // completed nothing (#9241, as the haptic above).
-      const liveResult = !!targetId && msg.replayed !== true && !isSessionReplaying(targetId);
+      // turn's mark for its own result. History is told by the result itself,
+      // not the replay window: a live result can interleave with a replay of
+      // its own session. `replayed: true` marks history (#8965); `historySeq`
+      // appears only on replayed entries, which covers a daemon from before
+      // that flag. A turn stopped before any reply completed nothing (#9241,
+      // as the haptic above).
+      const liveResult = !!targetId && msg.replayed !== true && typeof msg.historySeq !== 'number';
       const sawLiveTurn = liveResult && _ctx.liveTurnSessions.delete(targetId);
       if (
         targetId &&

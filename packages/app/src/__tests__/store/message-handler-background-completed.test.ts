@@ -15,6 +15,7 @@ import {
   setStore,
   _testResetStore,
   resetReplayFlags,
+  resetAllHandlerState,
 } from '../../store/message-handler';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import { createEmptySessionState } from '../../store/utils';
@@ -110,6 +111,9 @@ beforeEach(() => {
 afterEach(() => {
   jest.restoreAllMocks();
   resetReplayFlags();
+  // The live-turn marks live on the module-level handler context; a fresh one
+  // per test keeps one test's marks from satisfying the next.
+  resetAllHandlerState();
   _testResetStore();
 });
 
@@ -151,13 +155,42 @@ describe('background session completion notification (#10054)', () => {
     send({ type: 'stream_start', sessionId: BG, messageId: 'm2' });
     replay(send, BG, () => {
       send({ type: 'stream_start', sessionId: BG, messageId: 'm1' });
-      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, replayed: true });
-      send({ type: 'agent_idle', sessionId: BG });
+      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, replayed: true, historySeq: 2 });
     });
     expect(dispatched()).toBe(0);
-    send({ type: 'stream_delta', sessionId: BG, messageId: 'm2', delta: 'live' });
-    send({ type: 'stream_end', sessionId: BG, messageId: 'm2' });
-    end(send, BG);
+    // Straight to the live result: nothing after the replay re-marks the turn.
+    send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null });
+    expect(dispatched()).toBe(1);
+  });
+
+  it('a live result that lands inside a replay of its own session still notifies', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'stream_start', sessionId: BG, messageId: 'm2' });
+    replay(send, BG, () => {
+      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null });
+    });
+    expect(dispatched()).toBe(1);
+  });
+
+  it('a historical result from a daemon without the replayed flag is told by historySeq', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'stream_start', sessionId: BG, messageId: 'm2' });
+    replay(send, BG, () => {
+      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, historySeq: 2 });
+    });
+    expect(dispatched()).toBe(0);
+  });
+
+  it('raises one for a turn the phone joined with only the session list saying it was busy', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'session_list', sessions: [
+      { sessionId: ACTIVE, name: 'Active', isBusy: false },
+      { sessionId: BG, name: 'Background', isBusy: true },
+    ] });
+    replay(send, BG, () => {
+      send({ type: 'tool_start', sessionId: BG, messageId: 't1', toolUseId: 'tu1', tool: 'Bash', input: {} });
+    });
+    send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null });
     expect(dispatched()).toBe(1);
   });
 
