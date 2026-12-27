@@ -35,6 +35,7 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
   // Null when nothing is awaited: the request was superseded, cancelled, timed
   // out or already answered. A reply is applied only if it names this id.
   const activeRequestRef = useRef<string | null>(null);
+  const listingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Reset state when becoming visible
   useEffect(() => {
@@ -62,6 +63,8 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
       // the real reply or the timeout settles the picker.
       if (listing.requestId !== activeRequestRef.current) return;
       activeRequestRef.current = null; // consumed
+      if (listingTimerRef.current !== null) clearTimeout(listingTimerRef.current);
+      listingTimerRef.current = null;
       setLoading(false);
       if (listing.error) {
         setError(listing.error);
@@ -92,7 +95,8 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
     requestDirectoryListing(currentPath, id);
 
     // Timeout: if server doesn't respond within 8s, show error
-    const timer = setTimeout(() => {
+    const timer = activeRequestRef.current === id ? setTimeout(() => {
+      listingTimerRef.current = null;
       if (activeRequestRef.current === id) {
         activeRequestRef.current = null;
         abandonDirectoryListingRequest(id);
@@ -101,9 +105,11 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
         setEntries([]);
         setParentPath(null);
       }
-    }, 8000);
+    }, 8000) : null;
+    listingTimerRef.current = timer;
     return () => {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
+      if (listingTimerRef.current === timer) listingTimerRef.current = null;
       // Navigated away or closed: this request's reply is no longer wanted.
       if (activeRequestRef.current === id) activeRequestRef.current = null;
       abandonDirectoryListingRequest(id);

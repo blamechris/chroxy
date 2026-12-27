@@ -763,3 +763,85 @@ describe('immediate legacy Windows path refusal (#9994)', () => {
     act(() => c.unmount());
   });
 });
+
+
+describe('first-browse legacy home discovery (#9994)', () => {
+  const message = "This server version can't browse that path. Type a full path with a drive letter, like C:\\Users.";
+  const probes = () => sent.filter((r) => String(r.path).startsWith('~/.chroxy-home-probe-'));
+
+  it.each(['/foo', '\\foo', '///x', '//server', '\\\\server', '..\\x'])('%s: sends immediately and refuses as soon as Windows home is learned', (raw) => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const onSelect = jest.fn();
+    const c = render({ visible: true, initialPath: raw, onSelectPath: onSelect });
+    expect(sent[0].path).toBe(normalizeListingPath(raw) ?? raw);
+    expect(probes()).toHaveLength(1);
+    act(() => { jest.advanceTimersByTime(20); });
+    deliver(daemonReply(probes()[0].path as string, 'C:\\Users\\me', '\\'));
+    expect(texts(c)).toContain(message);
+    expect(selectButton(c).props.disabled).toBe(true);
+    // Neither the Windows reply nor the original comparison key may resurrect it.
+    deliver(listing(oracleResolve(raw, '\\')));
+    deliver(listing(normalizeListingPath(raw) ?? raw));
+    expect(texts(c)).toContain(message);
+    expect(selectButton(c).props.disabled).toBe(true);
+    expect(onSelect).not.toHaveBeenCalled();
+    act(() => { jest.advanceTimersByTime(8001); });
+    expect(texts(c)).not.toContain('Request timed out');
+    expect(texts(c)).toContain(message);
+    act(() => c.unmount());
+  });
+
+  it('/foo still attributes normally after a POSIX home probe', () => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const onSelect = jest.fn();
+    const c = render({ visible: true, initialPath: '/foo', onSelectPath: onSelect });
+    expect(sent[0].path).toBe('/foo');
+    expect(probes()).toHaveLength(1);
+    deliver(daemonReply(probes()[0].path as string));
+    deliver(daemonReply('/foo'));
+    expect(selectButton(c).props.disabled).toBe(false);
+    act(() => selectButton(c).props.onPress());
+    expect(onSelect).toHaveBeenCalledWith('/foo');
+    act(() => c.unmount());
+  });
+
+  it.each(['unexpanded reply', 'send failure', 'timeout'])('probe %s keeps the existing timeout and attribution behaviour', (failure) => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    if (failure === 'send failure') {
+      (messageHandler.sendIfOpen as jest.Mock).mockImplementation((p: Sent) => {
+        sent.push(p);
+        return !String(p.path).startsWith('~/.chroxy-home-probe-');
+      });
+    }
+    const c = render({ visible: true, initialPath: '/foo' });
+    expect(sent[0].path).toBe('/foo');
+    expect(probes()).toHaveLength(1);
+    if (failure === 'unexpanded reply') deliver(listing(probes()[0].path as string));
+    deliver(listing('C:\\foo'));
+    expect(selectButton(c).props.disabled).toBe(true);
+    expect(texts(c)).not.toContain(message);
+    act(() => { jest.advanceTimersByTime(8001); });
+    expect(texts(c)).toContain('Request timed out');
+    deliver(listing('/foo'));
+    expect(selectButton(c).props.disabled).toBe(true);
+    expect(texts(c)).toContain('Request timed out');
+    act(() => c.unmount());
+  });
+});
+
+
+it('cancels the picker timeout when a parallel probe refuses the pending request (#9994)', () => {
+  useConnectionStore.setState({ serverCapabilities: {} });
+  const schedule = jest.spyOn(global, 'setTimeout');
+  const cancel = jest.spyOn(global, 'clearTimeout');
+  const c = render({ visible: true, initialPath: '/foo' });
+  const timerIndex = schedule.mock.calls.findIndex(([, delay]) => delay === 8000);
+  expect(timerIndex).toBeGreaterThanOrEqual(0);
+  const timer = schedule.mock.results[timerIndex].value;
+  expect(cancel).not.toHaveBeenCalledWith(timer);
+  const probe = sent.find((r) => String(r.path).startsWith('~/.chroxy-home-probe-'))!;
+  deliver(daemonReply(probe.path as string, 'C:\\Users\\me', '\\'));
+  expect(texts(c)).toContain("This server version can't browse that path.");
+  expect(cancel).toHaveBeenCalledWith(timer);
+  act(() => c.unmount());
+});

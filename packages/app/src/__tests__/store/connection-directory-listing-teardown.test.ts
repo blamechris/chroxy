@@ -137,3 +137,26 @@ describe('untagged directory-listing ledger is per transport (#9951)', () => {
     expect(wirePaths()).toHaveLength(1);
   });
 });
+
+
+it('reconnect clears Windows home and discovers it again for a first rooted browse (#9994)', async () => {
+  await connected();
+  request('home', '~');
+  answerProbe('C:\\Users\\me');
+  useConnectionStore.getState().disconnect();
+  await connected();
+  const reject = jest.fn();
+  const send = jest.fn(() => true);
+  // Use the ledger callback directly to observe refusal after the real transport reset.
+  const { sendUntaggedDirectoryListing } = require('../../store/directory-listing-requests');
+  sendUntaggedDirectoryListing('fresh', '/foo', send, reject);
+  expect(send.mock.calls[0]).toEqual(['/foo']);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(reject).not.toHaveBeenCalled();
+  const probe = (send.mock.calls[1] as unknown as [string])[0];
+  expect(probe).toMatch(/^~\/\.chroxy-home-probe-/);
+  attributeDirectoryListing(reply(`C:\\Users\\other\\${probe.slice(2)}`));
+  expect(reject).toHaveBeenCalledWith("This server version can't browse that path. Type a full path with a drive letter, like C:\\Users.");
+  expect(attributeDirectoryListing(reply('/foo')).requestId).toBeNull();
+  expect(attributeDirectoryListing(reply('C:\\foo')).requestId).toBeNull();
+});

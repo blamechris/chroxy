@@ -27,6 +27,8 @@
  *    A drive-less rooted path on a Windows daemon (`/foo`, `\foo`, `///x`,
  *    `//server`) resolves on the daemon's own, unknown, drive; it is refused
  *    immediately once the Windows home is known, instead of risking a match to another drive's folder.
+ *    First requests with an unknown style are sent immediately alongside a home
+ *    probe; learning Windows home also refuses their still-pending entries.
  *
  * A closed or replaced transport clears everything, including home.
  */
@@ -41,7 +43,7 @@ const PROBE_TIMEOUT_MS = 8000;
 export type Sender = (path: string | undefined) => boolean;
 
 /** `key` is the exact comparison key; a reply is attributed by it and by nothing else. */
-interface Entry { id: string; key: string | null }
+interface Entry { id: string; key: string | null; raw: string; reject?: Reject }
 type Reject = (error: string) => void;
 interface Held { id: string; rest: string; send: Sender; reject?: Reject; abs?: string }
 interface Probe { nonce: string; sentAt: number }
@@ -147,23 +149,33 @@ function keyOf(p: string): string | null {
   return n === null ? null : styleOf(n) === 'win' ? n.toLowerCase() : n;
 }
 
+const WINDOWS_PATH_REFUSAL = "This server version can't browse that path. Type a full path with a drive letter, like C:\\Users.";
+
+/** Use the same Windows normalisation for immediate and newly learned refusals. */
+function refusesWindowsPath(raw: string): boolean {
+  if (WIN_DEVICE.test(raw)) return false;
+  const abs = normalizeListingPath(raw, true);
+  return (abs !== null && isRooted(abs)) ||
+    (abs === null && /(^|[\\/])\.\.($|[\\/])/.test(raw));
+}
+
+/** Paths whose refusal may depend on the daemon's yet-unknown style. */
+function needsParallelProbe(raw: string): boolean {
+  return !WIN_DEVICE.test(raw) && !/^[A-Za-z]:/.test(raw) &&
+    (/^[\\/]/.test(raw) || /(^|[\\/])\.\.($|[\\/])/.test(raw));
+}
+
 /** Send `raw` normalised for the learned home (if any) and remember it for attribution. */
 function dispatch(id: string, raw: string, send: Sender, reject?: Reject): void {
   const winHome = home !== null && styleOf(home) === 'win';
   const abs = normalizeListingPath(raw, winHome);
-  // Use the same Windows detection and normalisation as the exact-key ledger.
-  // Complete UNC and drive-qualified `..` paths already have an exact key;
-  // device paths retain their existing send-as-typed behaviour (#9989).
-  if (winHome && !WIN_DEVICE.test(raw) && (
-    (abs !== null && isRooted(abs)) ||
-    (abs === null && /(^|[\\/])\.\.($|[\\/])/.test(raw))
-  )) {
-    reject?.("This server version can't browse that path. Type a full path with a drive letter, like C:\\Users.");
+  if (winHome && refusesWindowsPath(raw)) {
+    reject?.(WINDOWS_PATH_REFUSAL);
     return;
   }
   const wire = abs ?? raw;
   if (!send(wire)) return;
-  entries.push({ id, key: winHome && WIN_DEVICE.test(raw) ? null : keyOf(wire) });
+  entries.push({ id, key: winHome && WIN_DEVICE.test(raw) ? null : keyOf(wire), raw, reject });
   if (entries.length > MAX_LEGACY_PENDING) entries.shift();
 }
 
@@ -202,8 +214,8 @@ export function sendUntaggedDirectoryListing(requestId: string, path: string | u
   }
   // `//server/share/..` (exactly two leading slashes) is UNC on a Windows
   // daemon and POSIX otherwise: classify it with the learned home, so hold it
-  // until home is known. Other rooted paths (`/foo`) are refused once a Windows
-  // home is known; before that their replies remain unattributed on Windows.
+  // until home is known. Other candidate paths are sent immediately, with a
+  // parallel probe to settle Windows refusals once the daemon style is known.
   if (!home && trimmed.startsWith('/') && WIN_UNC.test(trimmed)) {
     held.push({ id: requestId, rest: '', send, reject, abs: trimmed });
     startProbe(send);
@@ -212,11 +224,18 @@ export function sendUntaggedDirectoryListing(requestId: string, path: string | u
   // Anything non-absolute (`~user`, relative) can never match a reply exactly,
   // so its reply stays unattributed.
   dispatch(requestId, trimmed, send, reject);
+  if (!home && needsParallelProbe(trimmed)) startProbe(send);
 }
 
 function learnHome(h: string): void {
   home = h;
   probe = null;
+  if (styleOf(h) === 'win') {
+    const refused = entries.filter((e) => refusesWindowsPath(e.raw));
+    // Retire before invoking callbacks: a late reply must never revive a refusal.
+    entries = entries.filter((e) => !refusesWindowsPath(e.raw));
+    for (const e of refused) e.reject?.(WINDOWS_PATH_REFUSAL);
+  }
   const release = held;
   held = [];
   for (const r of release) {
