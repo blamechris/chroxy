@@ -61,6 +61,9 @@ const DEFAULT_MAX_ARGV_BYTES = 24000
 // so pair this with a six-minute stdout inactivity watchdog that kills the batch
 // tree. Its extra minute lets Node report the test timeout first; resetting on
 // output lets healthy multi-test batches run longer than six minutes in total.
+// Only stdout counts as activity (stderr is inherited). Node may hold one
+// file's TAP output while an earlier file finishes, so a batch can be silent
+// for a while without being stuck; six minutes covers that in this suite.
 const TEST_TIMEOUT_MS = 300_000
 const DEFAULT_BATCH_IDLE_MS = 360_000
 
@@ -81,6 +84,8 @@ const args = process.argv.slice(2)
 let printPlan = false
 let maxArgvBytes = DEFAULT_MAX_ARGV_BYTES
 let batchIdleMs = DEFAULT_BATCH_IDLE_MS
+// After a watchdog kill, how long to wait for the batch's pipes to close.
+const KILL_GRACE_MS = 30_000
 let concurrency = null
 let testsRoot = null
 let manifestPath = null
@@ -283,7 +288,14 @@ for (let b = 0; b < batches.length; b++) {
       stdio: ['inherit', 'pipe', 'inherit'],
       shell: false,
     })
+    let escapeTimer
+    const finish = (code, signal) => {
+      clearTimeout(idleTimer)
+      clearTimeout(escapeTimer)
+      res({ out, code, signal, watchdogFired })
+    }
     const armWatchdog = () => {
+      if (watchdogFired) return
       clearTimeout(idleTimer)
       idleTimer = setTimeout(() => {
         watchdogFired = true
@@ -294,6 +306,13 @@ for (let b = 0; b < batches.length; b++) {
           `last TAP line: ${lastLine}`,
         )
         killProcessTree(child, { force: true })
+        // 'close' waits for stdio EOF. If the tree kill missed a descendant
+        // that still holds the pipe (taskkill failed and the fallback killed
+        // only the root), close never fires, so stop waiting after a grace.
+        escapeTimer = setTimeout(() => {
+          console.error(`[run-windows-tests] batch ${b + 1}/${batches.length} did not close ${KILL_GRACE_MS}ms after the watchdog kill; giving up on it`)
+          finish(null, null)
+        }, KILL_GRACE_MS)
       }, batchIdleMs)
     }
     armWatchdog()
@@ -313,10 +332,7 @@ for (let b = 0; b < batches.length; b++) {
       clearTimeout(idleTimer)
       rej(err)
     })
-    child.on('close', (code, signal) => {
-      clearTimeout(idleTimer)
-      res({ out, code, signal, watchdogFired })
-    })
+    child.on('close', (code, signal) => finish(code, signal))
   }).catch((err) => {
     usageError(`failed to spawn the test runner for batch ${b + 1}/${batches.length}: ${err && err.message}`)
   })
