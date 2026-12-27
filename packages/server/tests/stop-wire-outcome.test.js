@@ -2,6 +2,9 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { BaseSession } from '../src/base-session.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
+import { CliSession } from '../src/cli-session.js'
+import { ClaudeByokSession } from '../src/byok-session.js'
+import { APIUserAbortError } from '@anthropic-ai/sdk'
 
 /**
  * #10061 -- what the `result` frame says about HOW a turn ended, for the
@@ -29,14 +32,14 @@ function wire({ output = true, stop = false, result }) {
 const base = { cost: null, duration: 5, usage: null, sessionId: 's' }
 
 describe('result wire shape for a Stop vs a stall (#10061)', () => {
-  it('Codex-style stopped result after output, Stop requested: endedByStop, no outcome', () => {
-    const f = wire({ stop: true, result: { ...base, turnOutcome: 'stopped' } })
+  it('Codex-style stopped result after output, Stop requested and confirmed: endedByStop, no outcome', () => {
+    const f = wire({ stop: true, result: { ...base, turnOutcome: 'stopped', stopRequested: true } })
     assert.equal(f.endedByStop, true)
     assert.equal(f.turnOutcome, undefined)
     assert.equal('stopRequested' in f, false)
   })
-  it('SDK aborted result answering a Stop (stopped, no stopRequested): endedByStop', () => {
-    const f = wire({ stop: true, result: { ...base, turnOutcome: 'stopped', interrupted: true } })
+  it('SDK aborted result answering a Stop (it sets stopRequested on aborted_*): endedByStop', () => {
+    const f = wire({ stop: true, result: { ...base, turnOutcome: 'stopped', interrupted: true, stopRequested: true } })
     assert.equal(f.endedByStop, true)
     assert.equal(f.turnOutcome, undefined)
   })
@@ -65,5 +68,86 @@ describe('result wire shape for a Stop vs a stall (#10061)', () => {
     const f = wire({ result: { ...base, turnOutcome: 'stopped' } })
     assert.equal(f.turnOutcome, 'stopped')
     assert.equal('endedByStop' in f, false)
+  })
+})
+
+describe('real provider paths (#10061)', () => {
+  it('a stopped result the provider did not confirm (scheduler / orchestration interrupt) has no endedByStop', () => {
+    const f = wire({ stop: true, result: { ...base, turnOutcome: 'stopped', interrupted: true } })
+    assert.equal('endedByStop' in f, false)
+    assert.equal(f.turnOutcome, undefined, 'the chip is still suppressed for a requested Stop')
+    assert.equal(f.interrupted, true)
+  })
+
+  it('claude-cli: _emitInterruptedTurnResult({ stopSignal }) after output, through its own _clearMessageState', () => {
+    const s = new CliSession({ cwd: '/tmp' })
+    s.on('error', () => {})
+    const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
+    let frame
+    s.on('result', (d) => { frame = normalizer.normalize('result', d, ctx()).messages[0].msg })
+    s._isBusy = true
+    s._currentMessageId = 'm1'
+    s.emit('stream_delta', { messageId: 'm1', delta: 'hi' })
+    s.markStopRequested()
+    s._noteTurnStopRequested()
+    s._emitInterruptedTurnResult(5, 'user_stop', { stopSignal: true })
+    assert.equal(s._stopRequestedThisTurn, false, 'the cleanup really did reset the flag first')
+    assert.equal(frame.endedByStop, true)
+    assert.equal(frame.turnOutcome, undefined)
+    assert.equal('stopRequested' in frame, false)
+  })
+
+  it('claude-cli: the stall watchdog through the same funnel is interrupted, not endedByStop', () => {
+    const s = new CliSession({ cwd: '/tmp' })
+    s.on('error', () => {})
+    const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
+    let frame
+    s.on('result', (d) => { frame = normalizer.normalize('result', d, ctx()).messages[0].msg })
+    s._isBusy = true
+    s._currentMessageId = 'm1'
+    s.emit('stream_delta', { messageId: 'm1', delta: 'hi' })
+    s._emitInterruptedTurnResult(5, 'stream_stall')
+    assert.equal(frame.interrupted, true)
+    assert.equal('endedByStop' in frame, false)
+  })
+
+  /** A BYOK turn that streams text, is Stopped, and whose stream then rejects with `err`. */
+  async function byokFrame(err) {
+    const session = new ClaudeByokSession({ cwd: '/tmp' })
+    session.setPermissionMode('auto')
+    session._client = {
+      messages: {
+        stream: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'half' } }
+            session.markStopRequested()
+            session.interrupt()
+            throw err
+          },
+          async finalMessage() { throw err },
+        }),
+      },
+    }
+    const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
+    const frames = []
+    session.on('error', () => {})
+    session.on('result', (d) => frames.push(normalizer.normalize('result', d, ctx()).messages[0].msg))
+    await session.start()
+    await session.sendMessage('go')
+    await session.destroy()
+    return frames
+  }
+
+  it('BYOK: a genuine abort racing the Stop is endedByStop', async () => {
+    const frames = await byokFrame(new APIUserAbortError({ message: 'Request was aborted.' }))
+    assert.equal(frames.length, 1)
+    assert.equal(frames[0].endedByStop, true)
+    assert.equal(frames[0].turnOutcome, undefined)
+  })
+
+  it('BYOK: a non-abort connection error racing the Stop is not endedByStop', async () => {
+    const frames = await byokFrame(new Error('socket hang up'))
+    assert.equal(frames.length, 1)
+    assert.equal('endedByStop' in frames[0], false)
   })
 })

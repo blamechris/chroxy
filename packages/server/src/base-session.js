@@ -2976,8 +2976,11 @@ export class BaseSession extends EventEmitter {
         // BYOK upstream error that raced the abort also arrives as `stopped`).
         if (payload.stopRequested === true && this._shouldMintStopBeforeReply()) {
           payload = { ...payload, turnOutcome: 'stopped_before_output' }
-        } else {
+        } else if (payload.stopRequested === true) {
           // #10061: no chip, but clients still word a background notice from it.
+          // Only on the provider's own word (`stopRequested`) that the Stop ended
+          // the turn: a connection error or an interrupt nobody asked for the
+          // user did not request reads as an interruption.
           payload = { ...payload, endedByStop: true }
         }
       } else if (payload && typeof payload === 'object' && payload.stopRequested === true
@@ -2988,10 +2991,13 @@ export class BaseSession extends EventEmitter {
         // same shape and do not).
         payload = { ...payload, turnOutcome: 'stopped_before_output' }
       } else if (payload && typeof payload === 'object' && payload.stopRequested === true
-        && payload.turnOutcome === undefined && this._stopRequestedThisTurn) {
+        && payload.turnOutcome === undefined) {
         // #10061: the same synthetic Stop result after output was seen. No outcome
         // (no chip), but the wire says the Stop ended it, so a client does not word
-        // it like a stall (which has the same shape without `stopRequested`).
+        // it like a stall (which has the same shape without `stopRequested`). Not
+        // gated on `_stopRequestedThisTurn`: claude-cli's `_clearMessageState()`
+        // resets it before this result is emitted, and `stopRequested` is the
+        // provider's own confirmation.
         payload = { ...payload, endedByStop: true }
       }
       if (payload && typeof payload === 'object' && 'stopRequested' in payload) {

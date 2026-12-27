@@ -237,7 +237,7 @@ import {
   findFolderTrustErrorSession,
   FOLDER_TRUST_FALLBACK_ERROR,
 } from '@chroxy/store-core'
-import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS, turnCompletionNoticeText, StartupRestoreReportSchema } from '@chroxy/protocol'
+import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS, StartupRestoreReportSchema } from '@chroxy/protocol'
 import { findConversation } from '../utils/findConversation';
 import { transcriptUnsupportedMessage } from '../lib/conversation-provider'
 import { clearTakeoverTimer } from './takeover-timer';
@@ -6837,10 +6837,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // on this turn boundary. Null when the server sent no queueLength (older).
       const queueReconcile = handleResultQueueReconcile(msg, get().activeSessionId);
       // Notify if a background session just finished (was streaming)
-      // #10061: the text follows how the turn ended (null = raise nothing).
-      const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
-      if (targetId && noticeText !== null && get().sessionStates[targetId]?.streamingMessageId) {
-        pushSessionNotification(targetId, 'completed', noticeText);
+      if (targetId && get().sessionStates[targetId]?.streamingMessageId) {
+        pushSessionNotification(targetId, 'completed', 'Task completed');
       }
       if (targetId && get().sessionStates[targetId]) {
         // Force a new messages array reference so selectors detect the change,

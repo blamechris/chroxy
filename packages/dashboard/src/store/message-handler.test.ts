@@ -11138,36 +11138,3 @@ describe('declared status reaches the display without a new session_list (#8706)
     expect(shown('a')).toEqual(decl('t2', T + 20))
   })
 })
-
-describe('background completion notice wording follows the outcome (#10061)', () => {
-  const ctx = () => ({ url: 'wss://t', token: 'tok', socket: createMockSocket(), isReconnect: false, silent: false })
-  function bgResult(extra: Record<string, unknown>) {
-    const s = createMockStore(baseState({
-      activeSessionId: 'act',
-      sessions: [{ sessionId: 'act', name: 'Act' } as any, { sessionId: 'bg', name: 'Bg' } as any],
-      sessionStates: {
-        act: createEmptySessionState(),
-        bg: { ...createEmptySessionState(), streamingMessageId: 'm1' },
-      },
-      sessionNotifications: [],
-    } as any))
-    setStore(s)
-    handleMessage({ type: 'result', sessionId: 'bg', cost: 0.01, duration: 10, usage: null, ...extra } as any, ctx() as any)
-    return ((s.getState() as any).sessionNotifications as any[]).filter((n) => n.eventType === 'completed')
-  }
-  it('says "Task completed" with no outcome', () => {
-    expect(bgResult({}).map((n) => n.message)).toEqual(['Task completed'])
-  })
-  it('raises nothing for stopped_before_output', () => {
-    expect(bgResult({ turnOutcome: 'stopped_before_output' })).toEqual([])
-  })
-  it('says "Request refused" for a refused result', () => {
-    expect(bgResult({ turnOutcome: 'refused' }).map((n) => n.message)).toEqual(['Request refused'])
-  })
-  it('says "Task stopped" for a requested Stop (endedByStop)', () => {
-    expect(bgResult({ interrupted: true, endedByStop: true }).map((n) => n.message)).toEqual(['Task stopped'])
-  })
-  it('says "Task interrupted" for a stall (interrupted only)', () => {
-    expect(bgResult({ interrupted: true }).map((n) => n.message)).toEqual(['Task interrupted'])
-  })
-})
