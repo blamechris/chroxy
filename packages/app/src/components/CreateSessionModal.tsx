@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { initialWindowMetrics, SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { useConnectionStore } from '../store/connection';
+import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { FolderBrowser } from './FolderBrowser';
 import { COLORS } from '../constants/colors';
 import { getProviderLabel } from '../constants/providers';
@@ -71,6 +72,9 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   const serverDefaultProvider = useConnectionStore((s) => s.serverDefaultProvider);
   const fetchProviders = useConnectionStore((s) => s.fetchProviders);
   const [showBrowser, setShowBrowser] = useState(false);
+  // #9952: set when Create was tapped but nothing was sent (socket not open).
+  const [sendError, setSendError] = useState<string | null>(null);
+  const connectionPhase = useConnectionLifecycleStore((s) => s.connectionPhase);
   // #9624: <Modal> can render outside the app's SafeAreaProvider, so fall back
   // to the window metrics captured at startup (same pattern as HintPressable).
   const insets = useContext(SafeAreaInsetsContext) ?? initialWindowMetrics?.insets;
@@ -99,6 +103,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   // Cancel timeout and clear loading state when modal closes or on unmount.
   useEffect(() => {
     if (visible) {
+      setSendError(null);
       setShowBrowser(false);
       setWorktree(false);
       setProvider('');
@@ -122,6 +127,11 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
       }
     };
   }, [visible, fetchProviders, startProvidersTimeout]);
+
+  // #9952: a stale "Not connected" message must not outlive the reconnect.
+  useEffect(() => {
+    if (connectionPhase === 'connected') setSendError(null);
+  }, [connectionPhase]);
 
   // Cancel timeout once providers have loaded; also clears timed-out state if
   // providers arrive late (after the timeout already fired).
@@ -222,7 +232,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
     // be an explicit name that always wins over the daemon's.
     const sessionName = name.trim() || undefined;
     const sessionCwd = cwd.trim() || undefined;
-    createSession({
+    const sent = createSession({
       name: sessionName,
       ...(sessionName ? { nameExplicit: true } : {}),
       cwd: sessionCwd,
@@ -236,6 +246,14 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
       // forward it.
       codexSandbox: provider === CODEX_PROVIDER && codexSandbox ? codexSandbox : undefined,
     });
+    // #9952: only a create that was actually sent discards the form. A false
+    // result means nothing left the device (socket not open): keep the form
+    // populated and let the user retry deliberately — never resend automatically.
+    if (sent === false) {
+      setSendError('Not connected — session not created. Reconnect and try again.');
+      return;
+    }
+    setSendError(null);
     setName('');
     setCwd('');
     setWorktree(false);
@@ -246,6 +264,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   };
 
   const handleCancel = () => {
+    setSendError(null);
     setName('');
     setCwd('');
     setWorktree(false);
@@ -260,7 +279,9 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
       visible={visible}
       transparent
       animationType="fade"
-      onRequestClose={handleCancel}
+      // #9952: the Android close/back request while Browse is open means "leave
+      // Browse" (same as the picker's Cancel), not "cancel New Session".
+      onRequestClose={showBrowser ? () => setShowBrowser(false) : handleCancel}
     >
       <KeyboardAvoidingView
         style={styles.overlay}
@@ -492,6 +513,17 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
               </View>
             ) : null}
 
+            {sendError ? (
+              <Text
+                style={styles.sendError}
+                testID="create-session-error"
+                accessibilityRole="alert"
+                accessibilityLiveRegion="polite"
+              >
+                {sendError}
+              </Text>
+            ) : null}
+
             <View style={styles.buttons}>
               <TouchableOpacity style={styles.cancelButton} onPress={handleCancel}>
                 <Text style={styles.cancelButtonText}>Cancel</Text>
@@ -618,6 +650,11 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 12,
     marginTop: 2,
+  },
+  sendError: {
+    color: COLORS.accentRed,
+    fontSize: 13,
+    marginTop: 8,
   },
   buttons: {
     flexDirection: 'row',

@@ -622,7 +622,8 @@ export interface MultiClientSessionActions {
    * resulting `session_role` broadcast is the authoritative role update.
    */
   claimPrimary: (sessionId: string, options?: { force?: boolean }) => void;
-  createSession: (opts: CreateSessionOptions) => void;
+  /** #9952: true when the request was sent; false when the socket was not open (nothing sent). */
+  createSession: (opts: CreateSessionOptions) => boolean;
   destroySession: (sessionId: string) => void;
   renameSession: (sessionId: string, name: string) => void;
   forgetSession: () => void;
