@@ -11,7 +11,8 @@
  * The owner is in one of five states:
  *   - loading: this process has not read the persisted record yet;
  *   - unknown: the record is missing, unreadable or corrupt;
- *   - dirty:   a wipe failed, so what is stored may be anyone's;
+ *   - dirty:   the previous owner was invalidated by a wipe and no next owner is
+ *              recorded yet (or the wipe failed): what is stored is no one's;
  *   - empty:   the cache was wiped in this process, so nothing is cached;
  *   - owned:   the cache belongs to the recorded daemon.
  * Loading and unknown are treated alike and fail safe: only the saved connection
@@ -20,7 +21,7 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isSameDaemonEndpoint, connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
-import { cancelPendingPersists, removePersistedSessionData, KEY_CACHED_STATE_OWNER } from './persistence';
+import { cancelPendingPersists, removePersistedSessionData, allowCacheWrites, KEY_CACHED_STATE_OWNER } from './persistence';
 
 interface CachedStateOwner {
   url: string;
@@ -46,7 +47,10 @@ function enqueueStorage(op: () => Promise<unknown>): void {
   storageQueue = storageQueue.then(op).then(() => {}, () => {});
 }
 
-/** The persisted owner value written when a wipe failed: no daemon owns what is stored. */
+/**
+ * The persisted owner value a wipe writes first: the previous owner is
+ * invalidated and what is stored is no one's until the next owner is recorded.
+ */
 const DIRTY_RECORD = JSON.stringify({ dirty: true });
 /** Wipes queued and not finished yet. */
 let pendingWipes = 0;
@@ -77,9 +81,13 @@ function setOwnerState(next: OwnerState): void {
 function persistOwner(owner: CachedStateOwner): void {
   const raw = JSON.stringify(owner);
   // Queued behind any wipe: an owner is persisted only over storage whose wipe was
-  // confirmed, never over the leftovers of a failed one.
+  // confirmed, never over the leftovers of a failed one. Once it is, its cache
+  // writes may land (again, if the wipe could not mark the record dirty), unless
+  // a later wipe has started since.
   enqueueStorage(async () => {
-    if (!lastWipeFailed) await AsyncStorage.setItem(KEY_CACHED_STATE_OWNER, raw);
+    if (lastWipeFailed) return;
+    await AsyncStorage.setItem(KEY_CACHED_STATE_OWNER, raw);
+    if (pendingWipes === 0) allowCacheWrites();
   });
 }
 
@@ -226,12 +234,12 @@ export function repointCachedStateOwner(oldUrls: Array<string | null | undefined
 
 /**
  * The cached state is being wiped: nothing is owned. Writes queued (or already
- * encrypting) for the old data are voided. In order: the owner record is first
- * made durably dirty (attributed to no daemon), and only then may new cache
- * writes land; the stored data is removed; the record stays dirty until the next
- * owner is recorded over it. If the data could not be removed, no owner is
- * recorded in this process. If the record could not be made dirty, no cache
- * write lands until a later wipe makes it dirty.
+ * encrypting) for the old data are voided. In order: the owner record is made
+ * durably dirty (attributed to no daemon); the stored data is removed; only then
+ * may new cache writes land (none can be deleted by the removal); the record
+ * stays dirty until the next owner is recorded over it. If the data could not be
+ * removed, no owner is recorded in this process. If the record could not be made
+ * dirty, no cache write lands until an owner is recorded over a confirmed removal.
  */
 export function discardCachedStateStorage(): void {
   // Settles once the previous owner record is durably invalidated (true), or
@@ -251,8 +259,8 @@ export function discardCachedStateStorage(): void {
       } catch {
         // The previous owner record may survive: nothing new may be written under it.
       }
-      invalidated(dirty);
       lastWipeFailed = !(await removePersistedSessionData());
+      invalidated(dirty);
     } finally {
       invalidated(false); // no-op once settled
       pendingWipes--;

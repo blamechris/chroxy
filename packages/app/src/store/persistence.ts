@@ -62,6 +62,11 @@ let _wipeEpoch = 0;
 // nothing a new daemon writes can ever sit under another daemon's owner record.
 let _cacheWritesMayLand: Promise<boolean> = Promise.resolve(true);
 
+/** Cache writes may land again (the stored cache's owner is durably recorded). */
+export function allowCacheWrites(): void {
+  _cacheWritesMayLand = Promise.resolve(true);
+}
+
 /** Whether a cache write scheduled at `epoch` may land now. */
 async function cacheWriteMayLand(epoch: number): Promise<boolean> {
   return (await _cacheWritesMayLand) && epoch === _wipeEpoch;

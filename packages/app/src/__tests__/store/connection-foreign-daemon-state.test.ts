@@ -34,6 +34,7 @@ function daemonIdentity(seed: number) {
 type DaemonIdentity = ReturnType<typeof daemonIdentity>;
 const ID_A = daemonIdentity(1);
 const ID_B = daemonIdentity(2);
+const ID_C = daemonIdentity(4);
 
 interface FakeSocket {
   url: string;
@@ -207,6 +208,7 @@ afterEach(() => {
 
 const A = 'wss://daemon-a.example.test';
 const B = 'wss://daemon-b.example.test';
+const C = 'wss://daemon-c.example.test';
 
 describe('foreign daemon state (#9938)', () => {
   it('A -> disconnect -> connect(B) shows none of A while connecting', async () => {
@@ -630,8 +632,8 @@ describe('foreign daemon state (#9938)', () => {
         const socket = await dial(B, 'tok-b', ID_B.identityKey);
         authSigned(socket, ID_B);
         await settle();
-        await receiveCache('B'); // lands while the wipe is pending
-        expect(await diskHolds('B')).toBe(true);
+        await receiveCache('B'); // waits: nothing of B lands until the wipe has finished
+        expect(await diskHolds('B')).toBe(false);
         atKill = { ...backing() }; // the process dies here
       } finally {
         release();
@@ -683,6 +685,112 @@ describe('foreign daemon state (#9938)', () => {
       expect(shows('B')).toBe(false);
       useConnectionStore.getState().connect(A, 'tok-a', { silent: true });
       expect(shows('B')).toBe(false);
+    });
+
+    /** AsyncStorage.setItem of the owner record: the `nth` call fails, or with `hold` waits until released. */
+    function onOwnerWrite(nth: number, mode: 'fail' | 'hold'): () => void {
+      const mock = AsyncStorage.setItem as unknown as jest.Mock;
+      const real = mock.getMockImplementation()!;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => { release = r; });
+      let calls = 0;
+      mock.mockImplementation(async (k: string, v: string) => {
+        if (k === OWNER_KEY && ++calls === nth) {
+          if (mode === 'fail') throw new Error('storage busy');
+          await gate;
+        }
+        return real(k, v);
+      });
+      return () => { release(); mock.mockImplementation(real); };
+    }
+
+    it('what B writes while the dirty mark is slow is never deleted by the wipe: B\'s cache survives a restart', async () => {
+      await sessionWithA(A);
+      const releaseMark = onOwnerWrite(1, 'hold'); // the dirty mark is slow
+      const listKeys = AsyncStorage.getAllKeys as unknown as jest.Mock;
+      const realList = listKeys.getMockImplementation()!;
+      listKeys.mockImplementation(async () => {
+        const keys = await realList(); // snapshot now, resolve a little later
+        await flush();
+        await flush();
+        return keys;
+      });
+      try {
+        const socket = await dial(B, 'tok-b', ID_B.identityKey);
+        authSigned(socket, ID_B);
+        await settle();
+        await receiveCache('B'); // B's debounce timers fire: its writes wait
+        releaseMark();
+        await settle();
+      } finally {
+        releaseMark();
+        listKeys.mockImplementation(realList);
+      }
+      await settle();
+      useConnectionStore.getState().disconnect();
+
+      await freshProcess();
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+      expect(shows('B')).toBe(true);
+      expect(useConnectionStore.getState().terminalBuffer).toContain('B terminal');
+    });
+
+    it('one failed dirty mark does not turn caching off once B\'s owner record is written', async () => {
+      await sessionWithA(A);
+      const restore = onOwnerWrite(1, 'fail'); // the dirty mark fails once; the removal works
+      try {
+        const socket = await dial(B, 'tok-b', ID_B.identityKey);
+        authSigned(socket, ID_B);
+        await settle(); // B's owner record is written over the confirmed removal
+      } finally {
+        restore();
+      }
+      await receiveCache('B');
+      expect(await diskHolds('B')).toBe(true);
+      useConnectionStore.getState().disconnect();
+
+      await freshProcess();
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+      expect(shows('B')).toBe(true);
+    });
+
+    it('B\'s owner record landing never reopens writes for a wipe started after it (C)', async () => {
+      await sessionWithA(A);
+      const releaseFirstMark = onOwnerWrite(1, 'hold'); // the dirty mark for B's wipe waits
+      let atKill: Record<string, string> = {};
+      try {
+        const socketB = await dial(B, 'tok-b', ID_B.identityKey);
+        authSigned(socketB, ID_B); // B's owner record is queued behind the wipe
+        await settle();
+        const socketC = await dial(C, 'tok-c', ID_C.identityKey); // then C: a second wipe
+        authSigned(socketC, ID_C);
+        await settle();
+        releaseFirstMark();
+        const holdCMark = onOwnerWrite(2, 'hold'); // calls from here: B's owner (1), C's dirty mark (2)
+        try {
+          await settle(); // B's wipe and owner record land; C's dirty mark waits
+          await receiveCache('C'); // C's writes must still wait for C's wipe
+          expect(await diskHolds('C')).toBe(false);
+          atKill = { ...backing() }; // the process dies with C's dirty mark pending
+        } finally {
+          holdCMark();
+        }
+      } finally {
+        releaseFirstMark();
+      }
+      await freshProcess();
+      for (const k of Object.keys(backing())) delete backing()[k];
+      Object.assign(backing(), atKill);
+      (SecureStore as unknown as { __reset: () => void }).__reset();
+      await saveConnection(B, 'tok-b', { pinnedIdentityKey: ID_B.identityKey });
+
+      await useConnectionStore.getState().loadSavedConnection();
+      await settle();
+      expect(shows('C')).toBe(false);
+      useConnectionStore.getState().connect(B, 'tok-b', { silent: true });
+      expect(shows('C')).toBe(false);
     });
 
     it('a cache the saved server would wipe at its connect is not shown at start', async () => {
