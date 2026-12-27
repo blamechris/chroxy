@@ -349,6 +349,13 @@ interface MessageHandlerContext extends EncryptionContext {
   postPermissionSplits: Set<string>;
   deltaIdRemaps: Map<string, string>;
 
+  // #10054 — sessions whose current turn this connection saw start live (a
+  // response stream_start outside a replay). Consumed by that turn's `result`,
+  // which raises "Task completed" for a background session. Not `isIdle`: the
+  // server broadcasts session_activity(isBusy: false) just before `result`, and
+  // `streamingMessageId` is already cleared by stream_end.
+  liveTurnSessions: Set<string>;
+
   // Terminal write batching
   pendingTerminalWrites: string;
   terminalWriteTimer: ReturnType<typeof setTimeout> | null;
@@ -405,6 +412,7 @@ function createDefaultContext(): MessageHandlerContext {
     ...INITIAL_ENCRYPTION_CONTEXT,
     postPermissionSplits: new Set<string>(),
     deltaIdRemaps: new Map<string, string>(),
+    liveTurnSessions: new Set<string>(),
     pendingTerminalWrites: '',
     terminalWriteTimer: null,
     // #6035: the shared heartbeat + handshake controller, injected with the
@@ -3459,6 +3467,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         break;
       }
       const targetId = (msg.sessionId as string) || get().activeSessionId;
+      if (targetId && !isSessionReplaying(targetId)) _ctx.liveTurnSessions.add(targetId);
       if (targetId && get().sessionStates[targetId]) {
         updateSession(targetId, (ss) => {
           const out = sharedStreamStart(msg, get().activeSessionId, ss.messages);
@@ -3781,17 +3790,18 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // so a stale "Queued" bubble (from a dropped/late message_dequeued) self-heals
       // on this turn boundary. Null when the server sent no queueLength (older).
       const queueReconcile = handleResultQueueReconcile(msg, get().activeSessionId);
-      // #10054 — notify when a background session just finished a live turn.
-      // The daemon ends a turn with stream_end -> result -> agent_idle, and
-      // stream_end already nulled `streamingMessageId`, so that cannot be the
-      // signal. `isIdle === false` (set by agent_busy at turn start) survives
-      // until the trailing agent_idle, which also makes this fire once per turn.
+      // #10054 — notify when a background session just finished a turn this
+      // connection saw start live. The wire ends a turn with stream_end ->
+      // session_activity(isBusy: false) -> result -> agent_idle, so neither
+      // `streamingMessageId` nor `isIdle` still says "in a turn" here; the
+      // live-turn mark does, and consuming it makes this fire once per turn.
       // A replayed result is history, never a fresh completion, and a turn
       // stopped before any reply completed nothing (#9241, as the haptic above).
+      const sawLiveTurn = !!targetId && _ctx.liveTurnSessions.delete(targetId);
       if (
         targetId &&
+        sawLiveTurn &&
         msg.turnOutcome !== 'stopped_before_output' &&
-        get().sessionStates[targetId]?.isIdle === false &&
         !isSessionReplaying(targetId)
       ) {
         pushSessionNotification(targetId, 'completed', 'Task completed');

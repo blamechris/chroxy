@@ -77,12 +77,19 @@ function boot() {
 /** The daemon's wire order for one turn (event-normalizer stream_start/stream_end/result). */
 function turn(send: (m: Record<string, unknown>) => void, sessionId: string, id = 'm1') {
   send({ type: 'stream_start', sessionId, messageId: id });
+  // The wire order at turn start (event-normalizer + ws-forwarding).
+  send({ type: 'session_activity', sessionId, isBusy: true, lastCost: null });
+  send({ type: 'stream_start', sessionId, messageId: id });
   send({ type: 'agent_busy', sessionId });
   send({ type: 'stream_delta', sessionId, messageId: id, delta: 'hi' });
   send({ type: 'stream_end', sessionId, messageId: id });
 }
-const result = (send: (m: Record<string, unknown>) => void, sessionId: string, extra = {}) =>
+// The wire order at turn end: ws-forwarding broadcasts session_activity(false)
+// BEFORE the normalised result, then agent_idle follows it.
+const result = (send: (m: Record<string, unknown>) => void, sessionId: string, extra = {}) => {
+  send({ type: 'session_activity', sessionId, isBusy: false, lastCost: 0.01 });
   send({ type: 'result', sessionId, cost: 0.01, duration: 10, usage: null, ...extra });
+};
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -114,7 +121,7 @@ describe('background session completion notification (#10054)', () => {
     const { send, completed } = boot();
     send({ type: 'history_replay_start', sessionId: BG, fullHistory: true, truncated: false, latestSeq: 3 });
     turn(send, BG);
-    result(send, BG, { replayed: true });
+    result(send, BG);
     send({ type: 'history_replay_end', sessionId: BG, latestSeq: 3 });
     expect(completed()).toHaveLength(0);
   });
@@ -127,6 +134,7 @@ describe('background session completion notification (#10054)', () => {
 
   it('raises none for a background turn stopped before any reply', () => {
     const { send, completed } = boot();
+    send({ type: 'stream_start', sessionId: BG, messageId: 'm1' });
     send({ type: 'agent_busy', sessionId: BG });
     result(send, BG, { turnOutcome: 'stopped_before_output' });
     send({ type: 'agent_idle', sessionId: BG });
