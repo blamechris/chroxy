@@ -7,10 +7,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useConnectionStore, createEmptySessionState } from '../../store/connection';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
+import { applyRotatedTunnelUrl, setPendingPairingIdentityKey } from '../../store/message-handler';
+import { persistSessionMessages, persistSessionList, persistTerminalBuffer } from '../../store/persistence';
 import {
   setCachedStateOwner,
   getCachedStateOwner,
   loadCachedStateOwner,
+  getCachedStateOwnerIdentity,
   _resetCachedStateOwnerForTesting,
 } from '../../store/cached-state-owner';
 
@@ -122,5 +125,128 @@ describe('foreign daemon state (#9938)', () => {
     seedCacheFor(A);
     useConnectionStore.getState().forgetSession();
     expect(getCachedStateOwner()).toBeNull();
+  });
+
+  describe('daemon identity survives URL rotation', () => {
+    const T1 = 'wss://t1.tunnel.example.com';
+    const T2 = 'wss://t2.tunnel.example.com';
+    const KEY = 'identity-key-A';
+
+    function savedRecord(url: string) {
+      return { url, token: 't', tunnelUrl: url, pinnedIdentityKey: KEY } as any;
+    }
+
+    async function coldStart() {
+      await Promise.resolve(); // let the fire-and-forget owner write land
+      _resetCachedStateOwnerForTesting(); // fresh process
+      await loadCachedStateOwner();
+      useConnectionStore.setState({
+        sessions: [{ sessionId: 's-a', name: 'A', cwd: '/a' } as any],
+        sessionStates: { 's-a': { ...createEmptySessionState(), messages: [{ id: 'm1', type: 'response', content: 'x', timestamp: 1 } as any] } },
+      });
+    }
+
+    it('rotation, then cold start on the new URL keeps the cache', async () => {
+      setCachedStateOwner(T1, KEY);
+      useConnectionLifecycleStore.setState({ savedConnection: savedRecord(T1) });
+      expect(applyRotatedTunnelUrl(T2)).toBe(true);
+      expect(getCachedStateOwner()).toBe(T2);
+      expect(getCachedStateOwnerIdentity()).toBe(KEY);
+
+      await coldStart();
+      useConnectionLifecycleStore.setState({ savedConnection: savedRecord(T2) });
+      useConnectionStore.getState().connect(T2, 't', { silent: true });
+
+      expect(useConnectionStore.getState().sessions).toHaveLength(1);
+    });
+
+    it('rotation while the app was closed (owner still T1): saved pin keeps the cache', async () => {
+      await AsyncStorage.setItem('chroxy_persist_cached_state_owner', JSON.stringify({ url: T1, identityKey: KEY }));
+      await coldStart();
+      useConnectionLifecycleStore.setState({ savedConnection: savedRecord(T2) });
+      useConnectionStore.getState().connect(T2, 't', { silent: true });
+      expect(useConnectionStore.getState().sessions).toHaveLength(1);
+    });
+
+    it('QR re-scan to a rotated URL of the same identity keeps the cache', async () => {
+      setCachedStateOwner(T1, KEY);
+      await coldStart();
+      useConnectionLifecycleStore.setState({ savedConnection: null });
+      setPendingPairingIdentityKey(KEY);
+      useConnectionStore.getState().connect(T2, 'pair-tok', { silent: true });
+      expect(useConnectionStore.getState().sessions).toHaveLength(1);
+    });
+
+    it('a different identity key wipes, even at a different URL', async () => {
+      setCachedStateOwner(T1, KEY);
+      await coldStart();
+      useConnectionLifecycleStore.setState({ savedConnection: { ...savedRecord(T2), pinnedIdentityKey: 'identity-key-B' } });
+      useConnectionStore.getState().connect(T2, 't', { silent: true });
+      expect(showsA()).toBe(false);
+    });
+
+    it('no identity and no URL match is foreign (safe default)', async () => {
+      setCachedStateOwner(T1, null);
+      await coldStart();
+      useConnectionLifecycleStore.setState({ savedConnection: { url: T2, token: 't', tunnelUrl: T2 } as any });
+      useConnectionStore.getState().connect(T2, 't', { silent: true });
+      expect(showsA()).toBe(false);
+    });
+  });
+
+  it('a pending debounced persist of A does not resurrect after the wipe', async () => {
+    seedCacheFor(A);
+    persistSessionMessages('s-a', [{ id: 'm1', type: 'response', content: 'secret from A', timestamp: 1 } as any]);
+    persistSessionList([{ sessionId: 's-a', name: 'A session', cwd: '/a' } as any]);
+    persistTerminalBuffer('A terminal');
+
+    useConnectionStore.getState().forgetSession();
+    await jest.advanceTimersByTimeAsync(2000);
+    await Promise.resolve();
+
+    const keys = (await AsyncStorage.getAllKeys()).filter((k) => k.startsWith('chroxy_persist_') && k !== 'chroxy_persist_rejected_credential');
+    expect(keys).toEqual([]);
+  });
+
+  it('a cache load still reading when connect(B) starts never restores A', async () => {
+    // A's cache on disk, owned by A.
+    persistSessionList([{ sessionId: 's-a', name: 'A session', cwd: '/a' } as any]);
+    persistSessionMessages('s-a', [{ id: 'm1', type: 'response', content: 'secret from A', timestamp: 1 } as any]);
+    await jest.advanceTimersByTimeAsync(1200);
+    setCachedStateOwner(A, null);
+    await jest.advanceTimersByTimeAsync(20);
+    _resetCachedStateOwnerForTesting();
+
+    // Hold the owner read open.
+    const getItemMock = AsyncStorage.getItem as unknown as jest.Mock;
+    const realGet = getItemMock.getMockImplementation()!;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    getItemMock.mockImplementation(async (k: string) => {
+      if (k === 'chroxy_persist_cached_state_owner') await gate;
+      return realGet(k);
+    });
+    const loading = useConnectionStore.getState().loadSavedConnection();
+    await jest.advanceTimersByTimeAsync(50); // load is now parked on the owner read
+    useConnectionStore.getState().connect(B, 'tok', { silent: true });
+    release();
+    await loading;
+    getItemMock.mockImplementation(realGet);
+
+    expect(showsA()).toBe(false);
+  });
+
+  it('a pending persist of A does not land under B once the owner changes to B', async () => {
+    seedCacheFor(A);
+    persistSessionMessages('s-a', [{ id: 'm1', type: 'response', content: 'secret from A', timestamp: 1 } as any]);
+    persistSessionList([{ sessionId: 's-a', name: 'A session', cwd: '/a' } as any]);
+    persistTerminalBuffer('A terminal');
+
+    setCachedStateOwner(B, null); // B authenticated before A's debounce fired
+    await jest.advanceTimersByTimeAsync(2000);
+    await Promise.resolve();
+
+    const keys = (await AsyncStorage.getAllKeys()).filter((k) => k.startsWith('chroxy_persist_') && /messages|session_list|terminal/.test(k));
+    expect(keys).toEqual([]);
   });
 });

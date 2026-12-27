@@ -243,7 +243,7 @@ import type {
 } from './types';
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
-import { setCachedStateOwner } from './cached-state-owner';
+import { setCachedStateOwner, repointCachedStateOwner } from './cached-state-owner';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
@@ -1940,6 +1940,8 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
     next.url = newTunnelUrl;
   }
   if (next.url === prev.url && next.tunnelUrl === prev.tunnelUrl) return false;
+  // #9938 — the cached state's owner follows the rotation, so a cold start on the new URL is the same daemon.
+  repointCachedStateOwner([oldTunnelUrl, prev.url], newTunnelUrl);
   void saveConnection(next.url, next.token, {
     lanUrl: next.lanUrl,
     lanVerified: next.lanVerified,
@@ -2231,7 +2233,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // Track this URL as successfully connected
       lastConnectedUrl = ctx.url;
       // #9938 — everything cached from here on belongs to this daemon.
-      setCachedStateOwner(ctx.url);
+      setCachedStateOwner(ctx.url, ctx.verifiedIdentityKey);
       // #4766: full wire-shape decode lives in the shared parser
       // (handleAuthOk + parseConnectedClients). The shared handler narrows
       // serverMode to `'cli' | null` (#4810: the wire protocol only emits

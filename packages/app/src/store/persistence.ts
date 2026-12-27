@@ -51,6 +51,10 @@ interface DebouncedPersister {
   cancel: () => void;
 }
 
+// #9938 — bumped by every wipe; a save that was scheduled (or already in flight
+// past its timer) before the wipe must not write once the wipe has happened.
+let _wipeEpoch = 0;
+
 /** Create an independent debounced persister with its own timer */
 function createDebouncedPersist(delayMs: number): DebouncedPersister {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -99,11 +103,13 @@ function getMessagePersister(sessionId: string): DebouncedPersister {
 
 /** Persist messages for a specific session (per-session debounce to prevent cross-clobbering) */
 export function persistSessionMessages(sessionId: string, messages: ChatMessage[]): void {
+  const epoch = _wipeEpoch;
   getMessagePersister(sessionId).schedule(async () => {
     // Keep only the last N messages, strip large base64 data
     const trimmed = messages.slice(-MAX_MESSAGES).map(stripLargeData);
     // Encrypt at rest — message bodies can echo secrets (#5644).
     const blob = await encryptForStorage(JSON.stringify(trimmed));
+    if (epoch !== _wipeEpoch) return;
     await AsyncStorage.setItem(sessionMessagesKey(sessionId), blob);
   });
 }
@@ -132,21 +138,25 @@ export async function persistActiveSession(sessionId: string | null): Promise<vo
 
 /** Persist terminal buffer (debounced) */
 export function persistTerminalBuffer(buffer: string): void {
+  const epoch = _wipeEpoch;
   _terminalPersister.schedule(async () => {
     const trimmed = buffer.length > MAX_TERMINAL_SIZE
       ? buffer.slice(-MAX_TERMINAL_SIZE)
       : buffer;
     // Encrypt at rest — terminal output can echo secrets (#5644).
     const blob = await encryptForStorage(trimmed);
+    if (epoch !== _wipeEpoch) return;
     await AsyncStorage.setItem(KEY_TERMINAL_BUFFER, blob);
   });
 }
 
 /** Persist the session list (debounced) */
 export function persistSessionList(sessions: SessionInfo[]): void {
+  const epoch = _wipeEpoch;
   _sessionListPersister.schedule(async () => {
     // Encrypt at rest — session metadata carries cwd / names (#5644).
     const blob = await encryptForStorage(JSON.stringify(sessions));
+    if (epoch !== _wipeEpoch) return;
     await AsyncStorage.setItem(KEY_SESSION_LIST, blob);
   });
 }
@@ -336,9 +346,18 @@ export async function clearPersistedSession(sessionId: string): Promise<void> {
   }
 }
 
+/** Discard every debounced write not yet flushed, and void any already encrypting. */
+export function cancelPendingPersists(): void {
+  _wipeEpoch++;
+  for (const persister of Object.values(_messagePersisters)) persister.cancel();
+  _terminalPersister.cancel();
+  _sessionListPersister.cancel();
+}
+
 /** Clear all persisted session data (e.g., on "Clear Session History") */
 // #9600: the rejected-credential marker is not session history; it outlives this wipe.
 export async function clearPersistedState(): Promise<void> {
+  cancelPendingPersists();
   try {
     const allKeys = await AsyncStorage.getAllKeys();
     const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL);

@@ -34,6 +34,7 @@ jest.mock('../src/store/persistence', () => ({
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
   clearPersistedSession: jest.fn(),
+  cancelPendingPersists: jest.fn(),
   persistLastConversationId: jest.fn(),
   loadLastConversationId: jest.fn(() => Promise.resolve(null)),
 }));
