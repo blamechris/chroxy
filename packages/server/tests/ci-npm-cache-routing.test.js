@@ -192,9 +192,9 @@ describe('CI npm cache routing (#7383)', () => {
     // would go unnoticed) while making every fork PR do a cold `npm ci` of the
     // whole monorepo on a fresh VM.
     // Scans STEP bodies, minus comments — not the whole job. `server-tests-windows`
-    // explains its 20-minute budget in prose that mentions `npm ci` twice, so a
-    // job-body scan reads two comments as install steps. It reaches the right
-    // verdict there only because that job also genuinely installs; a job that
+    // explains its timeout budget in prose that mentions `npm ci`, so a job-body
+    // scan reads a comment as an install step. It reaches the right verdict
+    // there only because that job also genuinely installs; a job that
     // merely *discussed* npm ci would be misclassified, and then required to
     // declare a cache it has no use for.
     const installers = jobs.filter(
