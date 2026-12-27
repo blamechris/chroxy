@@ -132,6 +132,7 @@ import {
   clearDeltaBuffers,
   clearMessageQueue,
   enqueueMessage,
+  removeBufferedInput,
   updateSession,
   updateActiveSession,
   saveConnection,
@@ -191,6 +192,8 @@ import {
   // table); these only seed/clear the local bubble so the queued state renders
   // immediately without waiting on the round-trip.
   enqueueOptimisticQueuedMessage,
+  markQueuedCancelRequested,
+  removeFollowUpBubble,
   removeQueuedMessage,
   // #7603: the one place the container-lost fields are cleared, shared with the
   // dashboard so a dismiss means the same thing on both clients.
@@ -2450,6 +2453,21 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   sendCancelQueued: (clientMessageId: string, sessionId?: string) => {
     const { socket, activeSessionId } = get();
     const sid = sessionId ?? activeSessionId;
+    // #9955: an input still in the offline buffer (a send made while disconnected, held back
+    // until `claude_ready`) never reached the daemon, so there is nothing to cancel there. Take
+    // it out of the buffer so it can never be sent, and settle the page locally: the delivery
+    // record is cancelled, the Queued entry and the bubble go (what a cancel the daemon
+    // answers does). No `cancel_queued` frame goes out, and no snapshot speaks for this entry.
+    if (removeBufferedInput(clientMessageId)) {
+      if (sid && get().sessionStates[sid]) {
+        updateSession(sid, (ss) => ({
+          inputDeliveries: cancelInputDelivery(ss.inputDeliveries, clientMessageId),
+          queuedMessages: removeQueuedMessage(ss.queuedMessages ?? [], clientMessageId),
+          messages: removeFollowUpBubble(ss.messages, clientMessageId),
+        }));
+      }
+      return 'sent';
+    }
     if (!(socket && socket.readyState === WebSocket.OPEN)) return false;
     const payload: Record<string, unknown> = { type: 'cancel_queued', clientMessageId };
     if (sid) payload.sessionId = sid;
@@ -2467,8 +2485,13 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // bubble here, before the answer, made the pressing page differ from both. Only the
     // delivery record is cancelled now: a cancelled message must never be re-sent.
     if (sid && get().sessionStates[sid]) {
+      // #9955: mark the entry as cancelled by the person. If the daemon never acknowledged
+      // it (still 'pending') and answers this cancel with a snapshot that does not list it,
+      // the snapshot reconcile removes it on that evidence; an uncancelled pending entry
+      // (in flight) is still left alone.
       updateSession(sid, (ss) => ({
         inputDeliveries: cancelInputDelivery(ss.inputDeliveries, clientMessageId),
+        queuedMessages: markQueuedCancelRequested(ss.queuedMessages ?? [], clientMessageId),
       }));
     }
     return 'sent';

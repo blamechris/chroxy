@@ -369,6 +369,14 @@ export interface QueuedSessionMessage {
    * puts the reason back only when this send was the one that changed it.
    */
   busyReasonSetToTurn?: true;
+  /**
+   * #9955: set when the person pressed Cancel on this entry (see
+   * `markQueuedCancelRequested`). The `cancel_queued` frame went out on the live
+   * socket after the send, so a later snapshot of the daemon's queue that does not
+   * list the entry says the daemon does not hold it; an entry carrying this mark
+   * leaves on that evidence even while still `'pending'`.
+   */
+  cancelRequested?: true;
 }
 
 export interface Checkpoint {

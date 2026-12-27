@@ -1408,8 +1408,8 @@ export function drainMessageQueue(socket: WebSocket): void {
   const valid: QueuedMessage[] = [];
   const expired: QueuedMessage[] = [];
   for (const m of _ctx.messageQueue) {
-    if (now - m.queuedAt < m.maxAge) valid.push(m);
-    else expired.push(m);
+    if (now - m.queuedAt >= m.maxAge) expired.push(m);
+    else if (!isCancelledInput(m)) valid.push(m);
   }
   _ctx.messageQueue.length = 0;
   syncQueueCount(); // queue emptied on drain — clear the reactive count (#5699)
@@ -1440,6 +1440,42 @@ export function drainMessageQueue(socket: WebSocket): void {
       console.warn(`[queue] Failed to send queued ${m.type}:`, err);
     }
   }
+}
+
+/** #9955: the clientMessageId an `input` frame carries, if any. */
+function inputFrameId(m: QueuedMessage): string | null {
+  if (m.type !== 'input') return null;
+  const id = (m.payload as { clientMessageId?: unknown } | null)?.clientMessageId;
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+/**
+ * #9955: true when the person cancelled this buffered input (its delivery record says
+ * `cancelled`). A drain must never send it: the daemon would queue a message the page
+ * already removed.
+ */
+function isCancelledInput(m: QueuedMessage): boolean {
+  const id = inputFrameId(m);
+  if (id === null) return false;
+  const states = _store?.getState().sessionStates ?? {};
+  return Object.values(states).some((ss) => ss?.inputDeliveries?.[id]?.status === 'cancelled');
+}
+
+/**
+ * #9955: take the offline-buffered `input` frame for `clientMessageId` out of the buffer.
+ * True when one was removed: the daemon never saw that message, so cancelling it is
+ * purely local (no `cancel_queued` is needed and none of the daemon's snapshots speak
+ * for it).
+ */
+export function removeBufferedInput(clientMessageId: string): boolean {
+  const buf = _ctx.messageQueue;
+  const before = buf.length;
+  const kept = buf.filter((m) => inputFrameId(m) !== clientMessageId);
+  if (kept.length === before) return false;
+  buf.length = 0;
+  buf.push(...kept);
+  syncQueueCount();
+  return true;
 }
 
 export function clearMessageQueue(): void {
