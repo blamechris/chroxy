@@ -824,6 +824,7 @@ export {
   NOT_SENT_INTERRUPTED,
   // #9824 — a follow-up whose start failed / that was refused is marked; one cancelled by hand is removed
   NOT_SENT_START_FAILED,
+  NOT_SENT_DAEMON_RESTARTED,
   NOT_SENT_REFUSED,
   restoreRefusedNotSent,
   removeFollowUpBubble,

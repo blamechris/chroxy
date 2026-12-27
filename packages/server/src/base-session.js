@@ -1566,8 +1566,16 @@ export class BaseSession extends EventEmitter {
    * #9802: the follow-ups waiting in the outgoing queue that a client could match (those
    * carrying a `clientMessageId`), oldest first, as `{ id, text }`. The session manager
    * writes them with the session state so a restart can report them as not sent; the
-   * queue itself is never persisted or replayed. An entry shifted off the queue for dispatch is
-   * listed until its dequeue is announced on the next tick.
+   * queue itself is never persisted or replayed.
+   *
+   * #10063: an entry shifted off the queue for dispatch (`dequeueNextOutgoing`) is still
+   * listed until its deferred send runs on the next tick, on purpose. The send is skipped
+   * when the session is being destroyed (`_destroying`), so a close, a destroy or a crash in
+   * that tick means the prompt never reaches the provider, and listing it keeps it reported as
+   * not sent. When the send does run, the flush announces the dequeue, which triggers a
+   * persist that no longer lists the entry; a record written inside that tick is replaced by
+   * it. The one stale window is a crash after the record is written in that tick but before
+   * the send's own persist lands, which reports a prompt that ran (the known crash window).
    *
    * @returns {Array<{ id: string, text: string }>}
    */

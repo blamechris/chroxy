@@ -341,6 +341,7 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
         reason: z.ZodEnum<{
             refused: "refused";
             start_failed: "start_failed";
+            daemon_restarted: "daemon_restarted";
         }>;
     }, z.core.$strip>>>;
 }, z.core.$loose>;

@@ -60,7 +60,7 @@ const base = (): Frame[] => [
 ];
 
 /** The frames a restarted daemon sends on reconnect: the replay, then the snapshot (record empty). */
-function reconnectAfterRestart(history: Frame[], fullHistory: boolean, dropped: string[]): void {
+function reconnectAfterRestart(history: Frame[], fullHistory: boolean, dropped: string[], reason = 'start_failed'): void {
   send({ type: 'session_switched', sessionId: SID, name: 's', cwd: '/tmp' });
   send({ type: 'activity_snapshot', sessionId: SID, schemaVersion: 1, entries: [] });
   send({ type: 'history_replay_start', sessionId: SID, fullHistory, truncated: false, latestSeq: history.length });
@@ -68,7 +68,7 @@ function reconnectAfterRestart(history: Frame[], fullHistory: boolean, dropped: 
   send({ type: 'history_replay_end', sessionId: SID, latestSeq: history.length });
   send({
     type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
-    ...(dropped.length ? { droppedClientMessageIds: dropped, droppedNotSent: dropped.map((id) => ({ clientMessageId: id, reason: 'start_failed' })) } : {}),
+    ...(dropped.length ? { droppedClientMessageIds: dropped, droppedNotSent: dropped.map((id) => ({ clientMessageId: id, reason })) } : {}),
   });
 }
 
@@ -114,5 +114,31 @@ describe('a follow-up still queued when the daemon restarted (#9802), app', () =
     expect(state().queuedMessages).toHaveLength(0);
     expect(rows('it ran')[0]!.notSent).toBeUndefined();
     expect(notices()).toHaveLength(0);
+  });
+});
+
+// #10063 — the restart's own reason: the daemon marks it `daemon_restarted`, and the notice says so.
+const RESTARTED = (t: string) => `Not sent \u2014 the daemon restarted before 1 queued message could be sent: \u201c${t}\u201d`;
+
+describe('a follow-up still queued when the daemon restarted names the restart (#10063), app', () => {
+  for (const fullHistory of [false, true]) {
+    const mode = fullHistory ? 'full rebuild' : 'incremental replay';
+
+    it(`(${mode}) the bubble is marked daemon_restarted with ONE notice saying the daemon restarted, not repeated`, () => {
+      seed([{ id: 'q1', text: 'lost across restart' }]);
+      const history = [...base(), entry('q1', 'lost across restart', 3, 'daemon_restarted')];
+      reconnectAfterRestart(history, fullHistory, ['q1'], 'daemon_restarted');
+      expect(state().queuedMessages).toHaveLength(0);
+      expect(rows('lost across restart')[0]!.notSent).toBe('daemon_restarted');
+      expect(notices()).toEqual([RESTARTED('lost across restart')]);
+      reconnectAfterRestart(history, fullHistory, ['q1'], 'daemon_restarted');
+      expect(notices()).toEqual([RESTARTED('lost across restart')]);
+    });
+  }
+
+  it('a client meeting a reason it does not know still marks the bubble not sent and throws nothing', () => {
+    seed();
+    reconnectAfterRestart([...base(), entry('q1', 'from the future', 3, 'some_future_reason')], true, ['q1'], 'some_future_reason');
+    expect(rows('from the future')[0]!.notSent).toBeDefined();
   });
 });

@@ -274,6 +274,7 @@ export function buildDiscardNoticeContent(items: { preview: string }[], cause: s
   const n = items.length
   const list = items.map((i) => `\u201c${i.preview}\u201d`).join(', ')
   const what = `${n} queued message${n === 1 ? '' : 's'}`
+  if (cause === NOT_SENT_DAEMON_RESTARTED) return `Not sent \u2014 the daemon restarted before ${what} could be sent: ${list}`
   return cause === NOT_SENT_START_FAILED
     ? `Not sent \u2014 the session could not send ${what}: ${list}`
     : `Not sent \u2014 Stop discarded ${what}: ${list}`
@@ -299,7 +300,15 @@ export const NOT_SENT_INTERRUPTED = 'interrupted'
 export const NOT_SENT_START_FAILED = 'start_failed'
 /** #9844 — the mark for a message the daemon refused in its `input_ack` (not retry-safe). */
 export const NOT_SENT_REFUSED = 'refused'
-const NOT_SENT_WITHOUT_STOP = new Set<string>([NOT_SENT_START_FAILED, NOT_SENT_REFUSED])
+/**
+ * #10063 — the mark for a follow-up that was still queued when the daemon restarted. It reads
+ * "Not sent" like a start failure but says so in its own words. An older client reads it as
+ * any other reason (not sent, worded as a Stop's discard); nothing is rejected.
+ */
+export const NOT_SENT_DAEMON_RESTARTED = 'daemon_restarted'
+const NOT_SENT_WITHOUT_STOP = new Set<string>([NOT_SENT_START_FAILED, NOT_SENT_REFUSED, NOT_SENT_DAEMON_RESTARTED])
+/** The dropped reasons that get a notice of their own (a refusal is marked only). */
+const NOT_SENT_NOTICE_CAUSES = new Set<string>([NOT_SENT_START_FAILED, NOT_SENT_DAEMON_RESTARTED])
 
 /** The mark for a `cancelled` frame: the daemon's own word when it dropped the follow-up, else null (the person's cancel). */
 function droppedReasonOf(value: unknown): string | null {
@@ -429,12 +438,12 @@ export function settleReplayedDiscardNotices(messages: readonly ChatMessage[]): 
     // #9824: a follow-up that was refused was not a Stop's discard: its bubble says "Not
     // sent" and no notice names it. It neither joins a group nor ends one: a later Stop
     // needs a new turn, which starts unmarked.
-    if (isNotSentWithoutStop(m.notSent) && m.notSent !== NOT_SENT_START_FAILED) continue
+    if (isNotSentWithoutStop(m.notSent) && !NOT_SENT_NOTICE_CAUSES.has(m.notSent as string)) continue
     // The snapshot's dropped ids mix refused and start_failed, so a bubble it marked cannot
     // be told apart: it keeps its mark and gets no notice (the live frame and a replay can tell).
     if (m.notSentUnattributed === true) continue
     if (hasDiscardNoticeFor(messages, m.id)) continue
-    const cause = m.notSent === NOT_SENT_START_FAILED ? NOT_SENT_START_FAILED : NOT_SENT_INTERRUPTED
+    const cause = NOT_SENT_NOTICE_CAUSES.has(m.notSent as string) ? (m.notSent as string) : NOT_SENT_INTERRUPTED
     let group = open.get(cause)
     if (!group) {
       group = { cause, bubbles: [] }
@@ -821,7 +830,7 @@ function parseDroppedNotSent(value: unknown): Map<string, string> {
     if (!e || typeof e !== 'object') continue
     const { clientMessageId, reason } = e as Record<string, unknown>
     if (typeof clientMessageId !== 'string' || clientMessageId.length === 0) continue
-    if (reason !== NOT_SENT_START_FAILED && reason !== NOT_SENT_REFUSED) continue
+    if (reason !== NOT_SENT_START_FAILED && reason !== NOT_SENT_REFUSED && reason !== NOT_SENT_DAEMON_RESTARTED) continue
     out.set(clientMessageId, reason)
   }
   return out

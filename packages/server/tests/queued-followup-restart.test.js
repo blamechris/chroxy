@@ -7,6 +7,7 @@ import { SessionManager } from '../src/session-manager.js'
 import { BaseSession } from '../src/base-session.js'
 import { registerProvider } from '../src/providers.js'
 import { sendOutgoingQueueSnapshot } from '../src/ws-history.js'
+import { ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
 import { buildContinuationSeed } from '../src/archive-continuation.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
 
@@ -225,6 +226,193 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const after = restore(ctx)
       assert.equal(userEntry(after, 'm-A').notSentReason, undefined, `kept sent for ${JSON.stringify(garbled)}`)
     }
+  })
+
+  describe('the reason a restart gives (#10063)', () => {
+    it('is daemon_restarted in the history, the replay and the snapshot', () => {
+      const after = restart(busyWithB())
+      assert.equal(userEntry(after, 'm-B').notSentReason, 'daemon_restarted')
+      const frame = snapshotFrame(after)
+      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'daemon_restarted' }])
+      assert.deepEqual(frame.droppedClientMessageIds, ['m-B'], 'the id list still names it, for a client that does not know the reason')
+      assert.equal(frame.notSentClientMessageIds, undefined, 'it is not a Stop discard')
+      assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, true)
+    })
+
+    it('a trimmed entry re-added from the persisted text carries it too', () => {
+      const ctx = busyWithB()
+      ctx.mgr._flushPersist()
+      const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+      file.sessions[0].history = file.sessions[0].history.filter((e) => e.messageId !== 'm-B')
+      writeFileSync(ctx.stateFilePath, JSON.stringify(file))
+      assert.equal(userEntry(restore(ctx), 'm-B').notSentReason, 'daemon_restarted')
+    })
+
+    it('an old state file with a start_failed entry still restores and is reported as before', () => {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, 'B', 'm-B')
+      ctx.mgr._flushPersist()
+      const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+      const s0 = file.sessions[0]
+      delete s0.pendingFollowUps
+      s0.history.find((e) => e.messageId === 'm-B').notSentReason = 'start_failed'
+      writeFileSync(ctx.stateFilePath, JSON.stringify(file))
+      const after = restore(ctx)
+      assert.equal(userEntry(after, 'm-B').notSentReason, 'start_failed', 'kept, not normalised to unknown')
+      const frame = snapshotFrame(after)
+      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'start_failed' }])
+      assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, true)
+    })
+
+    it('a session closed live keeps start_failed (the daemon did not restart)', async () => {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, 'B', 'm-B')
+      ctx.mgr.destroySession(ctx.sid)
+      await ctx.mgr.whenArchiveIdle()
+      const [row] = ctx.mgr.listArchivedSessions().sessions
+      const { entries } = await ctx.mgr.getArchivedSessionHistory(row.archiveId)
+      assert.equal(entries.find((e) => e.messageId === 'm-B').notSentReason, 'start_failed')
+    })
+
+    it('a stale session archived after a restart gets daemon_restarted', async () => {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, 'B', 'm-B')
+      ctx.mgr._flushPersist()
+      const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+      file.sessions[0].lastActivityAt = Date.now() - 25 * 60 * 60 * 1000
+      writeFileSync(ctx.stateFilePath, JSON.stringify(file))
+      const mgr = start(ctx.stateFilePath)
+      mgr.restoreState()
+      const [row] = mgr.listArchivedSessions().sessions
+      const { entries } = await mgr.getArchivedSessionHistory(row.archiveId)
+      assert.equal(entries.find((e) => e.messageId === 'm-B').notSentReason, 'daemon_restarted')
+    })
+  })
+
+  describe('a follow-up with no text (#10063)', () => {
+    /** A prompt that is not a string (an attachment-only follow-up) waits behind the running turn. */
+    function busyWithEmpty() {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      ctx.mgr.recordUserInput(ctx.sid, 'C', 'm-C')
+      ctx.session.enqueueOutgoingMessage({ prompt: { not: 'a string' }, sendOptions: { clientMessageId: 'm-C' } })
+      return ctx
+    }
+
+    it('still marks the history entry when it is held, with no blank text written', () => {
+      const ctx = busyWithEmpty()
+      ctx.mgr._flushPersist()
+      assert.deepEqual(saved(ctx).pendingFollowUps, [{ id: 'm-C', text: '' }])
+      const after = restore(ctx)
+      assert.equal(userEntry(after, 'm-C').notSentReason, 'daemon_restarted')
+      assert.equal(userEntry(after, 'm-C').content, 'C')
+    })
+
+    it('does not re-add a blank "Not sent" bubble when the entry was trimmed', () => {
+      const ctx = busyWithEmpty()
+      ctx.mgr._flushPersist()
+      const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+      file.sessions[0].history = file.sessions[0].history.filter((e) => e.messageId !== 'm-C')
+      writeFileSync(ctx.stateFilePath, JSON.stringify(file))
+      const after = restore(ctx)
+      assert.equal(userEntry(after, 'm-C'), undefined, 'nothing to show, nothing re-added')
+      assert.equal(snapshotFrame(after)?.droppedClientMessageIds, undefined)
+    })
+
+    it('does not re-add one to a stale session archived without a restore', async () => {
+      const ctx = busyWithEmpty()
+      ctx.mgr._flushPersist()
+      const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+      file.sessions[0].history = file.sessions[0].history.filter((e) => e.messageId !== 'm-C')
+      file.sessions[0].lastActivityAt = Date.now() - 25 * 60 * 60 * 1000
+      writeFileSync(ctx.stateFilePath, JSON.stringify(file))
+      const mgr = start(ctx.stateFilePath)
+      mgr.restoreState()
+      const [row] = mgr.listArchivedSessions().sessions
+      const { entries } = await mgr.getArchivedSessionHistory(row.archiveId)
+      assert.equal(entries.find((e) => e.messageId === 'm-C'), undefined)
+    })
+  })
+
+  describe('a follow-up over the text cap (#10063)', () => {
+    const MARKER = '[... message truncated]'
+    const long = 'x'.repeat(6000)
+
+    it('is written within the cap and ends with a visible marker', () => {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, long, 'm-B')
+      ctx.mgr._flushPersist()
+      const [{ text }] = saved(ctx).pendingFollowUps
+      assert.equal(text.length, 4000)
+      assert.ok(text.endsWith(MARKER))
+    })
+
+    it('shows the marker on a re-added entry', () => {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, long, 'm-B')
+      ctx.mgr._flushPersist()
+      const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+      file.sessions[0].history = file.sessions[0].history.filter((e) => e.messageId !== 'm-B')
+      writeFileSync(ctx.stateFilePath, JSON.stringify(file))
+      const content = userEntry(restore(ctx), 'm-B').content
+      assert.ok(content.endsWith(MARKER))
+      assert.equal(content.length, 4000)
+    })
+
+    it('adds no marker to a text at the cap, and bounding twice adds none', () => {
+      const ctx = boot()
+      send(ctx, 'A', 'm-A')
+      send(ctx, 'y'.repeat(4000), 'm-B')
+      ctx.mgr._flushPersist()
+      assert.equal(saved(ctx).pendingFollowUps[0].text, 'y'.repeat(4000))
+      const ctx2 = boot()
+      send(ctx2, 'A', 'm-A')
+      send(ctx2, long, 'm-B')
+      ctx2.mgr._flushPersist()
+      const once = saved(ctx2).pendingFollowUps[0].text
+      restart(ctx2)
+      assert.equal(once.split(MARKER).length, 2, 'one marker')
+    })
+  })
+
+  describe('a follow-up shifted off the queue for dispatch (#10063)', () => {
+    it('is still listed in that tick (the send may never run), and gone once the send ran', async () => {
+      const ctx = busyWithB()
+      ctx.session.completeTurn() // shifts B; the deferred send runs on the next tick
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [{ id: 'm-B', text: 'B' }])
+      await tick()
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [])
+    })
+
+    it('a close in that tick, with teardown setting _destroying, archives it as not sent and sends nothing', async () => {
+      const ctx = busyWithB()
+      ctx.session.completeTurn()
+      dispatched.length = 0
+      ctx.session._destroying = true // what a real provider's destroy() does
+      ctx.mgr.destroySession(ctx.sid)
+      await ctx.mgr.whenArchiveIdle()
+      await tick()
+      assert.deepEqual(dispatched, [], 'the provider received no send')
+      const [row] = ctx.mgr.listArchivedSessions().sessions
+      const { entries } = await ctx.mgr.getArchivedSessionHistory(row.archiveId)
+      assert.equal(entries.find((e) => e.messageId === 'm-B').notSentReason, 'start_failed')
+    })
+
+    it('a record written in that tick is replaced by the persist the send triggers', async () => {
+      const ctx = busyWithB()
+      ctx.mgr._flushPersist()
+      ctx.session.completeTurn()
+      ctx.mgr._flushPersist()
+      assert.deepEqual(saved(ctx).pendingFollowUps, [{ id: 'm-B', text: 'B' }], 'listed while in flight')
+      await tick()
+      await ctx.mgr._persistence.whenIdle()
+      assert.equal('pendingFollowUps' in saved(ctx), false)
+    })
   })
 
   describe('a session archived without being restored (stale past the inactivity TTL)', () => {
