@@ -1,11 +1,14 @@
 /**
- * #10054 -- a background session that finishes a real turn raises exactly one
+ * #10054 -- a background session that finishes a turn raises exactly one
  * "Task completed" notification.
  *
- * The daemon ends a turn with `stream_end`, then `result`, then `agent_idle`
- * (event-normalizer). `stream_end` clears `streamingMessageId`, so the result
- * handler cannot key the notification on it; it keys on `isIdle === false`
- * (set by `agent_busy` at turn start, cleared by the trailing `agent_idle`).
+ * The wire ends a turn with stream_end, then session_activity(isBusy: false)
+ * (ws-forwarding broadcasts it before the normalised result), then result,
+ * then agent_idle. So neither `streamingMessageId` (cleared by stream_end) nor
+ * `isIdle` (set by that session_activity) can say "in a turn" at the result.
+ * The handler marks a session on any live turn activity (stream, tool,
+ * message, prompt or busy frame outside a replay) and the next LIVE result
+ * consumes the mark.
  */
 import {
   _testMessageHandler,
@@ -16,6 +19,7 @@ import {
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import { createEmptySessionState } from '../../store/utils';
 import type { ConnectionState } from '../../store/types';
+import { useNotificationStore } from '../../store/notifications';
 
 jest.mock('../../utils/haptics', () => ({
   hapticSuccess: jest.fn(),
@@ -71,83 +75,127 @@ function boot() {
   const send = (m: Record<string, unknown>) => _testMessageHandler.handle({ ...m });
   const completed = () =>
     store.getState().sessionNotifications.filter((n) => n.eventType === 'completed');
-  return { send, completed };
+  // The store keeps one notification per (session, kind), so count dispatches
+  // to the notification history too: that is what exactly-once is about.
+  const addSpy = jest.spyOn(useNotificationStore.getState(), 'addSessionNotification');
+  const dispatched = () => addSpy.mock.calls.filter(([n]) => n.eventType === 'completed').length;
+  return { send, completed, dispatched };
 }
 
-/** The daemon's wire order for one turn (event-normalizer stream_start/stream_end/result). */
-function turn(send: (m: Record<string, unknown>) => void, sessionId: string, id = 'm1') {
-  send({ type: 'stream_start', sessionId, messageId: id });
-  // The wire order at turn start (event-normalizer + ws-forwarding).
+type Send = (m: Record<string, unknown>) => void;
+
+/** A streamed turn, in the wire order at turn start (ws-forwarding + event-normalizer). */
+function turn(send: Send, sessionId: string, id = 'm1') {
   send({ type: 'session_activity', sessionId, isBusy: true, lastCost: null });
   send({ type: 'stream_start', sessionId, messageId: id });
   send({ type: 'agent_busy', sessionId });
   send({ type: 'stream_delta', sessionId, messageId: id, delta: 'hi' });
   send({ type: 'stream_end', sessionId, messageId: id });
 }
-// The wire order at turn end: ws-forwarding broadcasts session_activity(false)
-// BEFORE the normalised result, then agent_idle follows it.
-const result = (send: (m: Record<string, unknown>) => void, sessionId: string, extra = {}) => {
+/** The wire order at turn end: session_activity(false) BEFORE the result, agent_idle after. */
+function end(send: Send, sessionId: string, extra = {}) {
   send({ type: 'session_activity', sessionId, isBusy: false, lastCost: 0.01 });
   send({ type: 'result', sessionId, cost: 0.01, duration: 10, usage: null, ...extra });
-};
+  send({ type: 'agent_idle', sessionId });
+}
+function replay(send: Send, sessionId: string, frames: () => void) {
+  send({ type: 'history_replay_start', sessionId, fullHistory: true, truncated: false, latestSeq: 3 });
+  frames();
+  send({ type: 'history_replay_end', sessionId, latestSeq: 3 });
+}
 
 beforeEach(() => {
   jest.clearAllMocks();
 });
 afterEach(() => {
+  jest.restoreAllMocks();
   resetReplayFlags();
   _testResetStore();
 });
 
 describe('background session completion notification (#10054)', () => {
-  it('raises one "Task completed" for a background turn (stream_end, then result, then agent_idle)', () => {
-    const { send, completed } = boot();
+  it('raises exactly one "Task completed" for a streamed background turn', () => {
+    const { send, completed, dispatched } = boot();
     turn(send, BG);
-    result(send, BG);
-    send({ type: 'agent_idle', sessionId: BG });
+    end(send, BG);
     expect(completed()).toHaveLength(1);
     expect(completed()[0]).toMatchObject({ sessionId: BG, message: 'Task completed' });
+    expect(dispatched()).toBe(1);
+  });
+
+  it('raises one for a tool-only turn with no response stream', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'tool_start', sessionId: BG, messageId: 't1', toolUseId: 'tu1', tool: 'Bash', input: {} });
+    send({ type: 'tool_result', sessionId: BG, toolUseId: 'tu1', result: 'ok' });
+    end(send, BG);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('raises one for a non-streamed reply', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'message', sessionId: BG, messageType: 'response', content: 'done', messageId: 'r1' });
+    end(send, BG);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('raises one for a turn joined mid-way (its stream_start came before this connection)', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'stream_delta', sessionId: BG, messageId: 'm1', delta: 'rest of the reply' });
+    send({ type: 'stream_end', sessionId: BG, messageId: 'm1' });
+    end(send, BG);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('a historical result replayed mid-turn does not take the live turn\'s notification', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'stream_start', sessionId: BG, messageId: 'm2' });
+    replay(send, BG, () => {
+      send({ type: 'stream_start', sessionId: BG, messageId: 'm1' });
+      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, replayed: true });
+      send({ type: 'agent_idle', sessionId: BG });
+    });
+    expect(dispatched()).toBe(0);
+    send({ type: 'stream_delta', sessionId: BG, messageId: 'm2', delta: 'live' });
+    send({ type: 'stream_end', sessionId: BG, messageId: 'm2' });
+    end(send, BG);
+    expect(dispatched()).toBe(1);
   });
 
   it('raises none for the active session', () => {
-    const { send, completed } = boot();
+    const { send, dispatched } = boot();
     turn(send, ACTIVE);
-    result(send, ACTIVE);
-    send({ type: 'agent_idle', sessionId: ACTIVE });
-    expect(completed()).toHaveLength(0);
+    end(send, ACTIVE);
+    expect(dispatched()).toBe(0);
   });
 
-  it('raises none for a replayed result', () => {
-    const { send, completed } = boot();
-    send({ type: 'history_replay_start', sessionId: BG, fullHistory: true, truncated: false, latestSeq: 3 });
-    turn(send, BG);
-    result(send, BG);
-    send({ type: 'history_replay_end', sessionId: BG, latestSeq: 3 });
-    expect(completed()).toHaveLength(0);
+  it('raises none for a replayed turn', () => {
+    const { send, dispatched } = boot();
+    replay(send, BG, () => {
+      turn(send, BG);
+      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, replayed: true });
+      send({ type: 'agent_idle', sessionId: BG });
+    });
+    expect(dispatched()).toBe(0);
   });
 
-  it('raises none for a result with no preceding turn', () => {
-    const { send, completed } = boot();
-    result(send, BG);
-    expect(completed()).toHaveLength(0);
+  it('raises none for a result with no live activity before it', () => {
+    const { send, dispatched } = boot();
+    end(send, BG);
+    expect(dispatched()).toBe(0);
   });
 
   it('raises none for a background turn stopped before any reply', () => {
-    const { send, completed } = boot();
-    send({ type: 'stream_start', sessionId: BG, messageId: 'm1' });
-    send({ type: 'agent_busy', sessionId: BG });
-    result(send, BG, { turnOutcome: 'stopped_before_output' });
-    send({ type: 'agent_idle', sessionId: BG });
-    expect(completed()).toHaveLength(0);
+    const { send, dispatched } = boot();
+    send({ type: 'session_activity', sessionId: BG, isBusy: true, lastCost: null });
+    end(send, BG, { turnOutcome: 'stopped_before_output' });
+    expect(dispatched()).toBe(0);
   });
 
-  it('raises none for a second result after the turn went idle', () => {
-    const { send, completed } = boot();
+  it('raises one per turn: a second result after the turn ended raises none', () => {
+    const { send, dispatched } = boot();
     turn(send, BG);
-    result(send, BG);
-    send({ type: 'agent_idle', sessionId: BG });
-    expect(completed()).toHaveLength(1);
-    result(send, BG);
-    expect(completed()).toHaveLength(1);
+    end(send, BG);
+    end(send, BG);
+    expect(dispatched()).toBe(1);
   });
 });

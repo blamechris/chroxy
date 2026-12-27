@@ -349,11 +349,14 @@ interface MessageHandlerContext extends EncryptionContext {
   postPermissionSplits: Set<string>;
   deltaIdRemaps: Map<string, string>;
 
-  // #10054 — sessions whose current turn this connection saw start live (a
-  // response stream_start outside a replay). Consumed by that turn's `result`,
-  // which raises "Task completed" for a background session. Not `isIdle`: the
-  // server broadcasts session_activity(isBusy: false) just before `result`, and
-  // `streamingMessageId` is already cleared by stream_end.
+  // #10054 — sessions with live turn activity since their last live `result`
+  // (any stream, tool, message, prompt or busy frame outside a replay). The
+  // next live `result` consumes the mark and raises "Task completed" for a
+  // background session. Not `isIdle`: the server broadcasts
+  // session_activity(isBusy: false) just before `result`, and
+  // `streamingMessageId` is already cleared by stream_end. Not just a response
+  // stream_start: most providers open one only when reply text arrives, so a
+  // tool-only turn, a non-streamed reply, or a turn joined mid-way has none.
   liveTurnSessions: Set<string>;
 
   // Terminal write batching
@@ -2389,6 +2392,17 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     }
   }
 
+  // #10054 — mark live turn activity for the background completion notice,
+  // before the shared table can consume agent_busy / session_activity.
+  if (msg.type !== 'result' && msg.replayed !== true && (
+    isActivityEvent(msg.type) ||
+    msg.type === 'agent_busy' ||
+    (msg.type === 'session_activity' && msg.isBusy === true)
+  )) {
+    const targetId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
+    if (targetId && !isSessionReplaying(targetId)) _ctx.liveTurnSessions.add(targetId);
+  }
+
   // #5556 — shared dispatch table first. A hit handles the message and returns;
   // a miss falls through to the switch below, keeping migration incremental.
   if (msg.type === 'auth_bootstrap') {
@@ -3467,7 +3481,6 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         break;
       }
       const targetId = (msg.sessionId as string) || get().activeSessionId;
-      if (targetId && !isSessionReplaying(targetId)) _ctx.liveTurnSessions.add(targetId);
       if (targetId && get().sessionStates[targetId]) {
         updateSession(targetId, (ss) => {
           const out = sharedStreamStart(msg, get().activeSessionId, ss.messages);
@@ -3790,19 +3803,20 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // so a stale "Queued" bubble (from a dropped/late message_dequeued) self-heals
       // on this turn boundary. Null when the server sent no queueLength (older).
       const queueReconcile = handleResultQueueReconcile(msg, get().activeSessionId);
-      // #10054 — notify when a background session just finished a turn this
-      // connection saw start live. The wire ends a turn with stream_end ->
+      // #10054 — notify when a background session just finished a turn with
+      // live activity. The wire ends a turn with stream_end ->
       // session_activity(isBusy: false) -> result -> agent_idle, so neither
       // `streamingMessageId` nor `isIdle` still says "in a turn" here; the
-      // live-turn mark does, and consuming it makes this fire once per turn.
-      // A replayed result is history, never a fresh completion, and a turn
-      // stopped before any reply completed nothing (#9241, as the haptic above).
-      const sawLiveTurn = !!targetId && _ctx.liveTurnSessions.delete(targetId);
+      // live-turn mark does. Only a LIVE result consumes it, so a historical
+      // result replayed mid-turn (session switch, reconnect) leaves the current
+      // turn's mark for its own result. A turn stopped before any reply
+      // completed nothing (#9241, as the haptic above).
+      const liveResult = !!targetId && msg.replayed !== true && !isSessionReplaying(targetId);
+      const sawLiveTurn = liveResult && _ctx.liveTurnSessions.delete(targetId);
       if (
         targetId &&
         sawLiveTurn &&
-        msg.turnOutcome !== 'stopped_before_output' &&
-        !isSessionReplaying(targetId)
+        msg.turnOutcome !== 'stopped_before_output'
       ) {
         pushSessionNotification(targetId, 'completed', 'Task completed');
       }
