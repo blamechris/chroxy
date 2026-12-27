@@ -1,5 +1,6 @@
 /** #9689 — New Session says, as text, why a provider chip, a connection chip or Create is disabled. */
 import React, { act } from 'react';
+import { StyleSheet } from 'react-native';
 import renderer from 'react-test-renderer';
 import { CONNECTION_MISSING_REASON } from '@chroxy/store-core';
 import { CreateSessionModal } from '../CreateSessionModal';
@@ -51,6 +52,7 @@ afterEach(() => {
   useConnectionStore.getState().disconnect();
 });
 
+const flat = (st: any) => StyleSheet.flatten(st) ?? {};
 const cap = { planMode: true, streaming: true, modelSwitch: true };
 
 describe('provider chip not ready (#9689)', () => {
@@ -59,6 +61,11 @@ describe('provider chip not ready (#9689)', () => {
     expect(textOf('provider-unready-note-codex')).toBe('Codex (CLI): Run `codex login`');
     const chip = component!.root.findAll((n) => n.props?.accessibilityLabel?.startsWith('Provider: Codex'))[0];
     expect(chip.props.accessibilityLabel).toContain('Run `codex login`');
+  });
+  it('names the provider once in the chip label (#10055)', () => {
+    mount([{ name: 'codex', capabilities: cap, auth: { ready: false, source: 'none', envVar: null, envVars: [], hint: 'Run `codex login`', detail: '' } }]);
+    const chip = component!.root.findAll((n) => n.props?.accessibilityLabel?.startsWith('Provider: Codex'))[0];
+    expect(chip.props.accessibilityLabel).toBe('Provider: Codex (CLI) (Run `codex login`)');
   });
   it('shows nothing for a ready provider', () => {
     mount([{ name: 'codex', capabilities: cap, auth: { ready: true, source: 'oauth', envVar: null, envVars: [], hint: '', detail: '' } }]);
@@ -86,6 +93,16 @@ describe('connection chips and Create (#9689)', () => {
     const create = component!.root.findByProps({ accessibilityLabel: 'Create session' });
     expect(create.props.accessibilityState).toEqual({ disabled: false });
     expect(create.props.accessibilityHint).toBeUndefined();
+    expect(flat(create.props.style).opacity).toBeUndefined();
+  });
+
+  it('separates the route line from the blocked-connection notes (#10055)', () => {
+    mount(providers());
+    pickProvider();
+    press('agent-connection-chip-ok');
+    const route = byId('agent-connection-route')[0];
+    expect(route).toBeDefined();
+    expect(flat(route.props.style).marginTop).toBeGreaterThan(0);
   });
 
   it('a connection still chosen but no longer offered disables Create and says so', () => {
@@ -100,6 +117,7 @@ describe('connection chips and Create (#9689)', () => {
     expect(textOf('create-disabled-reason')).toBe(CONNECTION_MISSING_REASON);
     const create = component!.root.findByProps({ accessibilityLabel: 'Create session' });
     expect(create.props.accessibilityState).toEqual({ disabled: true });
+    expect(flat(create.props.style)).toMatchObject({ opacity: 0.5 });
     expect(create.props.accessibilityHint).toBe(CONNECTION_MISSING_REASON);
   });
 

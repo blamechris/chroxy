@@ -54,6 +54,13 @@ const CODEX_SANDBOX_CHIPS: ReadonlyArray<{ id: '' | CodexSandboxMode; label: str
 // can never match a later mount's request.
 const gitCheckPrefix = Math.random().toString(36).slice(2, 8);
 let gitCheckSeq = 0;
+// #10055 — the unready note starts with the provider label; drop it so a screen reader says it once.
+function providerNotReadyHint(label: string, note: string | undefined): string {
+  if (!note) return 'not ready';
+  const prefix = `${label}: `;
+  return note.startsWith(prefix) ? note.slice(prefix.length) : note;
+}
+
 function nextGitCheckRequestId(): string {
   return `gitcheck-${gitCheckPrefix}-${++gitCheckSeq}`;
 }
@@ -401,7 +408,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                   onPress={() => p.ready && setProvider(p.id)}
                   disabled={!p.ready}
                   accessibilityRole="button"
-                  accessibilityLabel={`Provider: ${p.label}${p.ready ? '' : ` (${unreadyProviderNoteById.get(p.id) ?? 'not ready'})`}`}
+                  accessibilityLabel={`Provider: ${p.label}${p.ready ? '' : ` (${providerNotReadyHint(p.label, unreadyProviderNoteById.get(p.id))})`}`}
                   accessibilityState={{ selected: provider === p.id, disabled: !p.ready }}
                 >
                   <Text style={[
@@ -483,7 +490,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                   </Text>
                 ))}
                 {selectedConnectionTerms.length > 0 ? (
-                  <Text style={styles.providerBillingHint} testID="agent-connection-route">
+                  <Text style={[styles.providerBillingHint, styles.connectionRouteLine]} testID="agent-connection-route">
                     {selectedConnectionTerms.join(' · ')}
                   </Text>
                 ) : null}
@@ -563,7 +570,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                 <Text style={styles.cancelButtonText}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={styles.createButton}
+                style={[styles.createButton, selectedConnectionUnavailable && styles.createButtonDisabled]}
                 onPress={handleCreate}
                 disabled={selectedConnectionUnavailable}
                 accessibilityRole="button"
@@ -759,6 +766,11 @@ const styles = StyleSheet.create({
     marginBottom: 8,
     flexBasis: '100%',
   },
+  // #10055 — the route line is about the selected connection; keep it apart from the
+  // blocked-connection notes above it (overrides the billing hint's negative margin).
+  connectionRouteLine: {
+    marginTop: 8,
+  },
   providerBillingHint: {
     color: COLORS.textMuted,
     fontSize: 12,
@@ -790,6 +802,10 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     backgroundColor: COLORS.accentBlue,
     alignItems: 'center',
+  },
+  // Same dimming as the disabled provider chip (#3676).
+  createButtonDisabled: {
+    opacity: 0.5,
   },
   createButtonText: {
     color: COLORS.textPrimary,

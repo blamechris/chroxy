@@ -402,6 +402,8 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
   // explain why the (disabled) answer controls can't be used.
   const showDisconnectedAnswerHint =
     isPrompt && !connected && message.answered == null && !isExpired &&
+    // #10056 — the multi-question form already says so beside Submit; one message only.
+    !useMultiForm &&
     (hasOptions || useMultiForm || otherActive || isFreeTextOnly);
 
   // Answered permission prompts (with requestId) collapse to a compact pill.

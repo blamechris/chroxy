@@ -379,3 +379,15 @@ describe('MessageBubble single-question multiSelect (#5776)', () => {
     expect(present(tree, 'question-prompt-multi')).toBe(true);
   });
 });
+
+// #10056 — a disconnected multi-question card shows one disconnect message: the
+// Submit reason beside the button, not a second caption above the form.
+describe('MessageBubble multi-question while disconnected (#10056)', () => {
+  it('shows only the Submit reason, no separate disconnected hint', () => {
+    useConnectionLifecycleStore.setState({ connectionPhase: 'reconnecting' });
+    const tree = render(multiQuestionPrompt(), { allowMultiQuestion: true });
+    const find = (id: string) => tree.root.findAll((n) => typeof n.type === 'string' && n.props?.testID === id);
+    expect(find('prompt-disconnected-hint')).toHaveLength(0);
+    expect(find('question-multi-submit-reason')).toHaveLength(1);
+  });
+});

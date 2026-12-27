@@ -2671,6 +2671,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row' as const,
     alignItems: 'center' as const,
     gap: 8,
+    paddingHorizontal: 12,
   },
   reconnectingSpinner: {
     marginRight: 4,
