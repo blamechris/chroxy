@@ -116,6 +116,48 @@ if (!Number.isInteger(requestedHoldMs) || requestedHoldMs < 200 || requestedHold
 const RECONNECT_HOLD_FAILSAFE_MS = requestedHoldMs
 let reconnectHoldUntil = 0
 
+// #9948: the two-session reconnect scenario (reply-after-reconnect.yaml). The
+// 'simulate-two-session-reconnect' input arms it and drops the socket; the
+// reconnect that follows consumes the arm and runs the scenario on its socket.
+// Any other auth resets the mock to its ordinary single session, and an arm no
+// reconnect consumed is dropped at the flow boundary or after
+// TWO_SESSION_ARM_MS, so the scenario never leaks into the next flow. Two switchable faults prove the flow can fail:
+//   no-update   the update the flow asks for while the overview is open never
+//               arrives (session B keeps its "Needs Approval" card).
+//   route-to-a  the first message is delivered to A, whatever session it names,
+//               and A answers it.
+// Kept as mock modes rather than committed failing flows:
+//   MAESTRO_MOCK_TWO_SESSION_FAULT=no-update|route-to-a
+const TWO_SESSION_FAULT = process.env.MAESTRO_MOCK_TWO_SESSION_FAULT ?? ''
+if (!['', 'no-update', 'route-to-a'].includes(TWO_SESSION_FAULT)) {
+  throw new Error('MAESTRO_MOCK_TWO_SESSION_FAULT must be empty, no-update or route-to-a')
+}
+const TWO_SESSION_A = { sessionId: 'mock-sess-1', name: 'Alpha', cwd: '/tmp/alpha-project', tag: 'alpha' }
+const TWO_SESSION_B = { sessionId: 'mock-sess-2', name: 'Beta', cwd: '/tmp/beta-project', tag: 'beta' }
+// Milliseconds between the frames of the replay that is still running when the
+// user picks B, so the flow watches B's view while A's replay finishes.
+const TWO_SESSION_PACE_MS = 250
+// An arm that no reconnect consumes is dropped at the flow boundary
+// (reply-after-reconnect.yaml's onFlowComplete posts /maestro/two-session/reset)
+// and, as a backstop if the runner kills Maestro before its hook runs, once this
+// long has passed since the trigger. Longer than the flow's own waits for the
+// reconnect, so a slow reconnect inside the flow still runs the scenario.
+// MAESTRO_MOCK_TWO_SESSION_ARM_MS shortens it for the node tests only.
+const TWO_SESSION_ARM_MS = (() => {
+  const raw = process.env.MAESTRO_MOCK_TWO_SESSION_ARM_MS
+  if (raw === undefined || raw === '') return 60_000
+  const ms = Number(raw)
+  if (!Number.isInteger(ms) || ms <= 0) throw new Error('MAESTRO_MOCK_TWO_SESSION_ARM_MS must be a positive integer')
+  return ms
+})()
+let twoSessionArmed = false
+let twoSessionArmedAt = 0
+// The running scenario, bound to the socket that consumed the arm; null otherwise.
+let twoSession = null
+// Every user message the scenario received, with the session it was delivered
+// to. Reset when the scenario is armed; read by the flow over the control route.
+let twoSessionDeliveries = []
+
 // #5469: per-connection counter for `show-stream-stall` hits.
 // On the SECOND trigger (within the same connection) the mock emits the
 // stall error with a distinguishable detail ("stall re-emission #2") and
@@ -230,6 +272,48 @@ const httpServer = createServer((req, res) => {
     console.log('[mock] reconnect hold released by Maestro')
     return
   }
+  // #9948: host-side controls for reply-after-reconnect.yaml, loopback only like
+  // the release route above.
+  if (req.url === '/maestro/two-session/update' || req.url === '/maestro/two-session/deliveries' || req.url === '/maestro/two-session/reset') {
+    const isUpdate = req.url === '/maestro/two-session/update'
+    const isReset = req.url === '/maestro/two-session/reset'
+    const method = isUpdate || isReset ? 'POST' : 'GET'
+    if (req.method !== method) {
+      res.writeHead(405, { Allow: method })
+      res.end()
+      return
+    }
+    if (!isMaestroControlPeer(req.socket.remoteAddress)) {
+      res.writeHead(403)
+      res.end()
+      return
+    }
+    if (isReset) {
+      // The flow boundary: whatever happened in the flow, the next auth gets the
+      // ordinary single session. The delivery record is kept for diagnosis.
+      twoSessionArmed = false
+      stopTwoSession()
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      console.log('[mock] two-session scenario reset by Maestro')
+      return
+    }
+    if (!isUpdate) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ deliveries: twoSessionDeliveries }))
+      return
+    }
+    if (!twoSession) {
+      res.writeHead(409, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, reason: 'no-active-scenario' }))
+      return
+    }
+    // The fault answers like the normal path, so only the app's screen can tell.
+    twoSessionSendUpdate(twoSession)
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+    return
+  }
   if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
     // #5699: while a reconnect-hold is active, fail health so the app's pre-WS
     // health check keeps the reconnect ladder in `reconnecting` (stable
@@ -277,6 +361,12 @@ wss.on('connection', (ws) => {
     } else {
       ws.send(JSON.stringify({ ...msg, seq: seqCounter }))
     }
+  }
+
+  // #9948: the scenario replaces the ordinary burst on the socket it is bound to.
+  function sendAuthBurst() {
+    if (twoSession && twoSession.ws === ws) twoSessionStart(twoSession)
+    else sendPostAuthBurst(ws, secureSend)
   }
 
   ws.on('message', (raw) => {
@@ -330,6 +420,27 @@ wss.on('connection', (ws) => {
         // monotonically tracks total auth completions in this server process.
         connectionCounter++
         console.log(`[mock] Auth #${connectionCounter}`)
+
+        // #9948: the reconnect after 'simulate-two-session-reconnect' runs the
+        // two-session scenario on this socket; any other auth ends a scenario.
+        stopTwoSession()
+        if (twoSessionArmed && Date.now() - twoSessionArmedAt > TWO_SESSION_ARM_MS) {
+          console.log('[mock] two-session arm expired unused — ordinary session')
+          twoSessionArmed = false
+        }
+        if (twoSessionArmed) {
+          twoSessionArmed = false
+          twoSession = {
+            ws,
+            send: (frame) => secureSend(ws, frame),
+            connection: connectionCounter,
+            timers: [],
+            subscribedB: false,
+            updated: false,
+            switchedToB: false,
+          }
+          console.log(`[mock] two-session scenario started on auth #${connectionCounter}${TWO_SESSION_FAULT ? ` (fault: ${TWO_SESSION_FAULT})` : ''}`)
+        }
 
         // #6019: check for eager key exchange fields sent alongside auth.
         // The app sends `{ ..., eagerPublicKey, eagerSalt }` in its `auth`
@@ -419,7 +530,7 @@ wss.on('connection', (ws) => {
 
         // Send the post-auth burst (for non-encrypted sessions or after
         // the eager handshake established encryption).
-        sendPostAuthBurst(ws, secureSend)
+        sendAuthBurst()
 
         // #5468: emit the reconnect marker only on the reconnect that FOLLOWS a
         // deliberate `simulate-disconnect` (see `sawSimulateDisconnect`). Sent
@@ -469,7 +580,7 @@ wss.on('connection', (ws) => {
           encryptedSession = { sharedKey, sendNonce: 0, recvNonce: 0 }
           console.log('[mock] Encrypted session started (discrete key_exchange)')
           // Now send the post-auth burst encrypted.
-          sendPostAuthBurst(ws, secureSend)
+          sendAuthBurst()
           if (sawSimulateDisconnect) {
             sawSimulateDisconnect = false
             // Chat-tab bubble (see note on the eager-path marker above) — not
@@ -691,6 +802,19 @@ wss.on('connection', (ws) => {
           sawSimulateDisconnect = true
           setTimeout(() => {
             console.log('[mock] simulate-disconnect — terminating WS')
+            try { ws.terminate() } catch {}
+          }, 1000)
+          break
+        }
+
+        // #9948: arm the two-session scenario, then drop the socket like
+        // 'simulate-disconnect'. The reconnect that follows runs the scenario.
+        if (text.trim() === 'simulate-two-session-reconnect') {
+          twoSessionArmed = true
+          twoSessionArmedAt = Date.now()
+          twoSessionDeliveries = []
+          setTimeout(() => {
+            console.log('[mock] simulate-two-session-reconnect — terminating WS')
             try { ws.terminate() } catch {}
           }, 1000)
           break
@@ -1366,6 +1490,14 @@ wss.on('connection', (ws) => {
           break
         }
 
+        // #9948: in the two-session scenario a message is delivered to the
+        // session it names (or to A under the route-to-a fault), recorded, and
+        // answered by that session in its own words.
+        if (twoSession && twoSession.ws === ws) {
+          twoSessionReply(twoSession, msg.sessionId, text)
+          break
+        }
+
         // Default: simulate a normal text-only assistant response.
         const messageId = `msg-${Date.now()}`
         secureSend(ws, { type: 'stream_start', messageId, sessionId: 'mock-sess-1' })
@@ -1444,6 +1576,24 @@ wss.on('connection', (ws) => {
         })
         break
 
+      // #9948: only the two-session scenario models these; elsewhere they stay
+      // unhandled as before.
+      case 'switch_session':
+        if (twoSession && twoSession.ws === ws) {
+          twoSessionSwitch(twoSession, msg.sessionId)
+          break
+        }
+        console.log(`[mock] Unhandled: ${msg.type}`)
+        break
+
+      case 'subscribe_sessions':
+        if (twoSession && twoSession.ws === ws) {
+          twoSessionSubscribe(twoSession, Array.isArray(msg.sessionIds) ? msg.sessionIds : [])
+          break
+        }
+        console.log(`[mock] Unhandled: ${msg.type}`)
+        break
+
       default:
         console.log(`[mock] Unhandled: ${msg.type}`)
     }
@@ -1451,6 +1601,7 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     console.log('[mock] Client disconnected')
+    if (twoSession && twoSession.ws === ws) stopTwoSession()
   })
 })
 
@@ -1518,6 +1669,269 @@ function sendPostAuthBurst(ws, sendFn) {
   sendFn(ws, { type: 'claude_ready', sessionId: 'mock-sess-1' })
   sendFn(ws, { type: 'model_changed', model: 'sonnet', sessionId: 'mock-sess-1' })
   sendFn(ws, { type: 'permission_mode_changed', mode: 'approve', sessionId: 'mock-sess-1' })
+}
+
+// ---------------------------------------------------------------------------
+// #9948: two-session reconnect scenario (reply-after-reconnect.yaml)
+//
+// A phone user is in Alpha (A) when the socket drops. On the reconnect:
+//   1. the burst lists Alpha and Beta (B) and keeps A active; A's full replay
+//      starts with A's first entries and the fresh marker "two-session reconnect
+//      #<auth>", and is left open;
+//   2. the app's subscribe_sessions replays B in full, then B raises a live
+//      permission prompt (the attention cue: "Needs Approval", "1 needs you");
+//   3. while the overview is open the flow POSTs /maestro/two-session/update:
+//      the prompt is resolved on another device and B starts a turn, so B's card
+//      changes to "Working" (withheld under the no-update fault);
+//   4. switch_session to B answers like the daemon (session_switched, then B's
+//      full replay) and paces the rest of the connect replay with it: A's last
+//      entries and A's replay end, B's replay end, a live A message, and the end
+//      of B's turn ("beta-done"), one frame every TWO_SESSION_PACE_MS;
+//   5. each user message is recorded with the session it was delivered to and
+//      answered by that session ("<alpha|beta>-reply: <text>"); the flow reads
+//      the record from GET /maestro/two-session/deliveries;
+//   6. switching back to A replays A's history, now with the live A message.
+// ---------------------------------------------------------------------------
+
+function twoSessionRow(session, createdAt) {
+  return {
+    sessionId: session.sessionId,
+    name: session.name,
+    cwd: session.cwd,
+    type: 'cli',
+    hasTerminal: true,
+    model: 'sonnet',
+    permissionMode: 'approve',
+    isBusy: false,
+    createdAt,
+    conversationId: null,
+    provider: 'claude-sdk',
+    capabilities: {},
+  }
+}
+
+function twoSessionInitialHistory(connection) {
+  return {
+    alpha: [
+      { type: 'message', messageType: 'user_input', content: 'alpha-entry-1: tidy the README headings' },
+      { type: 'message', messageType: 'response', content: 'alpha-entry-2: README headings tidied.' },
+      { type: 'message', messageType: 'user_input', content: 'alpha-entry-3: now check the changelog links' },
+      // The fresh marker: reachable only through the deliberate drop that armed
+      // this scenario, and numbered by the auth that consumed it.
+      { type: 'message', messageType: 'response', content: `two-session reconnect #${connection}` },
+      { type: 'message', messageType: 'response', content: 'alpha-entry-5: two stale changelog links fixed.' },
+      { type: 'result', cost: 0.001, duration: 1200, usage: {} },
+    ],
+    beta: [
+      { type: 'message', messageType: 'user_input', content: 'beta-entry-1: run the flaky test suite' },
+      { type: 'message', messageType: 'response', content: 'beta-entry-2: three flaky tests found in auth.spec.' },
+      { type: 'message', messageType: 'user_input', content: 'beta-entry-3: deploy the fix to staging' },
+      { type: 'message', messageType: 'response', content: 'beta-entry-4: the staging deploy check needs approval.' },
+    ],
+  }
+}
+
+/** One history entry as the daemon replays it: owning session, seq, timestamp, id. */
+function twoSessionEntryFrame(session, entry, index) {
+  const seq = index + 1
+  return {
+    ...entry,
+    ...(entry.type === 'message' ? { messageId: `${session.tag}-h${seq}` } : {}),
+    sessionId: session.sessionId,
+    historySeq: seq,
+    timestamp: 1_700_000_000_000 + seq,
+  }
+}
+
+function twoSessionReplayStart(sc, session) {
+  return {
+    type: 'history_replay_start',
+    sessionId: session.sessionId,
+    fullHistory: true,
+    truncated: false,
+    latestSeq: sc.history[session.tag].length,
+  }
+}
+
+function twoSessionReplayEnd(sc, session) {
+  return { type: 'history_replay_end', sessionId: session.sessionId, latestSeq: sc.history[session.tag].length }
+}
+
+/** A complete full replay of one session's history, sent at once. */
+function twoSessionFullReplay(sc, session) {
+  sc.send(twoSessionReplayStart(sc, session))
+  sc.history[session.tag].forEach((entry, i) => sc.send(twoSessionEntryFrame(session, entry, i)))
+  sc.send(twoSessionReplayEnd(sc, session))
+}
+
+function twoSessionSessionInfo(sc, session) {
+  sc.send({ type: 'claude_ready', sessionId: session.sessionId })
+  sc.send({ type: 'model_changed', model: 'sonnet', sessionId: session.sessionId })
+  sc.send({ type: 'permission_mode_changed', mode: 'approve', sessionId: session.sessionId })
+}
+
+function twoSessionStart(sc) {
+  const A = TWO_SESSION_A
+  sc.history = twoSessionInitialHistory(sc.connection)
+  sc.permissionRequestId = `two-session-perm-${sc.connection}`
+  sc.betaTurnId = `two-session-beta-turn-${sc.connection}`
+  const now = Date.now()
+  sc.send({ type: 'server_mode', mode: 'cli' })
+  sc.send({ type: 'status', connected: true })
+  sc.send({
+    type: 'session_list',
+    sessions: [twoSessionRow(A, now - 2 * 3600_000), twoSessionRow(TWO_SESSION_B, now - 3600_000)],
+  })
+  sc.send({ type: 'session_switched', sessionId: A.sessionId, name: A.name, cwd: A.cwd, conversationId: null })
+  sc.send({
+    type: 'available_models',
+    provider: 'claude-sdk',
+    models: [
+      { id: 'sonnet', label: 'Sonnet', fullId: 'claude-sonnet-mock', description: 'Fast and capable' },
+      { id: 'opus', label: 'Opus', fullId: 'claude-opus-mock', description: 'Most capable' },
+    ],
+  })
+  sc.send({
+    type: 'available_permission_modes',
+    provider: 'claude-sdk',
+    modes: [
+      { id: 'approve', label: 'Approve' },
+      { id: 'auto', label: 'Auto' },
+      { id: 'plan', label: 'Plan' },
+    ],
+  })
+  twoSessionSessionInfo(sc, A)
+  // A's connect replay starts and stays open: its first four entries (the last
+  // is the reconnect marker) now, the rest after the user picks B.
+  sc.send(twoSessionReplayStart(sc, A))
+  sc.history.alpha.slice(0, 4).forEach((entry, i) => sc.send(twoSessionEntryFrame(A, entry, i)))
+}
+
+function twoSessionSubscribe(sc, sessionIds) {
+  const B = TWO_SESSION_B
+  if (!sessionIds.includes(B.sessionId) || sc.subscribedB) return
+  sc.subscribedB = true
+  twoSessionFullReplay(sc, B)
+  // The attention cue: a live prompt that waits for the user.
+  sc.send({
+    type: 'permission_request',
+    sessionId: B.sessionId,
+    requestId: sc.permissionRequestId,
+    tool: 'Bash',
+    description: 'Run the staging deploy check',
+    input: { command: 'npm run deploy:check' },
+    remainingMs: 300_000,
+  })
+}
+
+function twoSessionSendUpdate(sc) {
+  const B = TWO_SESSION_B
+  if (sc.updated) return
+  sc.updated = true
+  if (TWO_SESSION_FAULT === 'no-update') {
+    console.log('[mock] two-session fault no-update: the overview update is withheld')
+    return
+  }
+  // Resolved on another device: the prompt leaves and B's turn starts.
+  sc.send({ type: 'permission_resolved', sessionId: B.sessionId, requestId: sc.permissionRequestId, decision: 'allow' })
+  sc.send({ type: 'agent_busy', sessionId: B.sessionId })
+  sc.send({ type: 'stream_start', messageId: sc.betaTurnId, sessionId: B.sessionId })
+  sc.send({
+    type: 'stream_delta',
+    messageId: sc.betaTurnId,
+    delta: 'beta-live: deploy check approved on another device, running it.',
+    sessionId: B.sessionId,
+  })
+}
+
+/** Send `frames` one at a time; a function entry is called when its turn comes. */
+function twoSessionPace(sc, frames) {
+  frames.forEach((frame, i) => {
+    sc.timers.push(setTimeout(() => {
+      if (twoSession !== sc || sc.ws.readyState !== sc.ws.OPEN) return
+      const out = typeof frame === 'function' ? frame() : frame
+      if (out) sc.send(out)
+    }, TWO_SESSION_PACE_MS * (i + 1)))
+  })
+}
+
+function twoSessionSwitch(sc, sessionId) {
+  const A = TWO_SESSION_A
+  const B = TWO_SESSION_B
+  const session = sessionId === B.sessionId ? B : sessionId === A.sessionId ? A : null
+  if (!session) {
+    sc.send({ type: 'session_error', message: `Session not found: ${sessionId}` })
+    return
+  }
+  console.log(`[mock] two-session switch_session: ${session.sessionId}`)
+  sc.send({ type: 'session_switched', sessionId: session.sessionId, name: session.name, cwd: session.cwd, conversationId: null })
+  twoSessionSessionInfo(sc, session)
+  if (session !== B || sc.switchedToB) {
+    twoSessionFullReplay(sc, session)
+    return
+  }
+  // The first switch to B lands while A's connect replay is still running.
+  sc.switchedToB = true
+  const entry = (s, i) => () => twoSessionEntryFrame(s, sc.history[s.tag][i], i)
+  const alphaLive = 'alpha-live: changelog pushed while you were in Beta.'
+  const betaDone = ' beta-done: deploy check passed.'
+  twoSessionPace(sc, [
+    twoSessionReplayStart(sc, B),
+    entry(B, 0),
+    entry(A, 4),
+    entry(B, 1),
+    entry(A, 5),
+    entry(B, 2),
+    () => twoSessionReplayEnd(sc, A),
+    entry(B, 3),
+    () => twoSessionReplayEnd(sc, B),
+    // A keeps working in the background while B is on screen.
+    () => {
+      sc.history.alpha.push({ type: 'message', messageType: 'response', content: alphaLive })
+      return { type: 'message', messageType: 'response', content: alphaLive, sessionId: A.sessionId, timestamp: Date.now() }
+    },
+    // B's turn ends last, so its text tells the flow the replay has settled.
+    ...(sc.updated && TWO_SESSION_FAULT !== 'no-update'
+      ? [
+          { type: 'stream_delta', messageId: sc.betaTurnId, delta: betaDone, sessionId: B.sessionId },
+          () => {
+            sc.history.beta.push({
+              type: 'message', messageType: 'response',
+              content: `beta-live: deploy check approved on another device, running it.${betaDone}`,
+            })
+            return { type: 'stream_end', messageId: sc.betaTurnId, sessionId: B.sessionId }
+          },
+          { type: 'result', cost: 0.001, duration: 900, usage: {}, sessionId: B.sessionId },
+          { type: 'agent_idle', sessionId: B.sessionId },
+        ]
+      : []),
+  ])
+}
+
+function twoSessionReply(sc, requestedSessionId, text) {
+  const target = TWO_SESSION_FAULT === 'route-to-a' || requestedSessionId !== TWO_SESSION_B.sessionId
+    ? TWO_SESSION_A
+    : TWO_SESSION_B
+  twoSessionDeliveries.push({ sessionId: target.sessionId, requestedSessionId: requestedSessionId ?? null, text })
+  console.log(`[mock] two-session delivery: ${JSON.stringify(text)} to ${target.sessionId} (named ${requestedSessionId ?? 'none'})`)
+  const reply = `${target.tag}-reply: ${text.trim()}`
+  sc.history[target.tag].push(
+    { type: 'message', messageType: 'user_input', content: text.trim() },
+    { type: 'message', messageType: 'response', content: reply },
+  )
+  const messageId = `two-session-reply-${Date.now()}`
+  sc.send({ type: 'stream_start', messageId, sessionId: target.sessionId })
+  sc.send({ type: 'agent_busy', sessionId: target.sessionId })
+  sc.send({ type: 'stream_delta', messageId, delta: reply, sessionId: target.sessionId })
+  sc.send({ type: 'stream_end', messageId, sessionId: target.sessionId })
+  sc.send({ type: 'result', cost: 0.001, duration: 100, usage: {}, sessionId: target.sessionId })
+  sc.send({ type: 'agent_idle', sessionId: target.sessionId })
+}
+
+function stopTwoSession() {
+  if (!twoSession) return
+  for (const timer of twoSession.timers) clearTimeout(timer)
+  twoSession = null
 }
 
 httpServer.listen(PORT, () => {

@@ -22,7 +22,7 @@ const expectedInventory = [
   'session-view-modes.yaml', 'session-file-browser.yaml', 'session-messages.yaml',
   'chat-todolist.yaml', 'chat-websearch.yaml', 'chat-webfetch.yaml',
   'chat-tool-partial-summary.yaml', 'stream-stall-chip.yaml', 'plan-approval.yaml',
-  'plan-approval-deny.yaml', 'terminal-view.yaml', 'reconnect.yaml',
+  'plan-approval-deny.yaml', 'terminal-view.yaml', 'reconnect.yaml', 'reply-after-reconnect.yaml',
   'ask-user-question.yaml', 'ask-user-question-deny.yaml',
   'ask-user-question-multi.yaml', 'ask-question-other-freeform.yaml',
   'chat-multi-question.yaml', 'key-exchange.yaml',
