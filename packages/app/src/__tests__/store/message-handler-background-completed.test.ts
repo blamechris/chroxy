@@ -125,6 +125,14 @@ describe('background session completion notification (#10054)', () => {
     expect(completed()).toHaveLength(0);
   });
 
+  it('raises none for a background turn stopped before any reply', () => {
+    const { send, completed } = boot();
+    send({ type: 'agent_busy', sessionId: BG });
+    result(send, BG, { turnOutcome: 'stopped_before_output' });
+    send({ type: 'agent_idle', sessionId: BG });
+    expect(completed()).toHaveLength(0);
+  });
+
   it('raises none for a second result after the turn went idle', () => {
     const { send, completed } = boot();
     turn(send, BG);

@@ -3786,9 +3786,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // stream_end already nulled `streamingMessageId`, so that cannot be the
       // signal. `isIdle === false` (set by agent_busy at turn start) survives
       // until the trailing agent_idle, which also makes this fire once per turn.
-      // A replayed result is history, never a fresh completion.
+      // A replayed result is history, never a fresh completion, and a turn
+      // stopped before any reply completed nothing (#9241, as the haptic above).
       if (
         targetId &&
+        msg.turnOutcome !== 'stopped_before_output' &&
         get().sessionStates[targetId]?.isIdle === false &&
         !isSessionReplaying(targetId)
       ) {
