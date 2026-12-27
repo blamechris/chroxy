@@ -1636,49 +1636,46 @@ describe('DockerBackend.execInEnvironment()', () => {
     return child
   }
 
-  it('#5126: escalates to SIGKILL when the child ignores SIGTERM, and the promise rejects', async () => {
-    // Deterministic: stub setTimeout so the 5s grace timer runs synchronously.
+  it('#5126: escalates to SIGKILL when the child ignores SIGTERM, and the promise rejects', async (t) => {
+    // #9993: a wall-clock sleep can finish before the nested grace timer on
+    // a busy runner. Advance each deadline explicitly, including the full grace.
+    t.mock.timers.enable({ apis: ['setTimeout'] })
     const stubborn = makeStubbornChild()
     const backend = new DockerBackend({ _spawn: () => stubborn })
+    const p = backend.execInEnvironment('ctr-abc', {
+      cmd: 'hangs-forever',
+      timeout: 5,
+      onData: () => {},
+    })
+    let settled = false
+    p.then(() => { settled = true }, () => { settled = true })
 
-    const realSetTimeout = global.setTimeout
-    // Run the SHORTEST timer (the timeout) on a real micro-delay, but make the
-    // grace timer (the longer 5s one) fire immediately so we don't wait 5s.
-    global.setTimeout = (fn, ms, ...rest) => {
-      if (ms >= 1000) {
-        // The SIGKILL grace timer — fire on next tick instead of after 5s.
-        const t = realSetTimeout(fn, 0, ...rest)
-        if (t && typeof t.unref === 'function') t.unref()
-        return t
-      }
-      return realSetTimeout(fn, ms, ...rest)
-    }
-
-    let caught
     try {
-      const p = backend.execInEnvironment('ctr-abc', {
-        cmd: 'hangs-forever',
-        timeout: 5,
-        onData: () => {},
-      })
-      // Let timeout fire (SIGTERM) then the (now-immediate) grace timer (SIGKILL).
-      await new Promise((r) => realSetTimeout(r, 30))
+      t.mock.timers.tick(4)
+      assert.deepEqual(stubborn.signals, [], 'no signal before the command timeout')
+      t.mock.timers.tick(1)
+      assert.deepEqual(stubborn.signals, ['SIGTERM'], 'timeout must send SIGTERM first')
+      assert.equal(stubborn.killed, true, 'signal delivery does not mean the child exited')
+
+      t.mock.timers.tick(4_999)
+      assert.deepEqual(stubborn.signals, ['SIGTERM'], 'SIGKILL must wait for the full grace')
+      t.mock.timers.tick(1)
       assert.deepEqual(
         stubborn.signals,
         ['SIGTERM', 'SIGKILL'],
         'must SIGTERM first, then escalate to SIGKILL after grace',
       )
+      await Promise.resolve()
+      assert.equal(settled, false, 'the promise must wait for the child to close')
+    } finally {
       // The real docker process would now close from the SIGKILL.
       stubborn.emit('close', null, 'SIGKILL')
-      await p
-      assert.fail('expected rejection on timeout')
-    } catch (err) {
-      caught = err
-    } finally {
-      global.setTimeout = realSetTimeout
     }
-    assert.match(caught.message, /timed out after 5ms/)
-    assert.equal(caught.killed, true)
+    await assert.rejects(p, {
+      message: 'Command timed out after 5ms',
+      killed: true,
+      signal: 'SIGKILL',
+    })
   })
 
   it('#5126: grace timer is cleared on a prompt close (no SIGKILL on a child that honours SIGTERM)', async () => {
