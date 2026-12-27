@@ -17,6 +17,10 @@ import { waitFor } from './test-helpers.js'
 // to the default Claude registry and the learn-loop ratchet tests below
 // would silently no-op.
 import '../src/providers.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -179,7 +183,7 @@ describe('CodexSession', () => {
 
   describe('constructor', () => {
     it('defers to Codex CLI default when no model is supplied (no hallucinated ID)', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       // We deliberately do NOT ship a hard-coded default like 'gpt-5.4' —
       // that was a hallucinated ID and pins the server to a specific Codex
       // release. A null model signals `sendMessage` to omit the `-m`/`-c
@@ -189,7 +193,7 @@ describe('CodexSession', () => {
     })
 
     it('accepts a model override', () => {
-      const session = new CodexSession({ cwd: '/tmp', model: 'o3' })
+      const session = new CodexSession({ cwd: sessionCwd, model: 'o3' })
       assert.equal(session.model, 'o3')
     })
 
@@ -199,7 +203,7 @@ describe('CodexSession', () => {
     })
 
     it('initialises resumeSessionId to null', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.equal(session.resumeSessionId, null)
     })
 
@@ -209,22 +213,22 @@ describe('CodexSession', () => {
     // layer, so a Codex thread captured before a server restart was lost
     // even though every other persistence layer carried it.
     it('accepts resumeSessionId from constructor so restoreState() can rehydrate the thread', () => {
-      const session = new CodexSession({ cwd: '/tmp', resumeSessionId: 't-restored' })
+      const session = new CodexSession({ cwd: sessionCwd, resumeSessionId: 't-restored' })
       assert.equal(session.resumeSessionId, 't-restored')
     })
 
     it('treats resumeSessionId=null as no captured thread (back-compat)', () => {
-      const session = new CodexSession({ cwd: '/tmp', resumeSessionId: null })
+      const session = new CodexSession({ cwd: sessionCwd, resumeSessionId: null })
       assert.equal(session.resumeSessionId, null)
     })
 
     it('initialises _process to null', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.equal(session._process, null)
     })
 
     it('is not busy or ready after construction', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.equal(session.isRunning, false)
       assert.equal(session.isReady, false)
     })
@@ -233,12 +237,12 @@ describe('CodexSession', () => {
     // layer (CodexSession → JsonlSubprocessSession → BaseSession). Otherwise
     // SessionManager's providerOpts.resultTimeoutMs is silently dropped.
     it('forwards resultTimeoutMs to BaseSession (#3755)', () => {
-      const session = new CodexSession({ cwd: '/tmp', resultTimeoutMs: 600_000 })
+      const session = new CodexSession({ cwd: sessionCwd, resultTimeoutMs: 600_000 })
       assert.equal(session._resultTimeoutMs, 600_000)
     })
 
     it('defaults _resultTimeoutMs to 30 min when omitted (#3755 / #3884)', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.equal(session._resultTimeoutMs, 30 * 60 * 1000)
     })
 
@@ -250,17 +254,17 @@ describe('CodexSession', () => {
     // session-manager.test.js missed this because CapturingProvider has no
     // middle layer.
     it('forwards streamStallTimeoutMs to BaseSession (#4790)', () => {
-      const session = new CodexSession({ cwd: '/tmp', streamStallTimeoutMs: 900_000 })
+      const session = new CodexSession({ cwd: sessionCwd, streamStallTimeoutMs: 900_000 })
       assert.equal(session._streamStallTimeoutMs, 900_000)
     })
 
     it('defaults _streamStallTimeoutMs to 5 min when omitted (#4790)', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.equal(session._streamStallTimeoutMs, 5 * 60 * 1000)
     })
 
     it('forwards streamStallTimeoutMs: 0 (explicit disable) to BaseSession (#4790)', () => {
-      const session = new CodexSession({ cwd: '/tmp', streamStallTimeoutMs: 0 })
+      const session = new CodexSession({ cwd: sessionCwd, streamStallTimeoutMs: 0 })
       assert.equal(session._streamStallTimeoutMs, 0)
     })
 
@@ -274,19 +278,19 @@ describe('CodexSession', () => {
     // -------------------------------------------------------------------
 
     it('passes `provider` through to BaseSession (#3225)', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       // Default provider id when caller doesn't override.
       assert.equal(session._provider, 'codex')
     })
 
     it('passes a custom `provider` through to BaseSession (#3225)', () => {
-      const session = new CodexSession({ cwd: '/tmp', provider: 'codex-experimental' })
+      const session = new CodexSession({ cwd: sessionCwd, provider: 'codex-experimental' })
       assert.equal(session._provider, 'codex-experimental')
     })
 
     it('passes `activeManualSkills` through to BaseSession (#3225)', () => {
       const session = new CodexSession({
-        cwd: '/tmp',
+        cwd: sessionCwd,
         activeManualSkills: new Set(['my-skill']),
       })
       assert.ok(session._activeManualSkills instanceof Set)
@@ -295,7 +299,7 @@ describe('CodexSession', () => {
 
     it('accepts `activeManualSkills` as an array (#3225)', () => {
       const session = new CodexSession({
-        cwd: '/tmp',
+        cwd: sessionCwd,
         activeManualSkills: ['a', 'b'],
       })
       assert.equal(session._activeManualSkills.has('a'), true)
@@ -325,7 +329,7 @@ describe('CodexSession', () => {
         writeFileSync(join(skillsDir, 'allowed.md'), 'allowed body')
         writeFileSync(join(skillsDir, 'denied.md'), 'denied body')
         const session = new CodexSession({
-          cwd: '/tmp',
+          cwd: sessionCwd,
           provider: 'codex',
           skillsDir,
           repoSkillsDir: null,
@@ -338,7 +342,7 @@ describe('CodexSession', () => {
       it('passes `providerSkillAllowlist` through — fail-secure when entry is missing', () => {
         writeFileSync(join(skillsDir, 'a.md'), 'a body')
         const session = new CodexSession({
-          cwd: '/tmp',
+          cwd: sessionCwd,
           provider: 'codex',
           skillsDir,
           repoSkillsDir: null,
@@ -355,7 +359,7 @@ describe('CodexSession', () => {
         try {
           const trustStore = new SkillsTrustStore({ filePath: trustPath })
           const session = new CodexSession({
-            cwd: '/tmp',
+            cwd: sessionCwd,
             skillsDir,
             repoSkillsDir: null,
             trustStore,
@@ -374,7 +378,7 @@ describe('CodexSession', () => {
       it('passes `trustMismatchMode` through so the default store is wired', () => {
         writeFileSync(join(skillsDir, 'a.md'), 'body a')
         const session = new CodexSession({
-          cwd: '/tmp',
+          cwd: sessionCwd,
           skillsDir,
           repoSkillsDir: null,
           trustMismatchMode: 'warn',
@@ -392,7 +396,7 @@ describe('CodexSession', () => {
       // toggle would be a no-op for Codex / Gemini specifically.
       it('passes `promptEvaluator` through to BaseSession (#3185)', () => {
         const session = new CodexSession({
-          cwd: '/tmp',
+          cwd: sessionCwd,
           skillsDir,
           repoSkillsDir: null,
           promptEvaluator: true,
@@ -404,7 +408,7 @@ describe('CodexSession', () => {
       it('without round-2 opts, no trust store is wired (back-compat)', () => {
         writeFileSync(join(skillsDir, 'a.md'), 'body a')
         const session = new CodexSession({
-          cwd: '/tmp',
+          cwd: sessionCwd,
           skillsDir,
           repoSkillsDir: null,
         })
@@ -416,7 +420,7 @@ describe('CodexSession', () => {
 
   describe('start()', () => {
     it('emits ready on the next tick', async () => {
-      const session = new CodexSession({ cwd: '/tmp', model: 'o3' })
+      const session = new CodexSession({ cwd: sessionCwd, model: 'o3' })
       const events = []
       session.on('ready', (d) => events.push(d))
 
@@ -429,7 +433,7 @@ describe('CodexSession', () => {
     })
 
     it('emits ready with null model when no model was supplied (Codex CLI picks default)', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       const events = []
       session.on('ready', (d) => events.push(d))
 
@@ -439,14 +443,14 @@ describe('CodexSession', () => {
     })
 
     it('sets _processReady so isReady becomes true', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.start()
       await waitFor(() => session.isReady, { label: 'isReady' })
       assert.equal(session.isReady, true)
     })
 
     it('isRunning remains false after start (not yet sending)', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.start()
       await waitFor(() => session.isReady, { label: 'isReady' })
       assert.equal(session.isRunning, false)
@@ -455,7 +459,7 @@ describe('CodexSession', () => {
 
   describe('destroy()', () => {
     it('resets isReady and isRunning', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.start()
       await waitFor(() => session.isReady, { label: 'isReady' })
 
@@ -465,7 +469,7 @@ describe('CodexSession', () => {
     })
 
     it('kills _process if one exists', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.start()
       await waitFor(() => session.isReady, { label: 'isReady' })
 
@@ -480,7 +484,7 @@ describe('CodexSession', () => {
     })
 
     it('removes all listeners', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.start()
       await waitFor(() => session.isReady, { label: 'isReady' })
       session.on('result', () => {})
@@ -492,13 +496,13 @@ describe('CodexSession', () => {
 
   describe('setModel()', () => {
     it('updates the model property when not busy', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.setModel('o3')
       assert.equal(session.model, 'o3')
     })
 
     it('does not update the model when busy', () => {
-      const session = new CodexSession({ cwd: '/tmp', model: 'o3' })
+      const session = new CodexSession({ cwd: sessionCwd, model: 'o3' })
       session._isBusy = true
       session.setModel('gpt-5-codex')
       // Model should remain unchanged because base class guards on _isBusy
@@ -506,7 +510,7 @@ describe('CodexSession', () => {
     })
 
     it('model remains the same when setting the same value', () => {
-      const session = new CodexSession({ cwd: '/tmp', model: 'o3' })
+      const session = new CodexSession({ cwd: sessionCwd, model: 'o3' })
       session.setModel('o3')
       assert.equal(session.model, 'o3')
     })
@@ -514,7 +518,7 @@ describe('CodexSession', () => {
 
   describe('setPermissionMode()', () => {
     it('is callable without throwing', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.doesNotThrow(() => session.setPermissionMode('auto'))
     })
   })
@@ -523,7 +527,7 @@ describe('CodexSession', () => {
     let session
 
     beforeEach(() => {
-      session = new CodexSession({ cwd: '/tmp' })
+      session = new CodexSession({ cwd: sessionCwd })
     })
 
     it('parses a valid JSON line', () => {
@@ -586,7 +590,7 @@ describe('CodexSession', () => {
 
   describe('sendMessage() guards', () => {
     it('emits error when session is not running (_processReady false)', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       const errors = []
       session.on('error', (e) => errors.push(e))
 
@@ -596,7 +600,7 @@ describe('CodexSession', () => {
     })
 
     it('emits error when session is busy', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session._processReady = true
       session._isBusy = true
       const errors = []
@@ -608,7 +612,7 @@ describe('CodexSession', () => {
     })
 
     it('emits error when attachments are supplied', async () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session._processReady = true
       session._isBusy = false
       const errors = []
@@ -627,7 +631,7 @@ describe('CodexSession', () => {
         { type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 2 } },
       ])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const { events, collect } = makeCollector(session)
       collect('stream_start', 'stream_delta', 'stream_end', 'result', 'error')
@@ -652,7 +656,7 @@ describe('CodexSession', () => {
         { type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 42 } },
       ])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const results = []
       session.on('result', (d) => results.push(d))
@@ -678,7 +682,7 @@ describe('CodexSession', () => {
         { type: 'turn.completed', usage: {} },
       ])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const toolStarts = []
       session.on('tool_start', (d) => toolStarts.push(d))
@@ -703,7 +707,7 @@ describe('CodexSession', () => {
         { type: 'turn.completed', usage: {} },
       ])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const toolResults = []
       session.on('tool_result', (d) => toolResults.push(d))
@@ -721,7 +725,7 @@ describe('CodexSession', () => {
     it('emits result with null usage when no turn.completed received', async () => {
       writeShim([])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const results = []
       session.on('result', (d) => results.push(d))
@@ -738,7 +742,7 @@ describe('CodexSession', () => {
     it('non-zero exit code emits error', async () => {
       writeExitShim(1)
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const errors = []
       session.on('error', (e) => errors.push(e))
@@ -758,7 +762,7 @@ describe('CodexSession', () => {
         { type: 'turn.completed', usage: {} },
       ])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
 
       await session.sendMessage('hi')
@@ -777,7 +781,7 @@ describe('CodexSession', () => {
         { type: 'turn.completed', usage: {} },
       ])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const { events, collect } = makeCollector(session)
       collect('stream_start', 'stream_delta', 'stream_end')
@@ -807,7 +811,7 @@ describe('CodexSession', () => {
         { type: 'turn.completed', usage: {} },
       ])
 
-      const session = new ShimmedCodexSession({ cwd: '/tmp' }, shimPath)
+      const session = new ShimmedCodexSession({ cwd: sessionCwd }, shimPath)
       session._processReady = true
       const { events, collect } = makeCollector(session)
       const results = []
@@ -827,7 +831,7 @@ describe('CodexSession', () => {
     })
 
     it('model is included in ready event from start()', async () => {
-      const session = new CodexSession({ cwd: '/tmp', model: 'o3' })
+      const session = new CodexSession({ cwd: sessionCwd, model: 'o3' })
       const readyEvents = []
       session.on('ready', (d) => readyEvents.push(d))
       session.start()
@@ -856,7 +860,7 @@ describe('CodexSession', () => {
     })
 
     it('throws when OPENAI_API_KEY is not set and no OAuth creds', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       delete process.env.OPENAI_API_KEY
       assert.throws(() => session.start(), {
         message: /OPENAI_API_KEY.*not set/,
@@ -864,7 +868,7 @@ describe('CodexSession', () => {
     })
 
     it('succeeds when OPENAI_API_KEY is set', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.start()
       assert.equal(session._processReady, true)
       session.destroy()
@@ -884,7 +888,7 @@ describe('CodexSession', () => {
       try {
         assert.equal(CodexSession.hasAlternativeCredentials(), true)
         assert.equal(CodexSession.preflight.credentials.optional, true, 'preflight marks the key optional so doctor downgrades a missing key fail→warn, not a hard failure')
-        const session = new CodexSession({ cwd: '/tmp' })
+        const session = new CodexSession({ cwd: sessionCwd })
         assert.doesNotThrow(() => session.start(), 'OAuth-only user is not rejected at runtime')
         assert.equal(session._processReady, true)
         session.destroy()
@@ -1506,7 +1510,7 @@ describe('CodexSession', () => {
   // -------------------------------------------------------------------
   describe('thread.started capture (#3865)', () => {
     it('captures thread_id from thread.started and stores it on resumeSessionId', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.equal(session.resumeSessionId, null)
       session._processJsonlLine(
         { type: 'thread.started', thread_id: 't-deadbeef' },
@@ -1516,7 +1520,7 @@ describe('CodexSession', () => {
     })
 
     it('ignores thread.started with missing thread_id', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session._processJsonlLine(
         { type: 'thread.started' },
         { didStreamStart: false, didEmitResult: false },
@@ -1525,7 +1529,7 @@ describe('CodexSession', () => {
     })
 
     it('_buildArgs switches to resume form after thread_id is captured', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       const first = session._buildArgs('hi')
       assert.equal(first[0], 'exec')
       assert.deepEqual(first.slice(-2), ['--', 'hi'])
@@ -1549,7 +1553,7 @@ describe('CodexSession', () => {
     })
 
     it('result event includes the captured sessionId (was null pre-#3865)', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       const results = []
       session.on('result', (d) => results.push(d))
 
@@ -1661,7 +1665,7 @@ describe('CodexSession', () => {
     // hang the whole suite.
     const createdSessions = []
     function makeSession(opts) {
-      const s = new BaseShimmedCodex(opts || { cwd: '/tmp' })
+      const s = new BaseShimmedCodex(opts || { cwd: sessionCwd })
       createdSessions.push(s)
       return s
     }
@@ -2093,7 +2097,7 @@ describe('CodexSession', () => {
     }
 
     it('_mapUsage splits subset-cached input into uncached input + cache_read', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.deepEqual(
         session._mapUsage({ input_tokens: 1000, output_tokens: 42, cached_input_tokens: 600 }),
         {
@@ -2107,14 +2111,14 @@ describe('CodexSession', () => {
     })
 
     it('_mapUsage clamps instead of going negative when cached exceeds input', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       const mapped = session._mapUsage({ input_tokens: 100, output_tokens: 1, cached_input_tokens: 600 })
       assert.equal(mapped.input_tokens, 0, 'a future additive-reporting codex undercounts, never goes negative')
       assert.equal(mapped.cache_read_input_tokens, 600)
     })
 
     it('_mapUsage zero-fills a usage-less turn (unchanged pre-#6718 behavior)', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       assert.deepEqual(session._mapUsage({}), {
         input_tokens: 0,
         output_tokens: 0,
@@ -2130,7 +2134,7 @@ describe('CodexSession', () => {
     // or the "must stay identical" invariant is only true by luck. The
     // app-server mirror reads camel first, so this one does too.
     it('_mapUsage prefers camelCase over snake_case, matching the app-server mirror', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       const mapped = session._mapUsage({
         inputTokens: 1000, input_tokens: 10,
         outputTokens: 42, output_tokens: 7,
@@ -2145,7 +2149,7 @@ describe('CodexSession', () => {
     })
 
     it('the REAL turn.completed handler emits cache_read_input_tokens with a disjoint input split', () => {
-      const session = new CodexSession({ cwd: '/tmp' })
+      const session = new CodexSession({ cwd: sessionCwd })
       session.resumeSessionId = 't-cache'
       const results = []
       session.on('result', (d) => results.push(d))
@@ -2182,7 +2186,7 @@ describe('CodexSession', () => {
         const registry = getRegistryForProvider('codex')
         registry.resetModels()
 
-        const session = new CodexSession({ cwd: '/tmp', model: 'gpt-5-codex' })
+        const session = new CodexSession({ cwd: sessionCwd, model: 'gpt-5-codex' })
         const updates = []
         session.on('models_updated', (d) => updates.push(d))
         session.on('result', () => {})
@@ -2216,12 +2220,12 @@ describe('CodexSession', () => {
         // A REAL CodexSession wired into the manager the way createSession does,
         // so the whole chain under test is production code: codex JSONL →
         // CodexSession._processJsonlLine → `result` → _trackUsage → cumulativeUsage.
-        const session = new CodexSession({ cwd: '/tmp' })
+        const session = new CodexSession({ cwd: sessionCwd })
         session.resumeSessionId = 't-sm'
         mgr._sessions.set('s-codex', {
           session,
           name: 'Codex',
-          cwd: '/tmp',
+          cwd: sessionCwd,
           provider: 'codex',
           createdAt: Date.now(),
           cumulativeUsage: {

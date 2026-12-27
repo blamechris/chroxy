@@ -29,7 +29,7 @@
  * The load-bearing invariant these tests defend: a session that was created
  * INTO a container must never come back running somewhere else.
  */
-import { describe, it, before, beforeEach, afterEach } from 'node:test'
+import { describe, it, before, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -38,6 +38,10 @@ import { EventEmitter } from 'events'
 import { SessionManager } from '../src/session-manager.js'
 import { EnvironmentManager } from '../src/environment-manager.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 // Every construction of the stub provider, in order — the positive control for
 // the "loud failure" tests. Asserting only "the restore failed" would pass on a
@@ -100,7 +104,7 @@ describe('#7561 container binding survives a restart', () => {
     return new SessionManager({
       skipPreflight: true,
       maxSessions: 10,
-      defaultCwd: '/tmp',
+      defaultCwd: sessionCwd,
       stateFilePath: statePath,
       environmentManager: 'environmentManager' in opts ? opts.environmentManager : envManager,
     })
@@ -121,10 +125,10 @@ describe('#7561 container binding survives a restart', () => {
   })
 
   async function seedEnvAndSession() {
-    const env = await envManager.create({ name: 'restore-env', cwd: '/tmp' })
+    const env = await envManager.create({ name: 'restore-env', cwd: sessionCwd })
     const info = envManager.getContainerInfo(env.id)
     const sessionId = mgr.createSession({
-      cwd: '/tmp',
+      cwd: sessionCwd,
       provider: 'test-env-restore',
       environmentId: env.id,
       containerId: info.containerId,
@@ -154,7 +158,7 @@ describe('#7561 container binding survives a restart', () => {
   })
 
   it('a session with no environment persists all four as null', () => {
-    mgr.createSession({ cwd: '/tmp', provider: 'test-env-restore' })
+    mgr.createSession({ cwd: sessionCwd, provider: 'test-env-restore' })
     const [saved] = readSaved()
     assert.equal(saved.environmentId, null)
     assert.equal(saved.containerId, null)
@@ -317,7 +321,7 @@ describe('#7561 container binding survives a restart', () => {
   // ---- back-compat + the no-environment lanes -----------------------------
 
   it('an older state file with no binding fields restores normally', () => {
-    const id = mgr.createSession({ cwd: '/tmp', provider: 'test-env-restore' })
+    const id = mgr.createSession({ cwd: sessionCwd, provider: 'test-env-restore' })
     mgr._flushPersist()
     const state = JSON.parse(readFileSync(statePath, 'utf-8'))
     for (const s of state.sessions) {
@@ -461,7 +465,7 @@ describe('#7561 container binding survives a restart', () => {
 
   it('a containerId with NO environmentId round-trips verbatim (no manager lookup)', async () => {
     const sessionId = mgr.createSession({
-      cwd: '/tmp',
+      cwd: sessionCwd,
       provider: 'test-env-restore',
       containerId: 'external-ctr',
       containerUser: 'chroxy',

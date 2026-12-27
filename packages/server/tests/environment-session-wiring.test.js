@@ -1,4 +1,4 @@
-import { describe, it, before, beforeEach, afterEach } from 'node:test'
+import { describe, it, before, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync } from 'fs'
 import { join } from 'path'
@@ -10,6 +10,10 @@ import { createDaemonSessionManager } from '../src/server-cli.js'
 import { sessionHandlers } from '../src/handlers/session-handlers.js'
 import { createSpy, makeSessionIndexCtx, nsCtx } from './test-helpers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 /**
  * #7552 — the session <-> environment association.
@@ -91,7 +95,7 @@ describe('#7552 session <-> environment wiring', () => {
     mgr = new SessionManager({
       skipPreflight: true,
       maxSessions: 10,
-      defaultCwd: '/tmp',
+      defaultCwd: sessionCwd,
       stateFilePath: join(tmpDir, 'session-state.json'),
       environmentManager: envManager,
     })
@@ -103,12 +107,12 @@ describe('#7552 session <-> environment wiring', () => {
   })
 
   async function makeEnv(name = 'wiring') {
-    return envManager.create({ name, cwd: '/tmp' })
+    return envManager.create({ name, cwd: sessionCwd })
   }
 
   function createInto(env, opts = {}) {
     return mgr.createSession({
-      cwd: '/tmp',
+      cwd: sessionCwd,
       provider: 'test-env-wiring',
       environmentId: env.id,
       containerId: env.containerId,
@@ -132,14 +136,14 @@ describe('#7552 session <-> environment wiring', () => {
 
   it('a session created WITHOUT an environmentId tags nothing', async () => {
     const env = await makeEnv()
-    mgr.createSession({ cwd: '/tmp', provider: 'test-env-wiring' })
+    mgr.createSession({ cwd: sessionCwd, provider: 'test-env-wiring' })
     assert.deepEqual(envManager.get(env.id).sessions, [])
   })
 
   it('a create into an UNKNOWN environment id is a no-op, not a throw', async () => {
     await makeEnv()
     const sessionId = mgr.createSession({
-      cwd: '/tmp', provider: 'test-env-wiring', environmentId: 'env-does-not-exist',
+      cwd: sessionCwd, provider: 'test-env-wiring', environmentId: 'env-does-not-exist',
     })
     assert.ok(sessionId)
   })
@@ -155,11 +159,11 @@ describe('#7552 session <-> environment wiring', () => {
 
   it('works with no environmentManager wired at all (feature off)', () => {
     const bare = new SessionManager({
-      skipPreflight: true, maxSessions: 5, defaultCwd: '/tmp',
+      skipPreflight: true, maxSessions: 5, defaultCwd: sessionCwd,
       stateFilePath: join(tmpDir, 'bare-state.json'),
     })
     try {
-      const id = bare.createSession({ cwd: '/tmp', provider: 'test-env-wiring', environmentId: 'env-x' })
+      const id = bare.createSession({ cwd: sessionCwd, provider: 'test-env-wiring', environmentId: 'env-x' })
       assert.ok(id)
     } finally {
       bare.destroyAll()
@@ -263,7 +267,7 @@ describe('#7552 session <-> environment wiring', () => {
       environmentManager: envManager,
       sessionManager: {
         listSessions: createSpy(() => []),
-        getSession: createSpy(() => ({ session: { model: null, permissionMode: 'approve' }, name: 'n', cwd: '/tmp' })),
+        getSession: createSpy(() => ({ session: { model: null, permissionMode: 'approve' }, name: 'n', cwd: sessionCwd })),
         createSession: createSpy((opts) => { captured.push(opts); return 'new-session-id' }),
         destroySession: createSpy(),
         firstSessionId: null,

@@ -28,7 +28,7 @@
  * A per-handler check is exactly the "guard wired to only some of its callers"
  * shape in docs/false-safety-guards.md.
  */
-import { describe, it, before, beforeEach, afterEach } from 'node:test'
+import { describe, it, before, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
@@ -46,6 +46,10 @@ import {
 } from '../src/environments/destroy-with-sessions.js'
 import { createSpy, nsCtx } from './test-helpers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 before(async () => {
   const { registerProvider } = await import('../src/providers.js')
@@ -92,7 +96,7 @@ describe('#7562 destroy guard', () => {
     mgr = new SessionManager({
       skipPreflight: true,
       maxSessions: 10,
-      defaultCwd: '/tmp',
+      defaultCwd: sessionCwd,
       stateFilePath: join(tmpDir, 'session-state.json'),
       environmentManager: envManager,
     })
@@ -103,9 +107,9 @@ describe('#7562 destroy guard', () => {
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  const makeEnv = (name = 'guard') => envManager.create({ name, cwd: '/tmp' })
+  const makeEnv = (name = 'guard') => envManager.create({ name, cwd: sessionCwd })
   const createInto = (env) => mgr.createSession({
-    cwd: '/tmp', provider: 'test-destroy-guard', environmentId: env.id, containerId: env.containerId,
+    cwd: sessionCwd, provider: 'test-destroy-guard', environmentId: env.id, containerId: env.containerId,
   })
   const removedContainers = () => dockerArgs.filter(a => a[0] === 'rm').map(a => a[a.length - 1])
 

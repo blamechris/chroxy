@@ -1,9 +1,13 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { ClaudeTuiSession, STARTUP_NO_OUTPUT_CODE, STARTUP_NO_OUTPUT_REFUSAL } from '../src/claude-tui-session.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 /**
  * #7881 — a claude child blocked before it printed anything (seen live: stuck in
@@ -73,7 +77,7 @@ describe('ClaudeTuiSession — silent child at startup (#7881)', () => {
       onExit() {},
     }
     session = new ClaudeTuiSession({
-      cwd: '/tmp',
+      cwd: sessionCwd,
       port: 12381,
       skillsDir,
       repoSkillsDir: null,
@@ -95,7 +99,7 @@ describe('ClaudeTuiSession — silent child at startup (#7881)', () => {
     assert.equal(coded.length, 1, 'exactly one coded startup diagnostic')
     assert.equal(STARTUP_NO_OUTPUT_CODE, 'STARTUP_NO_OUTPUT')
     assert.ok(coded[0].message.includes('no output during startup'), 'says what was observed')
-    assert.ok(coded[0].message.includes('/tmp'), 'names the cwd')
+    assert.ok(coded[0].message.includes(sessionCwd), 'names the cwd')
     assert.ok(/inaccessible/.test(coded[0].message) && /privacy-protected/.test(coded[0].message), 'hints at an inaccessible directory')
   })
 
@@ -115,7 +119,7 @@ describe('ClaudeTuiSession — silent child at startup (#7881)', () => {
     // The refusal is short; it does not repeat the startup diagnostic (cwd, hint).
     assert.equal(events.errors[0].message, STARTUP_NO_OUTPUT_REFUSAL)
     assert.equal(admission.message, STARTUP_NO_OUTPUT_REFUSAL)
-    assert.equal(events.errors[0].message.includes('/tmp'), false, 'no cwd paragraph on every send')
+    assert.equal(events.errors[0].message.includes(sessionCwd), false, 'no cwd paragraph on every send')
     assert.equal(s._isBusy, false)
   })
 
@@ -170,7 +174,7 @@ describe('ClaudeTuiSession — silent child: spawn-in-flight, terminal input, re
 
   function make() {
     session = new ClaudeTuiSession({
-      cwd: '/tmp', port: 12382, skillsDir, repoSkillsDir: null,
+      cwd: sessionCwd, port: 12382, skillsDir, repoSkillsDir: null,
       loginProbeRunner: async () => ({ status: 0, stdout: '{"loggedIn":true}', stderr: '' }),
     })
     const writes = []
@@ -275,7 +279,7 @@ describe('ClaudeTuiSession — first-output timeout is not a retry invitation (#
 
   it('reports delivery uncertain / not retry-safe and does not say "Try sending again"', async () => {
     session = new ClaudeTuiSession({
-      cwd: '/tmp', skillsDir, repoSkillsDir: null,
+      cwd: sessionCwd, skillsDir, repoSkillsDir: null,
       loginProbeRunner: async () => ({ status: 0, stdout: '{"loggedIn":true}', stderr: '' }),
       resultTimeoutMs: 5000, hardTimeoutMs: 5000, streamStallTimeoutMs: 5000, firstOutputTimeoutMs: 300,
     })
