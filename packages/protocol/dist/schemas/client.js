@@ -16,6 +16,7 @@
 import { z } from 'zod';
 import { CODEX_SANDBOX_MODES } from "../codex.js";
 import { AGENT_DETAIL_LIMITS, AGENT_SOURCES } from "../agent-detail.js";
+import { SESSION_NAME_MAX_LENGTH, FOLDER_PATH_MAX_LENGTH } from "../input-limits.js";
 import { isWellFormedThinkingLevel, THINKING_LEVEL_MAX_LENGTH } from "../thinking-levels.js";
 // -- Attachment schema (reusable) --
 const BinaryAttachmentSchema = z.object({
@@ -558,7 +559,7 @@ export const ScheduledTaskInputSchema = z.object({
         .object({
         provider: z.string().max(128).optional(),
         model: z.string().max(256).optional(),
-        cwd: z.string().max(4096).optional(),
+        cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
         permissionMode: z.string().max(64).optional(),
     })
         .optional(),
@@ -774,8 +775,8 @@ export const SandboxSchema = z.object({
         allowedDomains: z.array(z.string().max(256)).max(256).optional(),
     }).passthrough().optional(),
     filesystem: z.object({
-        allowedPaths: z.array(z.string().max(4096)).max(256).optional(),
-        deniedPaths: z.array(z.string().max(4096)).max(256).optional(),
+        allowedPaths: z.array(z.string().max(FOLDER_PATH_MAX_LENGTH)).max(256).optional(),
+        deniedPaths: z.array(z.string().max(FOLDER_PATH_MAX_LENGTH)).max(256).optional(),
     }).passthrough().optional(),
     bash: z.object({
         allowedCommands: z.array(z.string().max(256)).max(256).optional(),
@@ -794,10 +795,10 @@ export const CreateSessionSchema = z.object({
     // client omits it, and an old daemon ignores it.
     requestId: CreateSessionRequestIdSchema.optional(),
     connectionId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/).optional(),
-    name: z.string().max(200).optional(),
+    name: z.string().max(SESSION_NAME_MAX_LENGTH).optional(),
     // Sent by the naming form for a deliberately entered label, never for a copied title.
     nameExplicit: z.boolean().optional(),
-    cwd: z.string().max(4096).optional(),
+    cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     provider: z.string().max(256).optional(),
     model: z.string().max(256).optional(),
     permissionMode: z.enum(['approve', 'acceptEdits', 'auto', 'plan']).optional(),
@@ -839,7 +840,7 @@ export const DestroySessionSchema = z.object({
 export const RenameSessionSchema = z.object({
     type: z.literal('rename_session'),
     sessionId: z.string().max(256),
-    name: z.string().max(200),
+    name: z.string().max(SESSION_NAME_MAX_LENGTH),
 });
 export const RegisterPushTokenSchema = z.object({
     type: z.literal('register_push_token'),
@@ -1010,7 +1011,7 @@ export const UserQuestionResponseSchema = z.object({
 });
 export const ListDirectorySchema = z.object({
     type: z.literal('list_directory'),
-    path: z.string().max(4096).optional(),
+    path: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     // #8303 — optional correlation id, echoed on the `directory_listing` reply so
     // a caller that wants only ITS answer (the New Session browsability probe)
     // can tell it from autocomplete's and the picker's. Same bound as the other
@@ -1021,12 +1022,12 @@ export const ListDirectorySchema = z.object({
 // repo before enabling the worktree switch. Reply: `git_repo_check_result`.
 export const CheckGitRepoSchema = z.object({
     type: z.literal('check_git_repo'),
-    path: z.string().max(4096),
+    path: z.string().max(FOLDER_PATH_MAX_LENGTH),
     requestId: z.string().max(200).optional(),
 });
 export const BrowseFilesSchema = z.object({
     type: z.literal('browse_files'),
-    path: z.string().max(4096).nullable().optional(),
+    path: z.string().max(FOLDER_PATH_MAX_LENGTH).nullable().optional(),
 }).passthrough();
 export const ReadFileSchema = z.object({
     type: z.literal('read_file'),
@@ -1095,7 +1096,7 @@ export const ListFilesSchema = z.object({
 // Gated behind the opt-in `features.ide` flag — handled only when enabled.
 export const ListSymbolsSchema = z.object({
     type: z.literal('list_symbols'),
-    path: z.string().max(4096).optional(),
+    path: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     sessionId: z.string().max(256).optional(),
 }).passthrough();
 // #6475 (epic #6469): resolve a clicked symbol NAME to its declaration for
@@ -1115,7 +1116,7 @@ export const ResolveSymbolSchema = z.object({
 export const SearchContentSchema = z.object({
     type: z.literal('search_content'),
     query: z.string().min(1).max(1024),
-    path: z.string().max(4096).optional(),
+    path: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     sessionId: z.string().max(256).optional(),
 }).passthrough();
 // #6477 (epic #6469): find-all-references (server → `references_result`). Whole-
@@ -1273,7 +1274,7 @@ export const OpenDevPreviewSchema = z.object({
 export const LaunchWebTaskSchema = z.object({
     type: z.literal('launch_web_task'),
     prompt: z.string().min(1).max(10_000),
-    cwd: z.string().max(4096).optional(),
+    cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
 });
 export const ListWebTasksSchema = z.object({
     type: z.literal('list_web_tasks'),
@@ -1289,8 +1290,8 @@ export const ListConversationsSchema = z.object({
 export const ResumeConversationSchema = z.object({
     type: z.literal('resume_conversation'),
     conversationId: z.string().max(256),
-    cwd: z.string().max(4096).optional(),
-    name: z.string().max(200).optional(),
+    cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
+    name: z.string().max(SESSION_NAME_MAX_LENGTH).optional(),
     // #9527: the provider to resume on. Omitted: the server picks one that can
     // read the conversation.
     provider: z.string().max(64).optional(),
@@ -1328,7 +1329,7 @@ export const RequestConversationTranscriptSchema = z.object({
     // anchored regex then enforces the exact conversation-id shape (fail-fast at
     // the protocol layer instead of relying on the handler's runtime guard).
     conversationId: z.string().max(256).regex(CONVERSATION_ID_RE, 'conversationId must be a UUID'),
-    cwd: z.string().max(4096).optional(),
+    cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     // #7828: which provider's store to read. Optional so existing clients are
     // unchanged; needed in effect only when the same id exists under more than
     // one provider, in which case the server refuses rather than picking one.
@@ -1432,12 +1433,12 @@ export const ListReposSchema = z.object({
 });
 export const AddRepoSchema = z.object({
     type: z.literal('add_repo'),
-    path: z.string().min(1).max(4096),
+    path: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
     name: z.string().max(256).optional(),
 });
 export const RemoveRepoSchema = z.object({
     type: z.literal('remove_repo'),
-    path: z.string().min(1).max(4096),
+    path: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
 });
 // #5553: per-repo session presets — two channels configured per repo, both
 // optional: a PREAMBLE auto-folded into `sessionPreamble` at create time
@@ -1455,7 +1456,7 @@ export const RemoveRepoSchema = z.object({
 // Read the resolved preset for a repo path (the per-repo drawer's load).
 export const SessionPresetGetSchema = z.object({
     type: z.literal('session_preset_get'),
-    cwd: z.string().min(1).max(4096),
+    cwd: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
     requestId: z.string().max(128).optional(),
 });
 // Write (or clear) the DAEMON-side override for a repo path. A daemon override
@@ -1464,7 +1465,7 @@ export const SessionPresetGetSchema = z.object({
 // persisting; oversized fields are capped at write time, never at run time.
 export const SessionPresetSetSchema = z.object({
     type: z.literal('session_preset_set'),
-    cwd: z.string().min(1).max(4096),
+    cwd: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
     preset: z
         .object({
         preamble: z.string().max(8192).optional(),
@@ -1479,13 +1480,13 @@ export const SessionPresetSetSchema = z.object({
 // live hash (a stale client value can't pin a different version).
 export const SessionPresetApproveSchema = z.object({
     type: z.literal('session_preset_approve'),
-    cwd: z.string().min(1).max(4096),
+    cwd: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
     requestId: z.string().max(128).optional(),
 });
 // Revoke trust for a repo-local preset so it goes inert (pending) again.
 export const SessionPresetRevokeSchema = z.object({
     type: z.literal('session_preset_revoke'),
-    cwd: z.string().min(1).max(4096),
+    cwd: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
     requestId: z.string().max(128).optional(),
 });
 // -- Token revoke (operator panic button, #6006) --
@@ -1614,7 +1615,7 @@ export const ExtensionMessageSchema = z.object({
 export const CreateEnvironmentSchema = z.object({
     type: z.literal('create_environment'),
     name: z.string().max(200),
-    cwd: z.string().max(4096),
+    cwd: z.string().max(FOLDER_PATH_MAX_LENGTH),
     image: z.string().max(256).optional(),
     memoryLimit: z.string().max(64).optional(),
     cpuLimit: z.string().max(64).optional(),
@@ -2004,7 +2005,7 @@ export const SessionPrThreadsRequestSchema = z.object({
 export const IntegrationActionSchema = z.object({
     type: z.literal('integration_action'),
     action: z.enum(['repo_memory_reindex', 'repo_relay_rerun']),
-    repoPath: z.string().min(1).max(4096),
+    repoPath: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
     // #5502: the GitHub Actions run to re-run (the `databaseId` the
     // observability snapshot surfaced). Optional at the schema layer because
     // the envelope is shared across actions — the server validates it as

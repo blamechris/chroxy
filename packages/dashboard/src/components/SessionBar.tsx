@@ -29,6 +29,7 @@ import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react'
 import type { SessionVisualStatus } from '@chroxy/store-core'
 import { SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core'
 import type { DeclaredStatus } from '@chroxy/protocol'
+import { SESSION_NAME_MAX_LENGTH } from '@chroxy/protocol'
 import { DeclaredStatusDot } from './DeclaredStatusDot'
 import { getProviderInfo } from '../lib/provider-labels'
 import { isImeComposing } from '../utils/ime'
@@ -774,6 +775,7 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 ref={inputRef}
                 className="tab-rename-input"
                 value={renameValue}
+                maxLength={SESSION_NAME_MAX_LENGTH}
                 onChange={e => setRenameValue(e.target.value)}
                 onKeyDown={e => {
                   // #8064 — don't let an IME composition's commit key

@@ -17,6 +17,8 @@ import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
   CODEX_SANDBOX_MODE_META,
+  FOLDER_PATH_MAX_LENGTH,
+  SESSION_NAME_MAX_LENGTH,
   agentConnectionOptionLabel,
   type CodexSandboxMode,
 } from '@chroxy/protocol'
@@ -344,13 +346,6 @@ export function resolveCreateSessionModel(
     : undefined
 }
 
-// The longest path the daemon accepts. It is the `.max(4096)` on the `path` of
-// `list_directory` and `check_git_repo` and on the `cwd` of `session_preset_get`
-// and `create_session` (packages/protocol/src/schemas/client.ts); anything longer
-// is rejected, each rejection raising an error toast. Exporting the limit from
-// the protocol package is #9797; until then the dialog keeps its own copy.
-const MAX_CWD_LENGTH = 4096
-
 // #8972: request ids for check_git_repo are unique across mounts (module-level
 // counter + per-load random prefix), so a delayed reply from an earlier mount
 // can never match a later mount's request.
@@ -471,7 +466,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // #9792: a path past the daemon's limit is refused by every request that would
   // carry it. None is sent: `lookupCwd` is what the lookups below use, and it is
   // empty for such a path. The dialog says so in place and Create stays disabled.
-  const cwdTooLong = trimmedCwd.length > MAX_CWD_LENGTH
+  const cwdTooLong = trimmedCwd.length > FOLDER_PATH_MAX_LENGTH
   const lookupCwd = cwdTooLong ? '' : trimmedCwd
 
   // Autocomplete suggestions from server
@@ -758,7 +753,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
 
   const submit = useCallback(() => {
     // #9792: the daemon refuses a path this long, so do not send one.
-    if (cwdValRef.current.trim().length > MAX_CWD_LENGTH) return
+    if (cwdValRef.current.trim().length > FOLDER_PATH_MAX_LENGTH) return
     const trimmed = nameValRef.current.trim()
     if (!trimmed && !projectNaming) {
       flushSync(() => setNameError('Session name is required'))
@@ -986,6 +981,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
         placeholder={projectNaming ? 'Leave blank to name it after the project (e.g. chroxy 7)' : 'Session name'}
         aria-label="Session name"
         value={name}
+        maxLength={SESSION_NAME_MAX_LENGTH}
         onChange={e => {
           const val = e.target.value
           setName(val)
@@ -1146,7 +1142,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           stored path is still too long and Create is still refused, so the reason stays. */}
       {cwdTooLong && (
         <span id="cwd-too-long" className="form-error" role="alert">
-          That path is too long: the daemon accepts at most {MAX_CWD_LENGTH} characters.
+          That path is too long: the daemon accepts at most {FOLDER_PATH_MAX_LENGTH} characters.
         </span>
       )}
       <div className="provider-section">

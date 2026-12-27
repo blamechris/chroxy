@@ -17,6 +17,7 @@
  */
 
 import { z } from 'zod'
+import { SESSION_NAME_MAX_LENGTH } from '../../input-limits.ts'
 
 const Sha = z.string().regex(/^[0-9a-f]{40}$/)
 
@@ -63,7 +64,7 @@ export const ServerDaemonUpdateConfirmRequiredSchema = z.object({
     .array(
       z.object({
         sessionId: z.string().max(128),
-        name: z.string().max(200).nullable(),
+        name: z.string().max(SESSION_NAME_MAX_LENGTH).nullable(),
         busyReason: z.string().max(200).nullable(),
       }),
     )

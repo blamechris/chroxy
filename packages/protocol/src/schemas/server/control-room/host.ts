@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod'
+import { FOLDER_PATH_MAX_LENGTH } from '../../../input-limits.ts'
 
 // ───────────────────────────────────────────────────────────────────────────
 // Host/Repo Status Control Room (#5170 epic, #5171 protocol contract)
@@ -276,7 +277,7 @@ export const ExternalSessionEntrySchema = z.object({
   /** Display name: project → cwd basename → short session id. */
   name: z.string().max(256),
   project: z.string().max(256).nullable(),
-  cwd: z.string().max(4096).nullable(),
+  cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).nullable(),
   /**
    * 'waiting' = blocked on a permission prompt (a `notification` hook event);
    * cleared by tool use, prompt submit, stop or an idle prompt.

@@ -16,6 +16,7 @@
  *     UNSUPPORTED_ACTION).
  */
 import { z } from 'zod';
+import { SESSION_NAME_MAX_LENGTH } from "../../input-limits.js";
 const Sha = z.string().regex(/^[0-9a-f]{40}$/);
 /** `applying`: the script has passed its gates and is building / restarting; no button can take effect. */
 export const DAEMON_UPDATE_PENDING_REASON_VALUES = ['busy', 'unknown', 'postponed', 'applying'];
@@ -55,7 +56,7 @@ export const ServerDaemonUpdateConfirmRequiredSchema = z.object({
     sessions: z
         .array(z.object({
         sessionId: z.string().max(128),
-        name: z.string().max(200).nullable(),
+        name: z.string().max(SESSION_NAME_MAX_LENGTH).nullable(),
         busyReason: z.string().max(200).nullable(),
     }))
         .max(50),
