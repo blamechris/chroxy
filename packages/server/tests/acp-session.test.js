@@ -1564,6 +1564,40 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
     })
   })
 
+  it('#9805: after Stop, an exit with nothing queued tells the person once, with the exit code', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const stopped = []
+      s.on('stopped', () => stopped.push(1))
+      const holding = new Promise((resolve) => s.once('stream_start', resolve))
+      const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
+      await within(holding, 10000, 'the agent to hold the turn')
+      // Stop armed, agent has not answered the cancel yet (see the queued variant above).
+      s.markIntentionalStop()
+      s._onChildExit(7, null, '')
+      await settle()
+      assert.equal(stopped.length, 1, 'the turn ended as stopped')
+      const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+      assert.equal(errs.length, 1, `exactly one notice: ${errs.join(' | ')}`)
+      assert.ok(/^ACP agent ".*" exited unexpectedly \(code=7\)/.test(errs[0]), errs[0])
+      assert.equal(ev.filter(([e]) => e === 'message_dequeued').length, 0)
+      assert.ok(turn instanceof Promise)
+    })
+  })
+
+  it('#9805: a Stop the agent answers normally shows no error', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const holding = new Promise((resolve) => s.once('stream_start', resolve))
+      const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
+      await within(holding, 10000, 'the agent to hold the turn')
+      await s.interrupt()
+      await within(turn, 10000, 'the turn to end')
+      await settle()
+      assert.equal(ev.filter(([e]) => e === 'error').length, 0)
+    })
+  })
+
   it('with nothing queued the death adds no queued-sends notice (agent dies mid-turn)', async () => {
     await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
       const ev = watch(s)

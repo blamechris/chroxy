@@ -943,9 +943,23 @@ export function createAcpSessionClass(rawEntry) {
       // `turnReported` is decided from what was emitted: after Stop the turn ends as
       // `stopped`, which carries no reason, so the notice must carry it.
       let turnReported = false
-      if (this._activeTurn) turnReported = this._failTurn(message)
+      if (this._activeTurn) {
+        turnReported = this._failTurn(message)
+        // #9805: Stop, then the agent exits before answering the cancel. The turn
+        // ended as `stopped` (no text) and, with nothing queued, no notice follows,
+        // so nothing on screen would say why the session is dead. Say it once here.
+        // With sends queued, the queued-sends notice below carries the reason.
+        if (!turnReported && this._outgoingQueue.length === 0) this.emit('error', { message, recoverable })
+      }
       // The turn already failed on the closed connection and sends are still queued:
       // the queued-sends notice below carries this reason, so it is not said twice.
+      //
+      // #9805 decision: when the connection closes FIRST with nothing queued, the
+      // person still sees two rows (the turn's "ACP agent error: ..." now, this
+      // reason after the grace window). Kept deliberately: the first row is the
+      // only feedback the turn ended, and holding it for up to the grace window
+      // (or retracting it) would leave the turn hanging with no signal. The reason
+      // itself appears once.
       else if (this._outgoingQueue.length === 0) this.emit('error', { message, recoverable })
       // When the turn's failure went out as an error it already carries the full
       // reason (label, code or signal, stderr tail); the notice then says only why the
