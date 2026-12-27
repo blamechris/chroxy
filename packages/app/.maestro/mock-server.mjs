@@ -31,6 +31,7 @@ let showBashPartialCounter = 0
 // invocations on the same session need unique toolUseIds so the
 // app's user_question handler doesn't collide on a fixed id.
 let showAskUserQuestionCounter = 0
+let showPermissionRequestCounter = 0
 // #6757: per-trigger counters for the WebSearch/WebFetch structured-render
 // fixtures. Same rationale as `show-todos` — repeated invocations need
 // unique toolUseIds so React keys + tool_result patching stay independent.
@@ -157,6 +158,91 @@ let twoSession = null
 // Every user message the scenario received, with the session it was delivered
 // to. Reset when the scenario is armed; read by the flow over the control route.
 let twoSessionDeliveries = []
+
+// #10065: list_providers. The default answer is a ready set. The
+// "providers-blocked" scenario (New Session's disabled Create and blocked
+// connection notes, providers-blocked-create.yaml) is armed and reset through
+// loopback-only POST /maestro/providers-blocked/{arm,reset}. An arm that no
+// flow resets (the runner was killed before its onFlowComplete hook) expires
+// after PROVIDERS_BLOCKED_ARM_MS, so it never leaks into the next flow.
+// MAESTRO_MOCK_PROVIDERS_BLOCKED_ARM_MS shortens it for the node tests only.
+const PROVIDERS_BLOCKED_ARM_MS = (() => {
+  const raw = process.env.MAESTRO_MOCK_PROVIDERS_BLOCKED_ARM_MS
+  if (raw === undefined || raw === '') return 300_000
+  const ms = Number(raw)
+  if (!Number.isInteger(ms) || ms <= 0) throw new Error('MAESTRO_MOCK_PROVIDERS_BLOCKED_ARM_MS must be a positive integer')
+  return ms
+})()
+let providersBlockedArmedAt = 0 // 0 = not armed
+
+// One AgentConnection descriptor, the shape of the server's provider_list
+// connections (packages/protocol/src/agent-connection.ts).
+function mockConnection({ id, label, provider, requested, route, state, message = null }) {
+  return {
+    version: 1,
+    id,
+    label,
+    provider,
+    runtime: { id: provider, version: null },
+    accountRef: null,
+    authentication: { requested, observed: 'none' },
+    entitlement: { route, status: 'available' },
+    model: { requested: null, resolved: null },
+    execution: { host: 'daemon', inference: 'remote' },
+    readiness: { state, reasonCode: null, message, recoveryAction: null },
+    provenance: { source: 'configured', observedAt: '2026-12-27T00:00:00.000Z', expiresAt: null },
+  }
+}
+
+function providersBlockedActive() {
+  if (!providersBlockedArmedAt) return false
+  if (Date.now() - providersBlockedArmedAt > PROVIDERS_BLOCKED_ARM_MS) {
+    console.log('[mock] providers-blocked arm expired unused — default providers')
+    providersBlockedArmedAt = 0
+    return false
+  }
+  return true
+}
+
+// A complete ProviderAuthSchema descriptor, as the real listProviders() emits:
+// every field is required whenever `auth` is present.
+function mockAuth(ready, { source = 'oauth', envVar = null, envVars = [], hint = '', detail = '' } = {}) {
+  return { ready, source, envVar, envVars, hint, detail }
+}
+
+// The provider_list frame list_providers is answered with.
+function providerListFrame() {
+  if (!providersBlockedActive()) {
+    return {
+      type: 'provider_list',
+      providers: [
+        { name: 'claude-sdk', capabilities: {}, auth: mockAuth(true, { detail: 'Subscription' }) },
+        { name: 'codex', capabilities: {}, auth: mockAuth(true, { detail: 'Logged in' }) },
+      ],
+      defaultProvider: null,
+    }
+  }
+  const byok = (id, label, requested, route, state, message) =>
+    mockConnection({ id, label, provider: 'claude-byok', requested, route, state, message })
+  return {
+    type: 'provider_list',
+    providers: [
+      { name: 'claude-sdk', capabilities: {}, auth: mockAuth(true, { detail: 'Subscription' }) },
+      { name: 'codex', capabilities: {}, auth: mockAuth(false, { source: 'none', hint: 'Run codex login on the host.', detail: 'not logged in' }) },
+      {
+        name: 'claude-byok',
+        capabilities: {},
+        auth: mockAuth(true, { source: 'env', envVar: 'ANTHROPIC_API_KEY', envVars: ['ANTHROPIC_API_KEY'], detail: 'ANTHROPIC_API_KEY' }),
+        connections: [
+          byok('blk-a', 'Work account', 'api', 'api', 'blocked', 'ANTHROPIC_API_KEY is not set on the host.'),
+          byok('blk-b', 'Backup API key', 'api', 'api', 'blocked', 'Key was revoked.'),
+          byok('ok-c', 'Personal login', 'native', 'subscription', 'ready'),
+        ],
+      },
+    ],
+    defaultProvider: null,
+  }
+}
 
 // #5469: per-connection counter for `show-stream-stall` hits.
 // On the SECOND trigger (within the same connection) the mock emits the
@@ -312,6 +398,26 @@ const httpServer = createServer((req, res) => {
     twoSessionSendUpdate(twoSession)
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ ok: true }))
+    return
+  }
+  // #10065: arm / reset the providers-blocked scenario, loopback only like the
+  // routes above.
+  if (req.url === '/maestro/providers-blocked/arm' || req.url === '/maestro/providers-blocked/reset') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { Allow: 'POST' })
+      res.end()
+      return
+    }
+    if (!isMaestroControlPeer(req.socket.remoteAddress)) {
+      res.writeHead(403)
+      res.end()
+      return
+    }
+    const arm = req.url.endsWith('/arm')
+    providersBlockedArmedAt = arm ? Date.now() : 0
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+    console.log(`[mock] providers-blocked scenario ${arm ? 'armed' : 'reset'} by Maestro`)
     return
   }
   if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
@@ -603,6 +709,10 @@ wss.on('connection', (ws) => {
       case 'mode':
         // Acknowledge mode switch
         console.log(`[mock] Client mode: ${msg.mode}`)
+        break
+
+      case 'list_providers':
+        secureSend(ws, providerListFrame())
         break
 
       case 'list_slash_commands':
@@ -1236,6 +1346,27 @@ wss.on('connection', (ws) => {
           })
           secureSend(ws, { type: 'result', cost: 0.001, duration: 100, usage: {}, sessionId: 'mock-sess-1' })
           secureSend(ws, { type: 'agent_idle', sessionId: 'mock-sess-1' })
+          break
+        }
+
+        // #10065: trigger phrase 'show-permission-request' raises a real
+        // tool-permission prompt (`permission_request`), not an AskUserQuestion
+        // card. Wire shape: ServerPermissionRequestSchema in
+        // packages/protocol/src/schemas/server/stream.ts; the app answers with
+        // `permission_response { requestId, decision }`, logged below. A counter
+        // keeps repeated triggers on distinct requestIds.
+        if (text.trim() === 'show-permission-request') {
+          showPermissionRequestCounter += 1
+          secureSend(ws, {
+            type: 'permission_request',
+            sessionId: 'mock-sess-1',
+            requestId: `perm-mock-${showPermissionRequestCounter}`,
+            tool: 'Bash',
+            description: 'Run the staging deploy check',
+            input: { command: 'npm run deploy:check' },
+            remainingMs: 300_000,
+            floored: false,
+          })
           break
         }
 
