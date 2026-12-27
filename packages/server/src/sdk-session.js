@@ -512,6 +512,17 @@ export class SdkSession extends BaseSession {
   }
 
   /**
+   * #10069: a newer turn has claimed the session (set busy) since turn `turnSeq`
+   * started, even if it is still verifying its folder and has no token of its own yet.
+   * `_claimOwner` is the claim holding the session; a claim that never became a
+   * turn (refused, stopped, destroyed) hands it back, so the older turn is then
+   * not superseded and does its own cleanup.
+   */
+  _isTurnSuperseded(turnSeq) {
+    return this._turnSeq !== turnSeq || this._claimOwner !== turnSeq
+  }
+
+  /**
    * #9808: ask for ONE daemon-authored turn telling the model what the turn's end
    * stopped. Called once the turn has fully ended; every bound is checked here and
    * again by `stillWanted` when a queued follow-up is about to be dispatched.
@@ -1281,6 +1292,26 @@ export class SdkSession extends BaseSession {
     let transformedPrompt = transformedForSend
 
     this._isBusy = true
+    // #10069: claim the session in the same step as busy. `_claimSeq` moves before
+    // the folder verification below, `_turnSeq` only once the turn is admitted, so
+    // an older turn whose loop ends inside that window already reads as superseded
+    // (`_isTurnSuperseded`): it neither flushes a queued follow-up beside this turn
+    // nor clears this turn's Stop flag. A turn refused or stopped during the window
+    // releases busy, hands the claim back (`releaseClaim`) and flushes the queue
+    // itself (below), so nothing the older turn skipped is stranded. `_turnSeq` stays where it was, so a live-turn
+    // check made by this turn's own admission (`stillWanted`) is not disturbed.
+    const claimSeq = (this._claimSeq = (this._claimSeq || 0) + 1)
+    this._claimOwner = claimSeq
+    // A claim that ends before its turn starts hands the session back: to the turn
+    // that held it (so a still-running older loop does its own cleanup, including
+    // clearing its Stop flag), and, when no loop is left at all, clears a Stop flag
+    // nothing would otherwise clear before it leaked into the next turn's error path.
+    // Only while this claim still holds it: a later claim keeps its ownership.
+    const releaseClaim = () => {
+      if (this._claimOwner !== claimSeq) return
+      this._claimOwner = this._turnSeq
+      if (this._liveTurnIds.size === 0) this._clearIntentionalStop()
+    }
     // The project-settings decision for this turn, taken before any query state is
     // set up. A folder with no trust record is decided at once; a trusted one is
     // verified by a fresh scan in a worker thread (busy is already set, so a
@@ -1296,6 +1327,7 @@ export class SdkSession extends BaseSession {
       if (stopped && !this._destroying) {
         // Stopped before the query started: the turn does not run.
         this._isBusy = false
+        releaseClaim()
         this._permissions.clearUserStopInFlight()
         this.emit('stopped', { stopRequested: true }) // #9241
         // A send that arrived during the verification was queued: deliver it now, as the
@@ -1306,12 +1338,14 @@ export class SdkSession extends BaseSession {
     }
     if (this._destroying) {
       this._isBusy = false
+      releaseClaim()
       return
     }
     // #9242: the verification above is an await; re-ask admission before any turn state
     // or the query exists. Refused: no dispatch; follow-ups that queued meanwhile go on.
     if (!this._admitPreparedSend(sendOptions)) {
       this._isBusy = false
+      releaseClaim()
       this._permissions.clearUserStopInFlight()
       reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
       if (this._outgoingQueue.length) this.dequeueNextOutgoing()
@@ -1319,6 +1353,12 @@ export class SdkSession extends BaseSession {
     }
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
+    // #10069: ...and with no Stop flag armed. Only `interrupt()` arms it, against the
+    // query running then, and a Stop during this turn's folder check clears the pending
+    // decision instead: so a flag armed now belongs to an older turn, which this
+    // admission supersedes and which no longer reads it. Left armed, it would turn this
+    // turn's own provider error into `stopped`.
+    this._clearIntentionalStop()
     this._stopCancelledToolUseIds.clear() // #8363
     this._stopResolvedToolUseIds.clear() // #8430
     this._deniedToolMessages.clear() // #8936
@@ -1328,7 +1368,10 @@ export class SdkSession extends BaseSession {
     // #8300: a per-session monotonic turn token. `supersededByNewerTurn`
     // compares against it: unlike a handle comparison it never reverts once
     // a follow-up turn has started and ended.
-    this._turnSeq = (this._turnSeq || 0) + 1
+    this._turnSeq = claimSeq
+    // #10069: the admitted turn holds the session, unless a later claim already does
+    // (claims only grow): that claim hands it back to this turn if it ends unadmitted.
+    if (!(this._claimOwner > claimSeq)) this._claimOwner = claimSeq
     const turnSeq = this._turnSeq
     // The session's resume locator belongs to the newest query. Keep this
     // query's own identity even if it initializes or finishes after a timeout.
@@ -1361,7 +1404,7 @@ export class SdkSession extends BaseSession {
     const noteStoppedBackground = (item) => {
       if (stalled()) return // #10059: a stall-ended turn stops its work quietly
       stoppedBackground.push(item)
-      if (this._turnSeq === turnSeq && !this._destroying) {
+      if (!this._isTurnSuperseded(turnSeq) && !this._destroying) {
         this._backgroundStoppedWithTurn = { at: Date.now(), count: stoppedBackground.length }
       }
     }
@@ -1724,7 +1767,7 @@ export class SdkSession extends BaseSession {
     // stream stall cleared busy). This turn then only reports and ends its
     // own process; it must not clear busy state or flush the queue, which
     // belong to the newer turn.
-    const supersededByNewerTurn = () => this._turnSeq !== turnSeq
+    const supersededByNewerTurn = () => this._isTurnSuperseded(turnSeq)
 
     this._liveTurnIds.add(messageId)
     try {
