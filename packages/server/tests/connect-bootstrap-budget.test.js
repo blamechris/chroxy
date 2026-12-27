@@ -377,9 +377,9 @@ describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit
     // written at the active replay's next chunk boundary, and ends before that
     // replay resumes.
     assert.ok(firstWrittenMs <= 1000, `first entry of the opened session written ${firstWrittenMs} ms after the switch`)
-    // Delivery also waits for what was already in the buffer: at most about
-    // REPLAY_PACE_TARGET_MS of link time plus one entry (replay-pacing.js). It was
-    // the fixed 256-512 KB window, about 2.5 s at 1 Mbit/s, before the pacing.
+    // Delivery also waits for what was already in the buffer: at most the paced
+    // 64 KB ceiling plus one entry (replay-pacing.js), about 0.5 s at 1 Mbit/s. It
+    // was the fixed 256-512 KB window, about 2.5 s at 1 Mbit/s, before the pacing.
     assert.ok(firstDeliveredMs <= 1000, `first entry of the opened session delivered ${firstDeliveredMs} ms after the switch`)
     assert.ok(switchEnd.at < activeEnd.at, 'the opened session ends before the session it left resumes')
     const entrySessions = h.ws.frames.filter((f) => typeof f.msg.historySeq === 'number').map((f) => f.msg.sessionId)
