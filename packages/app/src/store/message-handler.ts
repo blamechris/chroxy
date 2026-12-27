@@ -349,6 +349,17 @@ interface MessageHandlerContext extends EncryptionContext {
   postPermissionSplits: Set<string>;
   deltaIdRemaps: Map<string, string>;
 
+  // #10054 — sessions with turn activity since their last live `result`
+  // (any stream, tool, message, prompt or busy frame, or a busy session_list
+  // entry). The
+  // next live `result` consumes the mark and raises "Task completed" for a
+  // background session. Not `isIdle`: the server broadcasts
+  // session_activity(isBusy: false) just before `result`, and
+  // `streamingMessageId` is already cleared by stream_end. Not just a response
+  // stream_start: most providers open one only when reply text arrives, so a
+  // tool-only turn, a non-streamed reply, or a turn joined mid-way has none.
+  liveTurnSessions: Set<string>;
+
   // Terminal write batching
   pendingTerminalWrites: string;
   terminalWriteTimer: ReturnType<typeof setTimeout> | null;
@@ -405,6 +416,7 @@ function createDefaultContext(): MessageHandlerContext {
     ...INITIAL_ENCRYPTION_CONTEXT,
     postPermissionSplits: new Set<string>(),
     deltaIdRemaps: new Map<string, string>(),
+    liveTurnSessions: new Set<string>(),
     pendingTerminalWrites: '',
     terminalWriteTimer: null,
     // #6035: the shared heartbeat + handshake controller, injected with the
@@ -2381,6 +2393,38 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     }
   }
 
+  // #10054 — mark turn activity for the background completion notice, before
+  // the shared table can consume agent_busy / session_activity. Deliberately
+  // NOT gated on replay state: live frames interleave with a replay of their
+  // own session, and a mark is only ever consumed by a LIVE result, which always
+  // ends a real turn. A stale mark (from replayed frames, or a turn that ended
+  // while disconnected) therefore pays out only on a genuine completion.
+  // Closing frames (stream_end, tool_result) show something finished, not that
+  // a turn is running, so they don't mark: SDK stall recovery can emit its
+  // synthetic result and then, from the racing provider, stream_end and a
+  // second result for the same turn, which must not notify twice.
+  // Frames stamped as history (historySeq, or replayed) don't mark either: a
+  // replay chunk landing between those two results would otherwise re-arm it.
+  // Live frames never carry historySeq, so a live turn inside a replay still marks.
+  if (msg.type !== 'result' && msg.type !== 'stream_end' && msg.type !== 'tool_result' &&
+    typeof msg.historySeq !== 'number' && msg.replayed !== true && (
+    isActivityEvent(msg.type) ||
+    msg.type === 'agent_busy' ||
+    (msg.type === 'session_activity' && msg.isBusy === true)
+  )) {
+    const targetId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
+    if (targetId) _ctx.liveTurnSessions.add(targetId);
+  }
+  // A phone that connects mid-turn may see no live frame before the result
+  // (the turn's output so far arrives as replay); the snapshot says it's busy.
+  if (msg.type === 'session_list' && Array.isArray(msg.sessions)) {
+    for (const entry of msg.sessions as Array<Record<string, unknown>>) {
+      if (entry && entry.isBusy === true && typeof entry.sessionId === 'string') {
+        _ctx.liveTurnSessions.add(entry.sessionId);
+      }
+    }
+  }
+
   // #5556 — shared dispatch table first. A hit handles the message and returns;
   // a miss falls through to the switch below, keeping migration incremental.
   if (msg.type === 'auth_bootstrap') {
@@ -3781,8 +3825,25 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // so a stale "Queued" bubble (from a dropped/late message_dequeued) self-heals
       // on this turn boundary. Null when the server sent no queueLength (older).
       const queueReconcile = handleResultQueueReconcile(msg, get().activeSessionId);
-      // Notify if a background session just finished (was streaming)
-      if (targetId && get().sessionStates[targetId]?.streamingMessageId) {
+      // #10054 — notify when a background session just finished a turn with
+      // live activity. The wire ends a turn with stream_end ->
+      // session_activity(isBusy: false) -> result -> agent_idle, so neither
+      // `streamingMessageId` nor `isIdle` still says "in a turn" here; the
+      // live-turn mark does. Only a LIVE result consumes it, so a historical
+      // result replayed mid-turn (session switch, reconnect) leaves the current
+      // turn's mark for its own result. History is told by the result itself,
+      // not the replay window: a live result can interleave with a replay of
+      // its own session. `replayed: true` marks history (#8965); `historySeq`
+      // appears only on replayed entries, which covers a daemon from before
+      // that flag. A turn stopped before any reply completed nothing (#9241,
+      // as the haptic above).
+      const liveResult = !!targetId && msg.replayed !== true && typeof msg.historySeq !== 'number';
+      const sawLiveTurn = liveResult && _ctx.liveTurnSessions.delete(targetId);
+      if (
+        targetId &&
+        sawLiveTurn &&
+        msg.turnOutcome !== 'stopped_before_output'
+      ) {
         pushSessionNotification(targetId, 'completed', 'Task completed');
       }
       {
