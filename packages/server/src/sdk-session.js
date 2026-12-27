@@ -894,6 +894,8 @@ export class SdkSession extends BaseSession {
     // lifetime; the binding stays valid until destroy() drops the instance.
     this._log = null
     this._query = null
+    // #10059: messageIds of turns a stream stall ended with a synthetic result.
+    this._stallEndedTurnIds = new Set()
     // #8321: the turn whose query() generator is still being consumed, from the
     // moment the query is created until its loop's `finally`. Busy state ends at
     // the prompt's `result`, which is BEFORE the generator does (the CLI exits
@@ -1952,7 +1954,12 @@ export class SdkSession extends BaseSession {
         reportTurnShells(shellOnlyResults)
         reapTurnShells()
 
-        if (streamState.hasStreamStarted) {
+        // #10059: a stream stall already ended this turn (synthetic result +
+        // stream_end) and aborted the query only best-effort, so the provider's
+        // own result can still arrive. The turn does not end a second time.
+        const endedByStall = this._stallEndedTurnIds.delete(messageId)
+
+        if (streamState.hasStreamStarted && !endedByStall) {
           const outcome = outcomeFromSdkResult(msg)
           this.emit('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
         }
@@ -2005,17 +2012,38 @@ export class SdkSession extends BaseSession {
         // their previous snapshot (or the honest dash state).
         // The snapshot asks the session's current query, which a superseding
         // turn would own; a superseded turn reports without one.
-        const contextUsageSnapshot = (heldPath || superseded) ? null : await this._getContextUsageSnapshot()
+        const contextUsageSnapshot = (heldPath || superseded || endedByStall) ? null : await this._getContextUsageSnapshot()
 
         // #8153: emit plan_ready before result — mirrors CliSession's
         // "the turn that calls ExitPlanMode ends with a normal result
         // event" ordering. `_planAllowedPrompts` is only non-null once
         // ExitPlanMode's tool_use block has been parsed (see
         // _handleToolUseBlock's 'exit_plan' branch above).
-        if (!supersededByNewerTurn() && this._inPlanMode && this._planAllowedPrompts !== null) {
+        if (!endedByStall && !supersededByNewerTurn() && this._inPlanMode && this._planAllowedPrompts !== null) {
           this.emit('plan_ready', { allowedPrompts: this._planAllowedPrompts })
           this._inPlanMode = false
           this._planAllowedPrompts = null
+        }
+
+        if (endedByStall) {
+          // The provider billed this turn, so its cost and usage are still
+          // reported, on an event that is not a turn end. The synthetic stall
+          // result carried `cost: null`, so nothing was counted for the turn
+          // yet; dropping this would lose real spend, and re-emitting `result`
+          // would end the turn twice (stream_end, agent_idle, the session_list
+          // turn-end refresh, an orchestration TurnDriver's first terminal
+          // event). The session manager folds `late_turn_cost` into the same
+          // cost and usage accumulators a `result` feeds.
+          emitTurnEvent('late_turn_cost', {
+            sessionId: resultSessionId,
+            cost: msg.total_cost_usd,
+            usage: msg.usage,
+            modelUsage: normalizeSdkModelUsage(msg.modelUsage),
+          })
+          streamState.hasStreamStarted = false
+          if (input) input.end()
+          if (stopWork.length) closeTurnQuery()
+          return
         }
 
         // #4628: sweep any orphan tool_starts before emitting result
@@ -4084,6 +4112,13 @@ export class SdkSession extends BaseSession {
     // terminal event, this result, and drops the `error` below at its epoch guard;
     // without the mark a stalled turn reads as a completed one and the caller never
     // sees TURN_ERROR. The result itself stays: it is what clears activeTools.
+    // #10059: remember the turn the synthetic result ended, so a provider
+    // result that beats the best-effort abort above does not end it twice.
+    // Keyed by messageId, which is unique per turn, so a later turn's real
+    // result is never taken for it. A hard timeout emits no result, so it does
+    // not register: its late result is the turn's only result and still ends it.
+    this._stallEndedTurnIds.add(messageId)
+    if (this._stallEndedTurnIds.size > 16) this._stallEndedTurnIds.delete(this._stallEndedTurnIds.values().next().value)
     this.emit('result', { cost: null, duration: this._streamStallTimeoutMs, usage: null, sessionId, interrupted: true, failureMessage: message, declarationTurnId: messageId })
     this.emit('error', {
       code: 'stream_stall',

@@ -7681,6 +7681,19 @@ export class SessionManager extends EventEmitter {
       // #8857: both edges of a turn (start and end) check the worktree is still there.
       this._checkWorktreeStillExists(sessionId, session)
     })
+    // #10059: a stream stall ended the turn with a cost-less synthetic result,
+    // then the provider's own result arrived. The turn does not end again, but
+    // the provider billed it: fold its cost and usage in exactly as a `result`
+    // would, with no turn-end handling, history entry or client frame.
+    session.on('late_turn_cost', (emitted) => {
+      const owner = this._sessions.get(sessionId)
+      if (owner?.session !== session || !emitted) return
+      const superseded = typeof emitted.declarationTurnId === 'string' && !ownsDeclarationEvent(owner, emitted)
+      const data = superseded ? { ...emitted, cost: 0 } : this._normalizeTurnCost(sessionId, 'result', emitted)
+      const priced = Number.isFinite(data?.cost)
+      this._postTurnSpend(sessionId, session, owner, data, { superseded, priced })
+      if (priced) this._flushPersistOrWarn(sessionId, null, { durable: true })
+    })
     // A user Stop is a terminal outcome too (cli/tui emit it instead of a result).
     session.on('stopped', (data) => {
       // #7804: a turn the provider ended with Stop still spent its tokens. The
@@ -7796,17 +7809,7 @@ export class SessionManager extends EventEmitter {
         // events (#4088 review).
         const priced = (event === 'result' || event === 'error') && Number.isFinite(data?.cost)
         if (owner?.session === session && (event === 'result' || event === 'error')) {
-          if (priced && !superseded) this._trackCost(sessionId, data.cost, session.currentModel || owner.model || null)
-          if (priced || Number.isFinite(data?.usage?.input_tokens)) {
-            const conversation = data.sessionId || owner.lastReportedCostSessionId
-            const first = owner.billingByConversation?.[conversation]
-            const billingClass = this._usageBillingClass(sessionId, owner, session.observedApiKeySource ?? first?.source)
-            // Live classification can change while the SDK decorates a
-            // result. Check the actual posting class before using the meter.
-            if (first && !superseded && priced) this._noteConversationBilling(owner, conversation, null, billingClass)
-            const skipMonthly = superseded || first?.monthlyAmbiguous === true
-            this._trackUsage(sessionId, data, { billingClass, skipMonthly })
-          }
+          this._postTurnSpend(sessionId, session, owner, data, { superseded, priced })
         }
         this._recordHistory(sessionId, event, data)
         // #8259: the turn's terminal outcome has been emitted. Clear the persisted
@@ -8035,6 +8038,26 @@ export class SessionManager extends EventEmitter {
   // ---------------------------------------------------------------------------
   // Cost budget tracking
   // ---------------------------------------------------------------------------
+
+  /**
+   * Fold one turn's cost and usage into the session's accumulators (the dollar
+   * tracker and its budget gates, the token meter, the conversation billing
+   * record). Shared by a turn's `result`/`error` and by `late_turn_cost`.
+   * @param {{ superseded: boolean, priced: boolean }} flags
+   */
+  _postTurnSpend(sessionId, session, owner, data, { superseded, priced }) {
+    if (priced && !superseded) this._trackCost(sessionId, data.cost, session.currentModel || owner.model || null)
+    if (priced || Number.isFinite(data?.usage?.input_tokens)) {
+      const conversation = data.sessionId || owner.lastReportedCostSessionId
+      const first = owner.billingByConversation?.[conversation]
+      const billingClass = this._usageBillingClass(sessionId, owner, session.observedApiKeySource ?? first?.source)
+      // Live classification can change while the SDK decorates a
+      // result. Check the actual posting class before using the meter.
+      if (first && !superseded && priced) this._noteConversationBilling(owner, conversation, null, billingClass)
+      const skipMonthly = superseded || first?.monthlyAmbiguous === true
+      this._trackUsage(sessionId, data, { billingClass, skipMonthly })
+    }
+  }
 
   /** Convert Claude's running conversation cost into this turn's contribution. */
   _normalizeTurnCost(sessionId, event, data) {
