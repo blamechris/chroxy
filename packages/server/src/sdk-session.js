@@ -900,6 +900,12 @@ export class SdkSession extends BaseSession {
     // a marker (no size cap: evicting one would let a live query end its turn
     // a second time).
     this._stallEndedTurns = new Set()
+    // #10059: messageIds whose query loop is still running (from just before its
+    // `try` to the last statement of its `finally`). A stall registers a marker
+    // only for one of these: a stall timer that outlives its turn's loop (the
+    // iterator ended without a result, busy still set) still ends the turn, but
+    // a marker then would have no `finally` left to remove it.
+    this._liveTurnIds = new Set()
     // #8321: the turn whose query() generator is still being consumed, from the
     // moment the query is created until its loop's `finally`. Busy state ends at
     // the prompt's `result`, which is BEFORE the generator does (the CLI exits
@@ -1720,6 +1726,7 @@ export class SdkSession extends BaseSession {
     // belong to the newer turn.
     const supersededByNewerTurn = () => this._turnSeq !== turnSeq
 
+    this._liveTurnIds.add(messageId)
     try {
       // #7986 / #8030: point the SDK at the installed `claude` binary on every
       // turn. The desktop bundle does not ship the SDK's own platform binary,
@@ -2907,6 +2914,7 @@ export class SdkSession extends BaseSession {
       }
       } finally {
         this._stallEndedTurns.delete(messageId)
+        this._liveTurnIds.delete(messageId)
       }
     }
   }
@@ -4183,7 +4191,7 @@ export class SdkSession extends BaseSession {
     // result is never taken for it. From here the turn's loop drops everything
     // its query still sends except the provider result. A hard timeout emits no result, so it does
     // not register: its late result is the turn's only result and still ends it.
-    this._stallEndedTurns.add(messageId)
+    if (this._liveTurnIds.has(messageId)) this._stallEndedTurns.add(messageId)
     // The turn's own "background work was stopped with it" mark is not for a turn
     // the client saw end as a stall (it is reset at every turn start).
     this._backgroundStoppedWithTurn = null

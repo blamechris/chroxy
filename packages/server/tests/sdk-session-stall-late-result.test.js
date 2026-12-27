@@ -446,6 +446,21 @@ describe('a late provider result after a stalled turn (#10059)', () => {
     void h
   })
 
+  it('a stall timer that fires after the query already ended still recovers busy state but leaves no marker', async () => {
+    session.destroy()
+    session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile(), streamStallTimeoutMs: 60 })
+    session._fetchSupportedModels = () => {}
+    // The iterator ends after partial output without yielding a result: the turn's
+    // `finally` runs while busy is still set and the stall timer is still armed.
+    harness(session, [{ script: [textStart, textDelta] }])
+    const events = capture(session)
+    await session.sendMessage('A')
+    assert.equal(session._stallEndedTurns.size, 0)
+    await until(() => !session._isBusy)
+    assert.equal(count(events, 'result'), 1, 'the stall still ends the turn with its synthetic result')
+    assert.equal(session._stallEndedTurns.size, 0, 'no marker for a query whose loop has already ended')
+  })
+
   it('no emission in the turn closure bypasses the live stall guard', () => {
     const src = readFileSync(new URL('../src/sdk-session.js', import.meta.url), 'utf8')
     const from = src.indexOf('const emitGuarded =')
