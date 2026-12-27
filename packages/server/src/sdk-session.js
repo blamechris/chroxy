@@ -894,6 +894,18 @@ export class SdkSession extends BaseSession {
     // lifetime; the binding stays valid until destroy() drops the instance.
     this._log = null
     this._query = null
+    // #10059: messageIds of turns a stream stall ended with a synthetic result,
+    // for as long as that turn's query loop lives. `sendMessage` removes a turn's
+    // entry in the `finally` of its loop, so nothing but the query ending drops
+    // a marker (no size cap: evicting one would let a live query end its turn
+    // a second time).
+    this._stallEndedTurns = new Set()
+    // #10059: messageIds whose query loop is still running (from just before its
+    // `try` to the last statement of its `finally`). A stall registers a marker
+    // only for one of these: a stall timer that outlives its turn's loop (the
+    // iterator ended without a result, busy still set) still ends the turn, but
+    // a marker then would have no `finally` left to remove it.
+    this._liveTurnIds = new Set()
     // #8321: the turn whose query() generator is still being consumed, from the
     // moment the query is created until its loop's `finally`. Busy state ends at
     // the prompt's `result`, which is BEFORE the generator does (the CLI exits
@@ -1347,6 +1359,7 @@ export class SdkSession extends BaseSession {
     // must already carry the mark (`backgroundStoppedWithTurn`). A superseded turn
     // leaves the mark to the newer one.
     const noteStoppedBackground = (item) => {
+      if (stalled()) return // #10059: a stall-ended turn stops its work quietly
       stoppedBackground.push(item)
       if (this._turnSeq === turnSeq && !this._destroying) {
         this._backgroundStoppedWithTurn = { at: Date.now(), count: stoppedBackground.length }
@@ -1360,8 +1373,23 @@ export class SdkSession extends BaseSession {
     this._currentMessageId = messageId
     // This immutable request id remains this query's identity across awaits,
     // timeout recovery and a successor query taking over the session.
-    const emitTurnEvent = (event, payload) => this.emit(event, { ...payload, declarationTurnId: messageId })
-    this.emit('declaration_turn', { declarationTurnId: messageId })
+    // #10059: one live predicate for "a stream stall ended this turn". It is
+    // read at the moment of every emission and shared-state change, never cached
+    // across an await: a stall can fire during any of them. The marker stays set
+    // until the very last statement of the turn's `finally`.
+    const stalled = () => this._stallEndedTurns.has(messageId)
+    // Every emission from this turn's own code goes through here, so a
+    // stall-ended turn emits nothing but its late spend. Deliberately NOT routed
+    // through it: `declaration_turn` (before any stall is possible),
+    // `sdk_billing_identity` (cost classification needs it), `models_updated`
+    // (a global model-cache correction, not turn traffic), and the stall
+    // handler's own emits (it is what ends the turn).
+    const emitGuarded = (event, payload) => {
+      if (stalled() && event !== 'late_turn_cost') return false
+      return this.emit(event, payload)
+    }
+    const emitTurnEvent = (event, payload) => emitGuarded(event, { ...payload, declarationTurnId: messageId })
+    emitGuarded('declaration_turn', { declarationTurnId: messageId })
     // Shared ref so _handleResultTimeout can observe the latest value
     // when it fires (the timer was armed when hasStreamStarted was still
     // false, but the turn may have streamed before the timeout landed).
@@ -1493,11 +1521,24 @@ export class SdkSession extends BaseSession {
     // <suggestions from callback options> }.
     if (this.permissionMode !== 'auto') {
       options.canUseTool = (toolName, input, { signal, suggestions, toolUseID }) =>
-        this._handlePermission(toolName, input, signal, suggestions, toolUseID)
+        // #10059: a stall-ended turn is over; a prompt from its lingering query is refused, not raised.
+        this._stallEndedTurns.has(messageId)
+          ? Promise.resolve({ behavior: 'deny', message: 'The turn ended (stream stalled).' })
+          : this._handlePermission(toolName, input, signal, suggestions, toolUseID)
     } else {
       options.hooks = {
         PreToolUse: [{
-          hooks: [(input, toolUseId, { signal }) => this._handleAutoPreToolUse(input, signal, toolUseId)],
+          // #10059: a stall-ended turn is over; a lingering query's tool call is refused, not raised.
+          hooks: [(input, toolUseId, { signal }) => this._stallEndedTurns.has(messageId)
+            ? Promise.resolve({
+              continue: true,
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: 'The turn ended (stream stalled).',
+              },
+            })
+            : this._handleAutoPreToolUse(input, signal, toolUseId)],
           // PermissionManager's default human-decision timeout is 300s. Give
           // its hook callback a small completion margin so the manager owns the
           // timeout result instead of the SDK aborting it first.
@@ -1660,6 +1701,7 @@ export class SdkSession extends BaseSession {
       for (const { task, outcome, asked } of results) {
         if (reportedShellIds.has(task.taskId)) continue
         reportedShellIds.add(task.taskId)
+        if (stalled()) continue
         noteStoppedBackground({ kind: 'shell', description: task.description, stopped: outcome === 'stopped' })
         const tail = 'A claude-sdk session runs background work only within the turn that started it.'
         emitTurnEvent('error', {
@@ -1684,6 +1726,7 @@ export class SdkSession extends BaseSession {
     // belong to the newer turn.
     const supersededByNewerTurn = () => this._turnSeq !== turnSeq
 
+    this._liveTurnIds.add(messageId)
     try {
       // #7986 / #8030: point the SDK at the installed `claude` binary on every
       // turn. The desktop bundle does not ship the SDK's own platform binary,
@@ -1827,8 +1870,9 @@ export class SdkSession extends BaseSession {
           clearTimeout(noticeTimer)
           noticeTimer = null
         }
+        if (this._stallEndedTurns.has(messageId)) return // #10059: the client heard nothing of this turn since its stall
         ;(this._log || log).info(`Claude Code replayed a background task left over from an earlier turn (${how}); the prompt runs in the same process`)
-        this.emit('message', {
+        emitGuarded('message', {
           type: 'system',
           subtype: 'orphan_task_notice',
           content: 'A background task from an earlier turn ended with that turn; Claude Code noted it and is now running this prompt.',
@@ -1872,6 +1916,14 @@ export class SdkSession extends BaseSession {
         // Capture the accepted result before task stops or context sampling
         // can let a successor finish first. Held orphan notices never get here.
         const resultSessionId = msg.session_id || querySessionId
+        // #10059: a stream stall already ended this turn (synthetic result +
+        // stream_end) and aborted the query only best-effort, so the provider's
+        // own result can still arrive. The turn does not end a second time, and
+        // the client hears nothing more about it.
+        // Read it afresh wherever it matters: a stall can fire during any of the
+        // awaits below (task stops, context sampling).
+        // Deliberate even for a stall-ended turn: the provider's own session id
+        // is the better one to resume from.
         if (msg.session_id && !supersededByNewerTurn()) {
           this._sdkSessionId = msg.session_id
           this._sessionId = msg.session_id
@@ -1924,6 +1976,8 @@ export class SdkSession extends BaseSession {
         // that turn's, and this one only reports and ends its own process.
         const superseded = supersededByNewerTurn()
         for (const { task, kind, stopped } of stopResults) {
+          // A stall-ended turn stops its work quietly: the client already saw the
+          // stall, so no report, no stopped-background note, no follow-up offer.
           noteStoppedBackground({ kind, description: task.description, stopped })
           emitTurnEvent('error', {
             code: 'background_task_ended_with_turn',
@@ -1952,9 +2006,11 @@ export class SdkSession extends BaseSession {
         reportTurnShells(shellOnlyResults)
         reapTurnShells()
 
-        if (streamState.hasStreamStarted) {
+        if (streamState.hasStreamStarted && !stalled()) {
           const outcome = outcomeFromSdkResult(msg)
-          this.emit('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
+          emitGuarded('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
+          // Ended: a stall firing during the awaits below must not end it again.
+          streamState.hasStreamStarted = false
         }
 
         // Correct any static context-window guess using the SDK's
@@ -2005,17 +2061,42 @@ export class SdkSession extends BaseSession {
         // their previous snapshot (or the honest dash state).
         // The snapshot asks the session's current query, which a superseding
         // turn would own; a superseded turn reports without one.
-        const contextUsageSnapshot = (heldPath || superseded) ? null : await this._getContextUsageSnapshot()
+        const contextUsageSnapshot = (heldPath || superseded || stalled()) ? null : await this._getContextUsageSnapshot()
+
+        // The stall may have fired during the snapshot: from here on this turn
+        // is either still ours to end, or it is over and only reports spend.
+        const endedByStall = stalled()
 
         // #8153: emit plan_ready before result — mirrors CliSession's
         // "the turn that calls ExitPlanMode ends with a normal result
         // event" ordering. `_planAllowedPrompts` is only non-null once
         // ExitPlanMode's tool_use block has been parsed (see
         // _handleToolUseBlock's 'exit_plan' branch above).
-        if (!supersededByNewerTurn() && this._inPlanMode && this._planAllowedPrompts !== null) {
-          this.emit('plan_ready', { allowedPrompts: this._planAllowedPrompts })
+        if (!endedByStall && !supersededByNewerTurn() && this._inPlanMode && this._planAllowedPrompts !== null) {
+          emitGuarded('plan_ready', { allowedPrompts: this._planAllowedPrompts })
           this._inPlanMode = false
           this._planAllowedPrompts = null
+        }
+
+        if (endedByStall) {
+          // The provider billed this turn, so its cost and usage are still
+          // reported, on an event that is not a turn end. The synthetic stall
+          // result carried `cost: null`, so nothing was counted for the turn
+          // yet; dropping this would lose real spend, and re-emitting `result`
+          // would end the turn twice (stream_end, agent_idle, the session_list
+          // turn-end refresh, an orchestration TurnDriver's first terminal
+          // event). The session manager folds `late_turn_cost` into the same
+          // cost and usage accumulators a `result` feeds.
+          emitTurnEvent('late_turn_cost', {
+            sessionId: resultSessionId,
+            cost: msg.total_cost_usd,
+            usage: msg.usage,
+            modelUsage: normalizeSdkModelUsage(msg.modelUsage),
+          })
+          streamState.hasStreamStarted = false
+          if (input) input.end()
+          if (stopWork.length) closeTurnQuery()
+          return
         }
 
         // #4628: sweep any orphan tool_starts before emitting result
@@ -2072,7 +2153,7 @@ export class SdkSession extends BaseSession {
         // (the `background_task_ended_with_turn` error above) instead of
         // leaving the loss silent. Exempting on this path needs the query
         // kept alive past `result`, which is a much larger change.
-        if (!supersededByNewerTurn()) this._clearMessageState({ completion: 'normal' }) // #7376
+        if (!supersededByNewerTurn() && !stalled()) this._clearMessageState({ completion: 'normal' }) // #7376
 
         // #8300: the prompt is answered — release the streaming input so the
         // SDK closes the CLI's stdin and the process exits once idle. With
@@ -2103,10 +2184,16 @@ export class SdkSession extends BaseSession {
           }
           continue
         }
+        // #10059: a stream stall ended this turn. The query's remaining traffic
+        // (buffered stream_start, deltas, tool_start, messages, plan_ready, ...)
+        // belongs to a turn the client has seen end, and must neither reach it,
+        // mutate session state nor re-arm the timers. Only the provider's result
+        // passes, to report its spend in `finishTurn`.
+        if (this._stallEndedTurns.has(messageId) && msg?.type !== 'result') continue
         receivedAnyMessage = true // #8030: gates the spawn-failure backstop below
         // A superseded turn's traffic must not re-arm the session's
         // inactivity timers against the successor.
-        if (!supersededByNewerTurn()) resetResultTimeout() // Any SDK event = activity, reset inactivity timer
+        if (!supersededByNewerTurn() && !stalled()) resetResultTimeout() // Any SDK event = activity, reset inactivity timer
 
         switch (msg.type) {
           case 'system': {
@@ -2135,7 +2222,7 @@ export class SdkSession extends BaseSession {
               }
               ;(this._log || log).info(`Session initialized: ${msg.session_id} (model: ${msg.model})`)
               this._recordObservedApiKeySource(msg.apiKeySource)
-              this.emit('ready', {
+              emitGuarded('ready', {
                 sessionId: msg.session_id,
                 model: msg.model,
                 tools: msg.tools || [],
@@ -2146,7 +2233,7 @@ export class SdkSession extends BaseSession {
                   // #4828: session-scoped (post-init).
                   ;(this._log || log).info(`MCP servers: ${msg.mcp_servers.map(s => `${s.name}(${s.status})`).join(', ')}`)
                 }
-                this.emit('mcp_servers', { servers: msg.mcp_servers })
+                emitGuarded('mcp_servers', { servers: msg.mcp_servers })
               }
               // Fetch dynamic model list from SDK (non-blocking)
               this._fetchSupportedModels()
@@ -2273,7 +2360,7 @@ export class SdkSession extends BaseSession {
                 `Context compacted (${meta.trigger}): ${meta.preTokens ?? '?'} -> ${meta.postTokens ?? '?'} tokens` +
                   (meta.durationMs != null ? ` in ${meta.durationMs}ms` : '')
               )
-              this.emit('message', {
+              emitGuarded('message', {
                 type: 'system',
                 subtype: 'compact_boundary',
                 content: formatCompactBoundaryContent(meta),
@@ -2291,7 +2378,7 @@ export class SdkSession extends BaseSession {
               // rather than emitted as an empty/placeholder bubble.
               const statusText = formatStatusContent(msg.status)
               if (statusText) {
-                this.emit('message', {
+                emitGuarded('message', {
                   type: 'system',
                   subtype: 'status',
                   content: statusText,
@@ -2305,7 +2392,7 @@ export class SdkSession extends BaseSession {
               const text = msg.message || msg.text || msg.subtype || 'System event'
               // #4828: session-scoped (non-init system event arrives after init).
               ;(this._log || log).info(`System event (${msg.subtype || 'unknown'}): ${typeof text === 'string' ? text.slice(0, 120) : text}`)
-              this.emit('message', {
+              emitGuarded('message', {
                 type: 'system',
                 content: text,
                 timestamp: Date.now(),
@@ -2327,14 +2414,14 @@ export class SdkSession extends BaseSession {
                 if (blockType === 'text') {
                   if (!streamState.hasStreamStarted) {
                     streamState.hasStreamStarted = true
-                    this.emit('stream_start', { messageId })
+                    emitGuarded('stream_start', { messageId })
                   }
                 } else if (blockType === 'tool_use') {
                   // Delegate to the shared parser so CliSession + SdkSession
                   // emit identical tool_start payloads (see
                   // claude-stream-parser.js for the toolId-derivation rules).
                   const toolStartData = buildToolStartData(messageId, event.content_block)
-                  this.emit('tool_start', toolStartData)
+                  emitGuarded('tool_start', toolStartData)
                   // #4628: defense-in-depth — track so _emitResult sweep
                   // catches any orphan if the API ever drops a tool_result.
                   this._trackToolStart(toolStartData.toolUseId, event.content_block.name)
@@ -2354,14 +2441,14 @@ export class SdkSession extends BaseSession {
                     // content_block_stop elapsed-time computation. #6943:
                     // performance.now() (monotonic), not Date.now().
                     thinkingStartMs.set(thinkingId, performance.now())
-                    this.emit('stream_start', { messageId: thinkingId, thinking: true })
+                    emitGuarded('stream_start', { messageId: thinkingId, thinking: true })
                   }
                   didStreamThinking = true
                   if (blockType === 'redacted_thinking') {
                     // Redacted thinking carries encrypted `data`, never readable
                     // text — forward a marker so the block is never silently
                     // dropped (its content_block_stop still closes the stream).
-                    this.emit('stream_delta', {
+                    emitGuarded('stream_delta', {
                       messageId: thinkingId,
                       delta: '[redacted thinking]',
                       thinking: true,
@@ -2377,7 +2464,7 @@ export class SdkSession extends BaseSession {
                 if (delta.type === 'text_delta') {
                   if (!streamState.hasStreamStarted) {
                     streamState.hasStreamStarted = true
-                    this.emit('stream_start', { messageId })
+                    emitGuarded('stream_start', { messageId })
                   }
                   didStreamText = true
                   // #5515 (epic #5514): stamp the monotonic emit time so
@@ -2385,7 +2472,7 @@ export class SdkSession extends BaseSession {
                   // coalescing cost). Monotonic (hrtime) — not wall-clock —
                   // because both ends are this same process; it's a true
                   // elapsed duration, unlike the cross-machine serverTs field.
-                  this.emit('stream_delta', { messageId, delta: delta.text, _emitMonoMs: Number(process.hrtime.bigint() / 1_000_000n) })
+                  emitGuarded('stream_delta', { messageId, delta: delta.text, _emitMonoMs: Number(process.hrtime.bigint() / 1_000_000n) })
                 } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
                   // #6756 — reasoning delta. Route to the thinking id opened on
                   // this block's content_block_start; lazy-open if the start was
@@ -2399,10 +2486,10 @@ export class SdkSession extends BaseSession {
                     // for the content_block_stop elapsed-time computation.
                     // #6943: performance.now() (monotonic), not Date.now().
                     thinkingStartMs.set(thinkingId, performance.now())
-                    this.emit('stream_start', { messageId: thinkingId, thinking: true })
+                    emitGuarded('stream_start', { messageId: thinkingId, thinking: true })
                   }
                   didStreamThinking = true
-                  this.emit('stream_delta', { messageId: thinkingId, delta: delta.thinking, thinking: true })
+                  emitGuarded('stream_delta', { messageId: thinkingId, delta: delta.thinking, thinking: true })
                 }
                 // #8135 (review on #7346): the Agent SDK's `input_json_delta`
                 // chunks (present, since `includePartialMessages: true` is
@@ -2436,7 +2523,7 @@ export class SdkSession extends BaseSession {
                   if (typeof startMs === 'number') {
                     streamEndMsg.thinkingDurationMs = Math.max(0, Math.round(performance.now() - startMs))
                   }
-                  this.emit('stream_end', streamEndMsg)
+                  emitGuarded('stream_end', streamEndMsg)
                 }
                 break
               }
@@ -2473,7 +2560,7 @@ export class SdkSession extends BaseSession {
             for (const block of content) {
               if (block.type === 'text' && block.text && !didStreamText && !streamState.hasStreamStarted) {
                 // Fallback for non-streamed text
-                this.emit('message', {
+                emitGuarded('message', {
                   type: 'response',
                   content: block.text,
                   timestamp: Date.now(),
@@ -2489,9 +2576,9 @@ export class SdkSession extends BaseSession {
                 const text = block.type === 'redacted_thinking'
                   ? '[redacted thinking]'
                   : (typeof block.thinking === 'string' ? block.thinking : '')
-                this.emit('stream_start', { messageId: thinkingId, thinking: true })
-                if (text) this.emit('stream_delta', { messageId: thinkingId, delta: text, thinking: true })
-                this.emit('stream_end', { messageId: thinkingId, thinking: true })
+                emitGuarded('stream_start', { messageId: thinkingId, thinking: true })
+                if (text) emitGuarded('stream_delta', { messageId: thinkingId, delta: text, thinking: true })
+                emitGuarded('stream_end', { messageId: thinkingId, thinking: true })
               }
 
               if (block.type === 'tool_use') {
@@ -2569,7 +2656,8 @@ export class SdkSession extends BaseSession {
             // A further result while one is held: the held one was the notice
             // (the CLI ran another turn after it); this one is judged afresh.
             confirmHeldNotice('a further result followed it')
-            if (msg.num_turns === 0 && msg.is_error !== true && !promptActivitySeen) {
+            // #10059: a stall-ended turn holds nothing: its result is reported as late spend.
+            if (msg.num_turns === 0 && msg.is_error !== true && !promptActivitySeen && !this._stallEndedTurns.has(messageId)) {
               heldNoticeResult = msg
               ;(this._log || log).info(`Holding a zero-turn result (${msg.duration_ms ?? '?'}ms): probable orphan-task notice; waiting ${SdkSession.ORPHAN_NOTICE_CONFIRM_MS}ms for the prompt's own init`)
               // On expiry the held result is finished HERE, while the loop is
@@ -2582,6 +2670,10 @@ export class SdkSession extends BaseSession {
                 if (heldNoticeResult === null || this._destroying) return
                 const held = heldNoticeResult
                 heldNoticeResult = null
+                // #10059: a stall ended the turn while this was held. It is not the
+                // prompt's own result; finishing it would use up the turn's one
+                // finish before the real late result, which carries the spend.
+                if (this._stallEndedTurns.has(messageId)) return
                 ;(this._log || log).info('No init followed the zero-turn result within the window; taking it as the prompt\'s own')
                 timerFinish = finishTurn(held, { heldPath: true }).catch((err) => {
                   ;(this._log || log).warn(`Finishing the held result failed: ${err?.message || err}`)
@@ -2600,7 +2692,7 @@ export class SdkSession extends BaseSession {
       if (heldNoticeResult !== null && !this._destroying) {
         const held = heldNoticeResult
         heldNoticeResult = null
-        await finishTurn(held, { heldPath: true })
+        if (!this._stallEndedTurns.has(messageId)) await finishTurn(held, { heldPath: true })
       }
     } catch (err) {
       // #8302: the query threw; its control channel is gone (see `queryFailed`).
@@ -2618,8 +2710,10 @@ export class SdkSession extends BaseSession {
       if (timerFinish) {
         try { await timerFinish } catch { /* logged where it was started */ }
       }
+      // #10059: a stall already ended this turn for the client (stream_end,
+      // synthetic result, error). Its query's teardown error is not reported.
       if (streamState.hasStreamStarted) {
-        this.emit('stream_end', { messageId })
+        emitGuarded('stream_end', { messageId })
       }
       // #4881: capture-and-clear before any branch so the flag never leaks
       // past this turn even when _destroying short-circuits the emits below.
@@ -2632,7 +2726,7 @@ export class SdkSession extends BaseSession {
       // that had already failed.
       const userStopEndedTurn = this._permissions.isUserStopInFlight()
       if (wasIntentionalStop) endedByUserStop = true
-      if (!this._destroying) {
+      if (!this._destroying && !stalled()) {
         if (closedAfterResult && isQueryCloseError(err)) {
           // #8300: finishTurn already emitted this turn's result and closed
           // the query on purpose (background work was still live); the abort
@@ -2721,7 +2815,7 @@ export class SdkSession extends BaseSession {
       // and a CLI process that exited under the query leaves them cut off by the
       // exit; neither is a failed command. Any other throw has no considered
       // cause and keeps the generic sweep.
-      if (!supersededByNewerTurn()) {
+      if (!supersededByNewerTurn() && !stalled()) {
         this._clearMessageState({
           ...(wasIntentionalStop
             ? { terminatedReason: 'user_stop' }
@@ -2730,6 +2824,9 @@ export class SdkSession extends BaseSession {
         })
       }
     } finally {
+      // #10059: the query is over, so a stall marker for this turn has nothing left to guard.
+      // #10059: the marker is dropped by the last statement of this block.
+      try {
       // #8300: whatever ended the loop — the prompt's result, a throw, a
       // destroy() break — the streaming input is released here, so the SDK
       // closes the CLI's stdin and the process can exit. Idempotent; the
@@ -2785,7 +2882,7 @@ export class SdkSession extends BaseSession {
       }
       // #9808: the turn has fully ended (drain released). Offer the model one
       // follow-up about what was stopped.
-      if (stoppedBackground.length > 0 && !supersededByNewerTurn() && !this._destroying) {
+      if (stoppedBackground.length > 0 && !stalled() && !supersededByNewerTurn() && !this._destroying) {
         this._offerBackgroundStopFollowup({ turnSeq, stopped: stoppedBackground, endedByUserStop, startedByFollowup, drivenAtStart })
       }
       // Dequeue any follow-up messages that arrived while busy (#5936: the
@@ -2814,6 +2911,10 @@ export class SdkSession extends BaseSession {
           return
         }
         this.dequeueNextOutgoing()
+      }
+      } finally {
+        this._stallEndedTurns.delete(messageId)
+        this._liveTurnIds.delete(messageId)
       }
     }
   }
@@ -4084,6 +4185,16 @@ export class SdkSession extends BaseSession {
     // terminal event, this result, and drops the `error` below at its epoch guard;
     // without the mark a stalled turn reads as a completed one and the caller never
     // sees TURN_ERROR. The result itself stays: it is what clears activeTools.
+    // #10059: remember the turn the synthetic result ended, so a provider
+    // result that beats the best-effort abort above does not end it twice.
+    // Keyed by messageId, which is unique per turn, so a later turn's real
+    // result is never taken for it. From here the turn's loop drops everything
+    // its query still sends except the provider result. A hard timeout emits no result, so it does
+    // not register: its late result is the turn's only result and still ends it.
+    if (this._liveTurnIds.has(messageId)) this._stallEndedTurns.add(messageId)
+    // The turn's own "background work was stopped with it" mark is not for a turn
+    // the client saw end as a stall (it is reset at every turn start).
+    this._backgroundStoppedWithTurn = null
     this.emit('result', { cost: null, duration: this._streamStallTimeoutMs, usage: null, sessionId, interrupted: true, failureMessage: message, declarationTurnId: messageId })
     this.emit('error', {
       code: 'stream_stall',

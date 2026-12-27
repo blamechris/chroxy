@@ -154,6 +154,8 @@ export const TURN_QUIET_EVENTS = Object.freeze([
   // turn bookkeeping
   'turn_state', 'result', 'stopped', 'ready', 'busy_cleared', 'declaration_turn',
   'sdk_billing_identity', 'provider_restarting',
+  // #10059: the spend of a stalled turn whose provider result arrived late; accounting only
+  'late_turn_cost',
   'tool_input_recorded', 'models_updated',
   // permission and queue bookkeeping (a prompt still open at Stop counts through
   // getPendingPermissionCount, and `permission_request` itself is output)
