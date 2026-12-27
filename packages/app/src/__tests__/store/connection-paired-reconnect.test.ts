@@ -174,7 +174,8 @@ it.each([false, true])('paired reconnect uses the issued credential; prior manua
   await admit(paired, ISSUED);
   expect(useConnectionLifecycleStore.getState().apiToken).toBe(ISSUED);
   expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe(ISSUED);
-  expect(SecureStore.setItemAsync).toHaveBeenCalledWith('chroxy_last_token', ISSUED);
+  const recordWrite = (SecureStore.setItemAsync as jest.Mock).mock.calls.filter(([key]: [string]) => key === 'chroxy_saved_connection').pop();
+  expect(JSON.parse(recordWrite[1]).token).toBe(ISSUED);
   const next = await reconnect(paired);
   expect(next.url).toBe(URL);
   expect(sent(next, 'auth').token).toBe(ISSUED);

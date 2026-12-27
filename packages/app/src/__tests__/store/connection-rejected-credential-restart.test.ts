@@ -29,6 +29,13 @@ import { clearAllCallbacks } from '../../store/imperative-callbacks';
 const URL = 'wss://tunnel.example.com';
 const TOKEN = 'tok-rejected-secret';
 const SAVED = { url: URL, token: TOKEN };
+// #9939 — the saved connection is one SecureStore record.
+const RECORD_KEY = 'chroxy_saved_connection';
+const record = (url: string, token: string): string => JSON.stringify({ v: 1, url, token });
+const storedToken = (): string | undefined => {
+  const raw = mockSecure.items[RECORD_KEY];
+  return raw === undefined ? undefined : (JSON.parse(raw) as { token: string }).token;
+};
 const asyncStore = (): Record<string, string> => (global as unknown as { __asyncStorageBackingStore: Record<string, string> }).__asyncStorageBackingStore;
 
 function flushPromises(): Promise<void> {
@@ -75,7 +82,7 @@ beforeEach(() => {
   clearAllCallbacks();
   __resetDeviceIdCacheForTests();
   resetReconnectAttempt();
-  mockSecure.items = { chroxy_last_url: URL, chroxy_last_token: TOKEN };
+  mockSecure.items = { [RECORD_KEY]: record(URL, TOKEN) };
   mockSecure.failDelete = false;
   mockSecure.deleteGate = null;
   mockOrder.length = 0;
@@ -173,7 +180,7 @@ describe('rejected credential across a restart (#9600)', () => {
     await startupAutoConnect();
     expect(ws.instances.length).toBe(dialedBefore);
     expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
-    expect(mockSecure.items.chroxy_last_token).toBeUndefined();
+    expect(storedToken()).toBeUndefined();
     expect(await loadRejectedCredential()).toBeNull();
     ws.restore();
   });
@@ -275,7 +282,7 @@ describe('rejected credential across a restart (#9600)', () => {
     expect(mockOrder.indexOf('delete')).toBeGreaterThan(mockOrder.indexOf('marker:done'));
     // Delete is mid-flight (a kill here leaves the record): the marker must be there.
     expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
-    expect(mockSecure.items.chroxy_last_token).toBe(TOKEN);
+    expect(storedToken()).toBe(TOKEN);
     release();
     await settle();
     expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
@@ -289,7 +296,7 @@ describe('rejected credential across a restart (#9600)', () => {
     handleMessage({ type: 'credential_invalidated', reason: 'revoked' }, undefined, true);
     socket.onclose?.({ code: 4401 });
     await settle();
-    expect(mockSecure.items.chroxy_last_token).toBeUndefined();
+    expect(storedToken()).toBeUndefined();
     expect(await loadRejectedCredential()).toBeNull();
     ws.restore();
   });
@@ -308,13 +315,12 @@ describe('rejected credential across a restart (#9600)', () => {
     realGet.mockImplementationOnce(async (key: string) => {
       const raw = asyncStore()[key] ?? null;
       // Pairing B lands right after the marker is read, before the delete runs.
-      mockSecure.items.chroxy_last_url = 'wss://other.example.com';
-      mockSecure.items.chroxy_last_token = 'tok-new-good';
+      mockSecure.items[RECORD_KEY] = record('wss://other.example.com', 'tok-new-good');
       return raw;
     });
     const ws = installMockWebSocket();
     await startupAutoConnect();
-    expect(mockSecure.items.chroxy_last_token).toBe('tok-new-good');
+    expect(storedToken()).toBe('tok-new-good');
     expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-new-good');
     expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
     expect(await loadRejectedCredential()).toBeNull();
@@ -356,7 +362,7 @@ describe('rejected credential across a restart (#9600)', () => {
     await useConnectionStore.getState().loadSavedConnection();
     expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
     expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
-    expect(mockSecure.items.chroxy_last_token).toBeUndefined();
+    expect(storedToken()).toBeUndefined();
   });
 
   // M3
@@ -378,7 +384,7 @@ describe('rejected credential across a restart (#9600)', () => {
     // A bare 4401 close marks the token suspect and erases nothing.
     first.onclose?.({ code: 4401 });
     await settle();
-    expect(mockSecure.items.chroxy_last_token).toBe(TOKEN);
+    expect(storedToken()).toBe(TOKEN);
     mockSecure.failDelete = true;
     // A later attempt on the same token is refused outright.
     useConnectionStore.getState().connect(URL, TOKEN, { silent: true });
@@ -394,7 +400,7 @@ describe('rejected credential across a restart (#9600)', () => {
     await startupAutoConnect();
     expect(ws.instances.length).toBe(dialedBefore);
     // The startup retry deleted the record.
-    expect(mockSecure.items.chroxy_last_token).toBeUndefined();
+    expect(storedToken()).toBeUndefined();
     expect(await loadRejectedCredential()).toBeNull();
     ws.restore();
   });
