@@ -243,8 +243,9 @@ let _lastHandledNotificationId: string | null = null;
  *     gracefully (SessionScreen reads via `sessions.find(...)`, which is
  *     `undefined`-safe) rather than crashing.
  *  2. For the 'permission' category's Approve/Deny action buttons only,
- *     also deliver the decision over WS/HTTP — unchanged from the
- *     pre-#6792 behavior. The default tap is pure navigation, no WS send.
+ *     also deliver the decision over WS (through the store's encrypting
+ *     `sendPermissionResponse`, #9940) or, failing that, HTTP. The default tap
+ *     is pure navigation, no WS send.
  */
 async function handleNotificationResponse(
   response: Notifications.NotificationResponse,
@@ -289,24 +290,25 @@ async function handleNotificationResponse(
 
   console.log(`[push] Notification action: ${actionId} → ${decision} for ${requestId}`);
 
-  // Try WebSocket first if connected
-  let delivered = false;
-  const { socket } = useConnectionStore.getState();
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    socket.send(
-      JSON.stringify({ type: 'permission_response', requestId, decision }),
-    );
+  // #9940 — try WebSocket first through the store's permission-response action,
+  // the same path an in-app tap takes. It encrypts via wsSend, refuses when the
+  // socket is not open or encryption is not ready (a cold-start runtime with no
+  // hydrated crypto state included — never a plaintext frame on an encrypted
+  // socket), reports 'sent' only once the frame left, and marks the prompt
+  // answered itself. Anything else falls back to the HTTP endpoint.
+  let delivered = useConnectionStore.getState().sendPermissionResponse(requestId, decision) === 'sent';
+  if (delivered) {
     console.log(`[push] Permission ${requestId} sent via WS: ${decision}`);
-    delivered = true;
   } else {
     // Fall back to HTTP POST via Cloudflare tunnel
     delivered = await sendPermissionResponseHttp(requestId, decision);
+    // Only update chat UI if the response was actually delivered
+    if (delivered) {
+      useConnectionStore.getState().markPromptAnsweredByRequestId(requestId, decision);
+    }
   }
 
-  // Only update chat UI if the response was actually delivered
-  if (delivered) {
-    useConnectionStore.getState().markPromptAnsweredByRequestId(requestId, decision);
-  } else {
+  if (!delivered) {
     console.warn(`[push] Permission ${requestId} could not be delivered — UI not updated`);
     Alert.alert(
       'Permission Response Failed',

@@ -98,6 +98,7 @@ import {
   setStore,
   wsSend,
   sendIfOpen,
+  isEncryptionReadyForSend,
   sendClientVisible,
   handleMessage,
   setConnectionContext,
@@ -2498,6 +2499,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // clear "not connected" feedback; the answer buttons also gate on
     // connectionPhase in MessageBubble. Mirrors the dashboard #5699 fix.
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    // #9940 — never answer in plaintext on a connection that needs (or may need)
+    // encryption: the server closes the socket on it and the answer is lost while
+    // the prompt reads "answered". Refuse instead, so the caller can fall back
+    // (the notification action tries HTTP) or keep the prompt actionable.
+    if (!isEncryptionReadyForSend()) return false;
     // allowSession: send immediate 'allow' unblock + register a session rule for auto-approval
     const wireDecision = decision === 'allowSession' ? 'allow' : decision;
     // #6543 (feature B): the operator's per-hunk edits ride on an approve only,

@@ -19,6 +19,7 @@ jest.mock('../../utils/haptics', () => ({
 }));
 
 import { useConnectionStore } from '../../store/connection';
+import { _testSetEncryptionRequired } from '../../store/message-handler';
 
 function seed(): { send: jest.Mock } {
   const send = jest.fn();
@@ -65,6 +66,9 @@ describe('mobile switchSession and a starting session (#8875)', () => {
 
   it('the permission auto-switch still lands on a starting session that is asking', () => {
     const { send } = seed();
+    // #9940: an authenticated plaintext connection — sendPermissionResponse refuses
+    // until auth_ok has said whether the connection needs encryption.
+    _testSetEncryptionRequired(false);
     useConnectionStore.setState({
       sessionNotifications: [
         { id: 'n1', sessionId: 's', sessionName: 's', eventType: 'permission', message: 'm', timestamp: 1, requestId: 'r1' },
@@ -76,6 +80,7 @@ describe('mobile switchSession and a starting session (#8875)', () => {
     useConnectionStore.getState().sendPermissionResponse('r1', 'allow');
     expect(useConnectionStore.getState().activeSessionId).toBe('s');
     expect(switches(send)).toHaveLength(1);
+    _testSetEncryptionRequired(null);
   });
 
   it('the already-active id is a no-op even when it is starting', () => {

@@ -306,12 +306,21 @@ export interface EncryptionContext {
   pendingKeyPair: KeyPair | null;
   /** Connection salt sent with the public key during the handshake. Cleared once the shared key is derived. */
   pendingSalt: string | null;
+  /**
+   * #9940 — whether THIS connection's `auth_ok` required E2E encryption. `null`
+   * until `auth_ok` says (pre-auth, after a reset, or in a runtime that never
+   * connected), so a delivery-critical sender can refuse a plaintext frame
+   * whenever it cannot prove plaintext is what the server expects. See
+   * `isEncryptionReadyForSend`.
+   */
+  encryptionRequired: boolean | null;
 }
 
 const INITIAL_ENCRYPTION_CONTEXT: EncryptionContext = {
   encryptionState: null,
   pendingKeyPair: null,
   pendingSalt: null,
+  encryptionRequired: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -551,6 +560,28 @@ export function wsSend(socket: WebSocket, payload: Record<string, unknown>): boo
   }
   if (_ctx.encryptionState) _ctx.encryptionState.sendNonce++;
   return true;
+}
+
+/**
+ * #9940 — true when a frame handed to `wsSend` now would go out the way the
+ * server expects: encrypted (a shared key is established), or plaintext on a
+ * connection whose `auth_ok` said encryption is NOT required.
+ *
+ * Fails closed in every other state — pre-auth, the key exchange still in
+ * flight, an encryption context reset under a still-referenced socket, or a
+ * JS runtime (cold start from a notification action) whose crypto state was
+ * never hydrated. In those states `wsSend` would put a plaintext frame on the
+ * wire; an encryption-required server closes the socket on it (1008) and the
+ * frame is never processed, so a caller that reported it delivered would lie.
+ */
+export function isEncryptionReadyForSend(): boolean {
+  if (_ctx.encryptionState) return true;
+  return _ctx.encryptionRequired === false;
+}
+
+/** @internal Test-only: model what this connection's `auth_ok` said about encryption. */
+export function _testSetEncryptionRequired(required: boolean | null): void {
+  _ctx.encryptionRequired = required;
 }
 
 /**
@@ -2382,6 +2413,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         break;
       }
       ctx.authReceived = true;
+      // #9940 — record what this connection requires, so isEncryptionReadyForSend
+      // can tell "plaintext is expected" from "the handshake is still in flight".
+      _ctx.encryptionRequired = auth.encryption === 'required';
       // Initiate key exchange if server requires encryption
       if (auth.encryption === 'required') {
         useConnectionLifecycleStore.getState().setServerInfo({ isEncrypted: true });

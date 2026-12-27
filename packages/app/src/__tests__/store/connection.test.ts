@@ -19,6 +19,7 @@ import {
   setPendingKeyPair,
   getEncryptionState,
   setEncryptionState,
+  _testSetEncryptionRequired,
 } from '../../store/message-handler';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import { createKeyPair } from '@chroxy/store-core';
@@ -509,6 +510,9 @@ describe('message queue', () => {
   // SessionNotificationBanner calls only sendPermissionResponse, so without the
   // fix that path left the prompt counted as pending.
   it('sendPermissionResponse marks the prompt answered so the pending count clears (#6222)', () => {
+    // #9940: an authenticated plaintext connection — sendPermissionResponse refuses
+    // until auth_ok has said whether the connection needs encryption.
+    _testSetEncryptionRequired(false);
     const mockSocket = { readyState: 1, send: () => {} } as unknown as WebSocket;
     const livePrompt: ChatMessage = {
       id: 'm1',
@@ -544,6 +548,9 @@ describe('message queue', () => {
   // permission_resolved echo carries the plain `allow` decision and must not
   // downgrade the card to a one-time allow.
   it('Allow for Session sends allow labelled with the session scope, and the resolved echo keeps allowSession (#8517)', () => {
+    // #9940: an authenticated plaintext connection — sendPermissionResponse refuses
+    // until auth_ok has said whether the connection needs encryption.
+    _testSetEncryptionRequired(false);
     const sent: Array<Record<string, unknown>> = [];
     const mockSocket = { readyState: 1, send: (d: string) => { sent.push(JSON.parse(d)); } } as unknown as WebSocket;
     const prompt: ChatMessage = {
@@ -1978,6 +1985,11 @@ describe('permission_request dedup on reconnect', () => {
 // Permission response auto-switch (#1710) — app store
 // ---------------------------------------------------------------------------
 describe('permission response auto-switch (app)', () => {
+  // #9940: an authenticated plaintext connection — sendPermissionResponse refuses
+  // until auth_ok has said whether the connection needs encryption.
+  beforeEach(() => _testSetEncryptionRequired(false));
+  afterEach(() => _testSetEncryptionRequired(null));
+
   const makeMsg = (id: string, reqId: string): ChatMessage => ({
     id,
     type: 'prompt',

@@ -25,6 +25,7 @@ jest.mock('../../utils/haptics', () => ({
 }));
 
 import { useConnectionStore, _testQueueInternals } from '../../store/connection';
+import { _testSetEncryptionRequired } from '../../store/message-handler';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import type { SessionState } from '../../store/types';
 
@@ -196,8 +197,10 @@ describe('#6308 — sendInterrupt does not report a phantom send on a closing so
 
 describe('#6308 — sendPermissionResponse does not mark answered on a closing socket', () => {
   let warn: jest.SpyInstance;
-  beforeEach(() => { warn = jest.spyOn(console, 'warn').mockImplementation(() => {}); });
-  afterEach(() => { warn.mockRestore(); });
+  // #9940: an authenticated plaintext connection — sendPermissionResponse refuses
+  // until auth_ok has said whether the connection needs encryption.
+  beforeEach(() => { warn = jest.spyOn(console, 'warn').mockImplementation(() => {}); _testSetEncryptionRequired(false); });
+  afterEach(() => { warn.mockRestore(); _testSetEncryptionRequired(null); });
 
   it('returns false and leaves the prompt un-answered when the send throws', () => {
     const socket = closingSocket();
