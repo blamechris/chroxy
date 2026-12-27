@@ -239,6 +239,18 @@ describe('background session completion notification (#10054)', () => {
     expect(dispatched()).toBe(0);
   });
 
+  it('raises one for a stalled SDK turn whose racing provider result arrives after the synthetic one', () => {
+    const { send, dispatched } = boot();
+    turn(send, BG);
+    // _handleStreamStall: stream_end (already sent by turn()), synthetic result, error.
+    end(send, BG);
+    send({ type: 'error', sessionId: BG, code: 'stream_stall', message: 'Stream stalled' });
+    // The provider's own result loses the race to the interrupt: stream_end, result.
+    send({ type: 'stream_end', sessionId: BG, messageId: 'm1' });
+    end(send, BG);
+    expect(dispatched()).toBe(1);
+  });
+
   it('raises one per turn: a second result after the turn ended raises none', () => {
     const { send, dispatched } = boot();
     turn(send, BG);

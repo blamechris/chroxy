@@ -2399,7 +2399,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
   // session, and a mark is only ever consumed by a LIVE result, which always
   // ends a real turn. A stale mark (from replayed frames, or a turn that ended
   // while disconnected) therefore pays out only on a genuine completion.
-  if (msg.type !== 'result' && (
+  // Closing frames (stream_end, tool_result) show something finished, not that
+  // a turn is running, so they don't mark: SDK stall recovery can emit its
+  // synthetic result and then, from the racing provider, stream_end and a
+  // second result for the same turn, which must not notify twice.
+  if (msg.type !== 'result' && msg.type !== 'stream_end' && msg.type !== 'tool_result' && (
     isActivityEvent(msg.type) ||
     msg.type === 'agent_busy' ||
     (msg.type === 'session_activity' && msg.isBusy === true)
