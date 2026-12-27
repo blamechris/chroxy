@@ -70,9 +70,15 @@ const MAX_CONTINUOUS_RESTARTS = 5;
 
 /**
  * Longest a new start waits for the previous native attempt's `end` event
- * before proceeding anyway (#9950). Native abort/stop dispatch asynchronously.
+ * before leaving the mic idle. Native abort/stop dispatch asynchronously.
  */
 const NATIVE_DRAIN_TIMEOUT_MS = 1500;
+
+// A broken engine may never send `end`. Allow another start 10 seconds after
+// abort so an owed end cannot block voice input forever (#9996).
+const STALE_END_RECOVERY_MS = 10_000;
+
+type DrainOutcome = 'ended' | 'timed-out' | 'unmounted';
 
 /**
  * Errors that hard-stop continuous mode rather than letting the `end`
@@ -161,33 +167,36 @@ export function useSpeechRecognition(
   // `result`/`error`/`end` could be mistaken for the next attempt's. True from
   // native `start()` until that attempt's `end`. While a new start is waiting
   // for it (`drainingRef`), the handlers ignore `result`/`error` and treat the
-  // `end` purely as the drain signal; events after the new `start()` are the
-  // new attempt's.
+  // `end` purely as the drain signal. A timeout leaves that end owed and
+  // prevents a new native start until it arrives or recovery expires.
   const nativeActiveRef = useRef<boolean>(false);
   const drainingRef = useRef<boolean>(false);
+  const staleEndPendingRef = useRef(false);
+  const abortedAtRef = useRef<number | null>(null);
   const drainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const drainWaitersRef = useRef<Array<() => void>>([]);
-  // The replaced attempt is over (its `end`, or the bounded timeout). While
-  // draining, its `end`/`error` were swallowed, so nothing else would clear
-  // `isRecognizing`: restore idle here. A start that proceeds sets it true
-  // again after its own native `start()`; one that bailed leaves the mic idle.
-  const settleDrain = useCallback(() => {
+  const drainWaitersRef = useRef<Array<(outcome: DrainOutcome) => void>>([]);
+  // Restore idle and release every waiter, including on timeout or unmount.
+  // A timeout does not prove the native attempt ended: keep its events inert
+  // and tell waiting starts to bail rather than overlap that attempt.
+  const settleDrain = useCallback((outcome: DrainOutcome) => {
     if (drainTimerRef.current) {
       clearTimeout(drainTimerRef.current);
       drainTimerRef.current = null;
     }
     nativeActiveRef.current = false;
     drainingRef.current = false;
+    staleEndPendingRef.current = outcome === 'timed-out';
+    if (outcome !== 'timed-out') abortedAtRef.current = null;
     inFlightRef.current = false;
     if (mountedRef.current) setIsRecognizing(false);
     const waiters = drainWaitersRef.current;
     drainWaitersRef.current = [];
-    for (const wake of waiters) wake();
+    for (const wake of waiters) wake(outcome);
   }, []);
   const beginDrain = useCallback(() => {
     drainingRef.current = true;
     if (!drainTimerRef.current) {
-      drainTimerRef.current = setTimeout(settleDrain, NATIVE_DRAIN_TIMEOUT_MS);
+      drainTimerRef.current = setTimeout(() => settleDrain('timed-out'), NATIVE_DRAIN_TIMEOUT_MS);
     }
   }, [settleDrain]);
 
@@ -202,7 +211,7 @@ export function useSpeechRecognition(
   }, []);
 
   useSpeechEvent('result', (event: ExpoSpeechRecognitionResultEvent) => {
-    if (drainingRef.current) return;
+    if (drainingRef.current || staleEndPendingRef.current) return;
     const text = event.results[0]?.transcript;
     if (text) {
       setTranscript(text);
@@ -216,8 +225,8 @@ export function useSpeechRecognition(
 
   useSpeechEvent('end', () => {
     // Replaced attempt finished: wake the waiting start, change nothing else.
-    if (drainingRef.current) {
-      settleDrain();
+    if (drainingRef.current || staleEndPendingRef.current) {
+      settleDrain('ended');
       return;
     }
     nativeActiveRef.current = false;
@@ -269,7 +278,7 @@ export function useSpeechRecognition(
   });
 
   useSpeechEvent('error', (event: ExpoSpeechRecognitionErrorEvent) => {
-    if (drainingRef.current) return;
+    if (drainingRef.current || staleEndPendingRef.current) return;
     // Don't treat abort as a user-visible error
     if (event.error !== 'aborted') {
       setError(event.message || event.error);
@@ -315,16 +324,13 @@ export function useSpeechRecognition(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (drainTimerRef.current) {
-        clearTimeout(drainTimerRef.current);
-        drainTimerRef.current = null;
-      }
       startGenerationRef.current += 1;
       userStoppedRef.current = true;
       inFlightRef.current = false;
+      settleDrain('unmounted');
       SpeechModule?.abort();
     };
-  }, []);
+  }, [settleDrain]);
 
   const startListening = useCallback(async () => {
     if (!SpeechModule) return;
@@ -347,8 +353,12 @@ export function useSpeechRecognition(
     if (inFlightRef.current || nativeActiveRef.current) {
       userStoppedRef.current = true;
       // #9950: the replaced attempt's events are inert from here until its
-      // `end` arrives or the bounded timeout (see `nativeActiveRef`).
-      beginDrain();
+      // `end` arrives, even if permission or language resolution takes time.
+      // The bounded wait starts only after those awaits have finished.
+      if (nativeActiveRef.current) {
+        drainingRef.current = true;
+        if (abortedAtRef.current === null) abortedAtRef.current = Date.now();
+      }
       try {
         SpeechModule.abort();
       } catch {
@@ -362,37 +372,51 @@ export function useSpeechRecognition(
     userStoppedRef.current = false;
     restartCountRef.current = 0;
 
-    const { granted } = await SpeechModule.requestPermissionsAsync();
+    try {
+      const { granted } = await SpeechModule.requestPermissionsAsync();
 
-    // Unmounted, stopped or superseded while awaiting permission: bail out
-    if (!isCurrent()) return;
-
-    if (!granted) {
-      Alert.alert(
-        'Permissions Required',
-        'Microphone and speech recognition permissions are needed for voice input. Please enable them in Settings.',
-      );
-      return;
-    }
-
-    const lang = await getSpeechLang();
-
-    // Unmounted, stopped or superseded while awaiting language: bail out
-    if (!isCurrent()) return;
-
-    // #9950: never overlap the previous native attempt. Wait (bounded) for its
-    // `end`, then re-check this start is still the newest.
-    if (nativeActiveRef.current) {
-      beginDrain();
-      await new Promise<void>((resolve) => { drainWaitersRef.current.push(resolve); });
+      // Unmounted, stopped or superseded while awaiting permission: bail out
       if (!isCurrent()) return;
-    }
 
-    lastLangRef.current = lang;
-    SpeechModule.start(buildStartOptions(lang));
-    nativeActiveRef.current = true;
-    inFlightRef.current = true;
-    setIsRecognizing(true);
+      if (!granted) {
+        Alert.alert(
+          'Permissions Required',
+          'Microphone and speech recognition permissions are needed for voice input. Please enable them in Settings.',
+        );
+        return;
+      }
+
+      const lang = await getSpeechLang();
+
+      // Unmounted, stopped or superseded while awaiting language: bail out
+      if (!isCurrent()) return;
+
+      if (
+        (nativeActiveRef.current || drainingRef.current || staleEndPendingRef.current) &&
+        abortedAtRef.current !== null &&
+        Date.now() - abortedAtRef.current >= STALE_END_RECOVERY_MS
+      ) {
+        settleDrain('ended');
+      }
+
+      // #9950 / #9996: wait for the prior native end, including one still owed
+      // after a timeout, unless the recovery valve above has expired.
+      if (nativeActiveRef.current || staleEndPendingRef.current) {
+        beginDrain();
+        const outcome = await new Promise<DrainOutcome>((resolve) => { drainWaitersRef.current.push(resolve); });
+        if (!isCurrent() || outcome !== 'ended') return;
+      }
+
+      lastLangRef.current = lang;
+      SpeechModule.start(buildStartOptions(lang));
+      nativeActiveRef.current = true;
+      inFlightRef.current = true;
+      setIsRecognizing(true);
+    } finally {
+      // An early exit before the bounded wait still owes the aborted end.
+      // Reuse timeout settlement so events stay inert and recovery can run.
+      if (drainingRef.current && !drainTimerRef.current) settleDrain('timed-out');
+    }
   }, [beginDrain, settleDrain]);
 
   const stopListening = useCallback(() => {
