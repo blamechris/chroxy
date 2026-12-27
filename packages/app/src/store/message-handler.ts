@@ -2395,15 +2395,19 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
   // #10054 — mark turn activity for the background completion notice, before
   // the shared table can consume agent_busy / session_activity. Deliberately
-  // NOT gated on replay: live frames interleave with a replay of their own
-  // session, and a mark is only ever consumed by a LIVE result, which always
+  // NOT gated on replay state: live frames interleave with a replay of their
+  // own session, and a mark is only ever consumed by a LIVE result, which always
   // ends a real turn. A stale mark (from replayed frames, or a turn that ended
   // while disconnected) therefore pays out only on a genuine completion.
   // Closing frames (stream_end, tool_result) show something finished, not that
   // a turn is running, so they don't mark: SDK stall recovery can emit its
   // synthetic result and then, from the racing provider, stream_end and a
   // second result for the same turn, which must not notify twice.
-  if (msg.type !== 'result' && msg.type !== 'stream_end' && msg.type !== 'tool_result' && (
+  // Frames stamped as history (historySeq, or replayed) don't mark either: a
+  // replay chunk landing between those two results would otherwise re-arm it.
+  // Live frames never carry historySeq, so a live turn inside a replay still marks.
+  if (msg.type !== 'result' && msg.type !== 'stream_end' && msg.type !== 'tool_result' &&
+    typeof msg.historySeq !== 'number' && msg.replayed !== true && (
     isActivityEvent(msg.type) ||
     msg.type === 'agent_busy' ||
     (msg.type === 'session_activity' && msg.isBusy === true)

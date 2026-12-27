@@ -251,6 +251,27 @@ describe('background session completion notification (#10054)', () => {
     expect(dispatched()).toBe(1);
   });
 
+  it('raises one when a replay chunk lands between the stalled turn\'s two results', () => {
+    const { send, dispatched } = boot();
+    // Reconnect while BG is busy: the session list marks it, then its replay starts.
+    send({ type: 'session_list', sessions: [
+      { sessionId: ACTIVE, name: 'Active', isBusy: false },
+      { sessionId: BG, name: 'Background', isBusy: true },
+    ] });
+    send({ type: 'history_replay_start', sessionId: BG, fullHistory: true, truncated: false, latestSeq: 3 });
+    // Between chunks, _handleStreamStall's synthetic live result consumes the mark.
+    end(send, BG);
+    send({ type: 'error', sessionId: BG, code: 'stream_stall', message: 'Stream stalled' });
+    // The replay resumes with historical activity, stamped with historySeq.
+    send({ type: 'tool_start', sessionId: BG, messageId: 't1', toolUseId: 'tu1', tool: 'Bash', input: {}, historySeq: 1 });
+    send({ type: 'message', sessionId: BG, messageType: 'response', content: 'old', messageId: 'r0', historySeq: 2 });
+    send({ type: 'history_replay_end', sessionId: BG, latestSeq: 3 });
+    // The racing provider's own result for the same turn.
+    send({ type: 'stream_end', sessionId: BG, messageId: 'm1' });
+    end(send, BG);
+    expect(dispatched()).toBe(1);
+  });
+
   it('raises one per turn: a second result after the turn ended raises none', () => {
     const { send, dispatched } = boot();
     turn(send, BG);
