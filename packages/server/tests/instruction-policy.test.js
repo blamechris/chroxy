@@ -196,18 +196,25 @@ describe('BYOK instruction discovery', () => {
     assert.equal(normalizeWindowsFinalPath('\\\\?\\UNC\\server\\share\\AGENTS.md'), '\\\\server\\share\\AGENTS.md')
     assert.equal(normalizeWindowsFinalPath('\\\\?\\unc\\Server\\Share\\AGENTS.md'), '\\\\Server\\Share\\AGENTS.md')
 
-    let windowsProbe
+    const windowsPath = 'C:\\Repo\\AGENTS.md'
+    const windowsStat = { dev: 1n, ino: 7n, isFile: () => true, isSymbolicLink: () => false }
     assert.equal(await resolveOpenedFilePath(7, {
       platform: 'win32',
-      systemRoot: 'C:\\Windows',
-      runProbe: async (...args) => {
-        windowsProbe = args
-        return { stdout: '\\\\?\\C:\\Repo\\AGENTS.md', stderr: '' }
-      },
-    }), 'C:\\Repo\\AGENTS.md')
-    assert.deepEqual(windowsProbe[1].slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'])
-    assert.equal(windowsProbe[1].includes('-ExecutionPolicy'), false)
-    assert.equal(windowsProbe[2].stdio[0], 7)
+      instructionRoot: 'C:\\Repo',
+      expectedPath: windowsPath,
+      fstatFile: async () => windowsStat,
+      lstatFile: async path => path === 'C:\\Repo'
+        ? { ...windowsStat, ino: 2n, isDirectory: () => true }
+        : windowsStat,
+      realpathFile: async () => windowsPath,
+      runProbe: () => assert.fail('Windows must not invoke a helper'),
+      spawnProcess: () => assert.fail('Windows must not spawn a helper'),
+    }), windowsPath)
+    await assert.rejects(resolveOpenedFilePath(7, {
+      platform: 'win32',
+      runProbe: () => assert.fail('Windows must not invoke a helper'),
+      spawnProcess: () => assert.fail('Windows must not spawn a helper'),
+    }), /requires an instruction root and expected path/)
   })
 
   it('reads an ordinary source only after the host proves the opened descriptor path', async () => {
@@ -229,7 +236,7 @@ describe('BYOK instruction discovery', () => {
       writeFileSync(path, 'WINDOWS OPENED FILE POSITIVE')
       const expectedPath = realpathSync.native(path)
       handle = await openNoFollow(path, fsConstants.O_RDONLY)
-      const openedPath = await resolveOpenedFilePath(handle.fd)
+      const openedPath = await resolveOpenedFilePath(handle.fd, { instructionRoot: root, expectedPath })
       assert.equal(openedPath.toLowerCase(), expectedPath.toLowerCase())
       assert.equal(
         await readRegularInstructionFile(path.toUpperCase(), {

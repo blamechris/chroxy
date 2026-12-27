@@ -1,11 +1,11 @@
 import { constants as fsConstants } from 'fs'
 import { homedir } from 'os'
-import { join, relative, resolve, sep } from 'path'
+import { join, relative, resolve, sep, win32 } from 'path'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { realpath } from 'fs/promises'
 import { openNoFollow } from './ws-file-ops/open-nofollow.js'
-import { isPathWithin } from './utils/path-containment.js'
+import { isPathWithin, makeIsPathWithin } from './utils/path-containment.js'
 import { resolveTargetComponentwiseAsync } from './utils/componentwise-resolver.js'
 import { resolveOpenedFilePath } from './utils/opened-file-path.js'
 import { PROJECT_INSTRUCTION_BUDGET_BYTES } from './provider-customization.js'
@@ -36,9 +36,9 @@ function fail(message) {
   throw new Error(`Instruction policy: ${message}`)
 }
 
-function sameInstructionPath(left, right) {
-  return process.platform === 'win32'
-    ? resolve(left).toLowerCase() === resolve(right).toLowerCase()
+function sameInstructionPath(left, right, platform) {
+  return platform === 'win32'
+    ? win32.resolve(left).toLowerCase() === win32.resolve(right).toLowerCase()
     : resolve(left) === resolve(right)
 }
 
@@ -47,15 +47,17 @@ async function verifyOpenedInstructionHandle(handle, {
   expectedPath,
   displayPath,
   resolveOpenedPath,
+  platform,
 }) {
   if (!instructionRoot) return
   let openedPath
   try {
-    openedPath = await resolveOpenedPath(handle.fd)
+    openedPath = await resolveOpenedPath(handle.fd, { instructionRoot, expectedPath, platform })
   } catch (err) {
     throw new Error(`Instruction source '${displayPath}' opened-file identity cannot be verified: ${err.message}`, { cause: err })
   }
-  if (!isPathWithin(openedPath, instructionRoot) || !sameInstructionPath(openedPath, expectedPath)) {
+  const withinRoot = platform === 'win32' ? makeIsPathWithin(win32) : isPathWithin
+  if (!withinRoot(openedPath, instructionRoot) || !sameInstructionPath(openedPath, expectedPath, platform)) {
     fail(`source '${displayPath}' opened outside its verified instruction path`)
   }
 }
@@ -69,6 +71,7 @@ export async function readRegularInstructionFile(path, {
   instructionRoot,
   expectedPath = path,
   resolveOpenedPath = resolveOpenedFilePath,
+  platform = process.platform,
 } = {}) {
   let handle
   try {
@@ -82,7 +85,7 @@ export async function readRegularInstructionFile(path, {
     if (!stat.isFile()) fail(`source '${displayPath}' is not a regular file`)
     if (stat.size > maxBytes) fail(`source '${displayPath}' exceeds ${maxBytes} bytes`)
     await verifyOpenedInstructionHandle(handle, {
-      instructionRoot, expectedPath, displayPath, resolveOpenedPath,
+      instructionRoot, expectedPath, displayPath, resolveOpenedPath, platform,
     })
     const buffer = Buffer.allocUnsafe(maxBytes + 1)
     let offset = 0
@@ -92,7 +95,7 @@ export async function readRegularInstructionFile(path, {
       offset += bytesRead
     }
     await verifyOpenedInstructionHandle(handle, {
-      instructionRoot, expectedPath, displayPath, resolveOpenedPath,
+      instructionRoot, expectedPath, displayPath, resolveOpenedPath, platform,
     })
     if (offset > maxBytes) fail(`source '${displayPath}' grew beyond ${maxBytes} bytes while being read`)
     if (offset === 0) fail(`source '${displayPath}' is empty`)
