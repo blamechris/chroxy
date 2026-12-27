@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -6,6 +6,10 @@ import { tmpdir } from 'os'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 import { resolveClaudeCliModelId, CLAUDE_FALLBACK_MODELS } from '../src/claude-model-catalog.js'
 import { classifyModelError, MODEL_UNAVAILABLE_CODE } from '../src/claude-tui/model-error.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 /**
  * #8934 — a claude-tui session created with a roster short id (`haiku-5-5`)
@@ -64,7 +68,7 @@ describe('ClaudeTuiSession --model argv (#8934)', () => {
 
   async function spawnedModelArg(model) {
     session = new ClaudeTuiSession({
-      cwd: '/tmp', port: 15990, skillsDir: join(fakeHome, 'skills'), repoSkillsDir: null, model,
+      cwd: sessionCwd, port: 15990, skillsDir: join(fakeHome, 'skills'), repoSkillsDir: null, model,
     })
     mkdirSync(join(fakeHome, 'skills'), { recursive: true })
     session._sessionId = 'argv-8934-uuid'
@@ -96,7 +100,7 @@ describe('ClaudeTuiSession --model argv (#8934)', () => {
 
   async function refusedSpawn(model) {
     session = new ClaudeTuiSession({
-      cwd: '/tmp', port: 15991, skillsDir: join(fakeHome, 'skills'), repoSkillsDir: null, model,
+      cwd: sessionCwd, port: 15991, skillsDir: join(fakeHome, 'skills'), repoSkillsDir: null, model,
     })
     mkdirSync(join(fakeHome, 'skills'), { recursive: true })
     session._sessionId = 'argv-8934-uuid'
@@ -186,7 +190,7 @@ describe('ClaudeTuiSession — rejected model reported at the first-output watch
   // generous value so a slow runner cannot trip it.
   function turnSession({ reply = '', echo = '', firstOutputTimeoutMs = 600 } = {}) {
     session = new ClaudeTuiSession({
-      cwd: '/tmp', skillsDir, repoSkillsDir: null, model: 'haiku-5-5',
+      cwd: sessionCwd, skillsDir, repoSkillsDir: null, model: 'haiku-5-5',
       loginProbeRunner: async () => ({ status: 0, stdout: '{"loggedIn":true}', stderr: '' }),
       resultTimeoutMs: 5000, hardTimeoutMs: 5000, streamStallTimeoutMs: 5000, firstOutputTimeoutMs,
     })

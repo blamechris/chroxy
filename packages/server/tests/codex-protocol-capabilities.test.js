@@ -1,4 +1,4 @@
-import { describe, it, mock } from 'node:test'
+import { describe, it, mock, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'events'
 import { mkdtempSync, rmSync } from 'fs'
@@ -19,6 +19,10 @@ import {
 import { CodexAppServerSession } from '../src/codex-app-server-session.js'
 import { CodexAppServerClient } from '../src/codex-app-server-client.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 // #7724 (CDX-1) — the codex app-server version gate. Three invariants, each with
 // its own failure-direction proof:
@@ -390,7 +394,7 @@ describe('CodexAppServerClient — JSON-RPC error codes (#7724)', () => {
     const mgr = await mkManager(t)
     const events = []
     mgr.on('session_create_failed', (e) => events.push(e))
-    mgr.createSession({ cwd: '/tmp', provider: REJECT_PROVIDER })
+    mgr.createSession({ cwd: sessionCwd, provider: REJECT_PROVIDER })
     await new Promise((r) => setImmediate(r))
     await new Promise((r) => setImmediate(r))
 
@@ -404,7 +408,7 @@ describe('CodexAppServerClient — JSON-RPC error codes (#7724)', () => {
     const mgr = await mkManager(t)
     const events = []
     mgr.on('session_restore_failed', (e) => events.push(e))
-    mgr.createSession({ cwd: '/tmp', provider: REJECT_PROVIDER, isRestore: true })
+    mgr.createSession({ cwd: sessionCwd, provider: REJECT_PROVIDER, isRestore: true })
     await new Promise((r) => setImmediate(r))
     await new Promise((r) => setImmediate(r))
 
@@ -431,7 +435,7 @@ describe('CodexAppServerClient — JSON-RPC error codes (#7724)', () => {
 function mkSession(t, extraOpts = {}) {
   const sk = mkdtempSync(join(tmpdir(), 'chroxy-cdx1-'))
   t.after(() => rmSync(sk, { recursive: true, force: true }))
-  return new CodexAppServerSession({ cwd: '/tmp', skillsDir: sk, repoSkillsDir: null, ...extraOpts })
+  return new CodexAppServerSession({ cwd: sessionCwd, skillsDir: sk, repoSkillsDir: null, ...extraOpts })
 }
 
 /**

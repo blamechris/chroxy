@@ -9,6 +9,10 @@ import { SdkSession } from '../src/sdk-session.js'
 import { CliSession } from '../src/cli-session.js'
 import { SessionManager } from '../src/session-manager.js'
 import { _resetClaudeLoginKindForTests, _setClaudeLoginKindForTests, CLAUDE_LOGIN_KINDS, isApiKeySource } from '../src/claude-login-kind.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 /**
  * #9659 — the billing label follows the kind of login the host `claude` uses,
@@ -249,7 +253,7 @@ describe('SDK sessions record the credential they use (#9659)', () => {
   let session
   beforeEach(() => {
     _resetClaudeLoginKindForTests()
-    session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile() })
+    session = new SdkSession({ cwd: sessionCwd, stateFilePath: tmpStateFile() })
     session._fetchSupportedModels = () => {}
   })
   afterEach(() => { session.destroy(); _resetClaudeLoginKindForTests() })
@@ -303,9 +307,9 @@ describe('session list shows the credential the session used (#9659)', () => {
 
   const withManager = async (env, fn) => withEnv({ ...CLEAN_ENV, ...env }, async () => {
     _resetClaudeLoginKindForTests()
-    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: '/tmp', stateFilePath: tmpStateFile() })
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: sessionCwd, stateFilePath: tmpStateFile() })
     try {
-      mgr.createSession({ name: 'billing', cwd: '/tmp', provider: 'claude-sdk' })
+      mgr.createSession({ name: 'billing', cwd: sessionCwd, provider: 'claude-sdk' })
       const [entry] = mgr._sessions.values()
       return await fn(mgr, entry)
     } finally {

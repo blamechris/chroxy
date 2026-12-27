@@ -19,7 +19,7 @@
  *      inside a mocked backend, so nothing noticed if the handler stopped being
  *      synchronous. These cells call the handler itself.
  */
-import { describe, it, before, beforeEach, afterEach } from 'node:test'
+import { describe, it, before, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
@@ -34,6 +34,10 @@ import {
 } from '../src/environments/destroy-with-sessions.js'
 import { createSpy, makeSessionIndexCtx, nsCtx } from './test-helpers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 before(async () => {
   const { registerProvider } = await import('../src/providers.js')
@@ -108,7 +112,7 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     mgr = new SessionManager({
       skipPreflight: true,
       maxSessions: 10,
-      defaultCwd: '/tmp',
+      defaultCwd: sessionCwd,
       stateFilePath: join(tmpDir, 'session-state.json'),
       environmentManager: envManager,
     })
@@ -119,7 +123,7 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  const makeEnv = (name = 'atom') => envManager.create({ name, cwd: '/tmp' })
+  const makeEnv = (name = 'atom') => envManager.create({ name, cwd: sessionCwd })
 
   /** The wire-level create: the real handler, real SessionManager, real EnvironmentManager. */
   function makeHandlerCtx() {
@@ -155,7 +159,7 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
   // Registered provider name for direct `createSession` calls that must NOT go
   // through the handler's `getContainerInfo` (a replayed create).
   const createDirect = (env) => mgr.createSession({
-    cwd: '/tmp', provider: 'test-env-atomicity', environmentId: env.id, containerId: env.containerId,
+    cwd: sessionCwd, provider: 'test-env-atomicity', environmentId: env.id, containerId: env.containerId,
   })
 
   async function parkRestart(env) {

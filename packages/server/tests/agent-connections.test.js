@@ -9,6 +9,10 @@ import { validateConfig } from '../src/config.js'
 import { listProviders, registerProvider } from '../src/providers.js'
 import { SessionManager } from '../src/session-manager.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { makeTempDir } from './helpers/entry-point-call-site.js'
+
+const sessionCwd = makeTempDir('chroxy-session-cwd-')
+after(() => rmSync(sessionCwd, { recursive: true, force: true }))
 
 class ConnectionFixtureSession extends EventEmitter {
   static agentConnectionRoutes = ['api', 'local']
@@ -262,7 +266,7 @@ describe('SessionManager explicit connection create/restore', () => {
     return new SessionManager({
       skipPreflight: true,
       maxSessions: 5,
-      defaultCwd: '/tmp',
+      defaultCwd: sessionCwd,
       stateFilePath: file,
       agentConnections: definitions,
       agentConnectionDeps: {
@@ -321,7 +325,7 @@ describe('SessionManager explicit connection create/restore', () => {
     }
     const mgr = new SessionManager({
       maxSessions: 5,
-      defaultCwd: '/tmp',
+      defaultCwd: sessionCwd,
       stateFilePath: stateFile('verified-binary'),
       agentConnections: [definition],
     })
@@ -346,7 +350,7 @@ describe('SessionManager explicit connection create/restore', () => {
     }
     const mgr = new SessionManager({
       maxSessions: 5,
-      defaultCwd: '/tmp',
+      defaultCwd: sessionCwd,
       stateFilePath: stateFile('verified-native-binary'),
       agentConnections: [definition],
       binaryProvenanceMode: 'block',
