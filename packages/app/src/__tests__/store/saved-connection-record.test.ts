@@ -159,10 +159,21 @@ describe('legacy migration (#9939)', () => {
     expect(await loadConnection()).toEqual(A);
   });
 
-  it('migrates a pre-#5518 record with no metadata', async () => {
+  it('does not migrate a url+token pair that has no metadata to cross-check, and removes it', async () => {
+    // An old install with server A's pair, then the old writer saved B's url and
+    // crashed before writing B's token or metadata: url=B, token=A, no metadata.
+    mockStore.mem = { [LEGACY_URL]: B.url, [LEGACY_TOKEN]: A.token };
+    expect(await loadConnection()).toBeNull();
+    // No record is written, and the unverifiable legacy keys are gone.
+    expect(mockStore.mem).toEqual({});
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalledWith(RECORD_KEY, expect.anything());
+    expect(await loadConnection()).toBeNull();
+  });
+
+  it('a metadata-less legacy pair is also dropped when its own pair is consistent (cannot be told apart)', async () => {
     mockStore.mem = { [LEGACY_URL]: B.url, [LEGACY_TOKEN]: B.token };
-    expect(await loadConnection()).toEqual({ url: B.url, token: B.token });
-    expect(Object.keys(mockStore.mem)).toEqual([RECORD_KEY]);
+    expect(await loadConnection()).toBeNull();
+    expect(mockStore.mem).toEqual({});
   });
 
   // Migration makes four mutations: write the record, delete token, url, meta.

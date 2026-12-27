@@ -1847,16 +1847,19 @@ function serializeSavedConnectionRecord(url: string, token: string, extras?: Sav
  * trusted. The old writer stored url, then token, then metadata, so an
  * interrupted write left the new URL beside the previous server's token and
  * metadata. Fail safe: a missing url or token, an unreadable metadata blob, or
- * metadata whose endpoints do not include the url is no record at all. (A
- * record that predates the metadata blob carries nothing to check against and
- * is accepted as before.)
+ * metadata whose endpoints do not include the url is no record at all. A pair
+ * with no metadata blob at all carries nothing to check against, so it cannot
+ * be told from a url written beside the previous server's token; it is
+ * `UNVERIFIABLE_LEGACY` and the caller discards it rather than trusting it.
  */
-async function readLegacyConnection(): Promise<SavedConnection | null> {
+const UNVERIFIABLE_LEGACY = Symbol('unverifiable-legacy-connection');
+
+async function readLegacyConnection(): Promise<SavedConnection | null | typeof UNVERIFIABLE_LEGACY> {
   const url = await SecureStore.getItemAsync(LEGACY_KEY_URL);
   const token = await SecureStore.getItemAsync(LEGACY_KEY_TOKEN);
   if (!url || !token) return null;
   const rawMeta = await SecureStore.getItemAsync(LEGACY_KEY_LAN_META);
-  if (!rawMeta) return { url, token };
+  if (!rawMeta) return UNVERIFIABLE_LEGACY;
   let meta: Record<string, unknown>;
   try {
     const parsed = JSON.parse(rawMeta) as unknown;
@@ -1894,6 +1897,14 @@ async function migrateLegacyConnection(): Promise<SavedConnection | null> {
   const raw = await SecureStore.getItemAsync(STORAGE_KEY_CONNECTION);
   if (raw !== null) return parseSavedConnectionRecord(raw);
   const legacy = await readLegacyConnection();
+  if (legacy === UNVERIFIABLE_LEGACY) {
+    // Never pair a url with a token we cannot prove belongs to it (it could be
+    // a new server's url beside the old server's token). Drop the pair so it is
+    // not retried every launch and the stale token does not linger; the user
+    // re-pairs once.
+    await deleteLegacyConnectionKeys().catch(() => {});
+    return null;
+  }
   if (!legacy) return null;
   try {
     await SecureStore.setItemAsync(STORAGE_KEY_CONNECTION, serializeSavedConnectionRecord(legacy.url, legacy.token, legacy));
