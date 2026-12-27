@@ -64,6 +64,8 @@ export function installVirtualClock({ now = 1_700_000_000_000 } = {}) {
   return {
     now: () => current,
     pending: () => queue.filter((e) => !e.cancelled).length,
+    /** The due time of the next scheduled callback, or Infinity. */
+    nextDue: () => queue.reduce((at, e) => (e.cancelled ? at : Math.min(at, e.at)), Infinity),
     flush() { runDue(current) },
     advance(ms) {
       const target = current + ms

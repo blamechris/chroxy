@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { runInReplayLane, replayLaneDepth, estimateFrameBytes, REPLAY_LANE_PRIORITY, REPLAY_LANE_MAX_YIELDS, REPLAY_LANE_MAX_PARKED_MS } from '../src/replay-lane.js'
 import { installVirtualClock } from './virtual-clock.js'
+import { REPLAY_PACE_FALLBACK_MS } from '../src/replay-pacing.js'
 import { sendChunkedWithBackpressure, scheduleAfterDrain, REPLAY_ADMIT_CEILING, REPLAY_OVERSIZE_RESUME_THRESHOLD } from '../src/ws-history.js'
 
 function makeSocket() {
@@ -689,12 +690,14 @@ describe('#9924 R9 — a job parked too often or too long finishes a quantum bef
       laneKey: 'a', emit: (e) => { writtenA++; ws.send(JSON.stringify(e)) }, onDone: () => { doneA++ },
     })
     const initial = writtenA
-    // Each switch replay fills the buffer past the pause threshold and ends, so A
-    // resumes onto a full buffer and waits for a drain; the next switch arrives
-    // during that wait. Without the bound A would step aside every time and never
-    // write again until the switching stopped.
+    // Each switch replay fills the buffer past the pause threshold and ends (each of
+    // its 40 KB entries alone is over the paced 32 KB), so A resumes onto a full
+    // buffer and waits for a drain; the next switch arrives during that wait.
+    // Without the bound A would step aside every time and never write again until
+    // the switching stopped.
+    const switchBody = 'q'.repeat(40 * 1024)
     for (let k = 0; k < 40; k++) {
-      sendChunkedWithBackpressure(ws, Array.from({ length: 13 }, (_, i) => ({ i, body })), {
+      sendChunkedWithBackpressure(ws, Array.from({ length: 13 }, (_, i) => ({ i, body: switchBody })), {
         laneKey: `s${k}`, preempt: true, emit: (e) => ws.send(JSON.stringify(e)), onDone: () => {},
       })
       clock.advance(20) // A, waiting for a drain, steps aside (unless it is immune)
@@ -705,8 +708,9 @@ describe('#9924 R9 — a job parked too often or too long finishes a quantum bef
       }
     }
     const duringStorm = writtenA - initial
-    // One chunk (13 of these entries) for every REPLAY_LANE_MAX_YIELDS + 1 switches.
-    assert.ok(duringStorm >= 13 * Math.floor(40 / (REPLAY_LANE_MAX_YIELDS + 1)), `A kept writing while the sessions switched (${duringStorm} entries)`)
+    // A quantum (what fits under the paced 32 KB threshold: two of these 20 KB
+    // entries) for every REPLAY_LANE_MAX_YIELDS + 1 switches.
+    assert.ok(duringStorm >= Math.floor(40 / (REPLAY_LANE_MAX_YIELDS + 1)), `A kept writing while the sessions switched (${duringStorm} entries)`)
     for (let i = 0; i < 5000 && replayLaneDepth(ws) > 0; i++) { ws.bufferedAmount = 0; clock.advance(20) }
     assert.equal(doneA, 1)
     assert.equal(writtenA, 200)
@@ -720,25 +724,35 @@ describe('#9924 R10 — a loop waiting for a drain steps aside for the session j
   afterEach(() => clock.uninstall())
 
   it('an oversized entry waiting for room does not hold the lane against a switch', () => {
+    // Live traffic holds the buffer at 100 KB: above the paced 32 KB, under the
+    // fixed thresholds, so each wait here ends only through the 5 s fallback.
     const ws = makeSocket()
+    const HELD = 100 * 1024
     const log = []
-    // A: one entry over the admit room, behind a buffer that drains slowly.
-    ws.bufferedAmount = 200 * 1024
+    ws.bufferedAmount = HELD
+    // A: one 400 KB entry, waiting for room.
     sendChunkedWithBackpressure(ws, [{ tag: 'A', body: 'x'.repeat(400 * 1024) }], {
       laneKey: 'a',
       emit: (e) => { log.push(e.tag); ws.send(JSON.stringify(e)) },
       onDone: () => log.push('A:end'),
     })
     assert.deepEqual(log, [], 'A waits for room')
+    clock.advance(1000)
+    // B: the session the client just opened.
+    const openedAt = clock.now()
+    let bAt = null
     sendChunkedWithBackpressure(ws, [{ tag: 'B', body: 'small' }], {
       laneKey: 'b',
       preempt: true,
-      emit: (e) => { log.push(e.tag); ws.send(JSON.stringify(e)) },
+      emit: (e) => { log.push(e.tag); bAt = clock.now() - openedAt; ws.send(JSON.stringify(e)) },
       onDone: () => log.push('B:end'),
     })
-    clock.advance(20) // one poll: still above A's threshold, B takes the lane
-    assert.deepEqual(log.slice(0, 2), ['B', 'B:end'], `B went first: ${log.join(',')}`)
-    for (let i = 0; i < 200 && replayLaneDepth(ws) > 0; i++) { ws.bufferedAmount = 0; clock.advance(20) }
-    assert.deepEqual(log, ['B', 'B:end', 'A', 'A:end'])
+    // A steps aside at its next poll, so B's own wait (and its fallback clock)
+    // starts now. Without that, B would get the lane only when A's stall ends
+    // (its fallback, 4 s on) and then begin a 5 s wait of its own.
+    for (let i = 0; i < 1000 && bAt === null; i++) { ws.bufferedAmount = HELD; clock.advance(20) }
+    assert.ok(bAt !== null && bAt <= REPLAY_PACE_FALLBACK_MS + 40, `B was written ${bAt} ms after it was opened`)
+    for (let i = 0; i < 2000 && replayLaneDepth(ws) > 0; i++) { ws.bufferedAmount = 0; clock.advance(20) }
+    assert.deepEqual(log, ['B', 'B:end', 'A', 'A:end'], `B went first: ${log.join(',')}`)
   })
 })

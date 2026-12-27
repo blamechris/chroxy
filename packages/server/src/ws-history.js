@@ -14,6 +14,7 @@ import { isBoundClient } from './environments/authority.js'
 import { sendRawTransport, isPrincipalClient } from './principal-policy.js'
 import { streamKindOf, permissionOutcomeDecision } from './session-message-history.js'
 import { runInReplayLane, estimateFrameBytes, REPLAY_LANE_PRIORITY } from './replay-lane.js'
+import { markReplayFlush, replayAwaitsDeflate, REPLAY_DEFLATE_RECHECK_MS, REPLAY_PACE_MIN_BYTES, REPLAY_PACE_FALLBACK_MS } from './replay-pacing.js'
 import { CLIENT_EVICT_THRESHOLD } from './ws-client-sender.js'
 import { evictionBackoffKey } from './eviction-backoff.js'
 import { createKeyPair, deriveSharedKey, deriveConnectionKey, signExchangeKey } from '@chroxy/store-core/crypto'
@@ -84,11 +85,20 @@ function permissionModesForProvider(provider) {
 // not draining and arrive only after the park had ended. Do not hardcode a
 // number here — `tests/ws-history-backpressure-cap.test.js` pins that the socket
 // is closed at exactly the shared value.
+//
+// #9924: the shared paced loop (`sendChunkedWithBackpressure`) pauses at
+// REPLAY_PACE_MIN_BYTES with an admission ceiling of twice that (replay-pacing.js),
+// so a reply that is not paced is not queued seconds behind a replay on a slow
+// link; this and REPLAY_ADMIT_CEILING are what it falls back to.
+// A drain wait that cannot reach its paced threshold accepts the fixed one after
+// REPLAY_PACE_FALLBACK_MS, so pacing never brings the max-wait close nearer.
 const BACKPRESSURE_PAUSE_THRESHOLD = 256 * 1024
 // #9924 — the most the paced loop may have queued on the socket after admitting
 // one entry. Half the 1 MB eviction limit (ws-client-sender.js), leaving the
 // other half for frames that are never paced (live broadcasts, replies). An
-// entry estimated above it is written only onto a fully drained buffer.
+// entry estimated above it is written only onto a fully drained buffer. On a
+// measured slow link the loop uses a lower ceiling in the same proportion to
+// its pause threshold (see BACKPRESSURE_PAUSE_THRESHOLD).
 export const REPLAY_ADMIT_CEILING = 512 * 1024
 // #9924 — how far the buffer must drain before an entry too big for the ceiling
 // is written. Not zero: on a slow link with live traffic flowing the buffer may
@@ -251,8 +261,30 @@ export function wasClosedForReplayDrainTimeout(ws) {
  *    threshold; when it returns true it has taken the wait over (the shared loop
  *    steps aside for the session the client just opened, R10) and the wait ends
  *    without calling `fn` or `onCancel`.
+ *  - `fallbackThreshold`: a higher threshold the wait accepts once it has waited
+ *    REPLAY_PACE_FALLBACK_MS. The shared loop pauses at the paced 32 KB
+ *    (replay-pacing.js); this is the fixed one it would have used before, so a
+ *    buffer that live traffic keeps above the paced threshold resumes as it did
+ *    then rather than reaching the max-wait close. `fn` is then called with
+ *    `{ relaxed: true }`.
+ *  - `startedAt`: when the stall this wait belongs to began (default: now). The
+ *    max-wait close and the fallback both count from it, so a caller that parks
+ *    again without having written (the shared loop: a fallback resume whose next
+ *    entry still does not fit) continues ONE no-progress deadline instead of
+ *    starting another BACKPRESSURE_MAX_WAIT_MS.
+ *
+ * #9924: besides the poll, the wait queues an empty write behind what the socket
+ * holds (replay-pacing.js `markReplayFlush`) and checks again the moment that
+ * write completes, so a fast link is refilled as soon as the socket has sent its
+ * bytes instead of idling until the next poll. One mark is pending per socket;
+ * a check that still finds too much marks again behind whatever the socket now
+ * holds, and every way out of the wait withdraws its callback. When the socket
+ * has sent everything and the rest is still being compressed, there is nothing
+ * to mark behind, so it looks again after REPLAY_DEFLATE_RECHECK_MS. The poll
+ * remains the backstop (a socket with no write queue to mark) and is the only
+ * place the max-wait close and `interrupt` run.
  */
-export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRESHOLD, onCancel, interrupt } = {}) {
+export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRESHOLD, onCancel, interrupt, fallbackThreshold, startedAt } = {}) {
   const cancel = () => { if (onCancel) onCancel() }
   if (ws.readyState !== 1) {
     cancel()
@@ -263,18 +295,55 @@ export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRE
     setImmediate(fn)
     return
   }
-  const start = Date.now()
-  const poll = () => {
+  const start = typeof startedAt === 'number' ? startedAt : Date.now()
+  let timer = null
+  let soon = null
+  let unmark = null
+  let over = false
+  const end = () => {
+    over = true
+    if (timer) clearTimeout(timer)
+    timer = null
+    if (soon) clearTimeout(soon)
+    soon = null
+    if (unmark) unmark()
+    unmark = null
+  }
+  const watch = () => {
+    if (!unmark) unmark = markReplayFlush(ws, () => { unmark = null; check(false) })
+    if (!unmark && !soon && replayAwaitsDeflate(ws)) {
+      soon = setTimeout(() => { soon = null; check(false) }, REPLAY_DEFLATE_RECHECK_MS)
+    }
+  }
+  const check = (polled) => {
+    if (over) return
     if (ws.readyState !== 1) {
+      end()
       cancel()
       return
     }
-    if ((ws.bufferedAmount || 0) <= threshold) {
+    const nowBytes = ws.bufferedAmount || 0
+    if (nowBytes <= threshold) {
+      end()
       setImmediate(fn)
       return
     }
-    if (interrupt && interrupt()) return
+    if (fallbackThreshold !== undefined && nowBytes <= fallbackThreshold && Date.now() - start >= REPLAY_PACE_FALLBACK_MS) {
+      end()
+      setImmediate(() => fn({ relaxed: true }))
+      return
+    }
+    // Still too much: wait for what the socket holds now to be sent (bytes written
+    // after the last mark, compressed frames that deflate has since handed over),
+    // or, when all of it is still being compressed, look again in a moment.
+    watch()
+    if (!polled) return
+    if (interrupt && interrupt()) {
+      end()
+      return
+    }
     if (Date.now() - start >= BACKPRESSURE_MAX_WAIT_MS) {
+      end()
       log.warn(`replay/flush drain stalled >${BACKPRESSURE_MAX_WAIT_MS}ms (bufferedAmount=${ws.bufferedAmount}) — closing socket so the client reconnects`)
       // #9924: a backpressure close like 4008, so the device's next connect is
       // reduced too (ws-server.js reads this on close).
@@ -283,9 +352,14 @@ export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRE
       cancel()
       return
     }
-    setTimeout(poll, BACKPRESSURE_POLL_INTERVAL_MS)
+    timer = setTimeout(poll, BACKPRESSURE_POLL_INTERVAL_MS)
   }
-  setTimeout(poll, BACKPRESSURE_POLL_INTERVAL_MS)
+  const poll = () => {
+    timer = null
+    check(true)
+  }
+  watch()
+  timer = setTimeout(poll, BACKPRESSURE_POLL_INTERVAL_MS)
 }
 
 // #7460 / #7480 / #7485 — THE implementation of the #4833 chunk-and-drain loop.
@@ -361,7 +435,11 @@ const REPLAY_CHUNK_SIZE = 20
  * keep the order of their start frames. A call queued behind another runs none
  * of its hooks if the socket closes before its turn (there is nobody to tell).
  * Each entry must also fit under REPLAY_ADMIT_CEILING beside what the socket has
- * queued; one that does not waits (via the same drain park) for room.
+ * queued; one that does not waits (via the same drain park) for room. Both the
+ * pause threshold and that ceiling are the small paced ones (32 / 64 KB,
+ * replay-pacing.js), so little is queued ahead of a reply on a slow link, and its
+ * drain waits resume the moment the socket has sent what it held (a flush mark)
+ * so a fast one is not slowed.
  *
  *  - `preempt: true` (the replay of the session the client just opened) makes a
  *    running loop step aside at its next chunk boundary: it is parked with the
@@ -407,11 +485,28 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
     let catchUpPasses = 0
     // R10: while a loop waits for the buffer to drain, the session the client has
     // just opened may take the lane over; this loop resumes at `offset` later.
-    const stepAside = (offset) => lane.shouldYield() && lane.yield(() => sendChunk(offset))
-    const park = (offset, threshold) => {
+    // #9924: when this loop's current stall began (its first park since it last
+    // wrote an entry, or since it last got the lane back). Every wait of one stall
+    // shares the drain wait's no-progress deadline and fallback clock.
+    let stallSince = null
+    const resumeAfterYield = (offset) => () => { stallSince = null; sendChunk(offset) }
+    const stepAside = (offset) => lane.shouldYield() && lane.yield(resumeAfterYield(offset))
+    // #9924: the loop pauses at REPLAY_PACE_MIN_BYTES (replay-pacing.js), so a
+    // frame that is not paced (the answer to a tap) does not wait seconds behind
+    // the replay on a slow link; the admission ceiling is twice it, the same 1:2
+    // as the fixed BACKPRESSURE_PAUSE_THRESHOLD / REPLAY_ADMIT_CEILING a relaxed
+    // chunk uses.
+    const admitCeiling = (pause) => pause * (REPLAY_ADMIT_CEILING / BACKPRESSURE_PAUSE_THRESHOLD)
+    // `fixed`: the threshold this wait would have had before pacing; a wait that
+    // cannot reach the paced one accepts it after REPLAY_PACE_FALLBACK_MS, and the
+    // chunk it resumes runs on the fixed thresholds (`relaxed`).
+    const park = (offset, threshold, fixed) => {
       if (onPause) onPause()
-      scheduleAfterDrain(ws, () => sendChunk(offset), {
-        ...(threshold === undefined ? {} : { threshold }),
+      if (stallSince === null) stallSince = Date.now()
+      scheduleAfterDrain(ws, (resumed) => sendChunk(offset, resumed?.relaxed === true), {
+        threshold: threshold === undefined ? REPLAY_PACE_MIN_BYTES : threshold,
+        fallbackThreshold: fixed === undefined ? BACKPRESSURE_PAUSE_THRESHOLD : fixed,
+        startedAt: stallSince,
         onCancel: release,
         interrupt: () => stepAside(offset),
       })
@@ -461,10 +556,11 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       estimates.set(j, bytes)
       return bytes
     }
-    const admitThreshold = (j) => {
+    const admitThreshold = (j, pause) => {
       const bytes = estimate(j)
-      if (bytes === undefined || bytes === SKIP || bytes <= REPLAY_ADMIT_CEILING - BACKPRESSURE_PAUSE_THRESHOLD) return undefined
-      return Math.max(REPLAY_ADMIT_CEILING - bytes, REPLAY_OVERSIZE_RESUME_THRESHOLD)
+      const ceiling = admitCeiling(pause)
+      if (bytes === undefined || bytes === SKIP || bytes <= ceiling - pause) return undefined
+      return Math.max(ceiling - bytes, REPLAY_OVERSIZE_RESUME_THRESHOLD)
     }
     // R6: the snapshot is out; take what the caller says was recorded since.
     const refill = () => {
@@ -475,7 +571,7 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       for (const entry of more) slice.push(entry)
       return true
     }
-    const sendChunk = (offset) => {
+    const sendChunk = (offset, relaxed = false) => {
       if (ws.readyState !== 1) {
         abort()
         return
@@ -484,9 +580,10 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       // this loop resumes from `offset` once it is the lane's writer again.
       if (lane.shouldYield()) {
         if (onPause) onPause()
-        if (lane.yield(() => sendChunk(offset))) return
+        if (lane.yield(resumeAfterYield(offset))) return
       }
-      if ((ws.bufferedAmount || 0) > BACKPRESSURE_PAUSE_THRESHOLD) {
+      const pause = relaxed ? BACKPRESSURE_PAUSE_THRESHOLD : REPLAY_PACE_MIN_BYTES
+      if ((ws.bufferedAmount || 0) > pause) {
         park(offset)
         return
       }
@@ -494,12 +591,14 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       const end = Math.min(offset + REPLAY_CHUNK_SIZE, slice.length)
       let nextOffset = end
       let roomFor
+      let roomForFixed
       let wrote = false
       for (let j = offset; j < end; j++) {
-        const threshold = admitThreshold(j)
+        const threshold = admitThreshold(j, pause)
         if (threshold !== undefined && (ws.bufferedAmount || 0) > threshold) {
           nextOffset = j
           roomFor = threshold
+          roomForFixed = admitThreshold(j, BACKPRESSURE_PAUSE_THRESHOLD)
           break
         }
         if (estimates.get(j) === SKIP) continue
@@ -516,16 +615,19 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
           finish(() => onError(err, slice[j], base + j))
           return
         }
-        if (j + 1 < end && (ws.bufferedAmount || 0) > BACKPRESSURE_PAUSE_THRESHOLD) {
+        if (j + 1 < end && (ws.bufferedAmount || 0) > pause) {
           nextOffset = j + 1
           break
         }
       }
       // R9: a job made immune after being parked too often is preemptable again
       // once it has written.
-      if (wrote) lane.wrote()
+      if (wrote) {
+        lane.wrote()
+        stallSince = null
+      }
       if (nextOffset < slice.length || (nextOffset === slice.length && refill())) {
-        park(nextOffset, roomFor)
+        park(nextOffset, roomFor, roomFor === undefined ? undefined : (roomForFixed ?? BACKPRESSURE_PAUSE_THRESHOLD))
       } else {
         finish(onDone)
       }
