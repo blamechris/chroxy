@@ -1353,6 +1353,12 @@ export class SdkSession extends BaseSession {
     }
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
+    // #10069: ...and with no Stop flag armed. Only `interrupt()` arms it, against the
+    // query running then, and a Stop during this turn's folder check clears the pending
+    // decision instead: so a flag armed now belongs to an older turn, which this
+    // admission supersedes and which no longer reads it. Left armed, it would turn this
+    // turn's own provider error into `stopped`.
+    this._clearIntentionalStop()
     this._stopCancelledToolUseIds.clear() // #8363
     this._stopResolvedToolUseIds.clear() // #8430
     this._deniedToolMessages.clear() // #8936
@@ -1363,6 +1369,9 @@ export class SdkSession extends BaseSession {
     // compares against it: unlike a handle comparison it never reverts once
     // a follow-up turn has started and ended.
     this._turnSeq = claimSeq
+    // #10069: the admitted turn holds the session, unless a later claim already does
+    // (claims only grow): that claim hands it back to this turn if it ends unadmitted.
+    if (!(this._claimOwner > claimSeq)) this._claimOwner = claimSeq
     const turnSeq = this._turnSeq
     // The session's resume locator belongs to the newest query. Keep this
     // query's own identity even if it initializes or finishes after a timeout.
