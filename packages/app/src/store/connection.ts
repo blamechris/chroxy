@@ -235,9 +235,13 @@ import {
   persistActiveSession,
   persistTerminalBuffer,
   persistSessionList,
-  clearPersistedState,
   loadRejectedCredential,
 } from './persistence';
+import { isCachedStateForeign, loadCachedStateOwner, discardCachedStateStorage, cachedStateReadTicket, mayApplyCachedState } from './cached-state-owner';
+
+// #9938 — bumped when a connection starts or the cache is wiped; an in-flight cache
+// rehydrate captured before the bump must not apply what it read.
+let _cacheLoadGeneration = 0;
 import {
   dropRejectedMarkerByFp,
   dropRejectedMarkerFor,
@@ -1118,7 +1122,13 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   },
 
   loadSavedConnection: async () => {
+    const loadGen = _cacheLoadGeneration;
+    const stale = () => loadGen !== _cacheLoadGeneration;
+    // #9938 — app init: read which daemon the cache belongs to alongside the saved
+    // record, so the first connect can compare against it. Never rejects.
+    const ownerRead = loadCachedStateOwner();
     let saved = await loadConnection();
+    await ownerRead;
     // #9600 — a credential the server rejected before the restart stays blocked.
     const marker = await loadRejectedCredential();
     if (marker) {
@@ -1177,13 +1187,27 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // Storage not available or corrupt — use defaults
     }
     // Load persisted session state (view mode, active session, terminal buffer, session list)
+    // #9938 — a connect() or wipe that starts while any of these reads is pending
+    // makes everything read here stale: it may be another daemon's cache. So does a
+    // wipe still pending when they start (storage may still hold what it deletes),
+    // and a failed wipe (what survived is attributed to no daemon).
     try {
+      const ticket = cachedStateReadTicket();
       const [persisted, cachedSessions] = await Promise.all([
         loadPersistedState(),
         loadSessionList(),
       ]);
+      if (stale()) return;
       const updates: Partial<ReturnType<typeof get>> = {};
       if (persisted.viewMode) updates.viewMode = persisted.viewMode;
+      // Nor is a cache shown at start that the saved record's own server would
+      // wipe at its connect (a crash between saving a new server and wiping the
+      // previous one's cache).
+      const foreignToSaved = !!saved && isCachedStateForeign(saved.url, saved, saved.pinnedIdentityKey ?? null);
+      if (foreignToSaved || !mayApplyCachedState(ticket)) {
+        if (Object.keys(updates).length > 0) set(updates);
+        return;
+      }
       if (persisted.activeSessionId) updates.activeSessionId = persisted.activeSessionId;
       if (persisted.terminalBuffer) updates.terminalBuffer = persisted.terminalBuffer;
       if (cachedSessions.length > 0) updates.sessions = cachedSessions;
@@ -1196,6 +1220,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       }
       if (sessionIds.length > 0) {
         const allMessages = await loadAllSessionMessages(sessionIds);
+        if (stale() || !mayApplyCachedState(ticket)) return;
         const sessionStates: Record<string, ReturnType<typeof createEmptySessionState>> = {};
         for (const [id, messages] of Object.entries(allMessages)) {
           if (messages.length > 0) {
@@ -1364,8 +1389,15 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       Date.now() - options.healthPrecheck.ts <= HEALTH_PRECHECK_MAX_AGE_MS;
 
     // Detect if connecting to a different server — clear old session data + queue
+    // #9938 — wsUrl is null after disconnect() and on cold start while the cached
+    // state is still on screen, so also compare the persisted owner of that state.
     const currentUrl = useConnectionLifecycleStore.getState().wsUrl;
-    if (_retryCount === 0 && currentUrl !== null && currentUrl !== url) {
+    if (_retryCount === 0) _cacheLoadGeneration++;
+    if (_retryCount === 0 && (
+      (currentUrl !== null && currentUrl !== url)
+      // The identity is known before auth: the saved record's pin or the QR pairing key.
+      || isCachedStateForeign(url, useConnectionLifecycleStore.getState().savedConnection, identityTarget.pinnedIdentityKey ?? identityTarget.pairingIdentityKey)
+    )) {
       get().forgetSession();
       clearMessageQueue();
     }
@@ -2138,9 +2170,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     }
   },
 
-  forgetSession: () => {
-    setLastConnectedUrl(null);
-    clearPersistedState().catch(() => {});
+  discardCachedState: () => {
+    _cacheLoadGeneration++;
+    discardCachedStateStorage();
     set({
       terminalBuffer: '',
       terminalRawBuffer: '',
@@ -2153,6 +2185,13 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       conversationHistoryLoading: false,
       conversationHistoryError: null,
     });
+    useTerminalStore.getState().reset();
+    useConversationStore.getState().reset();
+  },
+
+  forgetSession: () => {
+    setLastConnectedUrl(null);
+    get().discardCachedState();
     useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
     useConnectionLifecycleStore.getState().setServerInfo({
       serverMode: null,
@@ -2160,8 +2199,6 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       latestVersion: null,
       sessionCwd: null,
     });
-    useTerminalStore.getState().reset();
-    useConversationStore.getState().reset();
   },
 
   setViewMode: (mode) => {
