@@ -355,8 +355,10 @@ export function useSpeechRecognition(
       // #9950: the replaced attempt's events are inert from here until its
       // `end` arrives, even if permission or language resolution takes time.
       // The bounded wait starts only after those awaits have finished.
-      drainingRef.current = true;
-      if (abortedAtRef.current === null) abortedAtRef.current = Date.now();
+      if (nativeActiveRef.current) {
+        drainingRef.current = true;
+        if (abortedAtRef.current === null) abortedAtRef.current = Date.now();
+      }
       try {
         SpeechModule.abort();
       } catch {
@@ -370,45 +372,51 @@ export function useSpeechRecognition(
     userStoppedRef.current = false;
     restartCountRef.current = 0;
 
-    const { granted } = await SpeechModule.requestPermissionsAsync();
+    try {
+      const { granted } = await SpeechModule.requestPermissionsAsync();
 
-    // Unmounted, stopped or superseded while awaiting permission: bail out
-    if (!isCurrent()) return;
+      // Unmounted, stopped or superseded while awaiting permission: bail out
+      if (!isCurrent()) return;
 
-    if (!granted) {
-      Alert.alert(
-        'Permissions Required',
-        'Microphone and speech recognition permissions are needed for voice input. Please enable them in Settings.',
-      );
-      return;
+      if (!granted) {
+        Alert.alert(
+          'Permissions Required',
+          'Microphone and speech recognition permissions are needed for voice input. Please enable them in Settings.',
+        );
+        return;
+      }
+
+      const lang = await getSpeechLang();
+
+      // Unmounted, stopped or superseded while awaiting language: bail out
+      if (!isCurrent()) return;
+
+      if (
+        (nativeActiveRef.current || drainingRef.current || staleEndPendingRef.current) &&
+        abortedAtRef.current !== null &&
+        Date.now() - abortedAtRef.current >= STALE_END_RECOVERY_MS
+      ) {
+        settleDrain('ended');
+      }
+
+      // #9950 / #9996: wait for the prior native end, including one still owed
+      // after a timeout, unless the recovery valve above has expired.
+      if (nativeActiveRef.current || staleEndPendingRef.current) {
+        beginDrain();
+        const outcome = await new Promise<DrainOutcome>((resolve) => { drainWaitersRef.current.push(resolve); });
+        if (!isCurrent() || outcome !== 'ended') return;
+      }
+
+      lastLangRef.current = lang;
+      SpeechModule.start(buildStartOptions(lang));
+      nativeActiveRef.current = true;
+      inFlightRef.current = true;
+      setIsRecognizing(true);
+    } finally {
+      // An early exit before the bounded wait still owes the aborted end.
+      // Reuse timeout settlement so events stay inert and recovery can run.
+      if (drainingRef.current && !drainTimerRef.current) settleDrain('timed-out');
     }
-
-    const lang = await getSpeechLang();
-
-    // Unmounted, stopped or superseded while awaiting language: bail out
-    if (!isCurrent()) return;
-
-    if (
-      staleEndPendingRef.current &&
-      abortedAtRef.current !== null &&
-      Date.now() - abortedAtRef.current >= STALE_END_RECOVERY_MS
-    ) {
-      settleDrain('ended');
-    }
-
-    // #9950 / #9996: wait for the prior native end, including one still owed
-    // after a timeout. Only an end allows this waiting start to proceed.
-    if (nativeActiveRef.current || staleEndPendingRef.current) {
-      beginDrain();
-      const outcome = await new Promise<DrainOutcome>((resolve) => { drainWaitersRef.current.push(resolve); });
-      if (!isCurrent() || outcome !== 'ended') return;
-    }
-
-    lastLangRef.current = lang;
-    SpeechModule.start(buildStartOptions(lang));
-    nativeActiveRef.current = true;
-    inFlightRef.current = true;
-    setIsRecognizing(true);
   }, [beginDrain, settleDrain]);
 
   const stopListening = useCallback(() => {

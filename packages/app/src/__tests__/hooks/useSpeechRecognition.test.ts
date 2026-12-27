@@ -572,6 +572,86 @@ describe('useSpeechRecognition', () => {
       }
     });
 
+    it.each(['stopped', 'denied', 'superseded'] as const)('recovers 11 seconds after A abort when B is %s during permission await without A end (#9996)', async (exit) => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      const { result, unmount } = renderHookSimple(() => useSpeechRecognition());
+      try {
+        await actAsync(async () => { await result.current.startListening(); });
+        let resolvePermission!: (value: { granted: boolean }) => void;
+        MockModule.requestPermissionsAsync.mockReturnValueOnce(new Promise((resolve) => {
+          resolvePermission = resolve;
+        }));
+        let second!: Promise<void>;
+        actSync(() => { second = result.current.startListening(); });
+        expect(MockModule.abort).toHaveBeenCalledTimes(1);
+
+        if (exit === 'stopped') {
+          actSync(() => { result.current.stopListening(); });
+        } else if (exit === 'superseded') {
+          MockModule.requestPermissionsAsync.mockResolvedValueOnce({ granted: false });
+          await actAsync(async () => { await result.current.startListening(); });
+        }
+        await actAsync(async () => {
+          resolvePermission({ granted: exit !== 'denied' });
+          await second;
+        });
+        // Early exits must settle to idle even if the native end never comes.
+        actSync(() => { jest.advanceTimersByTime(1500); });
+        const idleAfterExit = !result.current.isRecognizing;
+        lateEvents();
+        expect(result.current.transcript).toBe('');
+        expect(result.current.error).toBeNull();
+        actSync(() => { jest.advanceTimersByTime(9500); });
+
+        let settled = false;
+        actSync(() => { void result.current.startListening().then(() => { settled = true; }); });
+        await actAsync(async () => { await flush(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(2);
+        expect(settled).toBe(true);
+        expect(idleAfterExit).toBe(true);
+        expect(result.current.isRecognizing).toBe(true);
+        expect(jest.getTimerCount()).toBe(0);
+        actSync(() => { eventHandlers['result']?.({ results: [{ transcript: 'retry words' }] }); });
+        expect(result.current.transcript).toBe('retry words');
+      } finally {
+        unmount();
+        alert.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it.each(['permission', 'language'] as const)('recovers on the first continuation after an 11 second %s await without A end (#9996)', async (awaiting) => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
+      const { result, unmount } = renderHookSimple(() => useSpeechRecognition());
+      try {
+        await actAsync(async () => { await result.current.startListening(); });
+        if (awaiting === 'permission') {
+          MockModule.requestPermissionsAsync.mockImplementationOnce(() => new Promise((resolve) => {
+            setTimeout(() => resolve({ granted: true }), 11000);
+          }));
+        } else {
+          const SecureStore = jest.requireMock('expo-secure-store');
+          SecureStore.getItemAsync.mockImplementationOnce(() => new Promise((resolve) => {
+            setTimeout(() => resolve('fr-FR'), 11000);
+          }));
+        }
+        let settled = false;
+        actSync(() => { void result.current.startListening().then(() => { settled = true; }); });
+        await actAsync(async () => { await flush(); });
+        expect(MockModule.abort).toHaveBeenCalledTimes(1);
+        actSync(() => { jest.advanceTimersByTime(11000); });
+        await actAsync(async () => { await flush(); });
+        expect(MockModule.start).toHaveBeenCalledTimes(2);
+        expect(settled).toBe(true);
+        expect(result.current.isRecognizing).toBe(true);
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        unmount();
+        jest.useRealTimers();
+      }
+    });
+
     it.each(['permission', 'language'] as const)('arms the drain bound after a 2 second %s await and accepts A end at 2.5 seconds (#9996)', async (awaiting) => {
       jest.useFakeTimers();
       const { result, unmount } = renderHookSimple(() => useSpeechRecognition());
