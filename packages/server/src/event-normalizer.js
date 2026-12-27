@@ -654,6 +654,9 @@ Object.assign(EVENT_MAP, {
           // stopped), when the provider said. Absent = unknown, which clients
           // render as nothing; an unrecognised value never reaches the wire.
           ...turnOutcomeField(data.turnOutcome),
+          // #10061: a result that ended its turn early with no outcome (the SDK
+          // stall recovery's synthetic one); clients word a notice from it.
+          ...(data.interrupted === true ? { interrupted: true } : {}),
           // The marker's identity (see BaseSession.emit): the replayed history
           // entry carries the same value.
           ...(Number.isFinite(data.timestamp) ? { timestamp: data.timestamp } : {}),

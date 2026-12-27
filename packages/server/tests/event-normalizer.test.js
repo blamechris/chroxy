@@ -1116,6 +1116,14 @@ describe('EventNormalizer', () => {
       assert.ok(result.sideEffects.some(se => se.type === 'refresh_context'))
     })
 
+    it('forwards interrupted: true on a result and omits it otherwise (#10061)', () => {
+      const stalled = normalizer.normalize('result', { cost: null, duration: 1, usage: null, interrupted: true, failureMessage: 'x' }, makeCtx())
+      assert.equal(stalled.messages[0].msg.interrupted, true)
+      assert.equal('failureMessage' in stalled.messages[0].msg, false)
+      const normal = normalizer.normalize('result', { cost: 0.05, duration: 1, usage: {} }, makeCtx())
+      assert.equal('interrupted' in normal.messages[0].msg, false)
+    })
+
     it('omits refresh_context in legacy-cli mode', () => {
       const data = { cost: 0.01, duration: 1000, usage: {} }
       const result = normalizer.normalize('result', data, makeCtx({ mode: 'legacy-cli' }))

@@ -91,3 +91,22 @@ const DESCRIPTIONS: Record<MarkedTurnOutcome, TurnOutcomeDescription> = {
 export function describeTurnOutcome(outcome: unknown): TurnOutcomeDescription | null {
   return isMarkedTurnOutcome(outcome) ? DESCRIPTIONS[outcome] : null
 }
+
+/**
+ * Text for the background "task finished" notice (#10061), by how the turn ended.
+ * `interrupted` is the result's own flag: the SDK stall recovery's synthetic
+ * result sets it with no `turnOutcome`, so an absent outcome plus the flag reads
+ * as an interruption. An unknown (future) or absent outcome is a plain
+ * completion, and `stopped_before_output` raises nothing (`null`, #9241).
+ */
+export function turnCompletionNoticeText(outcome: unknown, interrupted?: unknown): string | null {
+  if (outcome === 'stopped_before_output') return null
+  switch (outcome) {
+    case 'stopped': return 'Task stopped'
+    case 'interrupted': return 'Task interrupted'
+    case 'refused': return 'Request refused'
+    case 'truncated': return 'Response cut off'
+    case undefined: return interrupted === true ? 'Task interrupted' : 'Task completed'
+    default: return 'Task completed'
+  }
+}
