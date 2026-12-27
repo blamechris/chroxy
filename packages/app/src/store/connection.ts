@@ -2877,7 +2877,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       wire(path, requestId);
       return;
     }
-    sendUntaggedDirectoryListing(requestId, path, (p) => wire(p));
+    sendUntaggedDirectoryListing(requestId, path, (p) => wire(p), (error) => {
+      getCallback('directoryListing')?.({
+        requestId, path: path ?? '', parentPath: null, entries: [], error,
+      });
+    });
   },
 
   // #8972 — git-repo check for the New Session worktree switch

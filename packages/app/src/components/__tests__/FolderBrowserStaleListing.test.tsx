@@ -678,3 +678,88 @@ describe('FolderBrowser legacy daemon, provable attribution (#9951)', () => {
     expect(typeof sent[0].requestId).toBe('string');
   });
 });
+
+
+// #9994: characterize the exact legacy keys before refusing unmatchable paths.
+describe('legacy Windows path compatibility (#9994)', () => {
+  const winHome = 'C:\\Users\\me';
+  const cases: [string, boolean][] = [
+    ['\\\\server\\share', true], ['C:\\a\\..\\b', true],
+    ['C:\\Users', true], ['\\\\?\\C:\\x', false],
+    ['//server/share/a\\..\\b', true], ['//server/share/..', true],
+  ];
+
+  it.each(cases)('%s: baseline attribution succeeds=%s', (raw, succeeds) => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const c = render({ visible: true, initialPath: '~' });
+    for (let i = 0; i < sent.length; i++) deliver(daemonReply(sent[i].path as string, winHome, '\\'));
+    update(c, { visible: false, initialPath: '~' });
+    const start = sent.length;
+    update(c, { visible: true, initialPath: raw });
+    expect(sent.length).toBeGreaterThan(start);
+    const wire = sent[sent.length - 1].path as string;
+    if (succeeds) expect(oracleResolve(wire, '\\')).toBe(oracleResolve(raw, '\\'));
+    else expect(wire).toBe(raw); // Device namespace still sends exactly as typed.
+    for (let i = start; i < sent.length; i++) deliver(daemonReply(sent[i].path as string, winHome, '\\'));
+    expect(selectButton(c).props.disabled).toBe(!succeeds);
+    act(() => { jest.advanceTimersByTime(8001); });
+    expect(texts(c).includes('Request timed out')).toBe(!succeeds);
+    act(() => c.unmount());
+  });
+});
+
+
+describe('immediate legacy Windows path refusal (#9994)', () => {
+  const message = "This server version can't browse that path. Type a full path with a drive letter, like C:\\Users.";
+  const refused = ['/foo', '\\foo', '///x', '//server', '\\\\server', '..\\x'];
+
+  it.each(refused)('%s: no send, immediate message, and no stale selection', (raw) => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const onSelect = jest.fn();
+    const bootstrap = render({ visible: true, initialPath: '~' });
+    for (let i = 0; i < sent.length; i++) deliver(daemonReply(sent[i].path as string, 'C:\\Users\\me', '\\'));
+    act(() => bootstrap.unmount());
+    const start = sent.length;
+    const c = render({ visible: true, initialPath: raw, onSelectPath: onSelect });
+    // Fake timers have not advanced: the picker must already explain the refusal.
+    expect(texts(c)).toContain(message);
+    expect(sent).toHaveLength(start);
+    expect(selectButton(c).props.disabled).toBe(true);
+    deliver(listing(oracleResolve(raw, '\\')));
+    expect(texts(c)).toContain(message);
+    expect(selectButton(c).props.disabled).toBe(true);
+    expect(onSelect).not.toHaveBeenCalled();
+    act(() => { jest.advanceTimersByTime(8001); });
+    expect(texts(c)).toContain(message);
+    expect(texts(c)).not.toContain('Request timed out');
+    act(() => c.unmount());
+  });
+
+  it.each(refused)('%s: a capable Windows daemon still receives the typed path', (raw) => {
+    // Teach the same Windows home first, then advertise request-id support.
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const c = render({ visible: true, initialPath: '~' });
+    for (let i = 0; i < sent.length; i++) deliver(daemonReply(sent[i].path as string, 'C:\\Users\\me', '\\'));
+    update(c, { visible: false, initialPath: '~' });
+    useConnectionStore.setState({ serverCapabilities: { directoryListingRequestIdV1: true } });
+    update(c, { visible: true, initialPath: raw });
+    const req = sent[sent.length - 1];
+    expect(req.path).toBe(raw);
+    expect(typeof req.requestId).toBe('string');
+    deliver(listing(oracleResolve(raw, '\\'), req.requestId as string));
+    expect(selectButton(c).props.disabled).toBe(false);
+    act(() => c.unmount());
+  });
+
+  it.each(refused)('%s: a POSIX legacy daemon keeps sending', (raw) => {
+    useConnectionStore.setState({ serverCapabilities: {} });
+    const c = render({ visible: true, initialPath: '~' });
+    for (let i = 0; i < sent.length; i++) deliver(daemonReply(sent[i].path as string));
+    update(c, { visible: false, initialPath: '~' });
+    const start = sent.length;
+    update(c, { visible: true, initialPath: raw });
+    expect(sent.length).toBeGreaterThan(start);
+    expect(texts(c)).not.toContain(message);
+    act(() => c.unmount());
+  });
+});

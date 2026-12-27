@@ -25,9 +25,8 @@
  *  - A path that depends on the learned home to be read (`//server/share/..`, UNC
  *    on a Windows daemon and POSIX elsewhere) is held with the home requests.
  *    A drive-less rooted path on a Windows daemon (`/foo`, `\foo`, `///x`,
- *    `//server`) resolves on the daemon's own, unknown, drive; it is sent but its
- *    reply never matches a key, so it times out instead of risking a match to
- *    another drive's folder.
+ *    `//server`) resolves on the daemon's own, unknown, drive; it is refused
+ *    immediately once the Windows home is known, instead of risking a match to another drive's folder.
  *
  * A closed or replaced transport clears everything, including home.
  */
@@ -43,7 +42,8 @@ export type Sender = (path: string | undefined) => boolean;
 
 /** `key` is the exact comparison key; a reply is attributed by it and by nothing else. */
 interface Entry { id: string; key: string | null }
-interface Held { id: string; rest: string; send: Sender; abs?: string }
+type Reject = (error: string) => void;
+interface Held { id: string; rest: string; send: Sender; reject?: Reject; abs?: string }
 interface Probe { nonce: string; sentAt: number }
 
 type Style = 'posix' | 'win';
@@ -85,9 +85,8 @@ function styleOf(p: string): Style | null {
 
 /**
  * `/foo`, `\foo`, `///x`, `//server`: on a Windows daemon, rooted at its current
- * drive, which is unknown here. Such a request is sent, but never attributed:
- * its reply (`<drive>:\foo`) cannot be told from a stale reply for another
- * drive's folder, so it times out in the picker rather than risk a wrong match.
+ * drive, which is unknown here. Its reply (`<drive>:\foo`) cannot be told from
+ * a stale reply for another drive's folder, so refuse it once Windows is known.
  */
 function isRooted(p: string): boolean {
   return /^[\\/]/.test(p) && !WIN_UNC.test(p);
@@ -149,9 +148,19 @@ function keyOf(p: string): string | null {
 }
 
 /** Send `raw` normalised for the learned home (if any) and remember it for attribution. */
-function dispatch(id: string, raw: string, send: Sender): void {
+function dispatch(id: string, raw: string, send: Sender, reject?: Reject): void {
   const winHome = home !== null && styleOf(home) === 'win';
   const abs = normalizeListingPath(raw, winHome);
+  // Use the same Windows detection and normalisation as the exact-key ledger.
+  // Complete UNC and drive-qualified `..` paths already have an exact key;
+  // device paths retain their existing send-as-typed behaviour (#9989).
+  if (winHome && !WIN_DEVICE.test(raw) && (
+    (abs !== null && isRooted(abs)) ||
+    (abs === null && /(^|[\\/])\.\.($|[\\/])/.test(raw))
+  )) {
+    reject?.("This server version can't browse that path. Type a full path with a drive letter, like C:\\Users.");
+    return;
+  }
   const wire = abs ?? raw;
   if (!send(wire)) return;
   entries.push({ id, key: winHome && WIN_DEVICE.test(raw) ? null : keyOf(wire) });
@@ -177,32 +186,32 @@ function startProbe(send: Sender): void {
  * Send an UNTAGGED request (older daemon), recording it for attribution. A
  * request that depends on home waits for it; see the file comment.
  */
-export function sendUntaggedDirectoryListing(requestId: string, path: string | undefined, send: Sender): void {
+export function sendUntaggedDirectoryListing(requestId: string, path: string | undefined, send: Sender, reject?: Reject): void {
   const trimmed = path?.trim() ?? '';
   const tilde = /^~[\\/]*(.*)$/.exec(trimmed);
   const needsHome = trimmed === '' || (tilde !== null && !/^~[^\\/]/.test(trimmed));
   if (needsHome) {
     const rest = tilde ? tilde[1] : '';
     if (home) {
-      dispatch(requestId, underHome(rest), send);
+      dispatch(requestId, underHome(rest), send, reject);
       return;
     }
-    held.push({ id: requestId, rest, send });
+    held.push({ id: requestId, rest, send, reject });
     startProbe(send);
     return;
   }
   // `//server/share/..` (exactly two leading slashes) is UNC on a Windows
   // daemon and POSIX otherwise: classify it with the learned home, so hold it
-  // until home is known. Other rooted paths (`/foo`) are sent now; on a Windows
-  // daemon their reply can never equal the key, so they are never attributed.
+  // until home is known. Other rooted paths (`/foo`) are refused once a Windows
+  // home is known; before that their replies remain unattributed on Windows.
   if (!home && trimmed.startsWith('/') && WIN_UNC.test(trimmed)) {
-    held.push({ id: requestId, rest: '', send, abs: trimmed });
+    held.push({ id: requestId, rest: '', send, reject, abs: trimmed });
     startProbe(send);
     return;
   }
   // Anything non-absolute (`~user`, relative) can never match a reply exactly,
   // so its reply stays unattributed.
-  dispatch(requestId, trimmed, send);
+  dispatch(requestId, trimmed, send, reject);
 }
 
 function learnHome(h: string): void {
@@ -211,7 +220,7 @@ function learnHome(h: string): void {
   const release = held;
   held = [];
   for (const r of release) {
-    dispatch(r.id, r.abs !== undefined ? r.abs : underHome(r.rest), r.send);
+    dispatch(r.id, r.abs !== undefined ? r.abs : underHome(r.rest), r.send, r.reject);
   }
 }
 
