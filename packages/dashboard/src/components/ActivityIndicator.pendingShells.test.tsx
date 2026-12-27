@@ -552,6 +552,27 @@ describe('ActivityIndicator — popover dismiss paths (#4427)', () => {
     expect(screen.queryByTestId('activity-indicator-popover')).toBeTruthy()
   })
 
+  it('dismisses a logically open popover on outside mousedown while a new turn hides it (#9834)', () => {
+    seedTwoPendingShells()
+    const { rerender } = render(<ActivityIndicator />)
+    fireEvent.click(screen.getByTestId('activity-indicator-disclosure'))
+    expect(screen.getByTestId('activity-indicator-popover')).toBeTruthy()
+
+    const session = (storeState.sessionStates as Record<string, { isIdle: boolean }>)['sess-1']!
+    session.isIdle = false
+    rerender(<ActivityIndicator />)
+    expect(screen.queryByTestId('activity-indicator-popover')).toBeNull()
+    expect(screen.queryByTestId('activity-indicator-disclosure')).toBeNull()
+    fireEvent.mouseDown(document.body)
+
+    // Both shells survive the turn. Returning to idle must not reopen a
+    // popover the user already dismissed while its element was absent.
+    session.isIdle = true
+    rerender(<ActivityIndicator />)
+    expect(screen.getByTestId('activity-indicator-disclosure').getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByTestId('activity-indicator-popover')).toBeNull()
+  })
+
   it('keeps the popover open when the user mousedowns the disclosure button itself', () => {
     // The disclosure button owns the toggle; a mousedown there must not race
     // the click handler and pre-close, otherwise the click would re-open the

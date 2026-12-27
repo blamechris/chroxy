@@ -23,6 +23,7 @@
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { isEscapeConsumed } from '../hooks/useModalOverlay'
+import { usePopoverDismissOutside } from '../hooks/usePopoverDismissOutside'
 import { useShallow } from 'zustand/react/shallow'
 import { formatDurationTerse, formatElapsedAgo, formatToolName } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
@@ -239,27 +240,12 @@ export function ActivityIndicator() {
   // Matches the pattern SidebarTokenView and ToolBubble already use.
   const popoverId = useId()
 
-  // #4427 — outside-click + Escape dismiss for the overflow popover. Without
-  // these the popover only closes by re-toggling the same disclosure button or
-  // waiting for every shell to drain, which traps focus and surprises users
-  // who click anywhere else expecting the menu to dismiss.
-  //
-  // Listeners are mounted lazily — only while `popoverOpen` is true — so the
-  // idle chip pays no document-event cost when the popover is closed.
+  // Outside clicks/focus moves leave focus at the user's chosen destination.
+  usePopoverDismissOutside(popoverOpen, popoverRef, () => setPopoverOpen(false), disclosureRef)
+
+  // Escape is the keyboard-only dismissal that returns focus to the disclosure.
   useEffect(() => {
     if (!popoverOpen) return
-    const onMouseDown = (event: MouseEvent) => {
-      const target = event.target as Node | null
-      if (!target) return
-      if (popoverRef.current && popoverRef.current.contains(target)) return
-      if (disclosureRef.current && disclosureRef.current.contains(target)) return
-      // #4445 — outside-click dismiss intentionally does NOT restore focus
-      // to the disclosure button: the user explicitly clicked elsewhere,
-      // so stealing focus back would fight their pointer intent. Escape
-      // dismiss (below) is the keyboard-only path that needs focus
-      // restoration per WAI-ARIA APG disclosure guidance.
-      setPopoverOpen(false)
-    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isEscapeConsumed(event)) {
         setPopoverOpen(false)
@@ -271,10 +257,8 @@ export function ActivityIndicator() {
         disclosureRef.current?.focus()
       }
     }
-    document.addEventListener('mousedown', onMouseDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onMouseDown)
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [popoverOpen])
