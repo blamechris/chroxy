@@ -116,6 +116,35 @@ function parseWholeToolInput(partialJson) {
  */
 export const PROXIED_SESSION_EVENTS = Object.freeze(['ready', 'stream_start', 'stream_delta', 'stream_end', 'message', 'tool_start', 'tool_result', 'result', 'error', 'user_question', 'background_tasks_changed'])
 
+/** #9802: bounds on the queued follow-ups written with a session (the queue holds at most 10; an id at most 128). */
+const PENDING_FOLLOW_UPS_MAX = 10
+const PENDING_FOLLOW_UP_ID_MAX = 128
+const PENDING_FOLLOW_UP_TEXT_MAX = 4000
+
+/**
+ * #9802: the `{ id, text }` follow-ups of a session's outgoing queue, bounded for the state
+ * file. Applied on write and again on read (the file is untrusted): anything that is not an
+ * array of objects with a 1 to 128 character string id and a string text is dropped, an id
+ * is kept once, the text is cut to a length, the first 10 are kept.
+ * @param {unknown} raw
+ * @returns {Array<{ id: string, text: string }>}
+ */
+function boundedPendingFollowUps(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    if (out.length >= PENDING_FOLLOW_UPS_MAX) break
+    if (!item || typeof item !== 'object') continue
+    const { id, text } = item
+    if (typeof id !== 'string' || id.length < 1 || id.length > PENDING_FOLLOW_UP_ID_MAX || seen.has(id)) continue
+    if (typeof text !== 'string') continue
+    seen.add(id)
+    out.push({ id, text: text.length > PENDING_FOLLOW_UP_TEXT_MAX ? text.slice(0, PENDING_FOLLOW_UP_TEXT_MAX) : text })
+  }
+  return out
+}
+
 /**
  * Session events `_wireSessionEvents` forwards to clients as transient frames
  * (not recorded, not replayed), beside each provider's own `customEvents`.
@@ -4468,6 +4497,14 @@ export class SessionManager extends EventEmitter {
         // #8259: a turn was dispatched to the provider and has not ended. Written only
         // when true (absent otherwise), so ordinary state files are unchanged.
         ...(entry.turnInFlight === true ? { turnInFlight: true } : {}),
+        // #9802: follow-ups still waiting in the outgoing queue ({ id, text }). Only the ids
+        // and the text a notice needs: the queue is NOT replayed, a restore reports them as
+        // not sent. Written when the queue changes (see `_persistQueueChange`); absent when
+        // none is waiting, so an ordinary state file is unchanged and an older build ignores it.
+        ...(() => {
+          const pending = boundedPendingFollowUps(entry.session.getQueuedFollowUps?.())
+          return pending.length > 0 ? { pendingFollowUps: pending } : {}
+        })(),
         // #4664: persist per-session toggle/string settings via the
         // shared registry — each entry's coerce produces the same
         // strict-boolean/string-default shape the pre-refactor per-knob
@@ -4931,6 +4968,16 @@ export class SessionManager extends EventEmitter {
       if (typeof saved.lastActivityAt === 'number' && Number.isFinite(saved.lastActivityAt) && saved.lastActivityAt > 0) {
         this._sessionLastActivityAt.set(sessionId, saved.lastActivityAt)
       }
+      // #9802: follow-ups the previous process still held in its outgoing queue were never
+      // dispatched. Report each as not sent (the history mark every replay and the queue
+      // snapshot carry), once: the live session has no queue, so the next write omits the
+      // record and a second restart reports nothing. A state file without the field, or
+      // with a malformed one, reports nothing and restores as before.
+      let reportedUnsent = false
+      for (const { id, text } of boundedPendingFollowUps(saved.pendingFollowUps)) {
+        if (this._history.markRestoredFollowUpNotSent(sessionId, id, text, 'start_failed')) reportedUnsent = true
+      }
+      if (reportedUnsent) this._schedulePersist()
       // #8866: an unconsumed new-thread seed (state file: untrusted, re-bounded).
       const continuationSeed = coerceContinuationSeed(saved.continuationSeed)
       if (continuationSeed) this._continuationSeeds.set(sessionId, { seed: continuationSeed, claimed: false, claimedAt: 0, token: null })
@@ -7332,6 +7379,18 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9802: write the state now (async, coalesced with any write in flight) because a
+   * follow-up entered or left an outgoing queue. No-op once `destroyAll()` has run.
+   * If the process dies before this write lands, the file still holds the previous
+   * queue: a follow-up queued in that window is lost silently (as before #9802), and one
+   * dispatched in it is reported as not sent after the restart although it ran.
+   */
+  _persistQueueChange() {
+    if (this._destroying) return
+    this._persistence.persistNow(() => this.serializeStateAsync())
+  }
+
+  /**
    * Flush persist synchronously, bypassing the debounce. Use for session-list
    * mutations (create/rename/destroy) where losing the write on abrupt
    * shutdown erases a user's session. History/budget updates should keep
@@ -7848,8 +7907,12 @@ export class SessionManager extends EventEmitter {
         // carries none, so it is never marked.
         if (event === 'message_dequeued') {
           const notSentReason = data?.reason === 'interrupted' ? 'interrupted' : data?.notSentReason
-          if (typeof notSentReason === 'string' && this._history.markUserInputNotSent(sessionId, data.clientMessageId, notSentReason)) this._schedulePersist()
+          if (typeof notSentReason === 'string') this._history.markUserInputNotSent(sessionId, data.clientMessageId, notSentReason)
         }
+        // #9802: the queue changed, so what is written with the state must change with it: a
+        // follow-up that ran is never reported after a restart, one still waiting is. Rare
+        // (once per queued follow-up), unlike a streamed delta, so it is written at once.
+        if (event === 'message_queued' || event === 'message_dequeued') this._persistQueueChange()
         // #8348: journal the prompt's lifecycle BEFORE it is announced, so a
         // client that sees it end can always find the durable record. The
         // frames themselves stay transient; only the outcome is kept.

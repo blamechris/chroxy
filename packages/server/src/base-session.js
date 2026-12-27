@@ -850,6 +850,9 @@ export class BaseSession extends EventEmitter {
     // `_emitMessageDequeued`, emptied with the queue) so the snapshot never has
     // to read the queue itself: the queue is only touched by its checked drains.
     this._queuedClientMessageIds = []
+    // #9802: the text of each of those entries by id, so the session manager can write the
+    // waiting follow-ups with the state without reading the queue itself.
+    this._queuedFollowUpText = new Map()
     // #8281: prompts `dequeueNextOutgoing()` has shifted off the queue whose
     // deferred send (process.nextTick) has not begun yet. A counter, not a
     // boolean, so two shifts landing before the tick cannot clear each other.
@@ -1496,6 +1499,7 @@ export class BaseSession extends EventEmitter {
     this._outgoingQueue.push({ prompt, attachments, sendOptions: opts })
     if (typeof opts.clientMessageId === 'string' && opts.clientMessageId.length > 0) {
       this._queuedClientMessageIds.push(opts.clientMessageId)
+      this._queuedFollowUpText.set(opts.clientMessageId, typeof prompt === 'string' ? prompt : '')
     }
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
@@ -1524,6 +1528,7 @@ export class BaseSession extends EventEmitter {
     if (typeof clientMessageId === 'string' && clientMessageId.length > 0) {
       const at = this._queuedClientMessageIds.indexOf(clientMessageId)
       if (at !== -1) this._queuedClientMessageIds.splice(at, 1)
+      if (!this._queuedClientMessageIds.includes(clientMessageId)) this._queuedFollowUpText.delete(clientMessageId)
       this._recentDequeues.push({ clientMessageId, reason })
       if (this._recentDequeues.length > RECENT_DEQUEUES_MAX) {
         this._recentDequeues.splice(0, this._recentDequeues.length - RECENT_DEQUEUES_MAX)
@@ -1553,6 +1558,19 @@ export class BaseSession extends EventEmitter {
       queueLength: this._outgoingQueue.length,
       recentlyDequeued: this._recentDequeues.filter((d) => fits(d.clientMessageId)).map((d) => ({ ...d })),
     }
+  }
+
+  /**
+   * #9802: the follow-ups waiting in the outgoing queue that a client could match (those
+   * carrying a `clientMessageId`), oldest first, as `{ id, text }`. The session manager
+   * writes them with the session state so a restart can report them as not sent; the
+   * queue itself is never persisted or replayed. An entry shifted off the queue for dispatch is
+   * listed until its dequeue is announced on the next tick.
+   *
+   * @returns {Array<{ id: string, text: string }>}
+   */
+  getQueuedFollowUps() {
+    return this._queuedClientMessageIds.map((id) => ({ id, text: this._queuedFollowUpText.get(id) ?? '' }))
   }
 
   /**
@@ -1707,6 +1725,7 @@ export class BaseSession extends EventEmitter {
     if (this._outgoingQueue.length === 0) return 0
     const cleared = this._outgoingQueue.splice(0)
     this._queuedClientMessageIds.length = 0
+    this._queuedFollowUpText.clear()
     if (emit) {
       // Report a DESCENDING queueLength as each item is removed (cleared.length
       // - 1, - 2, … 0) so the field keeps its documented "count remaining AFTER

@@ -901,6 +901,39 @@ export class SessionMessageHistory extends EventEmitter {
   }
 
   /**
+   * #9802: after a restart, record that a follow-up still waiting in the queue when the
+   * daemon stopped never reached the provider. The same mark a dropped follow-up carries
+   * (see {@link markUserInputNotSent}), so every replay and the queue snapshot report it
+   * the way they report any other one.
+   *
+   * An entry that already carries a mark is left alone (it left the queue some other way
+   * and was reported then). When the history no longer holds the entry (trimmed from the
+   * ring buffer), it is written back from the persisted `text` so the person still sees
+   * what was not sent.
+   *
+   * @param {string} sessionId
+   * @param {string} messageId - the follow-up's id (its `clientMessageId`)
+   * @param {string} text - the follow-up's text as persisted with the state
+   * @param {string} reason - one of {@link NOT_SENT_REASONS}
+   * @returns {boolean} true when an entry was newly marked (the caller persists)
+   */
+  markRestoredFollowUpNotSent(sessionId, messageId, text, reason) {
+    if (typeof messageId !== 'string' || messageId.length === 0) return false
+    if (!NOT_SENT_REASONS.includes(reason)) return false
+    const history = this._messageHistory.get(sessionId)
+    const held = Array.isArray(history)
+      ? history.findLast((e) => e && e.type === 'message' && e.messageType === 'user_input' && e.messageId === messageId)
+      : undefined
+    if (held) {
+      if (held.notSentReason) return false
+      held.notSentReason = reason
+      return true
+    }
+    this.recordUserInput(sessionId, typeof text === 'string' ? text : '', undefined, messageId)
+    return this.markUserInputNotSent(sessionId, messageId, reason)
+  }
+
+  /**
    * Record an event into the session's message history ring buffer.
    * @param {string} sessionId
    * @param {string} event
