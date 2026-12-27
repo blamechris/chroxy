@@ -54,6 +54,7 @@ function harness(session, plans) {
       if (plan.script) {
         for (const item of plan.script) {
           if (item === 'GATE') await h.gates[index]
+          else if (item && item.__throw) throw new Error('socket closed')
           else yield item
         }
         return
@@ -63,7 +64,14 @@ function harness(session, plans) {
       for (const m of plan.afterGate || []) yield m
       yield providerResult(plan.cost ?? 0.01)
     })()
-    return { [Symbol.asyncIterator]() { return gen }, interrupt: async () => {}, close: () => {} }
+    h.stopCalls = h.stopCalls || []
+    return {
+      [Symbol.asyncIterator]() { return gen },
+      interrupt: async () => {},
+      close: () => {},
+      stopTask: async (taskId) => { h.stopCalls.push(taskId); if (plan.stopDelayMs) await new Promise((r) => setTimeout(r, plan.stopDelayMs)) },
+      ...(plan.ctxDelayMs ? { getContextUsage: async () => { await new Promise((r) => setTimeout(r, plan.ctxDelayMs)); return { totalTokens: 1, maxTokens: 100 } } } : {}),
+    }
   }
   return h
 }
@@ -305,5 +313,78 @@ describe('a late provider result after a stalled turn (#10059)', () => {
     } finally {
       SdkSession.ORPHAN_NOTICE_CONFIRM_MS = saved
     }
+  })
+
+  const shellTurn = (tail) => [
+    init,
+    { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu-sh', name: 'Bash', input: {} } } },
+    { type: 'system', subtype: 'task_started', task_id: 'sh-1', tool_use_id: 'tu-sh', task_type: 'local_bash', is_backgrounded: true, description: 'sleep 30' },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-sh', content: 'Command running in background with ID: sh-1' }] } },
+    ...tail,
+  ]
+  const lossErrors = (events) => events.filter((e) => e.name === 'error' && e.code === 'background_task_ended_with_turn')
+
+  for (const withB of [true, false]) {
+    it(`a stalled turn's background shell is reaped quietly when its query throws${withB ? ', with another turn running' : ''}`, async () => {
+      const h = harness(session, [{ script: shellTurn(['GATE', { __throw: true }]) }, { stream: true, hang: true }])
+      const events = capture(session)
+      const aDone = session.sendMessage('A')
+      await until(() => h.calls === 1 && session._pendingBackgroundShells.has('sh-1'))
+      session._handleStreamStall(session._currentMessageId, false)
+      const errorsAfterStall = count(events, 'error')
+      let bDone = null
+      if (withB) {
+        bDone = session.sendMessage('B')
+        await until(() => h.calls === 2 && count(events, 'stream_start') === 1)
+      }
+      h.gates[0].release()
+      await aDone
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(lossErrors(events).length, 0, 'no background_task_ended_with_turn')
+      assert.equal(count(events, 'error'), errorsAfterStall, 'no error from the torn-down query')
+      assert.equal(session._pendingBackgroundShells.has('sh-1'), false, 'the shell is reaped')
+      assert.equal(session._backgroundStoppedWithTurn, null)
+      assert.equal(h.calls, withB ? 2 : 1, 'no background-stop follow-up was offered')
+      if (withB) {
+        assert.equal(session._isBusy, true, 'B is untouched')
+        h.gates[1].release()
+        await bDone
+      }
+    })
+  }
+
+  it('a late result with live background work after a stall reports only its spend', async () => {
+    const h = harness(session, [{ script: shellTurn(['GATE', providerResult(0.21)]) }])
+    const events = capture(session)
+    const aDone = session.sendMessage('A')
+    await until(() => h.calls === 1 && session._pendingBackgroundShells.has('sh-1'))
+    session._handleStreamStall(session._currentMessageId, false)
+    const errorsAfterStall = count(events, 'error')
+    h.gates[0].release()
+    await aDone
+    await until(() => !session._isBusy)
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(events.filter((e) => e.name === 'late_turn_cost').map((e) => e.cost), [0.21])
+    assert.equal(lossErrors(events).length, 0)
+    assert.equal(count(events, 'error'), errorsAfterStall)
+    assert.equal(count(events, 'result'), 1)
+    assert.ok(h.stopCalls.includes('sh-1'), 'the shell was still stopped')
+    assert.equal(session._backgroundStoppedWithTurn, null)
+    assert.equal(h.calls, 1, 'no follow-up offered')
+  })
+
+  it('a stall that fires while finishTurn is still awaiting leaves one result and one late_turn_cost', async () => {
+    session.destroy()
+    session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile(), streamStallTimeoutMs: 60 })
+    session._fetchSupportedModels = () => {}
+    const h = harness(session, [{ ctxDelayMs: 200, script: [init, textStart, providerResult(0.5)] }])
+    const events = capture(session)
+    await session.sendMessage('A')
+    await until(() => !session._isBusy && count(events, 'late_turn_cost') === 1, 3000)
+    assert.equal(count(events, 'result'), 1, 'only the synthetic stall result')
+    assert.equal(events.find((e) => e.name === 'result').interrupted, true)
+    assert.equal(count(events, 'stream_end'), 1)
+    assert.equal(events.find((e) => e.name === 'late_turn_cost').cost, 0.5)
+    void h
   })
 })

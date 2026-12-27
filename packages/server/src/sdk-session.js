@@ -1675,10 +1675,14 @@ export class SdkSession extends BaseSession {
       const stopped = channelUsable ? await this._stopLiveTask(turnQuery, task.taskId) : false
       return { task, outcome: stopped ? 'stopped' : 'unconfirmed', asked: channelUsable }
     }))
+    // #10059: set by the loop's `finally` (which drops the marker first) so a
+    // stall-ended turn's shell sweep stays quiet there too.
+    let stallQuiet = false
     const reportTurnShells = (results) => {
       for (const { task, outcome, asked } of results) {
         if (reportedShellIds.has(task.taskId)) continue
         reportedShellIds.add(task.taskId)
+        if (stallQuiet || this._stallEndedTurns.has(messageId)) continue
         noteStoppedBackground({ kind: 'shell', description: task.description, stopped: outcome === 'stopped' })
         const tail = 'A claude-sdk session runs background work only within the turn that started it.'
         emitTurnEvent('error', {
@@ -1846,6 +1850,7 @@ export class SdkSession extends BaseSession {
           clearTimeout(noticeTimer)
           noticeTimer = null
         }
+        if (this._stallEndedTurns.has(messageId)) return // #10059: the client heard nothing of this turn since its stall
         ;(this._log || log).info(`Claude Code replayed a background task left over from an earlier turn (${how}); the prompt runs in the same process`)
         this.emit('message', {
           type: 'system',
@@ -1895,7 +1900,11 @@ export class SdkSession extends BaseSession {
         // stream_end) and aborted the query only best-effort, so the provider's
         // own result can still arrive. The turn does not end a second time, and
         // the client hears nothing more about it.
-        const endedByStall = this._stallEndedTurns.has(messageId)
+        // Read it afresh wherever it matters: a stall can fire during any of the
+        // awaits below (task stops, context sampling).
+        const stalled = () => this._stallEndedTurns.has(messageId)
+        // Deliberate even for a stall-ended turn: the provider's own session id
+        // is the better one to resume from.
         if (msg.session_id && !supersededByNewerTurn()) {
           this._sdkSessionId = msg.session_id
           this._sessionId = msg.session_id
@@ -1948,8 +1957,10 @@ export class SdkSession extends BaseSession {
         // that turn's, and this one only reports and ends its own process.
         const superseded = supersededByNewerTurn()
         for (const { task, kind, stopped } of stopResults) {
-          noteStoppedBackground({ kind, description: task.description, stopped })
-          if (!endedByStall) emitTurnEvent('error', {
+          // A stall-ended turn stops its work quietly: the client already saw the
+          // stall, so no report, no stopped-background note, no follow-up offer.
+          if (!stalled()) noteStoppedBackground({ kind, description: task.description, stopped })
+          if (!stalled()) emitTurnEvent('error', {
             code: 'background_task_ended_with_turn',
             message: stopped
               ? `Background ${kind} "${task.description}" was still running when the turn ended and was stopped with it; a claude-sdk session runs background work only within the turn that started it.`
@@ -1973,12 +1984,14 @@ export class SdkSession extends BaseSession {
         // path uses. The process that could report on it ends with the turn.
         // Before the result is emitted, so the idle snapshot a client takes at
         // the result already reads idle.
-        if (!endedByStall) reportTurnShells(shellOnlyResults)
+        reportTurnShells(shellOnlyResults)
         reapTurnShells()
 
-        if (streamState.hasStreamStarted && !endedByStall) {
+        if (streamState.hasStreamStarted && !stalled()) {
           const outcome = outcomeFromSdkResult(msg)
           this.emit('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
+          // Ended: a stall firing during the awaits below must not end it again.
+          streamState.hasStreamStarted = false
         }
 
         // Correct any static context-window guess using the SDK's
@@ -2029,7 +2042,11 @@ export class SdkSession extends BaseSession {
         // their previous snapshot (or the honest dash state).
         // The snapshot asks the session's current query, which a superseding
         // turn would own; a superseded turn reports without one.
-        const contextUsageSnapshot = (heldPath || superseded || endedByStall) ? null : await this._getContextUsageSnapshot()
+        const contextUsageSnapshot = (heldPath || superseded || stalled()) ? null : await this._getContextUsageSnapshot()
+
+        // The stall may have fired during the snapshot: from here on this turn
+        // is either still ours to end, or it is over and only reports spend.
+        const endedByStall = stalled()
 
         // #8153: emit plan_ready before result — mirrors CliSession's
         // "the turn that calls ExitPlanMode ends with a normal result
@@ -2790,7 +2807,7 @@ export class SdkSession extends BaseSession {
       }
     } finally {
       // #10059: the query is over, so a stall marker for this turn has nothing left to guard.
-      this._stallEndedTurns.delete(messageId)
+      stallQuiet = this._stallEndedTurns.delete(messageId)
       // #8300: whatever ended the loop — the prompt's result, a throw, a
       // destroy() break — the streaming input is released here, so the SDK
       // closes the CLI's stdin and the process can exit. Idempotent; the
