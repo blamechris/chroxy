@@ -277,9 +277,10 @@ The fix is one root-aware predicate — `packages/server/src/utils/path-containm
 — replacing six hand-rolled copies in three different spellings. Its test binds
 the shipping implementation to `path.win32` and `path.posix` in turn, so a
 POSIX-only CI run catches a Windows regression; that matters because
-`Server Windows Tests` runs on a single self-hosted box, and a guard that can
-only go red on one machine will eventually go quiet. All four historical
-spellings were mutation-proved to fail it.
+`Server Windows Tests` ran on a single self-hosted box at the time, and a guard
+that can only go red on one machine will eventually go quiet. It now runs on
+GitHub-hosted Windows for every event (#10016); the POSIX proof remains useful.
+All four historical spellings were mutation-proved to fail it.
 
 **The trap in the obvious fix.** `root + sep` — the one-character correction —
 is also wrong, on both platforms: `'C:\Documents'.startsWith('C:\' + '\')` and

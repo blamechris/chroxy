@@ -192,9 +192,9 @@ describe('CI npm cache routing (#7383)', () => {
     // would go unnoticed) while making every fork PR do a cold `npm ci` of the
     // whole monorepo on a fresh VM.
     // Scans STEP bodies, minus comments — not the whole job. `server-tests-windows`
-    // explains its 20-minute budget in prose that mentions `npm ci` twice, so a
-    // job-body scan reads two comments as install steps. It reaches the right
-    // verdict there only because that job also genuinely installs; a job that
+    // explains its timeout budget in prose that mentions `npm ci`, so a job-body
+    // scan reads a comment as an install step. It reaches the right verdict
+    // there only because that job also genuinely installs; a job that
     // merely *discussed* npm ci would be misclassified, and then required to
     // declare a cache it has no use for.
     const installers = jobs.filter(
@@ -247,7 +247,11 @@ describe('CI npm cache routing (#7383)', () => {
     // where the 521 MB download was the #7383 cost. ci-long-jobs-hosted.test.js
     // holds them on `ubuntu-24.04`; if they ever route back through runner-target,
     // the routed-cache rule above takes over and these entries must go.
-    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'dashboard-tests'])
+    // #10016: server-tests-windows is also hosted for EVERY event, matching
+    // release.yml's windows-latest image. It needs its own npm restore and can
+    // produce the Windows cache on main. ci-long-jobs-hosted.test.js pins the
+    // runner, unconditional execution and cache/key; routed rules stay intact.
+    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'dashboard-tests', 'server-tests-windows'])
 
     const offenders = setupNodeSteps
       .filter(({ job, step }) => stepInput(step, 'cache') === 'npm' && !ALLOWED_HARDCODED_CACHE.has(job.id))

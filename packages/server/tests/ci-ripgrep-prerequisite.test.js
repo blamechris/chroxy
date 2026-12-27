@@ -321,16 +321,13 @@ export function serverTestInvocations(workflows) {
  * anything for a row that omits it (#8164 second review: a missing `runsOn`
  * used to fall back to "match on name alone", which is the exact loophole
  * this field exists to close, just moved one level down into the fallback
- * path instead of removed). ci.yml's real Windows job routes its runner
- * through `runner-target`'s `winrunner` OUTPUT (`runs-on: ${{
- * fromJSON(needs.runner-target.outputs.winrunner) }}`), which resolves at RUN
- * TIME to either `["self-hosted","Windows","X64","chroxy-win"]` or
- * `"windows-latest"` (see ci.yml's `resolve` step) — a static YAML read
- * cannot evaluate that expression, so this matches the literal `winrunner`
- * reference instead (grep-verified: it is the only job in ci.yml whose
- * `runs-on:` mentions it), with the literal `windows-latest` / `chroxy-win`
- * spellings also accepted for a future Windows job that skips the routing
- * indirection. Matched against `cleanRunsOn()`'s comment-stripped value, so a
+ * path instead of removed). ci.yml's real Windows job runs on the literal
+ * `runs-on: windows-latest` (GitHub-hosted since #10016). The `winrunner`
+ * spelling is still accepted because `runner-target` keeps that output for a
+ * Windows job that routes through it (`runs-on: ${{
+ * fromJSON(needs.runner-target.outputs.winrunner) }}`, resolved at run time,
+ * which a static YAML read cannot evaluate), and `chroxy-win` for a job that
+ * names the self-hosted pool directly. Matched against `cleanRunsOn()`'s comment-stripped value, so a
  * comment claiming (or denying) Windows cannot forge — or defeat — the match.
  */
 export const RIPGREP_EXEMPT = [
