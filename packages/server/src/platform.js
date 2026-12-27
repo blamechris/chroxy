@@ -539,9 +539,18 @@ export async function writeFileRestrictedAsync(
     await discardTmp()
     throw err
   }
-  if (beforeCommit && beforeCommit() === false) {
-    await discardTmp()
-    return { written: false }
+  if (beforeCommit) {
+    let proceed
+    try {
+      proceed = beforeCommit()
+    } catch (err) {
+      await discardTmp()
+      throw err
+    }
+    if (proceed === false) {
+      await discardTmp()
+      return { written: false }
+    }
   }
   const result = commitTempFile(tmpPath, filePath, { durable: false, onWindows, _rename, _fsync: fsyncSync, strict: false })
   return { written: true, durabilityUnconfirmed: result?.durabilityUnconfirmed ?? null }

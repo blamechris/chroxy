@@ -4159,6 +4159,7 @@ export class SessionManager extends EventEmitter {
       // silently gone after restart.
       log.error(`CRITICAL: failed to serialize session state during shutdown — sessions may NOT be restored on next start (check disk space and write permissions for ${this._stateFilePath}): ${err?.stack || err}`)
     }
+    this._persistence.discardAsyncTemp()
     // Set the destroying flag AFTER the final write — every persist call from
     // here on (duplicate shutdown handler, late-arriving session event) will
     // be a no-op so the good state on disk survives (#3697).
