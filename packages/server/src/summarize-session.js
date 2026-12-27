@@ -25,6 +25,7 @@ import { assertClaudeUsesApiKey, buildClaudeApiKeyRouteEnv, createKeyedClaudeSpa
 import { extractSearchableText } from './conversation-search.js'
 import { createLogger } from './logger.js'
 import { buildSpawnEnv } from './utils/spawn-env.js'
+import { streamKindOf } from './session-message-history.js'
 
 const log = createLogger('summarize')
 
@@ -57,6 +58,8 @@ export function flattenHistory(history) {
     if (entry.type === 'permission_outcome') continue
     // #9795: a follow-up a Stop discarded was never sent; it is not part of the conversation.
     if (entry.notSentReason) continue
+    // Recorded and legacy reasoning entries are not part of the reply.
+    if (streamKindOf(entry) === 'thinking') continue
     // extractSearchableText reads entry.message.content; chroxy history entries
     // store their text on `content`. Normalize so the shared flattener sees a
     // message-shaped object regardless of which source produced the entry.

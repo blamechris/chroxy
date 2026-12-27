@@ -230,6 +230,42 @@ describe('classifyBroadcast allowlist', () => {
     assert.deepEqual(classifyBroadcast(reasoningMsg, a), [])
   })
 
+  for (const [label, fields] of [
+    ['recorded kind', { messageId: 'opaque-1', kind: 'thinking' }],
+    ['legacy numbered id', { messageId: 'turn-thinking-0' }],
+    ['legacy unnumbered id', { messageId: 'turn-thinking' }],
+  ]) {
+    const msg = { type: 'message', sessionId: 's', messageType: 'response', content: 'reasoning fixture', replay: true, ...fields }
+
+    it(`omits replayed reasoning by ${label} by default`, () => {
+      assert.deepEqual(classifyBroadcast(msg, new StreamAccumulator()), [])
+    })
+
+    it(`marks replayed reasoning by ${label} when explicitly included`, () => {
+      const events = classifyBroadcast(msg, new StreamAccumulator(), { includeThinking: true })
+      assert.equal(events.length, 1)
+      assert.equal(events[0].type, 'message')
+      assert.equal(events[0].data.kind, 'thinking')
+      assert.equal(events[0].data.content, 'reasoning fixture')
+      assert.equal(events[0].data.messageId, msg.messageId)
+      assert.equal(msg.kind, fields.kind, 'classification must not mutate the frame')
+    })
+  }
+
+  it('keeps replies and non-response messages even with reasoning-like metadata', () => {
+    for (const fields of [
+      { messageType: 'response', messageId: 'reply-1' },
+      { messageType: 'response', messageId: 'reply-2', kind: 'future-kind' },
+      { messageType: 'response', messageId: 'turn-thinking-not-a-suffix' },
+      { messageType: 'user_input', messageId: 'turn-thinking-0', kind: 'thinking' },
+    ]) {
+      const msg = { type: 'message', sessionId: 's', content: 'kept', ...fields }
+      assert.deepEqual(classifyBroadcast(msg, new StreamAccumulator()), [
+        { sessionId: 's', type: 'message', data: { content: 'kept', ...fields } },
+      ])
+    }
+  })
+
   it('forwards ordinary message/tool_result/permission_request/result broadcasts', () => {
     const a = new StreamAccumulator()
     for (const msg of [

@@ -28,6 +28,7 @@
  * so an unbounded/never-ending stream cannot hold unbounded memory.
  */
 import { randomUUID } from 'node:crypto'
+import { streamKindOf } from '../session-message-history.js'
 
 export const DEFAULT_RETENTION = 300
 export const MAX_RETENTION = 2000
@@ -293,16 +294,20 @@ export function classifyBroadcast(msg, accumulator, opts = {}) {
 
   if (!FORWARDED_TYPES.has(msg.type)) return []
 
-  // A `message` broadcast with `messageType: 'thinking'|'reasoning'` is the
+  // A recorded reasoning response or a `message` broadcast with
+  // `messageType: 'thinking'|'reasoning'` is the
   // FULL-history-replay/legacy-provider equivalent of a `stream_start.thinking`
   // block — same "not this tool's business by default" reasoning as the
   // stream path above, just arriving through the already-assembled `message`
   // shape instead of token deltas.
-  if (msg.type === 'message' && !includeThinking && (msg.messageType === 'thinking' || msg.messageType === 'reasoning')) {
+  const kind = streamKindOf(msg)
+  if (msg.type === 'message' && !includeThinking && (kind === 'thinking' || msg.messageType === 'thinking' || msg.messageType === 'reasoning')) {
     return []
   }
 
   const { type, sessionId, ...rest } = msg
+  // Legacy reasoning ids need the same explicit label as newly recorded entries.
+  if (kind === 'thinking') rest.kind = kind
   // #9075: effort is applied-settings METADATA. Explicit field allowlist, so a future
   // or malformed frame can never carry thinking text (or anything else) through here.
   if (type === 'thinking_level_changed') {
