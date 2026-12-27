@@ -7,6 +7,7 @@
  * interactive controls inside another interactive control (#3798 review).
  */
 import type { CSSProperties } from 'react'
+import { pastedTextLabel } from '../lib/pasted-text-label'
 
 export interface PastedTextChipProps {
   id: number
@@ -59,11 +60,7 @@ const removeButtonStyle: CSSProperties = {
 export function PastedTextChip({ id, lineCount, charCount, label: excerptLabel, source, secretWarning, onInspect, onRemove }: PastedTextChipProps) {
   const size = lineCount > 1 ? `${lineCount} lines` : `${charCount} chars`
   const isResource = source === 'mcp-resource' && !!excerptLabel
-  const label = isResource
-    ? `MCP resource #${id} · ${excerptLabel} · ${size}`
-    : excerptLabel
-      ? `Terminal excerpt #${id} · ${excerptLabel} · ${size}`
-      : `Pasted text #${id} · ${size}`
+  const label = `${pastedTextLabel(id, excerptLabel, source)} · ${size}`
 
   return (
     <span

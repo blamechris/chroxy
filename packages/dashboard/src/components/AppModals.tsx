@@ -46,7 +46,7 @@ export interface AppModalsProps {
   shortcuts: ComponentProps<typeof ShortcutHelp>['shortcuts']
   // Pasted-text inspect modal (#3797)
   inspectedPastedTextId: number | null
-  pastedTextBlocks: { id: number; content: string; label?: string; secretWarning?: boolean }[]
+  pastedTextBlocks: { id: number; content: string; label?: string; source?: 'mcp-resource'; secretWarning?: boolean }[]
   onPastedTextClose: () => void
   onRemovePastedText: (id: number) => void
   // QR modal (#3070 / #3070 share)
@@ -150,6 +150,8 @@ export function AppModals(props: AppModalsProps) {
         <PastedTextModal
           id={block.id}
           content={block.content}
+          label={block.label}
+          source={block.source}
           onClose={props.onPastedTextClose}
           onRemove={props.onRemovePastedText}
         />
