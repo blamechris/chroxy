@@ -80,8 +80,9 @@ function boot() {
   // The store keeps one notification per (session, kind), so count dispatches
   // to the notification history too: that is what exactly-once is about.
   const addSpy = jest.spyOn(useNotificationStore.getState(), 'addSessionNotification');
+  const messages = () => addSpy.mock.calls.filter(([n]) => n.eventType === 'completed').map(([n]) => n.message);
   const dispatched = () => addSpy.mock.calls.filter(([n]) => n.eventType === 'completed').length;
-  return { send, completed, dispatched };
+  return { send, completed, dispatched, messages };
 }
 
 type Send = (m: Record<string, unknown>) => void;
@@ -278,5 +279,70 @@ describe('background session completion notification (#10054)', () => {
     end(send, BG);
     end(send, BG);
     expect(dispatched()).toBe(1);
+  });
+});
+
+describe('background completion notification wording follows the outcome (#10061)', () => {
+  it.each([
+    ['completed', 'Task completed'],
+    ['stopped', 'Task stopped'],
+    ['interrupted', 'Task interrupted'],
+    ['refused', 'Request refused'],
+    ['truncated', 'Response cut off'],
+  ])('turnOutcome %s says "%s", once', (turnOutcome, text) => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    end(send, BG, { turnOutcome });
+    expect(messages()).toEqual([text]);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('the SDK stall\'s synthetic result (interrupted: true, no turnOutcome) says "Task interrupted"', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    end(send, BG, { interrupted: true });
+    send({ type: 'error', sessionId: BG, code: 'stream_stall', message: 'Stream stalled' });
+    expect(messages()).toEqual(['Task interrupted']);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('a requested Stop as the server sends it (endedByStop, interrupted, no outcome) says "Task stopped"', () => {
+    const { send, dispatched, messages } = boot();
+    turn(send, BG);
+    end(send, BG, { interrupted: true, endedByStop: true });
+    expect(messages()).toEqual(['Task stopped']);
+    expect(dispatched()).toBe(1);
+  });
+
+  it('an explicit outcome wins over the interrupted flag', () => {
+    const { send, messages } = boot();
+    turn(send, BG);
+    end(send, BG, { turnOutcome: 'refused', interrupted: true });
+    expect(messages()).toEqual(['Request refused']);
+  });
+
+  it('an unknown future outcome falls back to "Task completed"', () => {
+    const { send, messages } = boot();
+    turn(send, BG);
+    end(send, BG, { turnOutcome: 'paused_for_review' });
+    expect(messages()).toEqual(['Task completed']);
+  });
+
+  it('stopped_before_output still raises nothing, even with the interrupted flag', () => {
+    const { send, dispatched } = boot();
+    turn(send, BG);
+    end(send, BG, { turnOutcome: 'stopped_before_output', interrupted: true });
+    expect(dispatched()).toBe(0);
+  });
+
+  it('a replayed result of any outcome neither notifies nor consumes the live turn\'s mark', () => {
+    const { send, dispatched, messages } = boot();
+    send({ type: 'stream_start', sessionId: BG, messageId: 'm2' });
+    replay(send, BG, () => {
+      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, replayed: true, turnOutcome: 'refused' });
+    });
+    expect(dispatched()).toBe(0);
+    send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, turnOutcome: 'truncated' });
+    expect(messages()).toEqual(['Response cut off']);
   });
 });

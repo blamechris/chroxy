@@ -5,6 +5,7 @@ import {
   isTurnOutcome,
   isMarkedTurnOutcome,
   describeTurnOutcome,
+  turnCompletionNoticeText,
 } from '../src/turn-outcome.ts'
 import { ServerResultSchema } from '../src/schemas/server/stream.ts'
 
@@ -66,5 +67,36 @@ describe('turn outcome vocabulary (#7326)', () => {
     assert.equal(describeTurnOutcome('completed'), null)
     assert.equal(describeTurnOutcome(undefined), null)
     assert.equal(describeTurnOutcome('newer-server-value'), null)
+  })
+})
+
+describe('turnCompletionNoticeText (#10061)', () => {
+  it('words each outcome', () => {
+    assert.equal(turnCompletionNoticeText('completed'), 'Task completed')
+    assert.equal(turnCompletionNoticeText('stopped'), 'Task stopped')
+    assert.equal(turnCompletionNoticeText('interrupted'), 'Task interrupted')
+    assert.equal(turnCompletionNoticeText('refused'), 'Request refused')
+    assert.equal(turnCompletionNoticeText('truncated'), 'Response cut off')
+  })
+  it('raises nothing for stopped_before_output', () => {
+    assert.equal(turnCompletionNoticeText('stopped_before_output', true), null)
+  })
+  it('reads the interrupted flag only when no outcome is given', () => {
+    assert.equal(turnCompletionNoticeText(undefined, true), 'Task interrupted')
+    assert.equal(turnCompletionNoticeText(undefined, false), 'Task completed')
+    assert.equal(turnCompletionNoticeText('refused', true), 'Request refused')
+  })
+  it('endedByStop says stopped, below an explicit outcome and above interrupted', () => {
+    assert.equal(turnCompletionNoticeText(undefined, true, true), 'Task stopped')
+    assert.equal(turnCompletionNoticeText(undefined, undefined, true), 'Task stopped')
+    assert.equal(turnCompletionNoticeText('refused', true, true), 'Request refused')
+    assert.equal(turnCompletionNoticeText('stopped_before_output', true, true), null)
+  })
+  it('falls back to completed for unknown outcomes', () => {
+    assert.equal(turnCompletionNoticeText('paused_for_review'), 'Task completed')
+  })
+  it('the result schema accepts the interrupted flag', () => {
+    const r = ServerResultSchema.safeParse({ type: 'result', cost: null, duration: 1, usage: null, interrupted: true, endedByStop: true })
+    assert.equal(r.success, true)
   })
 })

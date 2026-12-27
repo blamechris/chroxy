@@ -507,6 +507,13 @@ export const ServerResultSchema = z.object({
   // like `completed`: no marker. Absent from older servers. Vocabulary and
   // wording live in ../../turn-outcome.ts, shared with both clients.
   turnOutcome: z.enum(TURN_OUTCOMES).optional(),
+  // #10061: `true` on a result that ended its turn early without a `turnOutcome`
+  // (the SDK stall recovery's synthetic result). Clients word a background
+  // notice from it. Absent on a normal result and from older servers.
+  interrupted: z.boolean().optional(),
+  // #10061: `true` when a Stop the user asked for ended the turn and the chip is
+  // suppressed (no `turnOutcome`). Absent otherwise and from older servers.
+  endedByStop: z.boolean().optional(),
   // #7326: the server's stamp for the moment the turn ended, present when
   // `turnOutcome` is a marked one (`truncated` / `refused` / `stopped`). The live
   // frame and the history entry a replay re-sends carry the SAME value, which is

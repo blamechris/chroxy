@@ -54,3 +54,12 @@ export interface TurnOutcomeDescription {
 }
 /** Wording for a marked outcome; `null` for anything that gets no marker. */
 export declare function describeTurnOutcome(outcome: unknown): TurnOutcomeDescription | null;
+/**
+ * Text for the background "task finished" notice (#10061), by how the turn ended.
+ * Precedence: `stopped_before_output` raises nothing (`null`, #9241); an explicit
+ * `turnOutcome` wins; otherwise `endedByStop` (a Stop the user asked for, whose
+ * chip the server suppressed) says stopped; otherwise `interrupted` (the SDK
+ * stall's synthetic result carries it with no outcome) says interrupted. An
+ * unknown (future) or absent outcome is a plain completion.
+ */
+export declare function turnCompletionNoticeText(outcome: unknown, interrupted?: unknown, endedByStop?: unknown): string | null;

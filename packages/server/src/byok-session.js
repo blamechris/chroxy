@@ -3045,7 +3045,7 @@ export class ClaudeByokSession extends BaseSession {
       // #7326: the provider-neutral form of the stop reason above, for the wire.
       // (A different key on purpose: `stopReason` is the raw Anthropic string.)
       ...turnOutcomeField(outcomeFromByokTurn({ stopReason: lastStopReason, toolRoundCapReached, interrupted })),
-      // #7072: terminal but not successful (internal; not on the wire).
+      // #7072: terminal but not successful (`interrupted` reaches clients, #10061).
       ...(interrupted ? { interrupted: true } : {}),
       ...(stopRequested ? { stopRequested: true } : {}), // #9241 (internal; stripped by BaseSession.emit)
       duration: Date.now() - turnStartedAt,

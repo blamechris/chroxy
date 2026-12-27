@@ -73,3 +73,25 @@ const DESCRIPTIONS = {
 export function describeTurnOutcome(outcome) {
     return isMarkedTurnOutcome(outcome) ? DESCRIPTIONS[outcome] : null;
 }
+/**
+ * Text for the background "task finished" notice (#10061), by how the turn ended.
+ * Precedence: `stopped_before_output` raises nothing (`null`, #9241); an explicit
+ * `turnOutcome` wins; otherwise `endedByStop` (a Stop the user asked for, whose
+ * chip the server suppressed) says stopped; otherwise `interrupted` (the SDK
+ * stall's synthetic result carries it with no outcome) says interrupted. An
+ * unknown (future) or absent outcome is a plain completion.
+ */
+export function turnCompletionNoticeText(outcome, interrupted, endedByStop) {
+    switch (outcome) {
+        case 'stopped_before_output': return null;
+        case 'stopped': return 'Task stopped';
+        case 'interrupted': return 'Task interrupted';
+        case 'refused': return 'Request refused';
+        case 'truncated': return 'Response cut off';
+        case undefined:
+            if (endedByStop === true)
+                return 'Task stopped';
+            return interrupted === true ? 'Task interrupted' : 'Task completed';
+        default: return 'Task completed';
+    }
+}

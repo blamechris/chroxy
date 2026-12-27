@@ -218,7 +218,7 @@ import type {
   DispatchCallbackName,
   DispatchCallbackPayload,
 } from '@chroxy/store-core';
-import { PROTOCOL_VERSION } from '@chroxy/protocol';
+import { PROTOCOL_VERSION, turnCompletionNoticeText } from '@chroxy/protocol';
 // #6246 — Control Room activity wire schemas. Validated defensively before the
 // store-core reducer so a malformed payload is dropped, not crashed on (same
 // pattern the dashboard feeder uses). Resolved via the jest moduleNameMapper
@@ -3839,12 +3839,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // as the haptic above).
       const liveResult = !!targetId && msg.replayed !== true && typeof msg.historySeq !== 'number';
       const sawLiveTurn = liveResult && _ctx.liveTurnSessions.delete(targetId);
-      if (
-        targetId &&
-        sawLiveTurn &&
-        msg.turnOutcome !== 'stopped_before_output'
-      ) {
-        pushSessionNotification(targetId, 'completed', 'Task completed');
+      // #10061: the text follows how the turn ended (null = raise nothing).
+      const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
+      if (targetId && sawLiveTurn && noticeText !== null) {
+        pushSessionNotification(targetId, 'completed', noticeText);
       }
       {
         const effectiveId = (targetId && get().sessionStates[targetId]) ? targetId : get().activeSessionId;
