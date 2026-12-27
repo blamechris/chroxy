@@ -3036,7 +3036,8 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // #6689 — per-session Codex sandbox mode. Only present when the modal is
     // creating a codex session; other providers omit it (server ignores it).
     if (codexSandbox) msg.codexSandbox = codexSandbox;
-    sendIfOpen(msg);
+    // #9952: report whether the request actually left the device so the form can stay open.
+    return sendIfOpen(msg);
   },
 
   destroySession: (sessionId: string) => {

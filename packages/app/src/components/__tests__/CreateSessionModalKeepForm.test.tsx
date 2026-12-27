@@ -1,0 +1,153 @@
+import React from 'react';
+import { act } from 'react';
+import renderer from 'react-test-renderer';
+import { Modal, Text, TextInput } from 'react-native';
+import { CreateSessionModal } from '../CreateSessionModal';
+import { useConnectionStore } from '../../store/connection';
+
+jest.mock('../../store/connection', () => ({
+  useConnectionStore: jest.fn(),
+}));
+
+// Stand-in picker exposing its onClose so the test can drive picker Cancel.
+jest.mock('../FolderBrowser', () => {
+  const { TouchableOpacity, Text: T } = require('react-native');
+  return {
+    FolderBrowser: ({ onClose }: { onClose: () => void }) => (
+      <TouchableOpacity testID="picker-cancel" onPress={onClose}>
+        <T>Cancel</T>
+      </TouchableOpacity>
+    ),
+  };
+});
+
+const mockUseConnectionStore = useConnectionStore as unknown as jest.Mock;
+const mockFetchProviders = jest.fn();
+const mockCreateSession = jest.fn();
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockCreateSession.mockReturnValue(true);
+  mockUseConnectionStore.mockImplementation((selector: any) =>
+    selector({
+      availableProviders: [],
+      fetchProviders: mockFetchProviders,
+      createSession: mockCreateSession,
+      sessions: [],
+    }),
+  );
+});
+
+function render(onClose = jest.fn()) {
+  let component: renderer.ReactTestRenderer;
+  act(() => {
+    component = renderer.create(<CreateSessionModal visible onClose={onClose} />);
+  });
+  return { root: component!.root, onClose };
+}
+
+const pressText = (root: renderer.ReactTestInstance, label: string) => {
+  const btn = root.findAll(
+    (n) =>
+      typeof n.props.onPress === 'function' &&
+      n.findAllByType(Text).some((t) => t.props.children === label),
+  )[0];
+  act(() => btn.props.onPress());
+};
+
+const fill = (root: renderer.ReactTestInstance) => {
+  act(() => root.findByProps({ testID: 'session-name-input' }).props.onChangeText('my session'));
+  act(() => root.findByProps({ testID: 'cwd-input' }).props.onChangeText('/work/proj'));
+};
+
+const value = (root: renderer.ReactTestInstance, id: string) =>
+  root.findAllByType(TextInput).find((n) => n.props.testID === id)!.props.value;
+
+describe('CreateSessionModal keeps the form (#9952)', () => {
+  it('modal close request during Browse returns to the populated form, like picker Cancel', () => {
+    const { root, onClose } = render();
+    fill(root);
+    pressText(root, 'Browse');
+    expect(root.findAllByProps({ testID: 'picker-cancel' }).length).toBeGreaterThan(0);
+
+    act(() => root.findByType(Modal).props.onRequestClose());
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(root.findAllByProps({ testID: 'picker-cancel' })).toHaveLength(0);
+    expect(value(root, 'session-name-input')).toBe('my session');
+    expect(value(root, 'cwd-input')).toBe('/work/proj');
+  });
+
+  it('picker Cancel also returns to the populated form', () => {
+    const { root, onClose } = render();
+    fill(root);
+    pressText(root, 'Browse');
+    act(() => root.findAllByProps({ testID: 'picker-cancel' })[0].props.onPress());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(value(root, 'cwd-input')).toBe('/work/proj');
+  });
+
+  it('a later form-level cancel (modal close request or Cancel button) still resets and closes', () => {
+    const { root, onClose } = render();
+    fill(root);
+    pressText(root, 'Browse');
+    act(() => root.findByType(Modal).props.onRequestClose());
+    act(() => root.findByType(Modal).props.onRequestClose());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(value(root, 'session-name-input')).toBe('');
+    expect(value(root, 'cwd-input')).toBe('');
+    expect(mockCreateSession).not.toHaveBeenCalled();
+  });
+
+  it('explicit Cancel closes and resets without sending', () => {
+    const { root, onClose } = render();
+    fill(root);
+    pressText(root, 'Cancel');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(value(root, 'cwd-input')).toBe('');
+    expect(mockCreateSession).not.toHaveBeenCalled();
+  });
+
+  it('a create that was not sent keeps the form open and populated with a visible reason', () => {
+    mockCreateSession.mockReturnValue(false);
+    const { root, onClose } = render();
+    fill(root);
+    pressText(root, 'Create');
+
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(value(root, 'session-name-input')).toBe('my session');
+    expect(value(root, 'cwd-input')).toBe('/work/proj');
+    const err = root.findByProps({ testID: 'create-session-error' });
+    expect(err.props.accessibilityRole).toBe('alert');
+    expect(err.props.children).toMatch(/not connected/i);
+    expect(err.props.children).toMatch(/not created/i);
+  });
+
+  it('retry after recovery sends exactly once more, with no automatic resend, then closes', () => {
+    mockCreateSession.mockReturnValueOnce(false).mockReturnValue(true);
+    const { root, onClose } = render();
+    fill(root);
+    pressText(root, 'Create');
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+    act(() => { jest.advanceTimersByTime?.(0); });
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+
+    pressText(root, 'Create');
+    expect(mockCreateSession).toHaveBeenCalledTimes(2);
+    expect(mockCreateSession.mock.calls[1][0]).toMatchObject({ name: 'my session', cwd: '/work/proj' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(value(root, 'cwd-input')).toBe('');
+    expect(root.findAllByProps({ testID: 'create-session-error' })).toHaveLength(0);
+  });
+
+  it('a sent create closes and resets (control)', () => {
+    const { root, onClose } = render();
+    fill(root);
+    pressText(root, 'Create');
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(value(root, 'session-name-input')).toBe('');
+    expect(root.findAllByProps({ testID: 'create-session-error' })).toHaveLength(0);
+  });
+});
