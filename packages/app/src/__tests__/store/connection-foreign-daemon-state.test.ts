@@ -497,6 +497,81 @@ describe('foreign daemon state (#9938)', () => {
     });
   });
 
+  describe('a wipe still pending, or one that failed', () => {
+    /** Only the first call of AsyncStorage `method` fails (or, with `hold`, waits until released). */
+    function interceptFirst(method: 'getAllKeys' | 'multiRemove', hold: boolean): () => void {
+      const mock = AsyncStorage[method] as unknown as jest.Mock;
+      const real = mock.getMockImplementation()!;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => { release = r; });
+      let first = true;
+      mock.mockImplementation(async (...args: unknown[]) => {
+        if (first) {
+          first = false;
+          if (!hold) throw new Error('storage busy');
+          const value = (real as (...a: unknown[]) => unknown)(...args);
+          await gate;
+          return value;
+        }
+        return (real as (...a: unknown[]) => unknown)(...args);
+      });
+      return () => { release(); mock.mockImplementation(real); };
+    }
+
+    it('a load that starts while a wipe is pending never restores what the wipe deletes', async () => {
+      await sessionWithA(A);
+      const release = interceptFirst('getAllKeys', true); // the wipe's key listing is slow
+      try {
+        useConnectionStore.getState().connect(B, 'tok-b', { silent: true }); // wipes A
+        await settle();
+        useConnectionStore.getState().disconnect(); // cancelled: ConnectScreen remounts
+        await settle();
+        await useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(shows('A')).toBe(false);
+      } finally {
+        release();
+      }
+      await settle();
+
+      useConnectionStore.getState().connect(B, 'tok-b', { silent: true });
+      expect(shows('A')).toBe(false);
+      expect(await diskHolds('A')).toBe(false);
+    });
+
+    it('a failed wipe never lets what survived be taken for the next daemon\'s cache', async () => {
+      await sessionWithA(A);
+      const restore = interceptFirst('multiRemove', false); // the wipe's removal fails once
+      try {
+        const socket = await dial(B, 'tok-b', ID_B.identityKey); // a QR scan of B
+        expect(shows('A')).toBe(false);
+        authSigned(socket, ID_B); // B sends no sessions
+        await jest.advanceTimersByTimeAsync(2000);
+        await settle();
+      } finally {
+        restore();
+      }
+      expect(await diskHolds('A')).toBe(true); // A's data survived the failed wipe
+      useConnectionStore.getState().disconnect();
+      await useConnectionStore.getState().loadSavedConnection(); // a remount in this process
+      await settle();
+      expect(shows('A')).toBe(false);
+
+      await freshProcess();
+      await useConnectionStore.getState().loadSavedConnection(); // the next start
+      await settle();
+      expect(shows('A')).toBe(false);
+      const socket = await dial(B, 'tok-b', ID_B.identityKey);
+      expect(shows('A')).toBe(false);
+      authSigned(socket, ID_B);
+      await jest.advanceTimersByTimeAsync(2000);
+      await settle();
+      expect(shows('A')).toBe(false);
+      expect(await diskHolds('A')).toBe(false); // wiped again, this time for good
+      expect(getCachedStateOwnerIdentity()).toBe(ID_B.identityKey);
+    });
+  });
+
   it('forgetSession drops the owner', async () => {
     await sessionWithA(A);
     useConnectionStore.getState().forgetSession();

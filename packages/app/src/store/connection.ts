@@ -237,7 +237,7 @@ import {
   persistSessionList,
   loadRejectedCredential,
 } from './persistence';
-import { isCachedStateForeign, loadCachedStateOwner, discardCachedStateStorage } from './cached-state-owner';
+import { isCachedStateForeign, loadCachedStateOwner, discardCachedStateStorage, cachedStateReadTicket, mayApplyCachedState } from './cached-state-owner';
 
 // #9938 — bumped when a connection starts or the cache is wiped; an in-flight cache
 // rehydrate captured before the bump must not apply what it read.
@@ -1188,8 +1188,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     }
     // Load persisted session state (view mode, active session, terminal buffer, session list)
     // #9938 — a connect() or wipe that starts while any of these reads is pending
-    // makes everything read here stale: it may be another daemon's cache.
+    // makes everything read here stale: it may be another daemon's cache. So does a
+    // wipe still pending when they start (storage may still hold what it deletes),
+    // and a failed wipe (what survived is attributed to no daemon).
     try {
+      const ticket = cachedStateReadTicket();
       const [persisted, cachedSessions] = await Promise.all([
         loadPersistedState(),
         loadSessionList(),
@@ -1197,6 +1200,10 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       if (stale()) return;
       const updates: Partial<ReturnType<typeof get>> = {};
       if (persisted.viewMode) updates.viewMode = persisted.viewMode;
+      if (!mayApplyCachedState(ticket)) {
+        if (Object.keys(updates).length > 0) set(updates);
+        return;
+      }
       if (persisted.activeSessionId) updates.activeSessionId = persisted.activeSessionId;
       if (persisted.terminalBuffer) updates.terminalBuffer = persisted.terminalBuffer;
       if (cachedSessions.length > 0) updates.sessions = cachedSessions;
@@ -1209,7 +1216,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       }
       if (sessionIds.length > 0) {
         const allMessages = await loadAllSessionMessages(sessionIds);
-        if (stale()) return;
+        if (stale() || !mayApplyCachedState(ticket)) return;
         const sessionStates: Record<string, ReturnType<typeof createEmptySessionState>> = {};
         for (const [id, messages] of Object.entries(allMessages)) {
           if (messages.length > 0) {

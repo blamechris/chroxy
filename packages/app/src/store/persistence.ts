@@ -357,19 +357,22 @@ export function cancelPendingPersists(): void {
 }
 
 /**
- * Remove the stored session data without touching pending writes.
+ * Remove the stored session data without touching pending writes. Resolves false
+ * when storage refused (the data may still be there); never rejects.
  * #9600: the rejected-credential marker is not session history; it outlives this wipe.
  * #9938: the cache owner record is removed by its own module, in order.
  */
-export async function removePersistedSessionData(): Promise<void> {
+export async function removePersistedSessionData(): Promise<boolean> {
   try {
     const allKeys = await AsyncStorage.getAllKeys();
     const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL && k !== KEY_CACHED_STATE_OWNER);
     if (persistKeys.length > 0) {
       await AsyncStorage.multiRemove(persistKeys);
     }
+    return true;
   } catch {
     // Storage not available
+    return false;
   }
 }
 

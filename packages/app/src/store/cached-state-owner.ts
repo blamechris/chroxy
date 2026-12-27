@@ -8,13 +8,15 @@
  * handshake (its verified identity key, or URL-only for a legacy daemon), kept in
  * memory, and persisted next to the cached state.
  *
- * The owner is in one of four states:
+ * The owner is in one of five states:
  *   - loading: this process has not read the persisted record yet;
  *   - unknown: the record is missing, unreadable or corrupt;
+ *   - dirty:   a wipe failed, so what is stored may be anyone's;
  *   - empty:   the cache was wiped in this process, so nothing is cached;
  *   - owned:   the cache belongs to the recorded daemon.
  * Loading and unknown are treated alike and fail safe: only the saved connection
- * record can vouch for an unattributed cache.
+ * record can vouch for an unattributed cache. Dirty is never loaded, and no
+ * daemon becomes its owner: the next one verified wipes it again first.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isSameDaemonEndpoint, connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
@@ -29,6 +31,7 @@ interface CachedStateOwner {
 type OwnerState =
   | { kind: 'loading' }
   | { kind: 'unknown' }
+  | { kind: 'dirty' }
   | { kind: 'empty' }
   | { kind: 'owned'; owner: CachedStateOwner };
 
@@ -42,6 +45,19 @@ let storageQueue: Promise<void> = Promise.resolve();
 function enqueueStorage(op: () => Promise<unknown>): void {
   storageQueue = storageQueue.then(op).then(() => {}, () => {});
 }
+
+/** The persisted owner value written when a wipe failed: no daemon owns what is stored. */
+const DIRTY_RECORD = JSON.stringify({ dirty: true });
+/** Wipes queued and not finished yet. */
+let pendingWipes = 0;
+/** Bumped by every wipe; a cache read begun before a wipe must not be applied. */
+let wipeSerial = 0;
+/**
+ * The last wipe in this process failed: stored data may be another daemon's. No
+ * owner is persisted (the dirty record stays) and nothing is loaded from storage
+ * until a later wipe succeeds.
+ */
+let lastWipeFailed = false;
 
 /**
  * Drop query/fragment (a URL may carry a credential and this is persisted) and
@@ -60,7 +76,29 @@ function setOwnerState(next: OwnerState): void {
 
 function persistOwner(owner: CachedStateOwner): void {
   const raw = JSON.stringify(owner);
-  enqueueStorage(() => AsyncStorage.setItem(KEY_CACHED_STATE_OWNER, raw));
+  // Queued behind any wipe: an owner is persisted only over storage whose wipe was
+  // confirmed, never over the leftovers of a failed one.
+  enqueueStorage(async () => {
+    if (!lastWipeFailed) await AsyncStorage.setItem(KEY_CACHED_STATE_OWNER, raw);
+  });
+}
+
+/**
+ * A cache read is about to start: the ticket that `mayApplyCachedState` checks.
+ * A read that starts while a wipe is pending, or after a failed one, can never
+ * be applied (-1 matches no serial).
+ */
+export function cachedStateReadTicket(): number {
+  return pendingWipes > 0 || lastWipeFailed ? -1 : wipeSerial;
+}
+
+/**
+ * Whether cache data read from storage under `ticket` may be applied: no wipe
+ * started since the read began or is still pending (storage may still hold what
+ * it is deleting), and what is stored is attributable (no failed wipe).
+ */
+export function mayApplyCachedState(ticket: number): boolean {
+  return ticket === wipeSerial && pendingWipes === 0 && !lastWipeFailed && state.kind !== 'dirty';
 }
 
 export function getCachedStateOwner(): string | null {
@@ -76,6 +114,7 @@ function parseOwnerRecord(raw: string | null): OwnerState {
   if (!raw) return { kind: 'unknown' };
   try {
     const parsed = JSON.parse(raw);
+    if (parsed && parsed.dirty === true) return { kind: 'dirty' };
     if (parsed && typeof parsed.url === 'string' && parsed.url) {
       const identityKey = typeof parsed.identityKey === 'string' && parsed.identityKey ? parsed.identityKey : null;
       return { kind: 'owned', owner: { url: parsed.url, identityKey } };
@@ -165,8 +204,9 @@ export function recordCachedStateOwner(url: string, verifiedIdentityKey: string 
   // may be another daemon's, and recording this one now would attribute it to
   // this daemon before the read could say otherwise. Fail safe: the stored cache
   // goes first. (Memory holds none of it: the cold-start load applies the cache
-  // only after the owner read, and a connect makes that load stale.)
-  if (state.kind === 'loading') discardCachedStateStorage();
+  // only after the owner read, and a connect makes that load stale.) A dirty
+  // store (a wipe failed in an earlier process) is wiped again for the same reason.
+  if (state.kind === 'loading' || state.kind === 'dirty') discardCachedStateStorage();
   const kept = state.kind === 'owned' ? state.owner.identityKey : null;
   const owner = { url: stripSecrets(url), identityKey: verifiedIdentityKey || kept };
   if (state.kind === 'owned' && state.owner.url === owner.url && state.owner.identityKey === owner.identityKey) return;
@@ -187,14 +227,23 @@ export function repointCachedStateOwner(oldUrls: Array<string | null | undefined
 /**
  * The cached state is being wiped: nothing is owned. Writes queued (or already
  * encrypting) for the old data are voided, and the stored data and owner record
- * are removed before any later owner record is written.
+ * are removed before any later owner record is written. If the data could not be
+ * removed, the owner record says so (dirty) instead: whatever survived is
+ * attributed to no daemon, and the next connect or start wipes it again.
  */
 export function discardCachedStateStorage(): void {
   cancelPendingPersists();
   setOwnerState({ kind: 'empty' });
+  wipeSerial++;
+  pendingWipes++;
   enqueueStorage(async () => {
-    await removePersistedSessionData();
-    await AsyncStorage.removeItem(KEY_CACHED_STATE_OWNER);
+    try {
+      lastWipeFailed = !(await removePersistedSessionData());
+      if (lastWipeFailed) await AsyncStorage.setItem(KEY_CACHED_STATE_OWNER, DIRTY_RECORD);
+      else await AsyncStorage.removeItem(KEY_CACHED_STATE_OWNER);
+    } finally {
+      pendingWipes--;
+    }
   });
 }
 
@@ -202,4 +251,5 @@ export function discardCachedStateStorage(): void {
 export function _resetCachedStateOwnerForTesting(): void {
   setOwnerState({ kind: 'loading' });
   ownerRead = null;
+  lastWipeFailed = false;
 }
