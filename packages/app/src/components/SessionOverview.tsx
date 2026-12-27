@@ -20,6 +20,7 @@ import type { ConnectionState, SessionHealth, SessionState, SessionNotification 
 import { Icon, type IconName } from './Icon';
 import { COLORS } from '../constants/colors';
 import { isSessionBusy } from '../utils/sessionBusy';
+import { countLivePermissionPrompts } from '../utils/pendingPermissions';
 
 // -- Status classification --
 
@@ -31,13 +32,14 @@ interface StatusInput {
   isIdle: boolean;
   activeAgentCount: number;
   isPlanPending: boolean;
+  hasPendingPermission?: boolean;
   hasNotification: boolean;
 }
 
 /** Classify session into a single status for display. Priority order matters. */
 export function getSessionStatus(input: StatusInput): SessionStatus {
   if (input.health === 'crashed') return 'crashed';
-  if (input.isPlanPending) return 'permission';
+  if (input.isPlanPending || input.hasPendingPermission) return 'permission';
   if (input.hasNotification) return 'attention';
   if (input.activeAgentCount > 0) return 'agents';
   if (input.isBusy) return 'busy';
@@ -97,6 +99,7 @@ function liveStatus(
     isIdle: state?.isIdle ?? true,
     activeAgentCount: state?.activeAgents?.length ?? 0,
     isPlanPending: state?.isPlanPending ?? false,
+    hasPendingPermission: countLivePermissionPrompts(state?.messages) > 0,
     hasNotification,
   });
 }

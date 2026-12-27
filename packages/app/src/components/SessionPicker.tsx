@@ -15,7 +15,7 @@ import { useConnectionStore } from '../store/connection';
 import type { SessionInfo, SessionHealth } from '../store/connection';
 // #5759 — shared with the dashboard so the "live permission prompt" rule can't
 // drift between clients (it operates on the shared ChatMessage).
-import { countLivePermissionPrompts } from '@chroxy/store-core';
+import { countLivePermissionPrompts } from '../utils/pendingPermissions';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
 import { HintPressable } from './HintPressable';
