@@ -12,13 +12,34 @@ import { addLogListener, removeLogListener } from '../src/logger.js'
 
 // A process.stdout.write stand-in that captures string writes and passes
 // anything else (the test runner's own report stream) through, so no test
-// result is lost while a test captures stdout.
+// result is lost while a test captures stdout. Forwarded calls keep their
+// encoding/callback arguments; a swallowed string write still honours its
+// callback.
 function stringWritesInto(chunks) {
   const original = process.stdout.write
   return function (chunk, ...rest) {
-    if (typeof chunk === 'string') { chunks.push(chunk); return true }
+    if (typeof chunk === 'string') {
+      chunks.push(chunk)
+      const cb = rest.find((a) => typeof a === 'function')
+      if (cb) process.nextTick(cb)
+      return true
+    }
     return original.call(this, chunk, ...rest)
   }
+}
+
+// The Node test runner reports a test file's results to its parent as framed
+// binary messages on this process's stdout and recovers them by scanning the
+// stream, so any text the code under test writes there can land inside a
+// frame and make the parent fail the whole file with "Unable to deserialize
+// cloned data" (#9976). The supervisor prints its banner, connect block and
+// log lines straight to process.stdout, so every test in this file runs with
+// string writes swallowed (non-string runner frames still pass through);
+// tests that assert on output install their own capture on top.
+function quietStdout() {
+  const original = process.stdout.write
+  process.stdout.write = stringWritesInto({ push() {} })
+  return () => { process.stdout.write = original }
 }
 
 // Bind without a host arg so these probes match how the supervisor's standby
@@ -172,8 +193,10 @@ describe('Supervisor', () => {
   let tmpDirs = []
   let supervisors = []
   let savedConfigDir
+  let restoreStdout
 
   beforeEach(() => {
+    restoreStdout = quietStdout()
     // Supervisor.start() calls writeConnectionInfo() which writes to
     // ~/.chroxy/connection.json unless CHROXY_CONFIG_DIR is set (#4633).
     // Point it at a tmp dir so the sandbox guard doesn't fire and the
@@ -185,6 +208,8 @@ describe('Supervisor', () => {
   })
 
   afterEach(() => {
+    mock.restoreAll()
+    restoreStdout()
     // Force all supervisors into shutdown state to prevent lingering timers
     for (const s of supervisors) {
       s._shuttingDown = true
