@@ -855,6 +855,8 @@ export class BaseSession extends EventEmitter {
     // #9802: the text of each of those entries by id, so the session manager can write the
     // waiting follow-ups with the state without reading the queue itself.
     this._queuedFollowUpText = new Map()
+    // #10063: ids of follow-ups shifted off the queue for dispatch whose deferred send has not begun.
+    this._dispatchingClientMessageIds = new Set()
     // #8281: prompts `dequeueNextOutgoing()` has shifted off the queue whose
     // deferred send (process.nextTick) has not begun yet. A counter, not a
     // boolean, so two shifts landing before the tick cannot clear each other.
@@ -1566,13 +1568,18 @@ export class BaseSession extends EventEmitter {
    * #9802: the follow-ups waiting in the outgoing queue that a client could match (those
    * carrying a `clientMessageId`), oldest first, as `{ id, text }`. The session manager
    * writes them with the session state so a restart can report them as not sent; the
-   * queue itself is never persisted or replayed. An entry shifted off the queue for dispatch is
-   * listed until its dequeue is announced on the next tick.
+   * queue itself is never persisted or replayed. #10063: an entry shifted off the queue for
+   * dispatch is NOT listed: it is about to be sent (or refused, which marks it itself), so a
+   * write or a live-close archive in the tick before its dequeue is announced cannot report
+   * it as not sent. The one window left is a crash in that tick, which loses the entry from the
+   * record and from the provider alike, and which no write can close.
    *
    * @returns {Array<{ id: string, text: string }>}
    */
   getQueuedFollowUps() {
-    return this._queuedClientMessageIds.map((id) => ({ id, text: this._queuedFollowUpText.get(id) ?? '' }))
+    return this._queuedClientMessageIds
+      .filter((id) => !this._dispatchingClientMessageIds.has(id))
+      .map((id) => ({ id, text: this._queuedFollowUpText.get(id) ?? '' }))
   }
 
   /**
@@ -1606,10 +1613,12 @@ export class BaseSession extends EventEmitter {
     // _emitInterruptedTurnResult then emit `result`), so a client never sees the
     // dequeue ahead of the result that triggered it.
     const remaining = this._outgoingQueue.length
+    if (clientMessageId !== undefined) this._dispatchingClientMessageIds.add(clientMessageId)
     process.nextTick(() => {
       // #8281: the deferred send begins here. Cleared FIRST so every exit below
       // (destroyed, admission refused, sent) leaves the counter balanced.
       this._dequeuesInFlight = Math.max(0, this._dequeuesInFlight - 1)
+      if (clientMessageId !== undefined) this._dispatchingClientMessageIds.delete(clientMessageId)
       if (this._destroying) return
       // #8301: an item that carries `sendOptions.admitAtFlush` is re-checked HERE,
       // at the moment it would be dispatched — after the preceding turn's

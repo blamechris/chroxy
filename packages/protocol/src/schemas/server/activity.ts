@@ -355,11 +355,13 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
   // an older daemon.
   droppedClientMessageIds: z.array(z.string().min(1).max(128)).max(100).optional(),
   // #9981 — the same follow-ups as `droppedClientMessageIds`, each with the reason it was not
-  // sent: `start_failed` (the client words a "could not send" notice) or `refused` (marked only).
+  // sent: `start_failed` (the client words a "could not send" notice), `refused` (marked only) or
+  // (#10063) `daemon_restarted` (the client words a "daemon restarted" notice). An older client skips a
+  // reason it does not know and marks the bubble from the id list.
   // Additive: an older client ignores it and keeps using the id list; a newer client talking to
   // an older daemon sees it absent and falls back to the id list. Absent from an older daemon.
   droppedNotSent: z.array(z.object({
     clientMessageId: z.string().min(1).max(128),
-    reason: z.enum(['start_failed', 'refused']),
+    reason: z.enum(['start_failed', 'refused', 'daemon_restarted']),
   })).max(100).optional(),
 }).passthrough()

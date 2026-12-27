@@ -2416,7 +2416,7 @@ const HAND_CANCELLED_REASON = 'cancelled'
  * start failed or its admission was refused. It reads "Not sent". A Stop's discards
  * (`interrupted`) and a reason a restore did not recognise are named in `notSentClientMessageIds`.
  */
-const DROPPED_NOT_SENT_REASONS = new Set(['start_failed', 'refused'])
+const DROPPED_NOT_SENT_REASONS = new Set(['start_failed', 'refused', 'daemon_restarted'])
 
 /**
  * The ids of the history's user messages marked as not sent for a reason `accepts`, oldest
@@ -2489,8 +2489,8 @@ export function droppedClientMessageIds(history) {
 }
 
 /**
- * #9981 -- the dropped follow-ups with the reason each was not sent (`start_failed` or
- * `refused`), oldest first, the newest {@link NOT_SENT_IDS_MAX}. Same entries, same order
+ * #9981 -- the dropped follow-ups with the reason each was not sent (`start_failed`,
+ * `refused` or `daemon_restarted`), oldest first, the newest {@link NOT_SENT_IDS_MAX}. Same entries, same order
  * as {@link droppedClientMessageIds}, so a client can mark each bubble correctly.
  *
  * @param {Array|undefined} history

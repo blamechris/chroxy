@@ -460,7 +460,7 @@ export interface ChatMessage {
   discardedLastAt?: number;
   /**
    * #9793 — why that notice names its follow-ups when it is not a Stop's: `'start_failed'`
-   * (the agent exited or failed to start). Absent on a Stop's notice. Notices of different
+   * (the agent exited or failed to start) or `'daemon_restarted'` (the daemon restarted with it queued). Absent on a Stop's notice. Notices of different
    * causes are never merged.
    */
   discardedCause?: string;

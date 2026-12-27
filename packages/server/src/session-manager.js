@@ -31,7 +31,7 @@ import { CostBudgetManager } from './cost-budget-manager.js'
 import { SessionStatePersistence } from './session-state-persistence.js'
 import { SessionTimeoutManager, formatIdleDuration } from './session-timeout-manager.js'
 import { ContainerLivenessMonitor } from './container-liveness-monitor.js'
-import { SessionMessageHistory } from './session-message-history.js'
+import { SessionMessageHistory, NOT_SENT_DAEMON_RESTARTED } from './session-message-history.js'
 import { generateSessionTitle, DEFAULT_SEMANTIC_TITLE_MODEL, DEFAULT_SEMANTIC_TITLE_TIMEOUT_MS } from './session-title.js'
 // NB: the default one-shot title runner (defaultRunOneShot) lives in
 // summarize-session.js, which statically imports the Agent SDK. It is loaded
@@ -120,12 +120,18 @@ export const PROXIED_SESSION_EVENTS = Object.freeze(['ready', 'stream_start', 's
 const PENDING_FOLLOW_UPS_MAX = 10
 const PENDING_FOLLOW_UP_ID_MAX = 128
 const PENDING_FOLLOW_UP_TEXT_MAX = 4000
+// #10063: a text over the cap is cut and ends with this marker (the whole result stays within
+// the cap, so bounding it again on read changes nothing), so a re-added entry does not read as
+// the full message.
+const PENDING_FOLLOW_UP_TRUNCATION_MARKER = '\n[... message truncated]'
 
 /**
  * #9802: the `{ id, text }` follow-ups of a session's outgoing queue, bounded for the state
  * file. Applied on write and again on read (the file is untrusted): anything that is not an
  * array of objects with a 1 to 128 character string id and a string text is dropped, an id
- * is kept once, the text is cut to a length, the first 10 are kept.
+ * is kept once, the text is cut to a length with a visible marker, the first 10 are kept. An empty
+ * text is kept (a prompt with no text, such as an attachment only): the entry is still marked
+ * not sent, but it is never re-added as a blank bubble (see {@link SessionMessageHistory#markRestoredFollowUpNotSent}).
  * @param {unknown} raw
  * @returns {Array<{ id: string, text: string }>}
  */
@@ -140,7 +146,12 @@ function boundedPendingFollowUps(raw) {
     if (typeof id !== 'string' || id.length < 1 || id.length > PENDING_FOLLOW_UP_ID_MAX || seen.has(id)) continue
     if (typeof text !== 'string') continue
     seen.add(id)
-    out.push({ id, text: text.length > PENDING_FOLLOW_UP_TEXT_MAX ? text.slice(0, PENDING_FOLLOW_UP_TEXT_MAX) : text })
+    out.push({
+      id,
+      text: text.length > PENDING_FOLLOW_UP_TEXT_MAX
+        ? text.slice(0, PENDING_FOLLOW_UP_TEXT_MAX - PENDING_FOLLOW_UP_TRUNCATION_MARKER.length) + PENDING_FOLLOW_UP_TRUNCATION_MARKER
+        : text,
+    })
   }
   return out
 }
@@ -153,16 +164,21 @@ function boundedPendingFollowUps(raw) {
  * (re-adding one trimmed from the history) and the field removed. Pure: `saved` is not
  * changed, so a failed archive keeps the original for the retry. Returns `saved` itself
  * when it holds none.
+ * #10063: `reason` is `daemon_restarted` for a payload read from the state file (the daemon
+ * stopped with the follow-up queued); a session closed live passes `start_failed`.
  * @param {object} saved
+ * @param {string} [reason]
  * @returns {object}
  */
-function withPendingFollowUpsMarked(saved) {
+function withPendingFollowUpsMarked(saved, reason = NOT_SENT_DAEMON_RESTARTED) {
   const pending = boundedPendingFollowUps(saved?.pendingFollowUps)
   if (pending.length === 0) return saved
   const history = Array.isArray(saved.history) ? saved.history.map((e) => (e && typeof e === 'object' ? { ...e } : e)) : []
   for (const { id, text } of pending) {
-    if (SessionMessageHistory.markHeldFollowUp(history, id, 'start_failed') !== 'missing') continue
-    history.push({ type: 'message', messageType: 'user_input', content: text, timestamp: Date.now(), messageId: id, notSentReason: 'start_failed' })
+    if (SessionMessageHistory.markHeldFollowUp(history, id, reason) !== 'missing') continue
+    // #10063: no text to show (a prompt with no text): nothing to re-add, never a blank bubble.
+    if (text.length === 0) continue
+    history.push({ type: 'message', messageType: 'user_input', content: text, timestamp: Date.now(), messageId: id, notSentReason: reason })
   }
   const { pendingFollowUps: _consumed, ...rest } = saved
   return { ...rest, history }
@@ -4998,7 +5014,7 @@ export class SessionManager extends EventEmitter {
       // with a malformed one, reports nothing and restores as before.
       let reportedUnsent = false
       for (const { id, text } of boundedPendingFollowUps(saved.pendingFollowUps)) {
-        if (this._history.markRestoredFollowUpNotSent(sessionId, id, text, 'start_failed')) reportedUnsent = true
+        if (this._history.markRestoredFollowUpNotSent(sessionId, id, text, NOT_SENT_DAEMON_RESTARTED)) reportedUnsent = true
       }
       if (reportedUnsent) this._schedulePersist()
       // #8866: an unconsumed new-thread seed (state file: untrusted, re-bounded).
@@ -5776,7 +5792,7 @@ export class SessionManager extends EventEmitter {
     try {
       const saved = this._serializeSessionEntry(sessionId, entry)
       if (saved && saved.createdAt == null && typeof entry.createdAt === 'number') saved.createdAt = entry.createdAt
-      const status = this._sessionArchive.enqueue(withPendingFollowUpsMarked(saved), reason)?.status
+      const status = this._sessionArchive.enqueue(withPendingFollowUpsMarked(saved, 'start_failed'), reason)?.status
       if (status === 'failed') log.warn(`Session ${sessionId} was closed but could not be archived`)
       return status
     } catch (err) {

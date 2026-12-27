@@ -184,10 +184,14 @@ function clipRedacted(value, max) {
  * `interrupted`: a Stop discarded it from the queue. #9824: `cancelled`: the person
  * cancelled it by hand; `start_failed`: the turn that would have sent it failed to start
  * (or the provider went away); `refused`: its admission was refused when it came to be
- * sent. Every one of them is a message that never reached the provider; a client reads
+ * sent; #10063: `daemon_restarted`: it was still queued when the daemon stopped (kept apart
+ * from `start_failed` so a client can say so; an older client reads it as any reason: not
+ * sent). Every one of them is a message that never reached the provider; a client reads
  * any reason as "not sent", so a reason must never be added for a message that ran.
  */
-export const NOT_SENT_REASONS = Object.freeze(['interrupted', 'cancelled', 'start_failed', 'refused'])
+export const NOT_SENT_REASONS = Object.freeze(['interrupted', 'cancelled', 'start_failed', 'refused', 'daemon_restarted'])
+/** #10063: the reason for a follow-up that was still queued when the daemon stopped. */
+export const NOT_SENT_DAEMON_RESTARTED = 'daemon_restarted'
 
 /**
  * #9795: what a restored mark this build does not recognise becomes. The entry stays marked
@@ -923,7 +927,10 @@ export class SessionMessageHistory extends EventEmitter {
     const outcome = SessionMessageHistory.markHeldFollowUp(this._messageHistory.get(sessionId), messageId, reason)
     if (outcome === 'marked') return true
     if (outcome === 'already') return false
-    this.recordUserInput(sessionId, typeof text === 'string' ? text : '', undefined, messageId)
+    // #10063: a follow-up with no text (a prompt that was not a string) has nothing to show,
+    // so a trimmed entry is not re-added: a blank "Not sent" bubble would say nothing.
+    if (typeof text !== 'string' || text.length === 0) return false
+    this.recordUserInput(sessionId, text, undefined, messageId)
     return this.markUserInputNotSent(sessionId, messageId, reason)
   }
 

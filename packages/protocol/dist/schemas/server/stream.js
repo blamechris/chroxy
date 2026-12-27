@@ -285,7 +285,8 @@ export const ServerMessageSchema = z.object({
     // #9795: on a REPLAYED `messageType: 'user_input'` frame, why the follow-up never
     // reached the provider: `'interrupted'` (a Stop discarded it from the queue), and
     // (#9824) `'start_failed'` (its turn failed to start) or `'refused'` (its admission was
-    // refused when it came to be sent). A follow-up cancelled or edited by hand is kept in the
+    // refused when it came to be sent) or (#10063) `'daemon_restarted'` (it was still queued when the
+    // daemon stopped). A follow-up cancelled or edited by hand is kept in the
     // daemon's history (reason `'cancelled'`) but is never replayed.
     // The daemon recorded the user message when it admitted it, so without this a
     // rebuild reads it as an ordinary message that was sent and never answered.
