@@ -3789,8 +3789,18 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     }
 
     case 'result': {
-      // #9241: a turn the user stopped before any reply is not a success to buzz about.
-      if (msg.turnOutcome !== 'stopped_before_output') hapticSuccess();
+      // History is told by the result itself: `replayed: true` (#8965), or
+      // `historySeq`, which appears only on replayed entries (older daemons).
+      const replayedResult = msg.replayed === true || typeof msg.historySeq === 'number';
+      // #9241: a turn stopped before any reply is not a success to buzz about.
+      // #10078: nor is a replayed result, a Stop the user asked for, or a stall
+      // the server recovered from (`interrupted`); refused/truncated keep today's buzz.
+      if (
+        !replayedResult
+        && msg.turnOutcome !== 'stopped_before_output'
+        && msg.endedByStop !== true
+        && msg.interrupted !== true
+      ) hapticSuccess();
       // Flush any buffered deltas before clearing streaming state
       _ctx.deltaFlusher.flushNow();
       // Clean up permission boundary split tracking
@@ -3837,7 +3847,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // appears only on replayed entries, which covers a daemon from before
       // that flag. A turn stopped before any reply completed nothing (#9241,
       // as the haptic above).
-      const liveResult = !!targetId && msg.replayed !== true && typeof msg.historySeq !== 'number';
+      const liveResult = !!targetId && !replayedResult;
       const sawLiveTurn = liveResult && _ctx.liveTurnSessions.delete(targetId);
       // #10061: the text follows how the turn ended (null = raise nothing).
       const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
