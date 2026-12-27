@@ -17048,7 +17048,17 @@ a.session-ci-chip__pr:focus-visible {
    a 390x844 phone or any desktop window. A 375-wide phone with its browser toolbars showing
    (about 375x553) is inside. */
 @media (max-width: 480px) and (max-height: 600px), (max-width: 340px) and (max-height: 640px) {
-  :root { --small-window-view-min: 14rem; }
+  :root {
+    --small-window-view-min: 14rem;
+    /* Reserve the scrollbar space before an overlay opens so locking the page
+       does not widen it and reflow its rows (#9831). */
+    scrollbar-gutter: stable;
+  }
+
+  :root.modal-overlay-open {
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
 
   #app.with-sidebar {
     height: auto;

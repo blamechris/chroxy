@@ -2,7 +2,7 @@
  * Modal — generic modal overlay with backdrop close and Escape key.
  */
 import { useId, useRef, useEffect, useCallback, type ReactNode } from 'react'
-import { useModalOverlay, isEscapeConsumed, getTabbables, trapTab } from '../hooks/useModalOverlay'
+import { useModalOverlay, isEscapeConsumed, getTabbables, trapTab, focusOpener } from '../hooks/useModalOverlay'
 import { takeLastPressedControl } from '../utils/lastPressedControl'
 import { isFreshKeyPress } from '../utils/keyboard'
 
@@ -123,7 +123,7 @@ export function Modal({ open, onClose, title, children, maxWidth, closeOnBackdro
     return () => {
       document.removeEventListener('keydown', handleTrapKeyDown)
       if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
-        previouslyFocused.focus()
+        focusOpener(previouslyFocused)
       }
     }
   }, [open])
