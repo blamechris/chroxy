@@ -1019,7 +1019,6 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 placeholder="Working directory (optional)"
                 aria-label="Working directory"
                 value={cwd}
-                maxLength={FOLDER_PATH_MAX_LENGTH}
                 onChange={e => {
                   const val = e.target.value
                   setCwd(val)
