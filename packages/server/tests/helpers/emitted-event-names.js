@@ -3,7 +3,7 @@
  * comment or a string cannot satisfy or hide an emit), over every .js file under `src/`
  * (recursively).
  *
- * An emit is a call `<anything>.emit('name', ...)` or `emitTurnEvent('name', ...)`.
+ * An emit is a call `<anything>.emit('name', ...)` `emitTurnEvent('name', ...)` or `emitGuarded('name', ...)`.
  * `sessionClassFiles` marks the files that declare a class extending a `*Session` (and
  * base-session.js itself): the events those emit are the ones a turn can produce.
  */
@@ -24,7 +24,7 @@ function walk(node, visit) {
 function isEmitCall(node) {
   if (node.type !== 'CallExpression') return false
   const c = node.callee
-  if (c.type === 'Identifier') return c.name === 'emitTurnEvent'
+  if (c.type === 'Identifier') return (c.name === 'emitTurnEvent' || c.name === 'emitGuarded')
   return c.type === 'MemberExpression' && !c.computed && c.property.type === 'Identifier' && c.property.name === 'emit'
 }
 

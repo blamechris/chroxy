@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { SdkSession } from '../src/sdk-session.js'
@@ -386,5 +386,75 @@ describe('a late provider result after a stalled turn (#10059)', () => {
     assert.equal(count(events, 'stream_end'), 1)
     assert.equal(events.find((e) => e.name === 'late_turn_cost').cost, 0.5)
     void h
+  })
+
+  it('an error found while classifying a teardown failure is dropped if the turn stalled meanwhile', async () => {
+    const h = harness(session, [{ script: [init, textStart, 'GATE', { __throw: true }] }, { stream: true, hang: true }])
+    const events = capture(session)
+    let releaseClassify
+    let classifyCalled = false
+    session._classifyContainerFailure = () => { classifyCalled = true; return new Promise((r) => { releaseClassify = r }) }
+    const aDone = session.sendMessage('A')
+    await until(() => h.calls === 1 && count(events, 'stream_start') === 1)
+    h.gates[0].release()
+    await until(() => classifyCalled)
+    session._handleStreamStall(session._currentMessageId, true)
+    const bDone = session.sendMessage('B')
+    await until(() => h.calls === 2 && count(events, 'stream_start') === 2)
+    const before = events.length
+    releaseClassify(null)
+    await aDone
+    assert.deepEqual(events.slice(before).map((e) => e.name), [], 'nothing from A after the stall')
+    assert.equal(session._isBusy, true, 'B is untouched')
+    h.gates[1].release()
+    await bDone
+  })
+
+  it('a stall during the context snapshot, after the stop pass noted stopped work, offers no follow-up and exposes no mark', async () => {
+    session.destroy()
+    session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile(), streamStallTimeoutMs: 60 })
+    session._fetchSupportedModels = () => {}
+    let offers = 0
+    session._offerBackgroundStopFollowup = () => { offers++ }
+    const h = harness(session, [{ stopDelayMs: 10, ctxDelayMs: 250, script: shellTurn([providerResult(0.4)]) }])
+    const events = capture(session)
+    await session.sendMessage('A')
+    await until(() => !session._isBusy && count(events, 'late_turn_cost') === 1, 3000)
+    assert.equal(count(events, 'result'), 1, 'only the synthetic stall result')
+    assert.equal(offers, 0, 'no follow-up offered')
+    assert.equal(session._backgroundStoppedWithTurn, null)
+    // The stop report went out before the stall fired, as it should; nothing follows it.
+    assert.ok(h.stopCalls.includes('sh-1'))
+  })
+
+  it("a stall during the loop's stop pass, with no result, reports nothing and leaves no marker behind", async () => {
+    session.destroy()
+    session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile(), streamStallTimeoutMs: 60 })
+    session._fetchSupportedModels = () => {}
+    let offers = 0
+    session._offerBackgroundStopFollowup = () => { offers++ }
+    const h = harness(session, [{ stopDelayMs: 200, script: shellTurn([]) }])
+    const events = capture(session)
+    await session.sendMessage('A')
+    await until(() => !session._isBusy)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(count(events, 'error'), 1, "only the stall's own error")
+    assert.equal(lossErrors(events).length, 0)
+    assert.equal(offers, 0)
+    assert.equal(session._pendingBackgroundShells.has('sh-1'), false)
+    assert.equal(session._stallEndedTurns.size, 0, 'no marker outlives the query')
+    void h
+  })
+
+  it('no emission in the turn closure bypasses the live stall guard', () => {
+    const src = readFileSync(new URL('../src/sdk-session.js', import.meta.url), 'utf8')
+    const from = src.indexOf('const emitGuarded =')
+    const to = src.indexOf('  _callQuery(queryArgs)')
+    assert.ok(from > 0 && to > from, 'the guard exists')
+    const closure = src.slice(from, to)
+    const direct = closure.split('\n').filter((l) => /this\.emit\(/.test(l) && !l.trim().startsWith('//'))
+    const allowed = [/return this\.emit\(event, payload\)/, /this\.emit\('models_updated'/]
+    const stray = direct.filter((l) => !allowed.some((re) => re.test(l)))
+    assert.deepEqual(stray, [])
   })
 })
