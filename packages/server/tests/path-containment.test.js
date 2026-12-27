@@ -7,9 +7,9 @@
 // "measured the wrong artifact" mode in `docs/false-safety-guards.md`.
 //
 // So: a POSIX-only CI run catches a Windows containment regression. That
-// matters because `Server Windows Tests` runs on a single self-hosted box, and
-// a guard that can only go red on one machine is a guard that will eventually
-// go quiet.
+// matters because `Server Windows Tests` is a single Windows job (a
+// GitHub-hosted runner since #10016), and a guard that can only go red on one
+// platform's job is a guard that will eventually go quiet.
 
 import { describe, it } from 'node:test'
 import assert from 'node:assert'
