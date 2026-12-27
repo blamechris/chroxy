@@ -325,6 +325,12 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   const sendBlocked = !!(disabled || sendInhibited);
   // #9689 — the visible line that explains why Send (and the input) cannot act right now.
   const composerBlockedReason = disabled ? disabledReason : sendInhibited ? sendStatus : undefined;
+  // On a phone a blocked Send is announced through its enabled wrapper (below), so both carry
+  // the same hint: the reason first, then the Enter-mode long-press.
+  const sendHint = [
+    composerBlockedReason,
+    compactComposer ? `Long-press to switch: ${nextEnterModeHint}` : undefined,
+  ].filter(Boolean).join(' ') || undefined;
   const sendButton = (
     <HintPressable
       style={[styles.sendButton, sendBlocked && styles.sendButtonDisabled]}
@@ -334,10 +340,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
       accessible={sendBlocked && compactComposer ? false : undefined}
       accessibilityRole="button"
       accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
-      accessibilityHint={[
-        composerBlockedReason,
-        compactComposer ? `Long-press to switch: ${nextEnterModeHint}` : undefined,
-      ].filter(Boolean).join(' ') || undefined}
+      accessibilityHint={sendHint}
       accessibilityActions={compactComposer ? [{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }] : undefined}
       onAccessibilityAction={compactComposer ? handleSendAccessibilityAction : undefined}
       accessibilityState={sendBlocked ? { disabled: true } : undefined}
@@ -541,7 +544,8 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           {sendStatus}
         </Text>
       ) : null}
-      {disabled && disabledReason ? (
+      {/* During a turn the Stop line below already says the server is unreachable. */}
+      {disabled && disabledReason && !(turnActive && interruptStatus) ? (
         <Text style={styles.sendStatus} accessibilityRole="text" testID="composer-disabled-reason">
           {disabledReason}
         </Text>
@@ -677,7 +681,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
               accessible
               accessibilityRole="button"
               accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
-              accessibilityHint={`Long-press to switch: ${nextEnterModeHint}`}
+              accessibilityHint={sendHint}
               accessibilityActions={[{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }]}
               onAccessibilityAction={handleSendAccessibilityAction}
               accessibilityState={{ disabled: true }}

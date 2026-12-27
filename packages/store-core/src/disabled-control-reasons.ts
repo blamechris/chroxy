@@ -385,7 +385,7 @@ export function deriveStopDisabledReason(phase: ConnectionPhase): string | null 
  * why.
  */
 export const CHECK_IN_DISABLED_REASONS: Readonly<Record<ComposerDisabledPhase, string>> = {
-  disconnected: 'Check-in not sent: disconnected from the server.',
+  disconnected: 'Check-in unavailable: disconnected from the server.',
   connecting: 'Check-in unavailable: still connecting.',
   reconnecting: 'Check-in unavailable: reconnecting.',
   server_restarting: 'Check-in unavailable: the server is restarting.',
