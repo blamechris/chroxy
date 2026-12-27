@@ -1,9 +1,25 @@
-import { describe, it, beforeEach, afterEach, after } from 'node:test'
+import { describe, it, beforeEach, afterEach, after, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { SdkSession } from '../src/sdk-session.js'
+
+// The folder verification a new turn awaits after claiming the session, held open
+// on request (`holdVerification`) so a test can act inside that window; otherwise
+// the real module decides.
+const realSources = await import('../src/claude-setting-sources.js')
+let holdVerification = false
+let verifications = []
+mock.module('../src/claude-setting-sources.js', {
+  namedExports: {
+    ...realSources,
+    projectSettingsDecidedWithoutScan: (cwd) => holdVerification ? null : realSources.projectSettingsDecidedWithoutScan(cwd),
+    projectSettingsAllowedAsync: (cwd) => holdVerification
+      ? new Promise((resolve) => { verifications.push(resolve) })
+      : realSources.projectSettingsAllowedAsync(cwd),
+  },
+})
+const { SdkSession } = await import('../src/sdk-session.js')
 
 /**
  * #10082 — the traffic counterpart of #10075 (late result) and #10083 (late
@@ -129,10 +145,15 @@ const describeEvent = (e) => `${e.name}${e.data?.code ? `/${e.data.code}` : ''}$
 describe("a hard-timed-out turn's late traffic during the next turn (#10082)", () => {
   let session
   beforeEach(() => {
+    holdVerification = false
+    verifications = []
     session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile() })
     session._fetchSupportedModels = () => {}
   })
-  afterEach(() => { session.destroy() })
+  afterEach(() => {
+    holdVerification = false
+    session.destroy()
+  })
 
   /** A starts its background work, streams, and hard-times out with traffic still buffered. */
   async function hardTimeOutA(h, events) {
@@ -290,5 +311,88 @@ describe("a hard-timed-out turn's late traffic during the next turn (#10082)", (
     assert.equal(results.length, 1, "A's late result is its one result")
     assert.equal(results[0].data.declarationTurnId, aId)
     assert.equal(after.filter((e) => e.name === 'late_turn_cost').length, 0)
+  })
+
+  /**
+   * B claims the session and is parked in its folder verification; it is then
+   * refused, so it never becomes a turn and hands the session back to A. A claim
+   * that can still be released is not a successor: nothing A does in that window
+   * may be refused or dropped for good (on main it is not).
+   */
+  async function bClaimsThenWaits(h, events) {
+    const { aId, aDone } = await hardTimeOutA(h, events)
+    holdVerification = true
+    const bDone = session.sendMessage('B')
+    await until(() => verifications.length === 1)
+    assert.equal(session._isBusy, true, 'premise: B has claimed the session')
+    assert.equal(h.calls, 1, 'premise: B has not started a query')
+    return { aId, aDone, bDone }
+  }
+
+  async function refuseB(bDone) {
+    session._admitPreparedSend = () => false
+    verifications[0](true)
+    await bDone
+    assert.equal(session._isBusy, false, 'B was refused and released the session')
+    assert.equal(session._claimOwner, session._turnSeq, 'the claim went back to A')
+  }
+
+  it("a claim still in its folder check: A's permission request is decided as usual, and its traffic is not dropped", async () => {
+    const h = harness(session, [aScript()])
+    const events = record(session)
+    const { aId, aDone, bDone } = await bClaimsThenWaits(h, events)
+    const windowStart = events.length
+
+    const ask = h.args[0].options.canUseTool('Read', { file_path: '/tmp/x' }, { signal: new AbortController().signal, suggestions: [], toolUseID: 'tu-a-perm' })
+    await until(() => events.some((e) => e.name === 'permission_request'), 500).catch(() => {})
+    const request = events.slice(windowStart).find((e) => e.name === 'permission_request')
+    assert.ok(request, "A's request went to the permission manager")
+    session.respondToPermission(request.data.requestId, 'allow')
+    const answer = await Promise.race([ask, tick(200).then(() => 'still pending')])
+    assert.equal(answer?.behavior, 'allow', "the user's decision answers A's request")
+
+    h.gates[0][0].release() // A's buffered traffic, inside B's folder check
+    await tick()
+    await refuseB(bDone)
+
+    const during = events.slice(windowStart)
+    assert.ok(during.some((e) => e.name === 'stream_delta' && e.data.messageId === aId && e.data.delta === 'A-late text'),
+      "A's late text was not dropped")
+    assert.ok(during.some((e) => e.name === 'tool_start' && e.data.toolUseId === 'tu-a-late'))
+    assert.ok(during.some((e) => e.name === 'tool_result' && e.data.toolUseId === 'tu-a-late'))
+
+    // No successor was ever admitted: A ends as a turn with no successor does.
+    h.gates[0][1].release()
+    await aDone
+    await tick()
+    const after = events.slice(windowStart)
+    assert.equal(after.filter((e) => e.name === 'error' && e.data.code === 'background_task_ended_with_turn').length, 2,
+      "A's stopped work is reported")
+    const results = after.filter((e) => e.name === 'result')
+    assert.equal(results.length, 1, "A's late result is its one result")
+    assert.equal(results[0].data.declarationTurnId, aId)
+    assert.equal(after.filter((e) => e.name === 'late_turn_cost').length, 0)
+  })
+
+  it("auto mode, a claim still in its folder check: A's PreToolUse is decided as usual", async () => {
+    session.destroy()
+    session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile(), permissionMode: 'auto' })
+    session._fetchSupportedModels = () => {}
+    const h = harness(session, [aScript()])
+    const events = record(session)
+    const { aDone, bDone } = await bClaimsThenWaits(h, events)
+
+    const hook = h.args[0].options.hooks.PreToolUse[0].hooks[0]
+    const answer = await Promise.race([
+      hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rm -rf /tmp/x' } }, 'tu-a-auto', { signal: new AbortController().signal }),
+      tick(200).then(() => 'still pending'),
+    ])
+    assert.notEqual(answer?.hookSpecificOutput?.permissionDecisionReason, 'The turn ended (a newer turn started).')
+    assert.equal(answer?.hookSpecificOutput?.permissionDecision, 'allow', 'decided by the auto policy, as with no claim')
+
+    await refuseB(bDone)
+    h.gates[0][0].release()
+    h.gates[0][1].release()
+    await aDone
   })
 })

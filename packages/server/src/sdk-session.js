@@ -1432,17 +1432,23 @@ export class SdkSession extends BaseSession {
     // `sdk_billing_identity` (cost classification needs it), `models_updated`
     // (a global model-cache correction, not turn traffic), and the stall
     // handler's own emits (it is what ends the turn).
-    // #10082: the same holds for a turn a newer one has superseded (its hard
+    // #10082: a newer turn has been ADMITTED since this one started. `_turnSeq`
+    // moves only at admission and never back, unlike `_claimOwner`
+    // (`_isTurnSuperseded`), which a send takes before its folder check and hands
+    // back (`releaseClaim`) if it is refused there. So this predicate, not the
+    // claim, gates what cannot be undone: dropping this turn's traffic and emits,
+    // and refusing its tool requests. While a claim can still be released, this
+    // turn behaves as one with no successor.
+    const successorAdmitted = () => this._turnSeq !== turnSeq
+    // #10082: the same holds for a turn a newer admitted one superseded (its hard
     // timeout already ended it for the client, and the session's live events are
     // the newer turn's): an `error` from its background-work cleanup would surface
     // in that turn and count as its output (`_turnOutputSeen`). Decided at each
-    // emit, never cached, because a claim that never became a turn hands the
-    // session back (`releaseClaim`). Read directly: `supersededByNewerTurn` is
-    // declared further down.
+    // emit, never cached.
     const emitGuarded = (event, payload) => {
       if (event === 'late_turn_cost') return this.emit(event, payload)
       if (stalled()) return false
-      if (this._isTurnSuperseded(turnSeq)) {
+      if (successorAdmitted()) {
         if (event === 'error') (this._log || log).warn(`Superseded turn's ${payload?.code || 'error'} not surfaced: ${payload?.message}`)
         return false
       }
@@ -1584,19 +1590,19 @@ export class SdkSession extends BaseSession {
         // #10059: a stall-ended turn is over; a prompt from its lingering query is refused, not raised.
         this._stallEndedTurns.has(messageId)
           ? Promise.resolve({ behavior: 'deny', message: 'The turn ended (stream stalled).' })
-          // #10082: so is a turn a newer one superseded; its prompt would be raised in that turn.
-          : this._isTurnSuperseded(turnSeq)
+          // #10082: so is a turn a newer admitted one superseded; its prompt would be raised in that turn.
+          : successorAdmitted()
             ? Promise.resolve({ behavior: 'deny', message: 'The turn ended (a newer turn started).' })
             : this._handlePermission(toolName, input, signal, suggestions, toolUseID)
     } else {
       options.hooks = {
         PreToolUse: [{
           // #10059: a stall-ended turn is over; a lingering query's tool call is refused, not raised.
-          // #10082: so is a turn a newer one superseded; its prompt would be raised in that turn.
+          // #10082: so is a turn a newer admitted one superseded; its prompt would be raised in that turn.
           hooks: [(input, toolUseId, { signal }) => {
             const ended = this._stallEndedTurns.has(messageId)
               ? 'The turn ended (stream stalled).'
-              : this._isTurnSuperseded(turnSeq) ? 'The turn ended (a newer turn started).' : null
+              : successorAdmitted() ? 'The turn ended (a newer turn started).' : null
             return ended
               ? Promise.resolve({
                 continue: true,
@@ -2292,16 +2298,17 @@ export class SdkSession extends BaseSession {
         // passes, to report its spend in `finishTurn`.
         if (this._stallEndedTurns.has(messageId) && msg?.type !== 'result') continue
         receivedAnyMessage = true // #8030: gates the spawn-failure backstop below
-        // #10082: a turn a newer one superseded is over for the client too (its
-        // hard timeout ended it), and the session's live events and shared state
-        // (in-flight tools, plan state, fork boundary, agents, the task-id map)
-        // are the newer turn's. Its query's remaining traffic is dropped like a
+        // #10082: a turn a newer admitted one superseded is over for the client
+        // too (its hard timeout ended it), and the session's live events and
+        // shared state (in-flight tools, plan state, fork boundary, agents, the
+        // task-id map) are the newer turn's. Its query's remaining traffic is dropped like a
         // stall-ended turn's, except what this turn's own end and accounting
         // need: the provider result (spend, `finishTurn`), the system messages in
         // `supersededPassesThrough` (its own query identity, billing and task
-        // roster), and `supersededTurnBookkeeping`. Decided per message, never
-        // cached: a claim that never became a turn hands the session back.
-        if (msg?.type !== 'result' && supersededByNewerTurn() && !supersededPassesThrough(msg)) {
+        // roster), and `supersededTurnBookkeeping`. Decided per message, and only
+        // for an admitted successor (`successorAdmitted`): a dropped message is
+        // never replayed, and a claim still in its folder check may be handed back.
+        if (msg?.type !== 'result' && successorAdmitted() && !supersededPassesThrough(msg)) {
           supersededTurnBookkeeping(msg)
           continue
         }
@@ -2365,9 +2372,9 @@ export class SdkSession extends BaseSession {
               // Capture the mapping so cancelActivity() can translate an
               // activity id back to a stoppable task. No client-facing emit —
               // the agent node already exists via agent_spawned.
-              // #10082: a superseded turn's task gets no mapping: the map is the
-              // newer turn's, and a cancel would reach that turn's query.
-              const supersededNow = supersededByNewerTurn()
+              // #10082: a turn a newer admitted one superseded gets no mapping: the
+              // map is that turn's, and a cancel would reach that turn's query.
+              const supersededNow = successorAdmitted()
               if (!supersededNow) this._captureTaskId(msg.tool_use_id, msg.task_id)
               // #8300: remember the task until its `task_notification`. Only a
               // task the CLI itself flags `is_backgrounded` counts as live work
