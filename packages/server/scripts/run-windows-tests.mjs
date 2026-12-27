@@ -85,7 +85,9 @@ let printPlan = false
 let maxArgvBytes = DEFAULT_MAX_ARGV_BYTES
 let batchIdleMs = DEFAULT_BATCH_IDLE_MS
 // After a watchdog kill, how long to wait for the batch's pipes to close.
-const KILL_GRACE_MS = 30_000
+let killGraceMs = 30_000
+// Test seam: skip the tree kill so the no-close escape path can be exercised.
+let simulateFailedKill = false
 let concurrency = null
 let testsRoot = null
 let manifestPath = null
@@ -107,6 +109,8 @@ for (let i = 0; i < args.length; i++) {
   if (a === '--print-plan') printPlan = true
   else if (a === '--max-argv-bytes') { maxArgvBytes = Number(valueFor(a, i)); i++ }
   else if (a === '--batch-idle-ms') { batchIdleMs = Number(valueFor(a, i)); i++ }
+  else if (a === '--kill-grace-ms') { killGraceMs = Number(valueFor(a, i)); i++ }
+  else if (a === '--simulate-failed-kill') simulateFailedKill = true
   else if (a === '--test-concurrency') { concurrency = valueFor(a, i); i++ }
   else if (a === '--tests-root') { testsRoot = valueFor(a, i); i++ }
   else if (a === '--manifest') { manifestPath = valueFor(a, i); i++ }
@@ -124,6 +128,9 @@ if (!Number.isInteger(maxArgvBytes) || maxArgvBytes < 200) {
 
 if (!Number.isInteger(batchIdleMs) || batchIdleMs <= 0 || batchIdleMs > 2_147_483_647) {
   usageError(`--batch-idle-ms must be an integer between 1 and 2147483647, got ${batchIdleMs}`)
+}
+if (!Number.isInteger(killGraceMs) || killGraceMs <= 0 || killGraceMs > 2_147_483_647) {
+  usageError(`--kill-grace-ms must be an integer between 1 and 2147483647, got ${killGraceMs}`)
 }
 
 testsRoot = testsRoot ? resolve(testsRoot) : join(SERVER_ROOT, 'tests')
@@ -305,14 +312,14 @@ for (let b = 0; b < batches.length; b++) {
           `no stdout for ${Date.now() - lastOutputAt}ms (limit ${batchIdleMs}ms); ` +
           `last TAP line: ${lastLine}`,
         )
-        killProcessTree(child, { force: true })
+        if (!simulateFailedKill) killProcessTree(child, { force: true })
         // 'close' waits for stdio EOF. If the tree kill missed a descendant
         // that still holds the pipe (taskkill failed and the fallback killed
         // only the root), close never fires, so stop waiting after a grace.
         escapeTimer = setTimeout(() => {
-          console.error(`[run-windows-tests] batch ${b + 1}/${batches.length} did not close ${KILL_GRACE_MS}ms after the watchdog kill; giving up on it`)
+          console.error(`[run-windows-tests] batch ${b + 1}/${batches.length} did not close ${killGraceMs}ms after the watchdog kill; giving up on it`)
           finish(null, null)
-        }, KILL_GRACE_MS)
+        }, killGraceMs)
       }, batchIdleMs)
     }
     armWatchdog()
@@ -330,6 +337,7 @@ for (let b = 0; b < batches.length; b++) {
     })
     child.on('error', (err) => {
       clearTimeout(idleTimer)
+      clearTimeout(escapeTimer)
       rej(err)
     })
     child.on('close', (code, signal) => finish(code, signal))

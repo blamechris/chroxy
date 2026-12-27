@@ -191,16 +191,55 @@ test('hung with open handle', async () => {
     const result = await Promise.race([
       closed,
       new Promise((_, reject) => {
-        // Startup, the 3s idle ceiling and taskkill's own 5s budget, with room
-        // for a busy Windows runner.
-        deadline = setTimeout(() => reject(new Error('runner did not exit within 30 seconds')), 30_000)
+        // Startup, the 3s idle ceiling, taskkill's own 5s budget and, if the
+        // kill misses, the 30s close grace, with room for a busy Windows runner.
+        deadline = setTimeout(() => reject(new Error('runner did not exit within 45 seconds')), 45_000)
       }),
     ])
     assert.equal(result.code, 1, output)
     assert.equal(result.signal, null, output)
-    assert.ok(Date.now() - started < 30_000, 'watchdog did not bound the run')
+    assert.ok(Date.now() - started < 45_000, 'watchdog did not bound the run')
     assert.match(output, /FAIL: batch 1\/1 idle watchdog: no stdout for \d+ms/)
     assert.match(output, /last TAP line: .*hung fixture started/)
+  })
+
+  test('a batch that never closes after the watchdog kill still ends the run', { timeout: 60_000 }, async (t) => {
+    // --simulate-failed-kill skips the tree kill, so the batch keeps its stdout
+    // open and 'close' never fires: only the post-kill escape can end the run.
+    // The fixture exits by itself after 20s so it cannot outlive the suite.
+    const f = fixture({ files: { 'stuck.test.js': `import { test } from 'node:test'
+test('stuck with open handle', async () => {
+  setTimeout(() => process.exit(0), 20_000)
+  console.log('stuck fixture started')
+  await new Promise(() => {})
+})
+` } })
+    const child = spawn(process.execPath, [
+      RUNNER, '--tests-root', f.testsRoot, '--manifest', f.manifestPath, '--min-files', '1',
+      '--batch-idle-ms', '3000', '--kill-grace-ms', '1000', '--simulate-failed-kill',
+    ], { env: CLEAN_ENV, stdio: ['ignore', 'pipe', 'pipe'] })
+    let output = ''
+    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk })
+    child.stderr.setEncoding('utf8').on('data', chunk => { output += chunk })
+    // 'exit', not 'close': the orphaned batch still holds the inherited stderr.
+    const exited = new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('exit', (code, signal) => resolve({ code, signal }))
+    })
+    let deadline
+    t.after(() => {
+      clearTimeout(deadline)
+      if (child.exitCode === null && !child.signalCode) killProcessTree(child, { force: true })
+    })
+    const result = await Promise.race([
+      exited,
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('runner did not exit within 30 seconds')), 30_000)
+      }),
+    ])
+    assert.equal(result.code, 1, output)
+    assert.match(output, /idle watchdog: no stdout/)
+    assert.match(output, /did not close 1000ms after the watchdog kill/)
   })
 
   test('a failure inside a LATER batch is not lost', () => {
