@@ -268,8 +268,13 @@ export function wasClosedForReplayDrainTimeout(ws) {
  *    buffer that live traffic keeps above the paced threshold resumes as it did
  *    then rather than reaching the max-wait close. `fn` is then called with
  *    `{ relaxed: true }`.
+ *  - `startedAt`: when the stall this wait belongs to began (default: now). The
+ *    max-wait close and the fallback both count from it, so a caller that parks
+ *    again without having written (the shared loop: a fallback resume whose next
+ *    entry still does not fit) continues ONE no-progress deadline instead of
+ *    starting another BACKPRESSURE_MAX_WAIT_MS.
  */
-export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRESHOLD, onCancel, interrupt, fallbackThreshold } = {}) {
+export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRESHOLD, onCancel, interrupt, fallbackThreshold, startedAt } = {}) {
   const cancel = () => { if (onCancel) onCancel() }
   if (ws.readyState !== 1) {
     cancel()
@@ -280,10 +285,10 @@ export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRE
     setImmediate(fn)
     return
   }
-  const start = Date.now()
+  const start = typeof startedAt === 'number' ? startedAt : Date.now()
   // #9924: the loop writes nothing while it waits here, so the drops in the
   // buffer between polls say how fast this link drains (replay-pacing.js).
-  const drainWait = beginReplayDrainWait(ws, buffered, start)
+  const drainWait = beginReplayDrainWait(ws, Date.now())
   const poll = () => {
     if (ws.readyState !== 1) {
       cancel()
@@ -291,7 +296,7 @@ export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRE
     }
     const nowBytes = ws.bufferedAmount || 0
     const now = Date.now()
-    observeReplayDrain(drainWait, nowBytes, now)
+    observeReplayDrain(drainWait, now)
     if (nowBytes <= threshold) {
       setImmediate(fn)
       return
@@ -436,7 +441,12 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
     let catchUpPasses = 0
     // R10: while a loop waits for the buffer to drain, the session the client has
     // just opened may take the lane over; this loop resumes at `offset` later.
-    const stepAside = (offset) => lane.shouldYield() && lane.yield(() => sendChunk(offset))
+    // #9924: when this loop's current stall began (its first park since it last
+    // wrote an entry, or since it last got the lane back). Every wait of one stall
+    // shares the drain wait's no-progress deadline and fallback clock.
+    let stallSince = null
+    const resumeAfterYield = (offset) => () => { stallSince = null; sendChunk(offset) }
+    const stepAside = (offset) => lane.shouldYield() && lane.yield(resumeAfterYield(offset))
     // #9924: the pause threshold and admission ceiling follow this socket's
     // measured drain rate (replay-pacing.js): at most REPLAY_PACE_TARGET_MS of
     // link time queued, so a frame that is not paced (the answer to a tap) does
@@ -450,9 +460,11 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
     // chunk it resumes runs on the fixed thresholds (`relaxed`).
     const park = (offset, threshold, fixed) => {
       if (onPause) onPause()
+      if (stallSince === null) stallSince = Date.now()
       scheduleAfterDrain(ws, (resumed) => sendChunk(offset, resumed?.relaxed === true), {
         threshold: threshold === undefined ? pauseAt() : threshold,
         fallbackThreshold: fixed === undefined ? BACKPRESSURE_PAUSE_THRESHOLD : fixed,
+        startedAt: stallSince,
         onCancel: release,
         interrupt: () => stepAside(offset),
       })
@@ -526,7 +538,7 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       // this loop resumes from `offset` once it is the lane's writer again.
       if (lane.shouldYield()) {
         if (onPause) onPause()
-        if (lane.yield(() => sendChunk(offset))) return
+        if (lane.yield(resumeAfterYield(offset))) return
       }
       const pause = relaxed ? BACKPRESSURE_PAUSE_THRESHOLD : pauseAt()
       if ((ws.bufferedAmount || 0) > pause) {
@@ -568,7 +580,10 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       }
       // R9: a job made immune after being parked too often is preemptable again
       // once it has written.
-      if (wrote) lane.wrote()
+      if (wrote) {
+        lane.wrote()
+        stallSince = null
+      }
       if (nextOffset < slice.length || (nextOffset === slice.length && refill())) {
         park(nextOffset, roomFor, roomFor === undefined ? undefined : (roomForFixed ?? BACKPRESSURE_PAUSE_THRESHOLD))
       } else {

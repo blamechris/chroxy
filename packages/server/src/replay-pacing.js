@@ -20,18 +20,26 @@
  * costs a fast link a few 20 ms polls and keeps the first burst on a slow link
  * short.
  *
- * HOW the rate is measured matters. `ws.bufferedAmount` counts Node's writable
- * queue, which releases a write only when ALL of it has gone: the value stays
- * flat while a 100 KB frame crawls out for 800 ms, then drops by 100 KB at once.
- * Dividing that drop by the last poll interval reads a 125 bytes/ms link as
- * 5,000. So the meter anchors at an observed drop, at the poll BEFORE it: the
- * write that drop released completed after that poll, so every byte released by
- * a later drop started out after it. A sample is the bytes released since the
- * anchor over the time since it, and can only read low, never high. Flat polls
- * add nothing. The anchor moves on once it is MEASURE_WINDOW_MS old, so the
- * estimate follows a link that changes speed, and the one poll of slack at its
- * start costs at most a few percent. A sample is a lower bound on the link rate:
- * it raises the estimate at once, and a lower one pulls it down gradually.
+ * HOW the rate is measured matters; three things make the buffer lie about it:
+ *
+ *  - Node's writable queue releases a write only when ALL of it has gone: the
+ *    level stays flat while a 100 KB frame crawls out for 800 ms, then drops by
+ *    100 KB at once. Dividing that drop by the last poll interval reads a
+ *    125 bytes/ms link as 5,000. So a measurement anchors at an observed drop,
+ *    at the poll BEFORE it (the write it released completed after that poll, so
+ *    every byte released by a later drop started out after it), and counts the
+ *    bytes released since the anchor over the time since it. Flat polls add
+ *    nothing; the result can only read low.
+ *  - `ws.bufferedAmount` also counts messages waiting for permessage-deflate at
+ *    their UNCOMPRESSED size, replaced by the compressed size when deflate
+ *    finishes: a fall with no byte sent. The meter therefore reads the socket's
+ *    own writable queue (`ws._socket.writableLength`), which only ever falls when
+ *    a write completes, and `bufferedAmount` only where there is no such socket.
+ *  - The kernel's send buffer can swallow a burst at once. So no single
+ *    measurement raises the estimate: it is the LOWER of the last two completed
+ *    measurement windows (each at least MEASURE_WINDOW_MS or MEASURE_WINDOW_BYTES
+ *    long). A faster link must show it twice running; a slower one is believed
+ *    after one window.
  *
  * Throughput is not lost: the loop polls every 20 ms, so any threshold above
  * 20 ms of link time keeps the link busy, and the target is 250 ms.
@@ -49,26 +57,27 @@ export const REPLAY_PACE_TARGET_MS = 250
  */
 export const REPLAY_PACE_MIN_BYTES = 32 * 1024
 /**
- * How long a drain wait holds out for its paced threshold before it accepts the
- * fixed (pre-pacing) one. Well inside BACKPRESSURE_MAX_WAIT_MS (30 s): a socket
- * whose live traffic keeps the buffer above the paced threshold then resumes as
- * it did before pacing, instead of being closed 1013 by the drain wait's cap.
+ * How long a stalled replay holds out for its paced threshold before it accepts
+ * the fixed (pre-pacing) one. Counted, like the drain wait's 30 s no-progress
+ * close (BACKPRESSURE_MAX_WAIT_MS), from the start of the stall: a socket whose
+ * live traffic keeps the buffer above the paced threshold then resumes as it did
+ * before pacing, and no sequence of waits outlasts the one 30 s deadline.
  */
 export const REPLAY_PACE_FALLBACK_MS = 5_000
-// Weight of a sample BELOW the estimate (one above it is adopted at once: it is a
-// lower bound on the link rate).
-const RATE_SMOOTHING = 0.3
 // A wait that starts this soon after the previous wait's last observed drop
 // continues measuring from its anchor (the loop resumed, wrote and parked again
 // at once).
 const CARRY_MS = 100
-// How long one anchor measures before the next observed drop starts a new one.
+// A measurement window closes at the first observed drop once it has run this
+// long, or released this many bytes (so a fast link is measured in a few polls).
 const MEASURE_WINDOW_MS = 1_000
+const MEASURE_WINDOW_BYTES = 64 * 1024
 
 /**
- * Per socket: `{ bytesPerMs: number|null, carry: { floorAt, drained, at }|null }`.
- * `carry` is the anchor as of the previous wait's last observed drop: `floorAt`
- * (the poll before the drop it was set at), `drained` (bytes released since),
+ * Per socket: `{ windows: number[], carry: { floorAt, drained, at }|null }`.
+ * `windows`: the rates (bytes per ms) of the last two completed windows. `carry`:
+ * the open window as of the previous wait's last observed drop, its `floorAt`
+ * (the poll before the drop it was anchored at), `drained` (bytes released since)
  * and `at` (when that last drop was seen).
  */
 const meters = new WeakMap()
@@ -76,67 +85,82 @@ const meters = new WeakMap()
 function meterFor(ws) {
   let meter = meters.get(ws)
   if (!meter) {
-    meter = { bytesPerMs: null, carry: null }
+    meter = { windows: [], carry: null }
     meters.set(ws, meter)
   }
   return meter
 }
 
 /**
- * Fold one rate sample (bytes per ms, a lower bound on the link rate) into the
- * socket's estimate: adopted at once when higher, smoothed in when lower.
+ * The level the meter reads: the socket's own writable queue when there is one
+ * (it falls only when a write completes), otherwise `bufferedAmount`.
+ *
+ * @param {object} ws
+ * @returns {number}
+ */
+export function replayDrainLevel(ws) {
+  const level = ws?._socket?.writableLength
+  return typeof level === 'number' ? level : (ws?.bufferedAmount || 0)
+}
+
+/**
+ * Record one completed measurement window's rate (bytes per ms; a lower bound on
+ * the link rate over that window). The estimate is the lower of the last two.
  *
  * @param {object} ws
  * @param {number} bytesPerMs
  */
 export function noteReplayDrainRate(ws, bytesPerMs) {
   if (!ws || !(bytesPerMs >= 0) || !Number.isFinite(bytesPerMs)) return
-  const meter = meterFor(ws)
-  if (meter.bytesPerMs === null || bytesPerMs >= meter.bytesPerMs) meter.bytesPerMs = bytesPerMs
-  else meter.bytesPerMs = meter.bytesPerMs * (1 - RATE_SMOOTHING) + bytesPerMs * RATE_SMOOTHING
+  const windows = meterFor(ws).windows
+  windows.push(bytesPerMs)
+  if (windows.length > 2) windows.shift()
 }
 
 /**
- * Start measuring one drain wait. `bytes` is the buffer as the wait starts.
+ * Start measuring one drain wait.
  *
  * @param {object} ws
- * @param {number} bytes
  * @param {number} now
- * @returns {{ ws: object, prevBytes: number, prevAt: number, anchor: { floorAt: number, drained: number }|null }}
+ * @returns {{ ws: object, prevLevel: number, prevAt: number, anchor: { floorAt: number, drained: number }|null }}
  */
-export function beginReplayDrainWait(ws, bytes, now) {
+export function beginReplayDrainWait(ws, now) {
   const carry = meters.get(ws)?.carry
-  // Continue the previous wait's anchor only when this wait follows its last drop
-  // at once: everything queued now started out after that anchor's floor. A
-  // completion missed in between is never counted, so a sample can only read low.
+  // Continue the previous wait's window only when this wait follows its last drop
+  // at once: everything queued now started out after that window's floor. A
+  // completion missed in between is never counted, so the window can only read low.
   const anchor = carry && now - carry.at <= CARRY_MS ? { floorAt: carry.floorAt, drained: carry.drained } : null
-  return { ws, prevBytes: bytes, prevAt: now, anchor }
+  return { ws, prevLevel: replayDrainLevel(ws), prevAt: now, anchor }
 }
 
 /**
- * One drain-wait poll: the buffer reads `bytes` at `now`.
+ * One drain-wait poll at `now`.
  *
- * A rise (a live frame landed) counts as no drop, which can only make a sample
- * read low; so does a drop that a live frame partly hid.
+ * A rise (a frame was queued) counts as no drop, which can only make the window
+ * read low; so does a drop a newly queued frame partly hid.
  *
  * @param {ReturnType<typeof beginReplayDrainWait>} wait
- * @param {number} bytes
  * @param {number} now
  */
-export function observeReplayDrain(wait, bytes, now) {
+export function observeReplayDrain(wait, now) {
   const { ws, prevAt } = wait
-  const drop = wait.prevBytes - bytes
-  wait.prevBytes = bytes
+  const level = replayDrainLevel(ws)
+  const drop = wait.prevLevel - level
+  wait.prevLevel = level
   wait.prevAt = now
   if (!(drop > 0)) return
   const anchor = wait.anchor
+  let close = !anchor
   if (anchor && now > anchor.floorAt) {
     anchor.drained += drop
-    noteReplayDrainRate(ws, anchor.drained / (now - anchor.floorAt))
+    if (now - anchor.floorAt >= MEASURE_WINDOW_MS || anchor.drained >= MEASURE_WINDOW_BYTES) {
+      noteReplayDrainRate(ws, anchor.drained / (now - anchor.floorAt))
+      close = true
+    }
   }
   // A write completed after `prevAt`, so what is queued now started out after it:
-  // the first anchor of a measurement, or the next one once this is old enough.
-  if (!anchor || now - anchor.floorAt >= MEASURE_WINDOW_MS) wait.anchor = { floorAt: prevAt, drained: 0 }
+  // the next window starts there.
+  if (close) wait.anchor = { floorAt: prevAt, drained: 0 }
   meterFor(ws).carry = { floorAt: wait.anchor.floorAt, drained: wait.anchor.drained, at: now }
 }
 
@@ -150,19 +174,20 @@ export function observeReplayDrain(wait, bytes, now) {
  * @returns {number}
  */
 export function replayPauseThreshold(ws, max) {
-  const rate = ws ? meters.get(ws)?.bytesPerMs : null
+  const rate = ws ? replayDrainRate(ws) : null
   const floor = Math.min(REPLAY_PACE_MIN_BYTES, max)
-  if (rate === null || rate === undefined) return floor
+  if (rate === null) return floor
   return Math.max(floor, Math.min(max, Math.floor(rate * REPLAY_PACE_TARGET_MS)))
 }
 
 /**
- * The measured drain rate in bytes per ms, or null before the first sample.
- * For logs and tests.
+ * The estimated drain rate in bytes per ms: the lower of the last two completed
+ * measurement windows, or null before there have been two.
  *
  * @param {object} ws
  * @returns {number|null}
  */
 export function replayDrainRate(ws) {
-  return meters.get(ws)?.bytesPerMs ?? null
+  const windows = meters.get(ws)?.windows
+  return windows && windows.length >= 2 ? Math.min(windows[0], windows[1]) : null
 }

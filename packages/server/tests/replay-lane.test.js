@@ -722,8 +722,10 @@ describe('#9924 R10 — a loop waiting for a drain steps aside for the session j
 
   it('an oversized entry waiting for room does not hold the lane against a switch', () => {
     const ws = makeSocket()
-    // A link already measured as fast (replay-pacing.js), so the paced thresholds
-    // are the fixed ones: B fits beside the 200 KB backlog, A does not.
+    // A link already measured as fast (two measurement windows, replay-pacing.js),
+    // so the paced thresholds are the fixed ones: B fits beside the 200 KB backlog,
+    // A does not.
+    noteReplayDrainRate(ws, 12_500)
     noteReplayDrainRate(ws, 12_500)
     const log = []
     // A: one entry over the admit room, behind a buffer that drains slowly.
