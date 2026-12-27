@@ -17,7 +17,14 @@ const send = (f: Frame) => handleMessage({ ...f } as never, ctx)
 const notices = () =>
   useConnectionStore.getState().sessionNotifications.filter((n) => n.eventType === 'completed')
 
+// pushSessionNotification dedupes by (session, type), so the list cannot show a double
+// raise; count every write of the notification list instead.
+let raises = 0
+let unsub: (() => void) | null = null
+
 function seed(active = FG): void {
+  unsub?.()
+  raises = 0
   useConnectionStore.setState({
     activeSessionId: active,
     sessionNotifications: [],
@@ -30,6 +37,13 @@ function seed(active = FG): void {
       [BG]: createEmptySessionState() as SessionState,
     },
   } as never)
+  let prev = useConnectionStore.getState().sessionNotifications
+  unsub = useConnectionStore.subscribe((st) => {
+    if (st.sessionNotifications !== prev) {
+      if (st.sessionNotifications.some((n) => n.eventType === 'completed')) raises++
+      prev = st.sessionNotifications
+    }
+  })
 }
 
 function turn(sessionId: string, result: Frame = {}, extra: Frame = {}): void {
@@ -40,6 +54,8 @@ function turn(sessionId: string, result: Frame = {}, extra: Frame = {}): void {
 }
 
 afterEach(() => {
+  unsub?.()
+  unsub = null
   useConnectionStore.setState({ socket: null, sessionStates: {}, sessionNotifications: [], activeSessionId: null } as never)
 })
 
@@ -49,6 +65,7 @@ describe('background completion notice (#10074)', () => {
     turn(BG)
     expect(notices().map((n) => n.message)).toEqual(['Task completed'])
     expect(notices()[0]!.sessionId).toBe(BG)
+    expect(raises).toBe(1)
   })
 
   it('a stopped turn (endedByStop) says stopped', () => {
@@ -75,11 +92,56 @@ describe('background completion notice (#10074)', () => {
     expect(notices()).toEqual([])
   })
 
-  it('a replayed result raises nothing, even after a live turn marker would exist', () => {
+  it('replayed results (both provenance forms) neither notify nor consume the live mark', () => {
     seed()
+    send({ type: 'stream_start', sessionId: BG, messageId: 'm1' })
+    send({ type: 'stream_end', sessionId: BG, messageId: 'm1' })
     send({ type: 'result', sessionId: BG, replayed: true })
     send({ type: 'result', sessionId: BG, historySeq: 4 })
-    expect(notices()).toEqual([])
+    expect(raises).toBe(0)
+    send({ type: 'result', sessionId: BG })
+    expect(raises).toBe(1)
+    expect(notices().map((n) => n.message)).toEqual(['Task completed'])
+  })
+
+  it('a live turn interleaved with a history replay of the same session notifies once', () => {
+    seed()
+    send({ type: 'history_replay_start', sessionId: BG, fullHistory: true, truncated: false, latestSeq: 2 })
+    send({ type: 'session_activity', sessionId: BG, isBusy: true })
+    turn(BG)
+    send({ type: 'history_replay_end', sessionId: BG, latestSeq: 2 })
+    expect(raises).toBe(1)
+    expect(notices().map((n) => n.message)).toEqual(['Task completed'])
+  })
+
+  it('a busy session_list snapshot plus replay plus a live result-only notifies once', () => {
+    seed()
+    send({
+      type: 'session_list',
+      sessions: [
+        { sessionId: FG, name: 'Foreground', isBusy: false },
+        { sessionId: BG, name: 'Background', isBusy: true },
+      ],
+    })
+    send({ type: 'history_replay_start', sessionId: BG, fullHistory: true, truncated: false, latestSeq: 1 })
+    send({ type: 'message', sessionId: BG, messageType: 'response', messageId: 'r1', content: 'x', timestamp: 1, historySeq: 1 })
+    send({ type: 'result', sessionId: BG, replayed: true })
+    send({ type: 'history_replay_end', sessionId: BG, latestSeq: 1 })
+    expect(raises).toBe(0)
+    send({ type: 'result', sessionId: BG })
+    expect(raises).toBe(1)
+  })
+
+  it('removing a session via session_list clears its mark', () => {
+    seed()
+    send({ type: 'session_activity', sessionId: BG, isBusy: true })
+    send({ type: 'session_list', sessions: [{ sessionId: FG, name: 'Foreground' }] })
+    send({
+      type: 'session_list',
+      sessions: [{ sessionId: FG, name: 'Foreground' }, { sessionId: BG, name: 'Background' }],
+    })
+    send({ type: 'result', sessionId: BG })
+    expect(raises).toBe(0)
   })
 
   it('replayed stream frames do not mark a live turn', () => {
@@ -98,8 +160,7 @@ describe('background completion notice (#10074)', () => {
   it('two results for one turn raise one notice', () => {
     seed()
     turn(BG)
-    useConnectionStore.setState({ sessionNotifications: [] } as never)
     send({ type: 'result', sessionId: BG })
-    expect(notices()).toEqual([])
+    expect(raises).toBe(1)
   })
 })

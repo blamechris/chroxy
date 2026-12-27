@@ -5148,7 +5148,19 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     (msg.type === 'session_activity' && msg.isBusy === true)
   )) {
     const liveId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
-    if (liveId && get().sessionStates[liveId] && !isSessionReplaying(liveId)) _liveTurnSessions.add(liveId);
+    // Deliberately NOT gated on replay state or session existence (mirrors the app):
+    // live frames interleave with a session's history replay, and the replay stamp
+    // above already excludes replayed ones. The result handler gates on the session.
+    if (liveId) _liveTurnSessions.add(liveId);
+  }
+  // A client that connects mid-turn may see no live frame before the result (the
+  // turn so far arrives as replay); the snapshot says the session is busy.
+  if (msg.type === 'session_list' && Array.isArray(msg.sessions)) {
+    for (const entry of msg.sessions as Array<Record<string, unknown>>) {
+      if (entry && entry.isBusy === true && typeof entry.sessionId === 'string') {
+        _liveTurnSessions.add(entry.sessionId);
+      }
+    }
   }
 
   if (isActivityEvent(msg.type)) {
