@@ -123,7 +123,7 @@ function handleLaunchWebTask(ws, client, msg, ctx) {
     if (task?.status === 'failed') {
       log.warn(`Web task launch refused: ${taskId} — ${task.error}`)
     } else {
-      log.info(`Web task launched: ${taskId} — "${msg.prompt.slice(0, 60)}"`)
+      log.info(`Web task launched: taskId=${taskId} client=${client.id} textLength=${msg.prompt.length}`)
     }
   } catch (err) {
     const errorMsg = err instanceof WebTaskUnavailableError

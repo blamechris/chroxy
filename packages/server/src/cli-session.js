@@ -1203,7 +1203,7 @@ export class CliSession extends BaseSession {
     // sends pre-init (CLI's `init` arrives in the first response), so the
     // first turn falls back to module-level `log`; all subsequent sends
     // route through `this._log`.
-    ;(this._log || log).info(`Sending message ${this._currentMessageId}: "${(prompt || '').slice(0, 60)}"${attachments?.length ? ` (+${attachments.length} attachment(s))` : ''}`)
+    ;(this._log || log).info(`Sending message ${this._currentMessageId}: textLength=${prompt?.length || 0} attachmentCount=${attachments?.length || 0}`)
     try {
       this._child.stdin.write(ndjson + '\n')
     } catch (err) {

@@ -4641,24 +4641,16 @@ export class ClaudeTuiSession extends BaseSession {
   }
 
   /**
-   * Log-facing variant of the PTY tail dump. Token-shaped runs are ALWAYS
-   * redacted (#5322/#5358), but the full hex dump still emits prompt/answer
-   * CONTENT verbatim (question text, answer text, attachment names) at info
-   * level — residual content-at-rest exposure in ~/.chroxy/logs. So the full
-   * dump is gated behind CHROXY_DEBUG_PTY_TAIL; by default we emit a compact
-   * structural summary (redacted byte length + a bounded 32-byte hex preview,
-   * mirroring pty-driver.js's #4805 incident-response footprint). Every log
-   * call site routes through here; the unit-tested `_outputTailHexDump()`
-   * remains the full redacted dump. (audit P2-12)
+   * Log-facing variant of the PTY tail dump. By default only the byte length
+   * is logged: even a hex preview would retain recoverable prompt/answer text.
+   * CHROXY_DEBUG_PTY_TAIL=1 is an explicit operator debug switch, OFF by default.
+   * It enables the full token-redacted hex dump, which still contains ordinary
+   * terminal content (including prompts and answers). Every log call site for
+   * this dump routes through here; `_outputTailHexDump()` retains its behavior.
    */
   _outputTailLogDump() {
-    if (process.env.CHROXY_DEBUG_PTY_TAIL) return this._outputTailHexDump()
-    const latin1 = this._outputTailRaw.toString('latin1')
-    const redacted = Buffer.from(redactSensitivePreservingEscapes(latin1), 'latin1')
-    if (redacted.length === 0) return '<empty>'
-    const sampleHex = redacted.slice(0, 32).toString('hex')
-    const truncated = redacted.length > 32 ? ',…' : ''
-    return `${redacted.length} bytes redacted (set CHROXY_DEBUG_PTY_TAIL=1 for full dump; sample=${sampleHex}${truncated})`
+    if (process.env.CHROXY_DEBUG_PTY_TAIL === '1') return this._outputTailHexDump()
+    return `${this._outputTailRaw.length} bytes (content omitted; set CHROXY_DEBUG_PTY_TAIL=1 for full dump)`
   }
 
   /**

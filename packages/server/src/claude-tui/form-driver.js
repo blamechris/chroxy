@@ -705,7 +705,7 @@ export class FormDriver {
           `respondToQuestion: multiSelect reinject deferred — session not runnable (tool=${prevToolUseId || '?'}); PTY exited or not yet started`)
         return
       }
-      ;(this._host._log || log).info(`respondToQuestion: multiSelect reinject (flag on) tool=${prevToolUseId || '?'} text="${reinjectText.slice(0, 80)}"`)
+      ;(this._host._log || log).info(`respondToQuestion: multiSelect reinject (flag on) tool=${prevToolUseId || '?'} textLength=${reinjectText.length}`)
       // The denied form left a pending entry + armed watchdog; clear both, plus
       // the sibling lock, before starting the new turn.
       this._host._clearPendingAnswerByToolUseId(prevToolUseId)
