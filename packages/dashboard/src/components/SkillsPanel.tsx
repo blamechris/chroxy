@@ -19,6 +19,7 @@
  */
 import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { captureOpener, consumeEscape, getTabbables, nextTabStop, restoreOpener } from '../hooks/useModalOverlay'
+import { usePopoverDismissOutside } from '../hooks/usePopoverDismissOutside'
 import { isFreshKeyPress } from '../utils/keyboard'
 import { isImeComposing } from '../utils/ime'
 import type { PendingCommunitySkill, PendingTrustGrant, SessionSkillInfo } from '../store/types'
@@ -144,6 +145,27 @@ function SkillMeta({ skill }: { skill: SessionSkillInfo }) {
   )
 }
 
+// After a Tab exit the panel is gone, so absorb the rest of that held key on
+// the opener itself. No document listeners survive the panel. Keyup, a fresh
+// keydown or leaving the opener removes these temporary element listeners.
+function holdTabOnOpener(opener: HTMLElement): void {
+  const clear = () => {
+    opener.removeEventListener('keydown', onKeyDown)
+    opener.removeEventListener('keyup', onKeyUp)
+    opener.removeEventListener('blur', clear)
+  }
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (!event.repeat) clear()
+    else if (event.key === 'Tab') event.preventDefault()
+  }
+  const onKeyUp = (event: KeyboardEvent) => {
+    if (event.key === 'Tab') clear()
+  }
+  opener.addEventListener('keydown', onKeyDown)
+  opener.addEventListener('keyup', onKeyUp)
+  opener.addEventListener('blur', clear)
+}
+
 export function SkillsPanel({
   skills,
   canToggle = false,
@@ -161,8 +183,10 @@ export function SkillsPanel({
   // A popover, not a modal dialog (#9775): it hangs off the header menu, has no
   // backdrop and leaves the page behind it usable, so it does not trap Tab and is
   // not `aria-modal`. Focus moves in when it opens, Escape closes it, Tab off
-  // either end closes it, and focus goes back to the control it was opened from.
+  // either end closes it, and keyboard dismissal returns focus to its opener.
   const panelRef = useRef<HTMLDivElement>(null)
+  const restoreFocusRef = useRef(true)
+  const tabExitRef = useRef(false)
   useEffect(() => {
     const panel = panelRef.current
     if (!panel) return
@@ -173,8 +197,17 @@ export function SkillsPanel({
     } else {
       panel.focus()
     }
-    return () => restoreOpener(opener, panel)
+    return () => {
+      if (!restoreFocusRef.current) return
+      restoreOpener(opener, panel)
+      if (tabExitRef.current && opener && document.activeElement === opener) holdTabOnOpener(opener)
+    }
   }, [])
+
+  usePopoverDismissOutside(true, panelRef, () => {
+    restoreFocusRef.current = false
+    onClose()
+  })
 
   const handlePanelKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(e)) return
@@ -196,7 +229,10 @@ export function SkillsPanel({
       e.preventDefault()
       const next = nextTabStop(panelRef.current, e.shiftKey)
       if (next) next.focus()
-      else onClose()
+      else {
+        tabExitRef.current = true
+        onClose()
+      }
     }
   }
 

@@ -9,14 +9,15 @@
  * Tab order, the keydown order between React and document listeners) is the
  * coordinator's browser check.
  */
-import { useState } from 'react'
+import { StrictMode, useState } from 'react'
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, cleanup, fireEvent, waitFor, act } from '@testing-library/react'
 import { ShortcutHelp } from './ShortcutHelp'
 import { CommandPalette, type Command } from './CommandPalette'
 import { SkillsPanel } from './SkillsPanel'
 import { InputBar } from './InputBar'
 import { useChatKeyboard } from '../hooks/useChatKeyboard'
+import { focusComposer } from '../utils/focus-composer'
 import type { ChatMessage } from '@chroxy/store-core'
 
 afterEach(cleanup)
@@ -168,6 +169,14 @@ describe('Skills panel is a popover that closes on Escape (#9775)', () => {
     expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true)
   })
 
+  it('stays open through StrictMode effect cleanup and ref attachment (#9834)', () => {
+    const onClose = vi.fn()
+    render(<StrictMode><Page kind="skills" onClose={onClose} /></StrictMode>)
+    openFrom(screen.getByTestId('opener'))
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true)
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
   it('closes on Escape and returns focus to its opener', () => {
     const onClose = vi.fn()
     render(<Page kind="skills" onClose={onClose} />)
@@ -200,6 +209,70 @@ describe('Skills panel is a popover that closes on Escape (#9775)', () => {
     first.focus()
     fireEvent.keyDown(first, { key: 'Tab', shiftKey: true })
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('closes on an outside click without restoring focus before the clicked control receives it (#9834)', () => {
+    render(<Page kind="skills" />)
+    const opener = screen.getByTestId('opener')
+    openFrom(opener)
+    const composer = screen.getByRole('textbox')
+    const restore = vi.spyOn(opener, 'focus')
+    // mousedown precedes the browser's focus move. Closing here must not focus
+    // the opener, even temporarily, while focus is still inside the panel.
+    fireEvent.mouseDown(composer)
+    act(() => composer.focus())
+    fireEvent.click(composer)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(restore).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(composer)
+    restore.mockRestore()
+  })
+
+  it('closes on an outside click even without a focus destination (WebKit/Safari, #9834)', () => {
+    render(<Page kind="skills" />)
+    const opener = screen.getByTestId('opener')
+    openFrom(opener)
+    const restore = vi.spyOn(opener, 'focus')
+    // A click on non-focusable content can leave relatedTarget null and focus
+    // on body. Dismissal must not depend on a focusin or steal focus back.
+    fireEvent.mouseDown(document.body)
+    fireEvent.focusOut(document.activeElement!, { relatedTarget: null })
+    fireEvent.click(document.body)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(restore).not.toHaveBeenCalled()
+    expect(document.activeElement).not.toBe(opener)
+    restore.mockRestore()
+  })
+
+  it('closes when a dashboard shortcut moves focus to the composer (#9834)', () => {
+    const onClose = vi.fn()
+    render(<Page kind="skills" onClose={onClose} />)
+    openFrom(screen.getByTestId('opener'))
+    // The same helper used by the dashboard's focus-composer shortcut.
+    act(() => focusComposer())
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(document.activeElement).toBe(screen.getByRole('textbox'))
+  })
+
+  it.each([false, true])('holds focus on the opener through Tab repeats until keyup (backwards=%s, #9834)', (shiftKey) => {
+    render(<Page kind="skills" />)
+    const opener = screen.getByTestId('opener')
+    openFrom(opener)
+    const edge = shiftKey ? screen.getByTestId('skills-panel-close') : screen.getByRole('checkbox')
+    edge.focus()
+    expect(fireEvent.keyDown(edge, { key: 'Tab', shiftKey })).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(opener)
+    // jsdom has no default Tab move: cancellation proves a browser cannot
+    // advance past the opener on subsequent auto-repeated keydowns.
+    for (let i = 0; i < 3; i++) {
+      expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey, repeat: true })).toBe(false)
+      expect(document.activeElement).toBe(opener)
+    }
+    fireEvent.keyUp(opener, { key: 'Tab' })
+    expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey })).toBe(true)
+    expect(fireEvent.keyDown(opener, { key: 'Tab', shiftKey, repeat: true })).toBe(true)
   })
 
   it('Shift+Tab from the panel root (a click on its empty area) closes it; Tab from the root goes on to the first control', () => {
