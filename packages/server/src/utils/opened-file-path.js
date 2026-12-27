@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { realpath } from 'node:fs/promises'
 import { posix, win32 } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 
 const PROBE_TIMEOUT_MS = 5000
 const PROBE_OUTPUT_MAX_BYTES = 64 * 1024
@@ -32,7 +33,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
   throw 'opened-file query requires FullLanguage; Constrained Language Mode or another restricted language mode blocks Reflection.Emit'
 }
 try {
-  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false, $true)
   $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
     [Reflection.AssemblyName]::new('OpenedFilePath'), [Reflection.Emit.AssemblyBuilderAccess]::Run)
   $module = $assembly.DefineDynamicModule('Native')
@@ -128,16 +129,22 @@ function runBoundedProbe(command, args, options, spawnProcess = spawn, timeoutMs
     }
     child.once('error', err => finish(probeError(`helper failed (${err.code || err.message})`)))
     const diagnostic = () => {
-      const text = Buffer.concat(stderr).toString('utf8').slice(0, 1024).trim()
+      const text = stripVTControlCharacters(Buffer.concat(stderr).toString('utf8'))
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 1024).trim()
       return text ? `: ${text}` : ''
     }
     child.once('close', (code, signal) => {
       if (failure) return finish(failure)
       if (code !== 0 || signal) return finish(probeError(`helper exited unsuccessfully (${signal || code})${diagnostic()}`))
-      finish(null, {
-        stdout: Buffer.concat(stdout).toString('utf8'),
-        stderr: Buffer.concat(stderr).toString('utf8'),
-      })
+      let output
+      try {
+        output = options.windowsHide
+          ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(stdout))
+          : Buffer.concat(stdout).toString('utf8')
+      } catch {
+        return finish(probeError('helper returned invalid UTF-8'))
+      }
+      finish(null, { stdout: output, stderr: Buffer.concat(stderr).toString('utf8') })
     })
     timer = setTimeout(() => {
       stop(probeError(`helper timed out${diagnostic()}`))
@@ -168,7 +175,7 @@ export function normalizeWindowsFinalPath(path) {
   if (normalized.slice(0, 8).toLowerCase() === '\\\\?\\unc\\') normalized = `\\\\${normalized.slice(8)}`
   else if (normalized.startsWith('\\\\?\\')) normalized = normalized.slice(4)
   if (!win32.isAbsolute(normalized)) throw probeError('Windows helper returned a non-absolute path')
-  return win32.normalize(normalized)
+  return win32.normalize(normalized).replace(/^[a-z]:/, drive => drive.toUpperCase())
 }
 
 export async function resolveOpenedFilePath(fd, {
@@ -212,6 +219,8 @@ export async function resolveOpenedFilePath(fd, {
           USERPROFILE: windowsEnv.USERPROFILE || win32.join(system32, 'config', 'systemprofile'),
           PATH: [system32, systemRoot, powershellDir].join(';'),
         },
+        // Keep the server's cwd out of the Windows DLL search order.
+        cwd: system32,
         windowsHide: true,
         stdio: [fd, 'pipe', 'pipe'],
       },

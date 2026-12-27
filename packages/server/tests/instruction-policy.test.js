@@ -227,7 +227,7 @@ describe('BYOK instruction discovery', () => {
       const expectedPath = realpathSync.native(path)
       handle = await openNoFollow(path, fsConstants.O_RDONLY)
       const openedPath = await resolveOpenedFilePath(handle.fd, { instructionRoot: root, expectedPath })
-      assert.equal(openedPath.toLowerCase(), expectedPath.toLowerCase())
+      assert.equal(normalizeWindowsFinalPath(openedPath), normalizeWindowsFinalPath(expectedPath))
       assert.equal(
         await readRegularInstructionFile(path.toUpperCase(), {
           instructionRoot: root,

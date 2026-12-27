@@ -36,6 +36,7 @@ function readerFixture(options, onRead = () => {}) {
     readOptions: {
       instructionRoot: root,
       platform: 'win32',
+      realpathFile: async path => path,
       openFile: async () => ({
         fd: 7,
         stat: async () => ({ isFile: () => true, size: 4 }),
@@ -77,6 +78,60 @@ describe('Windows opened-file identity', () => {
       assert.equal(state.closed, true)
     })
   }
+
+  for (const actualPath of ['C:\\Repo\\nested\\agents.md', 'C:\\repo\\nested\\AGENTS.md']) {
+    it(`refuses a case-distinct descriptor path: ${actualPath}`, async () => {
+      const { options } = fixture({ runProbe: async () => ({ stdout: actualPath }) })
+      const { state, readOptions } = readerFixture(options)
+      await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /opened outside its verified instruction path/)
+      assert.equal(state.reads, 0)
+      assert.equal(state.closed, true)
+    })
+  }
+
+  it('refuses case-distinct containment even when the expected file matches exactly', async () => {
+    const actualPath = 'C:\\repo\\nested\\AGENTS.md'
+    const { state, readOptions } = readerFixture(fixture().options)
+    readOptions.expectedPath = actualPath
+    readOptions.resolveOpenedPath = async () => actualPath
+    await assert.rejects(readRegularInstructionFile(actualPath, readOptions), /opened outside its verified instruction path/)
+    assert.equal(state.reads, 0)
+    assert.equal(state.closed, true)
+  })
+
+  it('normalizes drive-letter case without folding stored filename spelling', async () => {
+    const { options } = fixture({ runProbe: async () => ({ stdout: 'c:/Repo/nested/AGENTS.md' }) })
+    assert.equal(await resolveOpenedFilePath(7, options), expectedPath)
+    const { readOptions } = readerFixture(options)
+    assert.equal(await readRegularInstructionFile(expectedPath, readOptions), 'safe')
+  })
+
+  it('verifies stored spelling of both root and expected path through realpath', async () => {
+    const { readOptions } = readerFixture(fixture().options)
+    const calls = []
+    readOptions.realpathFile = async path => { calls.push(path); return path }
+    assert.equal(await readRegularInstructionFile(expectedPath, readOptions), 'safe')
+    assert.ok(calls.includes(root), 'root must be canonicalized')
+    assert.ok(calls.includes(expectedPath), 'expected path must be canonicalized')
+  })
+
+  for (const canonicalized of [root, expectedPath]) {
+    it(`fails closed if realpath reports different stored spelling for ${canonicalized}`, async () => {
+      const { state, readOptions } = readerFixture(fixture().options)
+      readOptions.realpathFile = async path => path === canonicalized ? path.toLowerCase() : path
+      await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /opened outside its verified instruction path/)
+      assert.equal(state.reads, 0)
+      assert.equal(state.closed, true)
+    })
+  }
+
+  it('fails closed with the canonicalization error reason', async () => {
+    const { state, readOptions } = readerFixture(fixture().options)
+    readOptions.realpathFile = async () => { throw new Error('fixture realpath EACCES') }
+    await assert.rejects(readRegularInstructionFile(expectedPath, readOptions), /fixture realpath EACCES/)
+    assert.equal(state.reads, 0)
+    assert.equal(state.closed, true)
+  })
 
   it('accepts a hard link when the queried descriptor path is the expected in-root path', async () => {
     const { options } = fixture()
@@ -230,6 +285,14 @@ describe('Windows descriptor helper', () => {
     assert.equal(await resolveOpenedFilePath(7, options), expectedPath)
   })
 
+  it('uses a strict UTF-8 encoder for the descriptor path', async () => {
+    const { options } = fixture({ runProbe: async (command, args) => {
+      assert.ok(args.at(-1).includes('[Text.UTF8Encoding]::new($false, $true)'), 'encoder must reject lone surrogates')
+      return { stdout: expectedPath }
+    } })
+    assert.equal(await resolveOpenedFilePath(7, options), expectedPath)
+  })
+
   it('emits P/Invoke in memory and passes only the descriptor and a restricted environment', async () => {
     let probes = 0
     const { options } = fixture({
@@ -246,6 +309,8 @@ describe('Windows descriptor helper', () => {
         assert.ok(!/Add-Type|csc(?:\.exe)?|TypeDefinition/i.test(script), 'must not compile C#')
         assert.deepEqual(opts.stdio, [7, 'pipe', 'pipe'])
         assert.equal(opts.windowsHide, true)
+        assert.equal(opts.cwd, 'C:\\Windows\\System32')
+        assert.ok(script.includes('[Text.UTF8Encoding]::new($false, $true)'), 'encoder must reject lone surrogates')
         assert.deepEqual(opts.env, {
           SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows',
           TEMP: 'C:\\Temp', TMP: 'C:\\Tmp', USERPROFILE: 'C:\\Users\\runner',
@@ -280,6 +345,52 @@ describe('Windows descriptor helper', () => {
     t.mock.timers.tick(15000)
     await rejection
     assert.equal(killed, true)
+  })
+
+  for (const ending of ['exit', 'timeout']) {
+    it(`sanitizes control and ANSI sequences in ${ending} stderr`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      const child = new EventEmitter()
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => child.emit('close', null, 'SIGTERM')
+      const pending = resolveOpenedFilePath(7, { platform: 'win32', spawnProcess: () => child })
+      const rejection = assert.rejects(pending, err => {
+        assert.ok(err.message.includes('red diagnostic'), 'retain readable reason')
+        assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(err.message), 'strip control characters')
+        assert.ok(!err.message.includes('[31m'), 'strip whole ANSI sequences')
+        assert.ok(err.message.length < 1200, 'keep 1024-character cap')
+        return true
+      })
+      child.stderr.emit('data', `\x1b[31mred\x1b[0m diagnostic\x00\r\n\t\x7f\x85${'x'.repeat(4000)}`)
+      if (ending === 'exit') child.emit('close', 1, null)
+      else t.mock.timers.tick(20000)
+      await rejection
+    })
+  }
+
+  it('rejects malformed UTF-8 stdout instead of matching a replacement-character filename', async () => {
+    const { state, readOptions } = readerFixture(fixture().options)
+    readOptions.expectedPath = 'C:\\Repo\\nested\\AGENTS-\ufffd.md'
+    readOptions.resolveOpenedPath = fd => resolveOpenedFilePath(fd, {
+      platform: 'win32',
+      spawnProcess: () => {
+        const child = new EventEmitter()
+        child.stdout = new EventEmitter()
+        child.stderr = new EventEmitter()
+        child.kill = () => {}
+        queueMicrotask(() => {
+          child.stdout.emit('data', Buffer.concat([
+            Buffer.from('C:\\Repo\\nested\\AGENTS-'), Buffer.from([0xff]), Buffer.from('.md'),
+          ]))
+          child.emit('close', 0, null)
+        })
+        return child
+      },
+    })
+    await assert.rejects(readRegularInstructionFile(readOptions.expectedPath, readOptions), /helper.*invalid UTF-8/)
+    assert.equal(state.reads, 0)
+    assert.equal(state.closed, true)
   })
 
   it('refuses a failed helper with its Constrained Language Mode reason', async () => {
