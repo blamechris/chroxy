@@ -62,7 +62,7 @@ describe('run-windows-tests: the derived plan (#7270)', () => {
   })
 
   test('a value-taking flag with no value exits 2 instead of silently using the default', () => {
-    for (const argv of [['--tests-root'], ['--max-argv-bytes'], ['--test-concurrency'], ['--min-files']]) {
+    for (const argv of [['--tests-root'], ['--max-argv-bytes'], ['--test-concurrency'], ['--min-files'], ['--batch-idle-ms']]) {
       const r = spawnSync(process.execPath, [RUNNER, '--print-plan', ...argv], { encoding: 'utf8' })
       assert.equal(r.status, 2, `argv ${JSON.stringify(argv)} must fail closed`)
     }
@@ -85,6 +85,13 @@ describe('run-windows-tests: the derived plan (#7270)', () => {
     // POSITIVE CONTROL: a sane budget still works, so the rejection above came
     // from the value and not from the flag being unsupported.
     assert.equal(plan(['--max-argv-bytes', '24000']).status, 0)
+  })
+
+  test('the batch idle ceiling must fit a positive Node timer', () => {
+    for (const value of ['0', '-1', '1.5', 'banana', '2147483648']) {
+      assert.equal(plan(['--batch-idle-ms', value]).status, 2, value)
+    }
+    assert.equal(plan(['--batch-idle-ms', '1000']).status, 0, 'valid injected ceiling')
   })
 
   test('a typo\'d flag exits 2 instead of running an unintended set', () => {

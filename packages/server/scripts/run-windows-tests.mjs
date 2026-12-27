@@ -41,6 +41,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { killProcessTree } from '../src/platform.js'
 import { readFileSync, rmSync, existsSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve, dirname, join, relative, sep } from 'node:path'
@@ -53,13 +54,15 @@ const SERVER_ROOT = resolve(HERE, '..')
 // the flags, and growth inside a single batch.
 const DEFAULT_MAX_ARGV_BYTES = 24000
 
-// Node applies --test-timeout to each test (not each file). Five minutes leaves
-// ample headroom over the suite's explicit 120s per-test budgets, including
-// concurrent Windows scheduling. The
-// windows-slow manifest rows (IDE walks/cache) remain exempt; live-cluster K8s
-// tests are opt-in and use their own 840s CLI budget. Bound each batch so a stuck
-// readiness wait or open server cannot hold the required Windows check forever.
+// Node's five-minute --test-timeout leaves headroom over the suite's explicit
+// 120s per-test budgets, including concurrent Windows scheduling. The windows-slow
+// manifest rows (IDE walks/cache) remain exempt; opt-in live-cluster K8s tests
+// have their own 840s CLI budget. A timed-out test can still hold an open handle,
+// so pair this with a six-minute stdout inactivity watchdog that kills the batch
+// tree. Its extra minute lets Node report the test timeout first; resetting on
+// output lets healthy multi-test batches run longer than six minutes in total.
 const TEST_TIMEOUT_MS = 300_000
+const DEFAULT_BATCH_IDLE_MS = 360_000
 
 // The collapse floor, on the side that actually EXECUTES the tests. The Linux
 // gate carries one via its .sh wrapper, but that wrapper cannot run on the
@@ -77,6 +80,7 @@ function usageError(message) {
 const args = process.argv.slice(2)
 let printPlan = false
 let maxArgvBytes = DEFAULT_MAX_ARGV_BYTES
+let batchIdleMs = DEFAULT_BATCH_IDLE_MS
 let concurrency = null
 let testsRoot = null
 let manifestPath = null
@@ -97,6 +101,7 @@ for (let i = 0; i < args.length; i++) {
   const a = args[i]
   if (a === '--print-plan') printPlan = true
   else if (a === '--max-argv-bytes') { maxArgvBytes = Number(valueFor(a, i)); i++ }
+  else if (a === '--batch-idle-ms') { batchIdleMs = Number(valueFor(a, i)); i++ }
   else if (a === '--test-concurrency') { concurrency = valueFor(a, i); i++ }
   else if (a === '--tests-root') { testsRoot = valueFor(a, i); i++ }
   else if (a === '--manifest') { manifestPath = valueFor(a, i); i++ }
@@ -110,6 +115,10 @@ if (!Number.isInteger(minFiles) || minFiles < 0) {
 
 if (!Number.isInteger(maxArgvBytes) || maxArgvBytes < 200) {
   usageError(`--max-argv-bytes must be an integer >= 200, got ${maxArgvBytes}`)
+}
+
+if (!Number.isInteger(batchIdleMs) || batchIdleMs <= 0 || batchIdleMs > 2_147_483_647) {
+  usageError(`--batch-idle-ms must be an integer between 1 and 2147483647, got ${batchIdleMs}`)
 }
 
 testsRoot = testsRoot ? resolve(testsRoot) : join(SERVER_ROOT, 'tests')
@@ -266,11 +275,28 @@ for (let b = 0; b < batches.length; b++) {
 
   const captured = await new Promise((res, rej) => {
     let out = ''
+    let watchdogFired = false
+    let lastOutputAt = Date.now()
+    let idleTimer
     const child = spawn(process.execPath, argv, {
       cwd: PKG_ROOT,
       stdio: ['inherit', 'pipe', 'inherit'],
       shell: false,
     })
+    const armWatchdog = () => {
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        watchdogFired = true
+        const lastLine = out.trimEnd().split('\n').at(-1) || `(no TAP output; files: ${batch.join(', ')})`
+        console.error(
+          `\n[run-windows-tests] FAIL: batch ${b + 1}/${batches.length} idle watchdog: ` +
+          `no stdout for ${Date.now() - lastOutputAt}ms (limit ${batchIdleMs}ms); ` +
+          `last TAP line: ${lastLine}`,
+        )
+        killProcessTree(child, { force: true })
+      }, batchIdleMs)
+    }
+    armWatchdog()
     // Decode as UTF-8 across chunk boundaries. `out += chunk` calls
     // Buffer.toString() per chunk, so a multi-byte sequence straddling a 64KB
     // boundary decodes as U+FFFD on both sides — harmless for the ASCII TAP
@@ -279,13 +305,26 @@ for (let b = 0; b < batches.length; b++) {
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk) => {
       out += chunk
+      lastOutputAt = Date.now()
+      armWatchdog()
       process.stdout.write(chunk)
     })
-    child.on('error', (err) => rej(err))
-    child.on('close', (code, signal) => res({ out, code, signal }))
+    child.on('error', (err) => {
+      clearTimeout(idleTimer)
+      rej(err)
+    })
+    child.on('close', (code, signal) => {
+      clearTimeout(idleTimer)
+      res({ out, code, signal, watchdogFired })
+    })
   }).catch((err) => {
     usageError(`failed to spawn the test runner for batch ${b + 1}/${batches.length}: ${err && err.message}`)
   })
+
+  if (captured.watchdogFired) {
+    try { rmSync(manifestOut, { force: true }) } catch { /* best effort */ }
+    process.exit(1)
+  }
 
   if (captured.signal) {
     console.error(`\n[run-windows-tests] FAIL: batch ${b + 1} was killed by signal ${captured.signal}.`)

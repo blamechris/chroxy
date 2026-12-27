@@ -738,6 +738,7 @@ describe('BYOK startup consumer', () => {
         manager?.destroyAll()
       } finally {
         try {
+          api.closeAllConnections?.()
           await new Promise(resolve => api.close(resolve))
         } finally {
           rmSync(root, { recursive: true, force: true })
