@@ -23,6 +23,9 @@ function emit(): void {
   const next = overlays.size > 0
   if (next === snapshot) return
   snapshot = next
+  // The same registry owns the small-window page lock (#9831): closing one
+  // overlay must not release it while another (e.g. a dialog under the palette) remains.
+  document.documentElement.classList.toggle('modal-overlay-open', next)
   for (const l of [...listeners]) l()
 }
 
@@ -176,6 +179,13 @@ export function captureOpener(): HTMLElement | null {
   return takeLastPressedControl()
 }
 
+/** Restore focus without moving the small-window page to an offscreen opener (#9831). */
+export function focusOpener(opener: HTMLElement): void {
+  // CSS owns the viewport bounds; larger layouts keep their existing focus scrolling.
+  const smallWindow = getComputedStyle(document.documentElement).getPropertyValue('--small-window-view-min').trim() !== ''
+  opener.focus({ preventScroll: smallWindow })
+}
+
 /**
  * Give focus back to `opener` when the overlay closes (#9775). Acts only when
  * focus is lost (on the body, or still inside the overlay being torn down):
@@ -185,7 +195,7 @@ export function restoreOpener(opener: HTMLElement | null, container?: HTMLElemen
   if (!opener || !opener.isConnected || typeof opener.focus !== 'function') return
   const active = document.activeElement
   const lost = !active || active === document.body || active === document.documentElement || !!container?.contains(active)
-  if (lost) opener.focus()
+  if (lost) focusOpener(opener)
 }
 
 /**

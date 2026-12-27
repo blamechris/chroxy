@@ -162,6 +162,122 @@ describe('small window layout (#9745)', () => {
     }
   }
 
+  // #9831: exercise real wheel input, including a control after closing the overlay:
+  // a wheel that never reached the page must not be mistaken for a working lock.
+  async function wheel(page, x, y, delta) {
+    await page.mouse.move(x, y)
+    await page.mouse.wheel(0, delta)
+    await page.waitForTimeout(250)
+  }
+
+  async function scrollToEnd(page) {
+    const y = await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight)
+      return window.scrollY
+    })
+    assert.ok(y > 0, 'the document actually scrolls before the overlay opens')
+    return y
+  }
+
+  const scrollY = page => page.evaluate(() => window.scrollY)
+  const OVERLAY_KEYS = [['dialog', 'n'], ['palette', 'k'], ['shortcuts', '?']]
+
+  async function openOverlay(page, key) {
+    // Leave the composer out of text-input focus so '?' is a shortcut.
+    await page.evaluate(() => document.activeElement?.blur())
+    await page.keyboard.press(key === '?' ? '?' : `ControlOrMeta+${key}`)
+    await page.locator('[data-modal-overlay]').last().waitFor({ state: 'visible' })
+  }
+
+  for (const [width, height] of [SMALL, [480, 600], [340, 640]]) {
+    for (const [name, key] of OVERLAY_KEYS) {
+      test(`#9831: ${name} locks backdrop scrolling at ${width}x${height} and closes without a jump`, () => run(width, height, 'ci=1&turn=0', async (page) => {
+        const before = await scrollToEnd(page)
+        const box = await page.locator('[data-testid="input-bar"]').boundingBox()
+        await openOverlay(page, key)
+        assert.equal(await scrollY(page), before, 'opening preserves the document scroll position')
+        const lockedBox = await page.locator('[data-testid="input-bar"]').boundingBox()
+        assert.deepEqual(lockedBox, box, 'opening does not shift the page layout')
+        // The top-left corner is backdrop for all three overlays, including a tall form.
+        await wheel(page, 2, 2, -240)
+        assert.equal(await scrollY(page), before, 'a wheel over the backdrop cannot move the document')
+        await page.keyboard.press('Escape')
+        await page.locator('[data-modal-overlay]').waitFor({ state: 'hidden' })
+        assert.equal(await scrollY(page), before, 'closing preserves the document scroll position')
+        assert.deepEqual(await page.locator('[data-testid="input-bar"]').boundingBox(), box, 'closing does not shift the page layout')
+        await wheel(page, 2, 2, -240)
+        assert.ok(await scrollY(page) < before, 'the document responds to the same wheel after close')
+      }))
+    }
+  }
+
+  for (const [name, key] of OVERLAY_KEYS) {
+    test(`#9831: ${name} restores an offscreen opener without scrolling the page`, () => run(...SMALL, 'ci=1&turn=0', async (page) => {
+      const opener = page.getByTestId('header-overflow-trigger')
+      await opener.focus()
+      const before = await scrollToEnd(page)
+      const box = await opener.boundingBox()
+      assert.ok(box.y + box.height <= 0, 'the focused opener is above the viewport')
+      await page.keyboard.press(key === '?' ? '?' : `ControlOrMeta+${key}`)
+      await page.locator('[data-modal-overlay]').last().waitFor({ state: 'visible' })
+      assert.equal(await scrollY(page), before, 'opening preserves the position with an offscreen opener')
+      await page.keyboard.press('Escape')
+      await page.locator('[data-modal-overlay]').waitFor({ state: 'hidden' })
+      assert.equal(await opener.evaluate(el => el === document.activeElement), true, 'focus returns to the opener')
+      assert.equal(await scrollY(page), before, 'focus restoration cannot jump the document to the offscreen opener')
+    }))
+  }
+
+  test('#9831: a tall dialog scrolls inside itself; the palette above it keeps the document locked until both close', () => run(...SMALL, 'ci=1&turn=0&codex=1', async (page) => {
+    const before = await scrollToEnd(page)
+    await openOverlay(page, 'n')
+    const content = page.getByRole('dialog', { name: 'New Session' })
+    await content.getByRole('button', { name: /Advanced/ }).click()
+    await page.getByTestId('advanced-section').waitFor({ state: 'visible' })
+    const metrics = await content.evaluate(el => ({ client: el.clientHeight, scroll: el.scrollHeight }))
+    assert.ok(metrics.scroll > metrics.client, `the real New Session form is taller than its scrollport (${metrics.scroll}/${metrics.client})`)
+    const box = await content.boundingBox()
+    assert.ok(box.y >= 0 && box.y + box.height <= SMALL[1], 'the form stays inside the viewport')
+    await wheel(page, box.x + box.width / 2, box.y + box.height / 2, 240)
+    assert.ok(await content.evaluate(el => el.scrollTop) > 0, 'wheel input scrolls the form content')
+    assert.equal(await scrollY(page), before, 'scrolling the form leaves the document in place')
+    await content.evaluate(el => { el.scrollTop = 0 })
+    await wheel(page, box.x + box.width / 2, box.y + box.height / 2, -240)
+    assert.equal(await scrollY(page), before, 'scrolling past the form boundary cannot chain to the document')
+    await openOverlay(page, 'k')
+    assert.equal(await page.locator('[data-modal-overlay]').count(), 2)
+    await wheel(page, 2, 2, -240)
+    assert.equal(await scrollY(page), before, 'the palette above a dialog keeps the document locked')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('command-palette').waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('[data-modal-overlay]').count(), 1)
+    await wheel(page, 2, 2, -240)
+    assert.equal(await scrollY(page), before, 'closing the palette leaves the dialog lock in place')
+    await page.keyboard.press('Escape')
+    await content.waitFor({ state: 'hidden' })
+    assert.equal(await scrollY(page), before, 'closing the last overlay restores the same position')
+    await wheel(page, 2, 2, -240)
+    assert.ok(await scrollY(page) < before, 'the last overlay releases the lock')
+  }))
+
+  // Outside both bounds, compare computed document/layout properties before and during an
+  // overlay, and on resize with it still open: no scroll-lock styles may escape the media query.
+  for (const [width, height] of [[481, 600], [480, 601], [341, 640], [340, 641], [390, 844], [1280, 800]]) {
+    test(`#9831: overlays leave document styles unchanged outside the bound at ${width}x${height}`, () => run(width, height, 'ci=1&turn=0', async (page) => {
+      const styles = () => page.evaluate(() => {
+        const s = getComputedStyle(document.documentElement)
+        return { overflow: s.overflow, overscroll: s.overscrollBehavior, gutter: s.scrollbarGutter, width: document.documentElement.clientWidth }
+      })
+      const before = await styles()
+      await openOverlay(page, 'k')
+      assert.deepEqual(await styles(), before, 'opening outside the bound leaves document styles unchanged')
+      await page.setViewportSize({ width: SMALL[0], height: SMALL[1] })
+      assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).overflowY), 'hidden', 'an open overlay locks on resize into the bound')
+      await page.setViewportSize({ width, height })
+      assert.deepEqual(await styles(), before, 'resizing back releases all small-window styles')
+    }))
+  }
+
   // The compact header can fit Approve beside the existing tab's short model name.
   // The new tab's longer default model should give way so Approve stays reachable.
   test('#9857: a new Codex tab keeps its own reachable permission selector in a narrow window', () => run(840, 700, 'turn=0&codex=1', async (page) => {
