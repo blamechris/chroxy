@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A claude-sdk turn that ended while the next turn was still checking its folder no longer starts a queued follow-up beside that turn or clears that turn's Stop request. The newer turn now claims the session as soon as it starts, so a message queued behind it waits for it, and one queued behind a turn that is refused or stopped during the check still runs (#10069).
 - A claude-sdk turn that stalled no longer ends a second time if the provider's own result arrives after the stall message. The turn keeps the single "stream stalled" ending, and the cost the provider billed for it is still added to the session's cost and usage totals (#10059).
 - `chroxy status` Uptime is now the server process's uptime. It used to be the time since the tunnel last reconnected, so it showed seconds on a server that had been up for days. A separate `Tunnel up` line (and `tunnelUptimeSeconds` in `--json`) shows the time since the last tunnel reconnect (#9970).
 

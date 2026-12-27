@@ -512,6 +512,14 @@ export class SdkSession extends BaseSession {
   }
 
   /**
+   * #10069: a newer turn has claimed the session (set busy) since turn `turnSeq`
+   * started, even if it is still verifying its folder and has no token of its own yet.
+   */
+  _isTurnSuperseded(turnSeq) {
+    return this._turnSeq !== turnSeq || this._claimSeq !== turnSeq
+  }
+
+  /**
    * #9808: ask for ONE daemon-authored turn telling the model what the turn's end
    * stopped. Called once the turn has fully ended; every bound is checked here and
    * again by `stillWanted` when a queued follow-up is about to be dispatched.
@@ -1281,6 +1289,15 @@ export class SdkSession extends BaseSession {
     let transformedPrompt = transformedForSend
 
     this._isBusy = true
+    // #10069: claim the session in the same step as busy. `_claimSeq` moves before
+    // the folder verification below, `_turnSeq` only once the turn is admitted, so
+    // an older turn whose loop ends inside that window already reads as superseded
+    // (`_isTurnSuperseded`): it neither flushes a queued follow-up beside this turn
+    // nor clears this turn's Stop flag. A turn refused or stopped during the window
+    // releases busy and flushes the queue itself (below), so the older turn's
+    // skipped flush strands nothing. `_turnSeq` stays where it was, so a live-turn
+    // check made by this turn's own admission (`stillWanted`) is not disturbed.
+    const claimSeq = (this._claimSeq = (this._claimSeq || 0) + 1)
     // The project-settings decision for this turn, taken before any query state is
     // set up. A folder with no trust record is decided at once; a trusted one is
     // verified by a fresh scan in a worker thread (busy is already set, so a
@@ -1328,7 +1345,7 @@ export class SdkSession extends BaseSession {
     // #8300: a per-session monotonic turn token. `supersededByNewerTurn`
     // compares against it: unlike a handle comparison it never reverts once
     // a follow-up turn has started and ended.
-    this._turnSeq = (this._turnSeq || 0) + 1
+    this._turnSeq = claimSeq
     const turnSeq = this._turnSeq
     // The session's resume locator belongs to the newest query. Keep this
     // query's own identity even if it initializes or finishes after a timeout.
@@ -1361,7 +1378,7 @@ export class SdkSession extends BaseSession {
     const noteStoppedBackground = (item) => {
       if (stalled()) return // #10059: a stall-ended turn stops its work quietly
       stoppedBackground.push(item)
-      if (this._turnSeq === turnSeq && !this._destroying) {
+      if (!this._isTurnSuperseded(turnSeq) && !this._destroying) {
         this._backgroundStoppedWithTurn = { at: Date.now(), count: stoppedBackground.length }
       }
     }
@@ -1724,7 +1741,7 @@ export class SdkSession extends BaseSession {
     // stream stall cleared busy). This turn then only reports and ends its
     // own process; it must not clear busy state or flush the queue, which
     // belong to the newer turn.
-    const supersededByNewerTurn = () => this._turnSeq !== turnSeq
+    const supersededByNewerTurn = () => this._isTurnSuperseded(turnSeq)
 
     this._liveTurnIds.add(messageId)
     try {
