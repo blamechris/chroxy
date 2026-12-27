@@ -152,6 +152,21 @@ describe('create dialog failure source (#9740)', () => {
     expect(state().createFailures).toEqual([])
   })
 
+  it.each(['forgetSession', '_resetSessionMemory'] as const)('%s clears populated create tracking', async (reset) => {
+    const { handle, state, create } = await setup()
+    const refused = create()
+    handle({ type: 'session_error', requestId: refused, message: 'Refused' })
+    const unanswered = create()
+    expect(state().createRecentIds).toEqual([refused, unanswered])
+    expect(state().createInFlight).toEqual([unanswered])
+    expect(state().createFailures).toEqual([{ ids: [refused], message: 'Refused' }])
+
+    state()[reset]()
+    expect(state().createRecentIds).toEqual([])
+    expect(state().createInFlight).toEqual([])
+    expect(state().createFailures).toEqual([])
+  })
+
   it('two creates in flight: each echoed refusal is recorded with its own id, and the dialog keeps its own', async () => {
     const { handle, create, dialogSees } = await setup()
     const dialog = create()

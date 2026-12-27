@@ -3983,9 +3983,6 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       connectionQuality: null,
       logEntries: [],
       serverErrors: [],
-      createRecentIds: [],
-      createInFlight: [],
-      createFailures: [],
       sessionNotifications: [],
       serverPhase: null,
       tunnelProgress: null,
@@ -4051,11 +4048,6 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // key of the same name is a TS2783 error. The later literals win and are
       // identical, so the overlap is harmless.
       ...createEmptyInFlightMarkers(),
-      // #9740 — the create dialog's tracking (request ids, unanswered creates, the
-      // refusals about them) belongs to the connection that sent the creates.
-      createRecentIds: [],
-      createInFlight: [],
-      createFailures: [],
       // #8411 / #7588 — the object-shaped transient readings and the active-session
       // panels, the same pair `disconnect()` and `_resetSessionMemory` spread. A
       // direct `connect()` to another URL runs this action and then
@@ -4293,11 +4285,6 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // key of the same name is a TS2783 error. The later literals win and are
       // identical, so the overlap is harmless.
       ...createEmptyInFlightMarkers(),
-      // #9740 — the create dialog's tracking (request ids, unanswered creates, the
-      // refusals about them) belongs to the connection that sent the creates.
-      createRecentIds: [],
-      createInFlight: [],
-      createFailures: [],
       // #7555 — `messages` and `terminalRawBuffer` used to be spelled out here.
       // They are two of the twelve FLAT_SESSION_FIELDS, so they now come from
       // the `createEmptyFlatSessionMirror()` spread inside the marked block

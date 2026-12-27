@@ -111,6 +111,7 @@ const ROSTER_EXPECTED = [
   // #8378: seven spinners `disconnect()` cleared as hand-written literals and a
   // transport drop did not. Each is armed by a send on the live socket and
   // cleared by its reply, so a daemon restart mid-request stranded it.
+  'createRecentIds', 'createInFlight', 'createFailures',
   'memoryStackLoading', 'workspaceSymbolsLoading', 'codeSearchLoading', 'referencesLoading',
   'permissionAuditLoading', 'conversationHistoryLoading', 'searchLoading',
 ] as const
@@ -146,6 +147,7 @@ function isEmpty(v: unknown): boolean {
 /** A non-empty value of the same SHAPE as the roster member's empty value. */
 function dirtyValue(empty: unknown): unknown {
   if (empty instanceof Set) return new Set(['marker-a'])
+  if (Array.isArray(empty)) return ['marker-a']
   if (typeof empty === 'boolean') return true
   return { 'marker-a': 1 }
 }
@@ -265,6 +267,28 @@ describe('#7586 the repro: container action → user Disconnect → Connect', ()
     expect(useConnectionStore.getState().reindexingRepoPaths.has('/repo/a')).toBe(true)
     useConnectionStore.getState().disconnect()
     expect(useConnectionStore.getState().reindexingRepoPaths.size).toBe(0)
+  })
+})
+
+describe('#9786 create tracking ends with its socket', () => {
+  it('an unanswered create cannot claim an id-less daemon error after drop and reconnect', async () => {
+    const ws = await openConnected()
+    const refused = useConnectionStore.getState().createSession({ name: 'refused' })
+    ws.onmessage?.({ data: JSON.stringify({ type: 'session_error', requestId: refused, message: 'Refused' }) })
+    const unanswered = useConnectionStore.getState().createSession({ name: 'unanswered' })
+    expect(useConnectionStore.getState().createRecentIds).toEqual([refused, unanswered])
+    expect(useConnectionStore.getState().createInFlight).toEqual([unanswered])
+    expect(useConnectionStore.getState().createFailures).toEqual([{ ids: [refused], message: 'Refused' }])
+
+    ws.onclose?.({ code: 1006 })
+    const reconnected = await openConnected()
+    expect(reconnected).not.toBe(ws)
+    reconnected.onmessage?.({ data: JSON.stringify({ type: 'session_error', message: 'Unrelated daemon error' }) })
+    // The frame was handled, but it belongs to neither create on the dead socket.
+    expect(useConnectionStore.getState().serverErrors.some((e) => e.message === 'Unrelated daemon error')).toBe(true)
+    expect(useConnectionStore.getState().createFailures).toEqual([])
+    expect(useConnectionStore.getState().createInFlight).toEqual([])
+    expect(useConnectionStore.getState().createRecentIds).toEqual([])
   })
 })
 
