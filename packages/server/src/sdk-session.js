@@ -894,8 +894,12 @@ export class SdkSession extends BaseSession {
     // lifetime; the binding stays valid until destroy() drops the instance.
     this._log = null
     this._query = null
-    // #10059: messageIds of turns a stream stall ended with a synthetic result.
-    this._stallEndedTurnIds = new Set()
+    // #10059: messageIds of turns a stream stall ended with a synthetic result,
+    // for as long as that turn's query loop lives. `sendMessage` removes a turn's
+    // entry in the `finally` of its loop, so nothing but the query ending drops
+    // a marker (no size cap: evicting one would let a live query end its turn
+    // a second time).
+    this._stallEndedTurns = new Set()
     // #8321: the turn whose query() generator is still being consumed, from the
     // moment the query is created until its loop's `finally`. Busy state ends at
     // the prompt's `result`, which is BEFORE the generator does (the CLI exits
@@ -1495,7 +1499,10 @@ export class SdkSession extends BaseSession {
     // <suggestions from callback options> }.
     if (this.permissionMode !== 'auto') {
       options.canUseTool = (toolName, input, { signal, suggestions, toolUseID }) =>
-        this._handlePermission(toolName, input, signal, suggestions, toolUseID)
+        // #10059: a stall-ended turn is over; a prompt from its lingering query is refused, not raised.
+        this._stallEndedTurns.has(messageId)
+          ? Promise.resolve({ behavior: 'deny', message: 'The turn ended (stream stalled).' })
+          : this._handlePermission(toolName, input, signal, suggestions, toolUseID)
     } else {
       options.hooks = {
         PreToolUse: [{
@@ -1957,7 +1964,7 @@ export class SdkSession extends BaseSession {
         // #10059: a stream stall already ended this turn (synthetic result +
         // stream_end) and aborted the query only best-effort, so the provider's
         // own result can still arrive. The turn does not end a second time.
-        const endedByStall = this._stallEndedTurnIds.delete(messageId)
+        const endedByStall = this._stallEndedTurns.has(messageId)
 
         if (streamState.hasStreamStarted && !endedByStall) {
           const outcome = outcomeFromSdkResult(msg)
@@ -2131,10 +2138,16 @@ export class SdkSession extends BaseSession {
           }
           continue
         }
+        // #10059: a stream stall ended this turn. The query's remaining traffic
+        // (buffered stream_start, deltas, tool_start, messages, plan_ready, ...)
+        // belongs to a turn the client has seen end, and must neither reach it,
+        // mutate session state nor re-arm the timers. Only the provider's result
+        // passes, to report its spend in `finishTurn`.
+        if (this._stallEndedTurns.has(messageId) && msg?.type !== 'result') continue
         receivedAnyMessage = true // #8030: gates the spawn-failure backstop below
         // A superseded turn's traffic must not re-arm the session's
         // inactivity timers against the successor.
-        if (!supersededByNewerTurn()) resetResultTimeout() // Any SDK event = activity, reset inactivity timer
+        if (!supersededByNewerTurn() && !this._stallEndedTurns.has(messageId)) resetResultTimeout() // Any SDK event = activity, reset inactivity timer
 
         switch (msg.type) {
           case 'system': {
@@ -2758,6 +2771,8 @@ export class SdkSession extends BaseSession {
         })
       }
     } finally {
+      // #10059: the query is over, so a stall marker for this turn has nothing left to guard.
+      this._stallEndedTurns.delete(messageId)
       // #8300: whatever ended the loop — the prompt's result, a throw, a
       // destroy() break — the streaming input is released here, so the SDK
       // closes the CLI's stdin and the process can exit. Idempotent; the
@@ -4115,10 +4130,10 @@ export class SdkSession extends BaseSession {
     // #10059: remember the turn the synthetic result ended, so a provider
     // result that beats the best-effort abort above does not end it twice.
     // Keyed by messageId, which is unique per turn, so a later turn's real
-    // result is never taken for it. A hard timeout emits no result, so it does
+    // result is never taken for it. From here the turn's loop drops everything
+    // its query still sends except the provider result. A hard timeout emits no result, so it does
     // not register: its late result is the turn's only result and still ends it.
-    this._stallEndedTurnIds.add(messageId)
-    if (this._stallEndedTurnIds.size > 16) this._stallEndedTurnIds.delete(this._stallEndedTurnIds.values().next().value)
+    this._stallEndedTurns.add(messageId)
     this.emit('result', { cost: null, duration: this._streamStallTimeoutMs, usage: null, sessionId, interrupted: true, failureMessage: message, declarationTurnId: messageId })
     this.emit('error', {
       code: 'stream_stall',
