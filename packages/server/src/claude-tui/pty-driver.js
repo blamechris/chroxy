@@ -416,12 +416,15 @@ export function writeHookSettings(sinkDir, { permissionsEnabled, nativeRouteNonc
 const SINGLE_LINE_CONTROLS_RE =
   /\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\]PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b.?|[\x00-\x08\x0b-\x1f\x7f]/g
 
-/** The body of a multi-line prompt as delivered inside the bracketed paste. */
+/**
+ * The body of a multi-line prompt as delivered inside the bracketed paste.
+ * Paste-end markers are removed until none is left: one pass can join the
+ * text around a removed marker into a new one (`\x1b[20` + marker + `1~`).
+ */
 export function bracketedPasteBody(text) {
-  return text
-    .replace(/\r\n/g, '\n')
-    .replace(/\x1b\[201~/g, '')
-    .replace(/\n+$/, '')
+  let body = text.replace(/\r\n/g, '\n')
+  while (body.includes('\x1b[201~')) body = body.replace(/\x1b\[201~/g, '')
+  return body.replace(/\n+$/, '')
 }
 
 /** A single-line prompt with control bytes and escape sequences removed (#4805). */

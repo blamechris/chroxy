@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
+import { bracketedPasteBody } from '../src/claude-tui/pty-driver.js'
 import { inputHandlers } from '../src/handlers/input-handlers.js'
 import { createSpy, nsCtx } from './test-helpers.js'
 
@@ -186,5 +187,34 @@ describe('claude-tui: a typed /model is never written to the TUI (#9958)', () =>
     await session.sendMessage('/model claude-sonnet-5-5')
     assert.ok(writes.some((w) => String(w).includes('/model claude-sonnet-5-5')), 'written to the PTY')
     assert.equal(errors.some((e) => e.code === 'model_command_refused'), false)
+  })
+  // A paste-end marker split around another one: removing the inner marker in
+  // one pass joins `\x1b[20` and `1~` into a new marker, which would end the
+  // paste early and leave `/model <id>` as typed input followed by submit.
+  const NESTED_MARKER_MODEL = '\x1b[20\x1b[201~1~/model claude-opus-5-6\n\x1b[201~'
+
+  it('a nested paste-end marker cannot survive into the paste body', () => {
+    assert.equal(bracketedPasteBody(NESTED_MARKER_MODEL), '/model claude-opus-5-6')
+    assert.equal(bracketedPasteBody('a\x1b[2\x1b[20\x1b[201~1~0\x1b[201~1~b\n').includes('\x1b[201~'), false)
+  })
+
+  it('a /model hidden behind a nested paste-end marker is refused before any write (real writer)', async () => {
+    realWriter()
+    const errors = []
+    session.on('error', (e) => errors.push(e))
+    const r = await session.sendMessage(NESTED_MARKER_MODEL)
+    assert.equal(r?.ok, false)
+    assert.equal(written(), '', 'no byte reached the PTY')
+    assert.equal(errors[0]?.code, 'model_command_refused')
+  })
+
+  it('the same through the input handler (real writer)', async () => {
+    realWriter()
+    const { ctx, sent } = makeCtx()
+    await inputHandlers.input({}, client, { data: NESTED_MARKER_MODEL, sessionId: 's1', clientMessageId: 'cm-9958-n' }, ctx).catch(() => {})
+    for (let i = 0; i < 50 && !sent.some((m) => m.type === 'input_ack' && m.status === 'rejected'); i++) await new Promise((r) => setTimeout(r, 10))
+    assert.equal(written(), '', 'no byte reached the PTY')
+    const rejected = sent.find((m) => m.type === 'input_ack' && m.status === 'rejected')
+    assert.equal(rejected?.reason, 'model_command_refused', JSON.stringify(sent.map((m) => [m.type, m.status])))
   })
 })
