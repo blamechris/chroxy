@@ -2746,6 +2746,9 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     try { ws.close(1013, 'Replay resync') } catch (_) { /* already closing */ }
     return true
   }
+  // #9986: replies that ended while their snapshot waited with no live frame dropped. The catch-up
+  // below is what carries their recorded text; it reads a ring that can turn over meanwhile.
+  const endedWhileWaiting = new Set()
   const finishReplay = (incompleteInfo = null) => {
     for (const messageId of [...openHolds]) settleHold(messageId, 'uncovered', 0, 'the replay ended before it was written')
     // #9015: the permission re-send is the ONLY delivery of the active
@@ -2857,7 +2860,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
       // snapshot slice already had it; catch-up reads the mutable history ring and a busy ring
       // can evict it first. So nothing here owes the client that text: if a live frame was
       // dropped for it, the client resyncs (rare: it takes a parked replay and a stream end).
-      settleHold(messageId, 'uncovered', 0, 'the reply ended while its snapshot was waiting')
+      if (!settleHold(messageId, 'uncovered', 0, 'the reply ended while its snapshot was waiting')) endedWhileWaiting.add(messageId)
       return
     }
     let bytes = 0
@@ -2916,6 +2919,15 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
       for (const entry of more) {
         if (entry._seq > coveredSeq) coveredSeq = entry._seq
         if (typeof endSeq !== 'number' || entry._seq > endSeq) endSeq = entry._seq
+      }
+      // #9986: a reply that ended while its snapshot waited is carried by its recorded entry, here. When
+      // the ring has already evicted it (a 1000-entry turnover during a parked replay) nothing carries
+      // that text and no frame was dropped to say so: resync rather than end the replay without it.
+      for (const messageId of endedWhileWaiting) {
+        if (more.some((e) => e.messageId === messageId && e.messageType === 'response')) continue
+        log.warn(`replay of session ${sessionId}: reply ${messageId} ended while its snapshot was waiting and its recorded entry left the history ring; closing so the client reconnects and replays`)
+        try { ws.close(1013, 'Replay resync') } catch (_) { /* already closing */ }
+        break
       }
       return more
     },

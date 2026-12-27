@@ -211,8 +211,10 @@ export class WsClientManager extends EventEmitter {
     if (!sessionId) return
     if (client.activeSessionId === sessionId) return
     if (client.subscribedSessionIds && client.subscribedSessionIds.has(sessionId)) return
-    // #9892: no longer viewing the session: a replay's record of its live stream is void.
-    clearSessionRecords(client, sessionId)
+    // #9892: no longer viewing the session: a replay's record of its live stream is void. A hold
+    // stays: the replay that took it is still queued, may find the client back on the session, and
+    // settles it itself (a count another replay shares must not lose its owner's decrement).
+    clearSessionRecords(client, sessionId, { keepHolds: true })
     const set = this._sessionIndex.get(sessionId)
     if (!set) return
     set.delete(client)
