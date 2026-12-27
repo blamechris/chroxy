@@ -495,9 +495,28 @@ describe('follow-ups from the #9983 review (#9986)', () => {
       h.window()
       h.emit(2); h.window()
       const text = shown(h, 'A')
-      assert.equal(text.split(chunk(1)).length - 1 <= 1, true, 'chunk 1 at most once')
-      assert.equal(text.includes(chunk(2)), true)
-      assert.equal(text.split(chunk(2)).length - 1, 1, 'chunk 2 exactly once')
+      // Exactly: the not-replayed placeholder (it carries no reply text), then the one live chunk after it.
+      // Chunk 1 was in the first snapshot and trimmed from the live frame, so it appears nowhere twice.
+      assert.match(text, /^\[Not replayed: this entry is about \d+ KB[^\]]*\]CHUNK-02\n$/)
+    } finally { h.destroy() }
+  })
+
+  it('a reply that ends normally while its snapshot waits is delivered once by catch-up, with no resync', async () => {
+    const h = harness()
+    try {
+      h.add('A')
+      h.emit(1)
+      h.window() // on the wire before the replay: nothing is buffered, so nothing is dropped
+      h.sockets.A.bufferedAmount = 300_000
+      await h.replay('A', { forceFull: true })
+      h.session.emit('stream_end', { messageId: 'm1' }) // the recorded reply is in the ring
+      h.sockets.A.bufferedAmount = 0
+      await sleep(150)
+      assert.deepEqual(h.closes.A, [], 'no spurious resync')
+      const copies = h.wires.A.filter((f) => f.type === 'message' && f.messageType === 'response' && f.content.includes(chunk(1)))
+      assert.equal(copies.length, 1, 'the reply is delivered exactly once')
+      const afterStart = h.wires.A.slice(h.wires.A.map((f) => f.type).lastIndexOf('history_replay_start'))
+      assert.equal(afterStart.some((f) => f.type === 'stream_delta' && f.delta.includes(chunk(1))), false)
     } finally { h.destroy() }
   })
 
