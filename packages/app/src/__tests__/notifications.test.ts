@@ -50,6 +50,13 @@ const mockSocket = {
 
 const mockMarkPromptAnsweredByRequestId = jest.fn();
 const mockSwitchSession = jest.fn();
+// #9940: the handler answers over WS through the store's encrypting
+// sendPermissionResponse action (which owns wsSend + marking the prompt
+// answered). Stand-in: 'sent' while the mock socket is open, else refused. The
+// real action's encryption behaviour is covered in notifications-encrypted-send.
+const mockSendPermissionResponse = jest.fn(
+  (): 'sent' | false => (mockSocket.readyState === 1 ? 'sent' : false),
+);
 
 jest.mock('../store/connection', () => ({
   useConnectionStore: {
@@ -59,6 +66,7 @@ jest.mock('../store/connection', () => ({
       socket: mockSocket,
       markPromptAnsweredByRequestId: mockMarkPromptAnsweredByRequestId,
       switchSession: mockSwitchSession,
+      sendPermissionResponse: mockSendPermissionResponse,
     })),
   },
   loadConnection: jest.fn(() =>
@@ -93,6 +101,7 @@ beforeEach(() => {
     socket: mockSocket,
     markPromptAnsweredByRequestId: mockMarkPromptAnsweredByRequestId,
     switchSession: mockSwitchSession,
+    sendPermissionResponse: mockSendPermissionResponse,
   });
 });
 
@@ -122,14 +131,12 @@ describe('setupNotificationResponseListener', () => {
       },
     });
 
-    expect(mockSocket.send).toHaveBeenCalledWith(
-      JSON.stringify({
-        type: 'permission_response',
-        requestId: 'perm-123',
-        decision: 'allow',
-      }),
-    );
-    expect(mockMarkPromptAnsweredByRequestId).toHaveBeenCalledWith('perm-123', 'allow');
+    // #9940: through the store action (encrypting wsSend), never a raw socket.send.
+    expect(mockSendPermissionResponse).toHaveBeenCalledWith('perm-123', 'allow');
+    expect(mockSocket.send).not.toHaveBeenCalled();
+    // The store action marks the prompt answered itself on a WS send.
+    expect(mockMarkPromptAnsweredByRequestId).not.toHaveBeenCalled();
+    expect(mockAlert).not.toHaveBeenCalled();
   });
 
   it('maps deny action to deny decision via WebSocket', async () => {
@@ -147,14 +154,12 @@ describe('setupNotificationResponseListener', () => {
       },
     });
 
-    expect(mockSocket.send).toHaveBeenCalledWith(
-      JSON.stringify({
-        type: 'permission_response',
-        requestId: 'perm-456',
-        decision: 'deny',
-      }),
-    );
-    expect(mockMarkPromptAnsweredByRequestId).toHaveBeenCalledWith('perm-456', 'deny');
+    // #9940: through the store action (encrypting wsSend), never a raw socket.send.
+    expect(mockSendPermissionResponse).toHaveBeenCalledWith('perm-456', 'deny');
+    expect(mockSocket.send).not.toHaveBeenCalled();
+    // The store action marks the prompt answered itself on a WS send.
+    expect(mockMarkPromptAnsweredByRequestId).not.toHaveBeenCalled();
+    expect(mockAlert).not.toHaveBeenCalled();
   });
 
   it('ignores default action (body tap)', async () => {
@@ -173,6 +178,7 @@ describe('setupNotificationResponseListener', () => {
     });
 
     expect(mockSocket.send).not.toHaveBeenCalled();
+    expect(mockSendPermissionResponse).not.toHaveBeenCalled();
     expect(mockMarkPromptAnsweredByRequestId).not.toHaveBeenCalled();
   });
 
@@ -196,6 +202,7 @@ describe('setupNotificationResponseListener', () => {
 
       expect(mockSwitchSession).toHaveBeenCalledWith('sess-abc');
       expect(mockSocket.send).not.toHaveBeenCalled();
+      expect(mockSendPermissionResponse).not.toHaveBeenCalled();
       expect(mockMarkPromptAnsweredByRequestId).not.toHaveBeenCalled();
     });
 
@@ -217,6 +224,7 @@ describe('setupNotificationResponseListener', () => {
 
       expect(mockSwitchSession).toHaveBeenCalledWith('sess-waiting');
       expect(mockSocket.send).not.toHaveBeenCalled();
+      expect(mockSendPermissionResponse).not.toHaveBeenCalled();
     });
 
     it('approve action switches session AND sends the WS decision', async () => {
@@ -236,9 +244,7 @@ describe('setupNotificationResponseListener', () => {
       });
 
       expect(mockSwitchSession).toHaveBeenCalledWith('sess-def');
-      expect(mockSocket.send).toHaveBeenCalledWith(
-        JSON.stringify({ type: 'permission_response', requestId: 'perm-route-2', decision: 'allow' }),
-      );
+      expect(mockSendPermissionResponse).toHaveBeenCalledWith('perm-route-2', 'allow');
     });
 
     it('does not switch session when the payload has no sessionId', async () => {
@@ -279,7 +285,7 @@ describe('setupNotificationResponseListener', () => {
       await handler(response);
 
       expect(mockSwitchSession).toHaveBeenCalledTimes(1);
-      expect(mockSocket.send).toHaveBeenCalledTimes(1);
+      expect(mockSendPermissionResponse).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -299,6 +305,7 @@ describe('setupNotificationResponseListener', () => {
     });
 
     expect(mockSocket.send).not.toHaveBeenCalled();
+    expect(mockSendPermissionResponse).not.toHaveBeenCalled();
     expect(mockMarkPromptAnsweredByRequestId).not.toHaveBeenCalled();
   });
 
@@ -318,6 +325,7 @@ describe('setupNotificationResponseListener', () => {
     });
 
     expect(mockSocket.send).not.toHaveBeenCalled();
+    expect(mockSendPermissionResponse).not.toHaveBeenCalled();
     expect(mockMarkPromptAnsweredByRequestId).not.toHaveBeenCalled();
   });
 
@@ -368,6 +376,7 @@ describe('setupNotificationResponseListener', () => {
       apiToken: 'test-token',
       socket: null,
       markPromptAnsweredByRequestId: mockMarkPromptAnsweredByRequestId,
+      sendPermissionResponse: jest.fn(() => false),
     });
 
     const mockFetch = jest.fn(() =>
@@ -394,6 +403,28 @@ describe('setupNotificationResponseListener', () => {
       requestId: 'perm-http-2',
       decision: 'deny',
     });
+  });
+
+  it('falls back to HTTP when the store action refuses on an open socket (#9940)', async () => {
+    // Socket OPEN, but the store refuses (encryption not ready): the handler must
+    // not treat "socket open" as delivered — it tries HTTP instead.
+    mockSendPermissionResponse.mockReturnValueOnce(false);
+    const mockFetch = jest.fn(() => Promise.resolve({ ok: true, status: 200 })) as jest.Mock;
+    global.fetch = mockFetch;
+
+    setupNotificationResponseListener();
+    const handler = mockAddListener.mock.calls[0][0];
+    await handler({
+      actionIdentifier: 'approve',
+      notification: {
+        request: { content: { data: { category: 'permission', requestId: 'perm-not-ready' } } },
+      },
+    });
+
+    expect(mockSendPermissionResponse).toHaveBeenCalledWith('perm-not-ready', 'allow');
+    expect(mockSocket.send).not.toHaveBeenCalled();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockMarkPromptAnsweredByRequestId).toHaveBeenCalledWith('perm-not-ready', 'allow');
   });
 
   it('retries HTTP on transient failure then succeeds', async () => {
@@ -709,6 +740,7 @@ describe('handleColdStartNotificationResponse', () => {
 
     expect(mockSwitchSession).toHaveBeenCalledWith('sess-cold-start');
     expect(mockSocket.send).not.toHaveBeenCalled();
+    expect(mockSendPermissionResponse).not.toHaveBeenCalled();
   });
 
   it('clears the last notification response after handling it (no stale re-fire on a later launch)', async () => {
@@ -780,7 +812,7 @@ describe('handleColdStartNotificationResponse', () => {
     await handler(response);
 
     expect(mockSwitchSession).toHaveBeenCalledTimes(1);
-    expect(mockSocket.send).toHaveBeenCalledTimes(1);
+    expect(mockSendPermissionResponse).toHaveBeenCalledTimes(1);
   });
 
   it('degrades gracefully when getLastNotificationResponse throws (unavailable on this platform)', async () => {
