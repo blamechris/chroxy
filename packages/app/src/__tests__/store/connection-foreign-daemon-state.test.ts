@@ -19,7 +19,7 @@ import { useConnectionStore, createEmptySessionState, __resetDeviceIdCacheForTes
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 import { applyRotatedTunnelUrl, saveConnection, setPendingPairingId, setPendingPairingIdentityKey, resetReconnectAttempt, getEncryptionState, lastConnectedUrl } from '../../store/message-handler';
-import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId, getPersistNamespace, loadRejectedCredential, _resetForTesting as _resetPersistenceForTesting } from '../../store/persistence';
+import { persistSessionMessages, persistSessionList, persistTerminalBuffer, cancelPendingPersists, persistActiveSession, persistLastConversationId, loadLastConversationId, getPersistNamespace, loadRejectedCredential, runLifecycleStep, _resetForTesting as _resetPersistenceForTesting } from '../../store/persistence';
 import { decryptForStorage } from '../../store/persist-crypto';
 import { _resetCacheNamespaceForTesting, namespaceOfSavedRecord, forgetCacheNamespace } from '../../store/cache-namespace';
 import { markRejectedCredential, _resetRejectedCredentialForTests, tokenFingerprint } from '../../store/rejected-credential';
@@ -2013,7 +2013,7 @@ describe('foreign daemon state (#9938)', () => {
      * first load queues startup recovery behind it; A is re-paired with the same
      * credential meanwhile; then the deletion fails.
      */
-    async function rePairWhileRecoveryQueuedBehindForget(saveDies: boolean): Promise<void> {
+    async function rePairWhileRecoveryQueuedBehindForget(saveDies: boolean, whileQueued: () => Promise<void> = async () => {}): Promise<void> {
       await sessionWithA(A);
       let failWipe: () => void = () => {};
       const wipeOutcome = new Promise<void>((_, reject) => { failWipe = () => reject(new Error('keychain busy')); });
@@ -2036,6 +2036,7 @@ describe('foreign daemon state (#9938)', () => {
         const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A, same credential
         authSigned(socket, ID_A);
         await settle();
+        await whileQueued();
       } finally {
         failWipe(); // the Forget's deletion fails
         restoreDelete();
@@ -2130,9 +2131,153 @@ describe('foreign daemon state (#9938)', () => {
       expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
       expect(useConnectionLifecycleStore.getState().apiToken).toBe('tok-A');
       expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
-      expect(holdsMessagesOf('A')).toBe(false);
+      // Entered before the marker step was queued, its entry step already ran: the
+      // namespace is the re-pairing's own now (nothing left journaled to delete it later).
+      expect(await journal()).toBeNull();
       await crashRestart();
       expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+    });
+
+
+    /** Whether `label`'s session, as saved for a re-pairing, is on disk with its last conversation and touch stamp. */
+    async function rePairingCacheOnDisk(label: string, conversationId: string): Promise<void> {
+      const nsA = namespaceForIdentity(ID_A.identityKey);
+      expect(await diskHoldsText(`${label} terminal`)).toBe(true);
+      expect(holdsMessagesOf(label)).toBe(true);
+      expect(backing[`chroxy_persist_ns_${nsA}_active_session_id`]).toBe(`s-${label}`);
+      expect(backing[`chroxy_persist_ns_${nsA}_last_conversation_id`]).toBe(conversationId);
+      expect(backing[`chroxy_persist_ns_${nsA}_touched`]).toBeDefined();
+    }
+
+    it('what a re-pairing writes while startup recovery waits behind a failing Forget survives recovery and a restart', async () => {
+      await rePairWhileRecoveryQueuedBehindForget(false, async () => {
+        await receiveCache('A2'); // the re-paired daemon streams; its writes wait for the queue
+        void persistLastConversationId('conv-a2'); // waits for the queue too
+        await settle();
+      });
+
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+      await rePairingCacheOnDisk('A2', 'conv-a2');
+      expect(holdsMessagesOf('A')).toBe(false); // the forgotten cache went
+
+      await crashRestart();
+
+      await rePairingCacheOnDisk('A2', 'conv-a2');
+      expect(useConnectionStore.getState().terminalBuffer).toBe('A2 terminal');
+      expect(await loadLastConversationId(namespaceForIdentity(ID_A.identityKey))).toBe('conv-a2');
+    });
+
+    it('a re-pairing before the first load that could not lift an inherited marker keeps its credential and its new cache', async () => {
+      await markerOnlyForgetThenRestart();
+      const removeItem = AsyncStorage.removeItem as unknown as jest.Mock;
+      const realRemove = removeItem.getMockImplementation()!;
+      let refused = 0;
+      removeItem.mockImplementation((key: string) => {
+        if (key === 'chroxy_persist_rejected_credential') {
+          refused++;
+          return Promise.reject(new Error('storage busy'));
+        }
+        return realRemove(key);
+      });
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A before any load, same credential
+        authSigned(socket, ID_A);
+        await settle();
+        await receiveCache('A2');
+        await persistLastConversationId('conv-a2');
+        await settle();
+        expect(refused).toBeGreaterThan(0); // the marker is still on disk
+      } finally {
+        removeItem.mockImplementation(realRemove);
+        warn.mockRestore();
+      }
+      await rePairingCacheOnDisk('A2', 'conv-a2');
+
+      await useConnectionStore.getState().loadSavedConnection(); // the first load settles the marker
+      await settle();
+
+      const lifecycle = useConnectionLifecycleStore.getState();
+      expect(lifecycle.rejectedCredentialToken).toBeNull();
+      expect(lifecycle.apiToken).toBe('tok-A');
+      expect(lifecycle.savedConnection?.token).toBe('tok-A');
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      await rePairingCacheOnDisk('A2', 'conv-a2');
+      expect(await loadRejectedCredential()).toBeNull();
+
+      await crashRestart();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      await rePairingCacheOnDisk('A2', 'conv-a2');
+      expect(useConnectionStore.getState().terminalBuffer).toBe('A2 terminal');
+    });
+
+    it('once recovery deletes a namespace a pairing could not use, the pairing\'s writes land again', async () => {
+      await sessionWithA(A);
+      await forgetWhoseWipeFailedThenRestart(); // inherited: the journal entry is armed
+      const realGet = SecureStore.getItemAsync;
+      let refusals = 1;
+      const spy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation((k: string) => (k === JOURNAL_KEY && refusals-- > 0
+        ? Promise.reject(new Error('keychain locked')) : realGet(k)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // its entry step cannot read the journal: writes are off
+        authSigned(socket, ID_A);
+        await settle();
+      } finally {
+        spy.mockRestore();
+        warn.mockRestore();
+      }
+
+      await useConnectionStore.getState().loadSavedConnection(); // recovery deletes the namespace
+      await settle();
+      expect(holdsMessagesOf('A')).toBe(false);
+      await receiveCache('A2');
+
+      expect(await diskHoldsText('A2 terminal')).toBe(true);
+      expect(holdsMessagesOf('A2')).toBe(true);
+    });
+
+
+    it('a re-pairing while the marker recovery waits behind another lifecycle step leaves the deletion to its own entry step', async () => {
+      await markerOnlyForgetThenRestart();
+      const releaseRecovery = gateFirstSecureRead(JOURNAL_KEY); // startup recovery runs slowly
+      let releaseAhead: () => void = () => {};
+      const ahead = new Promise<void>((r) => { releaseAhead = r; });
+      const removeItem = AsyncStorage.removeItem as unknown as jest.Mock;
+      const realRemove = removeItem.getMockImplementation()!;
+      let liftsFail = true; // the re-pairing's lifts cannot remove the marker
+      removeItem.mockImplementation((key: string) => (key === 'chroxy_persist_rejected_credential' && liftsFail
+        ? Promise.reject(new Error('storage busy')) : realRemove(key)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        void runLifecycleStep(() => ahead); // another step (a save, a retention pass) queued meanwhile
+        releaseRecovery();
+        await settle(); // the marker step is queued behind it
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A, same credential
+        authSigned(socket, ID_A);
+        await settle();
+        await receiveCache('A2'); // its writes wait for the queue
+        liftsFail = false;
+        releaseAhead();
+        await settle();
+      } finally {
+        releaseRecovery();
+        releaseAhead();
+        removeItem.mockImplementation(realRemove);
+        warn.mockRestore();
+      }
+      await loading;
+      await settle();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(holdsMessagesOf('A')).toBe(false); // its entry step deleted the forgotten cache first
+      expect(holdsMessagesOf('A2')).toBe(true); // then its writes landed
+      expect(await diskHoldsText('A2 terminal')).toBe(true);
+      expect(await journal()).toBeNull();
     });
   });
 });

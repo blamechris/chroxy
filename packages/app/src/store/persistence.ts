@@ -129,6 +129,16 @@ export function disableNamespaceUntilDeleted(ns: string): void {
   _gatedNamespaces.add(ns);
 }
 
+/** Whether `ns` is disabled by an unfinished deletion (its writes were dropped meanwhile). */
+export function isNamespaceDisabled(ns: string): boolean {
+  return _gatedNamespaces.has(ns);
+}
+
+/** The pending deletion of `ns` has landed: its reads and writes work again. */
+export function enableNamespaceAfterDeletion(ns: string): void {
+  _gatedNamespaces.delete(ns);
+}
+
 /**
  * #9938 — whether namespace `ns` may be read now: after the storage upgrade and
  * every lifecycle step queued so far (an entry's pending deletion included), and

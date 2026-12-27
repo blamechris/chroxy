@@ -245,8 +245,10 @@ import {
   prepareCacheStorage,
   clearPersistedState,
   disableNamespaceUntilDeleted,
+  isNamespaceDisabled,
+  enableNamespaceAfterDeletion,
 } from './persistence';
-import { cacheMayStayFor, vouchedCacheNamespace, namespaceOfSavedRecord, withCacheNamespace, noteCacheHidden, noteCacheLoaded, holdCacheWrites, forgetCacheNamespaceNow, beginForget, runStartupRecoveryOnce, shownCacheNamespace, namespaceEntryCount, totalEntryCount, namespaceEntriesSnapshot, noteForgetJournaled, forgetClaimBaseline, type ForgetClaimBaseline } from './cache-namespace';
+import { cacheMayStayFor, vouchedCacheNamespace, namespaceOfSavedRecord, withCacheNamespace, noteCacheHidden, noteCacheLoaded, holdCacheWrites, forgetCacheNamespaceNow, beginForget, runStartupRecoveryOnce, shownCacheNamespace, namespaceEntryCount, totalEntryCount, namespaceEntriesSnapshot, noteForgetJournaled, forgetClaimBaseline, forgetMarkerClaimBaseline, type ForgetClaimBaseline } from './cache-namespace';
 import { readForgetJournalNow, recordForgetNow, disarmForgetNow, clearForgetNow, adoptLegacyForgetJournalNow } from './forget-journal';
 
 // #9938 — bumped when a connection starts or the cached state is hidden; an
@@ -272,15 +274,11 @@ function clearLiveRecordIfStill(token: string, generation: number): void {
  *     the whole Forget is finished, credential first. Ownership is re-checked
  *     right before the wipe: a pairing that entered the namespace or set the live
  *     record in this process since keeps it (the entry stays armed for now);
- *   - then the namespace is deleted, unless a pairing in this process entered it
- *     (its own entry step, queued after this one, finishes the deletion);
- *   - the entry goes once the namespace is gone and nothing is left to wipe.
+ *   - then the namespace is deleted or handed over (see `finishJournaledForget`);
+ *   - the entry goes once the namespace is settled and nothing is left to wipe.
  * #9600 is kept: no rejected-credential marker is written here.
  */
-async function recoverInterruptedForgets(storageReady: Promise<void>): Promise<void> {
-  // Taken before the first await: an entry made from here on has its own entry
-  // step queued after this one.
-  const entriesAtStep = namespaceEntriesSnapshot();
+async function recoverInterruptedForgets(storageReady: Promise<void>, entriesAtQueue: ReadonlyMap<string, number>): Promise<void> {
   await adoptLegacyForgetJournalNow();
   let entries: Awaited<ReturnType<typeof readForgetJournalNow>>;
   try {
@@ -296,7 +294,7 @@ async function recoverInterruptedForgets(storageReady: Promise<void>): Promise<v
     }
     // Claims are judged against the Forget itself (when it was made in this process;
     // this process's start for one inherited), never against when this step began.
-    await finishJournaledForget(entry, forgotten, storageReady, forgetClaimBaseline(entry.ns), entriesAtStep.get(entry.ns) ?? 0);
+    await finishJournaledForget(entry, forgotten, storageReady, forgetClaimBaseline(entry.ns), entriesAtQueue.get(entry.ns) ?? 0);
   }
 }
 
@@ -312,11 +310,14 @@ async function recoverInterruptedForgets(storageReady: Promise<void>): Promise<v
  *     the namespace) owns it, whether that claim came before the wipe or during
  *     it; a claim by the live record alone (another server's pairing, whose save
  *     may still fail) keeps the entry armed for the next start;
- *   - the namespace is deleted, unless it was entered after this step began
- *     (more often than `entriesAtStep`): that entry's own step, queued after this
- *     one, finishes the deletion. An entry made before this step began had its
- *     step already, so the deletion is done here (writes go on: only what is on
- *     disk now and what is pending is removed);
+ *   - the namespace is left to an entry made after this step was queued (more
+ *     often than `entriesAtQueue`): that entry's own step, queued behind this one,
+ *     finishes the deletion before any of its writes lands;
+ *   - an entry made before this step was queued already had its entry step. If it
+ *     is this daemon's re-pairing (a claim) and its writes landed (the namespace
+ *     was not disabled), the namespace is its own now, old and new data together:
+ *     kept, and the entry goes. Otherwise the namespace is deleted here, and once
+ *     deleted it works again for whoever entered it;
  *   - the entry goes once the namespace is gone and the credential is done.
  * Returns whether the credential part is done.
  */
@@ -325,7 +326,7 @@ async function finishJournaledForget(
   forgotten: SavedConnection | null,
   storageReady: Promise<void>,
   baseline: ForgetClaimBaseline,
-  entriesAtStep: number,
+  entriesAtQueue: number,
 ): Promise<boolean> {
   const entered = (): boolean => namespaceEntryCount(entry.ns) > baseline.entries;
   const claimed = (): boolean => entered() || savedRecordGeneration() !== baseline.generation;
@@ -355,8 +356,15 @@ async function finishJournaledForget(
   }
   await storageReady;
   // Decided and voided synchronously, right before the removal. Entered since this
-  // step began: the entry stays journaled for that entry's step to finish.
-  if (namespaceEntryCount(entry.ns) > entriesAtStep) return credentialDone;
+  // step was queued: the entry stays journaled for that entry's step to finish.
+  if (namespaceEntryCount(entry.ns) > entriesAtQueue) return credentialDone;
+  if (entered() && !isNamespaceDisabled(entry.ns)) {
+    // This daemon's re-pairing, whose entry step already ran, has been writing
+    // here: the namespace is its own. Nothing is deleted; the entry goes once the
+    // credential is done.
+    if (credentialDone) await clearForgetNow(entry.ns).catch(() => {});
+    return credentialDone;
+  }
   voidCacheWritesTo(entry.ns);
   if (!(await removeNamespaceKeysNow(entry.ns))) {
     // Kept in the journal (the next entry or start retries); nothing reads or
@@ -364,6 +372,8 @@ async function finishJournaledForget(
     disableNamespaceUntilDeleted(entry.ns);
     return credentialDone;
   }
+  // Deleted: whoever entered it may write again.
+  enableNamespaceAfterDeletion(entry.ns);
   if (!credentialDone) return false;
   try {
     await clearForgetNow(entry.ns);
@@ -374,31 +384,12 @@ async function finishJournaledForget(
 }
 
 /**
- * #9938 — the namespace entry counts and saved-record generation when a load
- * began (synchronously, before it queued anything). The marker-only recovery
- * judges claims from here: a pairing made while the load waited in the queue
- * claims the record. One made before the load began does not, and needs not: the
- * same credential's pairing lifted the marker first (the marker is read in order
- * after that removal), and another credential's save was queued ahead of this
- * load's steps, so it landed first (the marker is then stale) or failed (the
- * forgotten credential is still the record, and goes).
- */
-interface LoadClaimBaseline {
-  entries: ReadonlyMap<string, number>;
-  generation: number;
-}
-
-/**
  * #9600 — settle the rejected-credential marker at a load, as one lifecycle step
  * reading the saved record inside it: a marker for another credential is stale; a
  * 'blocked' one blocks the record; a 'forget' one finishes the interrupted Forget,
  * cache namespace included (#9938; not one a pairing in this process entered).
  */
-async function settleRejectedCredentialMarker(storageReady: Promise<void>, atLoad: LoadClaimBaseline): Promise<void> {
-  // Taken before the first await: an entry made from here on has its own entry
-  // step queued after this one.
-  const entriesAtStep = namespaceEntriesSnapshot();
-  const generationAtStart = atLoad.generation;
+async function settleRejectedCredentialMarker(storageReady: Promise<void>, entriesAtQueue: ReadonlyMap<string, number>): Promise<void> {
   const marker = await loadRejectedCredential();
   if (!marker) return;
   const rejected = (await loadConnectionRecord())?.record ?? null;
@@ -411,19 +402,22 @@ async function settleRejectedCredentialMarker(storageReady: Promise<void>, atLoa
     void markRejectedCredential(rejected.token, 'blocked');
     return;
   }
+  // #9938 — claims are judged against the marker itself: as of its write in this
+  // process (a remount's own earlier entry of the still-rejected connection is no
+  // claim); this process's start for one a previous process wrote.
+  const ns = namespaceOfSavedRecord(rejected);
+  const fp = tokenFingerprint(rejected.token);
+  const baseline = forgetMarkerClaimBaseline(fp, ns ?? '');
+  const generationAtStart = baseline.generation;
   try {
-    const ns = namespaceOfSavedRecord(rejected);
-    const fp = tokenFingerprint(rejected.token);
     let credentialDone: boolean;
     if (ns) {
       // #9938 — journaled first (as Forget does), then finished exactly as startup
       // recovery finishes an armed entry: the marker can then be dropped without
       // losing the retry. If it cannot be journaled, the catch keeps the marker.
       await recordForgetNow(ns, fp);
-      // Claims are judged from when this load began (see `LoadClaimBaseline`).
-      const baseline = { entries: atLoad.entries.get(ns) ?? 0, generation: atLoad.generation };
       noteForgetJournaled(ns, baseline);
-      credentialDone = await finishJournaledForget({ ns, fp }, rejected, storageReady, baseline, entriesAtStep.get(ns) ?? 0);
+      credentialDone = await finishJournaledForget({ ns, fp }, rejected, storageReady, baseline, entriesAtQueue.get(ns) ?? 0);
     } else {
       // No namespace to journal: the wipe alone, while nothing set the live record.
       credentialDone = await wipeSavedCredentialsNow({
@@ -1350,17 +1344,21 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // to what it was), what this load read is stale. Kept with the lifecycle queue:
     // the live in-memory record is set outside it (synchronously, at verification).
     const startGeneration = savedRecordGeneration();
-    // #9938 — claims on a rejected credential's interrupted Forget count from here.
-    const atLoad: LoadClaimBaseline = { entries: namespaceEntriesSnapshot(), generation: startGeneration };
     // #9938 — the cold start's recovery of interrupted Forgets, once per process;
-    // every load (a remount too) waits for it before it reads anything.
-    await runStartupRecoveryOnce(() => runLifecycleStep(() => recoverInterruptedForgets(storageReady)));
+    // every load (a remount too) waits for it before it reads anything. Each of
+    // these steps takes the namespace entry counts when it is queued: an entry
+    // made after that has its own entry step queued behind it.
+    await runStartupRecoveryOnce(() => {
+      const entriesAtQueue = namespaceEntriesSnapshot();
+      return runLifecycleStep(() => recoverInterruptedForgets(storageReady, entriesAtQueue));
+    });
     // #9600 — a credential the server rejected before the restart stays blocked.
     // #9938 — the saved record is read and installed in the same lifecycle step, so
     // no Forget or save runs between the read and the install (a Forget queued
     // meanwhile runs after it, and clears what was installed).
+    const markerEntriesAtQueue = namespaceEntriesSnapshot();
     const { saved, superseded, installGeneration, entriesAtInstall } = await runLifecycleStep(async () => {
-      await settleRejectedCredentialMarker(storageReady, atLoad);
+      await settleRejectedCredentialMarker(storageReady, markerEntriesAtQueue);
       const read = await loadConnectionRecord();
       let record = read?.record ?? null;
       // #9938 — a connection, pairing or Forget set the live record while this load

@@ -66,6 +66,30 @@ export function forgetClaimBaseline(ns: string): ForgetClaimBaseline {
   return journaledForgets.get(ns) ?? { entries: 0, generation: processStartGeneration };
 }
 
+/** Baselines of the 'forget' rejected-credential markers written in this process, by fingerprint. */
+const forgetMarkers = new Map<string, { entries: ReadonlyMap<string, number>; generation: number }>();
+
+/**
+ * #9938 — a 'forget' rejected-credential marker for credential `fp` was written in
+ * this process (its latest write counts): every namespace's entry count and the
+ * saved-record generation now, which the marker-only recovery judges claims against.
+ */
+export function noteForgetMarkerWritten(fp: string): void {
+  forgetMarkers.set(fp, { entries: new Map(entryCounts), generation: savedRecordGenerationNow() });
+}
+
+/**
+ * The baseline of the 'forget' marker for `fp`, for namespace `ns`: as of its
+ * write in this process; for one a previous process wrote, this process's start
+ * (no entries, the starting generation): everything this process did came after it.
+ */
+export function forgetMarkerClaimBaseline(fp: string, ns: string): ForgetClaimBaseline {
+  const written = forgetMarkers.get(fp);
+  return written
+    ? { entries: written.entries.get(ns) ?? 0, generation: written.generation }
+    : { entries: 0, generation: processStartGeneration };
+}
+
 /** Each namespace's entry count now (a baseline: entries made after it are new). */
 export function namespaceEntriesSnapshot(): ReadonlyMap<string, number> {
   return new Map(entryCounts);
@@ -259,6 +283,7 @@ export function _resetCacheNamespaceForTesting(): void {
   startupRecovery = null;
   entryCounts.clear();
   journaledForgets.clear();
+  forgetMarkers.clear();
   processStartGeneration = savedRecordGenerationNow();
   setPersistNamespace(null);
 }

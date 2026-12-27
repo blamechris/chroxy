@@ -11,6 +11,7 @@ import nacl from 'tweetnacl';
 import { decodeUTF8, encodeBase64 } from 'tweetnacl-util';
 import { useConnectionLifecycleStore } from './connection-lifecycle';
 import { loadRejectedCredential, persistRejectedCredential, removeRejectedCredentialIf, type RejectedCredentialMarker } from './persistence';
+import { noteForgetMarkerWritten } from './cache-namespace';
 
 /**
  * Fingerprint of a token: truncated SHA-512, base64. Assumes high-entropy tokens
@@ -44,6 +45,8 @@ export function markRejectedCredential(token: string, kind: RejectedCredentialMa
   // A pending/failed forget must not be weakened to a plain block.
   if (kind === 'blocked' && forgetFp === fp) kind = 'forget';
   if (kind === 'forget') forgetFp = fp;
+  // #9938 — what the marker-only recovery judges a re-pairing's claim against.
+  if (kind === 'forget') noteForgetMarkerWritten(fp);
   const lifecycle = useConnectionLifecycleStore.getState();
   if (lifecycle.rejectedCredentialToken !== token) lifecycle.setRejectedCredentialToken(token);
   // The dead token must not stay dialable through the live connection details either.

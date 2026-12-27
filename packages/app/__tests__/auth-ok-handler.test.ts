@@ -39,6 +39,8 @@ jest.mock('../src/store/persistence', () => ({
   runLifecycleStep: jest.fn((op: () => Promise<unknown>) => op()),
   removeNamespaceKeysNow: jest.fn(() => Promise.resolve(true)),
   disableNamespaceUntilDeleted: jest.fn(),
+  isNamespaceDisabled: jest.fn(() => false),
+  enableNamespaceAfterDeletion: jest.fn(),
   deleteCacheNamespace: jest.fn(() => Promise.resolve(true)),
   prepareCacheStorage: jest.fn(() => Promise.resolve()),
   persistActiveSession: jest.fn(() => Promise.resolve()),
