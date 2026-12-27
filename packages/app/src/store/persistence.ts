@@ -609,13 +609,24 @@ export function voidCacheWritesTo(ns: string): void {
  */
 export function finishPendingForgetOnEntry(ns: string): void {
   void runSerial(async () => {
+    let entries: Awaited<ReturnType<typeof readForgetJournalNow>>;
     try {
-      const entries = await readForgetJournalNow();
-      const entry = entries.find((e) => e.ns === ns);
-      if (!entry) {
-        _gatedNamespaces.delete(ns);
-        return;
-      }
+      entries = await readForgetJournalNow();
+    } catch {
+      // The journal could not be read, so a pending deletion of `ns` cannot be ruled
+      // out: the safe reading is that one is pending. Gated (reads empty, writes
+      // dropped) until a later entry can read it; said, not silent.
+      console.warn('[persist] Forget journal unreadable at namespace entry: this server\'s cache stays off until it can be read');
+      _gatedNamespaces.add(ns);
+      return;
+    }
+    const entry = entries.find((e) => e.ns === ns);
+    if (!entry) {
+      _gatedNamespaces.delete(ns);
+      return;
+    }
+    // A deletion of `ns` is pending: until it has landed, nothing of the entry lands.
+    try {
       await prepareCacheStorage();
       if (entry.fp) await writeForgetJournalNow(entries.map((e) => (e.ns === ns ? { ns } : e)));
       if (!(await removeNamespaceKeys(ns))) throw new Error('namespace removal refused');

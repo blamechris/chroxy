@@ -1815,5 +1815,135 @@ describe('foreign daemon state (#9938)', () => {
       expect(shows('A')).toBe(false);
       expect(await diskHolds('A')).toBe(false);
     });
+
+    /** A's cache and a 'forget' marker for A's credential, no journal entry: a rejected-credential Forget killed before its wipe; then a restart without a load yet. */
+    async function markerOnlyForgetThenRestart(): Promise<void> {
+      await sessionWithA(A);
+      await markRejectedCredential('tok-A', 'forget');
+      await freshProcess();
+      _resetPersistenceForTesting();
+      _resetRejectedCredentialForTests();
+    }
+
+    /** Load while the marker recovery's wipe waits on its token read; `during` runs meanwhile; the app's next record save dies. */
+    async function duringMarkerWipe(during: () => Promise<void>): Promise<void> {
+      // The marker recovery reads the token twice: matching the record, then inside its wipe.
+      const wipeRead = gateNthSecureRead('chroxy_last_token', 2);
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const spy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_url'
+        ? death : realSet(key, value)));
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(wipeRead.hit()).toBe(true);
+        await during();
+        wipeRead.release();
+        await settle();
+      } finally {
+        wipeRead.release();
+        dies();
+        spy.mockRestore();
+      }
+      await loading;
+    }
+
+    it('a re-pairing with the same credential during the marker recovery\'s token read keeps its credential', async () => {
+      await markerOnlyForgetThenRestart();
+      await duringMarkerWipe(async () => {
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // the user re-pairs A, same credential
+        authSigned(socket, ID_A);
+        await settle();
+      });
+
+      await crashRestart();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+    });
+
+    it('a re-pairing with a new credential during the marker recovery\'s token read still has the forgotten cache deleted', async () => {
+      await markerOnlyForgetThenRestart();
+      await duringMarkerWipe(async () => {
+        const socket = await dial(A, 'tok-a2', ID_A.identityKey); // the user re-pairs A, new credential
+        authSigned(socket, ID_A);
+        await settle();
+      });
+      expect(holdsMessagesOf('A')).toBe(false);
+
+      await crashRestart();
+
+      expect(holdsMessagesOf('A')).toBe(false);
+      expect(await diskHolds('A')).toBe(false);
+      expect(shows('A')).toBe(false);
+    });
+
+    it('another server paired during recovery\'s token read whose save is lost: the forgotten credential is still wiped at the next start', async () => {
+      await sessionWithA(A);
+      await forgetWhoseWipeFailedThenRestart();
+      const wipeRead = gateNthSecureRead('chroxy_last_token', 2); // recovery's wipe read
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const realSet = SecureStore.setItemAsync;
+      const spy = jest.spyOn(SecureStore, 'setItemAsync').mockImplementation((key: string, value: string) => (key === 'chroxy_last_url'
+        ? death : realSet(key, value))); // B's save never lands
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(wipeRead.hit()).toBe(true);
+        const socket = await dial(B, 'tok-b', ID_B.identityKey); // the user pairs B meanwhile
+        authSigned(socket, ID_B);
+        await settle();
+        wipeRead.release();
+        await settle();
+      } finally {
+        wipeRead.release();
+        dies();
+        spy.mockRestore();
+      }
+      await loading;
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A'); // B's save was lost
+
+      await crashRestart();
+
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(await diskHolds('A')).toBe(false);
+      expect(await journal()).toBeNull();
+    });
+
+    it('an unreadable journal at a namespace entry keeps that cache off until a later entry can read it', async () => {
+      const socket = await dial(A, 'tok-A', ID_A.identityKey);
+      authSigned(socket, ID_A);
+      await settle();
+      await persistLastConversationId('conv-a');
+      await settle();
+      useConnectionStore.getState().disconnect();
+      await settle();
+      const realGet = SecureStore.getItemAsync;
+      let refusals = 1;
+      const spy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation((k: string) => (k === JOURNAL_KEY && refusals-- > 0
+        ? Promise.reject(new Error('keychain locked')) : realGet(k)));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const again = await dial(A, 'tok-A'); // its entry cannot read the journal
+        authSigned(again, ID_A);
+        await settle();
+        expect(await loadLastConversationId()).toBeNull(); // a pending deletion cannot be ruled out
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('Forget journal unreadable'));
+      } finally {
+        spy.mockRestore();
+        warn.mockRestore();
+      }
+      useConnectionStore.getState().disconnect();
+      await settle();
+      const later = await dial(A, 'tok-A'); // the journal reads again: nothing pending
+      authSigned(later, ID_A);
+      await settle();
+      expect(await loadLastConversationId()).toBe('conv-a');
+    });
   });
 });

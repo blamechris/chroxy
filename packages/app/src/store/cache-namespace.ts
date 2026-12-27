@@ -30,6 +30,11 @@ export function namespaceEntryCount(ns: string): number {
   return entryCounts.get(ns) ?? 0;
 }
 
+/** Each namespace's entry count now (a baseline: entries made after it are new). */
+export function namespaceEntriesSnapshot(): ReadonlyMap<string, number> {
+  return new Map(entryCounts);
+}
+
 /** How many namespace entries this process made in all (any change: a namespace was entered). */
 export function totalEntryCount(): number {
   let total = 0;
