@@ -18,10 +18,16 @@
  */
 import { connectionMatchesEndpoint, type SavedConnection } from '@chroxy/store-core';
 import { namespaceForIdentity, randomCacheNamespace } from './cache-namespace-id';
-import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace } from './persistence';
+import { setPersistNamespace, getPersistNamespace, touchCacheNamespace, deleteCacheNamespace, finishPendingForgetOnEntry, voidCacheWritesTo } from './persistence';
 
 /** Namespace of the cached state in memory; null when memory holds nothing attributable. */
 let shownNamespace: string | null = null;
+
+/** Namespaces a Forget in this process is deleting right now. */
+const forgetsInFlight = new Set<string>();
+
+/** Whether this process has run the startup recovery of interrupted Forgets. */
+let startupForgetRecoveryClaimed = false;
 
 /** A stored `cacheNamespace` value is a 24-hex-digit hash. */
 export function isCacheNamespaceId(value: unknown): value is string {
@@ -140,15 +146,43 @@ export function holdCacheWrites(): void {
 
 /**
  * The verified daemon owns namespace `ns`: memory shows it and writes go to it.
- * The caller clears memory first when it showed another namespace. Writes wait in
- * persistence for any deletion of `ns` still queued (a Forget just before a
- * re-pairing), and the retention pass keeps whatever is shown or written when its
- * deletions are due.
+ * The caller clears memory first when it showed another namespace. A Forget of
+ * `ns` still pending (an interrupted one, or a re-pairing right after a Forget) is
+ * finished first: its deletion is queued ahead of every write of this entry. Writes
+ * wait in persistence for any deletion of `ns` still queued, and the retention
+ * pass keeps whatever is shown or written when its deletions are due.
  */
 export function enterCacheNamespace(ns: string): void {
   shownNamespace = ns;
   setPersistNamespace(ns);
+  finishPendingForgetOnEntry(ns);
   void touchCacheNamespace(ns, () => [shownNamespace]);
+}
+
+/**
+ * A Forget of namespace `ns` starts: writes to it stop and every write scheduled
+ * so far is void (a touch or save queued behind slow storage included), before
+ * anything is recorded. Marked in flight until `endForget`.
+ */
+export function beginForget(ns: string): void {
+  forgetsInFlight.add(ns);
+  if (getPersistNamespace() === ns) setPersistNamespace(null);
+  voidCacheWritesTo(ns);
+}
+
+export function endForget(ns: string): void {
+  forgetsInFlight.delete(ns);
+}
+
+export function isForgetInFlight(ns: string): boolean {
+  return forgetsInFlight.has(ns);
+}
+
+/** True the first time in this process: the cold start runs the Forget recovery once. */
+export function claimStartupForgetRecovery(): boolean {
+  if (startupForgetRecoveryClaimed) return false;
+  startupForgetRecoveryClaimed = true;
+  return true;
 }
 
 /**
@@ -166,5 +200,7 @@ export function forgetCacheNamespace(ns: string): Promise<boolean> {
 /** Test-only: a fresh process. */
 export function _resetCacheNamespaceForTesting(): void {
   shownNamespace = null;
+  forgetsInFlight.clear();
+  startupForgetRecoveryClaimed = false;
   setPersistNamespace(null);
 }

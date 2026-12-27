@@ -922,6 +922,53 @@ describe('foreign daemon state (#9938)', () => {
       await settle();
     }
 
+    /** Whether a session-messages key of `label`'s session is on disk (any namespace). */
+    function holdsMessagesOf(label: string): boolean {
+      return Object.keys(backing).some((k) => k.endsWith(`_messages_s-${label}`));
+    }
+
+    /** Only the first call of `method` (for `onlyKey`, if given) waits until released. */
+    function gateFirst(method: 'getItem' | 'getAllKeys', onlyKey?: string): () => void {
+      const mock = AsyncStorage[method] as unknown as jest.Mock;
+      const real = mock.getMockImplementation()!;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => { release = r; });
+      let gated = false;
+      mock.mockImplementation(async (...args: unknown[]) => {
+        const value = (real as (...a: unknown[]) => unknown)(...args);
+        if (!gated && (onlyKey === undefined || args[0] === onlyKey)) {
+          gated = true;
+          await gate;
+        }
+        return value;
+      });
+      return () => { release(); mock.mockImplementation(real); };
+    }
+
+    /** Only the first SecureStore read of `key` waits until released (it sees the value as of the call). */
+    function gateFirstSecureRead(key: string): () => void {
+      const realGet = SecureStore.getItemAsync;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => { release = r; });
+      let gated = false;
+      const spy = jest.spyOn(SecureStore, 'getItemAsync').mockImplementation(async (k: string) => {
+        const value = realGet(k);
+        if (!gated && k === key) {
+          gated = true;
+          await gate;
+        }
+        return value;
+      });
+      return () => { release(); spy.mockRestore(); };
+    }
+
+    /** SecureStore deletes go through `impl` (given the real delete) until restored. */
+    function interceptSecureDelete(impl: (key: string, realDelete: (key: string) => Promise<void>) => Promise<void>): () => void {
+      const realDelete = SecureStore.deleteItemAsync;
+      const spy = jest.spyOn(SecureStore, 'deleteItemAsync').mockImplementation((key: string) => impl(key, realDelete));
+      return () => spy.mockRestore();
+    }
+
     it('an unpinned record dialed at its URL with another token neither vouches nor lends its namespace', async () => {
       const socketA = await dial(A, 'tok-a'); // legacy daemon, unpinned record with tok-a
       authPlain(socketA);
@@ -1010,7 +1057,7 @@ describe('foreign daemon state (#9938)', () => {
       expect(backing[PENDING_KEY]).toBeUndefined();
     });
 
-    it('a Forget whose cache removal was refused: a re-pairing of the same daemon keeps what it wrote', async () => {
+    it('a Forget whose cache removal was refused: a re-pairing of the same daemon finishes the deletion first, then keeps what it writes', async () => {
       await sessionWithA(A);
       const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
       const real = multiRemove.getMockImplementation()!;
@@ -1018,16 +1065,21 @@ describe('foreign daemon state (#9938)', () => {
       await useConnectionStore.getState().clearSavedConnection();
       await settle();
       multiRemove.mockImplementation(real);
-      expect(backing[PENDING_KEY]).toBeDefined(); // kept: the next start retries the deletion
+      expect(backing[PENDING_KEY]).toBeDefined(); // kept: the deletion is still due
+      expect(holdsMessagesOf('A')).toBe(true);
 
       const socket = await dial(A, 'tok-a2', ID_A.identityKey); // re-pair A: the same namespace
       authSigned(socket, ID_A);
       await settle();
+      expect(holdsMessagesOf('A')).toBe(false); // gone before the re-pairing wrote anything
+      expect(backing[PENDING_KEY]).toBeUndefined();
       await receiveCache('A2');
 
-      await nextStart(); // the pending deletion names the live (re-paired) record's namespace
+      await nextStart();
       expect(useConnectionStore.getState().terminalBuffer).toBe('A2 terminal');
-      expect(backing[PENDING_KEY]).toBeUndefined();
+      expect(holdsMessagesOf('A2')).toBe(true);
+      expect(holdsMessagesOf('A')).toBe(false);
+      expect(shows('A')).toBe(false);
     });
 
     it('a Forget whose cache removal was refused: data a re-pairing wrote after it stays when another server is saved', async () => {
@@ -1049,6 +1101,234 @@ describe('foreign daemon state (#9938)', () => {
 
       await nextStart();
       expect(await diskHoldsText('A2 terminal')).toBe(true);
+      expect(backing[PENDING_KEY]).toBeUndefined();
+    });
+
+    it('a load that read a record a pairing and a Forget replaced meanwhile installs nothing and dials nothing', async () => {
+      await sessionWithA(A); // saved: A, pinned, with its cache
+      await freshProcess();
+      const release = gateFirstSecureRead('chroxy_last_lan_meta'); // the load waits while reading A
+      let loading: Promise<void> = Promise.resolve();
+      try {
+        loading = useConnectionStore.getState().loadSavedConnection();
+        await settle();
+        expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+        const socket = await dial(A, 'tok-a2', ID_A.identityKey); // the user pairs A ...
+        authSigned(socket, ID_A);
+        await settle();
+        useConnectionStore.getState().disconnect();
+        await settle();
+        await useConnectionStore.getState().clearSavedConnection(); // ... and Forgets it
+        await settle();
+        expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      } finally {
+        release();
+      }
+      await loading;
+      await settle();
+      const dialed = instances.length;
+
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(shows('A')).toBe(false);
+      await jest.advanceTimersByTimeAsync(10_000);
+      await settle();
+      expect(instances.length).toBe(dialed);
+    });
+
+    it('a Forget whose credential wipe failed partway is finished at the next start, cache included', async () => {
+      await sessionWithA(A);
+      const restore = interceptSecureDelete((key, realDelete) => (key === 'chroxy_last_url'
+        ? Promise.reject(new Error('keychain busy')) : realDelete(key)));
+      try {
+        await expect(useConnectionStore.getState().clearSavedConnection()).rejects.toThrow('keychain busy');
+      } finally {
+        restore();
+      }
+      await settle();
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull(); // the token went first
+      expect(backing[PENDING_KEY]).toBeDefined();
+
+      await crashRestart();
+
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(await diskHolds('A')).toBe(false);
+      expect(backing[PENDING_KEY]).toBeUndefined();
+    });
+
+    it('a different daemon paired during a Forget\'s credential wipe: the forgotten cache is still deleted', async () => {
+      await sessionWithA(A);
+      let releaseWipe: () => void = () => {};
+      const wipeGate = new Promise<void>((r) => { releaseWipe = r; });
+      const restore = interceptSecureDelete(async (key, realDelete) => {
+        if (key === 'chroxy_last_token') await wipeGate;
+        return realDelete(key);
+      });
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        forgetting = useConnectionStore.getState().clearSavedConnection();
+        await settle(); // the wipe waits
+        const socket = await dial(B, 'tok-b', ID_B.identityKey); // B is paired meanwhile
+        authSigned(socket, ID_B);
+        await settle();
+        expect(namespaceOfSavedRecord(useConnectionLifecycleStore.getState().savedConnection)).toBe(namespaceForIdentity(ID_B.identityKey));
+      } finally {
+        releaseWipe();
+        restore();
+      }
+      await forgetting;
+      await settle();
+
+      expect(await diskHolds('A')).toBe(false);
+      expect(backing[PENDING_KEY]).toBeUndefined();
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-b');
+    });
+
+    it('a retention pass queued behind slow storage before a Forget cannot keep the forgotten cache', async () => {
+      await sessionWithA(A);
+      const releaseKeys = gateFirst('getAllKeys'); // a reconnect's retention pass holds the queue
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const realRemove = multiRemove.getMockImplementation()!;
+      let releaseWipe: () => void = () => {};
+      const wipeGate = new Promise<void>((r) => { releaseWipe = r; });
+      let restoreDelete: () => void = () => {};
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        const s1 = await dial(A, 'tok-A');
+        authSigned(s1, ID_A);
+        await settle();
+        useConnectionStore.getState().disconnect();
+        await settle();
+        const s2 = await dial(A, 'tok-A'); // this reconnect's pass waits behind the first
+        authSigned(s2, ID_A);
+        await settle();
+        useConnectionStore.getState().disconnect();
+        await settle();
+        await jest.advanceTimersByTimeAsync(1000);
+        restoreDelete = interceptSecureDelete(async (key, realDelete) => {
+          if (key === 'chroxy_last_token') await wipeGate;
+          return realDelete(key);
+        });
+        multiRemove.mockImplementationOnce(() => Promise.reject(new Error('storage busy')));
+        forgetting = useConnectionStore.getState().clearSavedConnection();
+        await settle(); // the Forget has started; its credential wipe waits
+        releaseKeys(); // the queued passes run now, after the Forget started
+        await settle();
+      } finally {
+        releaseKeys();
+        releaseWipe();
+        restoreDelete();
+      }
+      await forgetting;
+      await settle();
+      multiRemove.mockImplementation(realRemove);
+      expect(await diskHolds('A')).toBe(true); // the removal was refused
+
+      await crashRestart();
+
+      expect(await diskHolds('A')).toBe(false);
+      expect(backing[PENDING_KEY]).toBeUndefined();
+    });
+
+    it('a load while a Forget is in flight does not consume its pending deletion', async () => {
+      await sessionWithA(A);
+      let failWipe: () => void = () => {};
+      const wipeOutcome = new Promise<void>((_, reject) => { failWipe = () => reject(new Error('the app died')); });
+      const restore = interceptSecureDelete(() => wipeOutcome); // the wipe does not land
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        forgetting = useConnectionStore.getState().clearSavedConnection().catch(() => {});
+        await settle();
+        expect(backing[PENDING_KEY]).toBeDefined();
+        await useConnectionStore.getState().loadSavedConnection(); // e.g. the connect screen mounts
+        await settle();
+        expect(backing[PENDING_KEY]).toBeDefined();
+      } finally {
+        failWipe(); // the process is gone: nothing of the wipe landed
+        restore();
+      }
+      await forgetting;
+
+      await crashRestart(); // the record is still saved: the whole Forget is finished
+
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(await diskHolds('A')).toBe(false);
+      expect(backing[PENDING_KEY]).toBeUndefined();
+    });
+
+    it('a Forget whose pending-deletion record cannot be written deletes the cache before the credential', async () => {
+      await sessionWithA(A);
+      const setItem = AsyncStorage.setItem as unknown as jest.Mock;
+      const realSet = setItem.getMockImplementation()!;
+      setItem.mockImplementation((key: string, value: string) => (key === PENDING_KEY
+        ? Promise.reject(new Error('storage full')) : (realSet as (k: string, v: string) => Promise<void>)(key, value)));
+      let dies: () => void = () => {};
+      const death = new Promise<void>((_, reject) => { dies = () => reject(new Error('the app died')); });
+      const restore = interceptSecureDelete(async (key, realDelete) => {
+        if (key === 'chroxy_last_lan_meta') await death; // the app dies mid-wipe, the token already gone
+        return realDelete(key);
+      });
+      let forgetting: Promise<void> = Promise.resolve();
+      try {
+        forgetting = useConnectionStore.getState().clearSavedConnection().catch(() => {});
+        await settle();
+        expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+        expect(await diskHolds('A')).toBe(false); // the cache went before the credential
+      } finally {
+        dies();
+        restore();
+        setItem.mockImplementation(realSet);
+      }
+      await forgetting;
+
+      await crashRestart();
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(await diskHolds('A')).toBe(false);
+    });
+
+    it('a Forget that can neither record nor delete the cache still wipes the credential', async () => {
+      await sessionWithA(A);
+      const setItem = AsyncStorage.setItem as unknown as jest.Mock;
+      const realSet = setItem.getMockImplementation()!;
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const realRemove = multiRemove.getMockImplementation()!;
+      setItem.mockImplementation((key: string, value: string) => (key === PENDING_KEY
+        ? Promise.reject(new Error('storage full')) : (realSet as (k: string, v: string) => Promise<void>)(key, value)));
+      multiRemove.mockImplementation(() => Promise.reject(new Error('storage full')));
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await useConnectionStore.getState().clearSavedConnection();
+        await settle();
+      } finally {
+        setItem.mockImplementation(realSet);
+        multiRemove.mockImplementation(realRemove);
+      }
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBeNull();
+      expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not be deleted'));
+      warn.mockRestore();
+    });
+
+    it('a re-pairing with the forgotten credential is never itself forgotten at the next start', async () => {
+      await sessionWithA(A);
+      const multiRemove = AsyncStorage.multiRemove as unknown as jest.Mock;
+      const realRemove = multiRemove.getMockImplementation()!;
+      multiRemove.mockImplementation(() => Promise.reject(new Error('storage busy')));
+      try {
+        await useConnectionStore.getState().clearSavedConnection(); // the cache removal is refused
+        await settle();
+        const socket = await dial(A, 'tok-A', ID_A.identityKey); // re-pair A, same credential; refused again
+        authSigned(socket, ID_A);
+        await settle();
+        expect(backing[PENDING_KEY]).toBeDefined();
+      } finally {
+        multiRemove.mockImplementation(realRemove);
+      }
+
+      await nextStart();
+
+      expect(useConnectionLifecycleStore.getState().savedConnection?.token).toBe('tok-A');
+      expect(await SecureStore.getItemAsync('chroxy_last_token')).toBe('tok-A');
       expect(backing[PENDING_KEY]).toBeUndefined();
     });
   });

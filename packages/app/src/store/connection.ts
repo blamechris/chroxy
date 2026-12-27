@@ -240,12 +240,13 @@ import {
   loadRejectedCredential,
   finishForgottenNamespace,
   recordPendingForget,
+  disarmPendingForget,
   clearPendingForget,
   loadPendingForgets,
   prepareCacheStorage,
   clearPersistedState,
 } from './persistence';
-import { cacheMayStayFor, vouchedCacheNamespace, namespaceOfSavedRecord, withCacheNamespace, noteCacheHidden, noteCacheLoaded, holdCacheWrites, forgetCacheNamespace } from './cache-namespace';
+import { cacheMayStayFor, vouchedCacheNamespace, namespaceOfSavedRecord, withCacheNamespace, noteCacheHidden, noteCacheLoaded, holdCacheWrites, forgetCacheNamespace, beginForget, endForget, isForgetInFlight, claimStartupForgetRecovery } from './cache-namespace';
 
 // #9938 — bumped when a connection starts or the cached state is hidden; an
 // in-flight cache rehydrate captured before the bump must not apply what it read.
@@ -1152,21 +1153,19 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     // #9938 — app init: the one-time move to per-daemon storage runs alongside the
     // saved-record read; the cache is read only after it. Never rejects.
     const storageReady = prepareCacheStorage();
-    // #9938 — the live record when the load started: if a connection, pairing or
-    // Forget replaces it while this load is pending, what this load read is stale.
-    let liveAtStart = useConnectionLifecycleStore.getState().savedConnection;
-    let saved = await loadConnection();
-    // #9938 — finish deleting an interrupted Forget's cache namespace, unless it is
-    // live again: the current saved record's (a Forget killed before its wipe, or
-    // the same daemon re-paired), or touched since the Forget started. True when
-    // nothing is left to do.
-    const finishForgottenCache = async (ns: string, since: number): Promise<boolean> => {
-      await storageReady;
-      return finishForgottenNamespace(ns, since, () => {
-        const live = useConnectionLifecycleStore.getState().savedConnection;
-        return namespaceOfSavedRecord(saved) === ns || namespaceOfSavedRecord(live) === ns;
-      });
+    // #9938 — the saved-record generation when the load started: if a connection,
+    // pairing or Forget sets the live record while this load is pending (even back
+    // to what it was), what this load read is stale.
+    const savedGeneration = () => useConnectionLifecycleStore.getState().savedConnectionGeneration;
+    let startGeneration = savedGeneration();
+    /** Clear the live record if `token` holds it; this load's own change does not supersede it. */
+    const clearLiveRecordOf = (token: string): void => {
+      const before = savedGeneration();
+      const lifecycle = useConnectionLifecycleStore.getState();
+      if (lifecycle.savedConnection?.token === token) lifecycle.setSavedConnection(null);
+      if (before === startGeneration) startGeneration = savedGeneration();
     };
+    let saved = await loadConnection();
     // #9600 — a credential the server rejected before the restart stays blocked.
     const marker = await loadRejectedCredential();
     if (marker) {
@@ -1187,10 +1186,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
           }
           // Wiped, or a new pairing replaced it meanwhile: either way the marker is spent.
           await dropRejectedMarkerByFp(marker.fp);
+          clearLiveRecordOf(rejected.token);
           const lifecycle = useConnectionLifecycleStore.getState();
-          if (lifecycle.savedConnection?.token === rejected.token) lifecycle.setSavedConnection(null);
           if (lifecycle.rejectedCredentialToken === rejected.token) lifecycle.setRejectedCredentialToken(null);
-          liveAtStart = useConnectionLifecycleStore.getState().savedConnection;
           saved = await loadConnection();
         } catch {
           void markRejectedCredential(rejected.token, 'forget');
@@ -1199,16 +1197,41 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
         void markRejectedCredential(rejected.token, 'blocked');
       }
     }
-    // #9938 — a Forget killed after its credential wipe left its cache namespace
-    // recorded: delete it now, unless it is live again; its record goes once done
-    // (else the next start retries).
-    for (const pending of await loadPendingForgets()) {
-      if (await finishForgottenCache(pending.ns, pending.at)) await clearPendingForget(pending.ns);
+    // #9938 — once per process (the cold start): finish the Forgets a kill
+    // interrupted. Skips any namespace a Forget in this process is deleting now.
+    if (claimStartupForgetRecovery()) {
+      for (const pending of await loadPendingForgets()) {
+        if (isForgetInFlight(pending.ns)) continue;
+        // The credential wipe was never confirmed and the saved record is still the
+        // forgotten one (its credential and namespace): finish the whole Forget,
+        // credential first. A re-pairing would have disarmed the entry on entry.
+        if (pending.fp && saved && namespaceOfSavedRecord(saved) === pending.ns
+          && tokenFingerprint(saved.token) === pending.fp) {
+          const forgotten = saved;
+          let wiped = false;
+          try {
+            await clearSavedCredentials({ onlyIfToken: forgotten.token });
+            wiped = true;
+          } catch {
+            // The wipe failed again: the cache still goes; the entry stays to retry it.
+          }
+          clearLiveRecordOf(forgotten.token);
+          saved = await loadConnection();
+          await storageReady;
+          const deleted = await finishForgottenNamespace(pending.ns, () => isForgetInFlight(pending.ns));
+          if (wiped && deleted) await clearPendingForget(pending.ns);
+          continue;
+        }
+        await storageReady;
+        if (await finishForgottenNamespace(pending.ns, () => isForgetInFlight(pending.ns))) {
+          await clearPendingForget(pending.ns);
+        }
+      }
     }
-    // #9938 — a connection, pairing or Forget changed the live record while this
-    // load was pending: it is newer than what was read here, so keep it, and read
-    // no cache for the stale record below.
-    const superseded = useConnectionLifecycleStore.getState().savedConnection !== liveAtStart;
+    // #9938 — a connection, pairing or Forget set the live record while this load
+    // was pending: it is newer than what was read here, so keep it, and read no
+    // cache for the stale record below.
+    const superseded = savedGeneration() !== startGeneration;
     if (saved && !superseded) {
       // #9938 — a record saved without a cache namespace (an older build) gets the
       // one it derives now; the record keeps it from here on.
@@ -1318,10 +1341,23 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     const clearing = useConnectionLifecycleStore.getState().savedConnection;
     // While the wipe is pending the saved record is still set: refuse to auto-dial it.
     forgettingToken = clearing?.token ?? null;
-    // #9938 — the cache namespace this Forget deletes, recorded before the wipe so a
-    // kill after it is finished at the next start (an id, never a token or URL).
+    // #9938 — the cache namespace this Forget deletes. Writes to it are void first
+    // (a touch or save queued behind slow storage lands nowhere), then the deletion
+    // is recorded before the wipe, so a kill after it is finished at the next start
+    // (an id and the credential's fingerprint, never a token or URL).
     const forgetNs = clearing ? namespaceOfSavedRecord(clearing) : null;
-    if (forgetNs) await recordPendingForget(forgetNs, Date.now());
+    let journaled = false;
+    if (forgetNs && clearing) {
+      beginForget(forgetNs);
+      journaled = await recordPendingForget(forgetNs, tokenFingerprint(clearing.token));
+      if (!journaled) {
+        // Nothing would finish the deletion after a kill: delete the cache before the
+        // credential instead. The user asked to Forget, so the wipe goes ahead either way.
+        if (!(await forgetCacheNamespace(forgetNs))) {
+          console.warn('[persist] Forget: the cached state could not be deleted; retention removes it later');
+        }
+      }
+    }
     try {
       // Ownership is re-checked inside the write; the marker (if any) stays until the
       // delete has landed, so a kill mid-wipe still leaves the record blocked.
@@ -1337,9 +1373,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
         }
       }
     } catch (e) {
-      // The wipe failed: the record survives, so a dead credential must stay blocked;
-      // its cache stays with it.
-      if (forgetNs) await clearPendingForget(forgetNs);
+      // The wipe failed (perhaps partway): a dead credential must stay blocked. The
+      // pending deletion stays recorded, so the next start finishes this Forget.
+      if (forgetNs) endForget(forgetNs);
       if (priorRejected) useConnectionLifecycleStore.getState().setRejectedCredentialToken(priorRejected);
       forgettingToken = null;
       throw e;
@@ -1349,14 +1385,22 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     const stillSame = current === clearing
       || (current != null && clearing != null && current.url === clearing.url && current.token === clearing.token);
     if (stillSame) useConnectionLifecycleStore.getState().setSavedConnection(null);
-    // #9938 — a forgotten server's cached state goes with it: only its own namespace,
-    // and not when a new pairing replaced the record meanwhile (it may be that daemon).
-    const forgottenNs = stillSame ? namespaceOfSavedRecord(clearing) : null;
-    const cacheDone = forgottenNs ? await forgetCacheNamespace(forgottenNs) : true;
-    // The pending record goes only once the cache is gone (or will not be deleted:
-    // a new pairing replaced the record): a kill or a refused removal before that is
-    // finished at the next start.
-    if (forgetNs && cacheDone) await clearPendingForget(forgetNs);
+    if (!forgetNs) return;
+    try {
+      if (!journaled) return;
+      // The credential is wiped: what is left pending is the cache deletion only.
+      await disarmPendingForget(forgetNs);
+      // #9938 — a forgotten server's cached state goes with it: only its own
+      // namespace. A new pairing that replaced the record meanwhile keeps it only
+      // when it is the same namespace (the same daemon re-paired): its entry
+      // finishes the deletion before it writes. The pending record goes once the
+      // namespace is gone; a kill or refused removal before that is finished at
+      // the next start.
+      if (!stillSame && namespaceOfSavedRecord(current) === forgetNs) return;
+      if (await forgetCacheNamespace(forgetNs)) await clearPendingForget(forgetNs);
+    } finally {
+      endForget(forgetNs);
+    }
   },
 
   // #5518 — auto-select the best endpoint for a saved connection, then connect.

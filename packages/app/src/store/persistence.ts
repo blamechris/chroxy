@@ -543,17 +543,21 @@ export function deleteCacheNamespace(ns: string): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 /**
- * The cache namespaces a Forget is deleting, each with when that Forget started:
- * written before the credential wipe and removed once the namespace is gone, so a
- * kill in between is finished at the next start (the record that named the
- * namespace may already be gone). Ids only, never a token or URL. Kept apart from
- * the rejected-credential marker, which a user Forget never writes (#9600).
+ * The cache namespaces a Forget is deleting: written before the credential wipe
+ * and removed once the namespace is gone, so a kill in between is finished at the
+ * next start (the record that named the namespace may already be gone). `fp`, the
+ * forgotten credential's fingerprint (as the rejected-credential marker keeps it,
+ * never the token), is present only until the credential wipe is confirmed: a
+ * start that finds it and a saved record with that credential and namespace
+ * finishes the whole Forget. Kept apart from the rejected-credential marker,
+ * which a user Forget never writes (#9600).
  */
 const KEY_PENDING_FORGET = `${KEY_PREFIX}pending_forget`;
 
 export interface PendingForget {
   ns: string;
-  at: number;
+  /** Fingerprint of the forgotten credential while its wipe is unconfirmed. */
+  fp?: string;
 }
 
 let pendingForgetChain: Promise<unknown> = Promise.resolve();
@@ -567,8 +571,9 @@ async function readPendingForgets(): Promise<PendingForget[]> {
   try {
     const parsed: unknown = JSON.parse((await AsyncStorage.getItem(KEY_PENDING_FORGET)) ?? '[]');
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((p): p is PendingForget => typeof p?.ns === 'string' && /^[0-9a-f]{24}$/.test(p.ns)
-      && typeof p?.at === 'number' && Number.isFinite(p.at));
+    return parsed
+      .filter((p) => typeof p?.ns === 'string' && /^[0-9a-f]{24}$/.test(p.ns))
+      .map((p) => (typeof p.fp === 'string' && p.fp ? { ns: p.ns as string, fp: p.fp as string } : { ns: p.ns as string }));
   } catch {
     return [];
   }
@@ -584,15 +589,30 @@ async function writePendingForgets(list: PendingForget[]): Promise<boolean> {
   }
 }
 
-/** Record that a Forget is about to delete namespace `ns`. False when storage refused. */
-export function recordPendingForget(ns: string, at: number): Promise<boolean> {
+/**
+ * Record that a Forget is about to delete namespace `ns`; `fp` is the forgotten
+ * credential's fingerprint (null when none). False when storage refused.
+ */
+export function recordPendingForget(ns: string, fp: string | null): Promise<boolean> {
   return withPendingForgetChain(async () => {
     const list = (await readPendingForgets()).filter((p) => p.ns !== ns);
-    return writePendingForgets([...list, { ns, at }]);
+    return writePendingForgets([...list, fp ? { ns, fp } : { ns }]);
   });
 }
 
-/** The deletion of namespace `ns` is done (or will not happen): drop its record. */
+/**
+ * The credential is no longer the Forget's to wipe (wiped, or a re-pairing now
+ * owns the namespace): keep only the cache deletion pending.
+ */
+export function disarmPendingForget(ns: string): Promise<boolean> {
+  return withPendingForgetChain(async () => {
+    const list = await readPendingForgets();
+    if (!list.some((p) => p.ns === ns && p.fp)) return true;
+    return writePendingForgets(list.map((p) => (p.ns === ns ? { ns } : p)));
+  });
+}
+
+/** The deletion of namespace `ns` is done: drop its record. */
 export function clearPendingForget(ns: string): Promise<boolean> {
   return withPendingForgetChain(async () => {
     const list = await readPendingForgets();
@@ -605,25 +625,51 @@ export function loadPendingForgets(): Promise<PendingForget[]> {
   return withPendingForgetChain(readPendingForgets);
 }
 
+async function isPendingForget(ns: string): Promise<boolean> {
+  return (await loadPendingForgets()).some((p) => p.ns === ns);
+}
+
+/** Void every write to `ns` scheduled so far (a Forget starting). */
+export function voidCacheWritesTo(ns: string): void {
+  voidWritesTo(ns);
+}
+
 /**
- * Startup recovery of an interrupted Forget: delete namespace `ns` unless it is
- * live again — the write namespace, one `keep()` names (shown, or the current
- * saved record's: the same daemon re-paired), or touched at or after `since`
- * (the Forget's start: data a re-pairing wrote afterwards stays). Resolves true
- * when nothing is left to do (deleted, or deliberately kept), false when storage
- * refused.
+ * A daemon is entering namespace `ns` (it is about to write there). If a Forget of
+ * `ns` is still pending, its deletion is finished first, in the lifecycle queue:
+ * every write of this entry waits for the queue, so the re-pairing sees none of
+ * the forgotten data and nothing it writes is deleted afterwards. The credential
+ * part is disarmed at once: the namespace is a live record's now. A refused
+ * removal leaves the cache deletion pending for the next start.
  */
-export function finishForgottenNamespace(ns: string, since: number | null, keep: () => boolean): Promise<boolean> {
+export function finishPendingForgetOnEntry(ns: string): void {
+  // A Forget of `ns` begun after this entry voids it: that Forget deletes on its own.
+  const epoch = nsEpoch(ns);
+  void disarmPendingForget(ns);
+  void runSerial(async () => {
+    try {
+      await prepareCacheStorage();
+      if (nsEpoch(ns) !== epoch || !(await isPendingForget(ns))) return;
+      if (nsEpoch(ns) !== epoch) return;
+      if (await removeNamespaceKeys(ns)) await clearPendingForget(ns);
+    } catch {
+      // retried at the next start
+    }
+  });
+}
+
+/**
+ * Startup recovery of an interrupted Forget: delete namespace `ns`, in the
+ * lifecycle queue. Skipped (false) when it is no longer pending, is the write
+ * namespace (a re-entry, which finishes it itself), or `skip()` says so (a Forget
+ * of it is in flight). Resolves true once deleted, false otherwise.
+ */
+export function finishForgottenNamespace(ns: string, skip: () => boolean): Promise<boolean> {
   return runSerial(async () => {
     try {
       await prepareCacheStorage();
-      if (ns === _writeNamespace || keep()) return true;
-      if (since !== null) {
-        const touched = Number(await AsyncStorage.getItem(nsKey(ns, FIELD_TOUCHED)));
-        if (touched >= since) return true;
-      }
-      if (ns === _writeNamespace || keep()) return true;
-      voidWritesTo(ns);
+      if (ns === _writeNamespace || skip() || !(await isPendingForget(ns))) return false;
+      if (ns === _writeNamespace || skip()) return false;
       return await removeNamespaceKeys(ns);
     } catch {
       return false;

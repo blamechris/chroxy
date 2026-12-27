@@ -155,6 +155,13 @@ interface ConnectionLifecycleState {
 
   // Saved connection for quick reconnect
   savedConnection: SavedConnection | null;
+  /**
+   * #9938 — bumped by every `setSavedConnection` call, a clear included (even
+   * null to null): a pending reader compares it to tell that the record was
+   * replaced or forgotten meanwhile, which object identity cannot (null → A →
+   * null looks unchanged).
+   */
+  savedConnectionGeneration: number;
   userDisconnected: boolean;
   /**
    * #9595 — the saved token the server rejected outright (`auth_fail`
@@ -203,6 +210,7 @@ const initialState = {
   connectionRetryCount: 0,
   activePath: null as 'lan' | 'tunnel' | null,
   savedConnection: null as SavedConnection | null,
+  savedConnectionGeneration: 0,
   userDisconnected: false,
   rejectedCredentialToken: null as string | null,
 };
@@ -251,7 +259,10 @@ export const useConnectionLifecycleStore = create<ConnectionLifecycleState>((set
 
   setActivePath: (path) => set({ activePath: path }),
 
-  setSavedConnection: (connection) => set({ savedConnection: connection }),
+  setSavedConnection: (connection) => set((state) => ({
+    savedConnection: connection,
+    savedConnectionGeneration: state.savedConnectionGeneration + 1,
+  })),
 
   setUserDisconnected: (disconnected) => set({ userDisconnected: disconnected }),
 
@@ -262,6 +273,7 @@ export const useConnectionLifecycleStore = create<ConnectionLifecycleState>((set
     // Preserve saved connection and user disconnect flag across resets
     // (both survive disconnect/reconnect cycles — cleared explicitly when needed)
     savedConnection: state.savedConnection,
+    savedConnectionGeneration: state.savedConnectionGeneration,
     userDisconnected: state.userDisconnected,
     rejectedCredentialToken: state.rejectedCredentialToken,
   })),
