@@ -394,9 +394,16 @@ export function handleMessage(
   if (notSent !== undefined) {
     const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
     if (held) {
-      return held.notSent !== undefined
-        ? empty
-        : { shouldDispatch: false, reconcile: { target: held, patch: { notSent } } }
+      // A snapshot's dropped-id list cannot attribute the mark. A replay can,
+      // so replace that provisional reason and let replay-end build its notice.
+      if (held.notSent !== undefined && held.notSentUnattributed !== true) return empty
+      return {
+        shouldDispatch: false,
+        reconcile: {
+          target: held,
+          patch: { notSent, ...(held.notSentUnattributed === true ? { notSentUnattributed: false } : {}) },
+        },
+      }
     }
   }
 

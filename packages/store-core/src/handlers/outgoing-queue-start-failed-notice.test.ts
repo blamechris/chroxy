@@ -6,6 +6,7 @@ import {
   isDiscardNotice,
 } from './outgoing-queue'
 import type { ChatMessage, QueuedSessionMessage } from '../types'
+import { handleMessage, applyMessageReconcile } from './stream'
 
 /**
  * #9793 — a follow-up the daemon dropped because the agent exited or failed to start (a
@@ -120,6 +121,34 @@ describe('a rebuilt transcript and a reconnect snapshot give the same notice (#9
     expect(snap.reconcileMessages!(out)).toBe(out)
     expect(settleReplayedDiscardNotices(out)).toBeNull()
     expect(snap.discardNotice!(state(out, ['a']), 1)).toBeNull()
+  })
+
+  it.each(['start_failed', 'refused'])('a snapshot before replay clears the unattributed flag for %s', (reason) => {
+    const snap = handleOutgoingQueueSnapshot(
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, droppedClientMessageIds: ['a'] },
+      's',
+    )!
+    const held = snap.reconcileMessages!([bubble('u'), bubble('a')])
+    expect(held.find((m) => m.id === 'a')!.notSentUnattributed).toBe(true)
+    expect(settleReplayedDiscardNotices(held)).toBeNull()
+
+    const entry = { messageType: 'user_input', messageId: 'a', content: 'text a', timestamp: 2, historySeq: 1, notSentReason: reason }
+    const replay = handleMessage(entry, 's', true, held)
+    expect(replay.shouldDispatch).toBe(false)
+    if (replay.shouldDispatch) throw new Error('replay must reconcile the held bubble')
+    expect(replay.reconcile).toBeDefined()
+    const reconciled = applyMessageReconcile(held, replay.reconcile!)
+    expect(reconciled.find((m) => m.id === 'a')!.notSent).toBe(reason)
+    expect(reconciled.find((m) => m.id === 'a')!.notSentUnattributed).not.toBe(true)
+    const settled = settleReplayedDiscardNotices(reconciled) ?? reconciled
+    const notices = settled.filter(isDiscardNotice)
+    expect(notices).toHaveLength(reason === 'start_failed' ? 1 : 0)
+    if (reason === 'start_failed') {
+      expect(notices[0]!.content).toBe('Not sent — the session could not send 1 queued message: “text a”')
+      expect(notices[0]!.discardedFollowUps!.map((m) => m.id)).toEqual(['a'])
+    }
+    expect(settleReplayedDiscardNotices(settled)).toBeNull()
+    expect(handleMessage(entry, 's', true, settled)).toEqual({ shouldDispatch: false })
   })
 
   it('a bubble a replay already marked start_failed still gets its notice from the snapshot', () => {
