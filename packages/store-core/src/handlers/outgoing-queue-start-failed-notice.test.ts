@@ -159,4 +159,77 @@ describe('a rebuilt transcript and a reconnect snapshot give the same notice (#9
     const out = snap.reconcileMessages!([bubble('u'), bubble('a', 'text a', { notSent: 'start_failed' })])
     expect(out.filter(isDiscardNotice)).toHaveLength(1)
   })
+
+  // #9981 — an up-to-date daemon names each dropped id's reason in `droppedNotSent`.
+  const snapWith = (droppedNotSent: unknown) =>
+    handleOutgoingQueueSnapshot(
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], droppedClientMessageIds: ['a', 'r'], droppedNotSent },
+      's',
+    )!
+
+  it('a snapshot-only refused follow-up is marked refused with no notice; a start_failed one is marked and noticed once (#9981)', () => {
+    const snap = snapWith([{ clientMessageId: 'a', reason: 'start_failed' }, { clientMessageId: 'r', reason: 'refused' }])
+    const out = snap.reconcileMessages!([bubble('u'), bubble('a'), bubble('r')])
+    expect(out.find((m) => m.id === 'a')!.notSent).toBe('start_failed')
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(out.find((m) => m.id === 'r')!.notSentUnattributed).toBeUndefined()
+    const notices = out.filter(isDiscardNotice)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.content).toBe('Not sent — the session could not send 1 queued message: “text a”')
+    expect(notices[0]!.discardedFollowUps!.map((i) => i.id)).toEqual(['a'])
+    // a second reconcile (a later snapshot) does not repeat the notice
+    expect(snap.reconcileMessages!(out).filter(isDiscardNotice)).toHaveLength(1)
+    expect(settleReplayedDiscardNotices(out)).toBeNull()
+  })
+
+  it('a droppedNotSent entry alone (no id list) still marks, and malformed or unknown entries are ignored (#9981)', () => {
+    const snap = handleOutgoingQueueSnapshot(
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
+        droppedNotSent: [{ clientMessageId: 'r', reason: 'refused' }, { clientMessageId: 'a', reason: 'weird' }, null, { reason: 'refused' }] },
+      's',
+    )!
+    const out = snap.reconcileMessages!([bubble('u'), bubble('a'), bubble('r')])
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(out.find((m) => m.id === 'a')!.notSent).toBeUndefined()
+    expect(out.filter(isDiscardNotice)).toHaveLength(0)
+  })
+
+  it('an id the list names but droppedNotSent omits keeps the reason-less fallback (#9981)', () => {
+    const snap = snapWith([{ clientMessageId: 'r', reason: 'refused' }])
+    const out = snap.reconcileMessages!([bubble('u'), bubble('a'), bubble('r')])
+    expect(out.find((m) => m.id === 'a')!.notSentUnattributed).toBe(true)
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(out.filter(isDiscardNotice)).toHaveLength(0)
+  })
+
+  it('a named snapshot corrects the unattributed marks an earlier legacy snapshot left; an attributed mark is never changed (#9981)', () => {
+    const legacy = handleOutgoingQueueSnapshot(
+      { sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], droppedClientMessageIds: ['a', 'r'] },
+      's',
+    )!
+    const first = legacy.reconcileMessages!([bubble('u'), bubble('a'), bubble('r')])
+    expect(first.find((m) => m.id === 'r')!.notSentUnattributed).toBe(true)
+    expect(first.filter(isDiscardNotice)).toHaveLength(0)
+    const named = snapWith([{ clientMessageId: 'a', reason: 'start_failed' }, { clientMessageId: 'r', reason: 'refused' }])
+    const out = named.reconcileMessages!(first)
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(out.find((m) => m.id === 'r')!.notSentUnattributed).toBeUndefined()
+    expect(out.find((m) => m.id === 'a')!.notSent).toBe('start_failed')
+    expect(out.find((m) => m.id === 'a')!.notSentUnattributed).toBeUndefined()
+    const notices = out.filter(isDiscardNotice)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.discardedFollowUps!.map((i) => i.id)).toEqual(['a'])
+    expect(named.reconcileMessages!(out).filter(isDiscardNotice)).toHaveLength(1)
+    // a later legacy-only snapshot does not downgrade the named marks
+    const again = legacy.reconcileMessages!(out)
+    expect(again.find((m) => m.id === 'r')!.notSent).toBe('refused')
+    expect(again.find((m) => m.id === 'r')!.notSentUnattributed).toBeUndefined()
+    expect(again.filter(isDiscardNotice)).toHaveLength(1)
+  })
+
+  it('a bubble already marked refused (attributed) is not overridden by a start_failed name (#9981)', () => {
+    const named = snapWith([{ clientMessageId: 'r', reason: 'start_failed' }])
+    const out = named.reconcileMessages!([bubble('u'), bubble('r', 'text r', { notSent: 'refused' })])
+    expect(out.find((m) => m.id === 'r')!.notSent).toBe('refused')
+  })
 })

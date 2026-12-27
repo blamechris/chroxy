@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
 import { NOT_SENT_REASONS } from '../src/session-message-history.js'
 import { BaseSession } from '../src/base-session.js'
-import { notSentClientMessageIds, cancelledClientMessageIds, droppedClientMessageIds, replayHistory } from '../src/ws-history.js'
+import { notSentClientMessageIds, cancelledClientMessageIds, droppedClientMessageIds, droppedNotSentEntries, replayHistory } from '../src/ws-history.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
 import { ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
 
@@ -168,6 +168,15 @@ describe('the snapshot keeps a Stop discard and every other exit apart (#9824)',
     assert.deepEqual(notSentClientMessageIds(history), ['stop', 'odd'])
     assert.deepEqual(cancelledClientMessageIds(history), ['hand'])
     assert.deepEqual(droppedClientMessageIds(history), ['start', 'refused'])
+    assert.deepEqual(droppedNotSentEntries(history), [
+      { clientMessageId: 'start', reason: 'start_failed' },
+      { clientMessageId: 'refused', reason: 'refused' },
+    ])
+    assert.deepEqual(droppedNotSentEntries(undefined), [])
+    assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse({
+      type: 'outgoing_queue_snapshot', sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
+      droppedClientMessageIds: ['start', 'refused'], droppedNotSent: droppedNotSentEntries(history),
+    }).success, true)
     assert.deepEqual(cancelledClientMessageIds(undefined), [])
   })
 
@@ -202,6 +211,37 @@ describe('the snapshot keeps a Stop discard and every other exit apart (#9824)',
       snap = await snapshotFor()
       assert.deepEqual(snap.notSentClientMessageIds, ['q-stop'])
       assert.deepEqual(snap.cancelledClientMessageIds, ['q-hand'])
+    } finally {
+      mgr.destroyAll()
+    }
+  })
+})
+
+describe('the snapshot names each dropped follow-up\'s reason (#9981)', () => {
+  it('a real refused and a real start_failed travel with their own reasons beside the legacy id list', async () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    try {
+      const session = makeBusySession(mgr, 's1')
+      queueFollowUp(mgr, session, 's1', 'q-refused', 'refused at flush', { admitAtFlush: () => false })
+      session.completeTurn()
+      await tick()
+      const hold = makeBusySession(mgr, 's2')
+      queueFollowUp(mgr, hold, 's2', 'q-start', 'start failed')
+      hold.clearOutgoingQueue({ reason: 'cancelled' })
+      const snapFor = async (sid) => {
+        const sent = []
+        const ws = { readyState: 1, send() {}, close() {} }
+        replayHistory({ sessionManager: mgr, clients: new Map([[ws, { id: 'c1', activeSessionId: sid }]]), send: (_w, p) => sent.push(p), permissions: null }, ws, sid, {})
+        await turn()
+        return sent.find((m) => m.type === 'outgoing_queue_snapshot')
+      }
+      const refused = await snapFor('s1')
+      assert.deepEqual(refused.droppedClientMessageIds, ['q-refused'])
+      assert.deepEqual(refused.droppedNotSent, [{ clientMessageId: 'q-refused', reason: 'refused' }])
+      assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(refused).success, true)
+      const started = await snapFor('s2')
+      assert.deepEqual(started.droppedNotSent, [{ clientMessageId: 'q-start', reason: 'start_failed' }])
+      assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(started).success, true)
     } finally {
       mgr.destroyAll()
     }
