@@ -30,10 +30,13 @@ jest.mock('../src/utils/haptics', () => ({
 }));
 
 jest.mock('../src/store/persistence', () => ({
+  // #9938 — the cache owner's fail-safe wipe (owner not read yet at verification).
+  removePersistedSessionData: jest.fn(() => Promise.resolve()),
   persistRejectedCredential: jest.fn(() => Promise.resolve()),
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
   clearPersistedSession: jest.fn(),
+  cancelPendingPersists: jest.fn(),
   persistLastConversationId: jest.fn(),
   loadLastConversationId: jest.fn(() => Promise.resolve(null)),
 }));

@@ -42,6 +42,9 @@ jest.mock('../src/utils/haptics', () => ({
 }));
 
 jest.mock('../src/store/persistence', () => ({
+  // #9938 — the cache owner's fail-safe wipe (owner not read yet at verification).
+  cancelPendingPersists: jest.fn(),
+  removePersistedSessionData: jest.fn(() => Promise.resolve()),
   persistRejectedCredential: jest.fn(() => Promise.resolve()),
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
@@ -147,6 +150,7 @@ import {
   resetAllHandlerState,
 } from '../src/store/message-handler';
 import type { ConnectionContext, ConnectionState } from '../src/store/types';
+import { _resetCachedStateOwnerForTesting } from '../src/store/cached-state-owner';
 import { createMockConnectionContext } from '../src/test-utils/mock-connection-context';
 
 // jest-expo does not auto-mock react-native's Alert; spy so we can assert on it.
@@ -228,6 +232,9 @@ describe('auth_ok encryption / identity refusal gate (#5635 / #5536 / #5614)', (
     // clear it explicitly so a leak between tests can't change the decision.
     setPendingPairingIdentityKey(null);
     mockSavedConnection = null;
+    // #9938 — the cache owner recorded at verification is module state too; a
+    // previous test's daemon identity must not read as this test's cached state.
+    _resetCachedStateOwnerForTesting();
 
     // Stash an ephemeral keypair the way socket.onopen's prepareEagerKeyExchange
     // would, so the `auth_ok` handler enters the EAGER encryption branch (the one
