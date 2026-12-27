@@ -91,6 +91,7 @@ import {
   writeHookSettings,
   buildNativeRouteCheckHook,
   PtyDriverMixin,
+  ptyWireText,
 } from './claude-tui/pty-driver.js'
 import {
   ASK_USER_QUESTION_WATCHDOG_MS,
@@ -262,6 +263,7 @@ export class ClaudeTuiSession extends BaseSession {
   // command with the capability refusal and `sendMessage` backstops any other
   // route (model-command.js).
   static nativeModelCommand = true
+  static modelCommandProviderId = 'claude-tui'
 
   static get dataDir() {
     return claudeConfigDir()
@@ -4883,8 +4885,13 @@ export class ClaudeTuiSession extends BaseSession {
 
   async sendMessage(prompt, attachments, sendOptions = {}) {
     // #9958: a `/model <id>` that reaches here (not through the input handler)
-    // would switch the TUI's own model only. Refused before anything is written.
-    if (this._refuseMismatchedModelCommand(prompt, sendOptions)) {
+    // would switch the TUI's own model only. Refused before the turn starts or
+    // a byte is written. The text checked is what the PTY writer will put on the
+    // wire (`ptyWireText`: its control-byte stripping can join `/model\r opus`
+    // into a command) and, with attachments, followed by the one-line attachment
+    // suffix that is appended to it (`/model [I attached ...]`).
+    const wireText = ptyWireText(typeof prompt === 'string' ? prompt + (attachments?.length ? ' [attachments]' : '') : '')
+    if (this._refuseMismatchedModelCommand(prompt, sendOptions, { transformed: wireText })) {
       return { ok: false, reason: 'model_command_refused' }
     }
     // #5800: these two guards signal failure to callers via a typed result

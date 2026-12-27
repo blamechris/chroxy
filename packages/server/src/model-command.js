@@ -143,6 +143,15 @@ export const MODEL_COMMAND_USE_PICKER =
   'The /model command was not sent to Claude Code: it would switch the model for one reply only, not for this session. Change the model from the model list.'
 
 /**
+ * #9958: the refusal for a provider that cannot switch models (claude-tui). One
+ * text for the input handler, `set_model` and the provider backstop.
+ * @param {string} providerId
+ */
+export function modelSwitchUnsupportedMessage(providerId) {
+  return `The active provider '${providerId}' does not support model switching.`
+}
+
+/**
  * The reply for a `/model` argument that is not one model id, or that has more
  * lines after it (`extraLines`, from `parseModelCommand`).
  * @param {string} arg

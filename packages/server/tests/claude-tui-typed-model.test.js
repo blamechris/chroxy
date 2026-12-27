@@ -30,6 +30,7 @@ describe('claude-tui: a typed /model is never written to the TUI (#9958)', () =>
       cwd: '/tmp', skillsDir, repoSkillsDir: null, loginProbeRunner,
       model: 'claude-sonnet-5-5', resultTimeoutMs: 300, hardTimeoutMs: 300,
     })
+    session.on('error', () => {})
     session._processReady = true
     session._sessionId = 'sess-9958'
     session._sinkDir = join(sinkBase, 's-test')
@@ -82,7 +83,7 @@ describe('claude-tui: a typed /model is never written to the TUI (#9958)', () =>
     assert.equal(ack.delivery, 'not_dispatched')
     assert.equal(ack.retrySafe, true)
     assert.equal(ack.reason, 'model_command_refused')
-    assert.match(ack.message, /does not support model switching/)
+    assert.match(ack.message, /The active provider 'claude-tui' does not support model switching/)
     assert.doesNotMatch(ack.message, /model list/, 'no list to pick from on a provider that cannot switch')
     assert.equal(sent.filter((m) => m.type === 'session_error').length, 1)
   })
@@ -107,6 +108,76 @@ describe('claude-tui: a typed /model is never written to the TUI (#9958)', () =>
     assert.equal(session._isBusy, false, 'no turn started')
     assert.equal(errors[0]?.code, 'model_command_refused')
     assert.equal(errors[0]?.recoverable, true)
+    assert.match(errors[0]?.message, /The active provider 'claude-tui' does not support model switching/)
+  })
+
+  // The REAL writer and sanitiser, with only the PTY handle underneath faked.
+  function realWriter() {
+    session._writePtyTextThrottled = ClaudeTuiSession.prototype._writePtyTextThrottled
+    session._term = { write: (d) => writes.push(d), kill: () => {}, pid: undefined }
+  }
+  const written = () => writes.join('')
+
+  it('"/model\\r claude-opus-5-6": the control byte the writer strips cannot make a command (real writer)', async () => {
+    realWriter()
+    const errors = []
+    session.on('error', (e) => errors.push(e))
+    const r = await session.sendMessage('/model\r claude-opus-5-6')
+    assert.equal(r?.ok, false)
+    assert.equal(written(), '', 'no byte reached the PTY')
+    assert.equal(session._isBusy, false, 'no turn started')
+    assert.equal(errors[0]?.code, 'model_command_refused')
+    assert.match(errors[0].message, /does not support model switching/)
+    assert.doesNotMatch(errors[0].message, /model list/)
+  })
+
+  it('the same through the input handler (real writer)', async () => {
+    realWriter()
+    const { ctx, sent } = makeCtx()
+    await inputHandlers.input({}, client, { data: '/model\x1b[0m\x07 claude-opus-5-6', sessionId: 's1', clientMessageId: 'cm-9958-c' }, ctx).catch(() => {})
+    for (let i = 0; i < 50 && !sent.some((m) => m.type === 'input_ack' && m.status === 'rejected'); i++) await new Promise((r) => setTimeout(r, 10))
+    assert.equal(written(), '', 'no byte reached the PTY')
+    const rejected = sent.find((m) => m.type === 'input_ack' && m.status === 'rejected')
+    assert.equal(rejected?.reason, 'model_command_refused', JSON.stringify(sent.map((m) => [m.type, m.status])))
+  })
+
+  it('a bare /model with an attachment would become "/model [I attached ...]": refused before the turn', async () => {
+    realWriter()
+    const errors = []
+    session.on('error', (e) => errors.push(e))
+    const att = { type: 'document', mediaType: 'text/plain', data: Buffer.from('x').toString('base64'), name: 'a.txt' }
+    const r = await session.sendMessage('/model', [att])
+    assert.equal(r?.ok, false)
+    assert.equal(written(), '')
+    assert.equal(session._isBusy, false)
+    assert.equal(errors[0]?.code, 'model_command_refused')
+  })
+
+  it('through the input handler: /model <the session\'s own id> passes through (nothing to change)', async () => {
+    const { ctx, sent, toSession } = makeCtx()
+    const p = inputHandlers.input({}, client, { data: '/model claude-sonnet-5-5', sessionId: 's1', clientMessageId: 'cm-9958-d' }, ctx)
+    await p.catch(() => {})
+    assert.equal(sent.some((m) => m.type === 'session_error'), false)
+    assert.equal(sent.some((m) => m.type === 'input_ack' && m.status === 'rejected'), false)
+    assert.ok(writes.some((w) => String(w).includes('/model claude-sonnet-5-5')), 'written to the PTY as typed')
+    assert.deepEqual(toSession.filter((m) => m.type === 'model_changed'), [])
+    assert.equal(session.model, 'claude-sonnet-5-5')
+  })
+
+  it('every refusal on claude-tui is the capability message: attachments and malformed forms', async () => {
+    let seq = 0
+    for (const [data, extra] of [
+      ['/model claude-opus-5-6', { attachments: [{ type: 'image', mediaType: 'image/png', data: 'AA==', name: 'a.png' }] }],
+      ['/model not a model id', {}],
+      ['/model claude-opus-5-6\nsecond line', {}],
+    ]) {
+      const { ctx, sent } = makeCtx()
+      await inputHandlers.input({}, client, { data, sessionId: 's1', clientMessageId: `cm-9958-r${++seq}`, ...extra }, ctx).catch(() => {})
+      const ack = sent.find((m) => m.type === 'input_ack')
+      assert.equal(ack?.status, 'rejected', data)
+      assert.match(ack.message, /The active provider 'claude-tui' does not support model switching\.$/, ack.message)
+    }
+    assert.deepEqual(writes, [])
   })
 
   it('sendMessage backstop: the session\'s own exact model id is let through', async () => {

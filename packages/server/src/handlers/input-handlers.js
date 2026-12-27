@@ -21,7 +21,7 @@ import { pushTokenOwner } from '../utils/push-token-owner.js'
 import { INPUT_CONTEXT_CAPABILITIES, InputContextError, prepareInputContext } from '../input-context.js'
 import { getProvider } from '../providers.js'
 import { resolveModelId, toShortModelId } from '../models.js'
-import { parseModelCommand, handlesNativeModelCommand, malformedModelCommandMessage } from '../model-command.js'
+import { parseModelCommand, handlesNativeModelCommand, malformedModelCommandMessage, modelSwitchUnsupportedMessage } from '../model-command.js'
 import { resolveModelChangeRequest } from './settings-handlers.js'
 
 const log = createLogger('ws')
@@ -357,6 +357,11 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
   if (!handlesNativeModelCommand(ProviderClass)) return false
 
   const shown = parsed.wellFormed ? parsed.arg : '...'
+  // #9958: a provider that cannot switch models (claude-tui) refuses every
+  // `/model <id>` with the capability message, except the session's own exact
+  // model id, which changes nothing and goes through as typed (the provider's
+  // own backstop checks it again).
+  const noSwitch = ProviderClass.capabilities?.modelSwitch === false
   const refuse = (reason, message) => {
     // The dashboard restores the draft from a retry-safe rejection but does not
     // render the ack's message, so the reason is also a session error.
@@ -380,6 +385,11 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
   if (isPrincipalClient(client)) {
     return refuse('model_command_refused', `"/model ${shown}" was not applied: this connection cannot change the session's model.`)
   }
+  if (noSwitch) {
+    const own = parsed.wellFormed && parsed.arg === entry.session?.model && attachmentCount === 0 && contextCount === 0
+    if (own) return false
+    return refuse('model_command_refused', `"/model ${shown}" was not applied: ${modelSwitchUnsupportedMessage(entry.provider ?? ProviderClass.modelCommandProviderId)}`)
+  }
   if (!parsed.wellFormed) return refuse('model_command_invalid', malformedModelCommandMessage(parsed.arg, parsed))
   // Nothing is sent to the provider, so files or selected context sent with the
   // command would be dropped. Refuse rather than drop them silently.
@@ -399,9 +409,7 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
     sessionId,
   })
   if (!decision.ok) {
-    // A provider that cannot switch models has no list to pick from (#9958).
-    const hint = decision.code === 'CAPABILITY_NOT_SUPPORTED' ? '' : ' Pick a model from the model list.'
-    return refuse('model_command_refused', `"/model ${parsed.arg}" was not applied: ${decision.message}${hint}`)
+    return refuse('model_command_refused', `"/model ${parsed.arg}" was not applied: ${decision.message} Pick a model from the model list.`)
   }
   // A running turn, one still draining, or prompts already queued behind it
   // would run on a model the person did not have when they queued them.
