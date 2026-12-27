@@ -349,8 +349,9 @@ interface MessageHandlerContext extends EncryptionContext {
   postPermissionSplits: Set<string>;
   deltaIdRemaps: Map<string, string>;
 
-  // #10054 — sessions with live turn activity since their last live `result`
-  // (any stream, tool, message, prompt or busy frame outside a replay). The
+  // #10054 — sessions with turn activity since their last live `result`
+  // (any stream, tool, message, prompt or busy frame, or a busy session_list
+  // entry). The
   // next live `result` consumes the mark and raises "Task completed" for a
   // background session. Not `isIdle`: the server broadcasts
   // session_activity(isBusy: false) just before `result`, and
@@ -2392,15 +2393,19 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     }
   }
 
-  // #10054 — mark live turn activity for the background completion notice,
-  // before the shared table can consume agent_busy / session_activity.
-  if (msg.type !== 'result' && msg.replayed !== true && (
+  // #10054 — mark turn activity for the background completion notice, before
+  // the shared table can consume agent_busy / session_activity. Deliberately
+  // NOT gated on replay: live frames interleave with a replay of their own
+  // session, and a mark is only ever consumed by a LIVE result, which always
+  // ends a real turn. A stale mark (from replayed frames, or a turn that ended
+  // while disconnected) therefore pays out only on a genuine completion.
+  if (msg.type !== 'result' && (
     isActivityEvent(msg.type) ||
     msg.type === 'agent_busy' ||
     (msg.type === 'session_activity' && msg.isBusy === true)
   )) {
     const targetId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
-    if (targetId && !isSessionReplaying(targetId)) _ctx.liveTurnSessions.add(targetId);
+    if (targetId) _ctx.liveTurnSessions.add(targetId);
   }
   // A phone that connects mid-turn may see no live frame before the result
   // (the turn's output so far arrives as replay); the snapshot says it's busy.

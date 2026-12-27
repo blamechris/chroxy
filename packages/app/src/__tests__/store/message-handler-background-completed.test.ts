@@ -6,9 +6,10 @@
  * (ws-forwarding broadcasts it before the normalised result), then result,
  * then agent_idle. So neither `streamingMessageId` (cleared by stream_end) nor
  * `isIdle` (set by that session_activity) can say "in a turn" at the result.
- * The handler marks a session on any live turn activity (stream, tool,
- * message, prompt or busy frame outside a replay) and the next LIVE result
- * consumes the mark.
+ * The handler marks a session on any turn activity (stream, tool, message,
+ * prompt or busy frame, or a busy session_list entry) and the next LIVE
+ * result consumes the mark; a historical result (replayed: true or
+ * historySeq) neither notifies nor consumes it.
  */
 import {
   _testMessageHandler,
@@ -179,6 +180,20 @@ describe('background session completion notification (#10054)', () => {
       send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null, historySeq: 2 });
     });
     expect(dispatched()).toBe(0);
+  });
+
+  it('raises one for a tool-only turn that starts and ends inside a replay of its session', () => {
+    const { send, dispatched } = boot();
+    send({ type: 'session_list', sessions: [
+      { sessionId: ACTIVE, name: 'Active', isBusy: false },
+      { sessionId: BG, name: 'Background', isBusy: false },
+    ] });
+    replay(send, BG, () => {
+      send({ type: 'tool_start', sessionId: BG, messageId: 't9', toolUseId: 'tu9', tool: 'Bash', input: {} });
+      send({ type: 'tool_result', sessionId: BG, toolUseId: 'tu9', result: 'ok' });
+      send({ type: 'result', sessionId: BG, cost: 0.01, duration: 10, usage: null });
+    });
+    expect(dispatched()).toBe(1);
   });
 
   it('raises one for a turn the phone joined with only the session list saying it was busy', () => {
