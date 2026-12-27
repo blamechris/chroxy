@@ -1320,7 +1320,6 @@ export declare const ServerSessionStoppedSchema: z.ZodObject<{
     type: z.ZodLiteral<"session_stopped">;
     sessionId: z.ZodOptional<z.ZodString>;
     code: z.ZodOptional<z.ZodNumber>;
-    endedByStop: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>;
 export declare const ServerConversationIdSchema: z.ZodObject<{
     type: z.ZodLiteral<"conversation_id">;

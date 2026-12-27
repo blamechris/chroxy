@@ -887,9 +887,6 @@ export const ServerSessionStoppedSchema = z.object({
   type: z.literal('session_stopped'),
   sessionId: z.string().optional(),
   code: z.number().int().optional(),
-  // #10076: `true` when a Stop the user asked for ended the turn. Absent for a
-  // scheduler / watchdog interrupt, a provider's own cancel, and older servers.
-  endedByStop: z.boolean().optional(),
 })
 
 // #6891: the provider (SDK) reported a fresh conversation handle for a session —

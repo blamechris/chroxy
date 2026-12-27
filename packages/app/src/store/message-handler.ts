@@ -2415,20 +2415,6 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     const targetId = (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
     if (targetId) _ctx.liveTurnSessions.add(targetId);
   }
-  // #10076 — a Stop can end a turn with only `session_stopped` and no `result` (an
-  // SDK AbortError after output, and the ACP / subprocess Stops). `session_stopped`
-  // is emitted for any armed Stop, the scheduler's and watchdog's included, so the
-  // frame says whether the user asked (`endedByStop`): "Task stopped" if so, else
-  // "Task interrupted", the wording a result of that shape gets. It consumes the
-  // same live-turn mark a result does, so whichever of the two arrives first raises
-  // the one notice and the other finds no mark. It is transient (never put in
-  // history), but a frame stamped as history is skipped like a replayed result.
-  if (msg.type === 'session_stopped' && typeof msg.sessionId === 'string' && msg.sessionId &&
-    typeof msg.historySeq !== 'number' && msg.replayed !== true &&
-    _ctx.liveTurnSessions.delete(msg.sessionId)) {
-    const text = turnCompletionNoticeText(undefined, true, msg.endedByStop === true);
-    if (text !== null) pushSessionNotification(msg.sessionId, 'completed', text);
-  }
   // A phone that connects mid-turn may see no live frame before the result
   // (the turn's output so far arrives as replay); the snapshot says it's busy.
   if (msg.type === 'session_list' && Array.isArray(msg.sessions)) {

@@ -1651,3 +1651,32 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
     assert.equal(s._outgoingQueue.length, 0)
   })
 })
+
+// #10076 -- which ACP stop reasons answer a user Stop with a synthesized result.
+describe('AcpSession -- a user Stop after output (#10076)', () => {
+  function stopAfterOutput(stopReason) {
+    const { s, cleanup } = mkSession()
+    s.on('error', () => {})
+    const ev = capture(s, ['result', 'stopped'])
+    s._isBusy = true
+    s._activeTurn = { messageId: 'm-1', thinkingMessageId: null, didStreamStart: false }
+    s._turnAbort = new AbortController()
+    s.emit('stream_delta', { messageId: 'm-1', delta: 'hi' })
+    s.markStopRequested()
+    s.markIntentionalStop()
+    s._finishTurn({ stopReason })
+    cleanup()
+    return ev.map(([e, p]) => [e, p])
+  }
+  it('cancelled: a synthesized result with endedByStop, then stopped', () => {
+    const ev = stopAfterOutput('cancelled')
+    assert.deepEqual(ev.map(([e]) => e), ['result', 'stopped'])
+    assert.equal(ev[0][1].endedByStop, true)
+    assert.equal(ev[0][1].turnOutcome, undefined)
+  })
+  for (const reason of ['end_turn', 'refusal', 'max_tokens']) {
+    it(`${reason} racing an armed Stop: no result (the turn did not end because of the Stop)`, () => {
+      assert.deepEqual(stopAfterOutput(reason).map(([e]) => e), ['stopped'])
+    })
+  }
+})

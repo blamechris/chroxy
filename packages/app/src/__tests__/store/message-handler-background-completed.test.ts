@@ -347,36 +347,33 @@ describe('background completion notification wording follows the outcome (#10061
   });
 });
 
-describe('a Stop that ends a turn with only session_stopped raises one notice (#10076)', () => {
-  const stopped = (sessionId: string, extra = {}) => ({ type: 'session_stopped', sessionId, endedByStop: true, ...extra });
+describe('a Stop after output: the notice comes from the synthesized result, never from session_stopped (#10076)', () => {
+  const stopped = (sessionId: string, extra = {}) => ({ type: 'session_stopped', sessionId, ...extra });
+  // What BaseSession synthesizes for a user Stop that ended the turn after output.
+  const stopResult = { interrupted: true, endedByStop: true };
 
-  it('a background turn with output, then only session_stopped: exactly one "Task stopped"', () => {
+  it('the synthesized result, then session_stopped, then a busy snapshot: exactly one "Task stopped"', () => {
     const { send, dispatched, messages } = boot();
     turn(send, BG);
+    end(send, BG, stopResult);
+    send(stopped(BG));
+    send({ type: 'session_list', sessions: [{ sessionId: BG, name: 'Background', isBusy: true }] });
     send(stopped(BG));
     expect(messages()).toEqual(['Task stopped']);
     expect(dispatched()).toBe(1);
   });
 
-  it('an aborted result (endedByStop) then the quiet session_stopped: exactly one', () => {
-    const { send, dispatched, messages } = boot();
-    turn(send, BG);
-    end(send, BG, { interrupted: true, endedByStop: true });
-    send(stopped(BG));
-    expect(messages()).toEqual(['Task stopped']);
-    expect(dispatched()).toBe(1);
-  });
-
-  it('session_stopped first, then the result: exactly one', () => {
+  it('session_stopped alone raises nothing and does not consume the mark', () => {
     const { send, dispatched, messages } = boot();
     turn(send, BG);
     send(stopped(BG));
-    end(send, BG, { interrupted: true, endedByStop: true });
-    expect(messages()).toEqual(['Task stopped']);
-    expect(dispatched()).toBe(1);
+    send(stopped(BG, { endedByStop: true }));
+    expect(dispatched()).toBe(0);
+    end(send, BG);
+    expect(messages()).toEqual(['Task completed']);
   });
 
-  it('stopped_before_output then session_stopped: none', () => {
+  it('a stopped_before_output result then session_stopped: none', () => {
     const { send, dispatched } = boot();
     turn(send, BG);
     end(send, BG, { turnOutcome: 'stopped_before_output' });
@@ -384,59 +381,21 @@ describe('a Stop that ends a turn with only session_stopped raises one notice (#
     expect(dispatched()).toBe(0);
   });
 
-  it('a replayed session_stopped raises none and does not consume the live turn\'s mark', () => {
-    const { send, dispatched, messages } = boot();
-    send({ type: 'stream_start', sessionId: BG, messageId: 'm2' });
+  it('a replayed session_stopped raises none', () => {
+    const { send, dispatched } = boot();
     replay(send, BG, () => {
       send(stopped(BG, { replayed: true }));
       send(stopped(BG, { historySeq: 2 }));
     });
     expect(dispatched()).toBe(0);
-    end(send, BG);
-    expect(messages()).toEqual(['Task completed']);
   });
 
-  it('the active session\'s session_stopped raises none', () => {
+  it('the active session and a session with no live turn raise none', () => {
     const { send, dispatched } = boot();
     turn(send, ACTIVE);
+    end(send, ACTIVE, stopResult);
     send(stopped(ACTIVE));
-    expect(dispatched()).toBe(0);
-  });
-
-  it('session_stopped with no live turn raises none', () => {
-    const { send, dispatched } = boot();
     send(stopped(BG));
     expect(dispatched()).toBe(0);
-  });
-
-  it('a session_stopped with no sessionId raises none', () => {
-    const { send, dispatched } = boot();
-    turn(send, BG);
-    send({ type: 'session_stopped' });
-    expect(dispatched()).toBe(0);
-  });
-
-  it('a second session_stopped for the same Stop raises none', () => {
-    const { send, dispatched } = boot();
-    turn(send, BG);
-    send(stopped(BG));
-    send(stopped(BG));
-    expect(dispatched()).toBe(1);
-  });
-
-  it('a session_stopped without endedByStop (scheduler / watchdog interrupt) says "Task interrupted", once', () => {
-    const { send, dispatched, messages } = boot();
-    turn(send, BG);
-    send({ type: 'session_stopped', sessionId: BG });
-    send({ type: 'session_stopped', sessionId: BG });
-    expect(messages()).toEqual(['Task interrupted']);
-    expect(dispatched()).toBe(1);
-  });
-
-  it('a session_stopped with endedByStop says "Task stopped"', () => {
-    const { send, messages } = boot();
-    turn(send, BG);
-    send(stopped(BG));
-    expect(messages()).toEqual(['Task stopped']);
   });
 });

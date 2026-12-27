@@ -101,7 +101,7 @@ describe('BaseSession: when a user Stop leaves the marker (#9241)', () => {
       s.emit(event, payload)
       s.markStopRequested()
       s.emit('stopped', STOP)
-      assert.deepEqual(w.order(), ['stopped'])
+      assert.deepEqual(w.order(), ['result:-', 'stopped']) // #10076: a user Stop after output gets an unmarked synthesized result (no chip)
     })
   }
 
@@ -110,7 +110,7 @@ describe('BaseSession: when a user Stop leaves the marker (#9241)', () => {
     s.markStopRequested()
     s.emit('stream_delta', { messageId: 'm', delta: 'late token' })
     s.emit('stopped', STOP)
-    assert.deepEqual(w.order(), ['stopped'])
+    assert.deepEqual(w.order(), ['result:-', 'stopped'])
   })
 
   it('a prompt already open when Stop lands counts as output (hook-routed permissions skip emit)', () => {
@@ -118,7 +118,7 @@ describe('BaseSession: when a user Stop leaves the marker (#9241)', () => {
     s._pendingPermissionIds.add('hook-req')
     s.markStopRequested()
     s.emit('stopped', STOP)
-    assert.deepEqual(w.order(), ['stopped'])
+    assert.deepEqual(w.order(), ['result:-', 'stopped'])
   })
 
   it('an interrupt() that did not come through the interrupt message (markStopRequested never called) leaves no marker', () => {
@@ -273,7 +273,7 @@ describe('BaseSession: the provider must say the turn ended because of the Stop 
     assert.equal(s.getPendingPermissionCount(), 0, 'premise: nothing is pending at Stop time')
     s.markStopRequested()
     s.emit('stopped', STOP)
-    assert.deepEqual(w.order(), ['stopped'])
+    assert.deepEqual(w.order(), ['result:-', 'stopped'])
   })
 
   it('the neutral wording does not care who sent the interrupt: an agent-control-style client mints the same marker', async () => {
@@ -342,7 +342,7 @@ describe('claude-sdk (#9241)', () => {
     session._callQuery = () => fakeQuery([init, () => session.emit('stream_delta', { messageId: 'm', delta: 'hi' }), userStop, abort])
     const w = watch(session)
     await session.sendMessage('go')
-    assert.deepEqual(w.order(), ['stopped'])
+    assert.deepEqual(w.order(), ['result:-', 'stopped'])
   })
 
   it('the scheduler-style interrupt() (no markStopRequested) leaves no marker', async () => {
