@@ -154,3 +154,20 @@ export function isSingleMultiSelectForm(
     questions[0]?.multiSelect === true
   )
 }
+
+/** Why Submit is disabled while the app is not connected: the answer could not reach the server (#9689). */
+export const SUBMIT_DISCONNECTED_REASON = 'Not connected to the server, so answers cannot be sent.'
+
+/**
+ * Why Submit is disabled, counting a lost connection first (nothing the person
+ * picks helps until it is back), then the unanswered questions. Null when Submit
+ * is enabled.
+ */
+export function deriveSubmitDisabledReason(
+  questions: ChatMessageQuestion[],
+  state: MultiQuestionFormState,
+  options: { disconnected?: boolean } = {},
+): string | null {
+  if (options.disconnected === true) return SUBMIT_DISCONNECTED_REASON
+  return deriveSubmitReason(questions, state)
+}

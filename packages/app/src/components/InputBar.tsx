@@ -109,6 +109,12 @@ export interface InputBarProps {
   sendInhibited?: boolean;
   sendStatus?: string;
   /**
+   * #9689 — why the composer is disabled while the app is not connected: store-core's
+   * `deriveComposerDisabledReason`, the dashboard's sentence. Shown as visible text while
+   * `disabled`, and read as the hint of the input and Send.
+   */
+  disabledReason?: string;
+  /**
    * #9732 — why Stop is disabled while the app is not connected, worded for Stop (store-core's
    * `deriveStopDisabledReason`, the dashboard's sentences). Shown as visible text while a turn is
    * active and `disabled` is set. An interrupt that cannot reach the server is refused, never held
@@ -198,6 +204,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   disabledPlaceholder,
   sendInhibited = false,
   sendStatus,
+  disabledReason,
   interruptStatus,
   slashCommands = [],
   activityState = 'idle',
@@ -316,6 +323,8 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   }, [handleSendLongPress]);
 
   const sendBlocked = !!(disabled || sendInhibited);
+  // #9689 — the visible line that explains why Send (and the input) cannot act right now.
+  const composerBlockedReason = disabled ? disabledReason : sendInhibited ? sendStatus : undefined;
   const sendButton = (
     <HintPressable
       style={[styles.sendButton, sendBlocked && styles.sendButtonDisabled]}
@@ -325,7 +334,10 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
       accessible={sendBlocked && compactComposer ? false : undefined}
       accessibilityRole="button"
       accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
-      accessibilityHint={compactComposer ? `Long-press to switch: ${nextEnterModeHint}` : undefined}
+      accessibilityHint={[
+        composerBlockedReason,
+        compactComposer ? `Long-press to switch: ${nextEnterModeHint}` : undefined,
+      ].filter(Boolean).join(' ') || undefined}
       accessibilityActions={compactComposer ? [{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }] : undefined}
       onAccessibilityAction={compactComposer ? handleSendAccessibilityAction : undefined}
       accessibilityState={sendBlocked ? { disabled: true } : undefined}
@@ -529,6 +541,11 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           {sendStatus}
         </Text>
       ) : null}
+      {disabled && disabledReason ? (
+        <Text style={styles.sendStatus} accessibilityRole="text" testID="composer-disabled-reason">
+          {disabledReason}
+        </Text>
+      ) : null}
       {turnActive && disabled && interruptStatus ? (
         <Text style={styles.sendStatus} accessibilityRole="text" testID="composer-stop-status">
           {interruptStatus}
@@ -568,6 +585,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           autoCorrect={viewMode === 'chat'}
           editable={!disabled}
           accessibilityState={a11yDisabled}
+          accessibilityHint={disabled ? disabledReason : undefined}
           testID="chat-message-input"
         />
         {showAttachMenu ? (

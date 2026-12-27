@@ -15,7 +15,7 @@ import { View, Text, Pressable, StyleSheet, AccessibilityInfo } from 'react-nati
 import { useConnectionStore } from '../store/connection';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { COLORS } from '../constants/colors';
-import { formatElapsedSince } from '@chroxy/store-core';
+import { formatElapsedSince, deriveCheckInDisabledReason } from '@chroxy/store-core';
 
 export function CheckInChip() {
   // Each `inactivity_warning` from the server replaces the slot with a
@@ -26,9 +26,10 @@ export function CheckInChip() {
     return id ? s.sessionStates[id]?.inactivityWarning ?? null : null;
   });
   const sendInput = useConnectionStore((s) => s.sendInput);
-  const isConnected = useConnectionLifecycleStore(
-    (s) => s.connectionPhase === 'connected',
-  );
+  const connectionPhase = useConnectionLifecycleStore((s) => s.connectionPhase);
+  const isConnected = connectionPhase === 'connected';
+  // #9689 — why the button is disabled, shown as text (a phone has no hover).
+  const disabledReason = deriveCheckInDisabledReason(connectionPhase);
 
   // Re-render once per second so the elapsed label stays current while
   // the warning is outstanding. Cleared by the store on activity or on
@@ -74,6 +75,7 @@ export function CheckInChip() {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Send check-in: ${warning.prefab}`}
+        accessibilityHint={disabledReason ?? undefined}
         accessibilityState={{ disabled: !isConnected }}
         disabled={!isConnected}
         onPress={handleCheckIn}
@@ -91,6 +93,11 @@ export function CheckInChip() {
       >
         <Text style={styles.buttonLabel}>{warning.prefab}</Text>
       </Pressable>
+      {disabledReason ? (
+        <Text style={styles.disabledReason} testID="check-in-disabled-reason">
+          {disabledReason}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -100,6 +107,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
+    flexWrap: 'wrap',
     paddingHorizontal: 10,
     paddingVertical: 4,
     marginHorizontal: 12,
@@ -133,6 +141,11 @@ const styles = StyleSheet.create({
   },
   buttonDisabled: {
     opacity: 0.5,
+  },
+  disabledReason: {
+    fontSize: 12,
+    color: COLORS.textSecondary,
+    flexShrink: 1,
   },
   buttonLabel: {
     color: COLORS.backgroundPrimary,

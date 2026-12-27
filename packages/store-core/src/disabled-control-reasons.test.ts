@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest'
 import type { ConnectionPhase } from './types/connection'
 import {
   AUTO_GATE_OFF_NOTE,
+  CHECK_IN_DISABLED_REASONS,
+  CONNECTION_MISSING_REASON,
+  PROVIDER_CREDENTIALS_MISSING_TEXT,
+  deriveCheckInDisabledReason,
+  deriveCreateBlockedByConnectionReason,
+  deriveUnreadyProviderNotes,
   COMPOSER_DISABLED_PLACEHOLDERS,
   COMPOSER_DISABLED_REASONS,
   COMPOSER_DISCONNECTED_RECONNECT_REASON,
@@ -361,5 +367,51 @@ describe('resolveConnectionChoice (#9747)', () => {
     ['the list came back empty: kept, not cleared', 'key', [], false, 'key'],
   ] as const)('%s', (_name, current, connections, changed, expected) => {
     expect(resolveConnectionChoice(current, connections, changed)).toBe(expected)
+  })
+})
+
+describe('deriveCheckInDisabledReason (#9689)', () => {
+  it.each(Object.keys(CHECK_IN_DISABLED_REASONS))('%s has a sentence', (phase) => {
+    expect(deriveCheckInDisabledReason(phase as ConnectionPhase)).toBe(CHECK_IN_DISABLED_REASONS[phase as keyof typeof CHECK_IN_DISABLED_REASONS])
+  })
+  it('is null when connected', () => {
+    expect(deriveCheckInDisabledReason('connected')).toBeNull()
+  })
+})
+
+describe('deriveUnreadyProviderNotes (#9689)', () => {
+  it('lists only unready providers, hint first then detail then the fallback', () => {
+    const notes = deriveUnreadyProviderNotes([
+      { id: 'a', label: 'Alpha', ready: true, auth: { hint: 'x' } },
+      { id: 'b', label: 'Beta', ready: false, auth: { hint: 'Run `beta login`', detail: 'no key' } },
+      { id: 'c', label: 'Gamma', ready: false, auth: { hint: '', detail: 'no key' } },
+      { id: 'd', label: 'Delta', ready: false },
+    ])
+    expect(notes).toEqual([
+      { id: 'b', text: 'Beta: Run `beta login`' },
+      { id: 'c', text: 'Gamma: no key' },
+      { id: 'd', text: `Delta: ${PROVIDER_CREDENTIALS_MISSING_TEXT}` },
+    ])
+  })
+  it('shortens a long message and tolerates no list', () => {
+    const [note] = deriveUnreadyProviderNotes([{ id: 'a', label: 'A', ready: false, auth: { hint: 'x'.repeat(500) } }])
+    expect(note!.text.length).toBeLessThanOrEqual(3 + CONNECTION_NOTE_MESSAGE_MAX)
+    expect(deriveUnreadyProviderNotes(undefined)).toEqual([])
+  })
+})
+
+describe('deriveCreateBlockedByConnectionReason (#9689)', () => {
+  const conn = (state: string, message?: string | null) => ({ readiness: { state, message } })
+  it('is null when nothing is chosen or the connection is ready', () => {
+    expect(deriveCreateBlockedByConnectionReason({ connectionId: '', selectedConnection: undefined })).toBeNull()
+    expect(deriveCreateBlockedByConnectionReason({ connectionId: 'k', selectedConnection: conn('ready') })).toBeNull()
+  })
+  it('says the connection is gone when it is chosen but not listed', () => {
+    expect(deriveCreateBlockedByConnectionReason({ connectionId: 'k', selectedConnection: undefined })).toBe(CONNECTION_MISSING_REASON)
+  })
+  it('uses the daemon message, or the plain fallback, for a blocked or unsupported connection', () => {
+    expect(deriveCreateBlockedByConnectionReason({ connectionId: 'k', selectedConnection: conn('blocked', 'No API key set.') })).toBe('No API key set.')
+    expect(deriveCreateBlockedByConnectionReason({ connectionId: 'k', selectedConnection: conn('blocked', null) })).toBe('Not ready.')
+    expect(deriveCreateBlockedByConnectionReason({ connectionId: 'k', selectedConnection: conn('unsupported') })).toBe('Not supported on this host.')
   })
 })

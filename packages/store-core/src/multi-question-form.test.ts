@@ -5,6 +5,8 @@ import {
   buildAnswersMap,
   computeCanSubmit,
   deriveSubmitReason,
+  deriveSubmitDisabledReason,
+  SUBMIT_DISCONNECTED_REASON,
   isQuestionAnswered,
   isSingleMultiSelectForm,
   setSingleSelect,
@@ -185,5 +187,16 @@ describe('submit reason (#8222)', () => {
     const questions = [multiQ('Q1'), singleQ('Q2'), multiQ('Q3')]
     expect(deriveSubmitReason(questions, empty)).toBe('Choose an answer for 1 more question to submit.')
     expect(deriveSubmitReason(questions, { ...empty, singleSelectByIdx: { 1: 'A' } })).toBeNull()
+  })
+})
+
+describe('deriveSubmitDisabledReason (#9689)', () => {
+  const empty = { singleSelectByIdx: {}, multiSelectByIdx: {} }
+  it('says disconnected first, even when every question is answered', () => {
+    expect(deriveSubmitDisabledReason([multiQ('Q')], empty, { disconnected: true })).toBe(SUBMIT_DISCONNECTED_REASON)
+  })
+  it('otherwise counts the unanswered questions, or is null', () => {
+    expect(deriveSubmitDisabledReason([singleQ('Q')], empty)).toBe('Choose an answer for 1 more question to submit.')
+    expect(deriveSubmitDisabledReason([multiQ('Q')], empty)).toBeNull()
   })
 })

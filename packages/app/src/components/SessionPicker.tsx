@@ -12,6 +12,7 @@ import {
   LayoutChangeEvent,
 } from 'react-native';
 import { useShallow } from 'zustand/react/shallow';
+import { SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core';
 import { SESSION_NAME_MAX_LENGTH } from '@chroxy/protocol';
 import { useConnectionStore } from '../store/connection';
 import type { ConnectionState, SessionInfo, SessionHealth } from '../store/connection';
@@ -127,7 +128,7 @@ function SessionPill({ session, isActive, health, notificationCount, pendingShel
       accessibilityRole="tab"
       accessibilityLabel={`Session ${session.name}${providerInfo ? `, ${providerInfo.short} provider` : ''}${session.worktree ? ', isolated worktree' : ''}${showPendingPermission ? ', waiting for your permission' : ''}${showPendingShells ? `, waiting on ${pendingShellCount} background ${pendingShellCount === 1 ? 'shell' : 'shells'}` : ''}${session.starting ? ', starting' : ''}`}
       accessibilityState={{ selected: isActive, disabled: session.starting === true }}
-      accessibilityHint={isCrashed ? 'Session has crashed and needs attention' : showPendingPermission ? 'Session is waiting for you to allow or deny a permission request' : showBusy ? 'Session is currently processing' : showPendingShells ? 'Session is idle but waiting on a backgrounded shell' : undefined}
+      accessibilityHint={session.starting ? SESSION_STARTING_REASON : isCrashed ? 'Session has crashed and needs attention' : showPendingPermission ? 'Session is waiting for you to allow or deny a permission request' : showBusy ? 'Session is currently processing' : showPendingShells ? 'Session is idle but waiting on a backgrounded shell' : undefined}
     >
       {hasIndicators && (
         <View style={styles.indicators} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
@@ -141,6 +142,12 @@ function SessionPill({ session, isActive, health, notificationCount, pendingShel
       <Text style={[styles.pillText, isActive && styles.pillTextActive, isCrashed && styles.pillTextCrashed]} numberOfLines={1}>
         {session.name}
       </Text>
+      {session.starting && (
+        // #9689 — the reason the pill is dimmed and will not open, as text: a phone has no hover.
+        <Text style={styles.startingText} numberOfLines={1} accessibilityElementsHidden importantForAccessibility="no">
+          {SESSION_STARTING_TEXT}
+        </Text>
+      )}
       {providerInfo && (
         <View
           style={styles.providerBadge}
@@ -637,6 +644,12 @@ const styles = StyleSheet.create({
   // #8875 — a starting session is listed but not openable yet.
   pillStarting: {
     opacity: 0.5,
+  },
+  startingText: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontStyle: 'italic',
+    flexShrink: 0,
   },
   pillActive: {
     backgroundColor: COLORS.accentBlueLight,

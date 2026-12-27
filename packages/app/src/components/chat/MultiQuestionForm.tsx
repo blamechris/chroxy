@@ -33,6 +33,7 @@ import {
   // shared with the dashboard's MultiQuestionForm.
   buildAnswersMap,
   computeCanSubmit,
+  deriveSubmitDisabledReason,
   setSingleSelect,
   toggleMultiSelect,
   type ChatMessageQuestion,
@@ -96,6 +97,13 @@ export function MultiQuestionForm({ questions, onSubmit, disabled = false }: Mul
 
   const canSubmit = computeCanSubmit(questions, { singleSelectByIdx, multiSelectByIdx });
 
+  // #9689 — why Submit is disabled, from the same rule as `canSubmit`.
+  const submitReason = deriveSubmitDisabledReason(
+    questions,
+    { singleSelectByIdx, multiSelectByIdx },
+    { disconnected: disabled },
+  );
+
   const handleSubmit = () => {
     if (submittedRef.current || !canSubmit || disabled) return;
     submittedRef.current = true;
@@ -157,6 +165,7 @@ export function MultiQuestionForm({ questions, onSubmit, disabled = false }: Mul
         testID="question-multi-submit"
         accessibilityRole="button"
         accessibilityLabel="Submit answers"
+        accessibilityHint={submitReason ?? undefined}
         accessibilityState={{ disabled: !canSubmit || disabled }}
         disabled={!canSubmit || disabled}
         style={[styles.submitButton, (!canSubmit || disabled) && styles.submitButtonDisabled]}
@@ -164,6 +173,11 @@ export function MultiQuestionForm({ questions, onSubmit, disabled = false }: Mul
       >
         <Text style={styles.submitButtonText}>Submit</Text>
       </TouchableOpacity>
+      {submitReason ? (
+        <Text style={styles.submitReason} testID="question-multi-submit-reason">
+          {submitReason}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -219,6 +233,10 @@ const styles = StyleSheet.create({
   },
   submitButtonDisabled: {
     opacity: 0.4,
+  },
+  submitReason: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
   },
   submitButtonText: {
     color: '#fff',
