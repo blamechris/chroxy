@@ -381,31 +381,37 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
   })
 
   describe('a follow-up shifted off the queue for dispatch (#10063)', () => {
-    it('is not listed as queued before its dequeue is announced', async () => {
+    it('is still listed in that tick (the send may never run), and gone once the send ran', async () => {
       const ctx = busyWithB()
+      ctx.session.completeTurn() // shifts B; the deferred send runs on the next tick
       assert.deepEqual(ctx.session.getQueuedFollowUps(), [{ id: 'm-B', text: 'B' }])
-      ctx.session.completeTurn() // shifts B; the dequeue is announced on the next tick
-      assert.deepEqual(ctx.session.getQueuedFollowUps(), [], 'excluded while in flight')
       await tick()
       assert.deepEqual(ctx.session.getQueuedFollowUps(), [])
     })
 
-    it('a live close in that tick does not archive the sent prompt as not sent', async () => {
+    it('a close in that tick, with teardown setting _destroying, archives it as not sent and sends nothing', async () => {
       const ctx = busyWithB()
       ctx.session.completeTurn()
+      dispatched.length = 0
+      ctx.session._destroying = true // what a real provider's destroy() does
       ctx.mgr.destroySession(ctx.sid)
       await ctx.mgr.whenArchiveIdle()
+      await tick()
+      assert.deepEqual(dispatched, [], 'the provider received no send')
       const [row] = ctx.mgr.listArchivedSessions().sessions
       const { entries } = await ctx.mgr.getArchivedSessionHistory(row.archiveId)
-      assert.equal(entries.find((e) => e.messageId === 'm-B').notSentReason, undefined)
+      assert.equal(entries.find((e) => e.messageId === 'm-B').notSentReason, 'start_failed')
     })
 
-    it('keeps the other queued entries listed', async () => {
+    it('a record written in that tick is replaced by the persist the send triggers', async () => {
       const ctx = busyWithB()
-      send(ctx, 'C', 'm-C')
+      ctx.mgr._flushPersist()
       ctx.session.completeTurn()
-      assert.deepEqual(ctx.session.getQueuedFollowUps(), [{ id: 'm-C', text: 'C' }])
+      ctx.mgr._flushPersist()
+      assert.deepEqual(saved(ctx).pendingFollowUps, [{ id: 'm-B', text: 'B' }], 'listed while in flight')
       await tick()
+      await ctx.mgr._persistence.whenIdle()
+      assert.equal('pendingFollowUps' in saved(ctx), false)
     })
   })
 
