@@ -352,16 +352,28 @@ describe('redaction runs in linear time on hostile input (#9970)', () => {
 
 describe('redaction cost grows linearly with line length (#9970)', () => {
   const opts = { home: FAKE_HOME, hostnames: ['host.example.org'] }
-  const median = (xs) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)]
-  const cost = (text) => {
-    redactCloudflaredOutput(text, opts) // warm up
-    const runs = []
-    for (let i = 0; i < 5; i++) {
-      const t0 = process.hrtime.bigint()
-      redactCloudflaredOutput(text, opts)
-      runs.push(Number(process.hrtime.bigint() - t0) / 1e6)
+  const once = (text) => {
+    const t0 = process.hrtime.bigint()
+    redactCloudflaredOutput(text, opts)
+    return Number(process.hrtime.bigint() - t0) / 1e6
+  }
+  // #10028 — the timings are a few milliseconds, so a GC pause or a busy
+  // runner can break one comparison on its own. Small and large runs are
+  // interleaved, so a slow stretch lands on both sizes; the minimum of the runs
+  // is the cost (noise only ever adds time); and a failed ratio is measured
+  // again before it counts. A quadratic redactor quadruples on every attempt,
+  // so the retries cost the check none of its power.
+  const RUNS = 7
+  const ATTEMPTS = 3
+  const costs = (smallText, largeText) => {
+    once(smallText); once(largeText) // warm up
+    let small = Infinity
+    let large = Infinity
+    for (let i = 0; i < RUNS; i++) {
+      small = Math.min(small, once(smallText))
+      large = Math.min(large, once(largeText))
     }
-    return median(runs)
+    return { small, large }
   }
   const shapes = {
     'dotted labels': (n) => 'a.'.repeat(n / 2),
@@ -382,9 +394,15 @@ describe('redaction cost grows linearly with line length (#9970)', () => {
   for (const [name, make] of Object.entries(shapes)) {
     it(`32 KB costs less than about 3x 16 KB: ${name}`, () => {
       // Called directly, so the 4 KB tail cut does not hide the growth.
-      const small = cost(make(16384))
-      const large = cost(make(32768))
-      assert.ok(large < 3 * small + 1, `16KB ${small.toFixed(2)}ms, 32KB ${large.toFixed(2)}ms`)
+      const smallText = make(16384)
+      const largeText = make(32768)
+      const seen = []
+      for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+        const { small, large } = costs(smallText, largeText)
+        seen.push(`16KB ${small.toFixed(2)}ms, 32KB ${large.toFixed(2)}ms`)
+        if (large < 3 * small + 1) return
+      }
+      assert.fail(`32 KB cost more than 3x 16 KB on every attempt: ${seen.join('; ')}`)
     })
   }
 })
