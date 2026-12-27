@@ -47,8 +47,20 @@ const cpuMs = (fn) => {
 const dashes = (label) => ['-----', label, '-----'].join('')
 
 const GRAMMAR = [
-  [SENSITIVE_PATTERNS[0], ['Bearer ' + ' '.repeat(64), 'Bearer\t', 'Bearer ab', 'Bearer abcdefg ', 'Bearer Bearer ']],
-  [SENSITIVE_PATTERNS[1], [
+  [SENSITIVE_PATTERNS[0], [
+    'a', 'a-', 'a.b+', 'a://', 'a://user', 'a://user:', 'a://user:near-miss',
+    'a://user:with:colons:', 'a://user:demo@host ', 'a://user:demo/path ',
+    'a://user:demo?query ', 'a://user:demo#fragment ', 'a://user@host:1234 ',
+    "a://user:it's-demo@host ", 'a://user:demo@pass@host ', 'a://user:demo@',
+    'a://user:demo '.repeat(2), 'a://user:demo:a://user:',
+    'a://user@team:demo@pass@host ', 'a://user@team@team',
+    '//user@team:demo@pass@host ', '//user:near-miss', '// note: x@y ',
+    'a://user' + '@'.repeat(4096) + ':demo@host ', 'a://user:' + '@'.repeat(4096) + 'host ',
+    '//user' + '@'.repeat(4096) + ':demo@host ', '//user:' + '@'.repeat(4096) + 'host ',
+    '//'.repeat(4096) + 'user:demo@host ', '(//user:near-miss',
+  ]],
+  [SENSITIVE_PATTERNS[1], ['Bearer ' + ' '.repeat(64), 'Bearer\t', 'Bearer ab', 'Bearer abcdefg ', 'Bearer Bearer ']],
+  [SENSITIVE_PATTERNS[2], [
     'token' + ' '.repeat(64), 'token=' + ' '.repeat(64), 'secret:\t', 'token= ',
     'token="', "token='", 'token=\\"', 'token="' + 'x'.repeat(1100), "password='" + 'y'.repeat(1030),
     'token=\\"' + 'z'.repeat(1030), 'api_key": "a\\"', 'token=abcdefg', 'token=' + 'a'.repeat(7) + ' ',
@@ -244,6 +256,8 @@ describe('the escape-aware pass is linear too', () => {
   const FRAGMENTS = [
     'a', 'word ', 'a\x1b[1m', '\x1b[', '\x1b]', '\x1b]title\x07', '\x01', 'sk-ant-api03-' + 'A'.repeat(20) + '\x1b[1m',
     'token=abc\x1b[0mdefghij ', 'eyJ-', '\x1b[0;1;' + '1;'.repeat(30),
+    'a://user@team:demo\x1b[31m@pass@host ', '//user@team:demo\x1b[31m@pass@host ',
+    'a://user:' + '@'.repeat(4096) + 'host ', '//'.repeat(4096) + 'user:demo@host ',
   ]
 
   it('finishes every 8 KiB, 64 KiB and 256 KiB input in bounded time', { timeout: 120_000 }, async () => {
@@ -500,7 +514,7 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
   })
 
   it('a non-string is masked without using the one warning a real failure needs', async () => {
-    const pattern = SENSITIVE_PATTERNS[0]
+    const pattern = SENSITIVE_PATTERNS[1]
     await settle()
     resetRedactionFallbackWarningForTest()
     const seen = []
@@ -525,7 +539,7 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
   })
 
   it('redactValue masks everything when a pattern throws', () => {
-    const pattern = SENSITIVE_PATTERNS[0]
+    const pattern = SENSITIVE_PATTERNS[1]
     Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
     try {
       assert.equal(redactValue('anything at all'), '[REDACTED]')
@@ -538,7 +552,7 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
   it('a fallback says so once: one process warning with a code and the error name only, none for the second', async () => {
     const warnings = []
     const onWarning = (w) => warnings.push(w)
-    const pattern = SENSITIVE_PATTERNS[0]
+    const pattern = SENSITIVE_PATTERNS[1]
     const forceThrow = () => {
       Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('secret-looking message abcdefgh12345') } })
       try {

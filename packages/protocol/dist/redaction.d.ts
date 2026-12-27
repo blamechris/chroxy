@@ -14,7 +14,7 @@ export function resetRedactionFallbackWarningForTest(): void;
  * existing redaction behavior, hoisted so the tool-broadcast path reuses the
  * exact same patterns and replacement rules.
  *
- * - `SENSITIVE_PATTERNS` keep the key name and redact only the value.
+ * - `SENSITIVE_PATTERNS` keep the key name or URL prefix and redact only the secret.
  * - `API_KEY_PATTERNS` redact the whole match (bare `[REDACTED]`).
  *
  * @param {string} msg
