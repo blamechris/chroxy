@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { renderHook, act, cleanup } from '@testing-library/react'
+import { FOLDER_PATH_MAX_LENGTH } from '@chroxy/protocol'
 import { splitPath, usePathAutocomplete } from './usePathAutocomplete'
 
 // Stable mock functions (never reassigned — prevents infinite re-render loops)
@@ -150,5 +151,20 @@ describe('usePathAutocomplete', () => {
     })
 
     expect(result.current.suggestions).toEqual([])
+  })
+})
+
+describe('usePathAutocomplete path limit (#9797)', () => {
+  const at = (n: number) => '/' + 'a'.repeat(n - 2) + '/'
+  it('looks up a path at the daemon limit', () => {
+    renderHook(() => usePathAutocomplete(at(FOLDER_PATH_MAX_LENGTH)))
+    act(() => { vi.advanceTimersByTime(300) })
+    expect(mockRequestDirectoryListing).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends no lookup for a path past the daemon limit', () => {
+    renderHook(() => usePathAutocomplete(at(FOLDER_PATH_MAX_LENGTH + 1)))
+    act(() => { vi.advanceTimersByTime(300) })
+    expect(mockRequestDirectoryListing).not.toHaveBeenCalled()
   })
 })

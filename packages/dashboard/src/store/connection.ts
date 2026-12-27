@@ -164,7 +164,7 @@ import { cancelPermissionModeNotice } from './permission-mode-notice';
 import type { EvaluatorResultPayload, ArchivePolicy } from './types';
 // #6871: the scheduled-task create/update payload shape (wire contract).
 import type { ScheduledTaskInput } from '@chroxy/protocol';
-import { CLIENT_CAPABILITIES, DEFAULT_PROVIDER, INPUT_DATA_MAX_CHARS } from '@chroxy/protocol';
+import { CLIENT_CAPABILITIES, DEFAULT_PROVIDER, INPUT_DATA_MAX_CHARS, isFolderPathWithinLimit } from '@chroxy/protocol';
 import {
   migrateSessionDefaults,
   persistSessionDefault,
@@ -2246,7 +2246,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // went on the wire (false = socket closed).
   requestSessionPreset: (cwd: string): boolean => {
     const { socket } = get();
-    if (!cwd || !socket || socket.readyState !== WebSocket.OPEN) return false;
+    if (!cwd || !isFolderPathWithinLimit(cwd) || !socket || socket.readyState !== WebSocket.OPEN) return false;
     wsSend(socket, { type: 'session_preset_get', cwd });
     return true;
   },
@@ -5832,6 +5832,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const { socket, serverCapabilities } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN) { onNotSent?.(); return () => {}; }
     if (serverCapabilities.directoryListingRequestIdV1 !== true) return () => {};
+    // #9797: a path over the daemon's limit would only be refused; send nothing.
+    if (!isFolderPathWithinLimit(path)) return () => {};
     const cancel = registerDirectoryListingRequest(requestId, cb);
     if (!wsSend(socket, { type: 'list_directory', path, requestId })) { cancel(); onNotSent?.(); }
     return cancel;
@@ -5840,6 +5842,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   requestDirectoryListing: (path?: string) => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
+      // #9797: a path over the daemon's limit would only be refused; send nothing.
+      if (path && !isFolderPathWithinLimit(path)) return;
       const msg: Record<string, string> = { type: 'list_directory' };
       if (path) msg.path = path;
       wsSend(socket, msg);
@@ -5854,6 +5858,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   requestGitRepoCheck: (path: string, requestId: string) => {
     const { socket } = get();
+    if (!isFolderPathWithinLimit(path)) return; // #9797
     if (socket && socket.readyState === WebSocket.OPEN) {
       wsSend(socket, { type: 'check_git_repo', path, requestId });
     }

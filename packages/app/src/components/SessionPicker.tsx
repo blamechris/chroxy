@@ -12,6 +12,7 @@ import {
   LayoutChangeEvent,
 } from 'react-native';
 import { useShallow } from 'zustand/react/shallow';
+import { SESSION_NAME_MAX_LENGTH } from '@chroxy/protocol';
 import { useConnectionStore } from '../store/connection';
 import type { ConnectionState, SessionInfo, SessionHealth } from '../store/connection';
 // #5759 — the "live permission prompt" rule is store-core's, shared with the
@@ -534,6 +535,7 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
             <TextInput
               style={styles.renameInput}
               value={renameText}
+              maxLength={SESSION_NAME_MAX_LENGTH}
               onChangeText={setRenameText}
               autoFocus
               selectTextOnFocus

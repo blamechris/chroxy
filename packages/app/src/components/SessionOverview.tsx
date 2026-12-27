@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { useShallow } from 'zustand/react/shallow';
 import { bumpRenderCount, formatCostOverview, isEarlierHistoryNote, isTurnOutcomeMarker } from '@chroxy/store-core';
+import { SESSION_NAME_MAX_LENGTH } from '@chroxy/protocol';
 import { useConnectionStore } from '../store/connection';
 import type { ConnectionState, SessionHealth, SessionState, SessionNotification } from '../store/types';
 import { Icon, type IconName } from './Icon';
@@ -541,6 +542,7 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
             <TextInput
               style={styles.renameInput}
               value={renameText}
+              maxLength={SESSION_NAME_MAX_LENGTH}
               onChangeText={setRenameText}
               autoFocus
               selectTextOnFocus

@@ -16,6 +16,7 @@
 import { z } from 'zod';
 import { CODEX_SANDBOX_MODES } from "../codex.js";
 import { AGENT_DETAIL_LIMITS, AGENT_SOURCES } from "../agent-detail.js";
+import { SESSION_NAME_MAX_LENGTH, FOLDER_PATH_MAX_LENGTH } from "../input-limits.js";
 import { isWellFormedThinkingLevel, THINKING_LEVEL_MAX_LENGTH } from "../thinking-levels.js";
 // -- Attachment schema (reusable) --
 const BinaryAttachmentSchema = z.object({
@@ -794,10 +795,10 @@ export const CreateSessionSchema = z.object({
     // client omits it, and an old daemon ignores it.
     requestId: CreateSessionRequestIdSchema.optional(),
     connectionId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/).optional(),
-    name: z.string().max(200).optional(),
+    name: z.string().max(SESSION_NAME_MAX_LENGTH).optional(),
     // Sent by the naming form for a deliberately entered label, never for a copied title.
     nameExplicit: z.boolean().optional(),
-    cwd: z.string().max(4096).optional(),
+    cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     provider: z.string().max(256).optional(),
     model: z.string().max(256).optional(),
     permissionMode: z.enum(['approve', 'acceptEdits', 'auto', 'plan']).optional(),
@@ -839,7 +840,7 @@ export const DestroySessionSchema = z.object({
 export const RenameSessionSchema = z.object({
     type: z.literal('rename_session'),
     sessionId: z.string().max(256),
-    name: z.string().max(200),
+    name: z.string().max(SESSION_NAME_MAX_LENGTH),
 });
 export const RegisterPushTokenSchema = z.object({
     type: z.literal('register_push_token'),
@@ -1010,7 +1011,7 @@ export const UserQuestionResponseSchema = z.object({
 });
 export const ListDirectorySchema = z.object({
     type: z.literal('list_directory'),
-    path: z.string().max(4096).optional(),
+    path: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     // #8303 — optional correlation id, echoed on the `directory_listing` reply so
     // a caller that wants only ITS answer (the New Session browsability probe)
     // can tell it from autocomplete's and the picker's. Same bound as the other
@@ -1021,7 +1022,7 @@ export const ListDirectorySchema = z.object({
 // repo before enabling the worktree switch. Reply: `git_repo_check_result`.
 export const CheckGitRepoSchema = z.object({
     type: z.literal('check_git_repo'),
-    path: z.string().max(4096),
+    path: z.string().max(FOLDER_PATH_MAX_LENGTH),
     requestId: z.string().max(200).optional(),
 });
 export const BrowseFilesSchema = z.object({
@@ -1455,7 +1456,7 @@ export const RemoveRepoSchema = z.object({
 // Read the resolved preset for a repo path (the per-repo drawer's load).
 export const SessionPresetGetSchema = z.object({
     type: z.literal('session_preset_get'),
-    cwd: z.string().min(1).max(4096),
+    cwd: z.string().min(1).max(FOLDER_PATH_MAX_LENGTH),
     requestId: z.string().max(128).optional(),
 });
 // Write (or clear) the DAEMON-side override for a repo path. A daemon override

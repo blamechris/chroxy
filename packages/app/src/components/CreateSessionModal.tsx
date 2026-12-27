@@ -22,6 +22,8 @@ import {
   DEFAULT_PROVIDER,
   CODEX_PROVIDER,
   CODEX_SANDBOX_MODE_META,
+  FOLDER_PATH_MAX_LENGTH,
+  SESSION_NAME_MAX_LENGTH,
   type CodexSandboxMode,
 } from '@chroxy/protocol';
 
@@ -324,6 +326,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
               placeholder="Optional"
               placeholderTextColor="#555"
               value={name}
+              maxLength={SESSION_NAME_MAX_LENGTH}
               onChangeText={setName}
               autoCapitalize="none"
               autoCorrect={false}
@@ -338,6 +341,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
                 placeholder="Server default"
                 placeholderTextColor="#555"
                 value={cwd}
+                maxLength={FOLDER_PATH_MAX_LENGTH}
                 onChangeText={setCwd}
                 autoCapitalize="none"
                 autoCorrect={false}

@@ -6,6 +6,7 @@
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useConnectionStore } from '../store/connection'
+import { isFolderPathWithinLimit } from '@chroxy/protocol'
 import type { DirectoryListing } from '../store/types'
 
 /** Split a path into the parent directory and the partial segment being typed.
@@ -81,7 +82,8 @@ export function usePathAutocomplete(input: string) {
   }, [])
 
   useEffect(() => {
-    if (!input || input.length < 2) {
+    // #9797: a path past the daemon's limit is only refused; look nothing up.
+    if (!input || input.length < 2 || !isFolderPathWithinLimit(input)) {
       setSuggestions(none)
       releaseSlot()
       return
