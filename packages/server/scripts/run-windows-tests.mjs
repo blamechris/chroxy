@@ -41,6 +41,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { killProcessTree } from '../src/platform.js'
 import { readFileSync, rmSync, existsSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve, dirname, join, relative, sep } from 'node:path'
@@ -52,6 +53,19 @@ const SERVER_ROOT = resolve(HERE, '..')
 // Conservative against CreateProcessW's 32,767. Leaves room for the node path,
 // the flags, and growth inside a single batch.
 const DEFAULT_MAX_ARGV_BYTES = 24000
+
+// Node's five-minute --test-timeout leaves headroom over the suite's explicit
+// 120s per-test budgets, including concurrent Windows scheduling. The windows-slow
+// manifest rows (IDE walks/cache) remain exempt; opt-in live-cluster K8s tests
+// have their own 840s CLI budget. A timed-out test can still hold an open handle,
+// so pair this with a six-minute stdout inactivity watchdog that kills the batch
+// tree. Its extra minute lets Node report the test timeout first; resetting on
+// output lets healthy multi-test batches run longer than six minutes in total.
+// Only stdout counts as activity (stderr is inherited). Node may hold one
+// file's TAP output while an earlier file finishes, so a batch can be silent
+// for a while without being stuck; six minutes covers that in this suite.
+const TEST_TIMEOUT_MS = 300_000
+const DEFAULT_BATCH_IDLE_MS = 360_000
 
 // The collapse floor, on the side that actually EXECUTES the tests. The Linux
 // gate carries one via its .sh wrapper, but that wrapper cannot run on the
@@ -69,6 +83,11 @@ function usageError(message) {
 const args = process.argv.slice(2)
 let printPlan = false
 let maxArgvBytes = DEFAULT_MAX_ARGV_BYTES
+let batchIdleMs = DEFAULT_BATCH_IDLE_MS
+// After a watchdog kill, how long to wait for the batch's pipes to close.
+let killGraceMs = 30_000
+// Test seam: skip the tree kill so the no-close escape path can be exercised.
+let simulateFailedKill = false
 let concurrency = null
 let testsRoot = null
 let manifestPath = null
@@ -89,6 +108,9 @@ for (let i = 0; i < args.length; i++) {
   const a = args[i]
   if (a === '--print-plan') printPlan = true
   else if (a === '--max-argv-bytes') { maxArgvBytes = Number(valueFor(a, i)); i++ }
+  else if (a === '--batch-idle-ms') { batchIdleMs = Number(valueFor(a, i)); i++ }
+  else if (a === '--kill-grace-ms') { killGraceMs = Number(valueFor(a, i)); i++ }
+  else if (a === '--simulate-failed-kill') simulateFailedKill = true
   else if (a === '--test-concurrency') { concurrency = valueFor(a, i); i++ }
   else if (a === '--tests-root') { testsRoot = valueFor(a, i); i++ }
   else if (a === '--manifest') { manifestPath = valueFor(a, i); i++ }
@@ -102,6 +124,13 @@ if (!Number.isInteger(minFiles) || minFiles < 0) {
 
 if (!Number.isInteger(maxArgvBytes) || maxArgvBytes < 200) {
   usageError(`--max-argv-bytes must be an integer >= 200, got ${maxArgvBytes}`)
+}
+
+if (!Number.isInteger(batchIdleMs) || batchIdleMs <= 0 || batchIdleMs > 2_147_483_647) {
+  usageError(`--batch-idle-ms must be an integer between 1 and 2147483647, got ${batchIdleMs}`)
+}
+if (!Number.isInteger(killGraceMs) || killGraceMs <= 0 || killGraceMs > 2_147_483_647) {
+  usageError(`--kill-grace-ms must be an integer between 1 and 2147483647, got ${killGraceMs}`)
 }
 
 testsRoot = testsRoot ? resolve(testsRoot) : join(SERVER_ROOT, 'tests')
@@ -249,6 +278,7 @@ for (let b = 0; b < batches.length; b++) {
   const argv = [
     ...(hasSetup ? ['--import', pathToFileURL(SETUP).href] : []),
     '--experimental-test-module-mocks',
+    `--test-timeout=${TEST_TIMEOUT_MS}`,
     '--test-reporter=tap', '--test-reporter-destination=stdout',
     `--test-reporter=${pathToFileURL(REPORTER).href}`, `--test-reporter-destination=${manifestOut}`,
   ]
@@ -257,11 +287,42 @@ for (let b = 0; b < batches.length; b++) {
 
   const captured = await new Promise((res, rej) => {
     let out = ''
+    let watchdogFired = false
+    let lastOutputAt = Date.now()
+    let idleTimer
     const child = spawn(process.execPath, argv, {
       cwd: PKG_ROOT,
       stdio: ['inherit', 'pipe', 'inherit'],
       shell: false,
     })
+    let escapeTimer
+    const finish = (code, signal) => {
+      clearTimeout(idleTimer)
+      clearTimeout(escapeTimer)
+      res({ out, code, signal, watchdogFired })
+    }
+    const armWatchdog = () => {
+      if (watchdogFired) return
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        watchdogFired = true
+        const lastLine = out.trimEnd().split('\n').at(-1) || `(no TAP output; files: ${batch.join(', ')})`
+        console.error(
+          `\n[run-windows-tests] FAIL: batch ${b + 1}/${batches.length} idle watchdog: ` +
+          `no stdout for ${Date.now() - lastOutputAt}ms (limit ${batchIdleMs}ms); ` +
+          `last TAP line: ${lastLine}`,
+        )
+        if (!simulateFailedKill) killProcessTree(child, { force: true })
+        // 'close' waits for stdio EOF. If the tree kill missed a descendant
+        // that still holds the pipe (taskkill failed and the fallback killed
+        // only the root), close never fires, so stop waiting after a grace.
+        escapeTimer = setTimeout(() => {
+          console.error(`[run-windows-tests] batch ${b + 1}/${batches.length} did not close ${killGraceMs}ms after the watchdog kill; giving up on it`)
+          finish(null, null)
+        }, killGraceMs)
+      }, batchIdleMs)
+    }
+    armWatchdog()
     // Decode as UTF-8 across chunk boundaries. `out += chunk` calls
     // Buffer.toString() per chunk, so a multi-byte sequence straddling a 64KB
     // boundary decodes as U+FFFD on both sides — harmless for the ASCII TAP
@@ -270,13 +331,24 @@ for (let b = 0; b < batches.length; b++) {
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk) => {
       out += chunk
+      lastOutputAt = Date.now()
+      armWatchdog()
       process.stdout.write(chunk)
     })
-    child.on('error', (err) => rej(err))
-    child.on('close', (code, signal) => res({ out, code, signal }))
+    child.on('error', (err) => {
+      clearTimeout(idleTimer)
+      clearTimeout(escapeTimer)
+      rej(err)
+    })
+    child.on('close', (code, signal) => finish(code, signal))
   }).catch((err) => {
     usageError(`failed to spawn the test runner for batch ${b + 1}/${batches.length}: ${err && err.message}`)
   })
+
+  if (captured.watchdogFired) {
+    try { rmSync(manifestOut, { force: true }) } catch { /* best effort */ }
+    process.exit(1)
+  }
 
   if (captured.signal) {
     console.error(`\n[run-windows-tests] FAIL: batch ${b + 1} was killed by signal ${captured.signal}.`)

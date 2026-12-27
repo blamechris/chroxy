@@ -19,11 +19,12 @@
  */
 import { test, describe, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, openSync, closeSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { killProcessTree } from '../src/platform.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const RUNNER = resolve(__dirname, '..', 'scripts', 'run-windows-tests.mjs')
@@ -119,6 +120,143 @@ describe('run-windows-tests: the execution path (#7270)', () => {
     assert.equal(r.status, 0, `expected clean exit, got ${r.status}\n${r.stderr}`)
     assert.match(r.stdout + r.stderr, /8 file\(s\) in the derived Windows set/)
     assert.doesNotMatch(r.stderr, /does not match the derived set/)
+  })
+
+  test('every spawned batch has a generous finite test timeout', () => {
+    const body = `import { test } from 'node:test'
+import assert from 'node:assert/strict'
+test('batch timeout', () => {
+  assert.ok(process.execArgv.includes('--test-timeout=300000'), 'missing five-minute test timeout')
+})
+`
+    const files = {}
+    for (let i = 0; i < 8; i++) files[`timeout-batch-member-${i}.test.js`] = body
+    const f = fixture({ files })
+    const r = runRunner(f, ['--max-argv-bytes', '220'])
+    assert.equal(r.status, 0, `expected timeout on every batch\n${r.stdout}\n${r.stderr}`)
+    assert.match(r.stdout, /8 tests, 0 failed, 0 cancelled/)
+    const batches = r.stdout.match(/(\d+) batch\(es\)/)
+    assert.ok(batches && Number(batches[1]) > 1, 'timeout must be checked across multiple batches')
+  })
+
+  test('stdout activity resets the idle watchdog for a healthy long batch', () => {
+    const f = fixture({ files: { 'active.test.js': `import { test } from 'node:test'
+import { setTimeout } from 'node:timers/promises'
+test('active', async () => {
+  for (let i = 0; i < 8; i++) {
+    console.log('still active')
+    await setTimeout(750)
+  }
+})
+` } })
+    // The idle ceiling (3s) is well below the batch's 6s of heartbeats, and
+    // generous enough for Node's startup on a busy Windows runner.
+    const r = runRunner(f, ['--batch-idle-ms', '3000'])
+    assert.equal(r.status, 0, `active batch must survive beyond its idle ceiling\n${r.stdout}\n${r.stderr}`)
+  })
+
+  test('the idle watchdog ends a batch with a hung test and an open handle', { timeout: 60_000 }, async (t) => {
+    const f = fixture({ files: { 'hung.test.js': `import { test } from 'node:test'
+test('hung with open handle', async () => {
+  setInterval(() => {}, 1000)
+  console.log('hung fixture started')
+  await new Promise(() => {})
+})
+` } })
+    const child = spawn(process.execPath, [
+      RUNNER, '--tests-root', f.testsRoot, '--manifest', f.manifestPath,
+      '--min-files', '1', '--batch-idle-ms', '3000',
+    ], { env: CLEAN_ENV, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
+    let output = ''
+    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk })
+    child.stderr.setEncoding('utf8').on('data', chunk => { output += chunk })
+    const closed = new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', (code, signal) => resolve({ code, signal }))
+    })
+    let deadline
+    t.after(async () => {
+      clearTimeout(deadline)
+      // Own a process group so even a broken runner is cleaned up without ps.
+      if (child.exitCode === null && !child.signalCode) {
+        if (process.platform === 'win32') {
+          killProcessTree(child, { force: true })
+        } else {
+          try { process.kill(-child.pid, 'SIGKILL') } catch {}
+        }
+      }
+      await closed
+    })
+    const started = Date.now()
+    const result = await Promise.race([
+      closed,
+      new Promise((_, reject) => {
+        // Startup, the 3s idle ceiling, taskkill's own 5s budget and, if the
+        // kill misses, the 30s close grace, with room for a busy Windows runner.
+        deadline = setTimeout(() => reject(new Error('runner did not exit within 45 seconds')), 45_000)
+      }),
+    ])
+    assert.equal(result.code, 1, output)
+    assert.equal(result.signal, null, output)
+    assert.ok(Date.now() - started < 45_000, 'watchdog did not bound the run')
+    assert.match(output, /FAIL: batch 1\/1 idle watchdog: no stdout for \d+ms/)
+    assert.match(output, /last TAP line: .*hung fixture started/)
+  })
+
+  test('a batch that never closes after the watchdog kill still ends the run', { timeout: 60_000 }, async (t) => {
+    // --simulate-failed-kill skips the tree kill, so the batch keeps its stdout
+    // open and 'close' never fires: only the post-kill escape can end the run.
+    // Cleanup releases the orphaned fixture by creating a sentinel file (the
+    // test sandbox refuses signals to processes this test did not spawn, #9288).
+    // Its 120s self-exit is only a backstop, far past the 20s deadline, so a
+    // normal close can never stand in for the escape.
+    // The sentinel lives in the fixture root, so the suite's root cleanup
+    // releases the fixture too.
+    const fixtureRoot = mkdtempSync(join(tmpdir(), 'chroxy-win-exec-release-'))
+    tmpRoots.push(fixtureRoot)
+    const releasePath = join(fixtureRoot, 'release')
+    const f = fixture({ files: { 'stuck.test.js': `import { test } from 'node:test'
+import { existsSync } from 'node:fs'
+test('stuck with open handle', async () => {
+  setTimeout(() => process.exit(0), 120_000)
+  const released = () => existsSync(${JSON.stringify(releasePath)}) || !existsSync(${JSON.stringify(fixtureRoot)})
+  setInterval(() => { if (released()) process.exit(0) }, 200)
+  console.log('stuck fixture started')
+  await new Promise(() => {})
+})
+` } })
+    const stderrPath = join(dirname(f.manifestPath), 'runner-stderr.log')
+    const stderrFd = openSync(stderrPath, 'w')
+    const child = spawn(process.execPath, [
+      RUNNER, '--tests-root', f.testsRoot, '--manifest', f.manifestPath, '--min-files', '1',
+      '--batch-idle-ms', '3000', '--kill-grace-ms', '1000', '--simulate-failed-kill',
+    ], { env: CLEAN_ENV, stdio: ['ignore', 'pipe', stderrFd] })
+    closeSync(stderrFd)
+    let stdout = ''
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
+    const output = () => stdout + readFileSync(stderrPath, 'utf8')
+    // The orphaned batch inherits the runner's stderr. Sending it to a file,
+    // not a pipe, keeps the orphan from holding this test file's event loop
+    // open; 'exit', not 'close', for the same reason.
+    const exited = new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('exit', (code, signal) => resolve({ code, signal }))
+    })
+    let deadline
+    t.after(() => {
+      clearTimeout(deadline)
+      if (child.exitCode === null && !child.signalCode) killProcessTree(child, { force: true })
+      writeFileSync(releasePath, '')
+    })
+    const result = await Promise.race([
+      exited,
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('runner did not exit within 20 seconds')), 20_000)
+      }),
+    ])
+    assert.equal(result.code, 1, output())
+    assert.match(output(), /idle watchdog: no stdout/)
+    assert.match(output(), /did not close 1000ms after the watchdog kill/)
   })
 
   test('a failure inside a LATER batch is not lost', () => {
