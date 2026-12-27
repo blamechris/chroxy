@@ -86,8 +86,8 @@ export interface EvaluatorClarifyPromptProps {
   clarification: string
   /** Optional evaluator reasoning — shown in a smaller, subdued block. */
   reasoning: string
-  /** Submit handler — App wires this to `sendInput` so the server re-evaluates. */
-  onSubmit: (answer: string) => void
+  /** Return false when sendInput refuses the answer so it can be edited and retried. */
+  onSubmit: (answer: string) => boolean
 }
 
 export function EvaluatorClarifyPrompt({
@@ -129,7 +129,7 @@ export function EvaluatorClarifyPrompt({
     const trimmed = text.trim()
     if (!trimmed) return
     submittedRef.current = true
-    onSubmitRef.current(trimmed)
+    if (!onSubmitRef.current(trimmed)) submittedRef.current = false
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {

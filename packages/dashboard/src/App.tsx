@@ -3822,7 +3822,7 @@ export function App() {
                 originalDraft={pendingEvaluatorClarify.originalDraft}
                 clarification={pendingEvaluatorClarify.clarification}
                 reasoning={pendingEvaluatorClarify.reasoning}
-                onSubmit={(answer) => sendInput(answer)}
+                onSubmit={(answer) => sendInput(answer) !== false}
               />
             )}
 
