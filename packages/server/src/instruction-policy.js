@@ -7,7 +7,7 @@ import { realpath } from 'fs/promises'
 import { openNoFollow } from './ws-file-ops/open-nofollow.js'
 import { isPathWithin } from './utils/path-containment.js'
 import { resolveTargetComponentwiseAsync } from './utils/componentwise-resolver.js'
-import { resolveOpenedFilePath } from './utils/opened-file-path.js'
+import { normalizeWindowsFinalPath, resolveOpenedFilePath } from './utils/opened-file-path.js'
 import { PROJECT_INSTRUCTION_BUDGET_BYTES } from './provider-customization.js'
 import {
   CHROXY_INHERITED_SESSION_ENV,
@@ -36,9 +36,9 @@ function fail(message) {
   throw new Error(`Instruction policy: ${message}`)
 }
 
-function sameInstructionPath(left, right) {
-  return process.platform === 'win32'
-    ? resolve(left).toLowerCase() === resolve(right).toLowerCase()
+function sameInstructionPath(left, right, platform) {
+  return platform === 'win32'
+    ? normalizeWindowsFinalPath(left) === normalizeWindowsFinalPath(right)
     : resolve(left) === resolve(right)
 }
 
@@ -47,15 +47,28 @@ async function verifyOpenedInstructionHandle(handle, {
   expectedPath,
   displayPath,
   resolveOpenedPath,
+  platform,
 }) {
   if (!instructionRoot) return
   let openedPath
   try {
-    openedPath = await resolveOpenedPath(handle.fd)
+    openedPath = await resolveOpenedPath(handle.fd, { instructionRoot, expectedPath, platform })
   } catch (err) {
     throw new Error(`Instruction source '${displayPath}' opened-file identity cannot be verified: ${err.message}`, { cause: err })
   }
-  if (!isPathWithin(openedPath, instructionRoot) || !sameInstructionPath(openedPath, expectedPath)) {
+  // Windows canonical paths retain stored spelling, including in case-sensitive
+  // directories. win32.relative() folds case, so use an exact component boundary
+  // here; normalize only separators, namespace prefixes and the drive letter.
+  const withinRoot = platform === 'win32'
+    ? (target, root) => {
+      const normalizedTarget = normalizeWindowsFinalPath(target)
+      const normalizedRoot = normalizeWindowsFinalPath(root)
+      return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(
+        normalizedRoot.endsWith('\\') ? normalizedRoot : `${normalizedRoot}\\`,
+      )
+    }
+    : isPathWithin
+  if (!withinRoot(openedPath, instructionRoot) || !sameInstructionPath(openedPath, expectedPath, platform)) {
     fail(`source '${displayPath}' opened outside its verified instruction path`)
   }
 }
@@ -69,6 +82,8 @@ export async function readRegularInstructionFile(path, {
   instructionRoot,
   expectedPath = path,
   resolveOpenedPath = resolveOpenedFilePath,
+  realpathFile = realpath,
+  platform = process.platform,
 } = {}) {
   let handle
   try {
@@ -82,8 +97,22 @@ export async function readRegularInstructionFile(path, {
     if (!stat.isFile()) fail(`source '${displayPath}' is not a regular file`)
     if (stat.size > maxBytes) fail(`source '${displayPath}' exceeds ${maxBytes} bytes`)
     await verifyOpenedInstructionHandle(handle, {
-      instructionRoot, expectedPath, displayPath, resolveOpenedPath,
+      instructionRoot, expectedPath, displayPath, resolveOpenedPath, platform,
     })
+    if (instructionRoot && platform === 'win32') {
+      // Discovery roots use realpath, but its component walk constructs candidate
+      // names, and direct callers may supply either path. Require canonical stored
+      // spelling at this boundary too. A changed path, junction or ambiguity fails
+      // closed; these observations never replace the descriptor queries below.
+      const rootReal = await realpathFile(instructionRoot)
+      const expectedReal = await realpathFile(expectedPath)
+      if (!sameInstructionPath(rootReal, instructionRoot, platform)
+        || !sameInstructionPath(expectedReal, expectedPath, platform)) {
+        fail(`source '${displayPath}' opened outside its verified instruction path`)
+      }
+      instructionRoot = rootReal
+      expectedPath = expectedReal
+    }
     const buffer = Buffer.allocUnsafe(maxBytes + 1)
     let offset = 0
     while (offset < buffer.length) {
@@ -92,7 +121,7 @@ export async function readRegularInstructionFile(path, {
       offset += bytesRead
     }
     await verifyOpenedInstructionHandle(handle, {
-      instructionRoot, expectedPath, displayPath, resolveOpenedPath,
+      instructionRoot, expectedPath, displayPath, resolveOpenedPath, platform,
     })
     if (offset > maxBytes) fail(`source '${displayPath}' grew beyond ${maxBytes} bytes while being read`)
     if (offset === 0) fail(`source '${displayPath}' is empty`)

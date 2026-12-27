@@ -218,18 +218,15 @@ describe('BYOK instruction discovery', () => {
     assert.equal(normalizeWindowsFinalPath('\\\\?\\UNC\\server\\share\\AGENTS.md'), '\\\\server\\share\\AGENTS.md')
     assert.equal(normalizeWindowsFinalPath('\\\\?\\unc\\Server\\Share\\AGENTS.md'), '\\\\Server\\Share\\AGENTS.md')
 
-    let windowsProbe
+    const windowsPath = 'C:\\Repo\\AGENTS.md'
     assert.equal(await resolveOpenedFilePath(7, {
       platform: 'win32',
-      systemRoot: 'C:\\Windows',
-      runProbe: async (...args) => {
-        windowsProbe = args
-        return { stdout: '\\\\?\\C:\\Repo\\AGENTS.md', stderr: '' }
-      },
-    }), 'C:\\Repo\\AGENTS.md')
-    assert.deepEqual(windowsProbe[1].slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'])
-    assert.equal(windowsProbe[1].includes('-ExecutionPolicy'), false)
-    assert.equal(windowsProbe[2].stdio[0], 7)
+      runProbe: async () => ({ stdout: `\\\\?\\${windowsPath}`, stderr: '' }),
+    }), windowsPath)
+    await assert.rejects(resolveOpenedFilePath(7, {
+      platform: 'win32',
+      runProbe: async () => { throw new Error('Windows handle query unavailable') },
+    }), /Windows handle query unavailable/)
   })
 
   it('reads an ordinary source only after the host proves the opened descriptor path', async () => {
@@ -247,12 +244,12 @@ describe('BYOK instruction discovery', () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-policy-opened-win-')))
     let handle
     try {
-      const path = join(root, 'AGENTS.md')
+      const path = join(root, 'AGENTS-ü-漢.md')
       writeFileSync(path, 'WINDOWS OPENED FILE POSITIVE')
       const expectedPath = realpathSync.native(path)
       handle = await openNoFollow(path, fsConstants.O_RDONLY)
-      const openedPath = await resolveOpenedFilePath(handle.fd)
-      assert.equal(openedPath.toLowerCase(), expectedPath.toLowerCase())
+      const openedPath = await resolveOpenedFilePath(handle.fd, { instructionRoot: root, expectedPath })
+      assert.equal(normalizeWindowsFinalPath(openedPath), normalizeWindowsFinalPath(expectedPath))
       assert.equal(
         await readRegularInstructionFile(path.toUpperCase(), {
           instructionRoot: root,
