@@ -1,0 +1,166 @@
+appId: com.blamechris.chroxy
+name: First reply after a reconnect reaches the chosen session (#9948)
+---
+
+# #9948 — A phone user comes back while several sessions are updating, picks one
+# by name and needs the first reply to land in that session. Other flows cover
+# the parts separately (reconnect.yaml: the drop marker; session-messages.yaml:
+# a generic reply); this one follows a session chosen during the connect replay
+# through its first normal send.
+#
+# The mock's two-session scenario (mock-server.mjs, "two-session reconnect
+# scenario") supplies Alpha (A) and Beta (B) with distinct transcripts:
+#   - 'simulate-two-session-reconnect' arms it and drops the socket; the
+#     reconnect that follows is the only way to reach the marker
+#     "two-session reconnect #<auth>", which lives in A's connect replay;
+#   - B raises a live permission prompt after its replay (the attention cue);
+#   - while the overview is open the flow asks the mock (scripts/
+#     two-session-update.js) to resolve that prompt on "another device", so B's
+#     card turns from "Needs Approval" to "Working" before B is chosen;
+#   - choosing B by its card lands while A's connect replay is still running;
+#     the rest of it (A's last entries, a live A message) and the end of B's
+#     turn ("beta-done") arrive one frame every 250 ms while B is on screen;
+#   - each user message is recorded with the session it was delivered to and
+#     answered by that session ("beta-reply: …" or "alpha-reply: …");
+#     scripts/two-session-deliveries.js reads the record.
+#
+# Shown to fail (run the mock with MAESTRO_MOCK_TWO_SESSION_FAULT set):
+#   no-update   the update never arrives: the wait for "Session Beta, Working"
+#               times out with the overview still open;
+#   route-to-a  the message goes to A, which answers it: the wait for
+#               "beta-reply: <token>" times out (and the delivery check would
+#               see it in Alpha).
+# Timing is out of scope here (#9925).
+#
+# Requires: the selected client (setup/launch-app.yaml) + mock server on 9876
+#   bash packages/app/.maestro/scripts/start-mock-server.sh
+
+- runFlow: setup/ensure-session-screen.yaml
+
+- tapOn: "Chat"
+- waitForAnimationToEnd
+
+# Start in A (the mock's single session until the scenario runs), then drop.
+- tapOn:
+    id: "chat-message-input"
+- inputText: "simulate-two-session-reconnect"
+- tapOn:
+    id: "chat-send-button"
+
+# Recovery, then the fresh marker: it exists only in the replay the mock sends
+# on the reconnect that follows this drop.
+- extendedWaitUntil:
+    notVisible:
+      id: "reconnect-banner"
+    timeout: 30000
+- extendedWaitUntil:
+    visible:
+      text: "Message( [A-Za-z]+)?…"
+    timeout: 30000
+- extendedWaitUntil:
+    visible:
+      text: ".*two-session reconnect #.*"
+    timeout: 15000
+
+# Still in A, with A's transcript and none of B's.
+- assertVisible:
+    text: "Session Alpha.*"
+    selected: true
+- assertVisible: ".*alpha-entry-2.*"
+- assertNotVisible: ".*beta-entry.*"
+
+# B is listed under its own name with the attention cue (its live prompt).
+- extendedWaitUntil:
+    visible:
+      text: "Session Beta.*waiting for your permission.*"
+    timeout: 15000
+
+# Open the overview: B needs the user.
+- tapOn:
+    id: "session-overview-button"
+- extendedWaitUntil:
+    visible: "Session Beta, Needs Approval"
+    timeout: 10000
+- assertVisible:
+    id: "session-overview-needs-you"
+- takeScreenshot: reply-after-reconnect-overview-before
+
+# Another device answers B's prompt while the overview is open. B's card must
+# change before anything is chosen.
+- runScript: scripts/two-session-update.js
+- extendedWaitUntil:
+    visible: "Session Beta, Working"
+    timeout: 15000
+- assertNotVisible:
+    id: "session-overview-needs-you"
+- takeScreenshot: reply-after-reconnect-overview-updated
+
+# Choose B by its visible identity.
+- tapOn: "Session Beta, Working"
+
+# B is selected and shows B's transcript while the rest of the replay arrives.
+- extendedWaitUntil:
+    visible:
+      text: "Session Beta.*"
+      selected: true
+    timeout: 10000
+- extendedWaitUntil:
+    visible: ".*beta-entry-4.*"
+    timeout: 10000
+- assertNotVisible: ".*alpha-entry.*"
+- assertNotVisible: ".*two-session reconnect #.*"
+
+# B's turn ends after A's replay and A's live message; once it shows, the
+# replay has settled. B is still the selected session and A never showed here.
+- extendedWaitUntil:
+    visible: ".*beta-done.*"
+    timeout: 20000
+- assertVisible:
+    text: "Session Beta.*"
+    selected: true
+- assertVisible: ".*beta-entry-4.*"
+- assertNotVisible: ".*alpha-entry.*"
+- assertNotVisible: ".*alpha-live.*"
+- takeScreenshot: reply-after-reconnect-beta-settled
+
+# Ready: send one unique message.
+- evalScript: ${output.routeToken = 'route-check-' + Date.now()}
+- tapOn:
+    id: "chat-message-input"
+- inputText: ${output.routeToken}
+- tapOn:
+    id: "chat-send-button"
+
+# B answers it, in B.
+- extendedWaitUntil:
+    visible: ".*beta-reply: ${output.routeToken}.*"
+    timeout: 15000
+- assertNotVisible: ".*alpha-reply.*"
+- assertVisible:
+    text: "Session Beta.*"
+    selected: true
+
+# The mock saw exactly one copy, delivered to B, and none in A.
+- runScript:
+    file: scripts/two-session-deliveries.js
+    env:
+      ROUTE_TOKEN: ${output.routeToken}
+- takeScreenshot: reply-after-reconnect-beta-reply
+
+# Switch back: A is still A, updated in the background, without B's exchange.
+- tapOn:
+    id: "session-overview-button"
+# The card's label carries its status; the tab pill's carries the provider.
+- tapOn: "Session Alpha, (Idle|Working|Needs Attention|Needs Approval|Agents Running|Crashed).*"
+- extendedWaitUntil:
+    visible:
+      text: "Session Alpha.*"
+      selected: true
+    timeout: 10000
+- extendedWaitUntil:
+    visible: ".*alpha-live.*"
+    timeout: 10000
+- assertVisible: ".*alpha-entry-5.*"
+- assertNotVisible: ".*${output.routeToken}.*"
+- assertNotVisible: ".*beta-.*"
+- takeScreenshot: reply-after-reconnect-alpha-unchanged

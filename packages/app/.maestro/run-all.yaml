@@ -83,6 +83,16 @@ name: All E2E flows
 # shorter than Maestro's iOS hierarchy poll (see the flow's note).
 - runFlow: reconnect.yaml
 
+# Flow 15b: First reply after a reconnect reaches the chosen session (#9948) —
+# mock 'simulate-two-session-reconnect' drops the socket and reconnects into two
+# named sessions (Alpha, Beta) with distinct transcripts. Requires the fresh
+# reconnect marker, sees Beta's card change while the overview is open, picks
+# Beta during the replay, sends one unique message and asserts Beta's reply, the
+# mock's delivery record (once in Beta, never in Alpha) and an unchanged Alpha.
+# The mock's MAESTRO_MOCK_TWO_SESSION_FAULT modes (no-update, route-to-a) make
+# it fail; see the flow's header.
+- runFlow: reply-after-reconnect.yaml
+
 # Flow 16: AskUserQuestion approve path (#4697) — pins the wire→render
 # → tap-approve → answered-state round-trip for the single-question
 # `user_question` envelope. Targets the *exact surface* of the v0.9.x
