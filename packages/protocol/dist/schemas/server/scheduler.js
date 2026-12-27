@@ -28,6 +28,7 @@
  * (#6868) uses, so the two surfaces cannot drift.
  */
 import { z } from 'zod';
+import { FOLDER_PATH_MAX_LENGTH } from "../../input-limits.js";
 /**
  * `lastRun.status` values the engine can persist (scheduled-task-store.js's
  * `LAST_RUN_STATUSES`). `refused` = the engine declined to start the run at all;
@@ -106,7 +107,7 @@ export const ScheduledTaskCadenceSchema = z.discriminatedUnion('kind', [
 export const ScheduledTaskTargetSchema = z.object({
     provider: z.string().max(128).optional(),
     model: z.string().max(256).optional(),
-    cwd: z.string().max(4096).optional(),
+    cwd: z.string().max(FOLDER_PATH_MAX_LENGTH).optional(),
     permissionMode: z.string().max(64).optional(),
 });
 /**

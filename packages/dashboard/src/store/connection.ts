@@ -5832,8 +5832,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const { socket, serverCapabilities } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN) { onNotSent?.(); return () => {}; }
     if (serverCapabilities.directoryListingRequestIdV1 !== true) return () => {};
-    // #9797: a path over the daemon's limit would only be refused; send nothing.
-    if (!isFolderPathWithinLimit(path)) return () => {};
+    // #9797: a path over the daemon's limit would only be refused; send nothing,
+    // and tell the caller it was not sent.
+    if (!isFolderPathWithinLimit(path)) { onNotSent?.(); return () => {}; }
     const cancel = registerDirectoryListingRequest(requestId, cb);
     if (!wsSend(socket, { type: 'list_directory', path, requestId })) { cancel(); onNotSent?.(); }
     return cancel;
