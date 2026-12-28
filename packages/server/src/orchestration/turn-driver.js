@@ -104,14 +104,32 @@ function projectTerminalUsage(data) {
   }
 }
 
+/**
+ * #10119: the reason of a retry-safe continuation-seed refusal (`continuation_seed_pending`,
+ * `continuation_seed_unpersisted`, `continuation_seed_unavailable`), carried on the
+ * `SEND_FAILED` error so a caller can tell it from a provider failure. Nothing was sent.
+ * This passes every such reason through and leaves the choice to the caller: the
+ * scheduler retries only `continuation_seed_pending` (a milliseconds-long window) and
+ * keeps the others visible as errors.
+ * @param {{ reason?: unknown, retrySafe?: unknown }|null|undefined} admission
+ * @returns {string|null}
+ */
+function seedRefusalReason(admission) {
+  const reason = admission?.reason
+  return admission?.retrySafe === true && typeof reason === 'string' && reason.startsWith('continuation_seed_') ? reason : null
+}
+
 export class TurnError extends Error {
-  constructor(code, message, { partialText = '', result = null, terminalEvent = null } = {}) {
+  constructor(code, message, { partialText = '', result = null, terminalEvent = null, reason = null } = {}) {
     super(message || code)
     this.name = 'TurnError'
     this.code = code // TURN_ERROR | TURN_TIMEOUT | TURN_STOPPED | SESSION_GONE | SEND_FAILED | NOT_ADMITTED
     this.partialText = partialText
     this.result = result // projected terminal accounting, never thrown error metadata
     this.terminalEvent = terminalEvent // result | error; null without a terminal payload
+    // #10119: the provider's refusal reason on a SEND_FAILED that was a retry-safe refusal
+    // (nothing was sent), e.g. `continuation_seed_pending`; null otherwise.
+    this.reason = reason
   }
 }
 
@@ -290,7 +308,7 @@ export class TurnDriver {
           onInputAdmission: (admission) => {
             if (admission?.status !== 'rejected' || admission.delivery !== 'not_dispatched') return
             const message = typeof admission.message === 'string' && admission.message ? admission.message : 'the provider refused the turn before it started'
-            this._finishTurn(ctx, () => ctx.reject(new TurnError('SEND_FAILED', message, { partialText: ctx.text() })))
+            this._finishTurn(ctx, () => ctx.reject(new TurnError('SEND_FAILED', message, { partialText: ctx.text(), reason: seedRefusalReason(admission) })))
           },
           // #9242: a provider that QUEUES this send re-asks at flush; a refusal drops the
           // prompt (never sent) and ends this turn instead of leaving it to time out.
@@ -306,7 +324,7 @@ export class TurnDriver {
         },
       })
       if (sent.refused) {
-        this._finishTurn(ctx, () => ctx.reject(new TurnError('SEND_FAILED', sent.refused.message, { partialText: ctx.text() })))
+        this._finishTurn(ctx, () => ctx.reject(new TurnError('SEND_FAILED', sent.refused.message, { partialText: ctx.text(), reason: seedRefusalReason(sent.refused) })))
         return
       }
       const ret = sent.result

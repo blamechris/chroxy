@@ -172,6 +172,7 @@ describe('continuation seed: inputs that do not come through the input handler (
     assert.deepEqual(writes, [])
     assert.ok(turn.settled?.err instanceof TurnError, 'the turn ended')
     assert.equal(turn.settled.err.code, 'SEND_FAILED')
+    assert.equal(turn.settled.err.reason, 'continuation_seed_pending', 'the retry-safe reason rides on the error (#10119)')
     assert.match(turn.settled.err.message, /still being delivered/)
     assert.ok(t.held(), 'the seed is still owed')
   })

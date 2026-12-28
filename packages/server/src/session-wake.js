@@ -54,7 +54,7 @@
  */
 
 import { createLogger } from './logger.js'
-import { sendWithContinuationSeed } from './continuation-seed-send.js'
+import { sendWithContinuationSeed, thrownBeforeDispatch } from './continuation-seed-send.js'
 
 const log = createLogger('session-wake')
 
@@ -170,6 +170,14 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
     }
   }
 
+  const sendOptions = {
+    ...(typeof clientMessageId === 'string' ? { clientMessageId } : {}),
+    // A wake that QUEUES behind a running turn is dispatched later, by the
+    // provider's queue, with no caller on the stack. The caller's flush-time
+    // admission check rides with the item so the queue can re-ask then.
+    ...(typeof admitAtFlush === 'function' ? { admitAtFlush } : {}),
+    onInputAdmission,
+  }
   let result
   try {
     // #10116: through the one claim-and-attach path every input takes. A wake that is the
@@ -178,21 +186,22 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
     // flush. A transcript that cannot be claimed (another input's claim is open, or the
     // claim could not be recorded durably) does not hold the wake back: it is sent as
     // before, without it, and the transcript stays owed to that other input or the next.
-    result = sendWithContinuationSeed({
-      sessionManager: seedSource?.sessionManager,
-      sessionId: seedSource?.sessionId,
-      session,
-      text: line,
-      sendOptions: {
-        ...(typeof clientMessageId === 'string' ? { clientMessageId } : {}),
-        // A wake that QUEUES behind a running turn is dispatched later, by the
-        // provider's queue, with no caller on the stack. The caller's flush-time
-        // admission check rides with the item so the queue can re-ask then.
-        ...(typeof admitAtFlush === 'function' ? { admitAtFlush } : {}),
-        onInputAdmission,
-      },
-      plainIfUnclaimable: true,
-    }).result
+    try {
+      result = sendWithContinuationSeed({
+        sessionManager: seedSource?.sessionManager,
+        sessionId: seedSource?.sessionId,
+        session,
+        text: line,
+        sendOptions,
+        plainIfUnclaimable: true,
+      }).result
+    } catch (err) {
+      if (!thrownBeforeDispatch(err)) throw err
+      // #10119: the text with the transcript could not be built (nothing was sent, and the
+      // claim was returned). A wake is never held back over the seed: send it plain.
+      log.warn(`wake continuation-seed text failed to build; sending without it: ${err?.message || err}`)
+      result = sendWithContinuationSeed({ session, text: line, sendOptions }).result
+    }
   } catch (err) {
     log.warn(`wake sendMessage threw: ${err?.message || err}`)
     return outcome ?? 'error'

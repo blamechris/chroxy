@@ -6,7 +6,10 @@ import { guardChildStreams } from './child-stream-guard.js'
 import { getErrorMessage } from './utils/error-message.js'
 import { prepareSpawn } from './utils/win-spawn.js'
 import { labelBinarySpawnFailure } from './utils/verify-binary.js'
-import { killProcessTree } from './platform.js'
+import { killProcessTree, killRecordedTree, recordProcessTree } from './platform.js'
+
+// #10119: how long an abandoned child gets to honor SIGTERM before it is SIGKILLed.
+const ABANDONED_CHILD_KILL_GRACE_MS = 1000
 
 const log = createLogger('jsonl-subprocess-session')
 
@@ -646,8 +649,28 @@ export class JsonlSubprocessSession extends BaseSession {
     }
     // Only a child that has a pid: one whose launch failed has none, and signalling it
     // could reach this process's own group.
+    // #10119: the whole tree, then SIGKILL after a grace window. The descendants are
+    // recorded BEFORE the first signal: a provider that honours SIGTERM exits at once and
+    // its worker (reparented, so no longer reachable by a walk) may ignore it. The forced
+    // pass signals the recorded set even though the parent has exited, each only while it
+    // is still the same process (killRecordedTree). The timer is unref'd and is not
+    // cleared on the parent's exit, because that is exactly when it is needed.
     if (Number.isInteger(proc?.pid) && proc.pid > 0) {
-      try { proc.kill('SIGTERM') } catch { /* best-effort */ }
+      let recorded = []
+      try { recorded = recordProcessTree(proc) } catch { /* best-effort */ }
+      try { killRecordedTree(proc, recorded) } catch { /* best-effort */ }
+      const grace = setTimeout(() => {
+        // A parent that ignored SIGTERM may have spawned since: walk it again and add what
+        // is new (a parent that has exited cannot be walked; its recorded set stands).
+        try {
+          if (proc.exitCode == null && !proc.signalCode) {
+            const known = new Set(recorded.map((r) => r.pid))
+            for (const r of recordProcessTree(proc)) if (!known.has(r.pid)) recorded.push(r)
+          }
+        } catch { /* best-effort */ }
+        try { killRecordedTree(proc, recorded, { force: true, handleOnly: true }) } catch { /* best-effort */ }
+      }, ABANDONED_CHILD_KILL_GRACE_MS)
+      if (typeof grace.unref === 'function') grace.unref()
     }
     log.error(`[${Klass.providerName}] wiring the launched child failed; killed it: ${getErrorMessage(err, 'unknown error')}`)
     if (!this._destroying) {

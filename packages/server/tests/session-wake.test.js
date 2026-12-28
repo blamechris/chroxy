@@ -435,4 +435,21 @@ describe('wakeSession — a continued session that still owes its archived trans
     assert.equal(s.sent[0].prompt, 'ci done')
     assert.equal(s.sent[0].sendOptions.continuationSeed, undefined, 'no seed rides with it')
   })
+
+  it('a turn-input wake whose seeded text fails to build is sent plain, never held back (#10119)', () => {
+    const s = new FakeTurnSession()
+    const settles = []
+    const sm = {
+      claimContinuationSeed: () => ({ token: 't1', item: { kind: 'seed' } }),
+      settleContinuationSeed: (_id, token, consumed) => settles.push([token, consumed]),
+    }
+    // A seed item whose merge throws while the text with the transcript is built.
+    const poisoned = { get kind() { throw new Error('seed text failed to build') } }
+    sm.claimContinuationSeed = () => ({ token: 't1', item: poisoned })
+    assert.equal(wakeSession(s, 'ci done', { turnInput: true, seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
+    assert.equal(s.sent.length, 1)
+    assert.equal(s.sent[0].prompt, 'ci done', 'sent without the transcript')
+    assert.equal(s.sent[0].sendOptions.continuationSeed, undefined)
+    assert.deepEqual(settles, [['t1', false]], 'the claim was returned: the seed stays owed')
+  })
 })
