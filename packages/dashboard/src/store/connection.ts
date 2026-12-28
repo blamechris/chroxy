@@ -4603,6 +4603,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         // own 'pending' turn this timer must not clear, nor one in another session.
         const ss = get().sessionStates[armedSessionId];
         if (!ss || ss.streamingMessageId !== 'pending' || ss.pendingClientMessageId !== messageId) return;
+        // #10113: a flush re-arms this same send's pending turn with a fresh 'thinking' bubble
+        // (the daemon queued the send behind a CLI start). That turn is not this timer's.
+        if (!ss.messages.some((m) => m.id === 'thinking' && m.timestamp === thinkingMsg.timestamp)) return;
         updateSession(armedSessionId, (s) => ({
           messages: filterThinking(s.messages),
           streamingMessageId: null,

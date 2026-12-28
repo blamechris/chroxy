@@ -49,12 +49,23 @@ export interface FakedFreshTurnState {
   pendingClientMessageId: string | null
 }
 
+/** Session subset {@link QueuedMessagesBuilder.rearmPendingTurn} reads (#10113). */
+export interface RearmTurnState extends FakedFreshTurnState {
+  queuedMessages: QueuedSessionMessage[]
+}
+
 /** The patch a faked-fresh-turn reconcile produces (omitted fields are unchanged). */
 export interface FakedFreshTurnPatch {
   streamingMessageId?: string | null
   messages?: ChatMessage[]
   /** #6302 — null the pending-turn owner when the optimistic turn is retired. */
   pendingClientMessageId?: string | null
+  /**
+   * #10113 — set by the `message_queued` reconcile when it retired this client's own
+   * pending turn: the id of the queue entry that then waits for the CLI to start.
+   * The dispatcher marks that entry `awaitingTurnStart`.
+   */
+  retiredForQueuedId?: string
 }
 
 /**
@@ -79,6 +90,16 @@ export interface QueuedMessagesBuilder {
    * stream-stall safety net.
    */
   reconcileFakedFreshTurn?: (state: FakedFreshTurnState) => FakedFreshTurnPatch | null
+  /**
+   * #10113 — only `handleMessageDequeued` populates this, and only for `reason: 'flush'`
+   * with an id. When the flushed entry carries `awaitingTurnStart` (this client's own send
+   * whose faked turn the queue echo retired) and nothing is streaming, the CLI is starting
+   * but silent: re-arm the pending-turn indicator (the 'thinking' bubble and
+   * `streamingMessageId: 'pending'`, owned by that id) until `stream_start`, a result, an
+   * error or a Stop clears it as it does any faked turn. `queue` is the queue BEFORE
+   * `applyTo` removes the entry. Returns null (no change) otherwise.
+   */
+  rearmPendingTurn?: (state: RearmTurnState) => FakedFreshTurnPatch | null
   /**
    * #9795 — `message_dequeued{interrupted}`: the follow-up's input-delivery record is
    * cancelled, so a retry after a reconnect cannot send a discarded message.
@@ -606,6 +627,20 @@ export function markQueuedCancelRequested(
 }
 
 /**
+ * #10113 — mark the entry for `id` as waiting on the CLI to start (see
+ * `QueuedSessionMessage.awaitingTurnStart`). Returns `current` when there is no such entry
+ * or it is already marked.
+ */
+export function markAwaitingTurnStart(current: QueuedSessionMessage[], id: string): QueuedSessionMessage[] {
+  const idx = current.findIndex((m) => m.clientMessageId === id)
+  const hit = idx === -1 ? undefined : current[idx]
+  if (!hit || hit.awaitingTurnStart === true) return current
+  const next = current.slice()
+  next[idx] = { ...hit, awaitingTurnStart: true }
+  return next
+}
+
+/**
  * #5937 — remove a queued entry by `clientMessageId`. Used by the dequeue
  * handler and available for a client-initiated cancel. Returns `current`
  * unchanged when no entry matches (so the patch is a no-op). When `id` is
@@ -678,7 +713,11 @@ export function handleMessageQueued(
     reconcileFakedFreshTurn: ({ streamingMessageId, messages, pendingClientMessageId }) => {
       if (streamingMessageId !== 'pending') return null
       if (!clientMessageId || clientMessageId !== pendingClientMessageId) return null
-      const patch: FakedFreshTurnPatch = { streamingMessageId: null, pendingClientMessageId: null }
+      const patch: FakedFreshTurnPatch = {
+        streamingMessageId: null,
+        pendingClientMessageId: null,
+        retiredForQueuedId: clientMessageId,
+      }
       // Strip the optimistic 'thinking' bubble by its singleton id (matching the
       // canonical filterThinking in utils.ts) — NOT by type, which would also
       // delete real persisted thinking content that carries a non-'thinking' id.
@@ -745,6 +784,26 @@ export function handleMessageDequeued(
   const queueLength = optionalNumber(msg, 'queueLength')
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
+    // #10113 — a flush of this client's own send whose faked turn the queue echo retired.
+    ...(msg.reason === 'flush' && clientMessageId !== undefined
+      ? {
+          rearmPendingTurn: ({ streamingMessageId, messages, queuedMessages }: RearmTurnState): FakedFreshTurnPatch | null => {
+            // Something is already live (a real stream, or another pending turn): leave it.
+            if (streamingMessageId !== null) return null
+            const entry = queuedMessages.find((m) => m.clientMessageId === clientMessageId)
+            if (entry?.awaitingTurnStart !== true) return null
+            // The send's bubble must still be there and not marked "Not sent".
+            const bubble = messages.find((m) => m.type === 'user_input' && m.id === clientMessageId)
+            if (!bubble || bubble.notSent !== undefined) return null
+            const thinking: ChatMessage = { id: 'thinking', type: 'thinking', content: '', timestamp: Date.now() }
+            return {
+              streamingMessageId: 'pending',
+              pendingClientMessageId: clientMessageId,
+              messages: [...messages.filter((m) => m.id !== 'thinking'), thinking],
+            }
+          },
+        }
+      : {}),
     // #9069 — only an interrupt (Stop) means "discarded, not sent".
     ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId) } : {}),
     // #9793 — a `cancelled` frame the daemon sent because the agent exited or failed to start

@@ -1,0 +1,120 @@
+/**
+ * #10113 — Stop, then a new send while the CLI restarts. The daemon queues the send behind the
+ * CLI start and announces it (`message_queued`), which retires the page's faked working turn;
+ * `message_dequeued{flush}` then removes the Queued badge. The working indicator must be back
+ * from the flush until the cold child's first `stream_start`.
+ *
+ * Real store, real `sendInput`, real `handleMessage` (the shared store-core dispatch).
+ */
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
+import { useConnectionStore, createEmptySessionState } from './connection'
+import { handleMessage } from './message-handler'
+import type { SessionState } from './types'
+
+const ctx = { url: 'wss://t' } as never
+const send = (frame: Record<string, unknown>) => handleMessage({ sessionId: 's1', ...frame } as never, ctx)
+const session = () => useConnectionStore.getState().sessionStates.s1!
+const hasThinking = () => session().messages.some((m) => m.id === 'thinking')
+
+/** The page after a Stop: idle session, no turn. Then a send through the real action. */
+function sendAfterStop(id = 'mine') {
+  const socket = { readyState: 1, send: vi.fn() }
+  useConnectionStore.setState({
+    socket,
+    activeSessionId: 's1',
+    sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk' }],
+    sessionStates: { s1: { ...createEmptySessionState(), isIdle: true, streamingMessageId: null } as SessionState },
+  } as never)
+  expect(useConnectionStore.getState().sendInput('hello again', undefined, { clientMessageId: id })).toBe('sent')
+  expect(session().streamingMessageId).toBe('pending')
+}
+
+/** Frames the daemon sends for it: queued, then flushed once the CLI is up. */
+function queuedThenFlushed(id = 'mine') {
+  send({ type: 'message_queued', clientMessageId: id, text: 'hello again', queueLength: 1 })
+  expect(session().streamingMessageId).toBeNull()
+  send({ type: 'message_dequeued', clientMessageId: id, queueLength: 0, reason: 'flush' })
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  useConnectionStore.setState({ socket: null, sessionStates: {}, activeSessionId: null } as never)
+})
+
+describe('the working indicator across a revival start (#10113)', () => {
+  it('stays up from the flush through a long gap until stream_start, then the turn completes', () => {
+    sendAfterStop()
+    // Real time moves between the send and the flush; the send's own 5s timer must not own the re-armed turn.
+    vi.advanceTimersByTime(1000)
+    queuedThenFlushed()
+    expect(session().queuedMessages ?? []).toEqual([])
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+
+    // A cold --resume child takes well over the 5s safety net the original send armed.
+    vi.advanceTimersByTime(20_000)
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+
+    send({ type: 'stream_start', messageId: 'r1' })
+    expect(session().streamingMessageId).toBe('r1')
+    expect(session().pendingClientMessageId).toBeNull()
+    send({ type: 'stream_delta', messageId: 'r1', delta: 'hi' })
+    send({ type: 'stream_end', messageId: 'r1' })
+    send({ type: 'result' })
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('clears on a result with no stream (the child ended the turn)', () => {
+    sendAfterStop()
+    queuedThenFlushed()
+    send({ type: 'result' })
+    expect(session().streamingMessageId).toBeNull()
+  })
+
+  it('clears on a server error during the wait', () => {
+    sendAfterStop()
+    queuedThenFlushed()
+    send({ type: 'server_error', message: 'The CLI failed to start', recoverable: false })
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('clears on session_stopped during the wait', () => {
+    sendAfterStop()
+    queuedThenFlushed()
+    send({ type: 'session_stopped', code: 0 })
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('a Stop before the flush (interrupted dequeue) leaves no indicator', () => {
+    sendAfterStop()
+    send({ type: 'message_queued', clientMessageId: 'mine', text: 'hello again', queueLength: 1 })
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'interrupted' })
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('another client\'s flushed item shows no indicator', () => {
+    useConnectionStore.setState({
+      activeSessionId: 's1',
+      sessionStates: {
+        s1: {
+          ...createEmptySessionState(),
+          isIdle: true,
+          messages: [{ id: 'theirs', type: 'user_input', content: 'x', timestamp: 1 }],
+          queuedMessages: [{ clientMessageId: 'theirs', text: 'x', queuedAt: 1, status: 'confirmed' }],
+        } as SessionState,
+      },
+    } as never)
+    send({ type: 'message_dequeued', clientMessageId: 'theirs', queueLength: 0, reason: 'flush' })
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+})

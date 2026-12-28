@@ -2295,6 +2295,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // one acknowledged and retired early (an applied /model) can be followed
       // within the window by another send whose own 'pending' turn must survive.
       if (!ss || ss.streamingMessageId !== 'pending' || ss.pendingClientMessageId !== userMsg.id) return;
+      // #10113: a flush re-arms this same send's pending turn with a fresh 'thinking' bubble
+      // (the daemon queued the send behind a CLI start). That turn is not this timer's.
+      if (!ss.messages.some((m) => m.id === 'thinking' && m.timestamp === thinkingMsg.timestamp)) return;
       updateSession(armedSessionId, (s) => ({
         messages: filterThinking(s.messages),
         streamingMessageId: null,

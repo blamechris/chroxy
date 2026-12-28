@@ -1,0 +1,134 @@
+/**
+ * #10113 — the app's twin of the dashboard test: Stop, then a new send while the CLI restarts.
+ * The daemon queues the send behind the CLI start (`message_queued` retires the faked working
+ * turn), then flushes it; the indicator must be back from the flush until the first
+ * `stream_start`. Real store, real `sendInput`, real message handler (shared store-core dispatch).
+ */
+jest.mock('expo-secure-store', () => ({
+  getItemAsync: jest.fn(() => Promise.resolve(null)),
+  setItemAsync: jest.fn(() => Promise.resolve()),
+  deleteItemAsync: jest.fn(() => Promise.resolve()),
+}));
+
+jest.mock('../../utils/haptics', () => ({
+  hapticLight: jest.fn(),
+  hapticMedium: jest.fn(),
+  hapticWarning: jest.fn(),
+  hapticSuccess: jest.fn(),
+}));
+
+import { useConnectionStore } from '../../store/connection';
+import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
+import { _testMessageHandler } from '../../store/message-handler';
+import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
+import { createEmptySessionState } from '../../store/utils';
+import type { SessionState } from '../../store/types';
+
+const send = (frame: Record<string, unknown>) => _testMessageHandler.handle({ sessionId: 's1', ...frame } as never);
+const state = () => useConnectionStore.getState().sessionStates.s1;
+const hasThinking = () => state().messages.some((m) => m.id === 'thinking');
+
+function sendAfterStop(id = 'mine') {
+  const socket = { readyState: 1, send: jest.fn() };
+  useConnectionStore.setState({
+    socket,
+    activeSessionId: 's1',
+    sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk' }],
+    sessionStates: { s1: { ...createEmptySessionState(), isIdle: true, streamingMessageId: null, claudeReady: true } as unknown as SessionState },
+  } as never);
+  useConnectionLifecycleStore.setState({ connectionPhase: 'connected' } as never);
+  // The screen's send: the optimistic bubble and faked turn, then the wire frame.
+  useConnectionStore.getState().addUserMessage('hello again', undefined, { clientMessageId: id, queued: false });
+  expect(useConnectionStore.getState().sendInput('hello again', undefined, { clientMessageId: id })).toBe('sent');
+  expect(state().streamingMessageId).toBe('pending');
+}
+
+function queuedThenFlushed(id = 'mine') {
+  send({ type: 'message_queued', clientMessageId: id, text: 'hello again', queueLength: 1 });
+  expect(state().streamingMessageId).toBeNull();
+  send({ type: 'message_dequeued', clientMessageId: id, queueLength: 0, reason: 'flush' });
+}
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  _testMessageHandler.setContext(createMockConnectionContext());
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+  _testMessageHandler.clearContext();
+  useConnectionStore.setState({ socket: null, sessionStates: {}, activeSessionId: null } as never);
+});
+
+describe('the working indicator across a revival start (#10113)', () => {
+  it('stays up from the flush through a long gap until stream_start, then the turn completes', () => {
+    sendAfterStop();
+    jest.advanceTimersByTime(1000);
+    queuedThenFlushed();
+    expect(state().queuedMessages ?? []).toEqual([]);
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+
+    // A cold --resume child takes well over the send's own safety net.
+    jest.advanceTimersByTime(30_000);
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+
+    send({ type: 'stream_start', messageId: 'r1' });
+    expect(state().streamingMessageId).toBe('r1');
+    expect(state().pendingClientMessageId).toBeNull();
+    send({ type: 'stream_delta', messageId: 'r1', delta: 'hi' });
+    send({ type: 'stream_end', messageId: 'r1' });
+    send({ type: 'result' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('clears on a result with no stream', () => {
+    sendAfterStop();
+    queuedThenFlushed();
+    send({ type: 'result' });
+    expect(state().streamingMessageId).toBeNull();
+  });
+
+  it('clears on a server error during the wait', () => {
+    sendAfterStop();
+    queuedThenFlushed();
+    send({ type: 'server_error', message: 'The CLI failed to start', recoverable: false });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('clears on session_stopped during the wait', () => {
+    sendAfterStop();
+    queuedThenFlushed();
+    send({ type: 'session_stopped', code: 0 });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('a Stop before the flush (interrupted dequeue) leaves no indicator', () => {
+    sendAfterStop();
+    send({ type: 'message_queued', clientMessageId: 'mine', text: 'hello again', queueLength: 1 });
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'interrupted' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('another client\'s flushed item shows no indicator', () => {
+    useConnectionStore.setState({
+      activeSessionId: 's1',
+      sessionStates: {
+        s1: {
+          ...createEmptySessionState(),
+          isIdle: true,
+          messages: [{ id: 'theirs', type: 'user_input', content: 'x', timestamp: 1 }],
+          queuedMessages: [{ clientMessageId: 'theirs', text: 'x', queuedAt: 1, status: 'confirmed' }],
+        } as unknown as SessionState,
+      },
+    } as never);
+    send({ type: 'message_dequeued', clientMessageId: 'theirs', queueLength: 0, reason: 'flush' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+});

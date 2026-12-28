@@ -62,7 +62,7 @@ import type {
   WebTask,
   Checkpoint,
 } from './types'
-import { nextMessageId } from './utils'
+import { nextMessageId, filterThinking } from './utils'
 import { DeclaredStatusSchema } from '@chroxy/protocol'
 import {
   handleAvailablePermissionModes,
@@ -137,6 +137,7 @@ import {
   // --- outgoing-message queue mirror (#5937, epic #5935 part ②) ---
   handleMessageQueued,
   clearBusyReasonTurnMarks,
+  markAwaitingTurnStart,
   handleMessageDequeued,
   handleOutgoingQueueSnapshot,
   type QueuedMessagesBuilder,
@@ -1813,6 +1814,27 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
           )
           if (restoredQueue !== queue) (patch as { queuedMessages?: QueuedSessionMessage[] }).queuedMessages = restoredQueue
         }
+        // #10113 — this client's own pending turn was retired by the queue echo: remember on
+        // the entry that it waits for the CLI to start, so its flush re-arms the indicator.
+        if (turnPatch?.retiredForQueuedId) {
+          const queue = (patch as { queuedMessages?: QueuedSessionMessage[] }).queuedMessages ?? ss.queuedMessages ?? []
+          const marked = markAwaitingTurnStart(queue, turnPatch.retiredForQueuedId)
+          if (marked !== queue) (patch as { queuedMessages?: QueuedSessionMessage[] }).queuedMessages = marked
+        }
+        // #10113 — the flush of that entry: re-arm the pending turn until stream_start.
+        const rearm = builder.rearmPendingTurn?.({
+          streamingMessageId: ss.streamingMessageId ?? null,
+          messages: ss.messages,
+          pendingClientMessageId: ss.pendingClientMessageId ?? null,
+          queuedMessages: ss.queuedMessages ?? [],
+        })
+        if (rearm) {
+          Object.assign(patch, {
+            streamingMessageId: rearm.streamingMessageId,
+            pendingClientMessageId: rearm.pendingClientMessageId,
+            messages: rearm.messages,
+          })
+        }
         if (turnPatch) {
           if ('streamingMessageId' in turnPatch) {
             ;(patch as { streamingMessageId?: string | null }).streamingMessageId =
@@ -2036,7 +2058,19 @@ function dispatchSessionStopped<S extends DispatchSessionBase>(
     adapter.getActiveSessionId(),
   )
   if (sessionId && adapter.hasSession(sessionId)) {
-    adapter.updateSession(sessionId, () => patch as Partial<S>)
+    adapter.updateSession(sessionId, (ss) => {
+      // #10113 — the process is gone: a faked working turn still waiting on a first
+      // stream_start (including one re-armed for a CLI start) has nothing left to wait for.
+      if (ss.streamingMessageId === 'pending') {
+        return {
+          ...patch,
+          streamingMessageId: null,
+          pendingClientMessageId: null,
+          messages: filterThinking(ss.messages),
+        } as unknown as Partial<S>
+      }
+      return patch as Partial<S>
+    })
   }
   // Dashboard-only info toast (#4878). The app omits the hook (#4879 — the
   // inline session banner already carries the signal). Computed identically to
