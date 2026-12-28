@@ -33,14 +33,14 @@ import { prepareInputContext } from './input-context.js'
 // #8866: the refusal while another input's continuation-seed claim is open. A typed
 // `/model` (#9912) is refused with the same words for the same state.
 export const SEED_PENDING_MESSAGE = 'The first message of this continued session is still being delivered. Wait for it to be accepted, then send again.'
-export const SEED_UNPERSISTED_MESSAGE = 'Could not safely record the start of this continued session (the state file was not written), so nothing was sent. Check disk space and try again.'
+const SEED_UNPERSISTED_MESSAGE = 'Could not safely record the start of this continued session (the state file was not written), so nothing was sent. Check disk space and try again.'
 
 /**
  * The retry-safe rejection for a seed that could not be claimed.
  * @param {'busy'|'unpersisted'} refusal
  * @returns {{ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: string, message: string }}
  */
-export function seedRefusalAdmission(refusal) {
+function seedRefusalAdmission(refusal) {
   return refusal === 'busy'
     ? { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'continuation_seed_pending', message: SEED_PENDING_MESSAGE }
     : { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'continuation_seed_unpersisted', message: SEED_UNPERSISTED_MESSAGE }
@@ -52,7 +52,7 @@ export function seedRefusalAdmission(refusal) {
  * @param {string} text
  * @returns {(seedItem: object|null) => string}
  */
-export function withSeedContext(text) {
+function withSeedContext(text) {
   return (seedItem) => (seedItem ? prepareInputContext(text, [], { version: 1, items: [seedItem] }).text : text)
 }
 
@@ -72,18 +72,6 @@ function notDispatched(err) {
  */
 export function thrownBeforeDispatch(err) {
   return !!(err && typeof err === 'object' && err[NOT_DISPATCHED] === true)
-}
-
-/**
- * Does this session still owe the model its archived transcript (claimed or not)? A
- * claude-tui wake, which otherwise types one scrubbed line into the PTY, then goes
- * through `sendWithContinuationSeed` instead (#10116).
- * @param {{ sessionManager?: object, sessionId?: string } | null | undefined} source
- * @returns {boolean}
- */
-export function continuationSeedOwed(source) {
-  if (!source?.sessionManager || typeof source.sessionId !== 'string') return false
-  return source.sessionManager.continuationSeedOwed?.(source.sessionId) === true
 }
 
 /**

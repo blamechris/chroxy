@@ -558,7 +558,6 @@ describe('SessionManager mailbox observability (Control Room snapshot)', () => {
 
 describe('POST /api/mailbox — a continued session that still owes its archived transcript (#10116)', () => {
   const MARK = 'the archived question about flags'
-  const NUDGE = /You have 1 unread mailbox message\(s\)/
   let mgr
   let tmpDir
   afterEach(() => {
@@ -568,26 +567,13 @@ describe('POST /api/mailbox — a continued session that still owes its archived
     tmpDir = null
   })
 
-  async function setup() {
+  it('the nudge is typed into the PTY and reports injected, clearing a nudge owed from an orchestrated refusal; the transcript stays owed', async () => {
     const { buildContinuationSeed } = await import('../src/archive-continuation.js')
     tmpDir = mkdtempSync(join(tmpdir(), 'sm-mailbox-seed-'))
     mgr = new SessionManager({ skipPreflight: true, maxSessions: 10, defaultCwd: '/tmp', stateFilePath: join(tmpDir, 'state.json') })
     const session = idleTuiSession()
-    session.turns = []
-    // Like ClaudeTuiSession.sendMessage: busy from the moment the send starts, its admission
-    // reported after an await (so the wake comes back `pending`), a busy session refused.
-    session.sendMessage = async function (prompt, _a, opts = {}) {
-      if (this._isBusy) {
-        opts.onInputAdmission?.({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'busy' })
-        return { ok: false, reason: 'busy' }
-      }
-      this._isBusy = true
-      await new Promise((r) => setImmediate(r))
-      this._isBusy = false
-      this.turns.push(String(prompt))
-      opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
-      return undefined
-    }
+    let sent = 0
+    session.sendMessage = async () => { sent++; session._isBusy = true }
     mgr._sessions.set('sid-1', { session, name: 'Coder', cwd: '/tmp' })
     assert.equal(mgr.registerAgentCommId('sid-1', 'coder'), true)
     const seed = buildContinuationSeed([
@@ -600,52 +586,17 @@ describe('POST /api/mailbox — a continued session that still owes its archived
       headers: bearer(SECRET),
       body: JSON.stringify({ to: 'coder', from: 'alice', id: 'alice-1', unread_count: 1 }),
     })
-    return { session, ping, held: () => mgr._continuationSeeds.get('sid-1') }
-  }
-  const ticks = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
-
-  it('the nudge goes through sendMessage with the transcript, not the PTY', async () => {
-    const { session, ping } = await setup()
-    const res = await ping()
-    assert.equal(res.body.reason, 'pending', 'claude-tui reports its admission after the send starts')
-    await ticks()
-    assert.deepEqual(session.writes, [], 'nothing typed into the PTY')
-    assert.equal(session.turns.length, 1)
-    assert.ok(session.turns[0].includes(MARK) && /User request:\nYou have 1 unread mailbox message\(s\)/.test(session.turns[0]))
-    assert.equal(mgr._continuationSeeds.has('sid-1'), false, 'consumed')
-  })
-
-  it('a nudge while another input\'s claim is open is typed into the PTY once, as before; that claim is untouched', async () => {
-    const { session, ping, held } = await setup()
-    Object.assign(held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    const res = await ping()
-    assert.equal(res.body.reason, 'injected')
-    assert.equal(session.writes.length, 1, 'delivered once')
-    assert.match(session.writes[0], NUDGE)
-    assert.equal(session.turns.length, 0, 'no seeded turn')
-    assert.equal(held()?.token, 'other')
-    assert.equal(_owedNudgesForTest(mgr).size, 0, 'nothing owed')
-    mgr.settleContinuationSeed('sid-1', 'other', false)
-    await ticks()
-    assert.equal(session.writes.length + session.turns.length, 1, 'not sent again when that claim settles')
-  })
-
-  it('a nudge whose claim cannot be recorded is typed into the PTY once; the transcript stays owed', async () => {
-    const { session, ping, held } = await setup()
-    mgr._flushPersistConfirmedDurable = () => false
+    let driven = true
+    mgr.isAgentCommIdTurnDriven = () => driven
+    assert.equal((await ping()).body.reason, 'orchestrated')
+    assert.ok(_owedNudgesForTest(mgr).get('coder'), 'premise: a nudge is owed')
+    driven = false
     const res = await ping()
     assert.equal(res.body.reason, 'injected')
     assert.equal(session.writes.length, 1)
-    assert.equal(session.turns.length, 0)
-    assert.equal(held()?.claimed, false, 'still owed, unclaimed')
-  })
-
-  it('a nudge while the session is busy is refused busy, as before', async () => {
-    const { session, ping, held } = await setup()
-    session._isBusy = true
-    assert.equal((await ping()).body.reason, 'busy')
-    assert.deepEqual(session.writes, [])
-    assert.equal(session.turns.length, 0)
-    assert.equal(held()?.claimed, false)
+    assert.match(session.writes[0], /You have 1 unread mailbox message\(s\)/)
+    assert.equal(sent, 0, 'never through sendMessage')
+    assert.equal(_owedNudgesForTest(mgr).has('coder'), false, 'the owed nudge is cleared')
+    assert.equal(mgr._continuationSeeds.get('sid-1')?.claimed, false, 'the transcript stays owed')
   })
 })

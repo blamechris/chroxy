@@ -6262,20 +6262,6 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
-   * #10116: does this session still owe the model its archived transcript, claimed or
-   * not? Read-only. For an input route that cannot carry the transcript (the claude-tui
-   * PTY wake), which then goes through the session's sendMessage while it is owed.
-   * @param {string} sessionId
-   * @returns {boolean}
-   */
-  continuationSeedOwed(sessionId) {
-    const held = this._continuationSeeds.get(sessionId)
-    if (!held) return false
-    // A claim past its TTL counts as consumed (see `claimContinuationSeed`).
-    return !held.claimed || Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS
-  }
-
-  /**
    * @param {string} sessionId
    * @param {string} token - the claim's token; a stale or foreign one is ignored
    * @param {boolean} consumed - true once the provider ADMITTED the input (or its

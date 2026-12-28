@@ -54,7 +54,7 @@
  */
 
 import { createLogger } from './logger.js'
-import { continuationSeedOwed, sendWithContinuationSeed } from './continuation-seed-send.js'
+import { sendWithContinuationSeed } from './continuation-seed-send.js'
 
 const log = createLogger('session-wake')
 
@@ -62,8 +62,7 @@ const log = createLogger('session-wake')
  * Outcome of a wake attempt.
  * @typedef {'injected'|'busy'|'not-tui'|'no-session'|'pty-dead'|'empty-text'|'queued'|'rejected'|'pending'|'error'} WakeOutcome
  *   `queued`, `rejected`, `pending` and `error` belong to the turn-input route
- *   (#8301), and to a claude-tui wake that goes through `sendMessage` because its
- *   archived transcript is still owed (#10116); the plain PTY route never returns them.
+ *   (#8301) only; the PTY route never returns them.
  */
 
 /** Cap on injected text — one prompt line, not a payload. */
@@ -126,25 +125,12 @@ function outcomeForAdmission(admission) {
  * @param {{ clientMessageId?: string, admitAtFlush?: () => boolean, onAdmission?: (result: {outcome: 'injected'|'queued'|'rejected', line: string, clientMessageId: string|undefined, admission: object}) => void, seedSource?: { sessionManager: object, sessionId: string } }} opts
  * @returns {WakeOutcome}
  */
-function wakeViaTurnInput(session, text, opts = {}) {
+function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmission, seedSource } = {}) {
   if (!supportsDaemonTurnInput(session)) return 'not-tui'
   if (typeof session.sendMessage !== 'function') return 'not-tui'
   const line = sanitizeWakeText(text)
   if (line.length === 0) return 'empty-text'
-  return sendWakeLine(session, line, opts)
-}
 
-/**
- * Hand a scrubbed wake line to `session.sendMessage` through the one claim-and-attach
- * path (#10116), and map the provider's admission reports to a wake outcome.
- * @param {object} session
- * @param {string} line - already scrubbed (`sanitizeWakeText`), non-empty
- * @param {object} opts - as `wakeViaTurnInput`
- * @param {boolean} [plainIfUnclaimable] - a transcript that cannot be claimed sends the
- *   line without it; otherwise nothing is sent and the result is `null`.
- * @returns {WakeOutcome|null}
- */
-function sendWakeLine(session, line, { clientMessageId, admitAtFlush, onAdmission, seedSource } = {}, plainIfUnclaimable = true) {
   let outcome = null
   let dispatchNotified = false
   const notify = (mapped, admission) => {
@@ -192,7 +178,7 @@ function sendWakeLine(session, line, { clientMessageId, admitAtFlush, onAdmissio
     // flush. A transcript that cannot be claimed (another input's claim is open, or the
     // claim could not be recorded durably) does not hold the wake back: it is sent as
     // before, without it, and the transcript stays owed to that other input or the next.
-    const sent = sendWithContinuationSeed({
+    result = sendWithContinuationSeed({
       sessionManager: seedSource?.sessionManager,
       sessionId: seedSource?.sessionId,
       session,
@@ -205,10 +191,8 @@ function sendWakeLine(session, line, { clientMessageId, admitAtFlush, onAdmissio
         ...(typeof admitAtFlush === 'function' ? { admitAtFlush } : {}),
         onInputAdmission,
       },
-      plainIfUnclaimable,
-    })
-    if (sent.refused) return null
-    result = sent.result
+      plainIfUnclaimable: true,
+    }).result
   } catch (err) {
     log.warn(`wake sendMessage threw: ${err?.message || err}`)
     return outcome ?? 'error'
@@ -244,11 +228,11 @@ function sendWakeLine(session, line, { clientMessageId, admitAtFlush, onAdmissio
  *   about to be dispatched; anything but `true` (or a throw) drops it.
  * @param {Function} [opts.onAdmission] - turn-input route: called once with the
  *   final admission outcome (see `wakeViaTurnInput`).
- * @param {{ sessionManager: object, sessionId: string }} [opts.seedSource] - #10116:
- *   where this session's continuation seed lives. Every caller passes it: a wake that
- *   is the first input a continued session writes then carries the archived transcript
- *   (a claude-tui wake goes through `sendMessage` instead of the PTY while it is owed).
- *   A wake whose seed cannot be claimed now is sent as before, without the transcript.
+ * @param {{ sessionManager: object, sessionId: string }} [opts.seedSource] - turn-input
+ *   route, #10116: where this session's continuation seed lives. A wake that is the first
+ *   input a continued session writes carries the archived transcript; one whose seed
+ *   cannot be claimed now is sent as before, without it. The claude-tui PTY route ignores
+ *   it (a typed line cannot carry the transcript).
  * @returns {WakeOutcome}
  */
 export function wakeSession(session, text, opts = {}) {
@@ -265,15 +249,6 @@ export function wakeSession(session, text, opts = {}) {
   if (session.isRunning) return 'busy'
   const line = sanitizeWakeText(text)
   if (line.length === 0) return 'empty-text'
-  // #10116: a continued session still owes the model its archived transcript, and a line
-  // typed into the PTY cannot carry it. Until it is delivered the wake goes through the
-  // TUI's `sendMessage`, which writes the line with the transcript as one turn (the same
-  // path a person's first chat input takes). If the transcript cannot be claimed now, the
-  // wake is typed as before, and the transcript stays owed.
-  if (continuationSeedOwed(opts?.seedSource) && typeof session.sendMessage === 'function') {
-    const outcome = sendWakeLine(session, line, opts, false)
-    if (outcome !== null) return outcome
-  }
   let ok
   try {
     ok = session.writeTerminalInput(`${line}\r`)

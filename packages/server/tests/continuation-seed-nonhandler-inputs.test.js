@@ -323,9 +323,8 @@ describe('continuation seed: a wake whose transcript cannot be claimed is delive
 
 /**
  * A claude-tui stand-in. The PTY route types into it. Its sendMessage is like
- * ClaudeTuiSession's: busy from the moment the send starts (`isRunning` reports it), the
- * admission reported after an await (so a wake comes back `pending`), and a send while busy
- * refused retry-safe.
+ * ClaudeTuiSession's (busy from the moment the send starts, which `isRunning` reports), so a
+ * wake that went through it instead of the PTY would show as a turn.
  */
 function fakeTui() {
   class FakeTui extends EventEmitter {
@@ -340,14 +339,9 @@ function fakeTui() {
     get isRunning() { return this._isBusy }
     writeTerminalInput(text) { this.typed.push(text); return true }
     async sendMessage(prompt, _attachments, opts = {}) {
-      if (this._isBusy) {
-        opts.onInputAdmission?.({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'busy' })
-        return { ok: false, reason: 'busy' }
-      }
       this._isBusy = true
-      await new Promise((r) => setImmediate(r))
-      this._isBusy = false
       this.turns.push(String(prompt))
+      await new Promise((r) => setImmediate(r))
       opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
       return undefined
     }
@@ -366,37 +360,27 @@ function bootTui() {
   mgr._continuationSeeds.set('tui-1', { seed: seedOf(MARK), claimed: false, claimedAt: 0, token: null })
   return { mgr, sid: 'tui-1', session, held: () => mgr._continuationSeeds.get('tui-1') }
 }
-const carriesCiLine = (turn) => turn.includes(MARK) && turn.endsWith(`User request:\n${CI_LINE}`)
 
-describe('continuation seed: claude-tui wakes (#10116)', () => {
-  it('a wake while the transcript is owed goes through sendMessage with the transcript, not the PTY', async () => {
+describe('continuation seed: claude-tui wakes keep the PTY route (#10116)', () => {
+  it('two CI wakes back to back while the transcript is owed are both typed into the PTY; the transcript stays owed', async () => {
     const t = bootTui()
-    ciWatcher(t.mgr)._fire(t.sid, ciSnapshot(), 'success')
+    const watcher = ciWatcher(t.mgr)
+    watcher._fire(t.sid, ciSnapshot(7, 'h1'), 'success')
+    watcher._fire(t.sid, ciSnapshot(8, 'h2'), 'success')
     await ticks()
-    assert.deepEqual(t.session.typed, [], 'nothing typed into the PTY')
-    assert.equal(t.session.turns.length, 1)
-    assert.ok(carriesCiLine(t.session.turns[0]))
-    assert.equal(t.mgr._continuationSeeds.has(t.sid), false, 'consumed')
-  })
-
-  it('a wake whose transcript cannot be claimed is typed into the PTY once, as before; the seed stays with the other claim', async () => {
-    const t = bootTui()
-    Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    ciWatcher(t.mgr)._fire(t.sid, ciSnapshot(), 'success')
-    await ticks()
-    assert.deepEqual(t.session.typed, [`${CI_LINE}\r`], 'typed once')
-    assert.deepEqual(t.session.turns, [], 'no seeded turn')
-    assert.equal(t.held()?.token, 'other')
+    assert.equal(t.session.typed.length, 2, 'both typed')
+    assert.equal(t.session.typed[0], `${CI_LINE}\r`)
+    assert.match(t.session.typed[1], /^CI finished on PR #8/)
+    assert.deepEqual(t.session.turns, [], 'neither went through sendMessage')
+    assert.equal(t.held()?.claimed, false, 'the transcript is still owed to the next input')
   })
 
   it('a wake while the session is busy is refused busy, as before', async () => {
     const t = bootTui()
     t.session._isBusy = true
-    const watcher = ciWatcher(t.mgr)
-    watcher._fire(t.sid, ciSnapshot(), 'success')
+    ciWatcher(t.mgr)._fire(t.sid, ciSnapshot(), 'success')
     await ticks()
     assert.deepEqual(t.session.typed, [])
     assert.deepEqual(t.session.turns, [])
-    assert.equal(t.held()?.claimed, false, 'the transcript is still owed')
   })
 })
