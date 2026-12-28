@@ -36,4 +36,15 @@ describe('window input and an in-flight dequeue (#10098)', () => {
     ], start)
     expect(queue).toEqual([])
   })
+
+  it('an admitAtFlush callback that sends C synchronously: both the flush and the refusal keep C', () => {
+    for (const reason of ['flush', 'cancelled']) {
+      const start: QueuedSessionMessage[] = [{ clientMessageId: 'b', text: 'B', queuedAt: 0, status: 'confirmed' }]
+      const queue = replay([
+        { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 1 },
+        { type: 'message_dequeued', clientMessageId: 'b', queueLength: 1, reason },
+      ], start)
+      expect(queue.map((m) => m.clientMessageId)).toEqual(['c'])
+    }
+  })
 })

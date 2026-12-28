@@ -1631,8 +1631,7 @@ export class BaseSession extends EventEmitter {
     const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
       ? item.sendOptions.clientMessageId
       : undefined
-    // queueLength is captured now (post-shift) but the event + re-dispatch are
-    // deferred to the next tick together, so message_dequeued(flush) — which a
+    // The event and the re-dispatch are deferred to the next tick together, so message_dequeued(flush) — which a
     // client reads as "this queued message is being sent" — only fires when we
     // are ACTUALLY about to send (a destroy() landing in this window suppresses
     // both). Deferring also guarantees the event lands AFTER the turn's
@@ -1667,12 +1666,14 @@ export class BaseSession extends EventEmitter {
         // #10088: the refusal's rejection ack must follow `message_dequeued`, never precede it: a client
         // still holding the confirmed queue entry reads a rejection naming a held id as a refusal of a
         // re-used id and ignores it. So the refusal is captured here and reported after the dequeue.
-        // #10098: the queue length is read NOW, when the event is emitted: input that arrived in the
-        // window is queued by this point, and a count taken at the shift would make clients drop it.
-        const remaining = this._outgoingQueue.length
+        // #10098: the queue length is read immediately before each event below, after every
+        // synchronous admission and model check: input that arrived in the window (even from
+        // inside an `admitAtFlush` callback) is queued by then, and a stale count would make
+        // clients drop it.
         let deferredAdmission = null
         const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
         if (this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)) {
+          const remaining = this._outgoingQueue.length
           this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
           if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
           ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
@@ -1680,6 +1681,7 @@ export class BaseSession extends EventEmitter {
           this._continueDrainAfterRefusal()
           return
         }
+        const remaining = this._outgoingQueue.length
         this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'flush' })
         ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
         // The send begins now: this item's own dispatch bypasses the window check, input

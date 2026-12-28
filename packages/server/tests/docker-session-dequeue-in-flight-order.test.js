@@ -287,6 +287,28 @@ describe('CliSession: input during an in-flight dequeue waits behind it (#10098)
     assert.deepEqual(lens[0], ['b', 'cancelled', 1])
   })
 
+  for (const verdict of [true, false]) {
+    it(`an admitAtFlush callback that sends C synchronously and returns ${verdict}: the dequeue count includes C`, async (t) => {
+      const ctx = await windowOpen(t)
+      const { s } = ctx
+      let sentC = false
+      s._outgoingQueue[0].sendOptions.admitAtFlush = () => {
+        if (!sentC) { sentC = true; s.sendMessage('C', undefined, { clientMessageId: 'c' }) }
+        return verdict
+      }
+      const wire = []
+      s.on('message_queued', (e) => wire.push(['queued', e.clientMessageId, e.queueLength]))
+      s.on('message_dequeued', (e) => wire.push(['dequeued', e.clientMessageId, e.reason, e.queueLength]))
+      s._clearMessageState()
+      await settle()
+      // Replayed through the production store-core handlers in outgoing-queue-window-order.test.ts.
+      assert.deepEqual(wire.slice(0, 2), [
+        ['queued', 'c', 1],
+        verdict ? ['dequeued', 'b', 'flush', 1] : ['dequeued', 'b', 'cancelled', 1],
+      ])
+    })
+  }
+
   it('a send nested in the re-queue of B (a message_queued listener) goes after B, is admitted, and starts no second restart', async (t) => {
     const ctx = await windowOpen(t)
     const { s, execs, writes } = ctx
