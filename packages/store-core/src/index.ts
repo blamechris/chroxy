@@ -817,6 +817,7 @@ export {
   clearBusyReasonTurnMarks,
   markAwaitingTurnStart,
   markOwnQueuedAwaitingTurnStart,
+  markOwnQueuedOnInterruptedResult,
   makeThinkingPlaceholder,
   isOwnArming,
   retirePendingPlaceholder,

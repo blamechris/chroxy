@@ -3646,8 +3646,12 @@ describe('shared dispatch table', () => {
             },
           },
         })
-      const queueMine = (env: ReturnType<typeof makeAdapter>) =>
+      // #10124: a real daemon acks a held send `queued` straight after `message_queued`.
+      const queueMine = (env: ReturnType<typeof makeAdapter>) => {
         dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'mine', text: 'next', queueLength: 1 })
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'mine', status: 'queued', delivery: 'queued', retrySafe: false, dedupScope: 'process' })
+        expect((env.sessions.s1.inputDeliveries as Record<string, { status?: string }> | undefined)?.mine?.status).toBe('queued')
+      }
       const stopFrames = (env: ReturnType<typeof makeAdapter>) => {
         dispatch(env, { type: 'result', sessionId: 's1', turnOutcome: 'stopped', interrupted: true })
         dispatch(env, { type: 'agent_idle', sessionId: 's1' })
@@ -3666,6 +3670,15 @@ describe('shared dispatch table', () => {
         expect(env.sessions.s1.streamingMessageId).toBe('pending')
         expect(env.sessions.s1.pendingClientMessageId).toBe('mine')
         expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(true)
+      })
+
+      it('a duplicate-acked own item is marked too (#10124)', () => {
+        const env = busyWithFollowUp()
+        queueMine(env)
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'mine', status: 'duplicate', delivery: 'queued', retrySafe: false, dedupScope: 'process' })
+        expect((env.sessions.s1.inputDeliveries as Record<string, { status?: string }> | undefined)?.mine?.status).toBe('duplicate')
+        stopFrames(env)
+        expect(env.sessions.s1.queuedMessages).toMatchObject([{ clientMessageId: 'mine', awaitingTurnStart: true }])
       })
 
       it('the same follow-up behind a turn that completes normally gets no indicator', () => {

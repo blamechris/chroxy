@@ -268,6 +268,9 @@ describe('a send made while Stop settles (#10121)', () => {
     expect(useConnectionStore.getState().sendInput('next', undefined, { clientMessageId: id })).toBe('sent')
     expect(session().queuedMessages?.map((m) => m.clientMessageId)).toEqual([id])
     send({ type: 'message_queued', clientMessageId: id, text: 'next', queueLength: 1 })
+    // #10124: a real daemon acks a held send `queued` straight after `message_queued`.
+    send({ type: 'input_ack', clientMessageId: id, status: 'queued', delivery: 'queued', retrySafe: false, dedupScope: 'process' })
+    expect(session().inputDeliveries?.[id]?.status).toBe('queued')
   }
   const stoppedTurnEnds = () => {
     send({ type: 'result', turnOutcome: 'stopped', interrupted: true })
@@ -279,6 +282,28 @@ describe('a send made while Stop settles (#10121)', () => {
     sendWhileBusy()
     expect(hasThinking()).toBe(false)
     stoppedTurnEnds()
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+    vi.advanceTimersByTime(20_000)
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+    send({ type: 'stream_start', messageId: 'r1' })
+    expect(session().streamingMessageId).toBe('r1')
+    expect(session().pendingClientMessageId).toBeNull()
+  })
+
+  // #10123: the Stop settled by the daemon's 5 s safety timer. The CLI child ignored SIGINT, so
+  // the turn ends with result{interrupted} + agent_idle and NO session_stopped; the held follow-up
+  // is still flushed, requeued behind the CLI restart and flushed again.
+  it('a timer-settled Stop (no session_stopped) keeps the indicator up through the CLI start gap', () => {
+    sendWhileBusy()
+    send({ type: 'result', interrupted: true })
+    send({ type: 'agent_idle' })
+    expect(session().queuedMessages?.[0]?.awaitingTurnStart).toBe(true)
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
+    send({ type: 'message_queued', clientMessageId: 'mine', text: 'next', queueLength: 1 })
+    expect(session().queuedMessages?.[0]?.awaitingTurnStart).toBe(true)
     send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
     expect(session().streamingMessageId).toBe('pending')
     expect(hasThinking()).toBe(true)
