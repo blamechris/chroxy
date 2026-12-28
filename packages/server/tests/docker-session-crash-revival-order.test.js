@@ -66,8 +66,9 @@ describe('DockerSession revival keeps FIFO order (#10094)', () => {
     const texts = writes.map((c) => (typeof c === 'string' ? c : JSON.stringify(c)))
     assert.equal(texts.length, 1, 'one turn at a time')
     assert.match(texts[0], /B/)
-    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['D'])
-    assert.deepEqual(s._pendingQueue.map((i) => i.prompt), ['C'])
+    // #10098: C arrived while B's send was in flight, so it queues behind D in arrival order.
+    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['D', 'C'])
+    assert.deepEqual(s._pendingQueue.map((i) => i.prompt), [])
     const forB = events.filter((e) => e[2] === 'b')
     assert.equal(forB.filter((e) => e[0] === 'queued').length, 1, 'B is queued once and never re-queued')
     assert.deepEqual(forB.filter((e) => e[0] === 'dequeued'), [['dequeued', 'flush', 'b']], 'B is flushed exactly once')

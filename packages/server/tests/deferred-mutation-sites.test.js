@@ -487,7 +487,7 @@ describe('queued follow-ups', () => {
     // cannot be complete (indirection through another variable or helper defeats it), so it
     // only catches the direct spellings; do not read more into it than that.
     const CHECKED_DRAINS = new Map([
-      ['base-session.js', new Set(['dequeueNextOutgoing', 'cancelQueuedMessage', 'clearOutgoingQueue'])],
+      ['base-session.js', new Set(['dequeueNextOutgoing', 'cancelQueuedMessage', 'clearOutgoingQueue', '_requeueDequeuedFirst'])],
       ['cli-session.js', new Set(['_drainPendingQueue', '_drainNextPendingAfterResult'])],
     ])
     const QUEUES = new Set(['_pendingQueue', '_outgoingQueue'])
@@ -550,6 +550,7 @@ describe('queued follow-ups', () => {
         }
       }
       assert.deepEqual([...sites].sort(), [
+        'base-session.js :: _requeueDequeuedFirst :: _outgoingQueue',
         'base-session.js :: cancelQueuedMessage :: _outgoingQueue',
         'base-session.js :: clearOutgoingQueue :: _outgoingQueue',
         'base-session.js :: dequeueNextOutgoing :: _outgoingQueue',

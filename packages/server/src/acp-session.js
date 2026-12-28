@@ -486,7 +486,9 @@ export function createAcpSessionClass(rawEntry) {
     }
 
     async sendMessage(prompt, attachments, sendOptions = {}) {
-      if (this._isBusy || (this._starting && !this._destroying)) {
+      // #10098: consumed first, so a send nested in this one is judged as ordinary input.
+      const own = this._takeDequeueDispatch()
+      if (this._isBusy || this._mustWaitForDequeue(own) || (this._starting && !this._destroying)) {
         const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
         reportInputAdmission(sendOptions, queued
           ? { status: 'queued', delivery: 'queued' }
