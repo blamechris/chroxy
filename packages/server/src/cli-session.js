@@ -939,8 +939,9 @@ export class CliSession extends BaseSession {
     // OUTGOING queue first (a follow-up accepted during the 5 s window is older than
     // anything parked behind the fresh child), one turn at a time: the rest, startup
     // queue included, follows from each `result` in the order the result path keeps.
-    // Only that restart sets the flag; crash and model/permission-mode respawns drain
-    // exactly what they always did.
+    // #10094: the backoff respawn after a crash and a revival by new input
+    // (`_restartAfterStop`) set it too when sends are still queued. Model and
+    // permission-mode respawns (`_killAndRespawn`) drain exactly what they always did.
     if (this._drainOutgoingFirst) {
       this._drainOutgoingFirst = false
       if (!this._isBusy && this._outgoingQueue.length > 0) {
@@ -977,6 +978,7 @@ export class CliSession extends BaseSession {
       // "session ended (flapping)" final state instead of a transient toast)
       // PLUS `respawn_exhausted` so SessionManager drops the dead session.
       this.emit('error', { code: 'cli_respawn_exhausted', message: `Claude process is flapping — exceeded ${maxPerWindow} respawns in ${Math.round(windowMs / 60000)} minutes` })
+      this._drainOutgoingFirst = false // #10094: no respawn is coming
       this.emit('respawn_exhausted', { reason: 'cli_respawn_rate_capped' })
       return
     }
@@ -987,6 +989,7 @@ export class CliSession extends BaseSession {
       // #5698: see the rate-cap branch above — coded terminal error + the
       // session-dropping `respawn_exhausted` signal.
       this.emit('error', { code: 'cli_respawn_exhausted', message: 'Claude process failed to stay alive after 5 attempts' })
+      this._drainOutgoingFirst = false // #10094: no respawn is coming
       this.emit('respawn_exhausted', { reason: 'cli_respawn_exhausted', attempts: this._respawnCount - 1 })
       return
     }
@@ -1000,7 +1003,19 @@ export class CliSession extends BaseSession {
       this._respawnTimer = null
       this._respawnScheduled = false
       if (!this._destroying) {
-        this.start()
+        // #10094: a crash leaves sends accepted behind the dead turn in the OUTGOING
+        // queue (`_processReady` was already false when the interrupted result was
+        // emitted, so `_clearMessageState` did not flush it). They are older than
+        // anything parked in `_pendingQueue` since, so the respawn's warmup drains them
+        // first, through the same flag the retirement path (#9267) uses.
+        if (this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
+        try {
+          this.start()
+        } catch (err) {
+          this._drainOutgoingFirst = false
+          throw err
+        }
+        if (this._spawnRefusal) this._drainOutgoingFirst = false // the gate refused: no child is coming
       }
     }, delay)
   }
@@ -1136,8 +1151,10 @@ export class CliSession extends BaseSession {
       reportInputAdmission(options, { status: 'queued', delivery: 'queued' })
       // #9267: the restart above can finish its warmup synchronously (an existing
       // container, a folder needing no trust scan), i.e. BEFORE this push, leaving
-      // nothing to drain the prompt just parked. Ready and idle now means drain now.
-      if (this._processReady && !this._isBusy) this._drainPendingQueue()
+      // nothing to drain the prompt just parked. Ready and idle now means drain now,
+      // unless that warmup already shifted an older outgoing send whose deferred dispatch
+      // (#10094, `hasDequeueInFlight`) has not begun: this prompt must not overtake it.
+      if (this._processReady && !this._isBusy && !this.hasDequeueInFlight) this._drainPendingQueue()
       return
     }
 
@@ -2938,6 +2955,11 @@ export class CliSession extends BaseSession {
     // from elsewhere in start() would get this input rejected under the
     // previous refusal's code instead of its own error.
     this._spawnRefusal = null
+    // #10094: sends still in the OUTGOING queue here were accepted before the child went
+    // away (a crash whose respawn the gate refused, a Stop), so they are older than the
+    // input that revived the session. Put them first, whichever way start() proceeds
+    // (sync refusal, async folder trust, immediate spawn).
+    if (this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
     try {
       this.start()
       if (this._spawnRefusal) this._drainOutgoingFirst = false // the gate refused: no child is coming
