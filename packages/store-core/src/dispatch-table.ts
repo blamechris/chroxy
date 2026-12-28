@@ -3007,10 +3007,11 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // re-used id must not take the badge off a message the daemon really holds). The
           // afterQueued/wasQueued branch below removes every entry for the id too, but only after
           // its own `stillQueued` check returned early for a confirmed one, so only `pending`
-          // entries reach that removal: those two branches drop the same set. The final
-          // fall-through (a retry-safe rejection with no queued history) has no such check and
-          // drops any entry for the id, a `confirmed` one included (reachable with a
-          // `message_queued` event but no `queued` ack). That predates #10095 and is unchanged.
+          // entries reach that removal. The final fall-through (a retry-safe rejection with no
+          // queued history) runs the same check (#10101): a `confirmed` entry means the daemon
+          // still holds the message (reachable with a `message_queued` event but no `queued`
+          // ack), so the rejection is ignored and the entry and its badge stay. All three
+          // branches therefore drop only `pending` entries.
           const held = notQueued ? session.queuedMessages?.find(
             item => item.clientMessageId === msg.clientMessageId && item.status === 'pending') : undefined
           if (!held) return { inputDeliveries, ...refusedPatch } as Partial<S>
@@ -3045,6 +3046,12 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
               : {}),
             ...restoreBusyReasonForUnstartedSend(heldEntry),
           } as Partial<S>
+        }
+        // #10101: no queued history, but a confirmed entry (`message_queued` without a `queued` ack)
+        // means the daemon still holds the message: same early return as above.
+        if (session.queuedMessages?.some(
+          item => item.clientMessageId === msg.clientMessageId && item.status === 'confirmed')) {
+          return {} as Partial<S>
         }
         return {
           inputDeliveries,
