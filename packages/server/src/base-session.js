@@ -1533,6 +1533,7 @@ export class BaseSession extends EventEmitter {
     }
     const opts = sendOptions || {}
     const prompt = this._queuedPrompt(given, opts)
+    this._seedRefusalNoticed = false // a new input: a refusal at its flush is explained again
     this._outgoingQueue.push({ prompt, attachments, sendOptions: opts })
     if (typeof opts.clientMessageId === 'string' && opts.clientMessageId.length > 0) {
       this._queuedClientMessageIds.push(opts.clientMessageId)
@@ -1555,8 +1556,8 @@ export class BaseSession extends EventEmitter {
    *   - `plainPrompt`: the same input without the seed;
    *   - `release()`: return the claim it holds, if any, to pending;
    *   - `attach()`: claim the seed now (if one is still owed) and return
-   *     `{ prompt }`, the text to write, or `{ admission }`, a refusal (the claim could not be
-   *     recorded durably).
+   *     `{ prompt, release? }`, the text to write and a release for the claim this attach took,
+   *     or `{ admission }`, a refusal (the claim could not be recorded durably).
    * A queued item therefore holds only the user's text (what is persisted and shown for it),
    * holds no claim while it waits, and claims the seed at its flush (`_dispatchPrompt`).
    * @param {any} prompt
@@ -1578,14 +1579,16 @@ export class BaseSession extends EventEmitter {
    * #10103: the text a flushed item is written with: its queued text, or that text with
    * the continuation seed if it is the first input to be written (`_queuedPrompt`).
    * @param {{ prompt: any, sendOptions?: { continuationSeed?: { attach: () => object } } }} item
-   * @returns {{ prompt: any } | { admission: object }}
+   * @returns {{ prompt: any, release?: () => void } | { admission: object }}
    */
   _dispatchPrompt(item) {
     const seed = item.sendOptions?.continuationSeed
     if (!seed) return { prompt: item.prompt }
     try {
       const out = seed.attach()
-      if (out && typeof out === 'object' && 'prompt' in out) return { prompt: out.prompt }
+      if (out && typeof out === 'object' && 'prompt' in out) {
+        return { prompt: out.prompt, ...(typeof out.release === 'function' ? { release: out.release } : {}) }
+      }
       if (out?.admission) return { admission: out.admission }
     } catch (err) {
       ;(this._log || log).warn(`Continuation seed attach threw; refusing the send: ${err?.message || err}`)
@@ -1596,6 +1599,24 @@ export class BaseSession extends EventEmitter {
         reason: 'continuation_seed_unavailable', message: 'The archived transcript could not be attached, so nothing was sent. Try again.',
       },
     }
+  }
+
+  /**
+   * #10103: a queued input refused at its flush because the continuation seed could not be
+   * claimed safely (the state file could not be written) is otherwise only "Not sent". Say
+   * why, as a session error, once per run of such refusals: each queued item behind it is
+   * refused the same way, and one explanation covers them all. A send that is written, or a
+   * new input entering the queue, starts a new run.
+   * @param {{ reason?: string, message?: string }} admission
+   */
+  _noticeSeedRefusal(admission) {
+    if (this._seedRefusalNoticed) return
+    this._seedRefusalNoticed = true
+    this.emit('error', {
+      code: typeof admission?.reason === 'string' ? admission.reason : 'continuation_seed_unavailable',
+      message: typeof admission?.message === 'string' ? admission.message : 'The archived transcript could not be attached, so nothing was sent.',
+      recoverable: true,
+    })
   }
 
   /**
@@ -1770,19 +1791,24 @@ export class BaseSession extends EventEmitter {
         // goes with this item. A seed that cannot be claimed safely refuses the item and
         // stays pending for the next input.
         let prompt = item.prompt
+        let releaseSeedClaim = null
+        let seedRefusal = null
         if (!refused) {
           const dispatch = this._dispatchPrompt(item)
           if ('admission' in dispatch) {
             refused = true
             deferredAdmission = dispatch.admission
+            seedRefusal = dispatch.admission
           } else {
             prompt = dispatch.prompt
+            releaseSeedClaim = dispatch.release || null
           }
         }
         if (refused) {
           const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
           this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
           if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
+          if (seedRefusal) this._noticeSeedRefusal(seedRefusal)
           ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
           release()
           this._continueDrainAfterRefusal()
@@ -1794,16 +1820,27 @@ export class BaseSession extends EventEmitter {
         // The send begins now: this item's own dispatch bypasses the window check, input
         // that arrived meanwhile waits behind it.
         release()
+        this._seedRefusalNoticed = false
         this._dispatchingDequeued = true
+        let sent
         try {
-          this.sendMessage(prompt, item.attachments, item.sendOptions)
+          sent = this.sendMessage(prompt, item.attachments, item.sendOptions)
         } catch (err) {
-          // A synchronous throw, before the provider reported an outcome: return the claim
-          // the flush took (the input handler does the same for its own call).
-          this._queuedPrompt(item.prompt, item.sendOptions)
+          // Only a provider whose sendMessage is synchronous throws here (every queueing
+          // provider's is async and rejects instead; see below): return the claim.
+          releaseSeedClaim?.()
           throw err
         } finally {
           this._dispatchingDequeued = false
+        }
+        // #10103: the provider reports this send's outcome while its call runs, and that
+        // settles the claim the flush took. A call that ends without one (a Stop during
+        // claude-sdk's folder check, a destroy) did not write it: the claim is returned.
+        // A no-op once an outcome settled it. `finally` keeps a rejection unhandled, as
+        // it was before.
+        if (releaseSeedClaim) {
+          if (sent && typeof sent.finally === 'function') sent.finally(releaseSeedClaim)
+          else releaseSeedClaim()
         }
       } finally {
         release()

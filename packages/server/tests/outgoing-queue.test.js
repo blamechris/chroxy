@@ -517,12 +517,13 @@ describe('continuation seed rides the item that is written, not the one queued (
     return {
       plainPrompt: 'plain',
       release: () => log.push('release'),
-      attach: attach || (() => { log.push('attach'); return { prompt: 'seeded+plain' } }),
+      attach: attach || (() => { log.push('attach'); return { prompt: 'seeded+plain', release: () => log.push('release-flush') } }),
     }
   }
   function busyWith(sendOptions) {
     const s = new FakeSession()
-    s.on('error', () => {})
+    s.errors = []
+    s.on('error', (e) => s.errors.push(e))
     s.sendMessage('running')
     s.sendMessage('seeded+plain', undefined, { clientMessageId: 'h', ...sendOptions })
     return s
@@ -541,13 +542,28 @@ describe('continuation seed rides the item that is written, not the one queued (
     assert.deepEqual(s.getQueuedFollowUps(), [{ id: 'h', text: 'plain' }])
   })
 
-  it('the flush claims the seed and writes the text attach returns', async () => {
+  it('the flush claims the seed and writes the text attach returns; the flush claim is offered back once the call returns', async () => {
     const log = []
     const s = busyWith({ continuationSeed: seedOptions(log) })
+    const realSend = s.sendMessage.bind(s)
+    s.sendMessage = (...a) => { log.push('send'); return realSend(...a) }
     s.completeTurn()
     await tick()
-    assert.deepEqual(log, ['release', 'attach'])
+    assert.deepEqual(log, ['release', 'attach', 'send', 'release-flush'])
     assert.equal(s.sent.at(-1).prompt, 'seeded+plain')
+  })
+
+  it('an async send: the flush claim is offered back when its promise settles, not before', async () => {
+    const log = []
+    const s = busyWith({ continuationSeed: seedOptions(log) })
+    let settle
+    s.sendMessage = () => { log.push('send'); return new Promise((resolve) => { settle = resolve }) }
+    s.completeTurn()
+    await tick()
+    assert.deepEqual(log, ['release', 'attach', 'send'], 'held while the call runs')
+    settle()
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(log, ['release', 'attach', 'send', 'release-flush'])
   })
 
   it('an attach refusal drops the item as refused, with the refusal reported after the dequeue, and the drain goes on', async () => {
@@ -565,8 +581,26 @@ describe('continuation seed rides the item that is written, not the one queued (
     await tick()
     await tick()
     assert.deepEqual(events.slice(0, 2), ['dequeued:h:cancelled:refused', 'admission'])
+    assert.deepEqual(s.errors.map((e) => e.code), ['continuation_seed_unpersisted'], 'explained once, as a session error')
     assert.deepEqual(admissions.at(-1), refusal)
     assert.deepEqual(s.sent.map((x) => x.prompt), ['running', 'next'], 'not written; the next item flushes')
+  })
+
+  it('a run of seed refusals is explained once; a new input starts a new run', async () => {
+    const refusal = { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'continuation_seed_unpersisted', message: 'disk' }
+    const refuse = () => ({ admission: refusal })
+    const s = busyWith({ continuationSeed: seedOptions([], { attach: refuse }) })
+    s.sendMessage('b', undefined, { clientMessageId: 'b', continuationSeed: seedOptions([], { attach: refuse }) })
+    s.sendMessage('c', undefined, { clientMessageId: 'c', continuationSeed: seedOptions([], { attach: refuse }) })
+    s.completeTurn()
+    for (let i = 0; i < 6; i++) await tick()
+    assert.equal(s._outgoingQueue.length, 0, 'all three refused')
+    assert.equal(s.errors.length, 1, 'one explanation for the run')
+    s._isBusy = true
+    s.sendMessage('d', undefined, { clientMessageId: 'd', continuationSeed: seedOptions([], { attach: refuse }) })
+    s.completeTurn()
+    for (let i = 0; i < 3; i++) await tick()
+    assert.equal(s.errors.length, 2, 'a later input refused the same way is explained again')
   })
 
   it('an attach that throws refuses the send rather than writing without the seed', async () => {
@@ -612,6 +646,6 @@ describe('continuation seed rides the item that is written, not the one queued (
     }
     assert.equal(deferred.length, 1)
     assert.throws(() => deferred[0](), /write failed/)
-    assert.deepEqual(log, ['release', 'attach', 'release'])
+    assert.deepEqual(log, ['release', 'attach', 'release-flush'])
   })
 })

@@ -68,7 +68,7 @@ registerProvider('seed-docker-10103', SeedDockerSession)
  * full disk would.
  */
 function memoryDisk() {
-  return { state: null, writes: 0, failDurable: false }
+  return { state: null, writes: 0, failDurable: false, durable: [] }
 }
 function attachDisk(mgr, disk) {
   const p = mgr._persistence
@@ -77,6 +77,7 @@ function attachDisk(mgr, disk) {
     p.lastDurabilityUnconfirmed = null
     if (durable && disk.failDurable) throw new Error('ENOSPC: no space left on device')
     land(state)
+    if (durable) disk.durable.push(JSON.parse(JSON.stringify(state)))
     return state
   }
   p.writeStateAsync = async (state) => { land(state); return { written: true } }
@@ -178,6 +179,8 @@ describe('continuation seed: attached when the input is written, not when it is 
     assert.equal(t.held()?.claimed, false, 'no claim is held while it waits')
     assert.deepEqual(t.saved().pendingFollowUps, [{ id: 'u1', text: 'first' }], 'on disk: the user\'s own text')
     assert.equal(t.saved().continuationSeed.claimed, undefined, 'on disk: the seed is still owed')
+    const seedOnDurableWrites = t.disk.durable.map((st) => st.sessions.find((x) => x.id === t.sid)?.continuationSeed?.claimed === true)
+    assert.deepEqual(seedOnDurableWrites.slice(-2), [true, false], 'the claim and its release are both durable writes')
     await t.startChild()
     assert.equal(writes.length, 1)
     assert.ok(carriesTranscript(writes[0]) && writes[0].endsWith('User request:\nfirst'))
@@ -211,17 +214,25 @@ describe('continuation seed: attached when the input is written, not when it is 
     assert.ok(carriesTranscript(writes[0], 'xxxxxxxxxx') && writes[0].endsWith(`User request:\n${request}`), 'the write still carries it')
   })
 
-  it('a seed that cannot be recorded durably at the flush refuses that send; the seed stays owed and the next input carries it', async () => {
+  it('a seed that cannot be recorded durably at the flush refuses the queued sends, explained once; the seed stays owed and the next input carries it', async () => {
     const t = boot()
+    const errors = []
+    t.session.on('error', (e) => errors.push(e))
     await t.send('first', 'u1')
+    await t.send('second', 'u2')
+    await t.send('third', 'u3')
     t.disk.failDurable = true
     await t.startChild()
     t.disk.failDurable = false
     assert.deepEqual(writes, [], 'not written without a durable in-flight record')
-    assert.ok(t.userEntry('u1').notSentReason, 'reported not sent')
-    const ack = t.sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === 'u1').at(-1)
-    assert.equal(ack?.status, 'rejected')
-    assert.equal(ack?.reason, 'continuation_seed_unpersisted')
+    for (const id of ['u1', 'u2', 'u3']) {
+      assert.ok(t.userEntry(id).notSentReason, `${id} reported not sent`)
+      const ack = t.sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === id).at(-1)
+      assert.equal(ack?.status, 'rejected')
+      assert.equal(ack?.reason, 'continuation_seed_unpersisted')
+    }
+    assert.deepEqual(errors.map((e) => e.code), ['continuation_seed_unpersisted'], 'one session error says why, for all three')
+    assert.match(errors[0].message, /state file was not written/)
     assert.equal(t.held()?.claimed, false, 'still owed')
     await t.send('next', 'u2')
     assert.equal(writes.length, 1)
@@ -284,6 +295,25 @@ describe('continuation seed: attached when the input is written, not when it is 
     t.session.clearTimers()
     assert.equal(writes.length, 1)
     assert.ok(carriesTranscript(writes[0]) && writes[0].endsWith('User request:\nfirst'))
+  })
+
+  it('a flushed send that ends without reporting any outcome returns the claim; the next input carries the transcript', async () => {
+    const t = boot()
+    await t.send('first', 'u1')
+    const realSend = t.session.sendMessage.bind(t.session)
+    let dropped = 0
+    t.session.sendMessage = (prompt, attachments, opts) => {
+      if (opts?.clientMessageId === 'u1') { dropped++; return Promise.resolve() } // no admission, nothing written
+      return realSend(prompt, attachments, opts)
+    }
+    await t.startChild()
+    assert.equal(dropped, 1, 'premise: the flush handed u1 over')
+    assert.equal(t.held()?.claimed, false, 'the claim came back')
+    await t.send('next', 'u2')
+    const ack = t.sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === 'u2').at(-1)
+    assert.notEqual(ack?.reason, 'continuation_seed_pending')
+    assert.equal(writes.length, 1)
+    assert.ok(carriesTranscript(writes[0]) && writes[0].endsWith('User request:\nnext'))
   })
 
   it('a latching start failure, then another input: the child restarts and the transcript is delivered first', async () => {

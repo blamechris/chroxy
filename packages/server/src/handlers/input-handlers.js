@@ -1150,7 +1150,11 @@ async function handleInput(ws, client, msg, ctx) {
         release: () => settleSeed(false),
         attach: () => {
           const next = claimSeedText()
-          if (!next.refusal) return { prompt: next.text }
+          if (!next.refusal) {
+            const claimed = heldClaim
+            // Returns only the claim this attach took, if its send ends with no outcome.
+            return { prompt: next.text, release: () => { if (claimed && heldClaim === claimed) settleSeed(false) } }
+          }
           const [reason, message] = seedRefusal(next.refusal)
           return { admission: { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason, message } }
         },
