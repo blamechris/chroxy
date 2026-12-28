@@ -939,8 +939,9 @@ export class CliSession extends BaseSession {
     // OUTGOING queue first (a follow-up accepted during the 5 s window is older than
     // anything parked behind the fresh child), one turn at a time: the rest, startup
     // queue included, follows from each `result` in the order the result path keeps.
-    // Only that restart sets the flag; crash and model/permission-mode respawns drain
-    // exactly what they always did.
+    // #10094: the backoff respawn after a crash and a revival by new input
+    // (`_restartAfterStop`) set it too when sends are still queued. Model and
+    // permission-mode respawns (`_killAndRespawn`) drain exactly what they always did.
     if (this._drainOutgoingFirst) {
       this._drainOutgoingFirst = false
       if (!this._isBusy && this._outgoingQueue.length > 0) {
@@ -2952,6 +2953,11 @@ export class CliSession extends BaseSession {
     // from elsewhere in start() would get this input rejected under the
     // previous refusal's code instead of its own error.
     this._spawnRefusal = null
+    // #10094: sends still in the OUTGOING queue here were accepted before the child went
+    // away (a crash whose respawn the gate refused, a Stop), so they are older than the
+    // input that revived the session. Put them first, whichever way start() proceeds
+    // (sync refusal, async folder trust, immediate spawn).
+    if (this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
     try {
       this.start()
       if (this._spawnRefusal) this._drainOutgoingFirst = false // the gate refused: no child is coming

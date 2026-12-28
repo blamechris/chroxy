@@ -137,6 +137,54 @@ if (typeof mock.module !== 'function') {
       assert.equal(session._drainOutgoingFirst, false)
     })
 
+    it('(c2) a refused respawn, then revival by new input: the queued send goes before the new input (real start())', async (t) => {
+      const session = new CliSession({ cwd: root, skillsDir: root, repoSkillsDir: null })
+      sessions.push(session)
+      session.on('error', () => {})
+      session._launchPersistent = () => { session._spawnPersistentProcess(IDLE); if (session._child) spawned.push(session._child) }
+      let refuse = false
+      session._gatedSpawnBinary = () => {
+        if (refuse) { const e = new Error('refused'); e.code = 'X'; throw e }
+        return process.execPath
+      }
+      session.start()
+      await until(() => session._processReady, 'the first child to be ready')
+      await session.sendMessage('A')
+      await session.sendMessage('B')
+      const sent = []
+      const orig = session.sendMessage.bind(session)
+      session.sendMessage = (...args) => { sent.push(args[0]); return orig(...args) }
+      for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout']) {
+        if (session[k]) { clearTimeout(session[k]); session[k] = null }
+      }
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      refuse = true
+      spawned[0].kill('SIGKILL')
+      await until(() => session._respawnScheduled, 'the backoff respawn to be scheduled')
+      t.mock.timers.tick(1000)
+      assert.ok(session._spawnRefusal, 'the gate refused the respawn')
+      assert.equal(session._drainOutgoingFirst, false)
+      assert.deepEqual(sent, [])
+      refuse = false
+      await session.sendMessage('C')
+      sent.length = 0
+      await until(() => session._processReady, 'the revived child to be ready')
+      await until(() => sent.length >= 1, 'the queued send to be dispatched')
+      assert.deepEqual(sent, ['B'], 'B first; C waits for the result')
+      assert.deepEqual(session._pendingQueue.map((i) => i.prompt), ['C'])
+    })
+
+    it('(c3) a Stop during the respawn delay clears the queue: nothing is sent, nothing lingers', async (t) => {
+      const { session, sent } = await crashedWithQueue(t)
+      session.interrupt()
+      assert.equal(session._outgoingQueue.length, 0, 'interrupt() cleared the outgoing queue')
+      t.mock.timers.tick(1000)
+      await until(() => session._processReady, 'the respawned child to be ready')
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(sent, [])
+      assert.equal(session._drainOutgoingFirst, false)
+    })
+
     it('(d) the retirement path still sets the flag only when the outgoing queue is non-empty', async () => {
       const session = new CliSession({ cwd: root, skillsDir: root, repoSkillsDir: null })
       sessions.push(session)
