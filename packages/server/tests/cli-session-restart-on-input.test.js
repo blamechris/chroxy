@@ -12,8 +12,8 @@ import { CliSession } from '../src/cli-session.js'
  * `_handleChildClose` takes the intentional-stop branch: no error toast, no
  * respawn *at stop time* — that part is correct and is pinned by
  * cli-session-intentional-stop.test.js. The bug was what happened next: the
- * following `sendMessage` hit the `!_processReady` branch, pushed into
- * `_pendingQueue`, and nothing ever drained it again (the only two drain sites
+ * following `sendMessage` hit the `!_processReady` branch, was queued (then in a
+ * startup queue, since #10103 in the outgoing queue), and nothing ever drained it again (the only two drain sites
  * are the start() warmup and the post-`result` drain, and neither could fire
  * with no child). Follow-ups stranded forever; the 4th was discarded outright.
  *
@@ -30,7 +30,7 @@ import { CliSession } from '../src/cli-session.js'
  * the note at the top of windows-cmd-routing.test.js). The stub reproduces only
  * what the real spawn boundary does at the point the child becomes usable
  * (attach child, flip `_processReady`) and then calls the PRODUCTION warmup
- * drain, `_drainPendingQueue()`, so the delivery assertion exercises real code.
+ * drain, `_drainQueueOnReady()`, so the delivery assertion exercises real code.
  */
 
 // #6027: destroy() every constructed session so the sendMessage-armed
@@ -71,7 +71,7 @@ function createSession(opts = {}) {
     // drains the pending queue from `child.once('spawn', ...)` — an event
     // Node can never emit synchronously within the same call stack as
     // `spawn()`. A synchronous flip+drain here let a caller's OWN message
-    // race the drain (sendMessage() hadn't pushed it into _pendingQueue yet
+    // race the drain (sendMessage() hadn't queued it yet
     // when the drain ran), which stayed invisible only because the OLD
     // sendMessage() pushed before calling _restartAfterStop(). #8038 moved
     // that call earlier (a gate refusal must reject THIS input before it is
@@ -79,15 +79,16 @@ function createSession(opts = {}) {
     // tests below exercise the same race production code actually has.
     process.nextTick(() => {
       session._processReady = true
-      session._drainPendingQueue()
+      session._drainQueueOnReady()
     })
   }
   return session
 }
 
-/** Wait for one process.nextTick — long enough for the async spawn stub above
- * (and the drain it triggers) to run. */
-const tick = () => new Promise((resolve) => process.nextTick(resolve))
+/** Wait past the pending process.nextTick callbacks — long enough for the async
+ * spawn stub above, the drain it triggers and the deferred dispatch of the item
+ * that drain shifted (`dequeueNextOutgoing`) to run. */
+const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 /** A session mid-conversation: a live child, ready, with a known resume id. */
 function createRunningSession(opts = {}) {
@@ -153,7 +154,7 @@ describe('#7438 — Stop then a follow-up restarts the session', () => {
     session.sendMessage('follow-up after stop')
     await tick()
 
-    assert.equal(session._pendingQueue.length, 0, 'follow-up must not be stranded in _pendingQueue')
+    assert.equal(session._outgoingQueue.length, 0, 'follow-up must not be stranded in the queue')
     assert.equal(session.spawns.length, 1)
     assert.deepEqual(
       sentPrompts(session.spawns[0].child),
@@ -183,7 +184,7 @@ describe('#7438 — Stop then a follow-up restarts the session', () => {
     // behind a start-time exception.
     assert.equal(session._child, null, 'a failed start leaves no child')
     assert.equal(session._stoppedByUser, true, 're-armed so the next input retries')
-    assert.equal(session._pendingQueue.length, 1, 'the follow-up is queued, not dropped')
+    assert.equal(session._outgoingQueue.length, 1, 'the follow-up is queued, not dropped')
     assert.equal(errors.length, 1, 'the start failure is surfaced as an error event')
 
     // Next input, start() now works: restart succeeds and drains the follow-up.
@@ -195,7 +196,7 @@ describe('#7438 — Stop then a follow-up restarts the session', () => {
       session._child = child
       process.nextTick(() => {
         session._processReady = true
-        session._drainPendingQueue()
+        session._drainQueueOnReady()
       })
     }
     session.sendMessage('second input')
@@ -246,14 +247,14 @@ describe('#7438 — Stop then a follow-up restarts the session', () => {
     assert.equal(session.spawns.length, 1, 'only one restart for the whole burst')
     // The respawned child handles one turn at a time (a live claude-cli process
     // is not concurrent): the warmup drain delivers the FIRST follow-up
-    // immediately; the other two wait in _pendingQueue for that turn's `result`
+    // immediately; the other two wait in the queue for that turn's `result`
     // to drain them next — queued behind real work, not stranded (#5936).
     assert.deepEqual(
       sentPrompts(session.spawns[0].child),
       ['first follow-up'],
       'the warmup drain delivers exactly the first queued follow-up',
     )
-    assert.equal(session._pendingQueue.length, 2, 'the remaining follow-ups wait for the in-flight turn, not lost')
+    assert.equal(session._outgoingQueue.length, 2, 'the remaining follow-ups wait for the in-flight turn, not lost')
   })
 })
 
@@ -272,7 +273,7 @@ describe('#7438 — restart-on-input does not double-start', () => {
     session.sendMessage('queued during backoff')
 
     assert.equal(session.spawns.length, 0, 'the scheduled respawn owns the restart')
-    assert.equal(session._pendingQueue.length, 1, 'message waits for that respawn to drain it')
+    assert.equal(session._outgoingQueue.length, 1, 'message waits for that respawn to drain it')
   })
 
   it('does not start while a kill-and-respawn is in flight', () => {
@@ -286,7 +287,7 @@ describe('#7438 — restart-on-input does not double-start', () => {
     session.sendMessage('queued during model switch')
 
     assert.equal(session.spawns.length, 0, '_killAndRespawn owns the restart')
-    assert.equal(session._pendingQueue.length, 1)
+    assert.equal(session._outgoingQueue.length, 1)
   })
 
   it('restarts at most once even when start() comes up asynchronously', () => {
@@ -305,7 +306,7 @@ describe('#7438 — restart-on-input does not double-start', () => {
     session.sendMessage('second follow-up')
 
     assert.equal(starts, 1, 'a slow start() must not be re-entered by the next message')
-    assert.equal(session._pendingQueue.length, 2, 'both messages wait for that one start')
+    assert.equal(session._outgoingQueue.length, 2, 'both messages wait for that one start')
   })
 
   it('does not start a destroyed session', () => {
@@ -330,7 +331,7 @@ describe('#7438 — restart-on-input does not double-start', () => {
     session.sendMessage('queued during warmup')
 
     assert.equal(session.spawns.length, 0, 'a live child needs no restart')
-    assert.equal(session._pendingQueue.length, 1, 'the existing warmup drain delivers it')
+    assert.equal(session._outgoingQueue.length, 1, 'the existing warmup drain delivers it')
   })
 
   it('leaves a crashed (non-stop) dead session to the respawn machinery', () => {

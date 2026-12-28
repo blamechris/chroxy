@@ -237,24 +237,24 @@ describe('CliSession: input during an in-flight dequeue waits behind it (#10098)
     assert.equal(s.hasDequeueInFlight, false)
   })
 
-  it('the drain loop does not spin: P1 and P2 pending, an outgoing item behind, the write throwing', async (t) => {
+  it('the drain does not spin: P1, P2 and B2 queued, the write throwing', async (t) => {
     const ctx = await windowOpen(t)
     const { s, execs } = ctx
     s._clearMessageState()
     await settle()
-    // B is running. Now the guard: a startup-queue item P1 waits, B's turn failed, a drain runs.
-    s._pendingQueue.push({ prompt: 'P1', attachments: undefined, options: {} }, { prompt: 'P2', attachments: undefined, options: {} })
-    s._outgoingQueue.push({ prompt: 'B2', attachments: undefined, sendOptions: { clientMessageId: 'b2' } })
-    s._queuedClientMessageIds.push('b2')
+    // B is running. Now the guard: three items wait (#10103: startup input in the same queue),
+    // B's turn failed, a warmup drain runs and every write throws.
+    for (const [p, id] of [['P1', 'p1'], ['P2', 'p2'], ['B2', 'b2']]) s.enqueueOutgoingMessage({ prompt: p, attachments: undefined, sendOptions: { clientMessageId: id } })
     s._isBusy = false; s._processReady = true
     execs[execs.length - 1].stdin.write = () => { throw new Error('EPIPE') }
     let calls = 0
     const orig = s.sendMessage.bind(s)
     s.sendMessage = (...a) => { if (++calls > 50) throw new Error('drain spin'); return orig(...a) }
-    s._drainPendingQueue()
-    await settle()
+    s._drainQueueOnReady()
+    for (let i = 0; i < 4; i++) await settle()
     assert.ok(calls <= 10, `bounded sends, saw ${calls}`)
     assert.equal(s.hasDequeueInFlight, false)
+    assert.equal(s._outgoingQueue.length, 0, 'each item was tried once')
   })
 
   it('message_dequeued carries the queue length at emit time: window input is still counted (the client keeps it)', async (t) => {

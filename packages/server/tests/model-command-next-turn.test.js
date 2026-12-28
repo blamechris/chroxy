@@ -435,20 +435,20 @@ describe('#9912 /model in a Claude Code (CLI) session', () => {
     assert.equal(session.model, 'claude-opus-5-6')
     assert.deepEqual(respawns, [{ reason: 'model_switch', model: 'claude-opus-5-6' }])
     assert.deepEqual(writes, [], 'no stdin write: not a model turn')
-    assert.equal(session._pendingQueue.length, 0)
+    assert.equal(session.outgoingQueueLength, 0)
     assert.deepEqual(modelChanged(toSession), ['opus-5-6'])
     assert.equal(acks(sent)[0].status, 'accepted')
   })
 
-  it('a prompt parked in the startup queue counts as pending: refused, nothing changes', async () => {
+  it('a prompt queued while the child is not ready counts as pending: refused, nothing changes', async () => {
     const { session, respawns } = cliSession('claude-sonnet-5-5')
-    session._pendingQueue.push({ prompt: 'parked', attachments: undefined, options: {} })
+    session.enqueueOutgoingMessage({ prompt: 'parked', attachments: undefined, sendOptions: {} })
     const { ctx, sent } = makeCtx({ session, provider: 'claude-cli', name: 'S', cwd: tmp })
     await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
     assert.equal(acks(sent)[0].reason, 'model_command_busy')
     assert.equal(session.model, 'claude-sonnet-5-5')
     assert.deepEqual(respawns, [])
-    session._pendingQueue.length = 0
+    session.clearOutgoingQueue({ emit: false })
   })
 
   for (const busy of [false, true]) {
@@ -460,7 +460,6 @@ describe('#9912 /model in a Claude Code (CLI) session', () => {
       session._isBusy = false
       assert.deepEqual(writes, [])
       assert.equal(session.outgoingQueueLength, 0, 'not queued')
-      assert.equal(session._pendingQueue.length, 0)
       assert.equal(session.model, 'claude-sonnet-5-5')
       assert.equal(errors.at(-1)?.code, 'model_command_refused')
       assert.ok(!/type \/model/.test(errors.at(-1)?.message), 'never tells the person to type the command again')
@@ -789,16 +788,14 @@ describe('#9912 a queued /model refused at flush does not strand the queue behin
     session._isBusy = false
   })
 
-  it('CLI startup queue: a parked /model refused after a model change does not strand the prompt behind it', async () => {
+  it('CLI not-ready input: a queued /model refused after a model change does not strand the prompt behind it', async () => {
     const { session, writes, errors } = cliSession('claude-opus-5-6')
-    session._pendingQueue.push(
-      { prompt: '/model claude-sonnet-5-5', attachments: undefined, options: {} },
-      { prompt: 'hello', attachments: undefined, options: {} },
-    )
-    session._drainNextPendingAfterResult()
+    session.enqueueOutgoingMessage({ prompt: '/model claude-sonnet-5-5', attachments: undefined, sendOptions: {} })
+    session.enqueueOutgoingMessage({ prompt: 'hello', attachments: undefined, sendOptions: {} })
+    session._drainQueueOnReady()
     await until(() => writes.length === 1)
     assert.match(writes[0], /hello/)
-    assert.equal(session._pendingQueue.length, 0)
+    assert.equal(session.outgoingQueueLength, 0)
     assert.equal(errors.filter((e) => e.code === 'model_command_refused').length, 1)
     session._isBusy = false
   })

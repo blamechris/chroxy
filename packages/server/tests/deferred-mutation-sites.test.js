@@ -420,53 +420,60 @@ describe('queued follow-ups', () => {
     assert.deepEqual(s.sent, ['first', 'live'])
   })
 
-  describe('the CLI startup queue', () => {
-    function cli(items) {
-      const s = Object.create(CliSession.prototype)
-      s._pendingQueue = items.map(({ prompt, options }) => ({ prompt, attachments: undefined, options }))
-      s._isBusy = false
-      s._processReady = true
-      s._destroying = false
+  describe('the CLI startup queue (#10103: the outgoing queue)', () => {
+    // Input that arrives while the child is not ready waits in the shared outgoing queue,
+    // so it leaves through `dequeueNextOutgoing` and its admission re-check like any
+    // queued follow-up.
+    function cli() {
+      const s = new CliSession({ cwd: '/tmp' })
+      s.on('error', () => {})
+      s._processReady = false
       s._log = { info() {}, warn() {} }
-      s.sendMessage = createSpy()
       return s
     }
-    const sentPrompts = (s) => s.sendMessage.calls.map((c) => c[0])
+    function ready(s) {
+      s.sent = []
+      s._processReady = true
+      s.sendMessage = (p) => { s.sent.push(p) }
+    }
 
-    it('control: dispatches startup-queued messages from live connections, in order', () => {
-      const s = cli([{ prompt: 'a', options: { isAuthorized: () => true } }, { prompt: 'b', options: {} }])
-      s._drainPendingQueue()
-      assert.deepEqual(sentPrompts(s), ['a', 'b'])
+    it('control: dispatches startup-queued messages from live connections, in order', async () => {
+      const s = cli()
+      s.sendMessage('a', undefined, { isAuthorized: () => true })
+      s.sendMessage('b', undefined, {})
+      ready(s)
+      s._drainQueueOnReady()
+      await tick(); await tick()
+      s._clearMessageState()
+      await tick(); await tick()
+      assert.deepEqual(s.sent, ['a', 'b'])
     })
 
-    it('drops a startup-queued message whose connection is no longer authorized and reports it', () => {
-      const admission = createSpy()
-      const s = cli([
-        { prompt: 'revoked', options: { isAuthorized: () => false, onInputAdmission: admission } },
-        { prompt: 'live', options: { isAuthorized: () => true } },
-      ])
-      s._drainPendingQueue()
-      assert.deepEqual(sentPrompts(s), ['live'])
-      assert.equal(admission.calls[0]?.[0]?.reason, 'connection_not_authorized')
+    it('cancels a startup-queued message whose connection is no longer authorized, and sends the live one', async () => {
+      const s = cli()
+      const f = flag()
+      const events = []
+      s.on('message_dequeued', (e) => events.push(e))
+      s.sendMessage('revoked', undefined, { clientMessageId: 'r', isAuthorized: f.isAuthorized })
+      s.sendMessage('live', undefined, { isAuthorized: () => true })
+      f.ok = false
+      ready(s)
+      s._drainQueueOnReady()
+      await tick(); await tick()
+      assert.deepEqual(s.sent, ['live'])
+      assert.equal(events[0]?.clientMessageId, 'r')
+      assert.equal(events[0]?.reason, 'cancelled')
+      assert.equal(events[0]?.notSentReason, 'refused')
     })
 
-    it('the post-result drain skips a revoked item and sends the live one behind it', async () => {
-      const s = cli([
-        { prompt: 'revoked', options: { isAuthorized: () => false } },
-        { prompt: 'live', options: { isAuthorized: () => true } },
-      ])
-      s._drainNextPendingAfterResult()
-      await tick()
-      await tick()
-      assert.deepEqual(sentPrompts(s), ['live'])
-    })
-
-    it('the post-result drain sends nothing when only revoked items remain', async () => {
-      const s = cli([{ prompt: 'revoked', options: { isAuthorized: () => false } }])
-      s._drainNextPendingAfterResult()
-      await tick()
-      await tick()
-      assert.deepEqual(sentPrompts(s), [])
+    it('sends nothing when only revoked items remain', async () => {
+      const s = cli()
+      s.sendMessage('revoked', undefined, { isAuthorized: () => false })
+      ready(s)
+      s._drainQueueOnReady()
+      await tick(); await tick()
+      assert.deepEqual(s.sent, [])
+      assert.equal(s._outgoingQueue.length, 0)
     })
   })
 
@@ -486,9 +493,10 @@ describe('queued follow-ups', () => {
     // queue (`Reflect.get(this, '_pendingQueue')`) and a destructuring key. A static scan
     // cannot be complete (indirection through another variable or helper defeats it), so it
     // only catches the direct spellings; do not read more into it than that.
+    // `_pendingQueue` was CliSession's startup queue until #10103 merged it into
+    // `_outgoingQueue`; it stays on the watch list so it cannot quietly come back.
     const CHECKED_DRAINS = new Map([
       ['base-session.js', new Set(['dequeueNextOutgoing', 'cancelQueuedMessage', 'clearOutgoingQueue', '_requeueDequeuedFirst'])],
-      ['cli-session.js', new Set(['_drainPendingQueue', '_drainNextPendingAfterResult'])],
     ])
     const QUEUES = new Set(['_pendingQueue', '_outgoingQueue'])
 
@@ -554,8 +562,6 @@ describe('queued follow-ups', () => {
         'base-session.js :: cancelQueuedMessage :: _outgoingQueue',
         'base-session.js :: clearOutgoingQueue :: _outgoingQueue',
         'base-session.js :: dequeueNextOutgoing :: _outgoingQueue',
-        'cli-session.js :: _drainNextPendingAfterResult :: _pendingQueue',
-        'cli-session.js :: _drainPendingQueue :: _pendingQueue',
       ])
     })
 
@@ -599,8 +605,10 @@ describe('queued follow-ups', () => {
         assert.equal(flagged(code), 0, `wrongly flagged: ${code}`)
       }
       // a drain site is allowed only inside the named method
-      assert.equal(offendersIn('cli-session.js', 'class A { _drainPendingQueue() { this._pendingQueue.shift() } }').length, 0)
-      assert.equal(offendersIn('cli-session.js', 'class A { other() { this._pendingQueue.shift() } }').length, 1)
+      assert.equal(offendersIn('base-session.js', 'class A { dequeueNextOutgoing() { this._outgoingQueue.shift() } }').length, 0)
+      assert.equal(offendersIn('base-session.js', 'class A { other() { this._outgoingQueue.shift() } }').length, 1)
+      // #10103: the retired startup queue has no checked drain left anywhere
+      assert.equal(offendersIn('cli-session.js', 'class A { _drainPendingQueue() { this._pendingQueue.shift() } }').length, 1)
     })
 
     async function sessionClasses() {
@@ -653,25 +661,25 @@ describe('queued follow-ups', () => {
           await tick()
           assert.deepEqual(sent, ['live'], `${name}: outgoing queue sent ${JSON.stringify(sent)}`)
         }
-        // startup queue drains, for any class that has them
-        for (const drain of ['_drainPendingQueue', '_drainNextPendingAfterResult']) {
-          if (typeof C.prototype[drain] !== 'function') continue
+        // a warmup drain over the same queue, for any class that has one (#10103)
+        if (typeof C.prototype._drainQueueOnReady === 'function') {
           const sent = []
           const s = Object.create(C.prototype)
-          s._pendingQueue = [
-            { prompt: 'revoked', attachments: [], options: { isAuthorized: () => false } },
-            { prompt: 'live', attachments: [], options: { isAuthorized: () => true } },
+          s._outgoingQueue = [
+            { prompt: 'revoked', attachments: [], sendOptions: { isAuthorized: () => false } },
+            { prompt: 'live', attachments: [], sendOptions: { isAuthorized: () => true } },
           ]
+          s._dequeuesInFlight = 0
           s._isBusy = false
           s._processReady = true
           s._destroying = false
           s._log = { info() {}, warn() {} }
           s.emit = () => true
           s.sendMessage = (p) => { sent.push(p) }
-          s[drain]()
+          s._drainQueueOnReady()
           await tick()
           await tick()
-          assert.deepEqual(sent, ['live'], `${name}.${drain} sent ${JSON.stringify(sent)}`)
+          assert.deepEqual(sent, ['live'], `${name}._drainQueueOnReady sent ${JSON.stringify(sent)}`)
         }
       }
     })
@@ -710,14 +718,6 @@ describe('queued follow-ups', () => {
       const rev = (prompt) => ({ prompt, attachments: undefined, sendOptions: { isAuthorized: () => false }, options: { isAuthorized: () => false } })
       const ok = (prompt) => ({ prompt, attachments: undefined, sendOptions: { isAuthorized: () => true }, options: { isAuthorized: () => true } })
 
-      it('_clearMessageState drops a revoked startup-queued item and sends the live one', async () => {
-        const s = live()
-        s._pendingQueue = [rev('revoked'), ok('live')].map(({ prompt, attachments, options }) => ({ prompt, attachments, options }))
-        s._clearMessageState()
-        await tick(); await tick()
-        assert.deepEqual(s.sent, ['live'])
-      })
-
       it('_clearMessageState drops a revoked outgoing item and sends the live one', async () => {
         const s = live()
         s._outgoingQueue = [rev('revoked'), ok('live')].map(({ prompt, attachments, sendOptions }) => ({ prompt, attachments, sendOptions }))
@@ -726,17 +726,16 @@ describe('queued follow-ups', () => {
         assert.deepEqual(s.sent, ['live'])
       })
 
-      it('a refused outgoing item falls through to the startup queue (_continueDrainAfterRefusal)', async () => {
+      it('a refused outgoing item goes on to the next one (_continueDrainAfterRefusal)', async () => {
         const s = live()
-        s._outgoingQueue = [rev('revoked')].map(({ prompt, attachments, sendOptions }) => ({ prompt, attachments, sendOptions }))
-        s._pendingQueue = [ok('live')].map(({ prompt, attachments, options }) => ({ prompt, attachments, options }))
+        s._outgoingQueue = [rev('revoked'), ok('live')].map(({ prompt, attachments, sendOptions }) => ({ prompt, attachments, sendOptions }))
         s._clearMessageState()
         await tick(); await tick()
         assert.deepEqual(s.sent, ['live'])
       })
     })
 
-    it('a container session that drains its startup queue when the process comes up drops a revoked item', async () => {
+    it('a container session that drains its queue when the process comes up drops a revoked item', async () => {
       const { DockerSession } = await import('../src/docker-session.js')
       const child = new EventEmitter()
       child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough()
@@ -744,11 +743,12 @@ describe('queued follow-ups', () => {
       const sent = []
       const session = new DockerSession({ cwd: '/tmp', image: 'node:22-slim' })
       session.sendMessage = (p) => { sent.push(p) }
-      session._pendingQueue.push({ prompt: 'revoked', attachments: [], options: { isAuthorized: () => false } })
-      session._pendingQueue.push({ prompt: 'live', attachments: [], options: { isAuthorized: () => true } })
+      session.enqueueOutgoingMessage({ prompt: 'revoked', attachments: [], sendOptions: { isAuthorized: () => false } })
+      session.enqueueOutgoingMessage({ prompt: 'live', attachments: [], sendOptions: { isAuthorized: () => true } })
       session._containerId = 'c0ffee1234567890'
       session._spawnDocker = () => child
       session._spawnPersistentProcess(['-p'])
+      await tick(); await tick()
       try { session._cleanupReadlines?.() } catch { /* best effort */ }
       for (const st of [child.stdin, child.stdout, child.stderr]) st.destroy()
       assert.deepEqual(sent, ['live'])

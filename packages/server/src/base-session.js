@@ -1287,10 +1287,9 @@ export class BaseSession extends EventEmitter {
    * refused here, before any queueing or dispatch. Returns true when it refused
    * (the caller returns).
    *
-   * A queued item is checked again when it leaves a queue (`dequeueNextOutgoing`,
-   * CliSession's startup-queue drains): the session's model can change while it
-   * waits, and a refusal inside `sendMessage` would end that drain with the
-   * prompts behind it never sent.
+   * A queued item is checked again when it leaves the queue (`dequeueNextOutgoing`):
+   * the session's model can change while it waits, and a refusal inside
+   * `sendMessage` would end that drain with the prompts behind it never sent.
    *
    * Both the prompt as given and the text `sendMessage` will actually write
    * (after the message transforms, `_transformPrompt`) are checked: a transform
@@ -1764,8 +1763,9 @@ export class BaseSession extends EventEmitter {
   /**
    * #8301: the refused item held this turn's drain slot, so keep draining. The
    * default continues with the next outgoing item. A provider with a second
-   * queue behind `_outgoingQueue` (CliSession's startup queue) overrides this to
-   * fall through to it, exactly as its own turn-end drain would have.
+   * queue behind `_outgoingQueue` would override this to fall through to it,
+   * exactly as its own turn-end drain would have (none does since #10103, which
+   * moved CliSession's startup input into `_outgoingQueue`).
    */
   _continueDrainAfterRefusal() {
     if (this._outgoingQueue.length && !this._destroying) this.dequeueNextOutgoing()

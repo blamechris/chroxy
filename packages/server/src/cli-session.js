@@ -1,6 +1,5 @@
 import { assistantResponseText, sdkDeclarationEligible } from './assistant-response.js'
 import { spawn } from 'child_process'
-import { stillAuthorized } from './connection-authority.js'
 import { createInterface } from 'readline'
 import { randomBytes, randomUUID } from 'crypto'
 import { mkdirSync, rmSync, writeFileSync } from 'fs'
@@ -505,7 +504,9 @@ export class CliSession extends BaseSession {
     // this is a payload, not a new source of truth.
     this._pendingQuestion = null
     this._currentCtx = null
-    this._pendingQueue = []
+    // #10103: input that arrives while the child is not ready (pre-spawn, respawn,
+    // revival after a Stop) waits in BaseSession's `_outgoingQueue`, the queue a busy
+    // session uses, so every queued send is delivered in arrival order, one turn at a time.
     this._respawnCount = 0
     this._respawnTimer = null
     this._respawnScheduled = false
@@ -557,7 +558,6 @@ export class CliSession extends BaseSession {
     this._turnToolIds = new Set()
     // #9287: ids already given a result this turn: a late or repeated block must not re-add them.
     this._turnToolsResolved = new Set()
-    this._drainOutgoingFirst = false
     this._treeDeps = {}
 
     // Hook manager (shared module)
@@ -635,7 +635,7 @@ export class CliSession extends BaseSession {
         ;(this._log || log).error(message)
         this.emit('error', { message })
         // Latch like a user Stop: the next input re-runs start() (and so the
-        // write) instead of sitting in the pending queue forever (#7438).
+        // write) instead of sitting in the queue forever (#7438).
         this._stoppedByUser = true
         return
       }
@@ -826,7 +826,7 @@ export class CliSession extends BaseSession {
       this._processReady = true
       log.info('Process started, ready for messages')
       this.emit('ready', { sessionId: null, model: this.model, tools: [] }, { startupConfirmed: false })
-      this._drainPendingQueue()
+      this._drainQueueOnReady()
     })
 
     // Do NOT close stdin — we write messages to it
@@ -896,70 +896,22 @@ export class CliSession extends BaseSession {
   }
 
   /**
-   * Warmup drain: dequeue the next pending message if not already busy.
-   * sendMessage() sets _isBusy, so the loop sends at most one message.
-   * Remaining items stay in the queue and are drained one-by-one via
-   * _clearMessageState() after each result.
+   * Warmup drain: the child is ready, so dispatch the head of the outgoing queue if
+   * nothing is running or already on its way. Called when the child reports `spawn`
+   * (and by DockerSession when its exec starts), i.e. this is what delivers input
+   * queued while the process was down, whether it went down for a crash, a model
+   * switch, or a user Stop (#7438).
    *
-   * Called at the end of every _spawnPersistentProcess — i.e. this is what
-   * delivers a message queued while the process was down, whether it went down
-   * for a crash, a model switch, or a user Stop (#7438).
+   * #10103: there is ONE queue. Input that arrives while the child is not ready joins
+   * the same `_outgoingQueue` a busy session uses, so a follow-up typed during a turn
+   * can never overtake older startup input: everything leaves in arrival order, one
+   * item per turn, and the rest follows from each `result` (`_clearMessageState`).
+   * `dequeueNextOutgoing` re-checks each item's admission when it leaves (a revoked
+   * connection, `admitAtFlush`, a stale `/model`) and goes on to the next on a refusal.
    */
-  /**
-   * A startup-queued message is dispatched only while the connection that sent it
-   * is still authorized; otherwise it is dropped and reported as not dispatched.
-   */
-  _admitPendingItem(pending) {
-    // #9912: a parked `/model` naming a model the session no longer runs is
-    // refused here, so both startup-queue drains go on to the next item.
-    if (this._refuseMismatchedModelCommand(pending?.prompt, pending?.options)) return false
-    if (stillAuthorized(pending?.options?.isAuthorized)) return true
-    reportInputAdmission(pending?.options, {
-      status: 'rejected', delivery: 'not_dispatched', retrySafe: false,
-      reason: 'connection_not_authorized',
-      message: 'The sending connection is no longer authorized; the input was not dispatched.',
-    })
-    return false
-  }
-
-  /**
-   * #8281: the startup queue (`_pendingQueue`) counts as queued prompts. Both
-   * drains shift an item and call `sendMessage` (which sets busy) in the same
-   * synchronous step, so the item is in this queue until the instant the session
-   * is busy: the post-result drain's nextTick window and the respawn-to-ready
-   * window are both covered by the length alone, with no in-flight marker.
-   * @returns {number}
-   */
-  _extraQueuedPromptCount() {
-    return this._pendingQueue.length
-  }
-
-  _drainPendingQueue() {
-    // #9267: the warmup of the child the Stop timer's retirement started drains the
-    // OUTGOING queue first (a follow-up accepted during the 5 s window is older than
-    // anything parked behind the fresh child), one turn at a time: the rest, startup
-    // queue included, follows from each `result` in the order the result path keeps.
-    // #10094: the backoff respawn after a crash and a revival by new input
-    // (`_restartAfterStop`) set it too when sends are still queued. Model and
-    // permission-mode respawns (`_killAndRespawn`) drain exactly what they always did.
-    if (this._drainOutgoingFirst) {
-      this._drainOutgoingFirst = false
-      if (!this._isBusy && this._outgoingQueue.length > 0) {
-        this.dequeueNextOutgoing()
-        return
-      }
-    }
-    // #10098: pending items are older than input that arrived in a dequeue window, so when a
-    // drain step shifts an outgoing item the loop stops: its turn's result continues the drain.
-    // Nothing the loop took is ever re-routed.
-    while (this._pendingQueue.length > 0 && !this._isBusy && !this.hasDequeueInFlight) {
-      const pending = this._pendingQueue.shift()
-      if (!this._admitPendingItem(pending)) continue
-      // #4828: session-scoped when init has fired (dequeue can race with
-      // the very-first init so the fallback is intentional).
-      ;(this._log || log).info(`Dequeuing pending message (${this._pendingQueue.length} remaining)`)
-      this.sendMessage(pending.prompt, pending.attachments, pending.options || {})
-    }
+  _drainQueueOnReady() {
+    if (!this._processReady || this._isBusy || this.hasDequeueInFlight) return
+    if (this._outgoingQueue.length > 0) this.dequeueNextOutgoing()
   }
 
   /**
@@ -981,7 +933,6 @@ export class CliSession extends BaseSession {
       // "session ended (flapping)" final state instead of a transient toast)
       // PLUS `respawn_exhausted` so SessionManager drops the dead session.
       this.emit('error', { code: 'cli_respawn_exhausted', message: `Claude process is flapping — exceeded ${maxPerWindow} respawns in ${Math.round(windowMs / 60000)} minutes` })
-      this._drainOutgoingFirst = false // #10094: no respawn is coming
       this.emit('respawn_exhausted', { reason: 'cli_respawn_rate_capped' })
       return
     }
@@ -992,7 +943,6 @@ export class CliSession extends BaseSession {
       // #5698: see the rate-cap branch above — coded terminal error + the
       // session-dropping `respawn_exhausted` signal.
       this.emit('error', { code: 'cli_respawn_exhausted', message: 'Claude process failed to stay alive after 5 attempts' })
-      this._drainOutgoingFirst = false // #10094: no respawn is coming
       this.emit('respawn_exhausted', { reason: 'cli_respawn_exhausted', attempts: this._respawnCount - 1 })
       return
     }
@@ -1006,19 +956,11 @@ export class CliSession extends BaseSession {
       this._respawnTimer = null
       this._respawnScheduled = false
       if (!this._destroying) {
-        // #10094: a crash leaves sends accepted behind the dead turn in the OUTGOING
+        // #10094: a crash leaves sends accepted behind the dead turn in the outgoing
         // queue (`_processReady` was already false when the interrupted result was
-        // emitted, so `_clearMessageState` did not flush it). They are older than
-        // anything parked in `_pendingQueue` since, so the respawn's warmup drains them
-        // first, through the same flag the retirement path (#9267) uses.
-        if (this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
-        try {
-          this.start()
-        } catch (err) {
-          this._drainOutgoingFirst = false
-          throw err
-        }
-        if (this._spawnRefusal) this._drainOutgoingFirst = false // the gate refused: no child is coming
+        // emitted, so `_clearMessageState` did not flush it). The respawn's warmup
+        // (`_drainQueueOnReady`) sends its head; input queued since waits behind them.
+        this.start()
       }
     }, delay)
   }
@@ -1026,16 +968,13 @@ export class CliSession extends BaseSession {
   /**
    * #8301: a daemon wake is handed to a session that is READY, or not at all.
    *
-   * `sendMessage` on a process that is not ready either respawns it
-   * (`_restartAfterStop()`, right for typed input, wrong for a wake) or parks the
-   * message in `_pendingQueue`. That queue is drained by `sendMessage` directly
-   * from three places (the warmup drain, the post-result drain, and
-   * DockerSession's start), none of which consults `admitAtFlush`, so a wake
-   * parked there would reach the child after a budget pause or a user Stop had
-   * been decided. The only way to keep the flush-time check meaningful is to
-   * never let a wake in: any not-ready state refuses. A wake that finds the
-   * session still starting is simply dropped; CI completion is not replayed, and
-   * the user was notified.
+   * `sendMessage` on a process that is not ready may respawn it
+   * (`_restartAfterStop()`, right for typed input, wrong for a wake: a revival
+   * nobody asked for). Since #10103 not-ready input waits in the outgoing queue,
+   * whose flush re-checks `admitAtFlush`, but the revival side effect alone is
+   * reason enough to keep a wake out: any not-ready state refuses. A wake that
+   * finds the session still starting is simply dropped; CI completion is not
+   * replayed, and the user was notified.
    *
    * `'stopped'` is kept for the two latches because it is the more useful
    * answer (the user, or the binary gate, did this); everything else is
@@ -1050,43 +989,20 @@ export class CliSession extends BaseSession {
   }
 
   /**
-   * #8301: a queued daemon item was refused at flush. The base hook just keeps
-   * draining `_outgoingQueue`; CliSession has a SECOND queue behind it, and the
-   * refused item's slot must not strand it. `_clearMessageState` hands the turn
-   * to `_outgoingQueue` first and to `_pendingQueue` only when the former is
-   * empty, so a refusal that empties the former has to fall through to the
-   * latter exactly as `_clearMessageState` would have.
+   * Queue a send in the outgoing queue (`enqueueOutgoingMessage`: the cap and the
+   * `message_queued` mirror) and report the admission. Shared by every route that
+   * queues rather than writes: busy, a dequeue window, and a child that is not ready.
+   * @returns {boolean} true when queued, false when the queue was full.
    */
-  _continueDrainAfterRefusal() {
-    if (this._destroying) return
-    if (this._outgoingQueue.length > 0) {
-      this.dequeueNextOutgoing()
-    } else {
-      this._drainNextPendingAfterResult()
-    }
-  }
-
-  /**
-   * Dispatch the next message parked while the child was not ready, on the next
-   * tick (so synchronous `result` listeners finish first). Shared by the
-   * post-result drain in `_clearMessageState` and `_continueDrainAfterRefusal`.
-   */
-  _drainNextPendingAfterResult() {
-    if (!this._processReady || this._pendingQueue.length === 0) return
-    process.nextTick(() => {
-      if (this._destroying) return
-      if (!this._processReady || this._pendingQueue.length === 0) return
-      // #10098: an outgoing item is in flight; its turn's result drains this queue next.
-      if (this.hasDequeueInFlight) return
-      const pending = this._pendingQueue.shift()
-      if (!this._admitPendingItem(pending)) {
-        this._drainNextPendingAfterResult()
-        return
-      }
-      // #4828: session-scoped (post-result, post-init).
-      ;(this._log || log).info(`Dequeuing next pending message after result (${this._pendingQueue.length} remaining)`)
-      this.sendMessage(pending.prompt, pending.attachments, pending.options || {})
-    })
+  _queueSend(prompt, attachments, options) {
+    const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions: options })
+    reportInputAdmission(options, queued
+      ? { status: 'queued', delivery: 'queued' }
+      : {
+          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+          reason: 'queue_full', message: 'The provider input queue is full; retry after queued work advances.',
+        })
+    return queued
   }
 
   /**
@@ -1112,13 +1028,7 @@ export class CliSession extends BaseSession {
       // processing a message" — flushed FIFO on the turn-complete `result` (via
       // _clearMessageState's drain below). Matches the SDK's behaviour. The
       // overflow cap + the message_queued mirror live in enqueueOutgoingMessage.
-      const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions: options })
-      reportInputAdmission(options, queued
-        ? { status: 'queued', delivery: 'queued' }
-        : {
-            status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-            reason: 'queue_full', message: 'The provider input queue is full; retry after queued work advances.',
-          })
+      this._queueSend(prompt, attachments, options)
       return
     }
 
@@ -1126,7 +1036,7 @@ export class CliSession extends BaseSession {
       // #10098: this is the dispatch of an item `dequeueNextOutgoing` shifted, and the child is
       // gone at its tick (a crash, a model/permission respawn). It is admitted and older than
       // everything queued, so it goes back to the FRONT of the outgoing queue (one
-      // `message_queued`), where the respawn's `_drainOutgoingFirst` warmup, or the revival
+      // `message_queued`), where the respawn's warmup (`_drainQueueOnReady`), or the revival
       // below, sends it before anything newer.
       const redispatch = own
       if (redispatch) this._requeueDequeuedFirst({ prompt, attachments, sendOptions: options })
@@ -1135,74 +1045,43 @@ export class CliSession extends BaseSession {
       // admitted. `_restartAfterStop` now also fires on a latched spawn
       // refusal (see its doc) so a session left idle by a gate refusal gets
       // the same lazy on-next-input revival a user Stop already got via
-      // #7438 — moved ahead of the queue-full check / push below. It used to
+      // #7438 — moved ahead of the queue-full check / enqueue below. It used to
       // run AFTER queuing, which is fine when the restart spawns a child (the
-      // warmup drain delivers the push), but with a gate that can refuse it
+      // warmup drain delivers the input), but with a gate that can refuse it
       // would admit this input as `queued` behind a child that never starts.
       this._restartAfterStop()
 
       // #8038: the revival attempt above may have hit the SAME gate refusal
       // again (or a fresh one) — reject THIS input immediately with the coded
       // admission instead of queuing it behind a child that is not coming
-      // back on its own. Messages already sitting in `_pendingQueue` from
-      // BEFORE this refusal are untouched (their admission was already
-      // reported as `queued`; the input handler takes the later flush's admission as the
-      // final outcome, #10088) — they stay queued and are delivered FIFO by the warmup drain
-      // once a future revival actually spawns.
+      // back on its own. Messages already queued from BEFORE this refusal are
+      // untouched (their admission was already reported as `queued`; the input
+      // handler takes the later flush's admission as the final outcome, #10088) —
+      // they stay queued and are delivered FIFO by the warmup drain once a future
+      // revival actually spawns.
       if (this._spawnRefusal) {
         // A redispatched item was admitted earlier and stays queued for a later revival.
         if (!redispatch) reportInputAdmission(options, spawnRefusalAdmission(this._spawnRefusal))
         return
       }
 
-      if (redispatch) {
-        // The item is queued BEFORE the restart above, so a warmup that completes synchronously
-        // already drained it (flag set by `_restartAfterStop`) and the ready branch below is
-        // defensive: it covers a restart that left the session ready and idle without having
-        // drained, which nothing else would. Otherwise a warmup still to come must send it first.
-        if (this._processReady) {
-          if (!this._isBusy && !this.hasDequeueInFlight) {
-            this._drainOutgoingFirst = true
-            this._drainPendingQueue()
-          }
-        } else if (!this._destroying) {
-          this._drainOutgoingFirst = true
-        }
-        return
+      // #10103: input that arrives while the child is not ready joins the ONE outgoing
+      // queue, behind everything already waiting there (startup input, follow-ups typed
+      // during an earlier turn), with the same bookkeeping as a send-while-busy:
+      // `message_queued`, the restart not-sent record, Stop, `cancel_queued`, the cap.
+      if (!redispatch) {
+        // #4828: session-scoped when init has fired (queuing typically happens
+        // pre-init or during respawn — both can race with the binding).
+        ;(this._log || log).info('Process not ready, queuing message')
+        if (!this._queueSend(prompt, attachments, options)) return
       }
 
-      // #10098: the restart's warmup finished synchronously and an older outgoing send is
-      // in flight: this input queues behind it in the outgoing queue, in arrival order.
-      if (this._processReady && !this._isBusy && this._mustWaitForDequeue()) {
-        const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions: options })
-        reportInputAdmission(options, queued
-          ? { status: 'queued', delivery: 'queued' }
-          : {
-              status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-              reason: 'queue_full', message: 'The provider input queue is full; retry after queued work advances.',
-            })
-        return
-      }
-
-      if (this._pendingQueue.length >= 3) {
-        this.emit('error', { message: 'Pending message queue full (max 3) — message discarded' })
-        reportInputAdmission(options, {
-          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-          reason: 'queue_full', message: 'The provider startup queue is full; retry after the session becomes ready.',
-        })
-        return
-      }
-      // #4828: session-scoped when init has fired (queuing typically happens
-      // pre-init or during respawn — both can race with the binding).
-      ;(this._log || log).info(`Process not ready, queuing message (queue depth: ${this._pendingQueue.length + 1})`)
-      this._pendingQueue.push({ prompt, attachments, options })
-      reportInputAdmission(options, { status: 'queued', delivery: 'queued' })
       // #9267: the restart above can finish its warmup synchronously (an existing
-      // container, a folder needing no trust scan), i.e. BEFORE this push, leaving
-      // nothing to drain the prompt just parked. Ready and idle now means drain now,
-      // (A warmup that shifted an older outgoing send is handled above: this prompt then
-      // queued behind it.)
-      if (this._processReady && !this._isBusy && !this.hasDequeueInFlight) this._drainPendingQueue()
+      // container, a folder needing no trust scan), i.e. BEFORE this enqueue, leaving
+      // nothing to drain the input just queued. Ready, idle and nothing on its way
+      // means drain now; otherwise a warmup still to come, or the result of the send
+      // already in flight, takes the queue from here in order.
+      this._drainQueueOnReady()
       return
     }
 
@@ -2253,7 +2132,7 @@ export class CliSession extends BaseSession {
 
   /**
    * Clear per-message state, marking us as ready for the next message.
-   * After clearing, drains the next item from _pendingQueue (if any) so
+   * After clearing, drains the next item from the outgoing queue (if any) so
    * that all queued messages are eventually delivered in FIFO order.
    */
   // #7340: forward the opts to super. `turnEndedCleanly` decides whether a
@@ -2301,22 +2180,14 @@ export class CliSession extends BaseSession {
     // both call sendMessage() in the same tick, sending two messages when
     // only one is expected.
     //
-    // #5936: two distinct queues drain here, in priority order:
-    //   1. `_outgoingQueue` (shared, BaseSession) — mid-turn send-while-busy
-    //      follow-ups. Flushed via dequeueNextOutgoing() (which emits
-    //      message_dequeued + re-dispatches on nextTick). This is the common
-    //      case after a normal turn.
-    //   2. `_pendingQueue` (CLI-only) — messages that arrived while the child
-    //      process was NOT ready (pre-init / respawn). Pre-#5936 behaviour,
-    //      unchanged. Only drained when the outgoing queue is empty so a single
-    //      turn flushes exactly one message and the next `result` flushes the
-    //      next (each re-dispatch re-sets _isBusy).
-    if (this._processReady) {
-      if (this._outgoingQueue.length > 0) {
-        this.dequeueNextOutgoing()
-      } else if (this._pendingQueue.length > 0) {
-        this._drainNextPendingAfterResult()
-      }
+    // #5936 / #10103: ONE queue drains here, `_outgoingQueue` (shared, BaseSession):
+    // follow-ups sent while busy or in a dequeue window AND input that arrived while
+    // the child was not ready (pre-init / respawn), all in arrival order. Flushed via
+    // dequeueNextOutgoing() (which emits message_dequeued + re-dispatches on nextTick),
+    // one item per turn: each re-dispatch re-sets _isBusy and the next `result`
+    // flushes the next.
+    if (this._processReady && this._outgoingQueue.length > 0) {
+      this.dequeueNextOutgoing()
     }
   }
 
@@ -2642,16 +2513,6 @@ export class CliSession extends BaseSession {
     this._killAndRespawn('permission_mode_switch')
   }
 
-  getRestartBlockers() {
-    const reasons = super.getRestartBlockers()
-    // Messages acknowledged as `queued` while the CLI child warms up or
-    // respawns live here, NOT in `_outgoingQueue` (see sendMessage's
-    // `!_processReady` branch) — a restart would drop them (#8324).
-    const pending = this._pendingQueue.length
-    if (pending > 0) reasons.push(`${pending} message(s) queued while the CLI is not ready`)
-    return reasons
-  }
-
   /**
    * #7457 -- the AskUserQuestion this child is parked on stdin for, if any.
    *
@@ -2950,8 +2811,8 @@ export class CliSession extends BaseSession {
    * Stop (interrupt → SIGINT → child exits) deliberately does NOT respawn
    * (#4602): respawning at stop time fights the thing the user just asked for.
    * But nothing else restarted the child either, so the next sendMessage hit
-   * the `!_processReady` branch, pushed into `_pendingQueue` — and stranded
-   * there forever, because the queue only drains on a start() warmup or after a
+   * the `!_processReady` branch, was queued (then in a startup queue, since
+   * #10103 in the outgoing queue) — and stranded there forever, because the queue only drains on a start() warmup or after a
    * `result`, and with no child neither can ever fire. The follow-up was
    * silently eaten and the 4th one discarded outright ("queue full"). Stop
    * ended the conversation instead of interrupting a turn.
@@ -2979,12 +2840,8 @@ export class CliSession extends BaseSession {
    */
   _restartAfterStop() {
     if (!this._stoppedByUser && !this._spawnRefusal) return
-    // #9267: no restart of OURS is coming in these three, so a pending drain-first flag
-    // must not be left for another respawn's warmup to consume.
-    if (this._destroying || this._respawning || this._respawnScheduled) {
-      this._drainOutgoingFirst = false
-      return
-    }
+    // No restart of OURS in these three: a respawn already owns the warmup drain.
+    if (this._destroying || this._respawning || this._respawnScheduled) return
     // A child already exists — whoever spawned it owns the warmup drain.
     if (this._child) return
 
@@ -3003,16 +2860,13 @@ export class CliSession extends BaseSession {
     // from elsewhere in start() would get this input rejected under the
     // previous refusal's code instead of its own error.
     this._spawnRefusal = null
-    // #10094: sends still in the OUTGOING queue here were accepted before the child went
-    // away (a crash whose respawn the gate refused, a Stop), so they are older than the
-    // input that revived the session. Put them first, whichever way start() proceeds
-    // (sync refusal, async folder trust, immediate spawn).
-    if (this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
+    // #10094 / #10103: sends still queued here were accepted before the child went away
+    // (a crash whose respawn the gate refused, a Stop), so they are older than the input
+    // that revived the session; they sit ahead of it in the one outgoing queue, and the
+    // warmup drain sends them first whichever way start() proceeds.
     try {
       this.start()
-      if (this._spawnRefusal) this._drainOutgoingFirst = false // the gate refused: no child is coming
     } catch (err) {
-      this._drainOutgoingFirst = false
       // Re-arm the latch: start() threw synchronously (spawn/arg failure) BEFORE
       // any child or container launch, so nothing was started. Without this the
       // latch stays consumed and the next sendMessage would only enqueue — never
@@ -3033,9 +2887,9 @@ export class CliSession extends BaseSession {
    * #9267 / #9287: end the busy turn by retiring `child` (the Stop safety timer, the
    * stream-stall watchdog and the hard-timeout watchdog all do exactly this). Order is
    * load-bearing: retire BEFORE the emit, so nothing the child says later grows a reply
-   * onto the ended turn and a send from a `result` listener starts a fresh child; decide
-   * `_drainOutgoingFirst` BEFORE the emit, so the follow-ups accepted before the turn
-   * ended go first whichever restart happens; restart AFTER for what is already queued.
+   * onto the ended turn and a send from a `result` listener starts a fresh child (and
+   * queues behind the follow-ups accepted before the turn ended, #10103); restart AFTER
+   * for what is already queued.
    * A `child` that is no longer current (it closed meanwhile) is not retired, and the
    * turn is still ended.
    *
@@ -3047,14 +2901,10 @@ export class CliSession extends BaseSession {
   _endTurnRetiringChild(child, duration, terminatedReason, retireReason) {
     const retired = !!child && this._child === child
     if (retired) this._retireUnresponsiveChild(child, retireReason)
-    if (retired && this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
     this._emitInterruptedTurnResult(duration, terminatedReason)
     // A follow-up accepted meanwhile is parked behind a child that is gone; start the
     // fresh one now (the path a new send takes) rather than waiting for another message.
-    if (this._stoppedByUser) {
-      if (this._outgoingQueue.length > 0) this._restartAfterStop()
-      else this._drainOutgoingFirst = false // nothing left to put first, and no restart is coming
-    }
+    if (this._stoppedByUser && this._outgoingQueue.length > 0) this._restartAfterStop()
   }
 
   /**
@@ -3175,7 +3025,6 @@ export class CliSession extends BaseSession {
   destroy() {
     this._destroying = true
     this._respawning = false
-    this._drainOutgoingFirst = false
     // #9267: a child the Stop timer retired is no longer `_child`, so reach its
     // tree here; the escalation timer is moot once the session is going away.
     for (const entry of this._retiredChildren) {

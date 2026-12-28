@@ -569,13 +569,11 @@ export class DockerSession extends CliSession {
     log.info('Container exec started, ready for messages')
     this.emit('ready', { sessionId: null, model: this.model, tools: [] }, { startupConfirmed: false })
 
-    // Dequeue the next pending message if not already busy.
-    // sendMessage() sets _isBusy, so the loop sends at most one message.
-    // Remaining items stay in the queue and are drained one-by-one via
-    // _clearMessageState() after each result.
-    // Through the inherited drain, so a queued message whose sender is no longer
-    // authorized is dropped instead of dispatched.
-    this._drainPendingQueue()
+    // Dispatch the head of the outgoing queue (input queued while the container
+    // exec was not up) if not already busy. One item per turn; the rest are drained
+    // one-by-one via _clearMessageState() after each result. Through the inherited
+    // drain, so each item's admission is re-checked as it leaves the queue (#10103).
+    this._drainQueueOnReady()
   }
 
   // #4473: log the container-specific exit line under the docker-session

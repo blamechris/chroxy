@@ -219,12 +219,12 @@ describe('restart blockers: real session lifecycles (#8324)', () => {
       made.push(c)
       c._processReady = false
       c.sendMessage('hello while warming up')
-      assert.equal(c._pendingQueue.length, 1, 'premise: it landed in _pendingQueue')
+      // #10103: not-ready input waits in the base outgoing queue the base blocker reads.
+      assert.equal(c._outgoingQueue.length, 1, 'premise: it landed in the outgoing queue')
       assert.equal(c.isRunning, false, 'premise: not busy')
-      assert.equal(c._outgoingQueue.length, 0, 'premise: NOT in the base queue the base blocker reads')
       const out = probe(c)
       assert.equal(out.idle, false)
-      assert.ok(out.reasons.some((r) => r.includes('queued while the CLI is not ready')), out.reasons.join('|'))
+      assert.ok(out.reasons.some((r) => r.includes('1 queued message(s) not yet dispatched')), out.reasons.join('|'))
     })
 
     it('an empty CliSession is idle', () => {
