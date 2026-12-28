@@ -816,6 +816,7 @@ export {
   enqueueOptimisticQueuedMessage,
   clearBusyReasonTurnMarks,
   markAwaitingTurnStart,
+  markOwnQueuedAwaitingTurnStart,
   makeThinkingPlaceholder,
   isOwnArming,
   retirePendingPlaceholder,

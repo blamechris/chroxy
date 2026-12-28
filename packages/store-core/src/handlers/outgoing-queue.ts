@@ -725,6 +725,32 @@ export function markAwaitingTurnStart(current: QueuedSessionMessage[], id: strin
 }
 
 /**
+ * #10121 — the process went away (`session_stopped`): every follow-up of this client's own that
+ * is still held waits for the CLI to be restarted, so mark it `awaitingTurnStart` as the queue echo
+ * does for a send that revived a stopped session. This is how a send made while Stop was still
+ * settling (queued as an ordinary follow-up, since the session still read busy) gets its working
+ * indicator at its flush. Own means this client began a delivery for the id and the daemon has not
+ * refused or cancelled it; another client's item has no such record. A follow-up queued behind a
+ * turn that then ends normally never sees `session_stopped` and stays unmarked. Returns `current`
+ * when nothing changes.
+ */
+export function markOwnQueuedAwaitingTurnStart(
+  current: QueuedSessionMessage[] | undefined,
+  deliveries: InputDeliveryMap | undefined,
+): QueuedSessionMessage[] | undefined {
+  if (!current || !deliveries) return current
+  let next = current
+  for (const entry of current) {
+    const id = entry.clientMessageId
+    if (id === undefined || entry.awaitingTurnStart === true) continue
+    const status = deliveries[id]?.status
+    if (status !== 'uncertain' && status !== 'accepted' && status !== 'queued') continue
+    next = markAwaitingTurnStart(next, id)
+  }
+  return next
+}
+
+/**
  * #5937 — remove a queued entry by `clientMessageId`. Used by the dequeue
  * handler and available for a client-initiated cancel. Returns `current`
  * unchanged when no entry matches (so the patch is a no-op). When `id` is

@@ -138,6 +138,7 @@ import {
   handleMessageQueued,
   clearBusyReasonTurnMarks,
   markAwaitingTurnStart,
+  markOwnQueuedAwaitingTurnStart,
   retirePendingPlaceholder,
   holdsUnackedFakedTurn,
   handleMessageDequeued,
@@ -2077,7 +2078,14 @@ function dispatchSessionStopped<S extends DispatchSessionBase>(
       // acknowledged) has nothing left to wait for. One whose send is not yet acknowledged may be
       // outlived by this very frame (the Stop's own), so it is left for the send's echo to find.
       const retired = retirePendingPlaceholder(ss)
-      return (retired ? { ...patch, ...retired } : patch) as unknown as Partial<S>
+      // #10121 — follow-ups of this client's own still held wait for the CLI restart: a send made
+      // while Stop was settling was queued as an ordinary follow-up and gets its indicator at flush.
+      const marked = markOwnQueuedAwaitingTurnStart(ss.queuedMessages, ss.inputDeliveries)
+      return {
+        ...patch,
+        ...retired,
+        ...(marked !== ss.queuedMessages ? { queuedMessages: marked } : {}),
+      } as unknown as Partial<S>
     })
   }
   // Dashboard-only info toast (#4878). The app omits the hook (#4879 — the
