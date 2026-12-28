@@ -327,10 +327,6 @@ function buildInputConflictError(sessionId, clientMessageId, message = INPUT_CON
   return err
 }
 
-// #8866: SEED_PENDING_MESSAGE is the refusal while another input's continuation-seed
-// claim is open. A typed `/model` (#9912) is refused with the same words for the same
-// state.
-
 /**
  * #9912: a typed `/model <id>` in a session whose provider runs Claude Code
  * (`nativeModelCommand`; see model-command.js for why). It is a SETTING, not a

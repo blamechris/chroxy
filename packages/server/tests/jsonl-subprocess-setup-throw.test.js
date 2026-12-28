@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
 
 let throwInGuard = 0
 // Throw later instead: when the child's runtime `error` listener is attached, the last
@@ -231,6 +232,91 @@ describe('continuation seed with the real input handler and a real jsonl provide
       assert.equal(t.handed.filter((a) => a.includes(MARK)).length, 1)
     } finally {
       t.teardown()
+    }
+  })
+})
+
+describe('jsonl-subprocess: an old child never clears a newer turn\'s state (#10119)', () => {
+  // Mutation M10: the `this._process === proc || this._process === null` guard in the
+  // close and error handlers. A newer turn is modelled by a different process object
+  // installed (and busy) while the old child is still wired.
+  const newerTurn = (session) => {
+    const newer = { pid: undefined, isNewerTurn: true }
+    session._process = newer
+    session._isBusy = true
+    session._busyClearedOwed = true
+    return newer
+  }
+
+  it('the old child\'s close leaves the newer turn\'s process and busy state alone', async () => {
+    const { session } = makeProvider()
+    await session.sendMessage('slow', undefined, {})
+    const old = session._process
+    assert.ok(old, 'premise: a child is running')
+    const newer = newerTurn(session)
+    try {
+      await new Promise((resolve) => old.once('close', resolve))
+      await new Promise((r) => setImmediate(r))
+      assert.equal(session._process, newer, 'the newer turn\'s process is kept')
+      assert.equal(session._isBusy, true, 'still busy')
+      assert.equal(session._busyClearedOwed, true, 'its owed refresh is kept')
+    } finally {
+      session._process = null
+      session._isBusy = false
+      session.destroy()
+    }
+  })
+
+  it('the old child\'s runtime error leaves the newer turn\'s process and busy state alone', async () => {
+    const { session } = makeProvider()
+    await session.sendMessage('slow', undefined, {})
+    const old = session._process
+    assert.ok(old, 'premise: a child is running')
+    const newer = newerTurn(session)
+    try {
+      old.emit('error', new Error('late stream failure'))
+      await new Promise((r) => setImmediate(r))
+      assert.equal(session._process, newer)
+      assert.equal(session._isBusy, true)
+      assert.equal(session._busyClearedOwed, true)
+    } finally {
+      old.kill()
+      session._process = null
+      session._isBusy = false
+      session.destroy()
+    }
+  })
+
+  it('control: the current turn\'s own close does clear its state', async () => {
+    const { session } = makeProvider()
+    await session.sendMessage('slow', undefined, {})
+    await waitFor(() => !session._isBusy, 'the turn ended')
+    assert.equal(session._process, null)
+  })
+})
+
+describe('jsonl-subprocess: an abandoned child is killed with escalation (#10119)', () => {
+  it('a child that ignores SIGTERM is SIGKILLed after the grace window', async () => {
+    const { session } = makeProvider()
+    const proc = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ['ignore', 'pipe', 'pipe'] })
+    await new Promise((resolve) => proc.stdout.once('data', resolve))
+    const exited = new Promise((resolve) => proc.once('exit', (code, signal) => resolve(signal)))
+    try {
+      session._abandonLaunchedChild(proc, new Error('wiring failed'), null)
+      const signal = await Promise.race([exited, new Promise((r) => setTimeout(() => r('still running'), 4000))])
+      assert.equal(signal, 'SIGKILL', 'escalated past the ignored SIGTERM')
+    } finally {
+      try { proc.kill('SIGKILL') } catch { /* gone */ }
+    }
+  })
+
+  it('a child with no valid pid is never signalled', () => {
+    const { session } = makeProvider()
+    for (const pid of [undefined, 0, -1, NaN]) {
+      const calls = []
+      const standIn = { pid, kill: (sig) => calls.push(sig), once: () => {}, on: () => {}, stdout: null, stderr: null }
+      session._abandonLaunchedChild(standIn, new Error('launch failed'), null)
+      assert.deepEqual(calls, [], `pid ${pid}: no signal`)
     }
   })
 })

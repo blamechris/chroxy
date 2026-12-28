@@ -8,6 +8,9 @@ import { prepareSpawn } from './utils/win-spawn.js'
 import { labelBinarySpawnFailure } from './utils/verify-binary.js'
 import { killProcessTree } from './platform.js'
 
+// #10119: how long an abandoned child gets to honor SIGTERM before it is SIGKILLed.
+const ABANDONED_CHILD_KILL_GRACE_MS = 1000
+
 const log = createLogger('jsonl-subprocess-session')
 
 /**
@@ -646,8 +649,16 @@ export class JsonlSubprocessSession extends BaseSession {
     }
     // Only a child that has a pid: one whose launch failed has none, and signalling it
     // could reach this process's own group.
+    // #10119: the whole tree (a provider CLI's own children included), escalated to SIGKILL
+    // after a grace window, as the other providers' teardown does; a child that ignores
+    // SIGTERM must not be left running.
     if (Number.isInteger(proc?.pid) && proc.pid > 0) {
-      try { proc.kill('SIGTERM') } catch { /* best-effort */ }
+      try { killProcessTree(proc) } catch { /* best-effort */ }
+      const grace = setTimeout(() => {
+        try { killProcessTree(proc, { force: true }) } catch { /* best-effort */ }
+      }, ABANDONED_CHILD_KILL_GRACE_MS)
+      if (typeof grace.unref === 'function') grace.unref()
+      proc.once?.('exit', () => clearTimeout(grace))
     }
     log.error(`[${Klass.providerName}] wiring the launched child failed; killed it: ${getErrorMessage(err, 'unknown error')}`)
     if (!this._destroying) {

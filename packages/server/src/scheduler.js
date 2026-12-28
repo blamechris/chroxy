@@ -1093,6 +1093,11 @@ export class SchedulerEngine extends EventEmitter {
       if (err instanceof TurnError && err.code === 'NOT_ADMITTED') {
         return { status: 'skipped', sessionId, error: `session ${sessionId} was taken over before the scheduled prompt was dispatched — it was not sent` }
       }
+      // #10119: a retry-safe continuation-seed refusal (another input holds the seed claim,
+      // or it could not be recorded): nothing was sent, so this fire is skipped, not failed.
+      if (err instanceof TurnError && err.code === 'SEND_FAILED' && typeof err.reason === 'string' && err.reason.startsWith('continuation_seed_')) {
+        return { status: 'skipped', sessionId, error: err.message }
+      }
       if (err instanceof TurnError && err.code === 'TURN_TIMEOUT') {
         return { status: 'timeout', sessionId, error: `run exceeded ${ctx.runTimeoutMs}ms` }
       }

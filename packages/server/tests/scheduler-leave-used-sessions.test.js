@@ -64,6 +64,8 @@ registerProvider('test-leave-used-9242', Prov)
 // queues a send while `draining` is set, like SdkSession's draining query (#8321).
 class QueueProv extends BaseSession {
   static dispatched = []
+  // #10119: a provider that refuses the input with this retry-safe reason (nothing sent).
+  static refuseWith = null
   static get capabilities() { return { inProcessPermissions: true } }
   constructor(opts) {
     super({ ...opts, provider: 'test-queue-9242' })
@@ -72,6 +74,13 @@ class QueueProv extends BaseSession {
   }
   async start() { this._processReady = true }
   sendMessage(prompt, attachments, sendOptions) {
+    if (QueueProv.refuseWith) {
+      sendOptions?.onInputAdmission?.({
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+        reason: QueueProv.refuseWith, message: 'The first message of this continued session is still being delivered.',
+      })
+      return undefined
+    }
     if (this.draining) {
       this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       return undefined
@@ -398,6 +407,30 @@ describe('a scheduled task leaves a session a person is using alone (#9242)', ()
       assert.equal(res.status, 'skipped', res.error)
       assert.match(res.error, /taken over/)
     })
+
+    for (const reason of ['continuation_seed_pending', 'continuation_seed_unpersisted']) {
+      it(`a scheduled turn refused with ${reason} is skipped, not an error (#10119)`, async () => {
+        QueueProv.dispatched = []
+        QueueProv.refuseWith = reason
+        try {
+          const sm = newMgr()
+          const eng = new SchedulerEngine({ sessionManager: sm, store, config: { features: { scheduler: true } }, validateCwd: () => null, setTimer: () => 1, clearTimer: () => {}, logger: silentLog })
+          engines.push(eng)
+          eng.start()
+          const task = store.add({ prompt: 'scheduled', cadence: { kind: 'interval', everyMs: 3600000, anchor: 1000 }, target: { provider: 'test-queue-9242' } })
+          const ended = new Promise((resolve) => eng.once('run-end', resolve))
+          sm.createSession({ cwd: '/tmp', provider: 'test-queue-9242', metadata: { scheduledTaskId: task.id } })
+          eng.refresh()
+          await eng._fire(store.get(task.id), Date.now())
+          const res = await ended
+          assert.equal(res.status, 'skipped', res.error)
+          assert.match(res.error, /still being delivered/)
+          assert.deepEqual(QueueProv.dispatched, [])
+        } finally {
+          QueueProv.refuseWith = null
+        }
+      })
+    }
 
     it('control: a queued scheduled prompt still flushes while the task owns the session', async () => {
       QueueProv.dispatched = []
