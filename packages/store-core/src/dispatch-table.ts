@@ -62,7 +62,7 @@ import type {
   WebTask,
   Checkpoint,
 } from './types'
-import { nextMessageId, filterThinking } from './utils'
+import { nextMessageId } from './utils'
 import { DeclaredStatusSchema } from '@chroxy/protocol'
 import {
   handleAvailablePermissionModes,
@@ -138,6 +138,7 @@ import {
   handleMessageQueued,
   clearBusyReasonTurnMarks,
   markAwaitingTurnStart,
+  retirePendingPlaceholder,
   handleMessageDequeued,
   handleOutgoingQueueSnapshot,
   type QueuedMessagesBuilder,
@@ -1310,7 +1311,11 @@ function dispatchAgentIdle<S extends DispatchSessionBase>(
   const idlePatch = handleAgentIdle()
   noteTurnEnded(targetId, 'agent_idle') // #8965: streams whose stream_end was missed are over
   if (targetId && adapter.hasSession(targetId)) {
-    adapter.updateSession(targetId, () => idlePatch as unknown as Partial<S>)
+    adapter.updateSession(targetId, (ss) => ({
+      ...(idlePatch as unknown as Partial<S>),
+      // #10113: an idle with no stream_start leaves no placeholder or owner behind.
+      ...(retirePendingPlaceholder(ss) as unknown as Partial<S> | null),
+    }))
   } else {
     adapter.applyNoSessionFallback?.(idlePatch as unknown as Record<string, unknown>)
   }
@@ -2059,17 +2064,11 @@ function dispatchSessionStopped<S extends DispatchSessionBase>(
   )
   if (sessionId && adapter.hasSession(sessionId)) {
     adapter.updateSession(sessionId, (ss) => {
-      // #10113 — the process is gone: a faked working turn still waiting on a first
-      // stream_start (including one re-armed for a CLI start) has nothing left to wait for.
-      if (ss.streamingMessageId === 'pending') {
-        return {
-          ...patch,
-          streamingMessageId: null,
-          pendingClientMessageId: null,
-          messages: filterThinking(ss.messages),
-        } as unknown as Partial<S>
-      }
-      return patch as Partial<S>
+      // #10113 — the process is gone: a turn re-armed for a CLI start has nothing left to wait for.
+      // Only that turn: a stop that lands before the send's own queue echo must leave the send's
+      // first faked turn for the echo to find.
+      const retired = retirePendingPlaceholder(ss, { onlyReArmed: true })
+      return (retired ? { ...patch, ...retired } : patch) as unknown as Partial<S>
     })
   }
   // Dashboard-only info toast (#4878). The app omits the hook (#4879 — the

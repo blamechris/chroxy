@@ -7,7 +7,7 @@ import {
   type ClientStoreAdapter,
 } from './dispatch-table'
 import { isRefusedNotSent, canRestoreNotSent, restorableNotSentIds, MAX_INPUT_DELIVERY_RECORDS } from './input-delivery'
-import { restoreRefusedNotSent } from './handlers/outgoing-queue'
+import { restoreRefusedNotSent, makeThinkingPlaceholder, isOwnArming } from './handlers/outgoing-queue'
 import type {
   ChatMessage,
   SessionInfo,
@@ -3507,6 +3507,57 @@ describe('shared dispatch table', () => {
         })
         dispatch(live, { type: 'session_stopped', sessionId: 's1', code: 0 })
         expect(live.sessions.s1.streamingMessageId).toBe('resp-1')
+      })
+
+      it('agent_idle with no stream_start removes the empty placeholder and clears the owner', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        flush(env)
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1'])
+      })
+
+      it('agent_idle never removes a thinking bubble that has content', () => {
+        const env = sentAfterStop()
+        env.sessions.s1.messages = [
+          { id: 'uin-1', type: 'user_input', content: 'hi', timestamp: 0 },
+          { id: 'th-1', type: 'thinking', content: 'reasoning', timestamp: 0 },
+          { id: 'thinking', type: 'thinking', content: '', timestamp: 0, thinkingStreaming: true },
+        ]
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1', 'th-1', 'thinking'])
+      })
+
+      it('session_stopped before the send\'s own queue echo leaves the first faked turn for the echo', () => {
+        const env = sentAfterStop()
+        dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        queuedOwn(env)
+        flush(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(true)
+      })
+
+      it('session_stopped after a result already cleared the stream removes a re-armed placeholder', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        flush(env)
+        env.sessions.s1.streamingMessageId = null
+        dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(false)
+      })
+
+      it('each arming gets its own token, so a send\'s timer can tell a re-armed turn from its own', () => {
+        const env = sentAfterStop()
+        const first = makeThinkingPlaceholder()
+        env.sessions.s1.messages = [{ id: 'uin-1', type: 'user_input', content: 'hi', timestamp: 0 }, first]
+        expect(isOwnArming(env.sessions.s1.messages, first.pendingArm?.token)).toBe(true)
+        queuedOwn(env)
+        flush(env)
+        expect(isOwnArming(env.sessions.s1.messages, first.pendingArm?.token)).toBe(false)
       })
 
       it('a bubble marked Not sent is not given an indicator', () => {

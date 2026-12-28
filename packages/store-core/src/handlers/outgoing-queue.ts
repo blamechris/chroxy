@@ -626,6 +626,60 @@ export function markQueuedCancelRequested(
   return next
 }
 
+let nextArmToken = 1
+
+/**
+ * #10113 — the ephemeral `'thinking'` placeholder a client arms for a pending turn, stamped with
+ * a token distinct from every other arming. `fromFlush` marks one re-armed for a revived CLI start.
+ */
+export function makeThinkingPlaceholder(fromFlush = false): ChatMessage {
+  return {
+    id: 'thinking',
+    type: 'thinking',
+    content: '',
+    timestamp: Date.now(),
+    pendingArm: { token: nextArmToken++, ...(fromFlush ? { fromFlush: true as const } : {}) },
+  }
+}
+
+/**
+ * #10113 — may the send that armed `token` clear the pending turn on its safety-net timer? Not when
+ * another arming (a flush re-arm) replaced its placeholder since. A placeholder that is gone, or
+ * one without a token, keeps the old behaviour: the timer clears.
+ */
+export function isOwnArming(messages: readonly ChatMessage[], token: number | undefined): boolean {
+  const current = messages.find((m) => m.id === 'thinking')?.pendingArm
+  return current === undefined || token === undefined || current.token === token
+}
+
+/** An empty `'thinking'` placeholder: no content, no live reasoning stream. */
+function isEmptyPlaceholder(m: ChatMessage): boolean {
+  return m.id === 'thinking' && m.type === 'thinking' && !m.content && !m.thinkingStreaming
+}
+
+/**
+ * #10113 — a turn ended (`result`, `agent_idle`) or its process went away (`session_stopped`)
+ * with no `stream_start`: drop the empty placeholder the pending send left and clear its owner,
+ * so no animated dots outlive the turn. A thinking bubble with content is never touched.
+ * Returns null when there is nothing to clear. `onlyReArmed` limits it to a turn re-armed for a
+ * revived CLI start (a `session_stopped` that arrives before the send's own queue echo must not
+ * retire the send's first faked turn: that echo still has to find it).
+ */
+export function retirePendingPlaceholder(
+  ss: { messages: ChatMessage[]; pendingClientMessageId?: string | null; streamingMessageId?: string | null },
+  opts?: { onlyReArmed?: boolean },
+): { messages?: ChatMessage[]; pendingClientMessageId?: null; streamingMessageId?: null } | null {
+  const placeholder = ss.messages.find(isEmptyPlaceholder)
+  if (opts?.onlyReArmed && placeholder?.pendingArm?.fromFlush !== true) return null
+  const owned = ss.pendingClientMessageId != null
+  if (!placeholder && !owned) return null
+  const patch: { messages?: ChatMessage[]; pendingClientMessageId?: null; streamingMessageId?: null } = {}
+  if (placeholder) patch.messages = ss.messages.filter((m) => !isEmptyPlaceholder(m))
+  if (owned) patch.pendingClientMessageId = null
+  if (opts?.onlyReArmed && ss.streamingMessageId === 'pending') patch.streamingMessageId = null
+  return patch
+}
+
 /**
  * #10113 — mark the entry for `id` as waiting on the CLI to start (see
  * `QueuedSessionMessage.awaitingTurnStart`). Returns `current` when there is no such entry
@@ -795,7 +849,7 @@ export function handleMessageDequeued(
             // The send's bubble must still be there and not marked "Not sent".
             const bubble = messages.find((m) => m.type === 'user_input' && m.id === clientMessageId)
             if (!bubble || bubble.notSent !== undefined) return null
-            const thinking: ChatMessage = { id: 'thinking', type: 'thinking', content: '', timestamp: Date.now() }
+            const thinking = makeThinkingPlaceholder(true)
             return {
               streamingMessageId: 'pending',
               pendingClientMessageId: clientMessageId,

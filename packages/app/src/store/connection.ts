@@ -9,6 +9,7 @@ import { isWireMessage, reconnectConnectionIdentity, captureConnectionIdentity, 
  * - message-handler.ts — handleMessage() and module-level state
  * - connection.ts   — Store definition and actions (this file)
  */
+import { isOwnArming, makeThinkingPlaceholder } from '@chroxy/store-core';
 import { create } from 'zustand';
 import { Alert, AppState, Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
@@ -2232,12 +2233,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       timestamp: Date.now(),
       ...(attachments?.length ? { attachments } : undefined),
     };
-    const thinkingMsg: ChatMessage = {
-      id: 'thinking',
-      type: 'thinking',
-      content: '',
-      timestamp: Date.now(),
-    };
+    const thinkingMsg: ChatMessage = makeThinkingPlaceholder();
 
     // #5938 (epic #5935 slice ③) — send-while-streaming: the live turn already
     // owns the thinking indicator + streamingMessageId, so a queued follow-up
@@ -2295,9 +2291,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // one acknowledged and retired early (an applied /model) can be followed
       // within the window by another send whose own 'pending' turn must survive.
       if (!ss || ss.streamingMessageId !== 'pending' || ss.pendingClientMessageId !== userMsg.id) return;
-      // #10113: a flush re-arms this same send's pending turn with a fresh 'thinking' bubble
+      // #10113: a flush re-arms this same send's pending turn with its own placeholder
       // (the daemon queued the send behind a CLI start). That turn is not this timer's.
-      if (!ss.messages.some((m) => m.id === 'thinking' && m.timestamp === thinkingMsg.timestamp)) return;
+      if (!isOwnArming(ss.messages, thinkingMsg.pendingArm?.token)) return;
       updateSession(armedSessionId, (s) => ({
         messages: filterThinking(s.messages),
         streamingMessageId: null,

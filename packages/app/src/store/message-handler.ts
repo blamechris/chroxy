@@ -10,6 +10,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTr
  * Depends on the Zustand store via a late-bound reference (setStore) to
  * avoid circular imports.
  */
+import { retirePendingPlaceholder } from '@chroxy/store-core';
 import { Alert, AppState, Platform } from 'react-native';
 import {
   createKeyPair,
@@ -3873,12 +3874,15 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
               queueReconcile && effectiveId === targetId && !isSessionReplaying(effectiveId)
                 ? queueReconcile.applyTo(currentQueue).queuedMessages
                 : currentQueue;
+            // #10113: a turn that ends with no stream_start leaves no empty placeholder or owner behind.
+            const retired = retirePendingPlaceholder(ss);
             return {
               ...resultPatch,
+              ...(retired?.pendingClientMessageId === null ? { pendingClientMessageId: null } : {}),
               // #6756 — `result` is the guaranteed turn boundary; finalise any
               // thinking bubble whose own stream_end was dropped.
               // #7326 — a turn that was truncated / refused / stopped gets a chip.
-              messages: appendTurnOutcomeMarker(finalizeThinkingStreams([...ss.messages]), normalized.turnOutcome, replayDedupCache(effectiveId, ss.messages)),
+              messages: appendTurnOutcomeMarker(finalizeThinkingStreams([...(retired?.messages ?? ss.messages)]), normalized.turnOutcome, replayDedupCache(effectiveId, ss.messages)),
               ...(reconciledQueue !== currentQueue ? { queuedMessages: reconciledQueue } : {}),
             };
           });

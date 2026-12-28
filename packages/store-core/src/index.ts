@@ -816,6 +816,9 @@ export {
   enqueueOptimisticQueuedMessage,
   clearBusyReasonTurnMarks,
   markAwaitingTurnStart,
+  makeThinkingPlaceholder,
+  isOwnArming,
+  retirePendingPlaceholder,
   removeQueuedMessage,
   markQueuedCancelRequested,
   // #9069 — remember what a local Stop cleared so the interrupted dequeue can name it

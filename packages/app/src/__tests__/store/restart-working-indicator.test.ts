@@ -33,7 +33,7 @@ function sendAfterStop(id = 'mine') {
   useConnectionStore.setState({
     socket,
     activeSessionId: 's1',
-    sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk' }],
+    sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-cli' }],
     sessionStates: { s1: { ...createEmptySessionState(), isIdle: true, streamingMessageId: null, claudeReady: true } as unknown as SessionState },
   } as never);
   useConnectionLifecycleStore.setState({ connectionPhase: 'connected' } as never);
@@ -89,6 +89,40 @@ describe('the working indicator across a revival start (#10113)', () => {
     queuedThenFlushed();
     send({ type: 'result' });
     expect(state().streamingMessageId).toBeNull();
+    expect(state().pendingClientMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('clears on agent_idle with no stream, without a placeholder or owner left behind', () => {
+    sendAfterStop();
+    queuedThenFlushed();
+    send({ type: 'agent_idle' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(state().pendingClientMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('the send\'s own timer does not clear a turn re-armed in the same millisecond', () => {
+    sendAfterStop();
+    queuedThenFlushed();
+    jest.advanceTimersByTime(30_000);
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+  });
+
+  it('the send\'s timer still clears its own turn when nothing re-armed it', () => {
+    sendAfterStop();
+    jest.advanceTimersByTime(30_000);
+    expect(state().streamingMessageId).toBeNull();
+  });
+
+  it('a session_stopped that arrives before the send\'s queue echo does not hide the wait', () => {
+    sendAfterStop();
+    send({ type: 'session_stopped', code: 0 });
+    expect(state().streamingMessageId).toBe('pending');
+    queuedThenFlushed();
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
   });
 
   it('clears on a server error during the wait', () => {

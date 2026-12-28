@@ -22,7 +22,7 @@ function sendAfterStop(id = 'mine') {
   useConnectionStore.setState({
     socket,
     activeSessionId: 's1',
-    sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk' }],
+    sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-cli' }],
     sessionStates: { s1: { ...createEmptySessionState(), isIdle: true, streamingMessageId: null } as SessionState },
   } as never)
   expect(useConnectionStore.getState().sendInput('hello again', undefined, { clientMessageId: id })).toBe('sent')
@@ -75,6 +75,67 @@ describe('the working indicator across a revival start (#10113)', () => {
     queuedThenFlushed()
     send({ type: 'result' })
     expect(session().streamingMessageId).toBeNull()
+    expect(session().pendingClientMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('clears on agent_idle with no stream, without a placeholder or owner left behind', () => {
+    sendAfterStop()
+    queuedThenFlushed()
+    send({ type: 'agent_idle' })
+    expect(session().streamingMessageId).toBeNull()
+    expect(session().pendingClientMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('a normal faked turn that ends with a result and no stream leaves no placeholder either', () => {
+    sendAfterStop()
+    send({ type: 'result' })
+    expect(session().pendingClientMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('a thinking bubble with real content survives a result', () => {
+    sendAfterStop()
+    useConnectionStore.setState((st) => ({
+      sessionStates: {
+        ...st.sessionStates,
+        s1: { ...st.sessionStates.s1!, messages: [...st.sessionStates.s1!.messages, { id: 'think-1', type: 'thinking', content: 'reasoning', timestamp: 3 }] },
+      },
+    }) as never)
+    send({ type: 'result' })
+    expect(session().messages.some((m) => m.id === 'think-1')).toBe(true)
+  })
+
+  it('the send\'s own timer does not clear a turn re-armed in the same millisecond', () => {
+    sendAfterStop()
+    // No time passes: the flush re-arms at the send's own Date.now().
+    queuedThenFlushed()
+    vi.advanceTimersByTime(10_000)
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+  })
+
+  it('the send\'s timer still clears its own turn when nothing re-armed it', () => {
+    sendAfterStop()
+    vi.advanceTimersByTime(6000)
+    expect(session().streamingMessageId).toBeNull()
+  })
+
+  it('the timer still clears the turn after a thinking stream_start removed the placeholder', () => {
+    sendAfterStop()
+    send({ type: 'stream_start', messageId: 'th-1', thinking: true })
+    vi.advanceTimersByTime(6000)
+    expect(session().streamingMessageId).toBeNull()
+  })
+
+  it('a session_stopped that arrives before the send\'s queue echo does not hide the wait', () => {
+    sendAfterStop()
+    send({ type: 'session_stopped', code: 0 })
+    expect(session().streamingMessageId).toBe('pending')
+    queuedThenFlushed()
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
   })
 
   it('clears on a server error during the wait', () => {
