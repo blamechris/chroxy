@@ -6264,7 +6264,7 @@ export class SessionManager extends EventEmitter {
   /**
    * #10116: does this session still owe the model its archived transcript, claimed or
    * not? Read-only. For an input route that cannot carry the transcript (the claude-tui
-   * PTY wake), which then goes through the session's sendMessage instead.
+   * PTY wake), which then goes through the session's sendMessage while it is owed.
    * @param {string} sessionId
    * @returns {boolean}
    */
@@ -6299,21 +6299,6 @@ export class SessionManager extends EventEmitter {
       // undoes (a queued input returns its claim this way at once).
       this._flushPersistOrWarn(sessionId, null, { durable: true })
     }
-    this._emitContinuationSeedSettled(sessionId, consumed ? 'consumed' : 'returned')
-  }
-
-  /**
-   * #10116: a continued session's seed claim settled (consumed, or returned to pending):
-   * a wake held back because it could not claim the seed is tried again at once (the CI
-   * watcher's parked wakes, the mailbox's owed nudges; both also retry on a bounded
-   * timer, see seed-wake-retry.js). Emitted on the next tick, never inside the provider
-   * admission callback that settled it, so a listener that sends to the session does not
-   * re-enter that provider's send.
-   * @param {string} sessionId
-   * @param {'consumed'|'returned'} outcome
-   */
-  _emitContinuationSeedSettled(sessionId, outcome) {
-    process.nextTick(() => this.emit('continuation_seed_settled', { sessionId, outcome }))
   }
 
   /**

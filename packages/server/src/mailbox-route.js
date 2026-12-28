@@ -23,7 +23,6 @@ import { sendOversizeResponse } from './http-oversize.js'
 import { settlePush } from './push.js'
 import { RateLimiter, getRateLimitKey } from './rate-limiter.js'
 import { wakeSession } from './session-wake.js'
-import { createSeedWakeRetry } from './seed-wake-retry.js'
 
 const log = createLogger('mailbox-route')
 
@@ -214,7 +213,12 @@ export function handleMailboxPing(server, req, res) {
       )
     }
 
-    const reason = nudge(server, to, unreadCount)
+    const reason = injectWakeup(server, to, unreadCount)
+    if (reason === 'orchestrated') oweNudge(server, to, unreadCount)
+    // Clear the owed nudge only when this ping really reached the agent
+    // (`injected`) or the session is gone. `busy` / `pty-dead` / `not-tui` / ...
+    // injected nothing, so the earlier refused nudge is still owed.
+    else if (reason === 'injected' || reason === 'no-session') clearOwedNudge(server.sessionManager, to)
     // Record the delivery for the Control Room "Mailbox" tab (observability;
     // recordMailboxEvent never throws into the delivery path).
     server.sessionManager?.recordMailboxEvent?.({ to, from, unreadCount, outcome: reason })
@@ -234,7 +238,7 @@ export function handleMailboxPing(server, req, res) {
  *
  * @returns {import('./session-wake.js').WakeOutcome}
  */
-function injectWakeup(server, to, unreadCount, onAdmission) {
+function injectWakeup(server, to, unreadCount) {
   const session = server.sessionManager?.resolveSessionByAgentCommId?.(to) ?? null
   if (!session) return 'no-session'
   // #9184: refuse into a session a TurnDriver occupies — same interleaving hazard
@@ -255,52 +259,15 @@ function injectWakeup(server, to, unreadCount, onAdmission) {
   // #8326: deliberately NOT counted or capped by the CI wake cap. A mailbox wake
   // is one-shot ("you have unread mail"), not a self-re-arming loop like
   // wake -> push -> CI -> wake, and it never reaches daemonTurnRefusal.
-  // #10116: while a continued session's archived transcript is still owed, the nudge
-  // goes through the TUI's sendMessage with the transcript instead of the PTY.
+  // #10116: a nudge that is a continued session's first input carries its archived
+  // transcript (`wakeSession`); one that cannot claim it is typed as before.
   const seedSource = { sessionManager: server.sessionManager, sessionId: server.sessionManager.agentCommIdSessionId?.(to) ?? null }
-  return wakeSession(session, `You have ${countText} — run receive_next to process them.`, { seedSource, onAdmission })
+  return wakeSession(session, `You have ${countText} — run receive_next to process them.`, { seedSource })
 }
 
 /**
- * Nudge `to` once and keep the owed-nudge bookkeeping. Shared by a ping, a release and
- * a retry, so all three settle a nudge the same way.
- *
- * - `orchestrated`: owed until the driver releases the session (#9301).
- * - `seed-pending` (#10116): the continued session's archived transcript could not be
- *   claimed now; owed, with the bounded retry (seed-wake-retry.js).
- * - `injected` / `queued`, or the session is gone: nothing is owed any more.
- * - `pending` (#10116): sent, its admission still open (claude-tui reports it after its
- *   send starts). Its admission decides: accepted clears the owed nudge, a later
- *   rejection owes it again with the retry. Until then a retry does not send it again.
- * - `busy` / `rejected` / `pty-dead` / `not-tui` / ...: nothing was typed; an earlier
- *   owed nudge is still owed.
- * @returns {import('./session-wake.js').WakeOutcome}
- */
-function nudge(server, to, unreadCount) {
-  const sm = server.sessionManager
-  let returned = false
-  const onAdmission = ({ outcome }) => {
-    if (outcome === 'injected' || outcome === 'queued') clearOwedNudge(sm, to)
-    // A refusal reported while the send is still on the stack is the returned reason,
-    // handled below; one reported later is a send that started and then wrote nothing.
-    else if (outcome === 'rejected' && returned) oweNudge(server, to, unreadCount, { retry: true })
-  }
-  const reason = injectWakeup(server, to, unreadCount, onAdmission)
-  returned = true
-  if (reason === 'orchestrated') oweNudge(server, to, unreadCount)
-  else if (reason === 'seed-pending') oweNudge(server, to, unreadCount, { retry: true })
-  else if (reason === 'injected' || reason === 'queued' || reason === 'no-session') clearOwedNudge(sm, to)
-  else if (reason === 'pending') {
-    const o = owed.get(sm)?.get(to)
-    if (o) o.inFlight = true
-  }
-  return reason
-}
-
-/**
- * #9301 — nudges owed to agents whose mailbox wake was refused as `orchestrated`
- * (#10116: or `seed-pending`, or rejected after it was sent, which carry a `retry`).
- * Per SessionManager: mailboxId -> { sessionId, unreadCount, retry?, inFlight? }. Bounded to one entry
+ * #9301 — nudges owed to agents whose mailbox wake was refused as `orchestrated`.
+ * Per SessionManager: mailboxId -> { sessionId, unreadCount }. Bounded to one entry
  * per mailbox id (a newer refusal replaces it) and cleared on delivery, on read,
  * on a later successful nudge and on session destroy.
  */
@@ -327,47 +294,18 @@ export function _owedNudgesForTest(sm) {
 }
 
 function clearOwedNudge(sm, to) {
-  const m = sm ? owed.get(sm) : null
-  m?.get(to)?.retry?.cancel()
-  m?.delete(to)
+  if (sm) owed.get(sm)?.delete(to)
 }
 
-function oweNudge(server, to, unreadCount, { retry = false } = {}) {
+function oweNudge(server, to, unreadCount) {
   const sm = server.sessionManager
   const sessionId = sm?.agentCommIdSessionId?.(to)
   if (!sessionId || typeof sm.on !== 'function') return
-  const m = owedFor(sm)
-  const prior = m.get(to)
-  if (prior?.retry && prior.sessionId === sessionId) {
-    // Already owed with its retry running: keep the backoff and take the newer count. A
-    // refusal of that retry's own send (`retry`) also ends that attempt. A later ping
-    // refused `orchestrated` keeps the retry too: it hands itself to the release path
-    // when an attempt finds the session driven (`retryOwedNudge`).
-    prior.unreadCount = unreadCount
-    if (retry) prior.inFlight = false
-  } else {
-    prior?.retry?.cancel()
-    const o = { sessionId, unreadCount, retry: null, inFlight: false }
-    m.set(to, o)
-    if (retry) {
-      o.retry = createSeedWakeRetry({
-        label: `mailbox nudge for ${to}`,
-        attempt: () => retryOwedNudge(server, to, o),
-        onGiveUp: () => {
-          if (m.get(to) === o) m.delete(to)
-          log.warn(`owed mailbox nudge for ${to} gave up: its continued session could not take it in time`)
-          sm.recordMailboxEvent?.({ to, from: 'daemon', unreadCount: o.unreadCount, outcome: 'deferred:gave-up' })
-        },
-      })
-      o.retry.start()
-    }
-  }
+  owedFor(sm).set(to, { sessionId, unreadCount })
   if (subscribed.has(sm)) return
   subscribed.add(sm)
   // One set of listeners per manager, attached the first time a nudge is owed.
   sm.on('turn_driven_released', ({ sessionId: sid } = {}) => deliverOwedNudges(server, sid))
-  // #10116: a nudge owed for a seed reason is retried at once when the seed claim settles.
-  sm.on('continuation_seed_settled', ({ sessionId: sid } = {}) => deliverOwedNudges(server, sid))
   sm.on('session_destroyed', ({ sessionId: sid } = {}) => dropOwedForSession(sm, sid))
   // The agent read its mail itself while driven: nothing left to nudge about.
   sm.on('session_event', (ev) => {
@@ -380,42 +318,7 @@ function oweNudge(server, to, unreadCount, { retry = false } = {}) {
 function dropOwedForSession(sm, sessionId) {
   const m = owed.get(sm)
   if (!m) return
-  for (const [to, o] of m) {
-    if (o.sessionId !== sessionId) continue
-    o.retry?.cancel()
-    m.delete(to)
-  }
-}
-
-const RETRY_WAITS = new Set(['busy', 'pending', 'rejected'])
-
-/**
- * #10116: one retry of a nudge owed with a retry. The usual checks (same agent, same
- * session), then `nudge`. A driven session hands it to the release path (owed without a
- * retry, delivered when the driver releases) and ends the retry. A send that was refused
- * (`busy`, `seed-pending`, `rejected`) or is still open (`pending`) stays owed until it is
- * delivered or the retry gives up; a session that cannot be woken at all ends it.
- * `seed-pending` is a `signal`: the seed claim settling retries it at once.
- * @returns {'done'|'signal'|'wait'}
- */
-function retryOwedNudge(server, to, o) {
-  const sm = server.sessionManager
-  const m = owed.get(sm)
-  if (m?.get(to) !== o) return 'done'
-  if (o.inFlight) return 'wait'
-  if (sm.agentCommIdSessionId(to) !== o.sessionId) { clearOwedNudge(sm, to); return 'done' }
-  if (sm.isAgentCommIdTurnDriven(to)) {
-    clearOwedNudge(sm, to) // cancels this retry
-    oweNudge(server, to, o.unreadCount)
-    return 'done'
-  }
-  const reason = nudge(server, to, o.unreadCount)
-  sm.recordMailboxEvent?.({ to, from: 'daemon', unreadCount: o.unreadCount, outcome: `deferred:${reason}` })
-  if (m.get(to) !== o) return 'done' // cleared, or replaced by a newer owed nudge
-  if (reason === 'seed-pending') return 'signal'
-  if (RETRY_WAITS.has(reason)) return 'wait'
-  clearOwedNudge(sm, to)
-  return 'done'
+  for (const [to, o] of m) if (o.sessionId === sessionId) m.delete(to)
 }
 
 function deliverOwedNudges(server, sessionId) {
@@ -424,20 +327,17 @@ function deliverOwedNudges(server, sessionId) {
   if (!m) return
   for (const [to, o] of [...m]) {
     if (o.sessionId !== sessionId) continue
-    // #10116: a nudge owed with a retry is attempted now through that retry.
-    if (o.retry) { o.retry.poke(); continue }
     // Same agent, same session: a mailbox id re-registered to another session
     // is not this agent's mail any more.
     if (sm.agentCommIdSessionId(to) !== sessionId) { m.delete(to); continue }
     if (sm.isAgentCommIdTurnDriven(to)) continue // re-driven: stay owed
     m.delete(to) // before delivery: exactly once
     try {
-      const reason = nudge(server, to, o.unreadCount)
+      const reason = injectWakeup(server, to, o.unreadCount)
       // `busy` (e.g. a TUI still settling one tick after release): nothing was typed,
       // so it stays owed. There is no idle signal to retry on; it is re-delivered by
-      // the next ping (which re-evaluates) or the next release. (#10116: `nudge` owes
-      // `seed-pending` and a rejected send itself, with the retry.)
-      if (reason === 'busy' && !m.has(to)) m.set(to, o)
+      // the next ping (which re-evaluates) or the next release.
+      if (reason === 'busy') m.set(to, o)
       sm.recordMailboxEvent?.({ to, from: 'daemon', unreadCount: o.unreadCount, outcome: `deferred:${reason}` })
     } catch (err) {
       log.warn(`deferred mailbox nudge for ${to} failed: ${err?.message || err}`)

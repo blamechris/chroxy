@@ -12,7 +12,7 @@
 //
 // All SessionManager state paths are temp (#4633 sandbox guard applies).
 
-import { describe, it, afterEach, mock } from 'node:test'
+import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -562,7 +562,6 @@ describe('POST /api/mailbox — a continued session that still owes its archived
   let mgr
   let tmpDir
   afterEach(() => {
-    mock.timers.reset()
     try { mgr?._sessions?.clear(); mgr?.destroyAll?.() } catch { /* best-effort */ }
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true })
     mgr = null
@@ -575,7 +574,6 @@ describe('POST /api/mailbox — a continued session that still owes its archived
     mgr = new SessionManager({ skipPreflight: true, maxSessions: 10, defaultCwd: '/tmp', stateFilePath: join(tmpDir, 'state.json') })
     const session = idleTuiSession()
     session.turns = []
-    session.failNext = false
     // Like ClaudeTuiSession.sendMessage: busy from the moment the send starts, its admission
     // reported after an await (so the wake comes back `pending`), a busy session refused.
     session.sendMessage = async function (prompt, _a, opts = {}) {
@@ -586,11 +584,6 @@ describe('POST /api/mailbox — a continued session that still owes its archived
       this._isBusy = true
       await new Promise((r) => setImmediate(r))
       this._isBusy = false
-      if (this.failNext) {
-        this.failNext = false
-        opts.onInputAdmission?.({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'not_runnable' })
-        return { ok: false, reason: 'not_runnable' }
-      }
       this.turns.push(String(prompt))
       opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
       return undefined
@@ -602,27 +595,14 @@ describe('POST /api/mailbox — a continued session that still owes its archived
       { type: 'message', messageType: 'response', content: 'the archived answer' },
     ])
     mgr._continuationSeeds.set('sid-1', { seed: { ...seed, name: 'Old', archivedAt: 1 }, claimed: false, claimedAt: 0, token: null })
-    const events = []
-    const realRecord = mgr.recordMailboxEvent.bind(mgr)
-    mgr.recordMailboxEvent = (ev) => { events.push(ev.outcome); return realRecord(ev) }
     const server = { _ingestSecret: SECRET, pushManager: null, sessionManager: mgr }
     const ping = () => invoke(handleMailboxPing, server, {
       headers: bearer(SECRET),
       body: JSON.stringify({ to: 'coder', from: 'alice', id: 'alice-1', unread_count: 1 }),
     })
-    return { session, ping, events, owed: () => _owedNudgesForTest(mgr).get('coder') }
+    return { session, ping, held: () => mgr._continuationSeeds.get('sid-1') }
   }
   const ticks = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
-  const otherClaimOpen = () => Object.assign(mgr._continuationSeeds.get('sid-1'), { claimed: true, claimedAt: Date.now(), token: 'other' })
-  /** The claim cannot be recorded durably (`continuation_seed_unpersisted`) until `recover()`. */
-  const diskFails = () => {
-    const real = mgr._flushPersistConfirmedDurable
-    mgr._flushPersistConfirmedDurable = () => false
-    return () => { mgr._flushPersistConfirmedDurable = real }
-  }
-  const fakeClock = () => mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
-  /** Advance the fake clock a second at a time, letting each attempt's async send finish. */
-  const advance = async (ms) => { for (let t = 0; t < ms; t += 1000) { mock.timers.tick(1000); await ticks() } }
 
   it('the nudge goes through sendMessage with the transcript, not the PTY', async () => {
     const { session, ping } = await setup()
@@ -635,160 +615,37 @@ describe('POST /api/mailbox — a continued session that still owes its archived
     assert.equal(mgr._continuationSeeds.has('sid-1'), false, 'consumed')
   })
 
-  it('a nudge refused while another input\'s claim is open is owed, and delivered at once when that claim settles', async () => {
-    const { session, ping, owed } = await setup()
-    otherClaimOpen()
+  it('a nudge while another input\'s claim is open is typed into the PTY once, as before; that claim is untouched', async () => {
+    const { session, ping, held } = await setup()
+    Object.assign(held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
     const res = await ping()
-    assert.equal(res.body.reason, 'seed-pending')
-    assert.equal(res.body.injected, false)
-    assert.deepEqual(session.writes, [])
-    assert.equal(session.turns.length, 0)
-    mgr.settleContinuationSeed('sid-1', 'other', false) // the other input wrote nothing
-    await ticks()
-    assert.equal(session.turns.length, 1, 'the owed nudge was delivered on the settle, no timer needed')
-    assert.ok(session.turns[0].includes(MARK), 'with the transcript')
-    assert.equal(mgr._continuationSeeds.has('sid-1'), false)
-    assert.equal(owed(), undefined, 'its pending send was accepted: nothing owed, its retry cancelled')
-  })
-
-  it('an owed nudge goes to the PTY once the other input consumed the seed', async () => {
-    const { session, ping, owed } = await setup()
-    otherClaimOpen()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    mgr.settleContinuationSeed('sid-1', 'other', true)
-    await ticks()
-    assert.equal(session.writes.length, 1, 'delivered')
+    assert.equal(res.body.reason, 'injected')
+    assert.equal(session.writes.length, 1, 'delivered once')
     assert.match(session.writes[0], NUDGE)
-    assert.equal(session.turns.length, 0)
-    assert.equal(owed(), undefined)
-  })
-
-  it('an owed nudge whose claim could not be recorded is delivered by the retry once the disk recovers, with no other input', async () => {
-    fakeClock()
-    const { session, ping, owed } = await setup()
-    const recover = diskFails()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    assert.ok(owed()?.retry, 'owed with the retry')
-    await advance(15_000)
-    assert.equal(session.turns.length, 0, 'the first retry is refused too')
-    recover()
-    await advance(30_000)
-    assert.equal(session.turns.length, 1, 'the next retry delivered it')
-    assert.ok(session.turns[0].includes(MARK), 'with the transcript')
-    assert.equal(owed(), undefined)
-    await advance(35 * 60_000)
-    assert.equal(session.turns.length, 1, 'delivered once: the accepted pending send cleared it')
-    assert.deepEqual(session.writes, [])
-  })
-
-  it('a retried nudge whose send is refused after it started is owed again, and delivered by the next attempt', async () => {
-    fakeClock()
-    const { session, ping, owed } = await setup()
-    otherClaimOpen()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    session.failNext = true
-    mgr.settleContinuationSeed('sid-1', 'other', false) // retried at once; that send is refused after it started
+    assert.equal(session.turns.length, 0, 'no seeded turn')
+    assert.equal(held()?.token, 'other')
+    assert.equal(_owedNudgesForTest(mgr).size, 0, 'nothing owed')
+    mgr.settleContinuationSeed('sid-1', 'other', false)
     await ticks()
-    assert.equal(session.turns.length, 0)
-    assert.ok(owed(), 'owed again')
-    // Its refusal returned the seed claim; that settle does not retry it in a loop.
-    await advance(30_000)
-    assert.equal(session.turns.length, 1, 'delivered by the next attempt (the next step of the backoff)')
-    assert.ok(session.turns[0].includes(MARK))
-    assert.equal(owed(), undefined)
+    assert.equal(session.writes.length + session.turns.length, 1, 'not sent again when that claim settles')
   })
 
-  it('a retried nudge refused because the session is busy stays owed for the next attempt', async () => {
-    fakeClock()
-    const { session, ping, owed } = await setup()
-    const recover = diskFails()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    recover()
+  it('a nudge whose claim cannot be recorded is typed into the PTY once; the transcript stays owed', async () => {
+    const { session, ping, held } = await setup()
+    mgr._flushPersistConfirmedDurable = () => false
+    const res = await ping()
+    assert.equal(res.body.reason, 'injected')
+    assert.equal(session.writes.length, 1)
+    assert.equal(session.turns.length, 0)
+    assert.equal(held()?.claimed, false, 'still owed, unclaimed')
+  })
+
+  it('a nudge while the session is busy is refused busy, as before', async () => {
+    const { session, ping, held } = await setup()
     session._isBusy = true
-    await advance(15_000)
-    assert.equal(session.turns.length, 0)
-    assert.ok(owed(), 'still owed')
-    session._isBusy = false
-    await advance(30_000)
-    assert.equal(session.turns.length, 1)
-    assert.equal(owed(), undefined)
-  })
-
-  it('a claim that is never settled expires; the retry then delivers the plain nudge', async () => {
-    fakeClock()
-    const { session, ping, owed } = await setup()
-    otherClaimOpen()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    await advance(7 * 60_000)
-    assert.equal(session.writes.length, 1, 'delivered to the PTY once the stale claim counted as consumed')
-    assert.match(session.writes[0], NUDGE)
-    assert.equal(owed(), undefined)
-  })
-
-  it('gives up after 30 minutes: dropped, and recorded for the Control Room', async () => {
-    fakeClock()
-    const { session, ping, owed, events } = await setup()
-    diskFails()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    await advance(31 * 60_000)
-    assert.equal(owed(), undefined, 'no longer owed')
-    assert.ok(events.includes('deferred:gave-up'))
-    assert.equal(session.turns.length, 0)
+    assert.equal((await ping()).body.reason, 'busy')
     assert.deepEqual(session.writes, [])
-  })
-
-  it('the retry stops when the session is destroyed', async () => {
-    fakeClock()
-    const { ping, owed } = await setup()
-    diskFails()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    const { retry } = owed()
-    mgr.emit('session_destroyed', { sessionId: 'sid-1' })
-    assert.equal(owed(), undefined)
-    assert.equal(retry.finished, true, 'its timer cancelled')
-  })
-
-  /** Make the mailbox id read as driven (or not) by a TurnDriver. */
-  const drivenWhile = () => {
-    const state = { driven: true }
-    mgr.isAgentCommIdTurnDriven = () => state.driven
-    return state
-  }
-
-  it('a ping refused orchestrated keeps the running retry: it still fires and gives up at 30 minutes', async () => {
-    fakeClock()
-    const { ping, owed, events, session } = await setup()
-    diskFails()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    const { retry } = owed()
-    const drive = drivenWhile()
-    assert.equal((await ping()).body.reason, 'orchestrated')
-    assert.equal(owed()?.retry, retry, 'the same retry')
-    drive.driven = false
-    await advance(31 * 60_000)
-    assert.ok(events.filter((e) => e === 'deferred:seed-pending').length > 1, 'its attempts kept firing')
-    assert.ok(events.includes('deferred:gave-up'), 'and it gave up at 30 minutes')
-    assert.equal(owed(), undefined)
     assert.equal(session.turns.length, 0)
-  })
-
-  it('an owed nudge whose session becomes driven goes to the release path: delivered once on release, even after 30 minutes', async () => {
-    fakeClock()
-    const { ping, owed, session } = await setup()
-    const recover = diskFails()
-    assert.equal((await ping()).body.reason, 'seed-pending')
-    const drive = drivenWhile()
-    await advance(31 * 60_000)
-    assert.ok(owed(), 'still owed after the retry\'s 30 minutes')
-    assert.equal(owed().retry, null, 'handed to the release path, its retry ended')
-    recover()
-    drive.driven = false
-    mgr.emit('turn_driven_released', { sessionId: 'sid-1' })
-    await ticks()
-    assert.equal(session.turns.length, 1, 'delivered once')
-    assert.ok(session.turns[0].includes(MARK))
-    assert.equal(owed(), undefined)
-    await advance(10 * 60_000)
-    assert.equal(session.turns.length, 1)
+    assert.equal(held()?.claimed, false)
   })
 })

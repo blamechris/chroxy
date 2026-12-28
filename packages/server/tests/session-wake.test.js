@@ -426,20 +426,29 @@ describe('wakeSession — a continued session that still owes its archived trans
     assert.equal(turns[0].prompt, 'you have mail')
   })
 
-  it('a claude-tui wake refused because the seed cannot be claimed returns seed-pending, and types nothing', () => {
+  it('a claude-tui wake whose seed cannot be claimed is typed into the PTY, as before', () => {
     const s = tuiSession()
     let sent = 0
     s.sendMessage = () => { sent++ }
     const sm = { continuationSeedOwed: () => true, claimContinuationSeed: () => ({ busy: true }) }
-    assert.equal(wakeSession(s, 'you have mail', { seedSource: { sessionManager: sm, sessionId: 's1' } }), 'seed-pending')
+    assert.equal(wakeSession(s, 'you have mail', { seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
     assert.equal(sent, 0)
-    assert.deepEqual(s.writes, [])
+    assert.deepEqual(s.writes, ['you have mail\r'])
   })
 
-  it('a session with no sendMessage holds off (busy) while the transcript is owed', () => {
+  it('a session with no sendMessage types into the PTY, as before', () => {
     const s = tuiSession()
-    assert.equal(wakeSession(s, 'you have mail', { seedSource: sourceOf(true) }), 'busy')
-    assert.deepEqual(s.writes, [])
+    assert.equal(wakeSession(s, 'you have mail', { seedSource: sourceOf(true) }), 'injected')
+    assert.deepEqual(s.writes, ['you have mail\r'])
+  })
+
+  it('a turn-input wake whose seed cannot be claimed is sent plain, as before', () => {
+    const s = new FakeTurnSession()
+    const sm = { claimContinuationSeed: () => ({ unpersisted: true }) }
+    assert.equal(wakeSession(s, 'ci done', { turnInput: true, seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
+    assert.equal(s.sent.length, 1)
+    assert.equal(s.sent[0].prompt, 'ci done')
+    assert.equal(s.sent[0].sendOptions.continuationSeed, undefined, 'no seed rides with it')
   })
 
   it('the PTY route types as before once nothing is owed, or with no seed source', () => {

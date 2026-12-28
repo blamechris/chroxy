@@ -20,7 +20,10 @@
  * While a claim is unsettled, another input is REFUSED (`continuation_seed_pending`), so
  * nothing can become the first delivered input without the transcript. A claim that
  * cannot be recorded durably refuses the input too (`continuation_seed_unpersisted`).
- * Both refusals are retry-safe and nothing is sent.
+ * Both refusals are retry-safe and nothing is sent. A daemon wake has nobody to resend it,
+ * so it asks for `plainIfUnclaimable` instead: it is sent without the transcript, as it was
+ * before #10116, and the seed stays where it was (with the other input's claim, or owed to
+ * the next input). A wake is then never held back or lost over the seed.
  *
  * A session with no seed owed (every session that was not continued, and a continued one
  * once its seed is consumed) costs one map lookup: the text and options pass through.
@@ -71,14 +74,6 @@ export function thrownBeforeDispatch(err) {
   return !!(err && typeof err === 'object' && err[NOT_DISPATCHED] === true)
 }
 
-/** Is this admission a refusal because the continuation seed could not be claimed? */
-export function isSeedRefusal(admission) {
-  return admission?.status === 'rejected' && typeof admission.reason === 'string' &&
-    (admission.reason === 'continuation_seed_pending' || admission.reason === 'continuation_seed_unpersisted' ||
-      // BaseSession `_dispatchPrompt`: the attach at a queued item's flush threw.
-      admission.reason === 'continuation_seed_unavailable')
-}
-
 /**
  * Does this session still owe the model its archived transcript (claimed or not)? A
  * claude-tui wake, which otherwise types one scrubbed line into the PTY, then goes
@@ -104,9 +99,11 @@ export function continuationSeedOwed(source) {
  * @param {any} [args.attachments]
  * @param {object} [args.sendOptions] - passed through; its `onInputAdmission` still runs,
  *   after the seed has observed the admission.
+ * @param {boolean} [args.plainIfUnclaimable] - a seed that cannot be claimed (now, or at
+ *   a queued item's flush) sends the text without it instead of refusing the input.
  * @returns {{ refused: object } | { result: any }} `refused`: nothing was sent, and the
- *   value is the retry-safe rejection (already reported to `sendOptions.onInputAdmission`
- *   when `reportRefusal` is set). Otherwise `result` is what `sendMessage` returned.
+ *   value is the retry-safe rejection (never with `plainIfUnclaimable`). Otherwise
+ *   `result` is what `sendMessage` returned.
  *   A synchronous throw from `sendMessage` propagates, with the claim returned first; a
  *   throw while building the text propagates marked `thrownBeforeDispatch`.
  */
@@ -118,7 +115,7 @@ export function sendWithContinuationSeed({
   buildText = withSeedContext(text),
   attachments = [],
   sendOptions = {},
-  reportRefusal = false,
+  plainIfUnclaimable = false,
 }) {
   const sm = sessionManager
   // The claim this input holds right now (at most one), settled exactly once.
@@ -143,11 +140,10 @@ export function sendWithContinuationSeed({
     }
   }
 
-  const first = claimText()
+  let first = claimText()
   if (first.refusal) {
-    const refused = seedRefusalAdmission(first.refusal)
-    if (reportRefusal && typeof sendOptions.onInputAdmission === 'function') sendOptions.onInputAdmission(refused)
-    return { refused }
+    if (!plainIfUnclaimable) return { refused: seedRefusalAdmission(first.refusal) }
+    first = { text: buildText(null) } // no claim held: a plain send, options untouched
   }
   const firstClaim = heldClaim
   let options = sendOptions
@@ -183,7 +179,9 @@ export function sendWithContinuationSeed({
         release: () => settle(false),
         attach: () => {
           const next = claimText()
-          if (next.refusal) return { admission: seedRefusalAdmission(next.refusal) }
+          if (next.refusal) {
+            return plainIfUnclaimable ? { prompt: plainPrompt } : { admission: seedRefusalAdmission(next.refusal) }
+          }
           const claimed = heldClaim
           // Returns only the claim this attach took, if its send ends with no outcome.
           return { prompt: next.text, release: () => { if (claimed && heldClaim === claimed) settle(false) } }

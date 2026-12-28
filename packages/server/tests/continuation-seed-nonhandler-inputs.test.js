@@ -230,7 +230,7 @@ describe('continuation seed: inputs that do not come through the input handler (
     assert.equal(writes.filter(carriesTranscript).length, 1)
   })
 
-  it('a wake while another input\'s claim is open is refused (seed-pending) and nothing is written', async () => {
+  it('a wake while another input\'s claim is open is sent as before, without the transcript; that claim and the seed are untouched', async () => {
     const t = boot()
     await t.startChild()
     Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
@@ -239,9 +239,16 @@ describe('continuation seed: inputs that do not come through the input handler (
       text: 'Background work stopped; continue.', messageId: 'chroxy-bg-3', stillWanted: () => true, release: () => { released++ },
     })
     await settle()
-    assert.equal(outcome, 'seed-pending', 'the caller is told why, so it can keep the wake')
-    assert.equal(released, 1, 'the caller saw the rejection')
-    assert.deepEqual(writes, [])
+    assert.equal(outcome, 'injected', 'delivered, as before #10116')
+    assert.equal(released, 0)
+    assert.deepEqual(writes, ['Background work stopped; continue.'], 'once, without the transcript')
+    assert.equal(t.held()?.token, 'other', 'the other input\'s claim is untouched')
+    t.mgr.settleContinuationSeed(t.sid, 'other', false) // that input wrote nothing
+    await t.turnEnds()
+    await t.send('next', 'u1')
+    assert.equal(writes.length, 2)
+    assert.ok(carriesTranscript(writes[1]), 'the next input carries the transcript')
+    assert.equal(t.held(), undefined)
   })
 })
 
@@ -251,61 +258,74 @@ const ciSnapshot = (number = 7, headRefOid = 'h1') => ({
   checks: { counts: { total: 2, passed: 2, failed: 0, pending: 0 } },
 })
 const CI_LINE = 'CI finished on PR #7: 2 of 2 checks passed. You did not need to poll for this.'
-
-/** The CI watcher from its production builder, listening for releases and seed settles. */
-function ciWatcher(mgr, sid) {
+const ticks = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
+const watchers = []
+afterEach(() => { for (const w of watchers.splice(0)) w.stop() })
+/** The CI watcher from its production builder. */
+function ciWatcher(mgr) {
   const watcher = buildSessionCiWatcher({ config: {}, sessionManager: mgr, survey: async () => null })
-  watcher._attachReleases()
-  // `_fire` runs once the sweep has recorded the head it announces.
-  watcher._stateFor(sid).lastFired = { number: 7, headRefOid: 'h1' }
+  watchers.push(watcher)
   return watcher
 }
-const ticks = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
+/** The claim cannot be recorded durably (`continuation_seed_unpersisted`) until the returned recover(). */
+function diskFails(mgr) {
+  const real = mgr._flushPersistConfirmedDurable
+  mgr._flushPersistConfirmedDurable = () => false
+  return () => { mgr._flushPersistConfirmedDurable = real }
+}
 
-describe('continuation seed: a wake refused because the seed cannot be claimed is kept and delivered later (#10116)', () => {
-  it('a CI wake while another input\'s claim is open is parked; when that claim is returned, the wake is delivered with the transcript', async () => {
+describe('continuation seed: a wake whose transcript cannot be claimed is delivered as before, without it (#10116)', () => {
+  it('a CI wake while another input\'s claim is open is delivered once, plain; the transcript goes with a later input', async () => {
     const t = boot()
     await t.startChild()
     Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    const watcher = ciWatcher(t.mgr, t.sid)
-    try {
-      watcher._fire(t.sid, ciSnapshot(), 'success')
-      await ticks()
-      assert.deepEqual(writes, [], 'nothing sent while the claim is open')
-      assert.equal(watcher._deferred.get(t.sid)?.has(7), true, 'the wake is parked')
-      t.mgr.settleContinuationSeed(t.sid, 'other', false) // the other input wrote nothing
-      await ticks()
-      assert.equal(writes.length, 1, 'the parked wake was delivered')
-      assert.ok(carriesTranscript(writes[0]) && writes[0].endsWith(`User request:\n${CI_LINE}`), 'with the transcript')
-      assert.equal(t.held(), undefined, 'consumed')
-      assert.equal(watcher._deferred.has(t.sid), false, 'delivered once')
-    } finally {
-      watcher.stop()
-    }
+    const watcher = ciWatcher(t.mgr)
+    watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    assert.deepEqual(writes, [CI_LINE], 'delivered once, as before #10116')
+    assert.equal(watcher._deferred.size, 0, 'nothing kept back')
+    t.mgr.settleContinuationSeed(t.sid, 'other', false)
+    await t.turnEnds()
+    await t.send('next', 'u1')
+    assert.equal(writes.length, 2, 'the wake was not sent again')
+    assert.ok(carriesTranscript(writes[1]))
   })
 
-  it('a parked CI wake is delivered as the plain line once the other input consumed the seed', async () => {
+  it('a CI wake whose claim cannot be recorded is delivered once, plain; the seed stays owed', async () => {
     const t = boot()
     await t.startChild()
+    const recover = diskFails(t.mgr)
+    ciWatcher(t.mgr)._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    assert.deepEqual(writes, [CI_LINE])
+    assert.equal(t.held()?.claimed, false, 'still owed, unclaimed')
+    recover()
+    await t.turnEnds()
+    await t.send('next', 'u1')
+    assert.ok(carriesTranscript(writes[1]), 'the next input carries it')
+    assert.equal(writes.filter(carriesTranscript).length, 1)
+  })
+
+  it('a queued wake whose transcript cannot be claimed at its flush is dispatched plain, not dropped', async () => {
+    const t = boot()
+    const outcome = wakeSession(t.session, 'Background work stopped; continue.', {
+      turnInput: true, clientMessageId: 'chroxy-bg-4', seedSource: { sessionManager: t.mgr, sessionId: t.sid },
+    })
+    await settle()
+    assert.equal(outcome, 'queued')
+    // Another input's claim opens before the flush.
     Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    const watcher = ciWatcher(t.mgr, t.sid)
-    try {
-      watcher._fire(t.sid, ciSnapshot(), 'success')
-      await ticks()
-      assert.deepEqual(writes, [])
-      t.mgr.settleContinuationSeed(t.sid, 'other', true)
-      await ticks()
-      assert.deepEqual(writes, [CI_LINE], 'delivered, plain')
-    } finally {
-      watcher.stop()
-    }
+    await t.startChild()
+    assert.deepEqual(writes, ['Background work stopped; continue.'], 'flushed once, plain')
+    assert.equal(t.held()?.token, 'other', 'that claim is untouched')
   })
 })
 
 /**
  * A claude-tui stand-in. The PTY route types into it. Its sendMessage is like
- * ClaudeTuiSession's: busy from the moment the send starts, the admission reported after an
- * await (so a wake comes back `pending`), and a send while busy refused retry-safe.
+ * ClaudeTuiSession's: busy from the moment the send starts (`isRunning` reports it), the
+ * admission reported after an await (so a wake comes back `pending`), and a send while busy
+ * refused retry-safe.
  */
 function fakeTui() {
   class FakeTui extends EventEmitter {
@@ -317,7 +337,6 @@ function fakeTui() {
       this.turns = []
     }
 
-    // As in ClaudeTuiSession: a turn in progress is what `isRunning` reports.
     get isRunning() { return this._isBusy }
     writeTerminalInput(text) { this.typed.push(text); return true }
     async sendMessage(prompt, _attachments, opts = {}) {
@@ -338,185 +357,46 @@ function fakeTui() {
   return new FakeTui()
 }
 
-/** A continued claude-tui session owing the archived transcript, with the CI watcher on it. */
+/** A continued claude-tui session owing the archived transcript. */
 function bootTui() {
   const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: dir, stateFilePath: join(dir, `state-${Math.random().toString(36).slice(2)}.json`) })
   managers.push(mgr)
   const session = fakeTui()
   mgr._sessions.set('tui-1', { session, name: 'TUI', cwd: dir })
   mgr._continuationSeeds.set('tui-1', { seed: seedOf(MARK), claimed: false, claimedAt: 0, token: null })
-  const watcher = ciWatcher(mgr, 'tui-1')
-  watchers.push(watcher)
-  return {
-    mgr, sid: 'tui-1', session, watcher,
-    parked: () => watcher._deferred.get('tui-1')?.get(7),
-    /** The claim cannot be recorded durably (`continuation_seed_unpersisted`) until the returned recover(). */
-    diskFails: () => {
-      const real = mgr._flushPersistConfirmedDurable
-      mgr._flushPersistConfirmedDurable = () => false
-      return () => { mgr._flushPersistConfirmedDurable = real }
-    },
-  }
+  return { mgr, sid: 'tui-1', session, held: () => mgr._continuationSeeds.get('tui-1') }
 }
-const watchers = []
-afterEach(() => {
-  for (const w of watchers.splice(0)) w.stop()
-  mock.timers.reset()
-})
-const fakeClock = () => mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
-/** Advance the fake clock a second at a time, letting each attempt's async send finish. */
-const advance = async (ms) => { for (let t = 0; t < ms; t += 1000) { mock.timers.tick(1000); await ticks() } }
 const carriesCiLine = (turn) => turn.includes(MARK) && turn.endsWith(`User request:\n${CI_LINE}`)
 
 describe('continuation seed: claude-tui wakes (#10116)', () => {
   it('a wake while the transcript is owed goes through sendMessage with the transcript, not the PTY', async () => {
     const t = bootTui()
-    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    ciWatcher(t.mgr)._fire(t.sid, ciSnapshot(), 'success')
     await ticks()
     assert.deepEqual(t.session.typed, [], 'nothing typed into the PTY')
     assert.equal(t.session.turns.length, 1)
     assert.ok(carriesCiLine(t.session.turns[0]))
     assert.equal(t.mgr._continuationSeeds.has(t.sid), false, 'consumed')
   })
-})
 
-describe('continuation seed: the bounded retry of a parked CI wake (#10116)', () => {
-  it('a wake whose claim could not be recorded is delivered by the retry once the disk recovers, with no other input; a busy session only delays it', async () => {
-    fakeClock()
+  it('a wake whose transcript cannot be claimed is typed into the PTY once, as before; the seed stays with the other claim', async () => {
     const t = bootTui()
-    const recover = t.diskFails()
-    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
+    ciWatcher(t.mgr)._fire(t.sid, ciSnapshot(), 'success')
     await ticks()
-    assert.ok(t.parked()?.retry, 'parked with the retry')
-    await advance(15_000)
-    assert.equal(t.session.turns.length, 0, 'the first retry is refused too')
-    recover()
+    assert.deepEqual(t.session.typed, [`${CI_LINE}\r`], 'typed once')
+    assert.deepEqual(t.session.turns, [], 'no seeded turn')
+    assert.equal(t.held()?.token, 'other')
+  })
+
+  it('a wake while the session is busy is refused busy, as before', async () => {
+    const t = bootTui()
     t.session._isBusy = true
-    await advance(30_000)
-    assert.equal(t.session.turns.length, 0, 'the session was busy')
-    assert.ok(t.parked(), 'still parked')
-    t.session._isBusy = false
-    await advance(60_000)
-    assert.equal(t.session.turns.length, 1, 'delivered')
-    assert.ok(carriesCiLine(t.session.turns[0]), 'with the transcript')
-    assert.equal(t.parked(), undefined, 'no longer parked')
-    await advance(35 * 60_000)
-    assert.equal(t.session.turns.length, 1, 'delivered once')
+    const watcher = ciWatcher(t.mgr)
+    watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
     assert.deepEqual(t.session.typed, [])
-  })
-
-  it('a claim that is never settled expires; the retry then delivers the plain line', async () => {
-    fakeClock()
-    const t = bootTui()
-    Object.assign(t.mgr._continuationSeeds.get(t.sid), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    t.watcher._fire(t.sid, ciSnapshot(), 'success')
-    await ticks()
-    assert.ok(t.parked())
-    await advance(7 * 60_000)
-    assert.deepEqual(t.session.typed, [`${CI_LINE}\r`], 'typed once the stale claim counted as consumed')
-    assert.equal(t.parked(), undefined)
-  })
-
-  it('an older head\'s refusal does not replace the wake parked for a newer head', async () => {
-    const t = bootTui()
-    Object.assign(t.mgr._continuationSeeds.get(t.sid), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    t.watcher._fire(t.sid, ciSnapshot(7, 'h1'), 'success')
-    await ticks()
-    const older = t.parked().event
-    t.watcher._stateFor(t.sid).lastFired = { number: 7, headRefOid: 'h2' }
-    t.watcher._fire(t.sid, ciSnapshot(7, 'h2'), 'success')
-    await ticks()
-    assert.equal(t.parked().event.headRefOid, 'h2')
-    // A late refusal of the h1 wake (one that queued, refused at its flush) arrives now.
-    t.watcher._parkSeedWake(t.sid, older)
-    assert.equal(t.parked().event.headRefOid, 'h2', 'the newer head stays parked')
-    t.mgr.settleContinuationSeed(t.sid, 'other', false)
-    await ticks()
-    assert.equal(t.session.turns.length, 1, 'one wake delivered')
-    assert.ok(t.session.turns[0].includes(MARK))
-  })
-
-  it('gives up after 30 minutes and drops the wake', async () => {
-    fakeClock()
-    const t = bootTui()
-    t.diskFails()
-    t.watcher._fire(t.sid, ciSnapshot(), 'success')
-    await ticks()
-    const { retry } = t.parked()
-    await advance(31 * 60_000)
-    assert.equal(t.parked(), undefined)
-    assert.equal(retry.finished, true)
-    assert.equal(t.session.turns.length, 0)
-  })
-
-  it('stopping the watcher cancels the retry', async () => {
-    fakeClock()
-    const t = bootTui()
-    t.diskFails()
-    t.watcher._fire(t.sid, ciSnapshot(), 'success')
-    await ticks()
-    const { retry } = t.parked()
-    t.watcher.stop()
-    assert.equal(retry.finished, true)
-    assert.equal(t.watcher._deferred.size, 0)
-  })
-
-  const pendingSnapshot = (headRefOid) => ({
-    pr: { number: 7, headRefOid, title: 'T', url: null },
-    repo: null,
-    checks: { counts: { total: 2, passed: 0, failed: 0, pending: 2 } },
-  })
-
-  it('a late seed refusal for a head whose successor is already running parks nothing', async () => {
-    const t = bootTui()
-    Object.assign(t.mgr._continuationSeeds.get(t.sid), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    t.watcher._fire(t.sid, ciSnapshot(7, 'h1'), 'success')
-    await ticks()
-    const h1 = t.parked().event
-    assert.equal(t.watcher._reconcile(t.sid, pendingSnapshot('h2')), 'armed', 'premise: h2 is running')
-    // A late refusal of the h1 wake (one that queued, refused at its flush) arrives now.
-    t.watcher._parkSeedWake(t.sid, h1)
-    assert.equal(t.parked(), undefined, 'the stale h1 wake is not parked again')
-    t.mgr.settleContinuationSeed(t.sid, 'other', false)
-    await ticks()
-    assert.deepEqual(t.session.turns, [], 'nothing delivered for h1')
-  })
-
-  it('a retry tick for a head whose successor is already running drops it, undelivered', async () => {
-    fakeClock()
-    const t = bootTui()
-    const recover = t.diskFails()
-    t.watcher._fire(t.sid, ciSnapshot(7, 'h1'), 'success')
-    await ticks()
-    assert.ok(t.parked()?.retry)
-    // A dashboard survey sees h2 running (it arms h2 and leaves the parked wake alone).
-    assert.equal(t.watcher._reconcile(t.sid, pendingSnapshot('h2'), { fire: false }), 'armed')
-    recover()
-    await advance(15_000)
-    assert.deepEqual(t.session.turns, [], 'nothing delivered for h1')
-    assert.equal(t.parked(), undefined, 'dropped')
-  })
-
-  it('a parked wake whose session becomes driven goes to the release path: delivered once on release, even after 30 minutes', async () => {
-    fakeClock()
-    const t = bootTui()
-    const recover = t.diskFails()
-    t.watcher._fire(t.sid, ciSnapshot(), 'success')
-    await ticks()
-    assert.ok(t.parked()?.retry)
-    let driven = true
-    const realRefusal = t.mgr.daemonTurnRefusal.bind(t.mgr)
-    t.mgr.daemonTurnRefusal = (...a) => (driven ? 'orchestrated' : realRefusal(...a))
-    await advance(31 * 60_000)
-    assert.ok(t.parked(), 'still owed after the retry\'s 30 minutes')
-    assert.equal(t.parked().retry, undefined, 'handed to the release path, its retry ended')
-    recover()
-    driven = false
-    t.mgr.emit('turn_driven_released', { sessionId: t.sid })
-    await ticks()
-    assert.equal(t.session.turns.length, 1, 'delivered once')
-    assert.ok(carriesCiLine(t.session.turns[0]))
-    await advance(10 * 60_000)
-    assert.equal(t.session.turns.length, 1)
+    assert.deepEqual(t.session.turns, [])
+    assert.equal(t.held()?.claimed, false, 'the transcript is still owed')
   })
 })
