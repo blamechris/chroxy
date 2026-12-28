@@ -304,7 +304,12 @@ describe('jsonl-subprocess: an abandoned child is killed with escalation (#10119
     try {
       session._abandonLaunchedChild(proc, new Error('wiring failed'), null)
       const signal = await Promise.race([exited, new Promise((r) => setTimeout(() => r('still running'), 4000))])
-      assert.equal(signal, 'SIGKILL', 'escalated past the ignored SIGTERM')
+      if (process.platform === 'win32') {
+        // taskkill /T /F ends the tree on the first pass; Node reports no signal name.
+        assert.notEqual(signal, 'still running', 'the child is dead after the first pass')
+      } else {
+        assert.equal(signal, 'SIGKILL', 'escalated past the ignored SIGTERM')
+      }
     } finally {
       try { proc.kill('SIGKILL') } catch { /* gone */ }
     }
@@ -332,7 +337,9 @@ describe('jsonl-subprocess: an abandoned child is killed with escalation (#10119
       assert.equal(alive(gpid), true, 'premise: the worker is running')
       session._abandonLaunchedChild(proc, new Error('wiring failed'), null)
       await parentExited
-      assert.equal(alive(gpid), true, 'premise: the worker ignored SIGTERM and outlived its parent')
+      // POSIX only: on Windows taskkill /T /F ends the whole tree on the first pass, so the
+      // worker never outlives its parent; the assertion below is then the whole check.
+      if (process.platform !== 'win32') assert.equal(alive(gpid), true, 'premise: the worker ignored SIGTERM and outlived its parent')
       await waitFor(() => !alive(gpid), 'the forced pass to kill the worker')
     } finally {
       try { process.kill(gpid, 'SIGKILL') } catch { /* gone */ }

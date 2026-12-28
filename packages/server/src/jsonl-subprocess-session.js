@@ -660,6 +660,14 @@ export class JsonlSubprocessSession extends BaseSession {
       try { recorded = recordProcessTree(proc) } catch { /* best-effort */ }
       try { killRecordedTree(proc, recorded) } catch { /* best-effort */ }
       const grace = setTimeout(() => {
+        // A parent that ignored SIGTERM may have spawned since: walk it again and add what
+        // is new (a parent that has exited cannot be walked; its recorded set stands).
+        try {
+          if (proc.exitCode == null && !proc.signalCode) {
+            const known = new Set(recorded.map((r) => r.pid))
+            for (const r of recordProcessTree(proc)) if (!known.has(r.pid)) recorded.push(r)
+          }
+        } catch { /* best-effort */ }
         try { killRecordedTree(proc, recorded, { force: true, handleOnly: true }) } catch { /* best-effort */ }
       }, ABANDONED_CHILD_KILL_GRACE_MS)
       if (typeof grace.unref === 'function') grace.unref()

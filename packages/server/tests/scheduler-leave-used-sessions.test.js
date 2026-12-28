@@ -440,8 +440,7 @@ describe('a scheduled task leaves a session a person is using alone (#9242)', ()
         assert.equal(eng._dueTasks(clock + 6000).length, 0, 'not re-fired in a hot loop')
         assert.equal(eng._dueTasks(clock + 61000).length, 1, 'due again after busyRetryMs')
         QueueProv.refuseWith = null // the claim has been settled by then
-        const again = await eng._fire(store.get(task.id), clock + 61000)
-        void again
+        await eng._fire(store.get(task.id), clock + 61000)
         assert.deepEqual(QueueProv.dispatched, ['scheduled'], 'and it dispatched')
         assert.ok(store.get(task.id).lastRun, 'and it ran')
       } finally {
