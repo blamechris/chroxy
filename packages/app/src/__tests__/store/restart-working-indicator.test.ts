@@ -247,3 +247,87 @@ describe('the working indicator across a revival start (#10113)', () => {
     expect(hasThinking()).toBe(false);
   });
 });
+
+// #10121 — a send made while Stop is still settling: the page still reads the session as busy.
+describe('a send made while Stop settles (#10121)', () => {
+  function sendWhileBusy(id = 'mine') {
+    const socket = { readyState: 1, send: jest.fn() };
+    useConnectionStore.setState({
+      socket,
+      activeSessionId: 's1',
+      sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-cli' }],
+      sessionStates: { s1: { ...createEmptySessionState(), isIdle: false, streamingMessageId: 'r0', claudeReady: true } as unknown as SessionState },
+    } as never);
+    useConnectionLifecycleStore.setState({ connectionPhase: 'connected' } as never);
+    useConnectionStore.getState().addUserMessage('next', undefined, { clientMessageId: id, queued: true });
+    expect(useConnectionStore.getState().sendInput('next', undefined, { clientMessageId: id })).toBe('sent');
+    expect(state().queuedMessages?.map((m) => m.clientMessageId)).toEqual([id]);
+    send({ type: 'message_queued', clientMessageId: id, text: 'next', queueLength: 1 });
+  }
+  const stoppedTurnEnds = () => {
+    send({ type: 'result', turnOutcome: 'stopped', interrupted: true });
+    send({ type: 'agent_idle' });
+    send({ type: 'session_stopped', code: 0 });
+  };
+
+  it('stays up from the flush through the CLI start gap until stream_start', () => {
+    sendWhileBusy();
+    expect(hasThinking()).toBe(false);
+    stoppedTurnEnds();
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' });
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+    jest.advanceTimersByTime(20_000);
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+    send({ type: 'stream_start', messageId: 'r1' });
+    expect(state().streamingMessageId).toBe('r1');
+    expect(state().pendingClientMessageId).toBeNull();
+  });
+
+  it('a follow-up behind a turn that completes normally gets no indicator', () => {
+    sendWhileBusy();
+    send({ type: 'result' });
+    send({ type: 'agent_idle' });
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('a Stop followed by no send shows nothing', () => {
+    useConnectionStore.setState({
+      activeSessionId: 's1',
+      sessionStates: { s1: { ...createEmptySessionState(), isIdle: false, streamingMessageId: 'r0' } as unknown as SessionState },
+    } as never);
+    stoppedTurnEnds();
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('an interrupted dequeue after the stop leaves no indicator', () => {
+    sendWhileBusy();
+    stoppedTurnEnds();
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'interrupted' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('another client\'s item queued behind the stopped turn shows no indicator', () => {
+    useConnectionStore.setState({
+      activeSessionId: 's1',
+      sessionStates: {
+        s1: {
+          ...createEmptySessionState(),
+          isIdle: false,
+          streamingMessageId: 'r0',
+          messages: [{ id: 'theirs', type: 'user_input', content: 'x', timestamp: 1 }],
+          queuedMessages: [{ clientMessageId: 'theirs', text: 'x', queuedAt: 1, status: 'confirmed' }],
+        } as unknown as SessionState,
+      },
+    } as never);
+    stoppedTurnEnds();
+    send({ type: 'message_dequeued', clientMessageId: 'theirs', queueLength: 0, reason: 'flush' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+});

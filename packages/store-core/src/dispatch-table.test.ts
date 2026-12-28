@@ -3616,6 +3616,106 @@ describe('shared dispatch table', () => {
         expect(env.sessions.s1.streamingMessageId).toBeNull()
       })
     })
+
+    describe('a send made while Stop settles keeps the working indicator (#10121)', () => {
+      const ack = {
+        clientMessageId: 'mine',
+        sessionId: 's1',
+        status: 'queued' as const,
+        delivery: 'queued' as const,
+        retrySafe: false,
+        wasQueued: true as const,
+        pendingContextItemIds: [],
+        updatedAt: 1,
+      }
+      // The session still reads busy: a send is an ordinary queued follow-up (no faked turn).
+      const busyWithFollowUp = () =>
+        makeAdapter({
+          sessions: {
+            s1: {
+              sessionId: 's1',
+              isIdle: false,
+              streamingMessageId: null,
+              pendingClientMessageId: null,
+              messages: [
+                { id: 'mine', type: 'user_input', content: 'next', timestamp: 0 },
+                { id: 'theirs', type: 'user_input', content: 'other', timestamp: 0 },
+              ],
+              queuedMessages: [{ clientMessageId: 'mine', text: 'next', queuedAt: 0, status: 'pending' }],
+              inputDeliveries: { mine: { ...ack, status: 'uncertain', delivery: 'unknown', wasQueued: undefined } },
+            },
+          },
+        })
+      const queueMine = (env: ReturnType<typeof makeAdapter>) =>
+        dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'mine', text: 'next', queueLength: 1 })
+      const stopFrames = (env: ReturnType<typeof makeAdapter>) => {
+        dispatch(env, { type: 'result', sessionId: 's1', turnOutcome: 'stopped', interrupted: true })
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
+      }
+      const flushMine = (env: ReturnType<typeof makeAdapter>) =>
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
+
+      it('Stop, send while busy, the stopped turn\'s frames, flush: the indicator is up', () => {
+        const env = busyWithFollowUp()
+        queueMine(env)
+        expect(env.sessions.s1.queuedMessages?.[0]?.awaitingTurnStart).toBeUndefined()
+        stopFrames(env)
+        expect(env.sessions.s1.queuedMessages).toMatchObject([{ clientMessageId: 'mine', awaitingTurnStart: true }])
+        flushMine(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        expect(env.sessions.s1.pendingClientMessageId).toBe('mine')
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(true)
+      })
+
+      it('the same follow-up behind a turn that completes normally gets no indicator', () => {
+        const env = busyWithFollowUp()
+        queueMine(env)
+        dispatch(env, { type: 'result', sessionId: 's1' })
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        expect(env.sessions.s1.queuedMessages?.[0]?.awaitingTurnStart).toBeUndefined()
+        flushMine(env)
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(false)
+      })
+
+      it('another client\'s item is not marked and shows nothing at its flush', () => {
+        const env = busyWithFollowUp()
+        env.sessions.s1.queuedMessages = [{ clientMessageId: 'theirs', text: 'other', queuedAt: 0, status: 'confirmed' }]
+        stopFrames(env)
+        expect(env.sessions.s1.queuedMessages?.[0]?.awaitingTurnStart).toBeUndefined()
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'theirs', queueLength: 0, reason: 'flush' })
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+      })
+
+      it('a Stop with nothing queued marks nothing and leaves the queue untouched', () => {
+        const env = busyWithFollowUp()
+        env.sessions.s1.queuedMessages = []
+        const before = env.sessions.s1.queuedMessages
+        stopFrames(env)
+        expect(env.sessions.s1.queuedMessages).toBe(before)
+      })
+
+      it('an interrupted or cancelled dequeue after the mark does not re-arm', () => {
+        for (const reason of ['interrupted', 'cancelled']) {
+          const env = busyWithFollowUp()
+          queueMine(env)
+          stopFrames(env)
+          dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'mine', queueLength: 0, reason })
+          expect(env.sessions.s1.streamingMessageId).toBeNull()
+          expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(false)
+        }
+      })
+
+      it('a refused or cancelled delivery is not marked', () => {
+        for (const status of ['rejected', 'cancelled']) {
+          const env = busyWithFollowUp()
+          env.sessions.s1.inputDeliveries = { mine: { ...ack, status: status as 'rejected' } }
+          stopFrames(env)
+          expect(env.sessions.s1.queuedMessages?.[0]?.awaitingTurnStart).toBeUndefined()
+        }
+      })
+    })
   })
 
   describe('plan_started', () => {
