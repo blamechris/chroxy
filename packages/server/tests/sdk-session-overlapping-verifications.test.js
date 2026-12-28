@@ -245,19 +245,40 @@ describe('overlapping claude-sdk folder verifications (#10071)', () => {
     assert.equal(h.stopped.length, 0, 'nor at its end')
   })
 
-  it('a claim refused while an older claim can still start hands the session to that claim', async () => {
+  it("a hard-timed-out turn's result, arriving after a refused claim while another still verifies, still lands", async () => {
     const { session, h } = setup()
-    h.send('B1')
-    await until(() => verifications.length === 1)
-    const b1Seq = session._claimSeq
-    session._isBusy = false // an older turn's teardown
+    session.on('error', () => {}) // the hard timeout's error
+    const refuseOnce = () => {
+      const admit = session._admitPreparedSend.bind(session)
+      let refused = false
+      session._admitPreparedSend = (o) => { if (refused) return admit(o); refused = true; return false }
+    }
     decideNow = true
-    session._admitPreparedSend = () => false
+    h.send('A')
+    await until(() => h.prompts.length === 1)
+    session._handleHardTimeout(session._currentMessageId, false) // A's query stays alive
+    assert.equal(session._isBusy, false, 'premise: the hard timeout cleared busy')
+    decideNow = null
+    const b1 = h.send('B1')
+    await until(() => verifications.length === 1)
+    session._isBusy = false // a teardown lets busy go while B1 verifies
+    decideNow = true
+    refuseOnce()
     await settled(h.send('B2')) // decided at once, refused
     decideNow = null
     assert.equal(h.admissions.B2.at(-1)?.reason, 'not_admitted', 'premise: B2 was refused')
-    assert.equal(session._claimOwner, b1Seq, 'B1 holds the session again, not the turn before it')
-    assert.equal(session._isBusy, true, 'and keeps it busy')
+    const seen = []
+    session.on('result', () => seen.push('result'))
+    session.on('late_turn_cost', () => seen.push('late_turn_cost'))
+    h.end(0) // A's provider result arrives while B1 still verifies
+    await until(() => seen.length > 0)
+    await until(() => session._liveTurnIds.size === 0)
+    assert.deepEqual(seen, ['result'], "A's result is its terminal result: no turn was admitted after it")
+    refuseOnce()
+    verifications[0](true)
+    await settled(b1)
+    assert.equal(h.admissions.B1.at(-1)?.reason, 'not_admitted', 'B1 is refused too')
+    assert.deepEqual(seen, ['result'])
   })
 
   it('B verifying, C admitted without a scan, B resolves later: B is not admitted, and C ends as the live turn', async () => {

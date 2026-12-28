@@ -534,16 +534,10 @@ export class SdkSession extends BaseSession {
    * a Stop stops, and it does not hold busy or the queue for anyone.
    */
   _hasStartingClaim() {
-    return this._newestStartingClaim() !== null
-  }
-
-  /** #10071: the claim sequence of the newest send that can still start, or null. */
-  _newestStartingClaim() {
-    let newest = null
     for (const decision of this._pendingDecisions) {
-      if (decision.turnSeqAtClaim === this._turnSeq && (newest === null || decision.claimSeq > newest)) newest = decision.claimSeq
+      if (decision.turnSeqAtClaim === this._turnSeq) return true
     }
-    return newest
+    return false
   }
 
   /**
@@ -1344,16 +1338,8 @@ export class SdkSession extends BaseSession {
     // clearing its Stop flag), and, when no loop is left at all, clears a Stop flag
     // nothing would otherwise clear before it leaked into the next turn's error path.
     // Only while this claim still holds it: a later claim keeps its ownership.
-    // #10071: and while another send can still start, to that send instead: the older
-    // loop still reads as superseded, and that send's own admission or end does the
-    // cleanup (it is the last claim standing).
     const releaseClaim = () => {
       if (this._claimOwner !== claimSeq) return
-      const starting = this._newestStartingClaim()
-      if (starting !== null) {
-        this._claimOwner = starting
-        return
-      }
       this._claimOwner = this._turnSeq
       if (this._liveTurnIds.size === 0) this._clearIntentionalStop()
     }
@@ -1368,7 +1354,7 @@ export class SdkSession extends BaseSession {
       // verification is seen (`interrupt()` marks it). Per send, not one session-wide
       // token: a second send verifying at the same time can neither overwrite it nor
       // clear it, so neither one is misread as stopped when the other resolves first.
-      const decision = { stopped: false, turnSeqAtClaim, claimSeq }
+      const decision = { stopped: false, turnSeqAtClaim }
       this._pendingDecisions.add(decision)
       try {
         projectAllowed = await projectSettingsAllowedAsync(this.cwd)
