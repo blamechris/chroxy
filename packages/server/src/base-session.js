@@ -1538,7 +1538,7 @@ export class BaseSession extends EventEmitter {
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
       text: typeof prompt === 'string' ? prompt : '',
-      queueLength: this._outgoingQueue.length,
+      queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
     })
     ;(this._log || log).info(`Queued follow-up message (${this._outgoingQueue.length} pending)`)
     return true
@@ -1587,6 +1587,8 @@ export class BaseSession extends EventEmitter {
    */
   getOutgoingQueueSnapshot() {
     const fits = (id) => typeof id === 'string' && id.length >= 1 && id.length <= SNAPSHOT_ID_MAX
+    // #10108: `queueLength` counts the queue only, not an item shifted and in flight: the snapshot
+    // is reconciled by id (`queuedClientMessageIds`, which still lists that item), never by count.
     return {
       queuedClientMessageIds: this._queuedClientMessageIds.filter(fits),
       queueLength: this._outgoingQueue.length,
@@ -1666,8 +1668,11 @@ export class BaseSession extends EventEmitter {
       // arrived after the Stop waited behind this item; it is drained now, as the refusal
       // branch does, so it is not stranded on an idle session.
       const stoppedSinceShift = () => stopGen !== this._queueStopGen
+      // #10108: `remaining` counts every other item still waiting, queued or shifted, but not
+      // this one (still counted in `_dequeuesInFlight` until `release()`). Nothing prevents two
+      // dequeues overlapping, so this is `- 1`, which equals the queue length when they do not.
       const cancelByStop = () => {
-        const remaining = this._outgoingQueue.length
+        const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1
         this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'interrupted' })
         ;(this._log || log).info(`Cancelled dequeued follow-up before its send: Stop (${remaining} remaining)`)
         release()
@@ -1708,7 +1713,7 @@ export class BaseSession extends EventEmitter {
           return
         }
         if (refused) {
-          const remaining = this._outgoingQueue.length
+          const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
           this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
           if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
           ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
@@ -1716,7 +1721,7 @@ export class BaseSession extends EventEmitter {
           this._continueDrainAfterRefusal()
           return
         }
-        const remaining = this._outgoingQueue.length
+        const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
         this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'flush' })
         ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
         // The send begins now: this item's own dispatch bypasses the window check, input
@@ -1752,7 +1757,7 @@ export class BaseSession extends EventEmitter {
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
       text: typeof prompt === 'string' ? prompt : '',
-      queueLength: this._outgoingQueue.length,
+      queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
     })
   }
 
@@ -1929,7 +1934,8 @@ export class BaseSession extends EventEmitter {
     )
     if (idx === -1) return false
     this._outgoingQueue.splice(idx, 1)
-    const remaining = this._outgoingQueue.length
+    // #10108: an item shifted for dispatch is still waiting to client eyes; count it.
+    const remaining = this._outgoingQueue.length + this._dequeuesInFlight
     this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'cancelled' })
     ;(this._log || log).info(`Cancelled queued follow-up message ${clientMessageId} (${remaining} remaining)`)
     return true
@@ -3092,7 +3098,9 @@ export class BaseSession extends EventEmitter {
     if (event === 'result') {
       let payload = args[0]
       if (payload && typeof payload === 'object' && payload.queueLength === undefined) {
-        payload = { ...payload, queueLength: this._outgoingQueue ? this._outgoingQueue.length : 0 }
+        // #10108: count dequeues in flight (shifted, not yet announced) so a client does not
+        // trim an item before its own message_dequeued arrives; over-counting never trims.
+        payload = { ...payload, queueLength: this._outgoingQueue ? this._outgoingQueue.length + this._dequeuesInFlight : 0 }
       }
       payload = normalizeResultDuration(payload)
       // #7326: the wire carries a closed vocabulary. Anything else a provider

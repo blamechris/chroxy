@@ -269,7 +269,7 @@ describe('CliSession: input during an in-flight dequeue waits behind it (#10098)
     // The same sequence is replayed through the production store-core handlers in
     // packages/store-core/src/handlers/outgoing-queue-window-order.test.ts.
     assert.deepEqual(wire, [
-      { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 1 },
+      { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 2 },
       { type: 'message_dequeued', clientMessageId: 'b', queueLength: 1, reason: 'flush' },
     ])
     assert.deepEqual(s.getOutgoingQueueSnapshot().queuedClientMessageIds, ['c'])
@@ -303,7 +303,7 @@ describe('CliSession: input during an in-flight dequeue waits behind it (#10098)
       await settle()
       // Replayed through the production store-core handlers in outgoing-queue-window-order.test.ts.
       assert.deepEqual(wire.slice(0, 2), [
-        ['queued', 'c', 1],
+        ['queued', 'c', 2],
         verdict ? ['dequeued', 'b', 'flush', 1] : ['dequeued', 'b', 'cancelled', 1],
       ])
     })
