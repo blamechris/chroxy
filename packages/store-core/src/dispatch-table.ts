@@ -1754,7 +1754,9 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
   return (msg, adapter) => {
     const builder = handle(msg, adapter.getActiveSessionId())
     if (builder && builder.sessionId && adapter.hasSession(builder.sessionId)) {
+      const watch: { flushed?: string } = {}
       adapter.updateSession(builder.sessionId, (ss) => {
+        watch.flushed = undefined
         const next = builder.applyTo(ss.queuedMessages ?? []).queuedMessages
         // Compare against the ORIGINAL field (mirrors dispatchBackgroundWorkChanged):
         // when the builder returned the same array AND the field already held it,
@@ -1789,6 +1791,15 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
           ;(patch as { messages?: ChatMessage[] }).messages = discard.messages
           ;(patch as { interruptedQueued?: QueuedSessionMessage[] }).interruptedQueued =
             discard.interruptedQueued
+        }
+        if (builder.settleDeliveries && ss.inputDeliveries) {
+          const settled = builder.settleDeliveries(ss.inputDeliveries)
+          if (settled !== ss.inputDeliveries) {
+            ;(patch as { inputDeliveries?: InputDeliveryMap }).inputDeliveries = settled
+          }
+        }
+        if (builder.flushedClientMessageId && ss.inputDeliveries?.[builder.flushedClientMessageId]?.delivery === 'queued') {
+          watch.flushed = builder.flushedClientMessageId
         }
         if (builder.cancelDeliveryFor) {
           const cancelled = cancelInputDelivery(ss.inputDeliveries, builder.cancelDeliveryFor)
@@ -1827,8 +1838,47 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
         }
         return patch
       })
+      if (watch.flushed) watchFlushedDelivery(adapter, builder.sessionId, watch.flushed)
     }
   }
+}
+
+/**
+ * #10088 — how long a client waits, after it sees its queued send leave the queue
+ * (`message_dequeued{flush}`), for the final acknowledgement before it lets go of the
+ * recovery snapshot. A flushed send is verifying its folder and then dispatches or is
+ * turned away; that takes seconds, so 60 s is well past any normal outcome, and short next
+ * to the daemon's 2-minute continuation-claim TTL. If no acknowledgement arrives in it (a
+ * reconnect sent it to a dead socket, an older daemon, a silent drop) the record is
+ * settled as cancelled: the draft is released, never offered back.
+ */
+export const QUEUED_FLUSH_GRACE_MS = 60_000
+
+const flushGraceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/** Cancel every pending grace timer (client teardown, tests). */
+export function clearQueuedFlushGraceTimers(): void {
+  for (const timer of flushGraceTimers.values()) clearTimeout(timer)
+  flushGraceTimers.clear()
+}
+
+function watchFlushedDelivery<S extends DispatchSessionBase>(
+  adapter: ClientStoreAdapter<S>,
+  sessionId: string,
+  clientMessageId: string,
+): void {
+  const key = `${sessionId}\u0000${clientMessageId}`
+  const existing = flushGraceTimers.get(key)
+  if (existing) clearTimeout(existing)
+  flushGraceTimers.set(key, setTimeout(() => {
+    flushGraceTimers.delete(key)
+    if (!adapter.hasSession(sessionId)) return
+    adapter.updateSession(sessionId, (ss) => {
+      // Only a record still waiting on its outcome: any final acknowledgement replaced it.
+      if (ss.inputDeliveries?.[clientMessageId]?.delivery !== 'queued') return {} as Partial<S>
+      return { inputDeliveries: cancelInputDelivery(ss.inputDeliveries, clientMessageId) } as Partial<S>
+    })
+  }, QUEUED_FLUSH_GRACE_MS))
 }
 
 /**

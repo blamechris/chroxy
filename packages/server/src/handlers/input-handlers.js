@@ -1098,23 +1098,29 @@ async function handleInput(ws, client, msg, ctx) {
       (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
       (admission.status === 'uncertain' && admission.delivery === 'unknown')
     ) settleSeed(true)
-    else if (admission.status === 'queued' && admission.delivery === 'queued') watchQueuedSeed()
+    else if (admission.status === 'queued' && admission.delivery === 'queued') {
+      watchQueuedSeed()
+      sm.refreshContinuationSeedClaim?.(targetSessionId, seedClaim.token)
+    }
   }
   // #10088: `queued` is not an admission. The claim stays open until the send's final
   // outcome: it ran (consumed) or was turned away (returned to pending), so a resend of the
   // text a rejection gave back still carries the archived transcript. A queued send that
   // leaves the queue WITHOUT running (cancelled, edited, cleared by a Stop, refused at flush)
   // never reports an admission, so its own `message_dequeued` returns the seed. While the claim
-  // is open a second input is refused (as for any open claim), and a claim never settled is
-  // counted as consumed after its TTL (never attached twice).
+  // is open a second input is refused (as for any open claim). Queueing and the flush refresh the
+  // claim's TTL, which counts from the last progress; a claim never settled (a silent queue
+  // clear) is counted as consumed after it (never attached twice).
   let seedQueued = false
   let stopWatchingQueuedSeed = null
   const watchQueuedSeed = () => {
     if (seedQueued || seedSettled || typeof entry.session.on !== 'function') return
     seedQueued = true
     const onDequeued = (data) => {
-      if (data?.clientMessageId !== messageId || data.reason === 'flush') return
-      settleSeed(false)
+      if (data?.clientMessageId !== messageId) return
+      // Flushed: the send is verifying and its outcome follows. Progress, not an outcome.
+      if (data.reason === 'flush') sm.refreshContinuationSeedClaim?.(targetSessionId, seedClaim.token)
+      else settleSeed(false)
     }
     entry.session.on('message_dequeued', onDequeued)
     stopWatchingQueuedSeed = () => entry.session.removeListener?.('message_dequeued', onDequeued)
@@ -1171,7 +1177,10 @@ async function handleInput(ws, client, msg, ctx) {
     if (!accepted && !rejected && !uncertain) return
     const afterQueued = awaitingQueuedOutcome
     if (awaitingQueuedOutcome) {
-      if (uncertain || (accepted && status === 'queued')) return
+      if (accepted && status === 'queued') return
+      // A post-queue `uncertain` is the final outcome for a client that follows it; one
+      // that does not has `queued` as its last word.
+      if (uncertain && !queuedOutcomeAcks) return
       awaitingQueuedOutcome = false
     } else if (status === 'queued') {
       awaitingQueuedOutcome = true

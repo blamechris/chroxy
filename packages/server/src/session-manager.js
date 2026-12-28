@@ -6248,6 +6248,19 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #10088: a claim whose send is queued is progressing (queued, then flushed): count the
+   * TTL from the last progress, not from submission. A claim nothing refreshes (a silent
+   * queue clear) still expires, so it is never held forever.
+   * @param {string} sessionId
+   * @param {string} token - the claim's token; a stale or foreign one is ignored
+   */
+  refreshContinuationSeedClaim(sessionId, token) {
+    const held = this._continuationSeeds.get(sessionId)
+    if (!held || !held.claimed || held.token !== token) return
+    held.claimedAt = Date.now()
+  }
+
+  /**
    * #9912: is another input's claim on this session's continuation seed still
    * unsettled? Read-only: it neither claims nor consumes the seed. An input that
    * sends nothing to the provider (a typed `/model`) asks this instead of

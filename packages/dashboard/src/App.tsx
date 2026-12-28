@@ -32,6 +32,7 @@ import {
   deriveComposerReadiness,
   providerInputReadinessFallback,
   recoverRejectedComposer,
+  awaitsQueuedOutcome,
   ComposerRecoveryQueue,
   nextMessageId,
   isSessionStarting,
@@ -2269,8 +2270,9 @@ export function App() {
       for (const [clientMessageId, submission] of pendingComposerSubmissionsRef.current) {
         const delivery = state.sessionStates[submission.sessionId]?.inputDeliveries[clientMessageId]
         // #10088: a queued send is not settled. It keeps its snapshot until the server's
-        // final outcome for it: a rejection offers the text back, a dispatch lets go.
-        if (!delivery || delivery.status === 'uncertain' || delivery.status === 'queued') continue
+        // final outcome for it (a rejection offers the text back, a dispatch lets go), but only
+        // against a server that sends one; otherwise it lets go at `queued`, as before.
+        if (!delivery || delivery.status === 'uncertain' || awaitsQueuedOutcome(delivery, state.serverCapabilities)) continue
         pendingComposerSubmissionsRef.current.delete(clientMessageId)
         const result = recoverRejectedComposer(delivery, submission, {
           originalSessionActive: state.activeSessionId === submission.sessionId,

@@ -115,4 +115,26 @@ describe('queued input final outcome (#10088)', () => {
     const entry = mgr._history.getHistory('s1').find((e) => e.messageId === 'b1')
     assert.equal(entry.notSentReason, undefined)
   })
+
+  it('a post-queue uncertain is the final ack for a capable client, and ignored for one without the capability', async () => {
+    const UNCERTAIN = { status: 'uncertain', delivery: 'unknown', reason: 'provider_admission_uncertain' }
+    await send('B', 'b1')
+    optsById.get('b1').onInputAdmission(UNCERTAIN)
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    const all = acks('b1')
+    assert.deepEqual(all.map((a) => a.status), ['queued', 'uncertain'])
+    assert.equal(all[1].retrySafe, false)
+    assert.equal(mgr._history.getHistory('s1').find((e) => e.messageId === 'b1').notSentReason, undefined)
+    client.clientCapabilities = new Set(['input_context_v1'])
+    await send('C', 'c1')
+    optsById.get('c1').onInputAdmission(UNCERTAIN)
+    assert.deepEqual(acks('c1').map((a) => a.status), ['queued'])
+  })
+
+  it('marking a queued send not sent is persisted', async () => {
+    const persisted = mock.method(mgr, '_schedulePersist')
+    await send('B', 'b1')
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    assert.ok(persisted.mock.callCount() >= 1)
+  })
 })

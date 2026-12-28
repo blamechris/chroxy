@@ -1,5 +1,19 @@
 import { isRetrySafeNotDispatched, type InputDeliveryRecord } from './input-delivery'
 
+/**
+ * #10088 — a send acknowledged `queued` (or `duplicate` of a queued one: the delivery says
+ * which) has not run or been turned away yet, so its recovery snapshot is kept for the final
+ * acknowledgement, but ONLY against a server that advertises `queuedOutcomeV1`: an older
+ * daemon sends none, and the snapshot would never be released. Anything else releases the
+ * snapshot at `queued`, as before.
+ */
+export function awaitsQueuedOutcome(
+  delivery: InputDeliveryRecord | undefined,
+  serverCapabilities: Record<string, boolean> | undefined,
+): boolean {
+  return delivery?.delivery === 'queued' && serverCapabilities?.queuedOutcomeV1 === true
+}
+
 export type ComposerRecoveryResult = 'ignored' | 'restored' | 'offer'
 
 /**

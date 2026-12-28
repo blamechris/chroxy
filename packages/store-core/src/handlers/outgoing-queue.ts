@@ -26,7 +26,7 @@
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 import { resolveSessionId } from './_shared'
 import { getReplayWindowDepth } from '../replay-reconcile'
-import { isRefusedNotSent, type InputDeliveryMap } from '../input-delivery'
+import { cancelInputDelivery, isRefusedNotSent, type InputDeliveryMap } from '../input-delivery'
 
 /**
  * Subset of session-state the queue handlers read to reconcile a faked-fresh
@@ -84,6 +84,20 @@ export interface QueuedMessagesBuilder {
    * cancelled, so a retry after a reconnect cannot send a discarded message.
    */
   cancelDeliveryFor?: string
+  /**
+   * #10088 — `message_dequeued{flush}`: this follow-up left the queue and is being verified
+   * before it runs. Its final acknowledgement may never arrive (a reconnect, an older
+   * daemon, a silent drop), so a delivery record still `queued` after a grace period is
+   * settled by the dispatcher.
+   */
+  flushedClientMessageId?: string
+  /**
+   * #10088 — only a LIVE `outgoing_queue_snapshot` populates this. It settles (as cancelled:
+   * released, never offered back) every delivery record still `queued` whose id the daemon
+   * no longer holds: a cancel, a flush whose outcome was missed, or a silent clear while the
+   * page was away. A replayed snapshot (replay window open) returns no builder at all.
+   */
+  settleDeliveries?: (deliveries: InputDeliveryMap) => InputDeliveryMap
   /**
    * #9795 — the snapshot's `notSentClientMessageIds`: marks held bubbles the daemon's
    * history says were not sent, and adds the one notice. Returns the same array when
@@ -756,6 +770,7 @@ export function handleMessageDequeued(
     // #10088 — so is one that left the queue without running for any other reason (cancelled by
     // hand or from another device, refused at flush, start failed): no final acknowledgement
     // follows its `queued` one, so this settles the record and releases the composer snapshot.
+    ...(msg.reason === 'flush' && clientMessageId !== undefined ? { flushedClientMessageId: clientMessageId } : {}),
     ...((msg.reason === 'interrupted' || msg.reason === 'cancelled') && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
     // #9824 — `cancelled` means the follow-up never reached the provider. When the daemon
     // dropped it (its start failed, its admission was refused) the frame says so and every
@@ -942,6 +957,15 @@ export function handleOutgoingQueueSnapshot(
     )
   return {
     sessionId,
+    settleDeliveries: (deliveries: InputDeliveryMap) => {
+      let next = deliveries
+      for (const record of Object.values(deliveries)) {
+        if (record.delivery === 'queued' && !queuedIds.has(record.clientMessageId)) {
+          next = cancelInputDelivery(next, record.clientMessageId)
+        }
+      }
+      return next
+    },
     ...(notSentIds.length > 0 || removeIds.length > 0 || droppedIds.length > 0
       ? {
           reconcileMessages: (messages: ChatMessage[]) => {

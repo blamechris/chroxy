@@ -40,7 +40,7 @@ import type { SessionIntervention } from '@chroxy/store-core';
 // of truth for which message types compact mode hides. Converging mobile onto
 // it (instead of a hand-maintained duplicate of the same tool_use/thinking
 // check) keeps dashboard and mobile from silently drifting.
-import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, ComposerRecoveryQueue } from '@chroxy/store-core';
+import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, awaitsQueuedOutcome, ComposerRecoveryQueue } from '@chroxy/store-core';
 import { USER_SHELL_PROVIDER } from '@chroxy/protocol';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { SessionPicker } from '../components/SessionPicker';
@@ -1326,8 +1326,9 @@ export function SessionScreen() {
     for (const [clientMessageId, submission] of pendingComposerSubmissionsRef.current) {
       const delivery = state.sessionStates[submission.sessionId]?.inputDeliveries[clientMessageId];
       // #10088: a queued send is not settled. It keeps its snapshot until the server's
-      // final outcome for it: a rejection offers the text back, a dispatch lets go.
-      if (!delivery || delivery.status === 'uncertain' || delivery.status === 'queued') continue;
+      // final outcome for it (a rejection offers the text back, a dispatch lets go), but only
+      // against a server that sends one; otherwise it lets go at `queued`, as before.
+      if (!delivery || delivery.status === 'uncertain' || awaitsQueuedOutcome(delivery, state.serverCapabilities)) continue;
       pendingComposerSubmissionsRef.current.delete(clientMessageId);
       const result = recoverRejectedComposer(delivery, submission, {
         originalSessionActive: state.activeSessionId === submission.sessionId,

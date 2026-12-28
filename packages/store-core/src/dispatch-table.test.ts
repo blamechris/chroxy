@@ -4,6 +4,8 @@ import {
   createDispatchTable,
   runDispatch,
   DISPATCH_TABLE_TYPES,
+  QUEUED_FLUSH_GRACE_MS,
+  clearQueuedFlushGraceTimers,
   type ClientStoreAdapter,
 } from './dispatch-table'
 import type {
@@ -2677,6 +2679,57 @@ describe('shared dispatch table', () => {
       expect((env.sessions.s1.messages as Array<{ content: string }>)[0]!.content)
         .toBe('Not sent \u2014 Stop discarded 1 queued message: \u201cgone\u201d')
       expect(env.sessions.s1.interruptedQueued).toEqual([])
+    })
+
+    describe('queued send outcome without a final acknowledgement (#10088)', () => {
+      const queuedRecord = (id: string, status = 'queued') => ({
+        clientMessageId: id, sessionId: 's1', status, delivery: 'queued',
+        retrySafe: false, pendingContextItemIds: [], updatedAt: 1,
+      })
+      const envWith = (queued: string[]) => makeAdapter({
+        sessions: { s1: {
+          sessionId: 's1', messages: [],
+          queuedMessages: queued.map((id) => ({ clientMessageId: id, text: id, queuedAt: 1, status: 'confirmed' as const })),
+          inputDeliveries: Object.fromEntries(queued.map((id) => [id, queuedRecord(id)])),
+        } } as never,
+      })
+      const status = (env: ReturnType<typeof makeAdapter>, id: string) => (env.sessions.s1.inputDeliveries as Record<string, any>)[id]?.status
+      beforeEach(() => { resetReplayReconcile({ clearCursors: true }); vi.useFakeTimers() })
+      afterEach(() => { clearQueuedFlushGraceTimers(); vi.useRealTimers() })
+
+      it('queued, disconnect, cancelled on another device, reconnect snapshot: the record is released', () => {
+        const env = envWith(['b', 'c'])
+        // The cancel frame went to a socket this client no longer had. The snapshot after
+        // the reconnect lists only what the daemon still holds.
+        dispatch(env, { type: 'outgoing_queue_snapshot', sessionId: 's1', queuedClientMessageIds: ['c'], queueLength: 1, recentlyDequeued: [] })
+        expect(status(env, 'b')).toBe('cancelled')
+        expect(status(env, 'c')).toBe('queued')
+      })
+
+      it('a snapshot replayed inside the history replay window settles nothing', () => {
+        const env = envWith(['b'])
+        reconcileReplayStart('s1', true, env.sessions.s1!.messages)
+        dispatch(env, { type: 'outgoing_queue_snapshot', sessionId: 's1', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [] })
+        expect(status(env, 'b')).toBe('queued')
+      })
+
+      it('a flushed send with no final acknowledgement is released after the grace period; one that gets its ack is left alone', () => {
+        const env = envWith(['b', 'c'])
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'b', queueLength: 1, reason: 'flush' })
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'c', queueLength: 0, reason: 'flush' })
+        vi.advanceTimersByTime(QUEUED_FLUSH_GRACE_MS - 1)
+        expect(status(env, 'b')).toBe('queued')
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'c', status: 'rejected', delivery: 'not_dispatched', retrySafe: true, dedupScope: 'process' })
+        vi.advanceTimersByTime(1)
+        expect(status(env, 'b')).toBe('cancelled')
+        expect(status(env, 'c')).toBe('rejected')
+      })
+
+      it('a flush for an id this client holds no queued record for starts no timer', () => {
+        const env = envWith([])
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'x', queueLength: 0, reason: 'flush' })
+        expect(vi.getTimerCount()).toBe(0)
+      })
     })
 
     it('routes a late input acknowledgement to the matching session/request (#7822)', () => {

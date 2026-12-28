@@ -174,6 +174,12 @@ describe('sendPostAuthInfo — auth_ok exposure field (#5356)', () => {
     assert.deepEqual(authOk.exposure, exposure)
   })
 
+  it('advertises queuedOutcomeV1 in auth_ok capabilities (#10088)', () => {
+    const ctx = makeCtx({ exposure: null })
+    sendPostAuthInfo(ctx, makeWs(ctx))
+    assert.equal(ctx._sends.find(m => m.type === 'auth_ok').capabilities.queuedOutcomeV1, true)
+  })
+
   it('omits the field entirely when ctx.exposure is null (server never bound a socket)', () => {
     const ctx = makeCtx({ exposure: null })
     const ws = makeWs(ctx)
