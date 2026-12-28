@@ -1093,10 +1093,15 @@ export class SchedulerEngine extends EventEmitter {
       if (err instanceof TurnError && err.code === 'NOT_ADMITTED') {
         return { status: 'skipped', sessionId, error: `session ${sessionId} was taken over before the scheduled prompt was dispatched — it was not sent` }
       }
-      // #10119: a retry-safe continuation-seed refusal (another input holds the seed claim,
-      // or it could not be recorded): nothing was sent, so this fire is skipped, not failed.
-      if (err instanceof TurnError && err.code === 'SEND_FAILED' && typeof err.reason === 'string' && err.reason.startsWith('continuation_seed_')) {
-        return { status: 'skipped', sessionId, error: err.message }
+      // #10119: another input's seed claim is open for a few milliseconds
+      // (`continuation_seed_pending`): nothing was sent, so this fire has not run. It is
+      // marked `busy`, which `_fire` treats like a busy session: a one-shot task is left
+      // unrecorded (still due) and retried after `busyRetryMs`, so it is not retired unrun;
+      // a recurring task records `skipped`. The other seed refusals
+      // (`continuation_seed_unpersisted`, `continuation_seed_unavailable`) are real faults
+      // and stay a visible `error`.
+      if (err instanceof TurnError && err.code === 'SEND_FAILED' && err.reason === 'continuation_seed_pending') {
+        return { status: 'skipped', busy: true, sessionId, error: err.message }
       }
       if (err instanceof TurnError && err.code === 'TURN_TIMEOUT') {
         return { status: 'timeout', sessionId, error: `run exceeded ${ctx.runTimeoutMs}ms` }

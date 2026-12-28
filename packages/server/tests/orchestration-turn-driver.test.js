@@ -640,6 +640,33 @@ describe('TurnDriver — a refusal reported with no session event (#10116)', () 
     await next
   })
 
+  const refuseWith = async (admission) => {
+    const { sm, addSession } = mkStub()
+    const session = addSession('s1')
+    driver = new TurnDriver({ sessionManager: sm })
+    const p = driver.driveTurn('s1', 'queued prompt', { label: 'sched' })
+    session.sent[0].opts.onInputAdmission(admission)
+    return (await settleOrPending(p)).err
+  }
+
+  it('a retry-safe continuation_seed_* refusal carries its reason on the SEND_FAILED error (#10119)', async () => {
+    const err = await refuseWith({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'continuation_seed_pending', message: 'busy' })
+    assert.equal(err.code, 'SEND_FAILED')
+    assert.equal(err.reason, 'continuation_seed_pending')
+  })
+
+  it('a seed-named refusal that is not marked retrySafe carries no reason (#10119)', async () => {
+    const err = await refuseWith({ status: 'rejected', delivery: 'not_dispatched', reason: 'continuation_seed_pending', message: 'busy' })
+    assert.equal(err.code, 'SEND_FAILED')
+    assert.equal(err.reason, null)
+  })
+
+  it('a retry-safe refusal for another reason carries no seed reason (#10119)', async () => {
+    const err = await refuseWith({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'spawn_failed', message: 'nope' })
+    assert.equal(err.code, 'SEND_FAILED')
+    assert.equal(err.reason, null)
+  })
+
   it('a refusal after the turn already ended is ignored', async () => {
     const { sm, addSession } = mkStub()
     const session = addSession('s1')

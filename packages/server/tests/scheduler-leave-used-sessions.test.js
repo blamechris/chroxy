@@ -408,29 +408,78 @@ describe('a scheduled task leaves a session a person is using alone (#9242)', ()
       assert.match(res.error, /taken over/)
     })
 
-    for (const reason of ['continuation_seed_pending', 'continuation_seed_unpersisted']) {
-      it(`a scheduled turn refused with ${reason} is skipped, not an error (#10119)`, async () => {
-        QueueProv.dispatched = []
-        QueueProv.refuseWith = reason
+    // #10119: a seed refusal on a scheduled turn. Only `continuation_seed_pending` (another
+    // input's claim is open for milliseconds) is a skip; the other reasons are real faults.
+    const refusedRun = async ({ reason, cadence, message }) => {
+      QueueProv.dispatched = []
+      QueueProv.refuseWith = reason
+      const clock = 1_700_000_000_000
+      const sm = newMgr()
+      const eng = new SchedulerEngine({ sessionManager: sm, store, config: { features: { scheduler: true } }, validateCwd: () => null, setTimer: () => 1, clearTimer: () => {}, logger: silentLog, busyRetryMs: 60000, now: () => clock })
+      engines.push(eng)
+      eng.start()
+      const task = store.add({ prompt: 'scheduled', cadence: cadence(clock), target: { provider: 'test-queue-9242' } })
+      sm.createSession({ cwd: '/tmp', provider: 'test-queue-9242', metadata: { scheduledTaskId: task.id } })
+      eng.refresh()
+      const ended = new Promise((resolve) => eng.once('run-end', resolve))
+      await eng._fire(store.get(task.id), clock)
+      const res = await ended
+      return { eng, sm, task, res, clock, message }
+    }
+    const recurring = () => ({ kind: 'interval', everyMs: 3600000, anchor: 1000 })
+    const once = (clock) => ({ kind: 'once', at: clock + 5000 })
+
+    it('a ONE-SHOT task refused with continuation_seed_pending is not retired: unrecorded, still due, retried after busyRetryMs and then dispatched (#10119)', async () => {
+      const { eng, task, res, clock } = await refusedRun({ reason: 'continuation_seed_pending', cadence: once })
+      try {
+        assert.equal(res.status, 'skipped', res.error)
+        assert.match(res.error, /still being delivered/)
+        assert.equal(store.get(task.id).lastRun ?? undefined, undefined, 'the skip was not recorded (that would retire it)')
+        assert.equal(store.get(task.id).nextRun, clock + 5000, 'still scheduled')
+        assert.equal(eng._retryAt.has(task.id), true, 'held back')
+        assert.equal(eng._dueTasks(clock + 6000).length, 0, 'not re-fired in a hot loop')
+        assert.equal(eng._dueTasks(clock + 61000).length, 1, 'due again after busyRetryMs')
+        QueueProv.refuseWith = null // the claim has been settled by then
+        const again = await eng._fire(store.get(task.id), clock + 61000)
+        void again
+        assert.deepEqual(QueueProv.dispatched, ['scheduled'], 'and it dispatched')
+        assert.ok(store.get(task.id).lastRun, 'and it ran')
+      } finally {
+        QueueProv.refuseWith = null
+      }
+    })
+
+    it('a RECURRING task refused with continuation_seed_pending records skipped, as a busy skip does (#10119)', async () => {
+      try {
+        const { task, res } = await refusedRun({ reason: 'continuation_seed_pending', cadence: recurring })
+        assert.equal(res.status, 'skipped', res.error)
+        assert.equal(store.get(task.id).lastRun?.status, 'skipped')
+        assert.deepEqual(QueueProv.dispatched, [])
+      } finally {
+        QueueProv.refuseWith = null
+      }
+    })
+
+    for (const reason of ['continuation_seed_unpersisted', 'continuation_seed_unavailable']) {
+      it(`control: a turn refused with ${reason} still records error (#10119)`, async () => {
         try {
-          const sm = newMgr()
-          const eng = new SchedulerEngine({ sessionManager: sm, store, config: { features: { scheduler: true } }, validateCwd: () => null, setTimer: () => 1, clearTimer: () => {}, logger: silentLog })
-          engines.push(eng)
-          eng.start()
-          const task = store.add({ prompt: 'scheduled', cadence: { kind: 'interval', everyMs: 3600000, anchor: 1000 }, target: { provider: 'test-queue-9242' } })
-          const ended = new Promise((resolve) => eng.once('run-end', resolve))
-          sm.createSession({ cwd: '/tmp', provider: 'test-queue-9242', metadata: { scheduledTaskId: task.id } })
-          eng.refresh()
-          await eng._fire(store.get(task.id), Date.now())
-          const res = await ended
-          assert.equal(res.status, 'skipped', res.error)
-          assert.match(res.error, /still being delivered/)
-          assert.deepEqual(QueueProv.dispatched, [])
+          const { task, res } = await refusedRun({ reason, cadence: recurring })
+          assert.equal(res.status, 'error', res.error)
+          assert.equal(store.get(task.id).lastRun?.status, 'error')
         } finally {
           QueueProv.refuseWith = null
         }
       })
     }
+
+    it('control: a non-seed SEND_FAILED refusal still records error (#10119)', async () => {
+      try {
+        const { res } = await refusedRun({ reason: 'spawn_failed', cadence: recurring })
+        assert.equal(res.status, 'error', res.error)
+      } finally {
+        QueueProv.refuseWith = null
+      }
+    })
 
     it('control: a queued scheduled prompt still flushes while the task owns the session', async () => {
       QueueProv.dispatched = []

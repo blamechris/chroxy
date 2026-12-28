@@ -310,6 +310,36 @@ describe('jsonl-subprocess: an abandoned child is killed with escalation (#10119
     }
   })
 
+  it('a worker that ignores SIGTERM survives its parent\'s exit, and is SIGKILLed by the forced pass (#10119)', async () => {
+    const { session } = makeProvider()
+    // The parent honours SIGTERM (exits at once); its grandchild ignores it.
+    const parentSrc = `
+      const { spawn } = require('node:child_process')
+      const w = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' })
+      process.on('SIGTERM', () => process.exit(0))
+      setTimeout(() => console.log('gpid ' + w.pid), 300)
+      setInterval(() => {}, 1000)
+    `
+    const proc = spawn(process.execPath, ['-e', parentSrc], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let gpid = null
+    await new Promise((resolve) => proc.stdout.on('data', (d) => {
+      const m = /gpid (\d+)/.exec(String(d))
+      if (m) { gpid = Number(m[1]); resolve() }
+    }))
+    const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
+    const parentExited = new Promise((resolve) => proc.once('exit', resolve))
+    try {
+      assert.equal(alive(gpid), true, 'premise: the worker is running')
+      session._abandonLaunchedChild(proc, new Error('wiring failed'), null)
+      await parentExited
+      assert.equal(alive(gpid), true, 'premise: the worker ignored SIGTERM and outlived its parent')
+      await waitFor(() => !alive(gpid), 'the forced pass to kill the worker')
+    } finally {
+      try { process.kill(gpid, 'SIGKILL') } catch { /* gone */ }
+      try { proc.kill('SIGKILL') } catch { /* gone */ }
+    }
+  })
+
   it('a child with no valid pid is never signalled', () => {
     const { session } = makeProvider()
     for (const pid of [undefined, 0, -1, NaN]) {

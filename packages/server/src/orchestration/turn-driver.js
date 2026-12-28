@@ -106,8 +106,11 @@ function projectTerminalUsage(data) {
 
 /**
  * #10119: the reason of a retry-safe continuation-seed refusal (`continuation_seed_pending`,
- * `continuation_seed_unpersisted`): another input holds the seed claim, or it could not be
- * recorded. Nothing was sent, so the scheduler records the run `skipped`, not `error`.
+ * `continuation_seed_unpersisted`, `continuation_seed_unavailable`), carried on the
+ * `SEND_FAILED` error so a caller can tell it from a provider failure. Nothing was sent.
+ * This passes every such reason through and leaves the choice to the caller: the
+ * scheduler retries only `continuation_seed_pending` (a milliseconds-long window) and
+ * keeps the others visible as errors.
  * @param {{ reason?: unknown, retrySafe?: unknown }|null|undefined} admission
  * @returns {string|null}
  */
