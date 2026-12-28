@@ -21,7 +21,7 @@ describe('window input and an in-flight dequeue (#10098)', () => {
   it('the client keeps C when B\'s dequeue arrives: the queue ends as [C]', () => {
     const start: QueuedSessionMessage[] = [{ clientMessageId: 'b', text: 'B', queuedAt: 0, status: 'confirmed' }]
     const queue = replay([
-      { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 1 },
+      { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 2 },
       { type: 'message_dequeued', clientMessageId: 'b', queueLength: 1, reason: 'flush' },
     ], start)
     expect(queue.map((m) => m.clientMessageId)).toEqual(['c'])
@@ -31,7 +31,7 @@ describe('window input and an in-flight dequeue (#10098)', () => {
   it('a stale count taken at the shift (0) would have dropped C', () => {
     const start: QueuedSessionMessage[] = [{ clientMessageId: 'b', text: 'B', queuedAt: 0, status: 'confirmed' }]
     const queue = replay([
-      { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 1 },
+      { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 2 },
       { type: 'message_dequeued', clientMessageId: 'b', queueLength: 0, reason: 'flush' },
     ], start)
     expect(queue).toEqual([])
@@ -41,7 +41,7 @@ describe('window input and an in-flight dequeue (#10098)', () => {
     for (const reason of ['flush', 'cancelled']) {
       const start: QueuedSessionMessage[] = [{ clientMessageId: 'b', text: 'B', queuedAt: 0, status: 'confirmed' }]
       const queue = replay([
-        { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 1 },
+        { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 2 },
         { type: 'message_dequeued', clientMessageId: 'b', queueLength: 1, reason },
       ], start)
       expect(queue.map((m) => m.clientMessageId)).toEqual(['c'])

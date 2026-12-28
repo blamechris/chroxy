@@ -232,3 +232,32 @@ for (const name of ['SdkSession', 'CodexAppServerSession', 'AcpSession']) {
     })
   })
 }
+
+describe('queue lengths count the item shifted and in flight (#10108)', () => {
+  it('cancelling C while B is shifted reports 1 (B), so a second client does not trim B early', async (t) => {
+    const { s, events } = await windowOpen(t)
+    s._clearMessageState() // shifts B
+    assert.equal(s.cancelQueuedMessage('c'), true)
+    assert.deepEqual(events, [['dequeued', 'c', 'cancelled', 1]])
+    await settle()
+  })
+
+  it('a result emitted while B is in flight is stamped with the count including B', async (t) => {
+    const { s } = await windowOpen(t)
+    const stamps = []
+    s.on('result', (r) => stamps.push(r.queueLength))
+    s._clearMessageState() // shifts B; C stays queued
+    s.emit('result', { interrupted: true })
+    assert.deepEqual(stamps, [2])
+    await settle()
+  })
+
+  it('a re-queued B reports itself, C and any other item in flight', async (t) => {
+    const { s, events } = await windowOpen(t, { rest: [['C', 'c']] })
+    s._dequeuesInFlight = 1 // another item shifted and in flight
+    events.length = 0
+    s._requeueDequeuedFirst({ prompt: 'X', sendOptions: { clientMessageId: 'x' } })
+    assert.deepEqual(events, [['queued', 'x', 4]])
+    s._dequeuesInFlight = 0
+  })
+})
