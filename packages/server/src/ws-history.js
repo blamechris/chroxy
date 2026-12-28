@@ -1224,11 +1224,6 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // New clients must gate context sends on this flag; old clients omit the
     // envelope and continue through the legacy input path.
     inputContextV1: true,
-    // #10088 — this server follows a `queued` input_ack with a final one for the same
-    // clientMessageId (`accepted` when it ran, `rejected` / `not_dispatched` when it was
-    // turned away, `uncertain`) to a client that advertises `queued_outcome_v1`. A client
-    // keeps a queued send's recovery snapshot only against a server that advertises this.
-    queuedOutcomeV1: true,
     // #7977 — `create_session` accepts a client `requestId` and echoes it on the
     // create-confirm `session_switched` and every error for that create. A client
     // that needs the correlation (agent-control) must refuse to create on a daemon

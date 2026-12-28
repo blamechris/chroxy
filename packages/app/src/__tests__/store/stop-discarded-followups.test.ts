@@ -209,20 +209,6 @@ describe('the page that presses Stop behaves exactly like a page that is watchin
     expect(state().inputDeliveries!.q2!.status).toBe('queued');
   });
 
-  it('#10088: a queued follow-up cancelled (by hand, from another device, or refused) settles its delivery record', () => {
-    const rec = (id: string) => ({
-      clientMessageId: id, sessionId: 's1', status: 'queued', delivery: 'queued',
-      retrySafe: false, pendingContextItemIds: [], updatedAt: 1,
-    });
-    seed([{ id: 'q1', text: 'a' }, { id: 'q2', text: 'b' }]);
-    useConnectionStore.setState({
-      sessionStates: { s1: { ...state(), inputDeliveries: { q1: rec('q1'), q2: rec('q2') } } },
-    } as never);
-    dequeue('q1', 'cancelled', 1);
-    expect(state().inputDeliveries!.q1!.status).toBe('cancelled');
-    expect(state().inputDeliveries!.q2!.status).toBe('queued');
-  });
-
   it('a flush for a bubble that was never marked changes nothing', () => {
     seed([{ id: 'q1', text: 'first' }]);
     const before = state().messages;

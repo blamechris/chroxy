@@ -32,7 +32,6 @@ import {
   deriveComposerReadiness,
   providerInputReadinessFallback,
   recoverRejectedComposer,
-  awaitsQueuedOutcome,
   ComposerRecoveryQueue,
   nextMessageId,
   isSessionStarting,
@@ -2139,6 +2138,23 @@ export function App() {
     [sendCancelQueued, activeSessionId, addInfoNotification],
   )
 
+  // #10088 — a send the daemon queued and then turned away stays in the transcript marked
+  // "Not sent"; Edit puts its text back in the composer. Text only (attachments are not
+  // restored), and never over a draft: a non-empty composer is left alone.
+  const onRestoreNotSent = useCallback(
+    (_id: string, text: string) => {
+      const draft = (activeSessionId ? inputDraftsRef.current.get(activeSessionId) : '') ?? ''
+      if (!activeSessionId || draft.length > 0 || fileAttachmentsRef.current.length > 0 || imageAttachmentsRef.current.length > 0) {
+        addInfoNotification('Send or clear the message you are writing first, then edit the unsent one.')
+        return
+      }
+      setInputDraftValue(text)
+      inputDraftsRef.current.set(activeSessionId, text)
+      syncRestoredComposer(activeSessionId)
+    },
+    [activeSessionId, addInfoNotification],
+  )
+
   // #7423 — stage the session's verified CI status as a composer line. The
   // decision logic (format + draft-clobber guard) lives in `runCiPrefill`; this
   // supplies the same effects `onEditQueued` does, and deliberately shares its
@@ -2269,10 +2285,7 @@ export function App() {
     return useConnectionStore.subscribe((state) => {
       for (const [clientMessageId, submission] of pendingComposerSubmissionsRef.current) {
         const delivery = state.sessionStates[submission.sessionId]?.inputDeliveries[clientMessageId]
-        // #10088: a queued send is not settled. It keeps its snapshot until the server's
-        // final outcome for it (a rejection offers the text back, a dispatch lets go), but only
-        // against a server that sends one; otherwise it lets go at `queued`, as before.
-        if (!delivery || delivery.status === 'uncertain' || awaitsQueuedOutcome(delivery, state.serverCapabilities)) continue
+        if (!delivery || delivery.status === 'uncertain') continue
         pendingComposerSubmissionsRef.current.delete(clientMessageId)
         const result = recoverRejectedComposer(delivery, submission, {
           originalSessionActive: state.activeSessionId === submission.sessionId,
@@ -3641,6 +3654,7 @@ export function App() {
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}
+                        onRestoreNotSent={onRestoreNotSent}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}
@@ -3703,6 +3717,7 @@ export function App() {
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}
+                        onRestoreNotSent={onRestoreNotSent}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}

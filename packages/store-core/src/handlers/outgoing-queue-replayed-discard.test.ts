@@ -141,11 +141,11 @@ describe('the live notice marks the sender own bubble and keeps it (#9795)', () 
     expect(second.messages[3]!.content).toBe('Not sent — Stop discarded 2 queued messages: “text a”, “text b”')
   })
 
-  it('an interrupted dequeue returns the follow-up to cancel the delivery record of, and so does cancelled (#10088); flush does not (#9795)', () => {
+  it('an interrupted dequeue returns the follow-up to cancel the delivery record of; flush and cancelled do not (#9795)', () => {
     const live = (reason: string) => handleMessageDequeued({ sessionId: 's', clientMessageId: 'a', reason, queueLength: 0 }, 's')
     expect(live('interrupted').cancelDeliveryFor).toBe('a')
     expect(live('flush').cancelDeliveryFor).toBeUndefined()
-    expect(live('cancelled').cancelDeliveryFor).toBe('a')
+    expect(live('cancelled').cancelDeliveryFor).toBeUndefined()
   })
 
   it('a page with no bubble for it changes nothing but the notice', () => {

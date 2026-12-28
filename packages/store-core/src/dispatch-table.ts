@@ -1754,9 +1754,7 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
   return (msg, adapter) => {
     const builder = handle(msg, adapter.getActiveSessionId())
     if (builder && builder.sessionId && adapter.hasSession(builder.sessionId)) {
-      const watch: { flushed?: string } = {}
       adapter.updateSession(builder.sessionId, (ss) => {
-        watch.flushed = undefined
         const next = builder.applyTo(ss.queuedMessages ?? []).queuedMessages
         // Compare against the ORIGINAL field (mirrors dispatchBackgroundWorkChanged):
         // when the builder returned the same array AND the field already held it,
@@ -1791,15 +1789,6 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
           ;(patch as { messages?: ChatMessage[] }).messages = discard.messages
           ;(patch as { interruptedQueued?: QueuedSessionMessage[] }).interruptedQueued =
             discard.interruptedQueued
-        }
-        if (builder.settleDeliveries && ss.inputDeliveries) {
-          const settled = builder.settleDeliveries(ss.inputDeliveries)
-          if (settled !== ss.inputDeliveries) {
-            ;(patch as { inputDeliveries?: InputDeliveryMap }).inputDeliveries = settled
-          }
-        }
-        if (builder.flushedClientMessageId && ss.inputDeliveries?.[builder.flushedClientMessageId]?.delivery === 'queued') {
-          watch.flushed = builder.flushedClientMessageId
         }
         if (builder.cancelDeliveryFor) {
           const cancelled = cancelInputDelivery(ss.inputDeliveries, builder.cancelDeliveryFor)
@@ -1838,47 +1827,8 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
         }
         return patch
       })
-      if (watch.flushed) watchFlushedDelivery(adapter, builder.sessionId, watch.flushed)
     }
   }
-}
-
-/**
- * #10088 — how long a client waits, after it sees its queued send leave the queue
- * (`message_dequeued{flush}`), for the final acknowledgement before it lets go of the
- * recovery snapshot. A flushed send is verifying its folder and then dispatches or is
- * turned away; that takes seconds, so 60 s is well past any normal outcome, and short next
- * to the daemon's 2-minute continuation-claim TTL. If no acknowledgement arrives in it (a
- * reconnect sent it to a dead socket, an older daemon, a silent drop) the record is
- * settled as cancelled: the draft is released, never offered back.
- */
-export const QUEUED_FLUSH_GRACE_MS = 60_000
-
-const flushGraceTimers = new Map<string, ReturnType<typeof setTimeout>>()
-
-/** Cancel every pending grace timer (client teardown, tests). */
-export function clearQueuedFlushGraceTimers(): void {
-  for (const timer of flushGraceTimers.values()) clearTimeout(timer)
-  flushGraceTimers.clear()
-}
-
-function watchFlushedDelivery<S extends DispatchSessionBase>(
-  adapter: ClientStoreAdapter<S>,
-  sessionId: string,
-  clientMessageId: string,
-): void {
-  const key = `${sessionId}\u0000${clientMessageId}`
-  const existing = flushGraceTimers.get(key)
-  if (existing) clearTimeout(existing)
-  flushGraceTimers.set(key, setTimeout(() => {
-    flushGraceTimers.delete(key)
-    if (!adapter.hasSession(sessionId)) return
-    adapter.updateSession(sessionId, (ss) => {
-      // Only a record still waiting on its outcome: any final acknowledgement replaced it.
-      if (ss.inputDeliveries?.[clientMessageId]?.delivery !== 'queued') return {} as Partial<S>
-      return { inputDeliveries: cancelInputDelivery(ss.inputDeliveries, clientMessageId) } as Partial<S>
-    })
-  }, QUEUED_FLUSH_GRACE_MS))
 }
 
 /**
@@ -3047,9 +2997,9 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // a turn was running has no `message_queued` / `message_dequeued` coming for it: this
           // acknowledgement is the only word it gets, so the badge leaves with it. The message
           // itself stays in the transcript (the failure that follows is the daemon's own error row);
-          // a refusal also marks it not sent (#9844). An entry the daemon DID queue is acknowledged `queued`; to a client that advertises
-          // `queued_outcome_v1` its flush is acknowledged once more (#10088), `accepted` when it ran or a
-          // retry-safe `rejected` when it was turned away before running. Any other client hears nothing.
+          // a refusal also marks it not sent (#9844). An entry the daemon DID queue is acknowledged `queued`; to a client
+          // that advertises `queued_outcome_v1` its flush is acknowledged once more (#10088): `accepted` when it
+          // ran, or a rejection when it was turned away, which marks the bubble not sent (below).
           const notQueued = delivery?.delivery === 'dispatch_started' || delivery?.delivery === 'not_dispatched'
           // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
           // daemon's `message_queued`, so only its `message_dequeued` or the snapshot may remove it (a
@@ -3067,6 +3017,27 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
         const ownedPendingTurn = session.pendingClientMessageId === msg.clientMessageId
         const heldEntry = session.queuedMessages?.find(
           item => item.clientMessageId === msg.clientMessageId && item.status === 'pending')
+        // #10088: a retry-safe rejection of a send the daemon had ACKNOWLEDGED AS QUEUED. The
+        // composer let go of its draft at `queued`, so the bubble is the only copy of the text:
+        // it stays, marked not sent, instead of being removed for a restore that has no snapshot.
+        // Predicate: the record says the id was queued at some point (`wasQueued`, set by a
+        // `queued` ack or a `duplicate` of one and kept), and no confirmed queue entry still holds it
+        // (a rejection naming a still-queued id, a re-used id refused, changes nothing).
+        if (delivery?.wasQueued === true) {
+          const stillQueued = !!session.queuedMessages?.some(
+            item => item.clientMessageId === msg.clientMessageId && item.status === 'confirmed')
+          if (stillQueued) return { inputDeliveries } as Partial<S>
+          const kept = markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
+          return {
+            inputDeliveries,
+            messages: ownedPendingTurn ? kept.filter(message => message.id !== 'thinking') : kept,
+            queuedMessages: session.queuedMessages?.filter(item => item.clientMessageId !== msg.clientMessageId),
+            ...(ownedPendingTurn
+              ? { streamingMessageId: null, pendingClientMessageId: null, isIdle: true }
+              : {}),
+            ...restoreBusyReasonForUnstartedSend(heldEntry),
+          } as Partial<S>
+        }
         return {
           inputDeliveries,
           messages: session.messages.filter(message =>

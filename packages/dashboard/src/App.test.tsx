@@ -5839,7 +5839,7 @@ describe('#8593 retained composer lifecycle', () => {
     const state = reviewStore.getState()
     stateOverrides = { ...stateOverrides, sessionStates: { ...state.sessionStates,
       [sessionId]: { ...ss(), inputDeliveries: { [id]: { clientMessageId: id, sessionId,
-        status, delivery: status === 'rejected' ? 'not_dispatched' : status === 'queued' || status === 'duplicate' ? 'queued' : 'unknown', retrySafe, pendingContextItemIds: [], updatedAt: 1 } } } } }
+        status, delivery: status === 'rejected' ? 'not_dispatched' : 'unknown', retrySafe, pendingContextItemIds: [], updatedAt: 1 } } } } }
     act(() => { for (const callback of recoverySubscriptions) callback(reviewStore.getState()) })
   }
   it('offers the edited recovered draft with both paste blocks after origin pruning and restores here once', () => {
@@ -5931,62 +5931,17 @@ describe('#8593 retained composer lifecycle', () => {
     expect(screen.queryByTestId('composer-recovery')).toBeNull()
     expect(sendInput.mock.calls).toHaveLength(2)
   })
-  // #10088: a queued send keeps its snapshot until its final outcome.
-  it('offers a queued send back once it is rejected as not dispatched', () => {
-    const { box, sendInput } = setup()
-    stateOverrides = { ...stateOverrides, serverCapabilities: { queuedOutcomeV1: true } }
-    fireEvent.change(box, { target: { value: 'queued draft' } })
-    fireEvent.keyDown(box, { key: 'Enter' })
-    acknowledge(sendInput, 0, 's1', 'queued', false)
-    expect(box.value).toBe('')
-    expect(screen.queryByTestId('composer-recovery')).toBeNull()
-    acknowledge(sendInput, 0, 's1', 'rejected', true)
-    expect(box.value).toBe('queued draft')
-    expect(sendInput.mock.calls).toHaveLength(1)
-  })
-  it('releases a queued send cancelled out of the queue: no offer, and no unsaved work left to block a reload', async () => {
-    const { hasUnsavedWork } = await import('./utils/unsaved-work')
-    const { box, sendInput } = setup()
-    stateOverrides = { ...stateOverrides, serverCapabilities: { queuedOutcomeV1: true } }
-    fireEvent.change(box, { target: { value: 'queued draft' } })
-    fireEvent.keyDown(box, { key: 'Enter' })
-    acknowledge(sendInput, 0, 's1', 'queued', false)
-    expect(hasUnsavedWork()).toBe(true)
-    acknowledge(sendInput, 0, 's1', 'cancelled', false)
-    expect(hasUnsavedWork()).toBe(false)
-    expect(box.value).toBe('')
-    expect(screen.queryByTestId('composer-recovery')).toBeNull()
-  })
-  it('against a server that does not advertise queued outcomes, queued releases the snapshot as before', () => {
-    const { box, sendInput } = setup()
-    fireEvent.change(box, { target: { value: 'queued draft' } })
-    fireEvent.keyDown(box, { key: 'Enter' })
-    acknowledge(sendInput, 0, 's1', 'queued', false)
-    acknowledge(sendInput, 0, 's1', 'rejected', true)
-    expect(box.value).toBe('')
-    expect(screen.queryByTestId('composer-recovery')).toBeNull()
-  })
-  it('queued, then a duplicate of the queued send, then rejected: the text is offered back', () => {
-    const { box, sendInput } = setup()
-    stateOverrides = { ...stateOverrides, serverCapabilities: { queuedOutcomeV1: true } }
-    fireEvent.change(box, { target: { value: 'queued draft' } })
-    fireEvent.keyDown(box, { key: 'Enter' })
-    acknowledge(sendInput, 0, 's1', 'queued', false)
-    acknowledge(sendInput, 0, 's1', 'duplicate', false)
-    expect(screen.queryByTestId('composer-recovery')).toBeNull()
-    acknowledge(sendInput, 0, 's1', 'rejected', true)
-    expect(box.value).toBe('queued draft')
-  })
-  it('does not offer a queued send that ran, even for a stray later rejection', () => {
-    const { box, sendInput } = setup()
-    stateOverrides = { ...stateOverrides, serverCapabilities: { queuedOutcomeV1: true } }
-    fireEvent.change(box, { target: { value: 'queued draft' } })
-    fireEvent.keyDown(box, { key: 'Enter' })
-    acknowledge(sendInput, 0, 's1', 'queued', false)
-    acknowledge(sendInput, 0, 's1', 'accepted', false)
-    acknowledge(sendInput, 0, 's1', 'rejected', true)
-    expect(box.value).toBe('')
-    expect(screen.queryByTestId('composer-recovery')).toBeNull()
+  // #10088: Edit on a "Not sent" bubble puts its text back, only into an empty composer.
+  it('the Edit on a not-sent bubble restores its text into an empty composer and never over a draft', () => {
+    const { box, rerender } = setup()
+    const marked = { id: 'u1', type: 'user_input', content: 'the unsent text', timestamp: 1, notSent: 'refused' }
+    stateOverrides = { ...stateOverrides, getActiveSessionState: () => ({ messages: [marked], streamingMessageId: null, activeModel: null, permissionMode: null, contextUsage: null, sessionCost: null, isIdle: true, activeAgents: [], isPlanPending: false }) }
+    rerender(<App />)
+    fireEvent.click(screen.getByTestId('msg-not-sent-restore-u1'))
+    expect(box.value).toBe('the unsent text')
+    fireEvent.change(box, { target: { value: 'my new draft' } })
+    fireEvent.click(screen.getByTestId('msg-not-sent-restore-u1'))
+    expect(box.value).toBe('my new draft')
   })
   it.each([['uncertain', true], ['accepted', true], ['rejected', false]])('never restores or offers %s acknowledgement with retrySafe=%s', (status, retrySafe) => {
     const { box, sendInput } = setup()

@@ -1063,7 +1063,7 @@ async function handleInput(ws, client, msg, ctx) {
   // admission callback passed whenever a seed is claimed, separately from the
   // client-ack bookkeeping, so a client without input acks is covered too.
   const sm = ctx.sessions.sessionManager
-  const seedClaim = sm.claimContinuationSeed?.(targetSessionId) ?? null
+  const seedClaim = sm.claimContinuationSeed?.(targetSessionId, messageId) ?? null
   if (seedClaim?.busy || seedClaim?.unpersisted) {
     const [reason, message] = seedClaim.busy
       ? ['continuation_seed_pending', SEED_PENDING_MESSAGE]

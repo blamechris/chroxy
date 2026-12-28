@@ -905,6 +905,12 @@ export class CliSession extends BaseSession {
    * delivers a message queued while the process was down, whether it went down
    * for a crash, a model switch, or a user Stop (#7438).
    */
+  /** #10088: the startup queue (`_pendingQueue`) holds sends too; the claim stays held for them. */
+  holdsQueuedInput(clientMessageId) {
+    return super.holdsQueuedInput(clientMessageId) ||
+      this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)
+  }
+
   /**
    * A startup-queued message is dispatched only while the connection that sent it
    * is still authorized; otherwise it is dropped and reported as not dispatched.

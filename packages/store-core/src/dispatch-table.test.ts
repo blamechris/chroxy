@@ -4,10 +4,9 @@ import {
   createDispatchTable,
   runDispatch,
   DISPATCH_TABLE_TYPES,
-  QUEUED_FLUSH_GRACE_MS,
-  clearQueuedFlushGraceTimers,
   type ClientStoreAdapter,
 } from './dispatch-table'
+import { isRefusedNotSent } from './input-delivery'
 import type {
   ChatMessage,
   SessionInfo,
@@ -2681,54 +2680,54 @@ describe('shared dispatch table', () => {
       expect(env.sessions.s1.interruptedQueued).toEqual([])
     })
 
-    describe('queued send outcome without a final acknowledgement (#10088)', () => {
-      const queuedRecord = (id: string, status = 'queued') => ({
-        clientMessageId: id, sessionId: 's1', status, delivery: 'queued',
-        retrySafe: false, pendingContextItemIds: [], updatedAt: 1,
+    describe('a queued send turned away before it ran keeps its text (#10088)', () => {
+      const bubble = { id: 'b', type: 'user_input', content: 'the unsent text', timestamp: 1 }
+      const env0 = (queuedMessages: unknown[] = []) => makeAdapter({
+        sessions: { s1: { sessionId: 's1', messages: [bubble], queuedMessages, inputDeliveries: {} } } as never,
       })
-      const envWith = (queued: string[]) => makeAdapter({
-        sessions: { s1: {
-          sessionId: 's1', messages: [],
-          queuedMessages: queued.map((id) => ({ clientMessageId: id, text: id, queuedAt: 1, status: 'confirmed' as const })),
-          inputDeliveries: Object.fromEntries(queued.map((id) => [id, queuedRecord(id)])),
-        } } as never,
-      })
-      const status = (env: ReturnType<typeof makeAdapter>, id: string) => (env.sessions.s1.inputDeliveries as Record<string, any>)[id]?.status
-      beforeEach(() => { resetReplayReconcile({ clearCursors: true }); vi.useFakeTimers() })
-      afterEach(() => { clearQueuedFlushGraceTimers(); vi.useRealTimers() })
+      const ack = (env: ReturnType<typeof makeAdapter>, status: string, delivery: string, retrySafe = false) =>
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'b', status, delivery, retrySafe, dedupScope: 'process' })
+      const bubbles = (env: ReturnType<typeof makeAdapter>) => env.sessions.s1.messages as Array<{ id: string; notSent?: string }>
+      const rec = (env: ReturnType<typeof makeAdapter>) => (env.sessions.s1.inputDeliveries as Record<string, any>).b
 
-      it('queued, disconnect, cancelled on another device, reconnect snapshot: the record is released', () => {
-        const env = envWith(['b', 'c'])
-        // The cancel frame went to a socket this client no longer had. The snapshot after
-        // the reconnect lists only what the daemon still holds.
-        dispatch(env, { type: 'outgoing_queue_snapshot', sessionId: 's1', queuedClientMessageIds: ['c'], queueLength: 1, recentlyDequeued: [] })
-        expect(status(env, 'b')).toBe('cancelled')
-        expect(status(env, 'c')).toBe('queued')
+      it('queued, then a retry-safe rejection: the bubble stays, marked not sent', () => {
+        const env = env0()
+        ack(env, 'queued', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)).toHaveLength(1)
+        expect(bubbles(env)[0]!.notSent).toBe('refused')
+        expect(isRefusedNotSent(rec(env))).toBe(true)
       })
 
-      it('a snapshot replayed inside the history replay window settles nothing', () => {
-        const env = envWith(['b'])
-        reconcileReplayStart('s1', true, env.sessions.s1!.messages)
-        dispatch(env, { type: 'outgoing_queue_snapshot', sessionId: 's1', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [] })
-        expect(status(env, 'b')).toBe('queued')
+      it('queued, then duplicate/queued, then a rejection: the same', () => {
+        const env = env0()
+        ack(env, 'queued', 'queued')
+        ack(env, 'duplicate', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)[0]!.notSent).toBe('refused')
       })
 
-      it('a flushed send with no final acknowledgement is released after the grace period; one that gets its ack is left alone', () => {
-        const env = envWith(['b', 'c'])
-        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'b', queueLength: 1, reason: 'flush' })
-        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'c', queueLength: 0, reason: 'flush' })
-        vi.advanceTimersByTime(QUEUED_FLUSH_GRACE_MS - 1)
-        expect(status(env, 'b')).toBe('queued')
-        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'c', status: 'rejected', delivery: 'not_dispatched', retrySafe: true, dedupScope: 'process' })
-        vi.advanceTimersByTime(1)
-        expect(status(env, 'b')).toBe('cancelled')
-        expect(status(env, 'c')).toBe('rejected')
+      it('queued, then accepted: nothing is marked, and a stray later rejection is not for a held entry', () => {
+        const env = env0()
+        ack(env, 'queued', 'queued')
+        ack(env, 'accepted', 'dispatch_started')
+        expect(bubbles(env)[0]!.notSent).toBeUndefined()
+        expect(isRefusedNotSent(rec(env))).toBe(false)
       })
 
-      it('a flush for an id this client holds no queued record for starts no timer', () => {
-        const env = envWith([])
-        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'x', queueLength: 0, reason: 'flush' })
-        expect(vi.getTimerCount()).toBe(0)
+      it('a rejection naming an id the daemon still holds queued changes nothing', () => {
+        const env = env0([{ clientMessageId: 'b', text: 'the unsent text', queuedAt: 1, status: 'confirmed' }])
+        ack(env, 'queued', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)).toHaveLength(1)
+        expect(bubbles(env)[0]!.notSent).toBeUndefined()
+        expect((env.sessions.s1.queuedMessages as unknown[])).toHaveLength(1)
+      })
+
+      it('an immediate retry-safe rejection of a send that was never queued still removes the bubble', () => {
+        const env = env0()
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)).toHaveLength(0)
       })
     })
 

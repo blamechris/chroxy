@@ -6220,12 +6220,12 @@ export class SessionManager extends EventEmitter {
    * @param {string} sessionId
    * @returns {null | { busy: true } | { unpersisted: true } | { token: string, item: object }}
    */
-  claimContinuationSeed(sessionId) {
+  claimContinuationSeed(sessionId, clientMessageId) {
     const held = this._continuationSeeds.get(sessionId)
     if (!held) return null
     const now = Date.now()
     if (held.claimed) {
-      if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return { busy: true }
+      if (!this._continuationClaimExpired(sessionId, held, now)) return { busy: true }
       log.warn(`Continuation seed for session ${sessionId} was claimed ${now - held.claimedAt}ms ago and never settled; counting it as consumed`)
       this._continuationSeeds.delete(sessionId)
       this._flushPersistOrWarn(sessionId, null, { durable: true })
@@ -6233,6 +6233,9 @@ export class SessionManager extends EventEmitter {
     }
     held.claimed = true
     held.claimedAt = now
+    // #10088: the send this claim belongs to, so a claim past its TTL is still held while the
+    // session holds that send queued (a send can wait in the queue far longer than the TTL).
+    held.clientMessageId = typeof clientMessageId === 'string' ? clientMessageId : null
     held.token = randomBytes(8).toString('hex')
     if (!this._flushPersistConfirmedDurable(sessionId)) {
       // Disk may still say "unclaimed": dispatching now could replay the
@@ -6271,7 +6274,19 @@ export class SessionManager extends EventEmitter {
    */
   continuationSeedClaimPending(sessionId) {
     const held = this._continuationSeeds.get(sessionId)
-    return !!held?.claimed && Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS
+    return !!held?.claimed && !this._continuationClaimExpired(sessionId, held, Date.now())
+  }
+
+  /**
+   * #10088: a claim is expired once it is past the TTL AND its send is no longer waiting in the
+   * session's queue. A send still queued (the base outgoing queue or the CLI startup queue) is
+   * still going to run or be turned away, so its claim is held; a queue cleared without running
+   * removes the id, and the claim then expires as before (never attached twice).
+   */
+  _continuationClaimExpired(sessionId, held, now) {
+    if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return false
+    const session = this._sessions.get(sessionId)?.session
+    return !(held.clientMessageId && session?.holdsQueuedInput?.(held.clientMessageId) === true)
   }
 
   /**

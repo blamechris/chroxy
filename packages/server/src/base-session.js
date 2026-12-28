@@ -1586,6 +1586,16 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
+   * #10088: is the send with this `clientMessageId` still waiting in this session's queue? The
+   * continuation seed's claim stays held while it is. A provider with a second queue overrides.
+   * @param {string} clientMessageId
+   * @returns {boolean}
+   */
+  holdsQueuedInput(clientMessageId) {
+    return this._outgoingQueue.some((item) => item.sendOptions?.clientMessageId === clientMessageId)
+  }
+
+  /**
    * #5936: flush the head of the outgoing queue. Called on the turn-complete
    * `result` path (`_clearMessageState` for CLI, the post-turn `finally` for
    * SDK). Shifts exactly ONE item and re-dispatches it via `sendMessage` on a

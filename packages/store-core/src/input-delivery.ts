@@ -30,6 +30,13 @@ export interface InputDeliveryRecord {
    * admitted message look refused.
    */
   admitted?: true
+  /**
+   * #10088: the daemon acknowledged this id as queued at some point (`queued`, or a `duplicate`
+   * of a queued send), kept for the rest of the record's life. A retry-safe rejection that
+   * follows is a send turned away AFTER it left the composer for good, so the bubble stays,
+   * marked not sent, instead of vanishing with nothing to offer.
+   */
+  wasQueued?: true
   updatedAt: number
 }
 
@@ -52,11 +59,11 @@ export function isRetrySafeNotDispatched(record: InputDeliveryRecord | undefined
  * live `input_ack` and for re-applying the mark after a history replay.
  */
 export function isRefusedNotSent(record: InputDeliveryRecord | undefined): boolean {
-  return record?.status === 'rejected'
-    && record.delivery === 'not_dispatched'
-    && record.retrySafe !== true
-    && record.reason !== 'payload_mismatch'
-    && record.admitted !== true
+  if (record?.status !== 'rejected' || record.delivery !== 'not_dispatched' || record.reason === 'payload_mismatch') return false
+  // #10088: a send the daemon queued and then turned away retry-safe never ran. (A refusal that
+  // is not retry-safe stays what #9844 made it: after an admission it is a re-used id.)
+  if (record.wasQueued === true && record.retrySafe === true) return true
+  return record.retrySafe !== true && record.admitted !== true
 }
 
 function bounded(records: InputDeliveryMap): InputDeliveryMap {
@@ -103,6 +110,7 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
     : new Set<string>()
   const admitted = previous?.admitted === true
     || ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate'
+  const wasQueued = previous?.wasQueued === true || ack.delivery === 'queued'
   return bounded({
     ...records,
     [ack.clientMessageId]: {
@@ -117,6 +125,7 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
       ...(ack.reason === undefined ? {} : { reason: ack.reason }),
       ...(ack.message === undefined ? {} : { message: ack.message }),
       ...(admitted ? { admitted: true as const } : {}),
+      ...(wasQueued ? { wasQueued: true as const } : {}),
       updatedAt: Date.now(),
     },
   })

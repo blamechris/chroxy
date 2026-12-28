@@ -519,6 +519,18 @@ describe('ChatView', () => {
       expect((screen.getByTestId('msg-uin-1').textContent ?? '').includes(long)).toBe(true)
     })
 
+    it('#10088: a not-sent bubble offers Edit that hands its text to onRestoreNotSent', () => {
+      const onRestoreNotSent = vi.fn()
+      render(<ChatView messages={[{ ...userMsg, content: 'put me back', notSent: 'refused' }]} isStreaming={false} onRestoreNotSent={onRestoreNotSent} />)
+      fireEvent.click(screen.getByTestId('msg-not-sent-restore-uin-1'))
+      expect(onRestoreNotSent).toHaveBeenCalledWith('uin-1', 'put me back')
+    })
+
+    it('#10088: a bubble that is not marked has no restore control', () => {
+      render(<ChatView messages={[userMsg]} isStreaming={false} onRestoreNotSent={() => {}} />)
+      expect(screen.queryByTestId('msg-not-sent-restore-uin-1')).not.toBeInTheDocument()
+    })
+
     it('a bubble that is both marked and still in the queued set is not drawn dimmed as queued and is not counted in the queue positions', () => {
       const mk = (id: string, extra: Partial<ChatViewMessage> = {}): ChatViewMessage =>
         ({ id, type: 'user_input', content: id, timestamp: Date.now(), ...extra })

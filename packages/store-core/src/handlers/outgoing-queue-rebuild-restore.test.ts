@@ -126,7 +126,7 @@ describe('a follow-up cancelled by hand is removed, one the daemon dropped reads
     const out = hand.reconcileMessages!(held)
     expect(out.map((m) => m.id)).toEqual(['u'])
     expect(hand.discardNotice).toBeUndefined()
-    expect(hand.cancelDeliveryFor).toBe('q1') // #10088: the record settles, so a queued snapshot releases
+    expect(hand.cancelDeliveryFor).toBeUndefined()
     expect(hand.reconcileMessages!(out)).toBe(out)
     expect(hand.reconcileMessages!([user('u')]).length).toBe(1)
     // A bubble a Stop already marked is not removed.

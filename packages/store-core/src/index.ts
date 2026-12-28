@@ -144,7 +144,7 @@ export type {
   CreatePermissionModeOptionsInput,
   PermissionModeCapabilities,
 } from './disabled-control-reasons'
-export { recoverRejectedComposer, awaitsQueuedOutcome, ComposerRecoveryQueue } from './composer-recovery'
+export { recoverRejectedComposer, ComposerRecoveryQueue } from './composer-recovery'
 export type { ComposerRecoveryResult } from './composer-recovery'
 export { buildInputMessage } from '@chroxy/protocol'
 // #7376: the shared wording for a tool cut off by a terminated turn, re-exported
@@ -1113,8 +1113,6 @@ export {
   createDispatchTable,
   runDispatch,
   DISPATCH_TABLE_TYPES,
-  QUEUED_FLUSH_GRACE_MS,
-  clearQueuedFlushGraceTimers,
 } from './dispatch-table'
 export type {
   ClientStoreAdapter,

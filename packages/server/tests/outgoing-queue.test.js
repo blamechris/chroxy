@@ -485,3 +485,23 @@ describe('outgoing-message queue (#5936)', () => {
     })
   })
 })
+
+describe('holdsQueuedInput (#10088)', () => {
+  it('is true while the send waits in the outgoing queue and false once it is cleared silently', () => {
+    const session = new BaseSession({ cwd: '/tmp' })
+    session.enqueueOutgoingMessage({ prompt: 'p', attachments: [], sendOptions: { clientMessageId: 'q1' } })
+    assert.equal(session.holdsQueuedInput('q1'), true)
+    assert.equal(session.holdsQueuedInput('other'), false)
+    session.clearOutgoingQueue({ emit: false })
+    assert.equal(session.holdsQueuedInput('q1'), false)
+  })
+
+  it('a CLI session also counts its startup queue', () => {
+    const session = new CliSession({ cwd: '/tmp' })
+    session._pendingQueue.push({ prompt: 'p', attachments: [], options: { clientMessageId: 'q2' } })
+    assert.equal(session.holdsQueuedInput('q2'), true)
+    session._pendingQueue.length = 0
+    assert.equal(session.holdsQueuedInput('q2'), false)
+    session.destroy()
+  })
+})

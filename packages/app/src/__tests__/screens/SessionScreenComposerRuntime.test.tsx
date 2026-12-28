@@ -5,7 +5,7 @@ import renderer, { act } from 'react-test-renderer';
 import { View, Text, TouchableOpacity } from 'react-native';
 import { InputBar, type InputBarHandle } from '../../components/InputBar';
 import { useDictationComposer } from '../../hooks/useDictationComposer';
-import { ComposerRecoveryQueue, recoverRejectedComposer, awaitsQueuedOutcome, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, applyInputAcknowledgement, beginInputDelivery, cancelInputDelivery } from '@chroxy/store-core';
+import { ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, applyInputAcknowledgement, beginInputDelivery } from '@chroxy/store-core';
 import { toWireAttachments, MAX_ATTACHMENTS, type Attachment } from '../../utils/attachments';
 const noop = () => { };
 const styles: any = {};
@@ -55,7 +55,8 @@ const body = `
   ${section('  const handleRemoveAttachment =', '  const handleKeyPress =')}
   ${section('  const addAttachment =', '  const handleCamera =')}
   ${section('  const handleSendImpl =', '  // Refresh the live implementation')}
-  publishApi({setActiveSessionId,setTranscript,handleMicPress,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
+  ${section('  const handleRestoreNotSent =', '  const toggleSelection =')}
+  publishApi({handleRestoreNotSent,setActiveSessionId,setTranscript,handleMicPress,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
 `;
 const ui = `  return <View>      {composerRecovery && (
         <View style={styles.composerRecovery} testID="composer-recovery" accessibilityRole="alert">
@@ -95,9 +96,9 @@ const ui = `  return <View>      {composerRecovery && (
 const javascript = ts.transpileModule(`function Host(){${body}${ui}}`, {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText;
-const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'awaitsQueuedOutcome', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', 'useSpeech', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, awaitsQueuedOutcome, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS, () => speechHook());
+const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', 'useSpeech', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS, () => speechHook());
 const switchTo = (id: string) => act(() => { ackStore.setState({ activeSessionId: id }); deliveryState.activeSessionId = id; api.setActiveSessionId(id); });
-function mount() { speechHook = stubSpeech; subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', serverCapabilities: {}, sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
+function mount() { speechHook = stubSpeech; subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
 function reject(id: string, status = 'rejected', retrySafe = true, sid = 's1') {
     const msg = { type: 'input_ack', clientMessageId: id, sessionId: sid, status, delivery: 'not_dispatched', retrySafe, dedupScope: 'process' };
     deliveryState = { ...deliveryState, sessionStates: { ...deliveryState.sessionStates, [sid]: { messages: [], inputDeliveries: applyInputAcknowledgement(deliveryState.sessionStates[sid].inputDeliveries, msg) } } };
@@ -234,78 +235,6 @@ it.each([['accepted', true], ['uncertain', true], ['rejected', false]])('never r
     expect(api.pendingAttachments).toHaveLength(0);
     expect(api.recoveredComposersRef.current.hasWork).toBe(false);
     expect(sent).toHaveLength(1);
-    act(() => tree.unmount());
-});
-function ackAs(id: string, status: string, delivery: string, retrySafe = false, sid = 's1') {
-    const msg = { type: 'input_ack', clientMessageId: id, sessionId: sid, status, delivery, retrySafe, dedupScope: 'process' };
-    deliveryState = { ...deliveryState, sessionStates: { ...deliveryState.sessionStates, [sid]: { messages: [], inputDeliveries: applyInputAcknowledgement(deliveryState.sessionStates[sid].inputDeliveries, msg) } } };
-    ackStore.setState(deliveryState);
-}
-// #10088: a queued send keeps its snapshot until its final outcome, against a server that sends one.
-const advertiseQueuedOutcome = () => act(() => { deliveryState = { ...deliveryState, serverCapabilities: { queuedOutcomeV1: true } }; ackStore.setState(deliveryState); });
-it('a queued send later rejected as not dispatched has its text offered back', () => {
-    const tree = mount();
-    advertiseQueuedOutcome();
-    draft(tree, 'queued original');
-    act(() => api.handleSendImpl());
-    const id = sent[0].options.clientMessageId;
-    act(() => ackAs(id, 'queued', 'queued'));
-    expect(api.inputRef.current.getValue()).toBe('');
-    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
-    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
-    expect(api.inputRef.current.getValue()).toBe('queued original');
-    expect(sent).toHaveLength(1);
-    act(() => tree.unmount());
-});
-it('a queued send cancelled out of the queue releases its snapshot and offers nothing (#10088)', () => {
-    const tree = mount();
-    advertiseQueuedOutcome();
-    draft(tree, 'queued original');
-    act(() => api.handleSendImpl());
-    const id = sent[0].options.clientMessageId;
-    act(() => ackAs(id, 'queued', 'queued'));
-    act(() => { deliveryState = { ...deliveryState, sessionStates: { ...deliveryState.sessionStates, s1: { messages: [], inputDeliveries: cancelInputDelivery(deliveryState.sessionStates.s1.inputDeliveries, id) } } }; ackStore.setState(deliveryState); });
-    expect(api.inputRef.current.getValue()).toBe('');
-    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
-    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
-    expect(api.inputRef.current.getValue()).toBe('');
-    act(() => tree.unmount());
-});
-it('against a server that does not advertise queued outcomes, queued releases the snapshot as before', () => {
-    const tree = mount();
-    draft(tree, 'queued original');
-    act(() => api.handleSendImpl());
-    const id = sent[0].options.clientMessageId;
-    act(() => ackAs(id, 'queued', 'queued'));
-    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
-    expect(api.inputRef.current.getValue()).toBe('');
-    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
-    act(() => tree.unmount());
-});
-it('queued, then a duplicate of the queued send, then rejected: the text is offered back', () => {
-    const tree = mount();
-    advertiseQueuedOutcome();
-    draft(tree, 'queued original');
-    act(() => api.handleSendImpl());
-    const id = sent[0].options.clientMessageId;
-    act(() => ackAs(id, 'queued', 'queued'));
-    act(() => ackAs(id, 'duplicate', 'queued'));
-    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
-    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
-    expect(api.inputRef.current.getValue()).toBe('queued original');
-    act(() => tree.unmount());
-});
-it('a queued send that ran is never offered back, even for a stray later rejection', () => {
-    const tree = mount();
-    advertiseQueuedOutcome();
-    draft(tree, 'queued original');
-    act(() => api.handleSendImpl());
-    const id = sent[0].options.clientMessageId;
-    act(() => ackAs(id, 'queued', 'queued'));
-    act(() => ackAs(id, 'accepted', 'dispatch_started'));
-    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
-    expect(api.inputRef.current.getValue()).toBe('');
-    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
     act(() => tree.unmount());
 });
 it('protects a newer asynchronous picker attachment before React commits', async () => {
@@ -723,4 +652,18 @@ describe('per-session composer drafts (#9950)', () => {
         expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['late']);
         act(() => t.unmount());
     });
+});
+
+// #10088: Edit on a "Not sent" bubble puts its text back, only into an empty composer.
+it('the Edit on a not-sent bubble restores its text into an empty composer, and never over a draft', () => {
+    const tree = mount();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    act(() => api.handleRestoreNotSent('b1', 'unsent text'));
+    expect(api.inputRef.current.getValue()).toBe('unsent text');
+    expect(alert).not.toHaveBeenCalled();
+    act(() => api.handleRestoreNotSent('b2', 'another unsent'));
+    expect(api.inputRef.current.getValue()).toBe('unsent text');
+    expect(alert).toHaveBeenCalledTimes(1);
+    alert.mockRestore();
+    act(() => tree.unmount());
 });

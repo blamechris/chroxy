@@ -116,6 +116,29 @@ describe('MessageBubble "Not sent" label (#9795)', () => {
     expect(tree.root.findAllByProps({ testID: 'msg-queued-cancel-uin-1' })).toHaveLength(0);
   });
 
+  it('#10088: a not-sent bubble offers Edit, which hands its text to onRestoreNotSent; an unmarked one has none', () => {
+    const onRestoreNotSent = jest.fn();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MessageBubble
+          message={makeQueuedUserMessage({ content: 'put me back', notSent: 'refused' })}
+          onRestoreNotSent={onRestoreNotSent}
+          isSelected={false}
+          isSelecting={false}
+          onLongPress={() => {}}
+          onPress={() => {}}
+          onOpenDetail={() => {}}
+          onSelectOption={() => {}}
+        />,
+      );
+    });
+    act(() => { tree.root.findByProps({ testID: 'msg-not-sent-restore-uin-1' }).props.onPress(); });
+    expect(onRestoreNotSent).toHaveBeenCalledWith('uin-1', 'put me back');
+    const plain = renderMarked(makeQueuedUserMessage(), false);
+    expect(plain.root.findAllByProps({ testID: 'msg-not-sent-restore-uin-1' })).toHaveLength(0);
+  });
+
   it('an unmarked bubble has no "Not sent", and a queued one still shows Queued', () => {
     const plain = renderMarked(makeQueuedUserMessage(), false);
     expect(plain.root.findAllByProps({ testID: 'msg-not-sent-uin-1' })).toHaveLength(0);

@@ -25,10 +25,12 @@ const WS = {}
 const SEED_TEXT_MARK = 'the archived question about flags'
 
 describe('continuation seed on the first input (#8866)', () => {
-  let mgr, session, ctx, client, calls, admission
+  let mgr, session, ctx, client, calls, admission, queuedIds
   beforeEach(() => {
     mgr = new SessionManager({ skipPreflight: true, maxSessions: 3, stateFilePath: tmpState() })
     session = createMockSession()
+    queuedIds = new Set()
+    session.holdsQueuedInput = (id) => queuedIds.has(id)
     calls = []
     admission = { status: 'accepted', delivery: 'dispatch_started' }
     session.sendMessage = (text, attachments, opts) => {
@@ -49,7 +51,7 @@ describe('continuation seed on the first input (#8866)', () => {
         recordUserInput: (...a) => mgr.recordUserInput(...a),
         recordUserIntent: (id) => mgr.recordUserIntent(id),
         touchActivity: (id) => mgr.touchActivity(id),
-        claimContinuationSeed: (id) => mgr.claimContinuationSeed(id),
+        claimContinuationSeed: (id, mid) => mgr.claimContinuationSeed(id, mid),
         settleContinuationSeed: (id, token, ok) => mgr.settleContinuationSeed(id, token, ok),
         refreshContinuationSeedClaim: (id, token) => mgr.refreshContinuationSeedClaim(id, token),
         getHistoryCount: () => 0,
@@ -152,10 +154,25 @@ describe('continuation seed on the first input (#8866)', () => {
       await send('second', 'u2')
       assert.equal(calls.length, 1, 'still held: the second input is refused')
     })
-    it('a claim nothing refreshes (a silent queue clear) still expires: counted consumed, never attached twice', async () => {
+    it('a claim past its TTL whose send is still queued stays held, and its later rejection returns the seed', async () => {
       const TTL = 2 * 60 * 1000
       admission = QUEUED
       await send('first', 'u1')
+      queuedIds.add('u1')
+      mgr._continuationSeeds.get('s1').claimedAt = Date.now() - TTL - 60_000
+      await send('second', 'u2')
+      assert.equal(calls.length, 1, 'still held: the second input is refused')
+      queuedIds.delete('u1') // flushed
+      calls[0].opts.onInputAdmission({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'not_admitted' })
+      assert.equal(pending(), true)
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
+    })
+    it('a claim whose send left the queue without running (the queue cleared silently) expires: counted consumed, never attached twice', async () => {
+      const TTL = 2 * 60 * 1000
+      admission = QUEUED
+      await send('first', 'u1')
+      queuedIds.add('u1')
+      queuedIds.delete('u1') // clearOutgoingQueue({ emit: false }): no frame, the id is gone
       mgr._continuationSeeds.get('s1').claimedAt = Date.now() - TTL - 1000
       admission = { status: 'accepted', delivery: 'dispatch_started' }
       await send('second', 'u2')
