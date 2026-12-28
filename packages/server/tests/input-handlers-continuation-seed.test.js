@@ -163,11 +163,74 @@ describe('continuation seed on the first input (#8866)', () => {
     assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
   })
 
-  it('a provider that reports no admission at all settles it as consumed when its call returns', async () => {
+  it('a send that returns with no outcome wrote nothing: the claim comes back and the next input carries it (#10114)', async () => {
     admission = null
     await send('first', 'u1')
+    assert.equal(pending(), true, 'still owed')
+    assert.equal(mgr._continuationSeeds.get('s1').claimed, false, 'and not stuck claimed')
+    admission = { status: 'accepted', delivery: 'dispatch_started' }
+    await send('second', 'u2')
+    assert.ok(calls[1].text.includes(SEED_TEXT_MARK), 'the next input carries the transcript')
     assert.equal(pending(), false)
   })
+
+  for (const [how, end] of [['resolves', (p) => p.resolve()], ['rejects', (p) => p.reject(new Error('gone'))]]) {
+    it(`an async send that ${how} with no outcome returns the claim; the next input carries it (#10114)`, async () => {
+      let call
+      session.sendMessage = (text, attachments, opts) => {
+        calls.push({ text, opts })
+        return new Promise((resolve, reject) => { call = { resolve, reject } })
+      }
+      await send('first', 'u1')
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, true, 'premise: held while the call runs')
+      end(call)
+      await new Promise((r) => setImmediate(r))
+      assert.equal(pending(), true)
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
+      session.sendMessage = (text, attachments, opts) => { calls.push({ text, opts }); opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' }) }
+      await send('second', 'u2')
+      assert.ok(calls[1].text.includes(SEED_TEXT_MARK))
+      assert.equal(pending(), false)
+    })
+
+    it(`an UNCERTAIN outcome, then a call that ${how}, stays consumed: the transcript is not replayed (#10114)`, async () => {
+      let call
+      session.sendMessage = (text, attachments, opts) => {
+        calls.push({ text, opts })
+        return new Promise((resolve, reject) => {
+          call = { resolve, reject }
+          opts.onInputAdmission?.({ status: 'uncertain', delivery: 'unknown', retrySafe: false, reason: 'turn_start_uncertain' })
+        })
+      }
+      await send('first', 'u1')
+      assert.equal(pending(), false, 'consumed at the uncertain outcome')
+      end(call)
+      await new Promise((r) => setImmediate(r))
+      assert.equal(pending(), false, 'the settle does not bring it back')
+      session.sendMessage = (text, attachments, opts) => { calls.push({ text, opts }); opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' }) }
+      await send('second', 'u2')
+      assert.equal(calls[1].text, 'second', 'the next input is plain')
+    })
+
+    it(`an ACCEPTED outcome, then a call that ${how}, consumes it exactly once (#10114)`, async () => {
+      let call
+      const settles = []
+      const realSettle = ctx.sessions.sessionManager.settleContinuationSeed
+      ctx.sessions.sessionManager.settleContinuationSeed = (id, token, ok) => { settles.push(ok); return realSettle(id, token, ok) }
+      session.sendMessage = (text, attachments, opts) => {
+        calls.push({ text, opts })
+        return new Promise((resolve, reject) => {
+          call = { resolve, reject }
+          opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
+        })
+      }
+      await send('first', 'u1')
+      end(call)
+      await new Promise((r) => setImmediate(r))
+      assert.equal(pending(), false)
+      assert.deepEqual(settles, [true], 'settled once, as consumed')
+    })
+  }
 
   it('while the first input is unresolved a SECOND input is refused (retry-safe), not sent without the transcript', async () => {
     admission = null
@@ -178,6 +241,7 @@ describe('continuation seed on the first input (#8866)', () => {
     assert.equal(calls.length, 1)
     await send('second', 'u2')
     assert.equal(calls.length, 1, 'the second input was never dispatched')
+    calls[0].opts.onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
     finish(); await first
     assert.equal(pending(), false)
     await send('third', 'u3')

@@ -1057,7 +1057,8 @@ async function handleInput(ws, client, msg, ctx) {
   // that refuses selected context, like BYOK with attachments, is unaffected).
   // It is consumed when the provider ADMITS the input, and also when admission
   // is UNCERTAIN (re-sending the transcript twice is worse than losing it once);
-  // a definite rejection or a throw returns it to pending. While a claim is
+  // a definite rejection, a throw or a send that settles with no outcome at all
+  // (#10114: nothing was written) returns it to pending. While a claim is
   // unresolved a second input is REFUSED, so nothing can become the first
   // delivered input without the transcript. The claim is observed through an
   // admission callback passed whenever a seed is claimed, separately from the
@@ -1294,20 +1295,23 @@ async function handleInput(ws, client, msg, ctx) {
   //
   if (!inputRecord) commitForwardedEffects()
 
-  // #8866: a claimed seed whose provider reported no admission by the time
-  // sendMessage returned. Every in-tree provider reports it (base/sdk/cli/
-  // claude-tui/jsonl-subprocess incl. codex-exec and gemini, byok, acp, codex
-  // app-server); one that does not is treated as having taken the input once its
-  // call settles (a rejected call included: no signal means uncertain, and
-  // uncertain counts as consumed). A synchronous return settles it now.
+  // #8866 / #10114: a claimed seed whose provider reported no admission while its
+  // call ran. Every in-tree provider reports one before its send settles on every
+  // branch that writes the prompt (sdk, cli and docker, claude-tui, jsonl-subprocess
+  // incl. codex-exec and gemini, byok, acp, codex app-server), and an outcome it
+  // cannot know is reported as `uncertain`, which consumed it above. So a send that
+  // settles with no outcome wrote nothing (claude-sdk's Stop during its folder check,
+  // a destroy, a throw before the write): the claim is returned and the next input
+  // carries the transcript, the rule a queued item's flush follows (#10103). A
+  // rejected call included; a synchronous return settles it now.
   // #10103: only the claim this call took; one a queued item's flush takes later is
   // settled by that send's own admission.
   if (firstClaim && heldClaim === firstClaim) {
     if (sendResult && typeof sendResult.then === 'function') {
-      const settleFirst = () => { if (heldClaim === firstClaim) settleSeed(true) }
+      const settleFirst = () => { if (heldClaim === firstClaim) settleSeed(false) }
       sendResult.then(settleFirst, settleFirst)
     } else {
-      settleSeed(true)
+      settleSeed(false)
     }
   }
 }

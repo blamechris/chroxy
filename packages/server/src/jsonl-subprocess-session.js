@@ -410,11 +410,21 @@ export class JsonlSubprocessSession extends BaseSession {
     // executable launched: ENOENT/EACCES arrive asynchronously via `error`.
     // Attach both admission listeners immediately, before any other setup, and
     // distinguish launch failure from errors after the child's `spawn` event.
+    // #10114: and this call settles only once one of them has reported. The input
+    // handler reads a send that settles with no outcome as one that wrote nothing
+    // (its continuation seed is owed again); here argv is already handed to a child,
+    // so the outcome must come first.
     let admissionReported = false
+    let launchDecided
+    const launchOutcome = new Promise((resolve) => { launchDecided = resolve })
     const reportAdmissionOnce = (admission) => {
       if (admissionReported) return
       admissionReported = true
-      reportInputAdmission(sendOptions, admission)
+      try {
+        reportInputAdmission(sendOptions, admission)
+      } finally {
+        launchDecided()
+      }
     }
     proc.once('spawn', () => {
       reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
@@ -570,5 +580,6 @@ export class JsonlSubprocessSession extends BaseSession {
         message: labeled || err.message || `Failed to spawn ${Klass.providerName}`,
       })
     })
+    await launchOutcome
   }
 }
