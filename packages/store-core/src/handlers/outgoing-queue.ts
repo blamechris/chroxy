@@ -672,16 +672,21 @@ export interface PendingTurnState {
  * emits `result`, `agent_idle` and `session_stopped` for it, and they can land after the new
  * send). Such a turn must survive them whole (placeholder, owner and `'pending'` stream id) so
  * the send's own `message_queued` echo can still retire and mark it. A turn re-armed for a revived
- * CLI start (`fromFlush`) is past that point, and so is a send acknowledged as running
- * (any status but `uncertain` or `queued`). With no acknowledgement ever arriving (an older
- * daemon) the turn is still bounded by the send's own safety-net timer and by `stream_start`.
+ * CLI start (`fromFlush`) is past that point, and so is a send the daemon acknowledged (any status
+ * but `uncertain`, or ever `queued`: its echo has already come). With no acknowledgement ever
+ * arriving (an older daemon) the turn is still bounded by `stream_start` and the send's own
+ * safety-net timer: 5s in the dashboard, and in the app the server's stall window
+ * (`streamStallTimeoutMs`, 300s by default), not 5s.
  */
 export function holdsUnackedFakedTurn(ss: PendingTurnState): boolean {
   const owner = ss.pendingClientMessageId
   if (owner == null || ss.streamingMessageId !== 'pending') return false
   if (ss.messages.some((m) => m.id === 'thinking' && m.pendingArm?.fromFlush === true)) return false
-  const status = ss.inputDeliveries?.[owner]?.status
-  return status === undefined || status === 'uncertain' || status === 'queued'
+  const record = ss.inputDeliveries?.[owner]
+  // The daemon announces a queued send (`message_queued`) before it acknowledges it `queued`, so a
+  // send that was ever acknowledged queued has been through its echo: it is past this rule.
+  if (record?.wasQueued === true) return false
+  return record === undefined || record.status === 'uncertain'
 }
 
 /**

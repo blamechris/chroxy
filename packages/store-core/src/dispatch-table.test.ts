@@ -3556,6 +3556,19 @@ describe('shared dispatch table', () => {
         expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1'])
       })
 
+      it('a re-armed turn whose placeholder was removed ends with its own Stop, queued ack on record', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'uin-1', status: 'queued', delivery: 'queued', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+        flush(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        // A thinking stream_start removes the placeholder (the client handler does this; stand in for it).
+        env.sessions.s1.messages = env.sessions.s1.messages.filter((m) => m.id !== 'thinking')
+        stoppedTurnFrames(env)
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+      })
+
       it('a lone session_stopped for an acknowledged send retires its turn', () => {
         const env = sentAfterStop()
         dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'uin-1', status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })

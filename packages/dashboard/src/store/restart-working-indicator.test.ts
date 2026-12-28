@@ -198,6 +198,21 @@ describe('the working indicator across a revival start (#10113)', () => {
     expect(session().streamingMessageId).toBeNull()
   })
 
+  it('a re-armed turn whose placeholder a thinking stream_start removed ends with its own Stop, even with the queued ack on record', () => {
+    sendAfterStop()
+    send({ type: 'message_queued', clientMessageId: 'mine', text: 'hello again', queueLength: 1 })
+    send({ type: 'input_ack', clientMessageId: 'mine', status: 'queued', delivery: 'queued', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
+    expect(session().streamingMessageId).toBe('pending')
+    send({ type: 'stream_start', messageId: 'th-1', thinking: true })
+    expect(hasThinking()).toBe(false)
+    send({ type: 'result' })
+    send({ type: 'agent_idle' })
+    send({ type: 'session_stopped', code: 0 })
+    expect(session().streamingMessageId).toBeNull()
+    expect(session().pendingClientMessageId).toBeNull()
+  })
+
   it('clears on a server error during the wait', () => {
     sendAfterStop()
     queuedThenFlushed()
