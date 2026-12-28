@@ -230,7 +230,7 @@ describe('continuation seed: inputs that do not come through the input handler (
     assert.equal(writes.filter(carriesTranscript).length, 1)
   })
 
-  it('a wake while another input\'s claim is open is rejected and nothing is written', async () => {
+  it('a wake while another input\'s claim is open is refused (seed-pending) and nothing is written', async () => {
     const t = boot()
     await t.startChild()
     Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
@@ -239,8 +239,163 @@ describe('continuation seed: inputs that do not come through the input handler (
       text: 'Background work stopped; continue.', messageId: 'chroxy-bg-3', stillWanted: () => true, release: () => { released++ },
     })
     await settle()
-    assert.equal(outcome, 'rejected')
+    assert.equal(outcome, 'seed-pending', 'the caller is told why, so it can keep the wake')
     assert.equal(released, 1, 'the caller saw the rejection')
     assert.deepEqual(writes, [])
+  })
+})
+
+const ciSnapshot = (number = 7, headRefOid = 'h1') => ({
+  pr: { number, headRefOid, title: 'T', url: null },
+  repo: null,
+  checks: { counts: { total: 2, passed: 2, failed: 0, pending: 0 } },
+})
+const CI_LINE = 'CI finished on PR #7: 2 of 2 checks passed. You did not need to poll for this.'
+
+/** The CI watcher from its production builder, listening for releases and seed settles. */
+function ciWatcher(mgr, sid) {
+  const watcher = buildSessionCiWatcher({ config: {}, sessionManager: mgr, survey: async () => null })
+  watcher._attachReleases()
+  // `_fire` runs once the sweep has recorded the head it announces.
+  watcher._stateFor(sid).lastFired = { number: 7, headRefOid: 'h1' }
+  return watcher
+}
+const ticks = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
+
+describe('continuation seed: a wake refused because the seed cannot be claimed is kept and delivered later (#10116)', () => {
+  it('a CI wake while another input\'s claim is open is parked; when that claim is returned, the wake is delivered with the transcript', async () => {
+    const t = boot()
+    await t.startChild()
+    Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
+    const watcher = ciWatcher(t.mgr, t.sid)
+    try {
+      watcher._fire(t.sid, ciSnapshot(), 'success')
+      await ticks()
+      assert.deepEqual(writes, [], 'nothing sent while the claim is open')
+      assert.equal(watcher._deferred.get(t.sid)?.has(7), true, 'the wake is parked')
+      t.mgr.settleContinuationSeed(t.sid, 'other', false) // the other input wrote nothing
+      await ticks()
+      assert.equal(writes.length, 1, 'the parked wake was delivered')
+      assert.ok(carriesTranscript(writes[0]) && writes[0].endsWith(`User request:\n${CI_LINE}`), 'with the transcript')
+      assert.equal(t.held(), undefined, 'consumed')
+      assert.equal(watcher._deferred.has(t.sid), false, 'delivered once')
+    } finally {
+      watcher.stop()
+    }
+  })
+
+  it('a parked CI wake is delivered as the plain line once the other input consumed the seed', async () => {
+    const t = boot()
+    await t.startChild()
+    Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
+    const watcher = ciWatcher(t.mgr, t.sid)
+    try {
+      watcher._fire(t.sid, ciSnapshot(), 'success')
+      await ticks()
+      assert.deepEqual(writes, [])
+      t.mgr.settleContinuationSeed(t.sid, 'other', true)
+      await ticks()
+      assert.deepEqual(writes, [CI_LINE], 'delivered, plain')
+    } finally {
+      watcher.stop()
+    }
+  })
+})
+
+/** A claude-tui stand-in: the PTY route types into it; its sendMessage records a turn. */
+function fakeTui() {
+  class FakeTui extends EventEmitter {
+    static isClaudeTui = true
+    constructor() {
+      super()
+      this.isRunning = false
+      this.typed = []
+      this.turns = []
+    }
+
+    writeTerminalInput(text) { this.typed.push(text); return true }
+    sendMessage(prompt, _attachments, opts = {}) {
+      this.turns.push(String(prompt))
+      opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
+      return Promise.resolve()
+    }
+
+    destroy() {}
+  }
+  return new FakeTui()
+}
+
+function bootTui() {
+  const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: dir, stateFilePath: join(dir, `state-${Math.random().toString(36).slice(2)}.json`) })
+  managers.push(mgr)
+  const session = fakeTui()
+  mgr._sessions.set('tui-1', { session, name: 'TUI', cwd: dir })
+  mgr._continuationSeeds.set('tui-1', { seed: seedOf(MARK), claimed: false, claimedAt: 0, token: null })
+  const ctx = nsCtx({
+    sessionManager: mgr,
+    send: mock.fn(),
+    broadcast: mock.fn(),
+    broadcastToSession: mock.fn(),
+    updatePrimary: mock.fn(),
+    getPrimary: mock.fn(),
+    claimPrimary: mock.fn(() => ({})),
+    checkpointManager: { createCheckpoint: mock.fn(() => Promise.resolve()) },
+    permissionSessionMap: new Map(),
+    questionSessionMap: new Map(),
+    pendingPermissions: new Map(),
+    clients: new Map(),
+  })
+  const client = { id: 'c1', activeSessionId: 'tui-1', clientCapabilities: new Set(['input_context_v1']) }
+  return {
+    mgr, sid: 'tui-1', session,
+    typeInPane: (data) => handleSessionMessage(WS, client, { type: 'terminal_input', sessionId: 'tui-1', data }, ctx),
+  }
+}
+
+describe('continuation seed: claude-tui wakes (#10116)', () => {
+  it('a wake while the transcript is owed goes through sendMessage with the transcript, not the PTY', async () => {
+    const t = bootTui()
+    const watcher = ciWatcher(t.mgr, t.sid)
+    try {
+      watcher._fire(t.sid, ciSnapshot(), 'success')
+      await ticks()
+      assert.deepEqual(t.session.typed, [], 'nothing typed into the PTY')
+      assert.equal(t.session.turns.length, 1)
+      assert.ok(t.session.turns[0].includes(MARK) && t.session.turns[0].endsWith(`User request:\n${CI_LINE}`))
+      assert.equal(t.mgr._continuationSeeds.has(t.sid), false, 'consumed')
+    } finally {
+      watcher.stop()
+    }
+  })
+
+  it('pane-only use forfeits the seed; a later CI wake is delivered to the PTY', async () => {
+    const t = bootTui()
+    await t.typeInPane('hello from the pane\r')
+    assert.deepEqual(t.session.typed, ['hello from the pane\r'], 'premise: the line reached the PTY')
+    assert.equal(t.mgr._continuationSeeds.has(t.sid), false, 'the seed was forfeited')
+    const note = t.mgr.getHistory(t.sid).find((e) => e.type === 'message' && e.messageType === 'system' && /archived conversation was not sent/.test(e.content))
+    assert.ok(note, 'the history says the transcript was not sent')
+    const watcher = ciWatcher(t.mgr, t.sid)
+    try {
+      watcher._fire(t.sid, ciSnapshot(), 'success')
+      await ticks()
+      assert.deepEqual(t.session.typed.slice(1), [`${CI_LINE}\r`], 'the CI wake was typed into the PTY')
+      assert.equal(t.session.turns.length, 0)
+    } finally {
+      watcher.stop()
+    }
+  })
+
+  it('a line submitted while another input\'s claim is open leaves the seed to that claim', async () => {
+    const t = bootTui()
+    Object.assign(t.mgr._continuationSeeds.get(t.sid), { claimed: true, claimedAt: Date.now(), token: 'other' })
+    await t.typeInPane('hello\r')
+    assert.equal(t.mgr._continuationSeeds.get(t.sid)?.claimed, true, 'not forfeited under an open claim')
+  })
+
+  it('keystrokes without a submitted line do not forfeit the seed', async () => {
+    const t = bootTui()
+    await t.typeInPane('partial')
+    assert.equal(t.mgr._continuationSeeds.has(t.sid), true)
   })
 })

@@ -613,3 +613,41 @@ describe('TurnDriver — dispatch-time admission (#9242)', () => {
     assert.equal(r.err?.code, 'NOT_ADMITTED')
   })
 })
+
+describe('TurnDriver — a refusal reported with no session event (#10116)', () => {
+  it('a queued turn refused at its flush ends at once with SEND_FAILED, releasing the session', async () => {
+    const { sm, addSession } = mkStub()
+    const session = addSession('s1')
+    driver = new TurnDriver({ sessionManager: sm })
+    const p = driver.driveTurn('s1', 'queued prompt', { label: 'sched' })
+    // The provider queued it; later its flush refuses it and reports only the admission.
+    session.sent[0].opts.onInputAdmission({ status: 'queued', delivery: 'queued' })
+    assert.equal((await settleOrPending(p)).kind, 'pending', 'queued is not an outcome')
+    session.sent[0].opts.onInputAdmission({
+      status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+      reason: 'continuation_seed_unpersisted', message: 'nothing was sent',
+    })
+    const out = await settleOrPending(p)
+    assert.equal(out.kind, 'rejected')
+    assert.ok(out.err instanceof TurnError)
+    assert.equal(out.err.code, 'SEND_FAILED')
+    assert.equal(out.err.message, 'nothing was sent')
+    // The mutex was released: the next turn starts.
+    const next = driver.driveTurn('s1', 'next')
+    await flush()
+    assert.equal(session.sent.length, 2)
+    sm.ev('s1', 'result', { cost: 0, duration: 1, usage: {} })
+    await next
+  })
+
+  it('a refusal after the turn already ended is ignored', async () => {
+    const { sm, addSession } = mkStub()
+    const session = addSession('s1')
+    driver = new TurnDriver({ sessionManager: sm })
+    const p = driver.driveTurn('s1', 'hi')
+    sm.ev('s1', 'result', { cost: 0, duration: 1, usage: {} })
+    await p
+    session.sent[0].opts.onInputAdmission({ status: 'rejected', delivery: 'not_dispatched', message: 'late' })
+    assert.equal((await settleOrPending(p)).kind, 'resolved')
+  })
+})

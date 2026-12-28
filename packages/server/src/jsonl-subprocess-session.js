@@ -434,6 +434,8 @@ export class JsonlSubprocessSession extends BaseSession {
     // outcome before it rejects. If the admission listeners themselves were never
     // attached, nothing will report the launch, so the outcome is `uncertain` (consumed).
     let admissionListening = false
+    let rl = null
+    let abandoned = false
     try {
       proc.once('spawn', () => {
         reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
@@ -468,7 +470,7 @@ export class JsonlSubprocessSession extends BaseSession {
       let stderrBuf = ''
       let rawStderrBuf = ''
 
-      const rl = createInterface({ input: proc.stdout })
+      rl = createInterface({ input: proc.stdout })
 
       rl.on('line', (line) => {
         if (this._destroying) return
@@ -507,9 +509,14 @@ export class JsonlSubprocessSession extends BaseSession {
       guardChildStreams(proc, { destroying: () => this._destroying, log, label: Klass.providerName })
 
       proc.on('close', (code) => {
-        this._process = null
-        this._isBusy = false
-        this._busyClearedOwed = false
+        // #10116: only this turn's child clears the session's state; an abandoned one
+        // (its wiring threw) was already cleared and must not touch a later turn's.
+        if (abandoned) return
+        if (this._process === proc || this._process === null) {
+          this._process = null
+          this._isBusy = false
+          this._busyClearedOwed = false
+        }
         // #4881: capture-and-clear BEFORE the _destroying short-circuit so the
         // flag never leaks past a close even when destroy() fires first.
         // Mirrors CliSession._handleChildClose (#4602).
@@ -564,9 +571,12 @@ export class JsonlSubprocessSession extends BaseSession {
       })
 
       proc.on('error', (err) => {
-        this._process = null
-        this._isBusy = false
-        this._busyClearedOwed = false
+        if (abandoned) return
+        if (this._process === proc || this._process === null) {
+          this._process = null
+          this._isBusy = false
+          this._busyClearedOwed = false
+        }
         // Spawn-level error (ENOENT, EACCES, etc.) means the argv never
         // reached a real process — revert `_skillsPrepended` so the next
         // sendMessage retry still injects the prepend bucket (#3225). We
@@ -598,7 +608,8 @@ export class JsonlSubprocessSession extends BaseSession {
           message: 'The provider process was started but could not be wired up; it may have received the input. Check the session before resending.',
         })
       }
-      this._abandonLaunchedChild(proc, err)
+      abandoned = true
+      this._abandonLaunchedChild(proc, err, rl)
       throw err
     } finally {
       await launchOutcome
@@ -610,14 +621,21 @@ export class JsonlSubprocessSession extends BaseSession {
    * exit, so it is killed and the session is left idle (not stuck busy), and the throw is
    * surfaced as a session error. Every step is best-effort: this runs after something
    * already failed.
+   * Its readline and stderr listeners are detached; the close/error handlers, if they
+   * were attached, return early for an abandoned child.
    * @param {import('child_process').ChildProcess} proc
    * @param {unknown} err
+   * @param {import('readline').Interface|null} rl
    */
-  _abandonLaunchedChild(proc, err) {
+  _abandonLaunchedChild(proc, err, rl) {
     const Klass = this.constructor
-    if (this._process === proc) this._process = null
-    this._isBusy = false
-    this._busyClearedOwed = false
+    if (this._process === proc || this._process === null) {
+      this._process = null
+      this._isBusy = false
+      this._busyClearedOwed = false
+    }
+    try { rl?.close() } catch { /* best-effort */ }
+    try { proc?.stderr?.removeAllListeners?.('data') } catch { /* best-effort */ }
     // A late launch or stream error must not reach an emitter with no listener.
     for (const emitter of [proc, proc?.stdout, proc?.stderr]) {
       try { emitter?.on?.('error', () => {}) } catch { /* best-effort */ }

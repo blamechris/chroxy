@@ -60,9 +60,14 @@ const log = createLogger('session-wake')
 
 /**
  * Outcome of a wake attempt.
- * @typedef {'injected'|'busy'|'not-tui'|'no-session'|'pty-dead'|'empty-text'|'queued'|'rejected'|'pending'|'error'} WakeOutcome
+ * @typedef {'injected'|'busy'|'not-tui'|'no-session'|'pty-dead'|'empty-text'|'queued'|'rejected'|'pending'|'error'|'seed-pending'} WakeOutcome
  *   `queued`, `rejected`, `pending` and `error` belong to the turn-input route
- *   (#8301) only; the PTY route never returns them.
+ *   (#8301), and to a claude-tui wake that goes through `sendMessage` because its
+ *   archived transcript is still owed (#10116); the plain PTY route never returns them.
+ *   `seed-pending` (#10116): nothing was sent because the continued session's archived
+ *   transcript could not be claimed now (another input's claim is open, or the claim could
+ *   not be recorded durably). The caller keeps the wake and retries it on the manager's
+ *   `continuation_seed_settled` event.
  */
 
 /** Cap on injected text — one prompt line, not a payload. */
@@ -125,12 +130,23 @@ function outcomeForAdmission(admission) {
  * @param {{ clientMessageId?: string, admitAtFlush?: () => boolean, onAdmission?: (result: {outcome: 'injected'|'queued'|'rejected', line: string, clientMessageId: string|undefined, admission: object}) => void, seedSource?: { sessionManager: object, sessionId: string } }} opts
  * @returns {WakeOutcome}
  */
-function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmission, seedSource } = {}) {
+function wakeViaTurnInput(session, text, opts = {}) {
   if (!supportsDaemonTurnInput(session)) return 'not-tui'
   if (typeof session.sendMessage !== 'function') return 'not-tui'
   const line = sanitizeWakeText(text)
   if (line.length === 0) return 'empty-text'
+  return sendWakeLine(session, line, opts)
+}
 
+/**
+ * Hand a scrubbed wake line to `session.sendMessage` through the one claim-and-attach
+ * path (#10116), and map the provider's admission reports to a wake outcome.
+ * @param {object} session
+ * @param {string} line - already scrubbed (`sanitizeWakeText`), non-empty
+ * @param {object} opts - as `wakeViaTurnInput`
+ * @returns {WakeOutcome}
+ */
+function sendWakeLine(session, line, { clientMessageId, admitAtFlush, onAdmission, seedSource } = {}) {
   let outcome = null
   let dispatchNotified = false
   const notify = (mapped, admission) => {
@@ -175,7 +191,8 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
     // #10116: through the one claim-and-attach path every input takes. A wake that is the
     // first input a continued session writes carries the archived transcript (the line
     // itself is what history and the queue mirror show); one that queues claims it at its
-    // flush. A seed that cannot be claimed now refuses the wake, reported as `rejected`.
+    // flush. A seed that cannot be claimed now refuses the wake: `rejected` to
+    // `onAdmission`, and `seed-pending` to the caller, which keeps it for a retry.
     const sent = sendWithContinuationSeed({
       sessionManager: seedSource?.sessionManager,
       sessionId: seedSource?.sessionId,
@@ -191,7 +208,7 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
       },
       reportRefusal: true,
     })
-    if (sent.refused) return outcome ?? 'rejected'
+    if (sent.refused) return 'seed-pending'
     result = sent.result
   } catch (err) {
     log.warn(`wake sendMessage threw: ${err?.message || err}`)
@@ -229,10 +246,10 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
  * @param {Function} [opts.onAdmission] - turn-input route: called once with the
  *   final admission outcome (see `wakeViaTurnInput`).
  * @param {{ sessionManager: object, sessionId: string }} [opts.seedSource] - #10116:
- *   where this session's continuation seed lives. Every caller passes it: the
- *   turn-input route then carries the archived transcript when the wake is the first
- *   input a continued session writes, and the PTY route reports `busy` while it is
- *   still owed.
+ *   where this session's continuation seed lives. Every caller passes it: a wake that
+ *   is the first input a continued session writes then carries the archived transcript
+ *   (a claude-tui wake goes through `sendMessage` instead of the PTY while it is owed),
+ *   and one refused because the seed cannot be claimed now returns `seed-pending`.
  * @returns {WakeOutcome}
  */
 export function wakeSession(session, text, opts = {}) {
@@ -247,12 +264,16 @@ export function wakeSession(session, text, opts = {}) {
   // the marker without the method rather than throwing on the write below.
   if (typeof session.writeTerminalInput !== 'function') return 'not-tui'
   if (session.isRunning) return 'busy'
-  // #10116: a continued session still owes the model its archived transcript, and one
-  // typed line cannot carry it. Hold off (as for a busy prompt) until the person's first
-  // input has delivered it.
-  if (continuationSeedOwed(opts?.seedSource)) return 'busy'
   const line = sanitizeWakeText(text)
   if (line.length === 0) return 'empty-text'
+  // #10116: a continued session still owes the model its archived transcript, and a line
+  // typed into the PTY cannot carry it. Until it is delivered the wake goes through the
+  // TUI's `sendMessage`, which writes the line with the transcript as one turn (the same
+  // path a person's first chat input takes).
+  // A session with no `sendMessage` cannot carry it at all: hold off, as for a busy prompt.
+  if (continuationSeedOwed(opts?.seedSource)) {
+    return typeof session.sendMessage === 'function' ? sendWakeLine(session, line, opts) : 'busy'
+  }
   let ok
   try {
     ok = session.writeTerminalInput(`${line}\r`)

@@ -18,6 +18,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 let throwInGuard = 0
+// Throw later instead: when the child's runtime `error` listener is attached, the last
+// wiring step, so its `close` handler is already wired when the child is abandoned.
+let throwAtErrorWiring = 0
 const realGuard = await import('../src/child-stream-guard.js')
 mock.module('../src/child-stream-guard.js', {
   namedExports: {
@@ -27,7 +30,20 @@ mock.module('../src/child-stream-guard.js', {
         throwInGuard--
         throw new Error('stream guard wiring failed')
       }
-      return realGuard.guardChildStreams(...args)
+      const out = realGuard.guardChildStreams(...args)
+      if (throwAtErrorWiring > 0) {
+        throwAtErrorWiring--
+        const child = args[0]
+        const on = child.on
+        child.on = function (event, fn) {
+          if (event === 'error') {
+            child.on = on
+            throw new Error('error listener wiring failed')
+          }
+          return on.call(this, event, fn)
+        }
+      }
+      return out
     },
   },
 })
@@ -39,7 +55,7 @@ const { nsCtx } = await import('./test-helpers.js')
 
 const tmp = mkdtempSync(join(tmpdir(), 'jsonl-setup-throw-'))
 after(() => rmSync(tmp, { recursive: true, force: true }))
-afterEach(() => { throwInGuard = 0 })
+afterEach(() => { throwInGuard = 0; throwAtErrorWiring = 0 })
 
 const shimPath = join(tmp, 'shim.mjs')
 writeFileSync(shimPath, [
@@ -48,6 +64,15 @@ writeFileSync(shimPath, [
   'process.exit(0)',
 ].join('\n'))
 chmodSync(shimPath, 0o755)
+
+// A child that stays up for a while, so a later turn is still running when an abandoned
+// child's close arrives.
+const slowShimPath = join(tmp, 'slow-shim.mjs')
+writeFileSync(slowShimPath, [
+  '#!/usr/bin/env node',
+  `setTimeout(() => { process.stdout.write(${JSON.stringify(JSON.stringify({ type: 'done' }) + '\n')}); process.exit(0) }, 400)`,
+].join('\n'))
+chmodSync(slowShimPath, 0o755)
 
 const MARK = 'the archived question about flags'
 const waitFor = async (pred, what) => {
@@ -65,7 +90,7 @@ function makeProvider({ binary = process.execPath } = {}) {
     static get providerName() { return 'shim' }
     static get displayLabel() { return 'Shim' }
     static get messageIdPrefix() { return 'shim' }
-    _buildArgs(text) { handed.push(text); return [shimPath, text] }
+    _buildArgs(text) { handed.push(text); return [text === 'slow' ? slowShimPath : shimPath, text] }
     _buildChildEnv() { return process.env }
     _processJsonlLine(event, ctx) {
       if (event.type === 'done') {
@@ -107,6 +132,27 @@ describe('jsonl-subprocess: a throw in the wiring after spawn (#10116)', () => {
     const next = await order(session)
     assert.deepEqual(next.seen, ['accepted', 'settled'])
     await waitFor(() => !session._isBusy, 'the next turn ended')
+  })
+
+  it('an abandoned child (its close handler already wired) does not touch a later turn or emit for itself', async () => {
+    const { session } = makeProvider()
+    let results = 0
+    session.on('result', () => { results++ })
+    throwAtErrorWiring = 1
+    const { seen, error } = await order(session)
+    assert.deepEqual(seen, ['accepted', 'rejected'])
+    assert.match(error?.message ?? '', /error listener wiring failed/)
+    assert.equal(session._isBusy, false)
+    // A later turn starts at once and is still running when the abandoned child closes.
+    await session.sendMessage('slow', undefined, {})
+    const live = session._process
+    assert.ok(live, 'premise: the later turn has a child')
+    await new Promise((r) => setTimeout(r, 200))
+    assert.equal(session._isBusy, true, 'the abandoned child\'s close did not clear the later turn\'s busy state')
+    assert.equal(session._process, live, 'nor its process')
+    assert.equal(results, 0, 'the abandoned child emitted no result of its own')
+    await waitFor(() => !session._isBusy, 'the later turn ended')
+    assert.equal(results, 1, 'only the later turn\'s result')
   })
 
   it('a binary that cannot launch: rejected before the call rejects', async () => {

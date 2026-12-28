@@ -283,6 +283,15 @@ export class TurnDriver {
         text: prompt,
         sendOptions: {
           clientMessageId: `orch-${label || 'turn'}`,
+          // #10116: a definite refusal ends the turn now. A queued turn can be refused at
+          // its flush (a continuation seed that cannot be claimed, a revoked admission)
+          // with no session event to end it, which would hold the mutex until the
+          // watchdog. A refusal reported after a terminal event is a no-op (settled).
+          onInputAdmission: (admission) => {
+            if (admission?.status !== 'rejected' || admission.delivery !== 'not_dispatched') return
+            const message = typeof admission.message === 'string' && admission.message ? admission.message : 'the provider refused the turn before it started'
+            this._finishTurn(ctx, () => ctx.reject(new TurnError('SEND_FAILED', message, { partialText: ctx.text() })))
+          },
           // #9242: a provider that QUEUES this send re-asks at flush; a refusal drops the
           // prompt (never sent) and ends this turn instead of leaving it to time out.
           ...(typeof admit === 'function'

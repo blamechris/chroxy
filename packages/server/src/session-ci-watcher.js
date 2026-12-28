@@ -109,6 +109,7 @@
 
 import { surveySessionPrStatus, isIndeterminate } from './session-pr-status.js'
 import { wakeSession, sanitizeWakeText } from './session-wake.js'
+import { isSeedRefusal } from './continuation-seed-send.js'
 import { settlePush } from './push.js'
 import { createLogger } from './logger.js'
 import { getErrorMessage } from './utils/error-message.js'
@@ -354,7 +355,9 @@ export class SessionCiWatcher {
    *   - #9301: register for "no TurnDriver occupies this session any more" and
    *   "this session is gone"; returns the unsubscribe. Absent = a wake refused as
    *   `orchestrated` is dropped (the pre-#9301 behaviour). Attached by `start()`
-   *   and detached by `stop()`.
+   *   and detached by `stop()`. #10116: the production builder also calls
+   *   `onReleased` when a continued session's seed claim settles, which retries a
+   *   wake parked as `seed-pending`.
    * @param {(sessionId: string) => {sessionManager: object, sessionId: string}} [opts.seedSource]
    *   - #10116: where a session's continuation seed lives (`wakeSession`'s
    *   `seedSource`). Absent = the wake is sent without the archived transcript.
@@ -814,7 +817,9 @@ export class SessionCiWatcher {
       // (`_deliverDeferred`). It is discarded if a newer head replaces it, the PR
       // closes or the session is destroyed. The user push above is never re-sent.
       // Every other refusal (budget, Stop, wake cap, provider state) is still a
-      // drop, visible in the log line below.
+      // drop, visible in the log line below. (#10116: a wake the session could not take
+      // because its archived transcript could not be claimed is parked too; see
+      // `_sendWake`.)
       if (refusal === 'orchestrated' && this._subscribeReleases) this._deferWake(sessionId, event, verdict)
       wakeOutcome = refusal
     } else if (this._wakeAgent && this._resolveSession) {
@@ -856,7 +861,7 @@ export class SessionCiWatcher {
         // #10116: the first input a continued session writes carries its archived transcript.
         ...(this._seedSource ? { seedSource: this._seedSource(sessionId) } : {}),
         admitAtFlush: () => this._wakeRefusal(sessionId) === null,
-        onAdmission: ({ outcome, line }) => {
+        onAdmission: ({ outcome, line, admission }) => {
           // Visible like a typed turn — but only once it has actually been
           // DISPATCHED. A rejected wake never reached the model, and a queued
           // one may yet be cancelled at flush (budget paused, user Stop,
@@ -867,6 +872,12 @@ export class SessionCiWatcher {
             countOnce()
             this._recordWake(sessionId, line, messageId)
           }
+          // #10116: a wake refused because the continued session's archived transcript
+          // could not be claimed (another input's claim is open, or the claim could not be
+          // recorded durably), now or at a queued wake's flush. The arm is already
+          // consumed, so it is parked like an `orchestrated` one and retried when the seed
+          // claim settles.
+          if (outcome === 'rejected' && isSeedRefusal(admission)) this._deferSeedWake(sessionId, event)
           if (!firing) {
             this._log?.info?.(outcome === 'rejected'
               ? `ci-watch: #${event.prNumber} wake for session ${sessionId} rejected late, after dispatch was first attempted (wake: ${outcome})`
@@ -875,6 +886,9 @@ export class SessionCiWatcher {
         },
       })
       if (wakeOutcome === 'injected') countOnce()
+      // #10116: a `seed-pending` outcome (nothing sent: the continued session's archived
+      // transcript could not be claimed now) was already parked by `onAdmission` above,
+      // which hears that refusal as a `rejected` admission with its seed reason.
     } catch (err) {
       wakeOutcome = 'error'
       this._log?.warn?.(`ci-watch: agent wake failed for ${sessionId}: ${getErrorMessage(err, 'unknown error')}`)
@@ -882,6 +896,16 @@ export class SessionCiWatcher {
       firing = false
     }
     return wakeOutcome
+  }
+
+  /**
+   * #10116: park a wake refused for a continuation-seed reason (`seed-pending`), on the
+   * same deferred entries as `orchestrated`. Delivered by `_deliverDeferred` on the
+   * manager's `continuation_seed_settled` (or a driver release), with the usual checks.
+   */
+  _deferSeedWake(sessionId, event) {
+    if (!this._subscribeReleases || this._stopped) return
+    this._deferWake(sessionId, event, event?.verdict)
   }
 
   /** #9301: park a completion whose wake was refused as `orchestrated`. */
@@ -906,6 +930,8 @@ export class SessionCiWatcher {
    * KEEPS the entry for the next release; any other refusal drops it, exactly as
    * it would have at fire time. The entry is removed BEFORE dispatch so a
    * re-entrant release cannot deliver it twice.
+   * #10116: also called when a continued session's seed claim settles. A wake that
+   * comes back `seed-pending` is parked again by `_sendWake` for the next settle.
    */
   _deliverDeferred(sessionId) {
     const perPr = this._deferred.get(sessionId)
@@ -1087,9 +1113,12 @@ export function buildSessionCiWatcher({ config, sessionManager, pushManager = nu
         const released = ({ sessionId } = {}) => onReleased(sessionId)
         const destroyed = ({ sessionId } = {}) => onDestroyed(sessionId)
         sessionManager.on('turn_driven_released', released)
+        // #10116: a wake parked as `seed-pending` is retried once the seed claim settles.
+        sessionManager.on('continuation_seed_settled', released)
         sessionManager.on('session_destroyed', destroyed)
         return () => {
           sessionManager.off('turn_driven_released', released)
+          sessionManager.off('continuation_seed_settled', released)
           sessionManager.off('session_destroyed', destroyed)
         }
       }

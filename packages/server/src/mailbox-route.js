@@ -214,7 +214,9 @@ export function handleMailboxPing(server, req, res) {
     }
 
     const reason = injectWakeup(server, to, unreadCount)
-    if (reason === 'orchestrated') oweNudge(server, to, unreadCount)
+    // #10116: `seed-pending` (a continued session's archived transcript could not be
+    // claimed now) is owed the same way, and retried when the seed settles.
+    if (reason === 'orchestrated' || reason === 'seed-pending') oweNudge(server, to, unreadCount)
     // Clear the owed nudge only when this ping really reached the agent
     // (`injected`) or the session is gone. `busy` / `pty-dead` / `not-tui` / ...
     // injected nothing, so the earlier refused nudge is still owed.
@@ -259,14 +261,15 @@ function injectWakeup(server, to, unreadCount) {
   // #8326: deliberately NOT counted or capped by the CI wake cap. A mailbox wake
   // is one-shot ("you have unread mail"), not a self-re-arming loop like
   // wake -> push -> CI -> wake, and it never reaches daemonTurnRefusal.
-  // #10116: a continued session whose archived transcript is still owed is not typed
-  // into (`busy`): one line cannot carry the transcript.
+  // #10116: while a continued session's archived transcript is still owed, the nudge
+  // goes through the TUI's sendMessage with the transcript instead of the PTY.
   const seedSource = { sessionManager: server.sessionManager, sessionId: server.sessionManager.agentCommIdSessionId?.(to) ?? null }
   return wakeSession(session, `You have ${countText} — run receive_next to process them.`, { seedSource })
 }
 
 /**
- * #9301 — nudges owed to agents whose mailbox wake was refused as `orchestrated`.
+ * #9301 — nudges owed to agents whose mailbox wake was refused as `orchestrated`
+ * (#10116: or `seed-pending`).
  * Per SessionManager: mailboxId -> { sessionId, unreadCount }. Bounded to one entry
  * per mailbox id (a newer refusal replaces it) and cleared on delivery, on read,
  * on a later successful nudge and on session destroy.
@@ -306,6 +309,9 @@ function oweNudge(server, to, unreadCount) {
   subscribed.add(sm)
   // One set of listeners per manager, attached the first time a nudge is owed.
   sm.on('turn_driven_released', ({ sessionId: sid } = {}) => deliverOwedNudges(server, sid))
+  // #10116: a nudge refused because the continued session's archived transcript could not
+  // be claimed is retried once that claim settles.
+  sm.on('continuation_seed_settled', ({ sessionId: sid } = {}) => deliverOwedNudges(server, sid))
   sm.on('session_destroyed', ({ sessionId: sid } = {}) => dropOwedForSession(sm, sid))
   // The agent read its mail itself while driven: nothing left to nudge about.
   sm.on('session_event', (ev) => {
@@ -337,7 +343,8 @@ function deliverOwedNudges(server, sessionId) {
       // `busy` (e.g. a TUI still settling one tick after release): nothing was typed,
       // so it stays owed. There is no idle signal to retry on; it is re-delivered by
       // the next ping (which re-evaluates) or the next release.
-      if (reason === 'busy') m.set(to, o)
+      // #10116: `seed-pending` stays owed for the next settle of the seed claim.
+      if (reason === 'busy' || reason === 'seed-pending') m.set(to, o)
       sm.recordMailboxEvent?.({ to, from: 'daemon', unreadCount: o.unreadCount, outcome: `deferred:${reason}` })
     } catch (err) {
       log.warn(`deferred mailbox nudge for ${to} failed: ${err?.message || err}`)

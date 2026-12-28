@@ -122,6 +122,23 @@ describe('continuation seed on the first input (#8866)', () => {
     assert.equal(pending(), false)
   })
 
+  it('#10116: building the text with the seed fails: a rejected, not-dispatched ack (not uncertain), and the seed stays owed', async () => {
+    // A seed item prepareInputContext refuses makes the build throw before sendMessage.
+    ctx.sessions.sessionManager.claimContinuationSeed = (id) => {
+      const c = mgr.claimContinuationSeed(id)
+      return c?.item ? { ...c, item: { ...c.item, lifetime: 'durable' } } : c
+    }
+    await assert.rejects(() => send('first try', 'u1'))
+    assert.equal(calls.length, 0, 'nothing reached the provider')
+    const acks = ctx.transport.send.mock.calls.map((c) => c.arguments[1]).filter((m) => m?.type === 'input_ack' && m.clientMessageId === 'u1')
+    assert.equal(acks.at(-1)?.status, 'rejected')
+    assert.equal(acks.at(-1)?.delivery, 'not_dispatched')
+    assert.equal(acks.at(-1)?.reason, 'dispatch_build_failed')
+    assert.equal(acks.some((a) => a.status === 'uncertain'), false)
+    assert.equal(pending(), true)
+    assert.equal(mgr._continuationSeeds.get('s1').claimed, false, 'the claim was returned')
+  })
+
   it('a provider that throws keeps it pending', async () => {
     const real = session.sendMessage
     session.sendMessage = () => { throw new Error('transport down') }

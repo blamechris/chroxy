@@ -23,7 +23,7 @@ import { getProvider } from '../providers.js'
 import { resolveModelId, toShortModelId } from '../models.js'
 import { parseModelCommand, handlesNativeModelCommand, malformedModelCommandMessage, modelSwitchUnsupportedMessage } from '../model-command.js'
 import { resolveModelChangeRequest } from './settings-handlers.js'
-import { SEED_PENDING_MESSAGE, sendWithContinuationSeed } from '../continuation-seed-send.js'
+import { SEED_PENDING_MESSAGE, sendWithContinuationSeed, thrownBeforeDispatch } from '../continuation-seed-send.js'
 
 const log = createLogger('ws')
 
@@ -1191,7 +1191,19 @@ async function handleInput(ws, client, msg, ctx) {
       },
     })
   } catch (err) {
-    if (inputRecord && !admissionFinal) {
+    if (inputRecord && !admissionFinal && thrownBeforeDispatch(err)) {
+      // Building the text to write failed: nothing reached the provider.
+      inputRecord.status = 'rejected'
+      inputRecord.delivery = 'not_dispatched'
+      sendInputAck(ws, ctx, inputRecord, {
+        status: 'rejected',
+        delivery: 'not_dispatched',
+        retrySafe: true,
+        reason: 'dispatch_build_failed',
+        message: 'The input could not be prepared for sending, so nothing was sent.',
+      })
+      releaseInputRequest(ctx, inputRecord)
+    } else if (inputRecord && !admissionFinal) {
       inputRecord.status = 'uncertain'
       inputRecord.delivery = 'unknown'
       sendInputAck(ws, ctx, inputRecord, {
@@ -1948,6 +1960,11 @@ function handleTerminalInput(ws, client, msg, ctx) {
   // handler (it calls `writeTerminalInput` directly).
   if (msg.data.includes('\r') || msg.data.includes('\n')) {
     ctx.sessions.sessionManager?.recordUserIntent?.(sid)
+    // #10116: a line submitted in the terminal pane of a continued session is the first
+    // input written there, and it cannot carry the archived transcript. The seed is
+    // forfeited (logged, and noted in the history) rather than left owed for good:
+    // otherwise every later wake would wait on a transcript nothing will deliver.
+    ctx.sessions.sessionManager?.forfeitContinuationSeed?.(sid, 'a line was submitted in the terminal pane')
   }
   entry.session.writeTerminalInput(msg.data)
 }

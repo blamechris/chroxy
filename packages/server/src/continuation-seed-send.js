@@ -53,10 +53,34 @@ export function withSeedContext(text) {
   return (seedItem) => (seedItem ? prepareInputContext(text, [], { version: 1, items: [seedItem] }).text : text)
 }
 
+// Marks an error thrown while the text to write was being built, before `sendMessage` was
+// called: nothing was dispatched.
+const NOT_DISPATCHED = Symbol('continuationSeedNotDispatched')
+function notDispatched(err) {
+  try { if (err && typeof err === 'object') err[NOT_DISPATCHED] = true } catch { /* frozen: unmarked */ }
+  return err
+}
+
 /**
- * Does this session still owe the model its archived transcript (claimed or not)? For a
- * route that cannot carry it (the claude-tui PTY wake types one scrubbed line), which
- * must hold off until the transcript has been delivered.
+ * Did `sendWithContinuationSeed` throw before it called `sendMessage` (building the text
+ * failed)? Nothing was dispatched, so the caller can report a definite rejection.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function thrownBeforeDispatch(err) {
+  return !!(err && typeof err === 'object' && err[NOT_DISPATCHED] === true)
+}
+
+/** Is this admission a refusal because the continuation seed could not be claimed? */
+export function isSeedRefusal(admission) {
+  return admission?.status === 'rejected' && typeof admission.reason === 'string' &&
+    (admission.reason === 'continuation_seed_pending' || admission.reason === 'continuation_seed_unpersisted')
+}
+
+/**
+ * Does this session still owe the model its archived transcript (claimed or not)? A
+ * claude-tui wake, which otherwise types one scrubbed line into the PTY, then goes
+ * through `sendWithContinuationSeed` instead (#10116).
  * @param {{ sessionManager?: object, sessionId?: string } | null | undefined} source
  * @returns {boolean}
  */
@@ -81,7 +105,8 @@ export function continuationSeedOwed(source) {
  * @returns {{ refused: object } | { result: any }} `refused`: nothing was sent, and the
  *   value is the retry-safe rejection (already reported to `sendOptions.onInputAdmission`
  *   when `reportRefusal` is set). Otherwise `result` is what `sendMessage` returned.
- *   A synchronous throw from `sendMessage` propagates, with the claim returned first.
+ *   A synchronous throw from `sendMessage` propagates, with the claim returned first; a
+ *   throw while building the text propagates marked `thrownBeforeDispatch`.
  */
 export function sendWithContinuationSeed({
   sessionManager,
@@ -112,7 +137,7 @@ export function sendWithContinuationSeed({
       return { text: buildText(claim?.item ?? null) }
     } catch (err) {
       settle(false)
-      throw err
+      throw notDispatched(err)
     }
   }
 
@@ -130,7 +155,7 @@ export function sendWithContinuationSeed({
       plainPrompt = buildText(null)
     } catch (err) {
       settle(false)
-      throw err
+      throw notDispatched(err)
     }
     const observe = (admission) => {
       if (!heldClaim || !admission || typeof admission !== 'object') return

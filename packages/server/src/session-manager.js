@@ -6229,6 +6229,7 @@ export class SessionManager extends EventEmitter {
       log.warn(`Continuation seed for session ${sessionId} was claimed ${now - held.claimedAt}ms ago and never settled; counting it as consumed`)
       this._continuationSeeds.delete(sessionId)
       this._flushPersistOrWarn(sessionId, null, { durable: true })
+      this._emitContinuationSeedSettled(sessionId, 'consumed')
       return null
     }
     held.claimed = true
@@ -6299,6 +6300,46 @@ export class SessionManager extends EventEmitter {
       // undoes (a queued input returns its claim this way at once).
       this._flushPersistOrWarn(sessionId, null, { durable: true })
     }
+    this._emitContinuationSeedSettled(sessionId, consumed ? 'consumed' : 'returned')
+  }
+
+  /**
+   * #10116: the first input written to a continued session could not carry the archived
+   * transcript (a line submitted in a claude-tui terminal pane goes straight to the PTY).
+   * The seed is dropped rather than left owed for good, which would hold every later wake
+   * back. A claim still open is left to its own outcome. Logged, and noted in the
+   * session's history.
+   * @param {string} sessionId
+   * @param {string} why - what was written instead, for the log and the note
+   * @returns {boolean} true when a seed was forfeited
+   */
+  forfeitContinuationSeed(sessionId, why) {
+    const held = this._continuationSeeds.get(sessionId)
+    if (!held) return false
+    if (held.claimed && Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return false
+    this._continuationSeeds.delete(sessionId)
+    log.warn(`Continuation seed for session ${sessionId} forfeited: ${why}; the archived transcript was not sent`)
+    this._recordHistory(sessionId, 'message', {
+      type: 'system',
+      content: `The archived conversation was not sent to the model: ${why} before it was delivered. The model has no context from the archived session.`,
+      timestamp: Date.now(),
+    })
+    this._flushPersistOrWarn(sessionId, null, { durable: true })
+    this._emitContinuationSeedSettled(sessionId, 'forfeited')
+    return true
+  }
+
+  /**
+   * #10116: a continued session's seed claim settled (consumed, returned to pending, or
+   * the seed was forfeited): wakes held back while it was owed or claimed are retried
+   * (the CI watcher's deferred wakes, the mailbox's owed nudges). Emitted on the next
+   * tick, never inside the provider admission callback that settled it, so a listener
+   * that sends to the session does not re-enter that provider's send.
+   * @param {string} sessionId
+   * @param {'consumed'|'returned'|'forfeited'} outcome
+   */
+  _emitContinuationSeedSettled(sessionId, outcome) {
+    process.nextTick(() => this.emit('continuation_seed_settled', { sessionId, outcome }))
   }
 
   /**
