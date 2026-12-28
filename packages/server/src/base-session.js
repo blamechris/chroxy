@@ -1630,45 +1630,79 @@ export class BaseSession extends EventEmitter {
     // dequeue ahead of the result that triggered it.
     const remaining = this._outgoingQueue.length
     process.nextTick(() => {
-      // #8281: the deferred send begins here. Cleared FIRST so every exit below
-      // (destroyed, admission refused, sent) leaves the counter balanced.
-      this._dequeuesInFlight = Math.max(0, this._dequeuesInFlight - 1)
-      if (this._destroying) return
-      // #8301: an item that carries `sendOptions.admitAtFlush` is re-checked HERE,
-      // at the moment it would be dispatched — after the preceding turn's
-      // `result` has been broadcast and processed on every turn-end path. Its
-      // admission at enqueue time can be stale by then (the result can trip the
-      // cost-budget pause). The predicate is a LOCAL callback: it is never put on
-      // the wire (`message_queued` carries only id/text/length) and the queue is
-      // not persisted. Typed input does not set it, so its behaviour is unchanged.
-      // A refusal — or a throwing predicate, which fails safe — cancels just this
-      // item and goes on to consider the next, so the queue keeps draining.
-      // #9912: so is a `/model` naming a model the session no longer runs (the
-      // model changed while it waited); refused here, not in `sendMessage`, so it
-      // is reported as not sent and the drain goes on.
-      // #10088: the refusal's rejection ack must follow `message_dequeued`, never precede it: a client
-      // still holding the confirmed queue entry reads a rejection naming a held id as a refusal of a
-      // re-used id and ignores it. So the refusal is captured here and reported after the dequeue.
-      let deferredAdmission = null
-      const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
-      if (this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)) {
-        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
-        if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
-        ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
-        this._continueDrainAfterRefusal()
-        return
+      // #8281: the deferred send begins here. #10098: the window stays open through the
+      // `message_dequeued` event below (a synchronous listener sending input must queue behind
+      // this item) and closes exactly once, on every exit: destroyed, refused, thrown, sent.
+      let released = false
+      const release = () => {
+        if (released) return
+        released = true
+        this._dequeuesInFlight = Math.max(0, this._dequeuesInFlight - 1)
       }
-      this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'flush' })
-      ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
-      // #10098: this send is the in-flight item itself; input that arrived meanwhile waits behind it.
-      this._dispatchingDequeued = true
       try {
-        this.sendMessage(item.prompt, item.attachments, item.sendOptions)
+        if (this._destroying) return
+        // #8301: an item that carries `sendOptions.admitAtFlush` is re-checked HERE,
+        // at the moment it would be dispatched — after the preceding turn's
+        // `result` has been broadcast and processed on every turn-end path. Its
+        // admission at enqueue time can be stale by then (the result can trip the
+        // cost-budget pause). The predicate is a LOCAL callback: it is never put on
+        // the wire (`message_queued` carries only id/text/length) and the queue is
+        // not persisted. Typed input does not set it, so its behaviour is unchanged.
+        // A refusal — or a throwing predicate, which fails safe — cancels just this
+        // item and goes on to consider the next, so the queue keeps draining.
+        // #9912: so is a `/model` naming a model the session no longer runs (the
+        // model changed while it waited); refused here, not in `sendMessage`, so it
+        // is reported as not sent and the drain goes on.
+        // #10088: the refusal's rejection ack must follow `message_dequeued`, never precede it: a client
+        // still holding the confirmed queue entry reads a rejection naming a held id as a refusal of a
+        // re-used id and ignores it. So the refusal is captured here and reported after the dequeue.
+        let deferredAdmission = null
+        const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
+        if (this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)) {
+          this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
+          if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
+          ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
+          release()
+          this._continueDrainAfterRefusal()
+          return
+        }
+        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'flush' })
+        ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
+        // The send begins now: this item's own dispatch bypasses the window check, input
+        // that arrived meanwhile waits behind it.
+        release()
+        this._dispatchingDequeued = true
+        try {
+          this.sendMessage(item.prompt, item.attachments, item.sendOptions)
+        } finally {
+          this._dispatchingDequeued = false
+        }
       } finally {
-        this._dispatchingDequeued = false
+        release()
       }
     })
     return item
+  }
+
+  /**
+   * #10098: an item `dequeueNextOutgoing` shifted found no child at its tick. It was admitted
+   * and is older than everything still queued, so it goes back to the FRONT, with the same
+   * bookkeeping as an enqueue (id index, follow-up text) and exactly one `message_queued`
+   * (it already emitted `message_dequeued`, so a client shows it as waiting again). Not
+   * subject to the cap: refusing it would lose an admitted send.
+   */
+  _requeueDequeuedFirst({ prompt, attachments, sendOptions }) {
+    const opts = sendOptions || {}
+    this._outgoingQueue.unshift({ prompt, attachments, sendOptions: opts })
+    if (typeof opts.clientMessageId === 'string' && opts.clientMessageId.length > 0) {
+      this._queuedClientMessageIds.unshift(opts.clientMessageId)
+      this._queuedFollowUpText.set(opts.clientMessageId, typeof prompt === 'string' ? prompt : '')
+    }
+    this.emit('message_queued', {
+      clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
+      text: typeof prompt === 'string' ? prompt : '',
+      queueLength: this._outgoingQueue.length,
+    })
   }
 
   /**

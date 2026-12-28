@@ -201,14 +201,15 @@ describe('BaseSession.getHandoffBlockers (#8281)', () => {
       s.sendMessage('b')
       s._isBusy = false
       const seenAtFlush = []
-      // `message_dequeued(flush)` is emitted inside each tick, right after it released its count.
+      // `message_dequeued(flush)` is emitted inside each tick BEFORE it releases its count (#10098): a
+      // synchronous listener's own send must still queue behind the item.
       s.on('message_dequeued', (e) => { if (e.reason === 'flush') seenAtFlush.push(s._dequeuesInFlight) })
       s.dequeueNextOutgoing()
       s.dequeueNextOutgoing()
       assert.equal(s._dequeuesInFlight, 2)
       assert.deepEqual(find(s, 'queued_prompts'), { code: 'queued_prompts', detail: { count: 2 } })
       await new Promise((resolve) => setImmediate(resolve))
-      assert.deepEqual(seenAtFlush, [1, 0])
+      assert.deepEqual(seenAtFlush, [2, 1])
       assert.equal(s.hasDequeueInFlight, false)
     })
 

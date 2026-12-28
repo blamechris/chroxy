@@ -949,7 +949,10 @@ export class CliSession extends BaseSession {
         return
       }
     }
-    while (this._pendingQueue.length > 0 && !this._isBusy) {
+    // #10098: pending items are older than input that arrived in a dequeue window, so when a
+    // drain step shifts an outgoing item the loop stops: its turn's result continues the drain.
+    // Nothing the loop took is ever re-routed.
+    while (this._pendingQueue.length > 0 && !this._isBusy && !this.hasDequeueInFlight) {
       const pending = this._pendingQueue.shift()
       if (!this._admitPendingItem(pending)) continue
       // #4828: session-scoped when init has fired (dequeue can race with
@@ -1073,6 +1076,8 @@ export class CliSession extends BaseSession {
     process.nextTick(() => {
       if (this._destroying) return
       if (!this._processReady || this._pendingQueue.length === 0) return
+      // #10098: an outgoing item is in flight; its turn's result drains this queue next.
+      if (this.hasDequeueInFlight) return
       const pending = this._pendingQueue.shift()
       if (!this._admitPendingItem(pending)) {
         this._drainNextPendingAfterResult()
@@ -1096,7 +1101,10 @@ export class CliSession extends BaseSession {
     const transformedForSend = this._transformPrompt(prompt, options)
     if (this._refuseMismatchedModelCommand(prompt, options, { transformed: transformedForSend })) return
 
-    if (this._isBusy) {
+    // #10098: ready and idle, but a dequeued outgoing item has left the queue and its deferred send
+    // has not begun: this input is newer, so it queues behind it like any send-while-busy.
+    // Checked live, here; the item's own dispatch is exempt.
+    if (this._isBusy || (this._processReady && this._mustWaitForDequeue())) {
       // #5936 (epic #5935): a send-while-busy follow-up now QUEUES into the
       // shared outgoing queue (BaseSession) instead of rejecting with "Already
       // processing a message" — flushed FIFO on the turn-complete `result` (via
@@ -1112,26 +1120,15 @@ export class CliSession extends BaseSession {
       return
     }
 
-    // #10098: a dequeued outgoing item has left the queue but its deferred send has not begun.
-    // Ready and idle is true for this tick, yet that item is older than this input: park the
-    // input in the startup queue, which the item's turn drains in arrival order after it (and
-    // which any failed dispatch of the item falls through to). Checked live, here, and not
-    // for the item's own dispatch.
-    if (this._processReady && this._mustWaitForDequeue()) {
-      if (this._pendingQueue.length >= 3) {
-        this.emit('error', { message: 'Pending message queue full (max 3) — message discarded' })
-        reportInputAdmission(options, {
-          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-          reason: 'queue_full', message: 'The provider startup queue is full; retry after the session becomes ready.',
-        })
-        return
-      }
-      this._pendingQueue.push({ prompt, attachments, options })
-      reportInputAdmission(options, { status: 'queued', delivery: 'queued' })
-      return
-    }
-
     if (!this._processReady) {
+      // #10098: this is the dispatch of an item `dequeueNextOutgoing` shifted, and the child is
+      // gone at its tick (a crash, a model/permission respawn). It is admitted and older than
+      // everything queued, so it goes back to the FRONT of the outgoing queue (one
+      // `message_queued`), where the respawn's `_drainOutgoingFirst` warmup, or the revival
+      // below, sends it before anything newer.
+      const redispatch = this._dispatchingDequeued
+      if (redispatch) this._requeueDequeuedFirst({ prompt, attachments, sendOptions: options })
+
       // #8038: revive FIRST, before deciding whether THIS input can be
       // admitted. `_restartAfterStop` now also fires on a latched spawn
       // refusal (see its doc) so a session left idle by a gate refusal gets
@@ -1151,18 +1148,39 @@ export class CliSession extends BaseSession {
       // final outcome, #10088) — they stay queued and are delivered FIFO by the warmup drain
       // once a future revival actually spawns.
       if (this._spawnRefusal) {
-        reportInputAdmission(options, spawnRefusalAdmission(this._spawnRefusal))
+        // A redispatched item was admitted earlier and stays queued for a later revival.
+        if (!redispatch) reportInputAdmission(options, spawnRefusalAdmission(this._spawnRefusal))
         return
       }
 
-      // #10098: the in-flight item's own dispatch can land here when the child went away between
-      // the shift and the tick. It is older than anything parked in the startup queue and was
-      // already admitted, so it goes first and is not subject to the cap.
-      if (this._dispatchingDequeued) {
-        this._pendingQueue.unshift({ prompt, attachments, options })
-        reportInputAdmission(options, { status: 'queued', delivery: 'queued' })
+      if (redispatch) {
+        // The restart's warmup may have completed synchronously BEFORE the item was back in
+        // the queue: ready and idle then means nothing else will drain it. Otherwise a warmup
+        // still to come must send it first.
+        if (this._processReady) {
+          if (!this._isBusy && !this.hasDequeueInFlight) {
+            this._drainOutgoingFirst = true
+            this._drainPendingQueue()
+          }
+        } else if (!this._destroying) {
+          this._drainOutgoingFirst = true
+        }
         return
       }
+
+      // #10098: the restart's warmup finished synchronously and an older outgoing send is
+      // in flight: this input queues behind it in the outgoing queue, in arrival order.
+      if (this._processReady && !this._isBusy && this._mustWaitForDequeue()) {
+        const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions: options })
+        reportInputAdmission(options, queued
+          ? { status: 'queued', delivery: 'queued' }
+          : {
+              status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+              reason: 'queue_full', message: 'The provider input queue is full; retry after queued work advances.',
+            })
+        return
+      }
+
       if (this._pendingQueue.length >= 3) {
         this.emit('error', { message: 'Pending message queue full (max 3) — message discarded' })
         reportInputAdmission(options, {
@@ -1179,8 +1197,8 @@ export class CliSession extends BaseSession {
       // #9267: the restart above can finish its warmup synchronously (an existing
       // container, a folder needing no trust scan), i.e. BEFORE this push, leaving
       // nothing to drain the prompt just parked. Ready and idle now means drain now,
-      // unless that warmup already shifted an older outgoing send whose deferred dispatch
-      // (#10094, `hasDequeueInFlight`) has not begun: this prompt must not overtake it.
+      // (A warmup that shifted an older outgoing send is handled above: this prompt then
+      // queued behind it.)
       if (this._processReady && !this._isBusy && !this.hasDequeueInFlight) this._drainPendingQueue()
       return
     }

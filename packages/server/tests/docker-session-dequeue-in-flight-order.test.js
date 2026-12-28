@@ -52,6 +52,22 @@ function make(t) {
 
 const countFor = (events, kind, id) => events.filter((e) => e[0] === kind && e[2] === id).length
 
+const queuedIds = (events) => events.filter((e) => e[0] === 'queued').map((e) => e[2])
+
+/** A ready session with A running and B waiting; `s._clearMessageState()` is A's result: it shifts B. */
+async function windowOpen(t, extraQueued = []) {
+  const ctx = make(t)
+  ctx.s.start()
+  await ctx.s.sendMessage('A', undefined, { clientMessageId: 'a' })
+  await ctx.s.sendMessage('B', undefined, { clientMessageId: 'b' })
+  for (const [p, id, o] of extraQueued) await ctx.s.sendMessage(p, undefined, { clientMessageId: id, ...o })
+  ctx.writes.length = 0
+  return ctx
+}
+const settle = async () => { await tick(); await tick(); await tick() }
+// One result per turn: the child ends the running turn, which drains the next one.
+async function turnEnds(ctx) { ctx.clearTimers(); ctx.s._clearMessageState(); await settle() }
+
 describe('CliSession: input during an in-flight dequeue waits behind it (#10098)', () => {
   it('revival: C and E back to back while B is shifted give B, C, E; B is queued once', async (t) => {
     const { s, execs, writes, events, clearTimers } = make(t)
@@ -63,97 +79,192 @@ describe('CliSession: input during an in-flight dequeue waits behind it (#10098)
     assert.equal(s._stoppedByUser, true)
     clearTimers()
     writes.length = 0
-    // Same tick, no await between: two frames of one data callback.
     const c = s.sendMessage('C', undefined, { clientMessageId: 'c' })
     const e = s.sendMessage('E', undefined, { clientMessageId: 'e' })
     await Promise.all([c, e])
     assert.deepEqual(writes, [], 'nothing is written before the in-flight item')
-    await tick(); await tick()
+    await settle()
     assert.deepEqual(writes, ['B'], 'B goes first, alone')
-    assert.deepEqual(s._pendingQueue.map((i) => i.prompt), ['C', 'E'])
+    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['C', 'E'])
     assert.equal(countFor(events, 'queued', 'b'), 1, 'B is never re-queued')
+    assert.equal(countFor(events, 'queued', 'c'), 1)
+    assert.equal(countFor(events, 'queued', 'e'), 1)
     assert.deepEqual(events.filter((x) => x[2] === 'b' && x[0] === 'dequeued'), [['dequeued', 'flush', 'b']])
-    s._clearMessageState(); await tick(); await tick()
-    clearTimers()
-    s._clearMessageState(); await tick(); await tick()
+    await turnEnds({ s, clearTimers }); await turnEnds({ s, clearTimers })
     assert.deepEqual(writes, ['B', 'C', 'E'])
   })
 
   it('post-result flush: C and E right after the result that shifts B give B, C, E', async (t) => {
-    const { s, writes, events, clearTimers } = make(t)
-    s.start()
-    await s.sendMessage('A', undefined, { clientMessageId: 'a' })
-    await s.sendMessage('B', undefined, { clientMessageId: 'b' })
-    assert.equal(s._outgoingQueue.length, 1)
-    writes.length = 0
-    s._clearMessageState() // the result: shifts B, defers its send
+    const ctx = await windowOpen(t)
+    const { s, writes, events } = ctx
+    s._clearMessageState()
     assert.equal(s.hasDequeueInFlight, true)
-    const c = s.sendMessage('C', undefined, { clientMessageId: 'c' })
-    const e = s.sendMessage('E', undefined, { clientMessageId: 'e' })
-    await Promise.all([c, e])
+    await Promise.all([s.sendMessage('C', undefined, { clientMessageId: 'c' }), s.sendMessage('E', undefined, { clientMessageId: 'e' })])
     assert.deepEqual(writes, [])
-    await tick(); await tick()
+    await settle()
     assert.deepEqual(writes, ['B'])
-    assert.equal(countFor(events, 'queued', 'b'), 1)
-    assert.equal(countFor(events, 'queued', 'c'), 0, 'parked input is not mirrored as a second queued event')
-    clearTimers()
-    s._clearMessageState(); await tick(); await tick()
-    clearTimers()
-    s._clearMessageState(); await tick(); await tick()
+    assert.equal(countFor(events, 'queued', 'b'), 1, 'B is not re-queued')
+    assert.deepEqual(queuedIds(events).filter((id) => id === 'c' || id === 'e'), ['c', 'e'], 'one queued event each')
+    await turnEnds(ctx); await turnEnds(ctx)
     assert.deepEqual(writes, ['B', 'C', 'E'])
   })
 
-  it('the startup-queue cap still applies to input parked behind the in-flight item', async (t) => {
-    const { s } = make(t)
-    s.start()
-    await s.sendMessage('A'); await s.sendMessage('B')
+  it('D typed during B\'s turn runs after C: B, C, D', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s, writes } = ctx
     s._clearMessageState()
-    const admissions = []
-    for (const p of ['C', 'D', 'E', 'F']) await s.sendMessage(p, undefined, { onInputAdmission: (a) => admissions.push([p, a.status]) })
-    assert.deepEqual(admissions, [['C', 'queued'], ['D', 'queued'], ['E', 'queued'], ['F', 'rejected']])
+    await s.sendMessage('C', undefined, { clientMessageId: 'c' })
+    await settle()
+    assert.deepEqual(writes, ['B'])
+    await s.sendMessage('D', undefined, { clientMessageId: 'd' })
+    await turnEnds(ctx); await turnEnds(ctx)
+    assert.deepEqual(writes, ['B', 'C', 'D'])
   })
 
-  it('the in-flight item is not lost when the child is gone at its tick: it goes ahead of parked input', async (t) => {
-    const { s, execs, writes, clearTimers } = make(t)
-    s.start()
-    await s.sendMessage('A'); await s.sendMessage('B')
+  it('window input is in the snapshot and the follow-up list, and cancelQueuedMessage finds it', async (t) => {
+    const { s } = await windowOpen(t)
     s._clearMessageState()
-    await s.sendMessage('C')
-    assert.deepEqual(s._pendingQueue.map((i) => i.prompt), ['C'])
-    execs[0].emit('close', 1) // crash between the shift and the tick
-    s._processReady = false
-    s._isBusy = false
-    await tick(); await tick()
-    assert.deepEqual(s._pendingQueue.map((i) => i.prompt), ['B', 'C'], 'B first, not behind C')
-    assert.deepEqual(writes.filter((w) => w === 'B' || w === 'C'), [])
-    clearTimers()
+    await s.sendMessage('C', undefined, { clientMessageId: 'c' })
+    await s.sendMessage('E', undefined, { clientMessageId: 'e' })
+    assert.deepEqual(s.getOutgoingQueueSnapshot().queuedClientMessageIds, ['b', 'c', 'e'], 'B is still listed until its send begins (#10063)')
+    assert.deepEqual(s.getQueuedFollowUps().map((f) => f.id).filter((id) => id !== 'b'), ['c', 'e'])
+    assert.equal(s.getQueuedFollowUps().find((f) => f.id === 'c').text, 'C')
+    assert.equal(s.cancelQueuedMessage('c'), true)
+    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['E'])
+    assert.equal(s.getOutgoingQueueSnapshot().recentlyDequeued.at(-1).reason, 'cancelled')
   })
 
-  it('a destroy mid-flight sends nothing and leaves the counter balanced', async (t) => {
-    const { s, writes } = make(t)
-    s.start()
-    await s.sendMessage('A'); await s.sendMessage('B')
+  it('a Stop in the window cancels the window input', async (t) => {
+    const { s, writes, events } = await windowOpen(t)
+    s._clearMessageState()
+    await s.sendMessage('C', undefined, { clientMessageId: 'c' })
+    s.interrupt()
+    assert.equal(s._outgoingQueue.length, 0)
+    assert.ok(events.some((e) => e[0] === 'dequeued' && e[2] === 'c' && e[1] !== 'flush'), 'C is reported cancelled')
+    await settle()
+    assert.equal(writes.includes('C'), false, 'C is never written')
+  })
+
+  it('admitAtFlush is evaluated at flush for window input: a refusal drops it, the next goes on', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s, writes } = ctx
+    s._clearMessageState()
+    await s.sendMessage('C', undefined, { clientMessageId: 'c', admitAtFlush: () => false })
+    await s.sendMessage('D', undefined, { clientMessageId: 'd' })
+    await settle()
+    assert.deepEqual(writes, ['B'])
+    await turnEnds(ctx)
+    await settle()
+    assert.deepEqual(writes, ['B', 'D'], 'C was refused at its flush')
+  })
+
+  it('the outgoing cap applies: ten window inputs are accepted, the eleventh is rejected', async (t) => {
+    const { s } = await windowOpen(t)
+    s._clearMessageState()
+    const statuses = []
+    for (let i = 0; i < 11; i++) await s.sendMessage(`W${i}`, undefined, { clientMessageId: `w${i}`, onInputAdmission: (a) => statuses.push(a.status) })
+    assert.equal(statuses.filter((x) => x === 'queued').length, 10)
+    assert.deepEqual(statuses.slice(-1), ['rejected'])
+    assert.equal(s._outgoingQueue.length, 10)
+  })
+
+  it('a send from a synchronous message_dequeued listener does not overtake the item', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s, writes } = ctx
+    let sent = false
+    s.on('message_dequeued', (e) => { if (e.clientMessageId === 'b' && !sent) { sent = true; s.sendMessage('X', undefined, { clientMessageId: 'x' }) } })
+    s._clearMessageState()
+    await settle()
+    assert.deepEqual(writes, ['B'])
+    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['X'])
+    assert.equal(s.hasDequeueInFlight, false)
+    await turnEnds(ctx)
+    assert.deepEqual(writes, ['B', 'X'])
+  })
+
+  it('the counter returns to zero on every exit: sent, refused, destroyed, a throwing send', async (t) => {
+    // sent
+    let ctx = await windowOpen(t); ctx.s._clearMessageState(); await settle()
+    assert.equal(ctx.s.hasDequeueInFlight, false)
+    // refused
+    ctx = await windowOpen(t); ctx.s._outgoingQueue[0].sendOptions.admitAtFlush = () => false
+    ctx.s._clearMessageState(); await settle()
+    assert.equal(ctx.s.hasDequeueInFlight, false)
+    // a throwing listener on the dequeue event: run the deferred send by hand to observe the throw
+    ctx = await windowOpen(t)
+    ctx.s.on('message_dequeued', () => { throw new Error('listener boom') })
+    const deferred = []
+    const real = process.nextTick
+    process.nextTick = (fn, ...args) => { deferred.push(() => fn(...args)) }
+    try { ctx.s._clearMessageState() } finally { process.nextTick = real }
+    assert.equal(ctx.s.hasDequeueInFlight, true)
+    for (const run of deferred) { try { run() } catch (err) { assert.match(err.message, /listener boom/) } }
+    assert.equal(ctx.s.hasDequeueInFlight, false)
+    // destroyed
+    ctx = await windowOpen(t); ctx.s._clearMessageState(); ctx.s._destroying = true; await settle()
+    assert.equal(ctx.s.hasDequeueInFlight, false)
+  })
+
+  it('the child gone at B\'s tick (a mid-turn model switch): B goes to the front, is queued once more, and is delivered first', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s, execs, writes, events } = ctx
+    s._clearMessageState() // B shifted, send deferred
+    await s.sendMessage('C', undefined, { clientMessageId: 'c' })
+    s._killAndRespawn('model_change') // the child is going away before the tick
+    await settle()
+    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['B', 'C'], 'B ahead of C')
+    assert.deepEqual(s.getQueuedFollowUps().map((f) => f.id), ['b', 'c'])
+    assert.equal(countFor(events, 'queued', 'b'), 2, 'queued, dequeued, queued again: one extra message_queued')
+    assert.equal(writes.length, 0)
+    execs[0].emit('close', 0)
+    await settle()
+    s.clearTimers?.()
+    for (let i = 0; i < 6 && !writes.includes('B'); i++) await settle()
+    assert.equal(writes[0], 'B', 'the respawn delivers B before C')
+    assert.equal(writes.includes('C'), false, 'one turn at a time')
+  })
+
+  it('eventual delivery: a restart whose warmup finished before B was re-inserted still sends B', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s, writes } = ctx
+    s._clearMessageState()
+    // The child is retired by a Stop-style latch just before B's tick; revival is synchronous.
+    s._stoppedByUser = true; s._processReady = false; s._child = null
+    await settle()
+    for (let i = 0; i < 4 && !writes.includes('B'); i++) await settle()
+    assert.equal(writes[0], 'B')
+    assert.equal(s._outgoingQueue.length, 0)
+    assert.equal(s.hasDequeueInFlight, false)
+  })
+
+  it('the drain loop does not spin: P1 and P2 pending, an outgoing item behind, the write throwing', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s, execs } = ctx
+    s._clearMessageState()
+    await settle()
+    // B is running. Now the guard: a startup-queue item P1 waits, B's turn failed, a drain runs.
+    s._pendingQueue.push({ prompt: 'P1', attachments: undefined, options: {} }, { prompt: 'P2', attachments: undefined, options: {} })
+    s._outgoingQueue.push({ prompt: 'B2', attachments: undefined, sendOptions: { clientMessageId: 'b2' } })
+    s._queuedClientMessageIds.push('b2')
+    s._isBusy = false; s._processReady = true
+    execs[execs.length - 1].stdin.write = () => { throw new Error('EPIPE') }
+    let calls = 0
+    const orig = s.sendMessage.bind(s)
+    s.sendMessage = (...a) => { if (++calls > 50) throw new Error('drain spin'); return orig(...a) }
+    s._drainPendingQueue()
+    await settle()
+    assert.ok(calls <= 10, `bounded sends, saw ${calls}`)
+    assert.equal(s.hasDequeueInFlight, false)
+  })
+
+  it('a destroy mid-flight sends nothing', async (t) => {
+    const { s, writes } = await windowOpen(t)
     s._clearMessageState()
     await s.sendMessage('C')
-    const before = writes.length
     s._destroying = true
-    await tick(); await tick()
-    assert.equal(writes.length, before)
+    await settle()
+    assert.deepEqual(writes, [])
     assert.equal(s.hasDequeueInFlight, false)
-  })
-
-  it('a refused in-flight dispatch falls through to the parked input', async (t) => {
-    const { s, writes, clearTimers } = make(t)
-    s.start()
-    await s.sendMessage('A')
-    await s.sendMessage('B', undefined, { admitAtFlush: () => false })
-    s._clearMessageState()
-    await s.sendMessage('C')
-    writes.length = 0
-    await tick(); await tick(); await tick()
-    assert.deepEqual(writes, ['C'], 'B was refused at flush; C is not stranded')
-    assert.equal(s.hasDequeueInFlight, false)
-    clearTimers()
   })
 })
 
