@@ -139,6 +139,8 @@ describe('CliSession: a Stop inside the dequeue window cancels the shifted item 
     s.interrupt()
     await s.sendMessage('D', undefined, { clientMessageId: 'd' })
     assert.deepEqual(writes, [], 'D waits behind the in-flight B')
+    // #10108: D's queued frame counts B, still in flight, like the clear frames do.
+    assert.deepEqual(events.filter((e) => e[0] === 'queued' && e[1] === 'd'), [['queued', 'd', 2]])
     await settle()
     assert.deepEqual(writes, ['D'], 'B is not sent; D is')
     assert.deepEqual(dequeuesOf(events, 'b'), ['interrupted'])

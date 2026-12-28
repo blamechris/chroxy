@@ -105,4 +105,24 @@ describe('a Stop inside the dequeue window (#10104)', () => {
   it('the B frame cancels B\'s delivery record, like C\'s, so a retry cannot resend it', () => {
     expect(handleMessageDequeued({ type: 'message_dequeued', clientMessageId: 'b', queueLength: 0, reason: 'interrupted' }, 's1').cancelDeliveryFor).toBe('b')
   })
+
+  it('input typed after the Stop (#10108): D\'s queued frame counts B, so B keeps its text for the notice', () => {
+    let state = held()
+    for (const frame of [
+      { type: 'message_dequeued', clientMessageId: 'c', queueLength: 1, reason: 'interrupted' },
+      { type: 'message_queued', clientMessageId: 'd', text: 'D', queueLength: 2 },
+      { type: 'message_dequeued', clientMessageId: 'b', queueLength: 1, reason: 'interrupted' },
+      { type: 'message_dequeued', clientMessageId: 'd', queueLength: 0, reason: 'flush' },
+    ]) {
+      if (frame.type === 'message_queued') {
+        const b = handleMessageQueued(frame, 's1')
+        if (b) state = { ...state, queuedMessages: b.applyTo(state.queuedMessages).queuedMessages }
+      } else {
+        state = replayWithNotices([frame], state)
+      }
+    }
+    expect(state.queuedMessages).toEqual([])
+    const previews = state.messages.flatMap((m) => m.discardedFollowUps ?? [])
+    expect(previews.find((i) => i.id === 'b')?.preview).toBe('B')
+  })
 })

@@ -1538,7 +1538,7 @@ export class BaseSession extends EventEmitter {
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
       text: typeof prompt === 'string' ? prompt : '',
-      queueLength: this._outgoingQueue.length,
+      queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
     })
     ;(this._log || log).info(`Queued follow-up message (${this._outgoingQueue.length} pending)`)
     return true
@@ -1752,7 +1752,7 @@ export class BaseSession extends EventEmitter {
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
       text: typeof prompt === 'string' ? prompt : '',
-      queueLength: this._outgoingQueue.length,
+      queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
     })
   }
 
