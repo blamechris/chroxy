@@ -79,8 +79,12 @@ describe('principal_sessions_snapshot', () => {
     declareUnknownCustomization(RosterProvider)
     registerProvider('test-principal-roster', RosterProvider)
   })
-  afterEach(() => {
-    if (mgr) { mgr.destroyAll(); mgr = null }
+  afterEach(async () => {
+    // #10089: enqueueOutgoingMessage (the queued_prompts arrangement) starts an async state write
+    // (`persistNow`: writeFile of `<state>.tmp-<pid>-async` on the libuv pool, then a sync rename).
+    // destroyAll() cannot cancel it, so on a slow Linux runner it was still creating files in `dir`
+    // while rmSync walked it: ENOTEMPTY. Wait for it to settle before deleting the directory.
+    if (mgr) { mgr.destroyAll(); await mgr._persistence.whenIdle(); mgr = null }
     if (dir) { rmSync(dir, { recursive: true, force: true }); dir = null }
   })
 
