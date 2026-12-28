@@ -6266,7 +6266,8 @@ export class SessionManager extends EventEmitter {
    * @param {string} token - the claim's token; a stale or foreign one is ignored
    * @param {boolean} consumed - true once the provider ADMITTED the input (or its
    *   admission is uncertain, which counts as consumed); false returns the seed
-   *   to pending after a definite rejection
+   *   to pending after a definite rejection, or a send that settled with no outcome
+   *   (nothing was written, #10114)
    */
   settleContinuationSeed(sessionId, token, consumed) {
     const held = this._continuationSeeds.get(sessionId)

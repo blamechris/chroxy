@@ -1049,4 +1049,42 @@ describe('JsonlSubprocessSession (base)', () => {
       assert.equal(s._spawnPreflight, fn)
     })
   })
+
+  // -----------------------------------------------------------------------
+  // #10114: the input handler reads a send that settles with no outcome as one that
+  // wrote nothing (a continued session's transcript is then owed to the next input).
+  // argv is handed to the child when spawn() returns, and the launch outcome comes
+  // later (the child's `spawn` / `error` event), so the call must not settle first.
+  // Awaited from inside a promise continuation, where a settled call's handlers run
+  // before those events.
+  // -----------------------------------------------------------------------
+
+  describe('admission is reported before the send settles (#10114)', () => {
+    const order = async (s) => {
+      const seen = []
+      await Promise.resolve()
+      const call = s.sendMessage('hi', undefined, { onInputAdmission: (a) => seen.push(a.status) })
+      call.then(() => seen.push('settled'))
+      await call
+      await new Promise((r) => setImmediate(r))
+      return seen
+    }
+
+    it('a launched child: accepted, then settled', async () => {
+      writeShim([{ type: 'done' }])
+      const P = makeTestProviderClass()
+      const s = new P({ cwd: '/tmp' })
+      s._processReady = true
+      s.on('error', () => {})
+      assert.deepEqual(await order(s), ['accepted', 'settled'])
+    })
+
+    it('a binary that cannot launch: rejected, then settled', async () => {
+      const P = makeTestProviderClass({ binary: '/nonexistent/no/such/binary' })
+      const s = new P({ cwd: '/tmp' })
+      s._processReady = true
+      s.on('error', () => {})
+      assert.deepEqual(await order(s), ['rejected', 'settled'])
+    })
+  })
 })
