@@ -72,7 +72,10 @@ function makePushManager() {
 
 function idleTuiSession() {
   return {
-    isRunning: false,
+    // As in ClaudeTuiSession: `isRunning` reports a turn in progress (`_isBusy`).
+    _isBusy: false,
+    get isRunning() { return this._isBusy },
+    set isRunning(v) { this._isBusy = v },
     writes: [],
     // #5984: injectWakeup gates on the positive claude-tui discriminator
     // (session.constructor.isClaudeTui), not duck-typed writeTerminalInput.
@@ -572,7 +575,6 @@ describe('POST /api/mailbox — a continued session that still owes its archived
     mgr = new SessionManager({ skipPreflight: true, maxSessions: 10, defaultCwd: '/tmp', stateFilePath: join(tmpDir, 'state.json') })
     const session = idleTuiSession()
     session.turns = []
-    session._isBusy = false
     session.failNext = false
     // Like ClaudeTuiSession.sendMessage: busy from the moment the send starts, its admission
     // reported after an await (so the wake comes back `pending`), a busy session refused.
@@ -744,5 +746,49 @@ describe('POST /api/mailbox — a continued session that still owes its archived
     mgr.emit('session_destroyed', { sessionId: 'sid-1' })
     assert.equal(owed(), undefined)
     assert.equal(retry.finished, true, 'its timer cancelled')
+  })
+
+  /** Make the mailbox id read as driven (or not) by a TurnDriver. */
+  const drivenWhile = () => {
+    const state = { driven: true }
+    mgr.isAgentCommIdTurnDriven = () => state.driven
+    return state
+  }
+
+  it('a ping refused orchestrated keeps the running retry: it still fires and gives up at 30 minutes', async () => {
+    fakeClock()
+    const { ping, owed, events, session } = await setup()
+    diskFails()
+    assert.equal((await ping()).body.reason, 'seed-pending')
+    const { retry } = owed()
+    const drive = drivenWhile()
+    assert.equal((await ping()).body.reason, 'orchestrated')
+    assert.equal(owed()?.retry, retry, 'the same retry')
+    drive.driven = false
+    await advance(31 * 60_000)
+    assert.ok(events.filter((e) => e === 'deferred:seed-pending').length > 1, 'its attempts kept firing')
+    assert.ok(events.includes('deferred:gave-up'), 'and it gave up at 30 minutes')
+    assert.equal(owed(), undefined)
+    assert.equal(session.turns.length, 0)
+  })
+
+  it('an owed nudge whose session becomes driven goes to the release path: delivered once on release, even after 30 minutes', async () => {
+    fakeClock()
+    const { ping, owed, session } = await setup()
+    const recover = diskFails()
+    assert.equal((await ping()).body.reason, 'seed-pending')
+    const drive = drivenWhile()
+    await advance(31 * 60_000)
+    assert.ok(owed(), 'still owed after the retry\'s 30 minutes')
+    assert.equal(owed().retry, null, 'handed to the release path, its retry ended')
+    recover()
+    drive.driven = false
+    mgr.emit('turn_driven_released', { sessionId: 'sid-1' })
+    await ticks()
+    assert.equal(session.turns.length, 1, 'delivered once')
+    assert.ok(session.turns[0].includes(MARK))
+    assert.equal(owed(), undefined)
+    await advance(10 * 60_000)
+    assert.equal(session.turns.length, 1)
   })
 })

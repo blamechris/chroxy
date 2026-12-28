@@ -312,12 +312,13 @@ function fakeTui() {
     static isClaudeTui = true
     constructor() {
       super()
-      this.isRunning = false
       this._isBusy = false
       this.typed = []
       this.turns = []
     }
 
+    // As in ClaudeTuiSession: a turn in progress is what `isRunning` reports.
+    get isRunning() { return this._isBusy }
     writeTerminalInput(text) { this.typed.push(text); return true }
     async sendMessage(prompt, _attachments, opts = {}) {
       if (this._isBusy) {
@@ -458,5 +459,64 @@ describe('continuation seed: the bounded retry of a parked CI wake (#10116)', ()
     t.watcher.stop()
     assert.equal(retry.finished, true)
     assert.equal(t.watcher._deferred.size, 0)
+  })
+
+  const pendingSnapshot = (headRefOid) => ({
+    pr: { number: 7, headRefOid, title: 'T', url: null },
+    repo: null,
+    checks: { counts: { total: 2, passed: 0, failed: 0, pending: 2 } },
+  })
+
+  it('a late seed refusal for a head whose successor is already running parks nothing', async () => {
+    const t = bootTui()
+    Object.assign(t.mgr._continuationSeeds.get(t.sid), { claimed: true, claimedAt: Date.now(), token: 'other' })
+    t.watcher._fire(t.sid, ciSnapshot(7, 'h1'), 'success')
+    await ticks()
+    const h1 = t.parked().event
+    assert.equal(t.watcher._reconcile(t.sid, pendingSnapshot('h2')), 'armed', 'premise: h2 is running')
+    // A late refusal of the h1 wake (one that queued, refused at its flush) arrives now.
+    t.watcher._parkSeedWake(t.sid, h1)
+    assert.equal(t.parked(), undefined, 'the stale h1 wake is not parked again')
+    t.mgr.settleContinuationSeed(t.sid, 'other', false)
+    await ticks()
+    assert.deepEqual(t.session.turns, [], 'nothing delivered for h1')
+  })
+
+  it('a retry tick for a head whose successor is already running drops it, undelivered', async () => {
+    fakeClock()
+    const t = bootTui()
+    const recover = t.diskFails()
+    t.watcher._fire(t.sid, ciSnapshot(7, 'h1'), 'success')
+    await ticks()
+    assert.ok(t.parked()?.retry)
+    // A dashboard survey sees h2 running (it arms h2 and leaves the parked wake alone).
+    assert.equal(t.watcher._reconcile(t.sid, pendingSnapshot('h2'), { fire: false }), 'armed')
+    recover()
+    await advance(15_000)
+    assert.deepEqual(t.session.turns, [], 'nothing delivered for h1')
+    assert.equal(t.parked(), undefined, 'dropped')
+  })
+
+  it('a parked wake whose session becomes driven goes to the release path: delivered once on release, even after 30 minutes', async () => {
+    fakeClock()
+    const t = bootTui()
+    const recover = t.diskFails()
+    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    assert.ok(t.parked()?.retry)
+    let driven = true
+    const realRefusal = t.mgr.daemonTurnRefusal.bind(t.mgr)
+    t.mgr.daemonTurnRefusal = (...a) => (driven ? 'orchestrated' : realRefusal(...a))
+    await advance(31 * 60_000)
+    assert.ok(t.parked(), 'still owed after the retry\'s 30 minutes')
+    assert.equal(t.parked().retry, undefined, 'handed to the release path, its retry ended')
+    recover()
+    driven = false
+    t.mgr.emit('turn_driven_released', { sessionId: t.sid })
+    await ticks()
+    assert.equal(t.session.turns.length, 1, 'delivered once')
+    assert.ok(carriesCiLine(t.session.turns[0]))
+    await advance(10 * 60_000)
+    assert.equal(t.session.turns.length, 1)
   })
 })

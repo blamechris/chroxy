@@ -338,11 +338,13 @@ function oweNudge(server, to, unreadCount, { retry = false } = {}) {
   if (!sessionId || typeof sm.on !== 'function') return
   const m = owedFor(sm)
   const prior = m.get(to)
-  if (retry && prior?.retry && prior.sessionId === sessionId) {
-    // Already owed with its retry running (a refusal of that retry's own send lands here):
-    // keep the backoff, take the newer count, and let the next attempt send it.
+  if (prior?.retry && prior.sessionId === sessionId) {
+    // Already owed with its retry running: keep the backoff and take the newer count. A
+    // refusal of that retry's own send (`retry`) also ends that attempt. A later ping
+    // refused `orchestrated` keeps the retry too: it hands itself to the release path
+    // when an attempt finds the session driven (`retryOwedNudge`).
     prior.unreadCount = unreadCount
-    prior.inFlight = false
+    if (retry) prior.inFlight = false
   } else {
     prior?.retry?.cancel()
     const o = { sessionId, unreadCount, retry: null, inFlight: false }
@@ -389,10 +391,11 @@ const RETRY_WAITS = new Set(['busy', 'pending', 'rejected'])
 
 /**
  * #10116: one retry of a nudge owed with a retry. The usual checks (same agent, same
- * session; a driven session waits for its release), then `nudge`. A send that was refused
+ * session), then `nudge`. A driven session hands it to the release path (owed without a
+ * retry, delivered when the driver releases) and ends the retry. A send that was refused
  * (`busy`, `seed-pending`, `rejected`) or is still open (`pending`) stays owed until it is
- * delivered or the retry gives up; a session that cannot be woken at all ends it. The seed
- * claim and a driver's release are `signal`s: hearing either retries it at once.
+ * delivered or the retry gives up; a session that cannot be woken at all ends it.
+ * `seed-pending` is a `signal`: the seed claim settling retries it at once.
  * @returns {'done'|'signal'|'wait'}
  */
 function retryOwedNudge(server, to, o) {
@@ -401,7 +404,11 @@ function retryOwedNudge(server, to, o) {
   if (m?.get(to) !== o) return 'done'
   if (o.inFlight) return 'wait'
   if (sm.agentCommIdSessionId(to) !== o.sessionId) { clearOwedNudge(sm, to); return 'done' }
-  if (sm.isAgentCommIdTurnDriven(to)) return 'signal'
+  if (sm.isAgentCommIdTurnDriven(to)) {
+    clearOwedNudge(sm, to) // cancels this retry
+    oweNudge(server, to, o.unreadCount)
+    return 'done'
+  }
   const reason = nudge(server, to, o.unreadCount)
   sm.recordMailboxEvent?.({ to, from: 'daemon', unreadCount: o.unreadCount, outcome: `deferred:${reason}` })
   if (m.get(to) !== o) return 'done' // cleared, or replaced by a newer owed nudge
