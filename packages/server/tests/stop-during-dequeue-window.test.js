@@ -261,3 +261,60 @@ describe('queue lengths count the item shifted and in flight (#10108)', () => {
     s._dequeuesInFlight = 0
   })
 })
+
+describe('overlapping dequeues: remaining counts include every other shifted item (#10110)', () => {
+  /** B and C are both shifted before either tick; D is still queued. sendMessage is recorded, not run. */
+  function overlap(t, { bOptions = {} } = {}) {
+    const { s, events } = make(t)
+    const sent = []
+    s.sendMessage = (p) => { sent.push(p) }
+    s.enqueueOutgoingMessage({ prompt: 'B', sendOptions: { clientMessageId: 'b', ...bOptions } })
+    s.enqueueOutgoingMessage({ prompt: 'C', sendOptions: { clientMessageId: 'c' } })
+    s.enqueueOutgoingMessage({ prompt: 'D', sendOptions: { clientMessageId: 'd' } })
+    events.length = 0
+    s.dequeueNextOutgoing()
+    s.dequeueNextOutgoing()
+    assert.equal(s._dequeuesInFlight, 2)
+    assert.equal(s._outgoingQueue.length, 1)
+    return { s, sent, events }
+  }
+  const framesFor = (events, id) => events.filter((e) => e[0] === 'dequeued' && e[1] === id).map((e) => [e[2], e[3]])
+
+  it('flush: B\'s frame carries 2 (C in flight, D queued), then C\'s carries 1', async (t) => {
+    const { s, sent, events } = overlap(t)
+    await settle()
+    assert.deepEqual(sent, ['B', 'C'])
+    assert.deepEqual(framesFor(events, 'b'), [['flush', 2]])
+    assert.deepEqual(framesFor(events, 'c'), [['flush', 1]])
+    assert.equal(s.hasDequeueInFlight, false)
+  })
+
+  it('refusal: admitAtFlush refuses B, whose frame carries 2', async (t) => {
+    const { s, events } = overlap(t, { bOptions: { admitAtFlush: () => false } })
+    await settle()
+    assert.deepEqual(framesFor(events, 'b'), [['cancelled', 2]])
+    assert.equal(s.hasDequeueInFlight, false)
+  })
+
+  it('Stop before dispatch: B carries 1 (C still shifted), C carries 0; D was cancelled by the Stop', async (t) => {
+    const { s, sent, events } = overlap(t)
+    s.interrupt()
+    await settle()
+    assert.deepEqual(sent, [])
+    assert.deepEqual(framesFor(events, 'd'), [['interrupted', 2]])
+    assert.deepEqual(framesFor(events, 'b'), [['interrupted', 1]])
+    assert.deepEqual(framesFor(events, 'c'), [['interrupted', 0]])
+    assert.equal(s.hasDequeueInFlight, false)
+  })
+
+  it('Stop during B\'s admission: B carries 1 (C still shifted), C carries 0', async (t) => {
+    let s2
+    const ctx = overlap(t, { bOptions: { admitAtFlush: () => { s2.interrupt(); return false } } })
+    s2 = ctx.s
+    await settle()
+    assert.deepEqual(ctx.sent, [])
+    assert.deepEqual(framesFor(ctx.events, 'b'), [['interrupted', 1]])
+    assert.deepEqual(framesFor(ctx.events, 'c'), [['interrupted', 0]])
+    assert.equal(s2.hasDequeueInFlight, false)
+  })
+})
