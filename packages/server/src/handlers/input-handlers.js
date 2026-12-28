@@ -1113,6 +1113,15 @@ async function handleInput(ws, client, msg, ctx) {
   }
   let sendResult
   let admissionFinal = false
+  // #10088: a `queued` acknowledgement is not the final outcome. The send leaves
+  // the queue and calls `sendMessage` again with these same options, and that
+  // second pass reports its own admission. Until it does, the client keeps what it
+  // needs to offer the text back: a definite rejection is sent as the final
+  // outcome (retry-safe when the provider says so), and a dispatch is sent as an
+  // `accepted` / `dispatch_started` acknowledgement so the client can let go.
+  // Either ends the wait, so one final outcome per id. Anything else (another
+  // `queued`, `uncertain`) proves nothing and is ignored.
+  let awaitingQueuedOutcome = false
   let forwardedEffectsCommitted = false
   const commitForwardedEffects = () => {
     if (forwardedEffectsCommitted) return
@@ -1126,7 +1135,8 @@ async function handleInput(ws, client, msg, ctx) {
   }
   const onInputAdmission = (admission) => {
     observeSeedAdmission(admission)
-    if (!inputRecord || admissionFinal || !admission || typeof admission !== 'object') return
+    if (!inputRecord || !admission || typeof admission !== 'object') return
+    if (admissionFinal && !awaitingQueuedOutcome) return
     const status = admission.status
     const delivery = admission.delivery
     const accepted = (status === 'accepted' && delivery === 'dispatch_started') ||
@@ -1134,6 +1144,12 @@ async function handleInput(ws, client, msg, ctx) {
     const rejected = status === 'rejected' && delivery === 'not_dispatched'
     const uncertain = status === 'uncertain' && delivery === 'unknown'
     if (!accepted && !rejected && !uncertain) return
+    if (awaitingQueuedOutcome) {
+      if (uncertain || (accepted && status === 'queued')) return
+      awaitingQueuedOutcome = false
+    } else if (status === 'queued') {
+      awaitingQueuedOutcome = true
+    }
 
     admissionFinal = true
     inputRecord.status = status

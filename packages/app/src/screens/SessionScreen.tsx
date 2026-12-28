@@ -1325,7 +1325,9 @@ export function SessionScreen() {
   useEffect(() => useConnectionStore.subscribe((state) => {
     for (const [clientMessageId, submission] of pendingComposerSubmissionsRef.current) {
       const delivery = state.sessionStates[submission.sessionId]?.inputDeliveries[clientMessageId];
-      if (!delivery || delivery.status === 'uncertain') continue;
+      // #10088: a queued send is not settled. It keeps its snapshot until the server's
+      // final outcome for it: a rejection offers the text back, a dispatch lets go.
+      if (!delivery || delivery.status === 'uncertain' || delivery.status === 'queued') continue;
       pendingComposerSubmissionsRef.current.delete(clientMessageId);
       const result = recoverRejectedComposer(delivery, submission, {
         originalSessionActive: state.activeSessionId === submission.sessionId,

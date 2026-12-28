@@ -236,6 +236,37 @@ it.each([['accepted', true], ['uncertain', true], ['rejected', false]])('never r
     expect(sent).toHaveLength(1);
     act(() => tree.unmount());
 });
+function ackAs(id: string, status: string, delivery: string, retrySafe = false, sid = 's1') {
+    const msg = { type: 'input_ack', clientMessageId: id, sessionId: sid, status, delivery, retrySafe, dedupScope: 'process' };
+    deliveryState = { ...deliveryState, sessionStates: { ...deliveryState.sessionStates, [sid]: { messages: [], inputDeliveries: applyInputAcknowledgement(deliveryState.sessionStates[sid].inputDeliveries, msg) } } };
+    ackStore.setState(deliveryState);
+}
+// #10088: a queued send keeps its snapshot until its final outcome.
+it('a queued send later rejected as not dispatched has its text offered back', () => {
+    const tree = mount();
+    draft(tree, 'queued original');
+    act(() => api.handleSendImpl());
+    const id = sent[0].options.clientMessageId;
+    act(() => ackAs(id, 'queued', 'queued'));
+    expect(api.inputRef.current.getValue()).toBe('');
+    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
+    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
+    expect(api.inputRef.current.getValue()).toBe('queued original');
+    expect(sent).toHaveLength(1);
+    act(() => tree.unmount());
+});
+it('a queued send that ran is never offered back, even for a stray later rejection', () => {
+    const tree = mount();
+    draft(tree, 'queued original');
+    act(() => api.handleSendImpl());
+    const id = sent[0].options.clientMessageId;
+    act(() => ackAs(id, 'queued', 'queued'));
+    act(() => ackAs(id, 'accepted', 'dispatch_started'));
+    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
+    expect(api.inputRef.current.getValue()).toBe('');
+    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
+    act(() => tree.unmount());
+});
 it('protects a newer asynchronous picker attachment before React commits', async () => {
     const tree = mount();
     draft(tree, 'original');
