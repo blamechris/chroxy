@@ -1229,6 +1229,8 @@ export const ServerInputAckSchema = z.object({
   acceptedAt: z.number().int().nonnegative().finite().optional(),
   retentionExpiresAt: z.number().int().nonnegative().finite().optional(),
   dedupScope: z.literal('process'),
+  // #10088: set on a final ack the daemon sends after an earlier `queued` one (capable clients only).
+  afterQueued: z.literal(true).optional(),
   reason: z.string().max(128).optional(),
   message: z.string().max(1024).optional(),
   context: z.object({

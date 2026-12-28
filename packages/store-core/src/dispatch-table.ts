@@ -1056,6 +1056,7 @@ export interface DispatchMessageMap {
     acceptedAt?: number
     retentionExpiresAt?: number
     dedupScope: 'process'
+    afterQueued?: true
     reason?: string
     message?: string
     context?: unknown
@@ -3021,9 +3022,9 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
         // composer let go of its draft at `queued`, so the bubble is the only copy of the text:
         // it stays, marked not sent, instead of being removed for a restore that has no snapshot.
         // Predicate: the record says the id was queued at some point (`wasQueued`, set by a
-        // `queued` ack or a `duplicate` of one and kept), and no confirmed queue entry still holds it
+        // `queued` ack, or by the final ack's own `afterQueued` flag, and kept), and no confirmed queue entry still holds it
         // (a rejection naming a still-queued id, a re-used id refused, changes nothing).
-        if (delivery?.wasQueued === true) {
+        if (msg.afterQueued === true || delivery?.wasQueued === true) {
           const stillQueued = !!session.queuedMessages?.some(
             item => item.clientMessageId === msg.clientMessageId && item.status === 'confirmed')
           // The ack is ignored for state too: a saved rejected record would let a later replay mark it.

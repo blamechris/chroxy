@@ -534,9 +534,6 @@ const DISCARD_ALL_BUDGET_MS = 250
 const RETRY_RESTORE_SETTLE_TIMEOUT_MS = 30 * 1000
 // #8866: how long an unsettled claim on a new-thread seed excludes a second input.
 const CONTINUATION_CLAIM_TTL_MS = 2 * 60 * 1000
-// #10088: the longest a claim is held for a send still waiting in a queue. A queue that a
-// provider path never drains must not lock the session's first input forever.
-const CONTINUATION_CLAIM_MAX_HELD_MS = 10 * CONTINUATION_CLAIM_TTL_MS
 /**
  * #8876 — how long a provider's async start() may stay unsettled before
  * `createSession` treats it as failed. Without a bound, a start() that never
@@ -6223,12 +6220,12 @@ export class SessionManager extends EventEmitter {
    * @param {string} sessionId
    * @returns {null | { busy: true } | { unpersisted: true } | { token: string, item: object }}
    */
-  claimContinuationSeed(sessionId, clientMessageId) {
+  claimContinuationSeed(sessionId) {
     const held = this._continuationSeeds.get(sessionId)
     if (!held) return null
     const now = Date.now()
     if (held.claimed) {
-      if (!this._continuationClaimExpired(sessionId, held, now)) return { busy: true }
+      if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return { busy: true }
       log.warn(`Continuation seed for session ${sessionId} was claimed ${now - held.claimedAt}ms ago and never settled; counting it as consumed`)
       this._continuationSeeds.delete(sessionId)
       this._flushPersistOrWarn(sessionId, null, { durable: true })
@@ -6236,10 +6233,6 @@ export class SessionManager extends EventEmitter {
     }
     held.claimed = true
     held.claimedAt = now
-    held.firstClaimedAt = now
-    // #10088: the send this claim belongs to, so a claim past its TTL is still held while the
-    // session holds that send queued (a send can wait in the queue far longer than the TTL).
-    held.clientMessageId = typeof clientMessageId === 'string' ? clientMessageId : null
     held.token = randomBytes(8).toString('hex')
     if (!this._flushPersistConfirmedDurable(sessionId)) {
       // Disk may still say "unclaimed": dispatching now could replay the
@@ -6255,19 +6248,6 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
-   * #10088: a claim whose send is queued is progressing (queued, then flushed): count the
-   * TTL from the last progress, not from submission. A claim nothing refreshes (a silent
-   * queue clear) still expires, so it is never held forever.
-   * @param {string} sessionId
-   * @param {string} token - the claim's token; a stale or foreign one is ignored
-   */
-  refreshContinuationSeedClaim(sessionId, token) {
-    const held = this._continuationSeeds.get(sessionId)
-    if (!held || !held.claimed || held.token !== token) return
-    held.claimedAt = Date.now()
-  }
-
-  /**
    * #9912: is another input's claim on this session's continuation seed still
    * unsettled? Read-only: it neither claims nor consumes the seed. An input that
    * sends nothing to the provider (a typed `/model`) asks this instead of
@@ -6278,27 +6258,7 @@ export class SessionManager extends EventEmitter {
    */
   continuationSeedClaimPending(sessionId) {
     const held = this._continuationSeeds.get(sessionId)
-    return !!held?.claimed && !this._continuationClaimExpired(sessionId, held, Date.now())
-  }
-
-  /**
-   * #10088: a claim is expired once it is past the TTL AND its send is no longer waiting in the
-   * session's queue. A send still queued (the base outgoing queue or the CLI startup queue) is
-   * still going to run or be turned away, so its claim is held; a queue cleared without running
-   * removes the id, and the claim then expires as before (never attached twice).
-   */
-  _continuationClaimExpired(sessionId, held, now) {
-    // (a) The cap counts from the claim itself, never from a refresh.
-    if (now - (held.firstClaimedAt ?? held.claimedAt) >= CONTINUATION_CLAIM_MAX_HELD_MS) return true
-    const session = this._sessions.get(sessionId)?.session
-    const id = held.clientMessageId
-    // (b) Stranded: its send waits in a queue nothing drains until another send revives the
-    // session, so holding the claim would refuse that very send.
-    if (id && session?.strandsQueuedInput?.(id) === true) return true
-    // (c) Within the TTL since the last progress.
-    if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return false
-    // (d) Past it, held while the send still waits in a queue that will drain; (e) else expired.
-    return !(id && session?.holdsQueuedInput?.(id) === true)
+    return !!held?.claimed && Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS
   }
 
   /**

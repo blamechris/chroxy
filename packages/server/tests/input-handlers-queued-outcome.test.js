@@ -66,6 +66,8 @@ describe('queued input final outcome (#10088)', () => {
     assert.equal(all[1].delivery, 'not_dispatched')
     assert.equal(all[1].retrySafe, true)
     assert.equal(all[1].reason, 'not_admitted')
+    assert.equal(all[0].afterQueued, undefined)
+    assert.equal(all[1].afterQueued, true)
   })
 
   it('queued then dispatched: a final accepted ack, never a rejection', async () => {
@@ -75,6 +77,7 @@ describe('queued input final outcome (#10088)', () => {
     cb({ status: 'accepted', delivery: 'dispatch_started' })
     cb(NOT_ADMITTED_ADMISSION)
     assert.deepEqual(acks('b1').map((a) => `${a.status}/${a.delivery}`), ['queued/queued', 'accepted/dispatch_started'])
+    assert.equal(acks('b1')[1].afterQueued, true)
   })
 
   it('a rejected send is released so the same id can be sent again', async () => {
@@ -124,6 +127,7 @@ describe('queued input final outcome (#10088)', () => {
     const all = acks('b1')
     assert.deepEqual(all.map((a) => a.status), ['queued', 'uncertain'])
     assert.equal(all[1].retrySafe, false)
+    assert.equal(all[1].afterQueued, true)
     assert.equal(mgr._history.getHistory('s1').find((e) => e.messageId === 'b1').notSentReason, undefined)
     client.clientCapabilities = new Set(['input_context_v1'])
     await send('C', 'c1')

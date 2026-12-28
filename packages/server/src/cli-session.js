@@ -896,38 +896,6 @@ export class CliSession extends BaseSession {
   }
 
   /**
-   * #10088: no start is coming for the startup queue: a Stop or watchdog retirement
-   * (`_stoppedByUser`, which a failed hook-settings write at start also sets), a spawn refusal, or
-   * a destroyed session. Nothing drains `_pendingQueue` until the next send revives the child.
-   */
-  _noStartComing() {
-    return this._stoppedByUser || !!this._spawnRefusal || this._destroying
-  }
-
-  /**
-   * #10088: the startup queue (`_pendingQueue`) holds sends too, and the continuation claim stays
-   * held for them while a start is really coming.
-   */
-  holdsQueuedInput(clientMessageId) {
-    if (this._destroying) return false
-    if (super.holdsQueuedInput(clientMessageId)) return true
-    if (this._noStartComing()) return false
-    return this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)
-  }
-
-  /**
-   * #10088: the send sits in the startup queue and nothing will drain it until another send
-   * revives the child. Its continuation claim must not hold that send's successor off.
-   */
-  strandsQueuedInput(clientMessageId) {
-    if (!this._noStartComing()) return false
-    if (this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)) return true
-    // The outgoing queue drains on a live child's turn end. With no child and no start coming (a
-    // crash whose respawn was refused, a retired child whose restart failed) nothing drains it.
-    return !this._child && super.holdsQueuedInput(clientMessageId)
-  }
-
-  /**
    * Warmup drain: dequeue the next pending message if not already busy.
    * sendMessage() sets _isBusy, so the loop sends at most one message.
    * Remaining items stay in the queue and are drained one-by-one via
@@ -1145,8 +1113,8 @@ export class CliSession extends BaseSession {
       // admission instead of queuing it behind a child that is not coming
       // back on its own. Messages already sitting in `_pendingQueue` from
       // BEFORE this refusal are untouched (their admission was already
-      // reported as `queued`; the input handler treats `queued` as provisional and takes
-      // the later flush's admission as the final one, #10088) — they stay queued and are delivered FIFO by the warmup drain
+      // reported as `queued`; the input handler takes the later flush's admission as the
+      // final outcome, #10088) — they stay queued and are delivered FIFO by the warmup drain
       // once a future revival actually spawns.
       if (this._spawnRefusal) {
         reportInputAdmission(options, spawnRefusalAdmission(this._spawnRefusal))

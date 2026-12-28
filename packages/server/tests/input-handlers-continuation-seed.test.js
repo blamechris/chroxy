@@ -25,12 +25,10 @@ const WS = {}
 const SEED_TEXT_MARK = 'the archived question about flags'
 
 describe('continuation seed on the first input (#8866)', () => {
-  let mgr, session, ctx, client, calls, admission, queuedIds
+  let mgr, session, ctx, client, calls, admission
   beforeEach(() => {
     mgr = new SessionManager({ skipPreflight: true, maxSessions: 3, stateFilePath: tmpState() })
     session = createMockSession()
-    queuedIds = new Set()
-    session.holdsQueuedInput = (id) => queuedIds.has(id)
     calls = []
     admission = { status: 'accepted', delivery: 'dispatch_started' }
     session.sendMessage = (text, attachments, opts) => {
@@ -51,9 +49,8 @@ describe('continuation seed on the first input (#8866)', () => {
         recordUserInput: (...a) => mgr.recordUserInput(...a),
         recordUserIntent: (id) => mgr.recordUserIntent(id),
         touchActivity: (id) => mgr.touchActivity(id),
-        claimContinuationSeed: (id, mid) => mgr.claimContinuationSeed(id, mid),
+        claimContinuationSeed: (id) => mgr.claimContinuationSeed(id),
         settleContinuationSeed: (id, token, ok) => mgr.settleContinuationSeed(id, token, ok),
-        refreshContinuationSeedClaim: (id, token) => mgr.refreshContinuationSeedClaim(id, token),
         getHistoryCount: () => 0,
         listSessions: () => [],
       },
@@ -117,81 +114,6 @@ describe('continuation seed on the first input (#8866)', () => {
     await send('second try', 'u2')
     assert.ok(calls[1].text.includes(SEED_TEXT_MARK))
     assert.equal(pending(), false)
-  })
-
-  describe('a send acknowledged queued (#10088)', () => {
-    const QUEUED = { status: 'queued', delivery: 'queued' }
-    it('stays claimed (a second input is refused) until it ran: then consumed', async () => {
-      admission = QUEUED
-      await send('first', 'u1')
-      assert.equal(pending(), true)
-      assert.equal(mgr._continuationSeeds.get('s1').claimed, true)
-      await send('second', 'u2')
-      assert.equal(calls.length, 1, 'refused while the claim is open')
-      calls[0].opts.onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
-      assert.equal(pending(), false)
-      assert.equal(session.listenerCount('message_dequeued'), 0, 'the watcher is removed once it ran')
-    })
-    it('queued, then rejected at flush: the seed is pending again and the resend carries it', async () => {
-      admission = QUEUED
-      await send('first', 'u1')
-      calls[0].opts.onInputAdmission({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'not_admitted' })
-      assert.equal(pending(), true)
-      assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
-      admission = { status: 'accepted', delivery: 'dispatch_started' }
-      await send('first', 'u1')
-      assert.ok(calls[1].text.includes(SEED_TEXT_MARK))
-      assert.equal(pending(), false)
-    })
-    it('queueing and the flush refresh the claim TTL, which counts from the last progress', async () => {
-      const TTL = 2 * 60 * 1000
-      admission = QUEUED
-      await send('first', 'u1')
-      const held = () => mgr._continuationSeeds.get('s1')
-      held().claimedAt = Date.now() - (TTL - 2000)
-      session.emit('message_dequeued', { clientMessageId: 'u1', reason: 'flush' })
-      assert.ok(Date.now() - held().claimedAt < 1000, 'the flush refreshed it')
-      await send('second', 'u2')
-      assert.equal(calls.length, 1, 'still held: the second input is refused')
-    })
-    it('a claim past its TTL whose send is still queued stays held, and its later rejection returns the seed', async () => {
-      const TTL = 2 * 60 * 1000
-      admission = QUEUED
-      await send('first', 'u1')
-      queuedIds.add('u1')
-      mgr._continuationSeeds.get('s1').claimedAt = Date.now() - TTL - 60_000
-      await send('second', 'u2')
-      assert.equal(calls.length, 1, 'still held: the second input is refused')
-      queuedIds.delete('u1') // flushed
-      calls[0].opts.onInputAdmission({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'not_admitted' })
-      assert.equal(pending(), true)
-      assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
-    })
-    it('a claim whose send left the queue without running (the queue cleared silently) expires: counted consumed, never attached twice', async () => {
-      const TTL = 2 * 60 * 1000
-      admission = QUEUED
-      await send('first', 'u1')
-      queuedIds.add('u1')
-      queuedIds.delete('u1') // clearOutgoingQueue({ emit: false }): no frame, the id is gone
-      mgr._continuationSeeds.get('s1').claimedAt = Date.now() - TTL - 1000
-      admission = { status: 'accepted', delivery: 'dispatch_started' }
-      await send('second', 'u2')
-      assert.equal(calls[1].text, 'second', 'went without the transcript')
-      assert.equal(pending(), false)
-      calls[0].opts.onInputAdmission({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true })
-      assert.equal(pending(), false, 'a late settle cannot bring it back')
-    })
-    it('queued, then cancelled out of the queue without running: the seed is pending again', async () => {
-      admission = QUEUED
-      await send('first', 'u1')
-      session.emit('message_dequeued', { clientMessageId: 'other', reason: 'cancelled' })
-      assert.equal(mgr._continuationSeeds.get('s1').claimed, true, 'another id changes nothing')
-      session.emit('message_dequeued', { clientMessageId: 'u1', reason: 'flush' })
-      assert.equal(mgr._continuationSeeds.get('s1').claimed, true, 'a flush is not an outcome')
-      session.emit('message_dequeued', { clientMessageId: 'u1', reason: 'cancelled' })
-      assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
-      assert.equal(session.listenerCount('message_dequeued'), 0)
-    })
   })
 
   it('an UNCERTAIN admission counts as CONSUMED: the transcript is never risked twice', async () => {

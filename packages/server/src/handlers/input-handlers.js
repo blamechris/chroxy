@@ -1063,7 +1063,7 @@ async function handleInput(ws, client, msg, ctx) {
   // admission callback passed whenever a seed is claimed, separately from the
   // client-ack bookkeeping, so a client without input acks is covered too.
   const sm = ctx.sessions.sessionManager
-  const seedClaim = sm.claimContinuationSeed?.(targetSessionId, messageId) ?? null
+  const seedClaim = sm.claimContinuationSeed?.(targetSessionId) ?? null
   if (seedClaim?.busy || seedClaim?.unpersisted) {
     const [reason, message] = seedClaim.busy
       ? ['continuation_seed_pending', SEED_PENDING_MESSAGE]
@@ -1088,7 +1088,6 @@ async function handleInput(ws, client, msg, ctx) {
   const settleSeed = (consumed) => {
     if (seedSettled) return
     seedSettled = true
-    stopWatchingQueuedSeed?.()
     sm.settleContinuationSeed?.(targetSessionId, seedClaim.token, consumed)
   }
   const observeSeedAdmission = (admission) => {
@@ -1096,34 +1095,9 @@ async function handleInput(ws, client, msg, ctx) {
     if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settleSeed(false)
     else if (
       (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
+      (admission.status === 'queued' && admission.delivery === 'queued') ||
       (admission.status === 'uncertain' && admission.delivery === 'unknown')
     ) settleSeed(true)
-    else if (admission.status === 'queued' && admission.delivery === 'queued') {
-      watchQueuedSeed()
-      sm.refreshContinuationSeedClaim?.(targetSessionId, seedClaim.token)
-    }
-  }
-  // #10088: `queued` is not an admission. The claim stays open until the send's final
-  // outcome: it ran (consumed) or was turned away (returned to pending), so a resend of the
-  // text a rejection gave back still carries the archived transcript. A queued send that
-  // leaves the queue WITHOUT running (cancelled, edited, cleared by a Stop, refused at flush)
-  // never reports an admission, so its own `message_dequeued` returns the seed. While the claim
-  // is open a second input is refused (as for any open claim). Queueing and the flush refresh the
-  // claim's TTL, which counts from the last progress; a claim never settled (a silent queue
-  // clear) is counted as consumed after it (never attached twice).
-  let seedQueued = false
-  let stopWatchingQueuedSeed = null
-  const watchQueuedSeed = () => {
-    if (seedQueued || seedSettled || typeof entry.session.on !== 'function') return
-    seedQueued = true
-    const onDequeued = (data) => {
-      if (data?.clientMessageId !== messageId) return
-      // Flushed: the send is verifying and its outcome follows. Progress, not an outcome.
-      if (data.reason === 'flush') sm.refreshContinuationSeedClaim?.(targetSessionId, seedClaim.token)
-      else settleSeed(false)
-    }
-    entry.session.on('message_dequeued', onDequeued)
-    stopWatchingQueuedSeed = () => entry.session.removeListener?.('message_dequeued', onDequeued)
   }
   let dispatchText
   try {
@@ -1151,7 +1125,7 @@ async function handleInput(ws, client, msg, ctx) {
   // A client built before `queued_outcome_v1` discards its recovery snapshot at `queued`, so
   // a rejection after it would only remove the bubble with nothing to offer back. It keeps
   // today's contract: `queued` is final and no acknowledgement follows. The server-side
-  // truth (history mark, released id, seed) is the same for every client.
+  // truth (history mark, released id) is the same for every client.
   const queuedOutcomeAcks = client.clientCapabilities?.has?.('queued_outcome_v1') === true
   let forwardedEffectsCommitted = false
   const commitForwardedEffects = () => {
@@ -1197,7 +1171,7 @@ async function handleInput(ws, client, msg, ctx) {
     if (accepted) {
       inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
       if (afterQueued && !queuedOutcomeAcks) return
-      sendInputAck(ws, ctx, inputRecord)
+      sendInputAck(ws, ctx, inputRecord, afterQueued ? { afterQueued: true } : {})
       commitForwardedEffects()
       return
     }
@@ -1206,6 +1180,7 @@ async function handleInput(ws, client, msg, ctx) {
       // A lost native acknowledgement is terminal uncertainty, not definite
       // dispatch. Retain the reservation so the same id cannot be retried.
       sendInputAck(ws, ctx, inputRecord, {
+        ...(afterQueued ? { afterQueued: true } : {}),
         retrySafe: false,
         reason: typeof admission.reason === 'string' ? admission.reason : 'provider_admission_uncertain',
         message: typeof admission.message === 'string'
@@ -1216,6 +1191,7 @@ async function handleInput(ws, client, msg, ctx) {
     }
 
     if (!(afterQueued && !queuedOutcomeAcks)) sendInputAck(ws, ctx, inputRecord, {
+      ...(afterQueued ? { afterQueued: true } : {}),
       status: 'rejected',
       delivery: 'not_dispatched',
       retrySafe: admission.retrySafe === true,
@@ -1273,13 +1249,11 @@ async function handleInput(ws, client, msg, ctx) {
   // app-server); one that does not is treated as having taken the input once its
   // call settles (a rejected call included: no signal means uncertain, and
   // uncertain counts as consumed). A synchronous return settles it now.
-  if (!seedSettled && !seedQueued) {
-    // A queued send is settled by its own outcome (above), never by this call returning.
-    const settleUnreported = () => { if (!seedQueued) settleSeed(true) }
+  if (!seedSettled) {
     if (sendResult && typeof sendResult.then === 'function') {
-      sendResult.then(settleUnreported, settleUnreported)
+      sendResult.then(() => settleSeed(true), () => settleSeed(true))
     } else {
-      settleUnreported()
+      settleSeed(true)
     }
   }
 }
