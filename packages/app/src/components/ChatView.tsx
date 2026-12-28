@@ -98,6 +98,8 @@ export interface ChatViewProps {
   onEditQueued?: (id: string, text: string) => void;
   /** #10088 — put a not-sent message's text back in the composer (only when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void;
+  /** #10088 — the not-sent bubbles this client may offer Edit on (its own queued sends turned away retry-safe). */
+  restorableNotSentIds?: ReadonlySet<string>;
   isPlanPending?: boolean;
   planAllowedPrompts?: { tool: string; prompt: string }[];
   onApprovePlan?: () => void;
@@ -232,6 +234,7 @@ function ChatViewForSession({
   onCancelQueued,
   onEditQueued,
   onRestoreNotSent,
+  restorableNotSentIds,
   isPlanPending,
   planAllowedPrompts,
   onApprovePlan,
@@ -673,7 +676,7 @@ function ChatViewForSession({
               queued={msg.type === 'user_input' && (queuedIds?.has(msg.id) ?? false)}
               onCancelQueued={onCancelQueued}
               onEditQueued={onEditQueued}
-              onRestoreNotSent={onRestoreNotSent}
+              onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
               onSelectOption={onSelectOption}
               onSubmitMultiQuestion={onSubmitMultiQuestion}
               allowMultiQuestion={allowMultiQuestion}
@@ -722,6 +725,7 @@ function ChatViewForSession({
       onCancelQueued,
       onEditQueued,
       onRestoreNotSent,
+      restorableNotSentIds,
       chatTailMessageId,
       lastUserInputContent,
       sendInput,

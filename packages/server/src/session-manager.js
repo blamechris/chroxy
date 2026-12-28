@@ -534,6 +534,9 @@ const DISCARD_ALL_BUDGET_MS = 250
 const RETRY_RESTORE_SETTLE_TIMEOUT_MS = 30 * 1000
 // #8866: how long an unsettled claim on a new-thread seed excludes a second input.
 const CONTINUATION_CLAIM_TTL_MS = 2 * 60 * 1000
+// #10088: the longest a claim is held for a send still waiting in a queue. A queue that a
+// provider path never drains must not lock the session's first input forever.
+const CONTINUATION_CLAIM_MAX_HELD_MS = 10 * CONTINUATION_CLAIM_TTL_MS
 /**
  * #8876 — how long a provider's async start() may stay unsettled before
  * `createSession` treats it as failed. Without a bound, a start() that never
@@ -6233,6 +6236,7 @@ export class SessionManager extends EventEmitter {
     }
     held.claimed = true
     held.claimedAt = now
+    held.firstClaimedAt = now
     // #10088: the send this claim belongs to, so a claim past its TTL is still held while the
     // session holds that send queued (a send can wait in the queue far longer than the TTL).
     held.clientMessageId = typeof clientMessageId === 'string' ? clientMessageId : null
@@ -6285,6 +6289,8 @@ export class SessionManager extends EventEmitter {
    */
   _continuationClaimExpired(sessionId, held, now) {
     if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return false
+    // The cap counts from the claim itself, not from the last refresh.
+    if (now - (held.firstClaimedAt ?? held.claimedAt) >= CONTINUATION_CLAIM_MAX_HELD_MS) return true
     const session = this._sessions.get(sessionId)?.session
     return !(held.clientMessageId && session?.holdsQueuedInput?.(held.clientMessageId) === true)
   }

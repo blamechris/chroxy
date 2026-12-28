@@ -4,6 +4,8 @@ import {
   applyInputAcknowledgement,
   beginInputDelivery,
   cancelInputDelivery,
+  canRestoreNotSent,
+  restorableNotSentIds,
   isRetrySafeNotDispatched,
   rejectInputDeliveryForConflict,
 } from './input-delivery'
@@ -183,5 +185,28 @@ describe('rejectInputDeliveryForConflict (#9035)', () => {
     const restore = vi.fn(() => true)
     expect(recoverRejectedComposer(record, 'x', { originalSessionActive: true, composerUnchanged: true, restore })).toBe('ignored')
     expect(restore).not.toHaveBeenCalled()
+  })
+})
+
+describe('canRestoreNotSent (#10088)', () => {
+  const ack = (current: any, id: string, status: string, delivery: string, retrySafe: boolean, reason?: string) =>
+    applyInputAcknowledgement(current, { type: 'input_ack', sessionId: 's1', clientMessageId: id, status, delivery, retrySafe, dedupScope: 'process', ...(reason ? { reason } : {}) })
+
+  it('is true only for a send this client saw queued and then turned away retry-safe', () => {
+    let m: any = ack({}, 'q', 'queued', 'queued', false)
+    m = ack(m, 'q', 'rejected', 'not_dispatched', true)
+    m = ack(m, 'imm', 'rejected', 'not_dispatched', true) // never queued
+    m = ack(m, 'nrs', 'queued', 'queued', false)
+    m = ack(m, 'nrs', 'rejected', 'not_dispatched', false) // queued, rejected not retry-safe
+    m = ack(m, 'ran', 'queued', 'queued', false)
+    m = ack(m, 'ran', 'accepted', 'dispatch_started', false)
+    m = ack(m, 'refused', 'rejected', 'not_dispatched', false, 'budget_paused') // #9844
+    expect(canRestoreNotSent(m.q)).toBe(true)
+    expect(canRestoreNotSent(m.imm)).toBe(false)
+    expect(canRestoreNotSent(m.nrs)).toBe(false)
+    expect(canRestoreNotSent(m.ran)).toBe(false)
+    expect(canRestoreNotSent(m.refused)).toBe(false)
+    expect(canRestoreNotSent(undefined)).toBe(false)
+    expect([...restorableNotSentIds(m)]).toEqual(['q'])
   })
 })

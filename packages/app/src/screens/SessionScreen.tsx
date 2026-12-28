@@ -40,7 +40,7 @@ import type { SessionIntervention } from '@chroxy/store-core';
 // of truth for which message types compact mode hides. Converging mobile onto
 // it (instead of a hand-maintained duplicate of the same tool_use/thinking
 // check) keeps dashboard and mobile from silently drifting.
-import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, ComposerRecoveryQueue } from '@chroxy/store-core';
+import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, restorableNotSentIds as restorableNotSentIdsOf, ComposerRecoveryQueue } from '@chroxy/store-core';
 import { USER_SHELL_PROVIDER } from '@chroxy/protocol';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { SessionPicker } from '../components/SessionPicker';
@@ -301,6 +301,9 @@ export function SessionScreen() {
     () => new Set(queuedMessages.map((m) => m.clientMessageId).filter((id): id is string => !!id)),
     [queuedMessages],
   );
+  // #10088 — the bubbles that may offer Edit: this client's own queued sends turned away retry-safe.
+  const inputDeliveries = useConnectionStore((s) => (s.activeSessionId ? s.sessionStates[s.activeSessionId]?.inputDeliveries : undefined));
+  const restorableNotSentIds = useMemo(() => restorableNotSentIdsOf(inputDeliveries), [inputDeliveries]);
   const handleCancelQueued = useCallback((id: string) => { sendCancelQueued(id); }, [sendCancelQueued]);
   // #5699 — reactive count of queued (unsent) messages, surfaced in the
   // reconnect banner so held input isn't invisible to the user.
@@ -2205,7 +2208,8 @@ export function SessionScreen() {
                   queuedIds={queuedIds}
                   onCancelQueued={handleCancelQueued}
                   onEditQueued={handleEditQueued}
-                  onRestoreNotSent={handleRestoreNotSent}
+              onRestoreNotSent={handleRestoreNotSent}
+              restorableNotSentIds={restorableNotSentIds}
                   isPlanPending={isPlanPending}
                   planAllowedPrompts={planAllowedPrompts}
                   onApprovePlan={handleApprovePlan}
@@ -2246,6 +2250,7 @@ export function SessionScreen() {
               onCancelQueued={handleCancelQueued}
               onEditQueued={handleEditQueued}
                   onRestoreNotSent={handleRestoreNotSent}
+                  restorableNotSentIds={restorableNotSentIds}
               isPlanPending={isPlanPending}
               planAllowedPrompts={planAllowedPrompts}
               onApprovePlan={handleApprovePlan}

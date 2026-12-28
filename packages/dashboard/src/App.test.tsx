@@ -5935,7 +5935,16 @@ describe('#8593 retained composer lifecycle', () => {
   it('the Edit on a not-sent bubble restores its text into an empty composer and never over a draft', () => {
     const { box, rerender } = setup()
     const marked = { id: 'u1', type: 'user_input', content: 'the unsent text', timestamp: 1, notSent: 'refused' }
+    const record = (extra: Record<string, unknown>) => ({ clientMessageId: 'u1', sessionId: 's1', status: 'rejected', delivery: 'not_dispatched', retrySafe: true, pendingContextItemIds: [], updatedAt: 1, ...extra })
+    const withRecord = (r: unknown) => { stateOverrides = { ...stateOverrides, sessionStates: { s1: { ...ss(), inputDeliveries: r ? { u1: r } : {} }, s2: ss() } } }
     stateOverrides = { ...stateOverrides, getActiveSessionState: () => ({ messages: [marked], streamingMessageId: null, activeModel: null, permissionMode: null, contextUsage: null, sessionCost: null, isIdle: true, activeAgents: [], isPlanPending: false }) }
+    withRecord(null)
+    rerender(<App />)
+    expect(screen.queryByTestId('msg-not-sent-restore-u1')).toBeNull() // no local record: a peer's or a replayed bubble
+    withRecord(record({ retrySafe: false, wasQueued: true }))
+    rerender(<App />)
+    expect(screen.queryByTestId('msg-not-sent-restore-u1')).toBeNull() // not retry-safe
+    withRecord(record({ wasQueued: true, admitted: true }))
     rerender(<App />)
     fireEvent.click(screen.getByTestId('msg-not-sent-restore-u1'))
     expect(box.value).toBe('the unsent text')

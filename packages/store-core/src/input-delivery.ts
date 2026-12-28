@@ -66,6 +66,24 @@ export function isRefusedNotSent(record: InputDeliveryRecord | undefined): boole
   return record.retrySafe !== true && record.admitted !== true
 }
 
+/**
+ * #10088 — may this client offer to put a "Not sent" bubble's text back in the composer? Only
+ * for a send of its OWN that the daemon queued and then turned away retry-safe: its delivery
+ * record says so. A bubble marked for any other reason (interrupted, start_failed, a #9844
+ * refusal that is not retry-safe) or one with no local record (a peer's, a replayed one) gets
+ * no Edit: the person did not hand this client a recoverable send.
+ */
+export function canRestoreNotSent(record: InputDeliveryRecord | undefined): boolean {
+  return isRefusedNotSent(record) && record?.wasQueued === true && record.retrySafe === true
+}
+
+/** The ids of a session's delivery records that {@link canRestoreNotSent} accepts. */
+export function restorableNotSentIds(records: InputDeliveryMap | undefined): Set<string> {
+  const ids = new Set<string>()
+  for (const [id, record] of Object.entries(records ?? {})) if (canRestoreNotSent(record)) ids.add(id)
+  return ids
+}
+
 function bounded(records: InputDeliveryMap): InputDeliveryMap {
   const entries = Object.entries(records)
   if (entries.length <= MAX_INPUT_DELIVERY_RECORDS) return records

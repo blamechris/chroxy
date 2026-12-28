@@ -32,6 +32,7 @@ import {
   deriveComposerReadiness,
   providerInputReadinessFallback,
   recoverRejectedComposer,
+  restorableNotSentIds as restorableNotSentIdsOf,
   ComposerRecoveryQueue,
   nextMessageId,
   isSessionStarting,
@@ -468,6 +469,9 @@ export function App() {
   // matched to a bubble (and cancelled); a server-confirmed entry with no local
   // id is rare (another device) and simply renders without a badge here.
   // (`onCancelQueued` is derived below, once the store action is bound.)
+  // #10088: the bubbles that may offer Edit: this client's own queued sends turned away retry-safe.
+  const activeInputDeliveries = useConnectionStore(s => (s.activeSessionId ? s.sessionStates[s.activeSessionId]?.inputDeliveries : undefined))
+  const restorableNotSentIds = useMemo(() => restorableNotSentIdsOf(activeInputDeliveries), [activeInputDeliveries])
   const queuedIds = useMemo(
     () => new Set((queuedMessages || []).map(m => m.clientMessageId).filter((id): id is string => !!id)),
     [queuedMessages],
@@ -3655,6 +3659,7 @@ export function App() {
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}
                         onRestoreNotSent={onRestoreNotSent}
+                        restorableNotSentIds={restorableNotSentIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}
@@ -3718,6 +3723,7 @@ export function App() {
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}
                         onRestoreNotSent={onRestoreNotSent}
+                        restorableNotSentIds={restorableNotSentIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}

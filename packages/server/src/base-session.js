@@ -1289,7 +1289,7 @@ export class BaseSession extends EventEmitter {
     }
     ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
     this.emit('error', { code: 'model_command_refused', message: refusal, recoverable: true })
-    // A queued item's admission was already reported (`queued`); the first report is final.
+    // A queued item's admission was already reported (`queued`). The input handler treats `queued` as provisional: a later report from this re-dispatch (rejected, accepted) is the final outcome.
     reportInputAdmission(sendOptions, {
       status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
       reason: 'model_command_refused', message: refusal,

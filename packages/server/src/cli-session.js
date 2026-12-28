@@ -896,6 +896,19 @@ export class CliSession extends BaseSession {
   }
 
   /**
+   * #10088: the startup queue (`_pendingQueue`) holds sends too, and the continuation claim stays
+   * held for them, but only while a start is really coming. After a Stop (`_stoppedByUser`, which
+   * a watchdog retirement also sets) or a spawn refusal nothing drains it until the next send
+   * revives the child, so it does not hold the claim: the claim expires, the next send revives
+   * the child, and the parked message runs with the seed already in its text (delivered once).
+   */
+  holdsQueuedInput(clientMessageId) {
+    if (super.holdsQueuedInput(clientMessageId)) return true
+    if (this._stoppedByUser || this._spawnRefusal) return false
+    return this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)
+  }
+
+  /**
    * Warmup drain: dequeue the next pending message if not already busy.
    * sendMessage() sets _isBusy, so the loop sends at most one message.
    * Remaining items stay in the queue and are drained one-by-one via
@@ -905,12 +918,6 @@ export class CliSession extends BaseSession {
    * delivers a message queued while the process was down, whether it went down
    * for a crash, a model switch, or a user Stop (#7438).
    */
-  /** #10088: the startup queue (`_pendingQueue`) holds sends too; the claim stays held for them. */
-  holdsQueuedInput(clientMessageId) {
-    return super.holdsQueuedInput(clientMessageId) ||
-      this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)
-  }
-
   /**
    * A startup-queued message is dispatched only while the connection that sent it
    * is still authorized; otherwise it is dropped and reported as not dispatched.

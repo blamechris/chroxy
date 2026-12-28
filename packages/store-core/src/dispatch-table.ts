@@ -3026,7 +3026,8 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
         if (delivery?.wasQueued === true) {
           const stillQueued = !!session.queuedMessages?.some(
             item => item.clientMessageId === msg.clientMessageId && item.status === 'confirmed')
-          if (stillQueued) return { inputDeliveries } as Partial<S>
+          // The ack is ignored for state too: a saved rejected record would let a later replay mark it.
+          if (stillQueued) return {} as Partial<S>
           const kept = markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
           return {
             inputDeliveries,

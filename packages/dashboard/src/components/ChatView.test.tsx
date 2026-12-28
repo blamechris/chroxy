@@ -521,9 +521,15 @@ describe('ChatView', () => {
 
     it('#10088: a not-sent bubble offers Edit that hands its text to onRestoreNotSent', () => {
       const onRestoreNotSent = vi.fn()
-      render(<ChatView messages={[{ ...userMsg, content: 'put me back', notSent: 'refused' }]} isStreaming={false} onRestoreNotSent={onRestoreNotSent} />)
+      render(<ChatView messages={[{ ...userMsg, content: 'put me back', notSent: 'refused' }]} isStreaming={false} onRestoreNotSent={onRestoreNotSent} restorableNotSentIds={new Set(['uin-1'])} />)
       fireEvent.click(screen.getByTestId('msg-not-sent-restore-uin-1'))
       expect(onRestoreNotSent).toHaveBeenCalledWith('uin-1', 'put me back')
+    })
+
+    it('#10088: a marked bubble this client holds no restorable record for gets no Edit', () => {
+      render(<ChatView messages={[{ ...userMsg, notSent: 'interrupted' }]} isStreaming={false} onRestoreNotSent={() => {}} restorableNotSentIds={new Set(['someone-else'])} />)
+      expect(screen.getByTestId('msg-not-sent-uin-1')).toBeInTheDocument()
+      expect(screen.queryByTestId('msg-not-sent-restore-uin-1')).not.toBeInTheDocument()
     })
 
     it('#10088: a bubble that is not marked has no restore control', () => {

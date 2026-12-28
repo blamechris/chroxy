@@ -1141,12 +1141,12 @@ async function handleInput(ws, client, msg, ctx) {
   let admissionFinal = false
   // #10088: a `queued` acknowledgement is not the final outcome. The send leaves
   // the queue and calls `sendMessage` again with these same options, and that
-  // second pass reports its own admission. Until it does, the client keeps what it
-  // needs to offer the text back: a definite rejection is sent as the final
-  // outcome (retry-safe when the provider says so), and a dispatch is sent as an
-  // `accepted` / `dispatch_started` acknowledgement so the client can let go.
-  // Either ends the wait, so one final outcome per id. Anything else (another
-  // `queued`, `uncertain`) proves nothing and is ignored.
+  // second pass reports its own admission. A client that follows it is sent that as
+  // a second acknowledgement: a definite rejection (retry-safe when the provider says
+  // so), which marks the bubble it already shows "Not sent" with the text still on
+  // screen, or `accepted` / `dispatch_started` when it ran, or `uncertain`. The
+  // composer's draft was released at `queued`; recovery is from the transcript. One
+  // final outcome per id; another `queued` proves nothing and is ignored.
   let awaitingQueuedOutcome = false
   // A client built before `queued_outcome_v1` discards its recovery snapshot at `queued`, so
   // a rejection after it would only remove the bubble with nothing to offer back. It keeps

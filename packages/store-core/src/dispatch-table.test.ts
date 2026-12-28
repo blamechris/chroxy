@@ -6,7 +6,8 @@ import {
   DISPATCH_TABLE_TYPES,
   type ClientStoreAdapter,
 } from './dispatch-table'
-import { isRefusedNotSent } from './input-delivery'
+import { isRefusedNotSent, canRestoreNotSent } from './input-delivery'
+import { restoreRefusedNotSent } from './handlers/outgoing-queue'
 import type {
   ChatMessage,
   SessionInfo,
@@ -2722,6 +2723,17 @@ describe('shared dispatch table', () => {
         expect(bubbles(env)).toHaveLength(1)
         expect(bubbles(env)[0]!.notSent).toBeUndefined()
         expect((env.sessions.s1.queuedMessages as unknown[])).toHaveLength(1)
+      })
+
+      it('a rejection naming a still-queued id is ignored for state, so a later replay does not mark it', () => {
+        const env = env0([{ clientMessageId: 'b', text: 'the unsent text', queuedAt: 1, status: 'confirmed' }])
+        ack(env, 'queued', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(rec(env).status).toBe('queued')
+        expect(canRestoreNotSent(rec(env))).toBe(false)
+        // a history replay re-applies "not sent" from the delivery records
+        const replayed = restoreRefusedNotSent(env.sessions.s1.messages as never, env.sessions.s1.messages as never, env.sessions.s1.inputDeliveries as never)
+        expect((replayed as Array<{ id: string; notSent?: string }>)[0]!.notSent).toBeUndefined()
       })
 
       it('an immediate retry-safe rejection of a send that was never queued still removes the bubble', () => {
