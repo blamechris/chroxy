@@ -1402,7 +1402,9 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   async sendMessage(prompt, attachments, sendOptions = {}) {
-    if (this._isBusy || this._mustWaitForDequeue()) {
+    // #10098: consumed first, so a send nested in this one is judged as ordinary input.
+    const own = this._takeDequeueDispatch()
+    if (this._isBusy || this._mustWaitForDequeue(own)) {
       const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       reportInputAdmission(sendOptions, queued
         ? { status: 'queued', delivery: 'queued' }

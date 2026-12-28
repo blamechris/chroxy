@@ -1236,12 +1236,24 @@ export class BaseSession extends EventEmitter {
 
   /**
    * #10098: new input must wait behind a dequeued item whose deferred send has not begun.
-   * Live at the moment of the send, never cached. False for that item's own dispatch
-   * (`_dispatchingDequeued`), which is the send everything else is waiting for.
+   * Live at the moment of the send, never cached. `own` is true for that item's own dispatch
+   * (see `_takeDequeueDispatch`), which is the send everything else is waiting for.
    * @returns {boolean}
    */
-  _mustWaitForDequeue() {
-    return this._dequeuesInFlight > 0 && !this._dispatchingDequeued
+  _mustWaitForDequeue(own = false) {
+    return this._dequeuesInFlight > 0 && !own
+  }
+
+  /**
+   * #10098: called FIRST in a queueing provider's `sendMessage`. Returns whether this call is the
+   * deferred dispatch of a shifted item, and consumes the mark so that a send nested inside it
+   * (a synchronous listener) is judged as ordinary input, not as the item itself.
+   * @returns {boolean}
+   */
+  _takeDequeueDispatch() {
+    const own = this._dispatchingDequeued
+    this._dispatchingDequeued = false
+    return own
   }
 
   /**
@@ -1628,7 +1640,6 @@ export class BaseSession extends EventEmitter {
     // path emits `result` then drains; the abnormal paths drain via
     // _emitInterruptedTurnResult then emit `result`), so a client never sees the
     // dequeue ahead of the result that triggered it.
-    const remaining = this._outgoingQueue.length
     process.nextTick(() => {
       // #8281: the deferred send begins here. #10098: the window stays open through the
       // `message_dequeued` event below (a synchronous listener sending input must queue behind
@@ -1656,6 +1667,9 @@ export class BaseSession extends EventEmitter {
         // #10088: the refusal's rejection ack must follow `message_dequeued`, never precede it: a client
         // still holding the confirmed queue entry reads a rejection naming a held id as a refusal of a
         // re-used id and ignores it. So the refusal is captured here and reported after the dequeue.
+        // #10098: the queue length is read NOW, when the event is emitted: input that arrived in the
+        // window is queued by this point, and a count taken at the shift would make clients drop it.
+        const remaining = this._outgoingQueue.length
         let deferredAdmission = null
         const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
         if (this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)) {

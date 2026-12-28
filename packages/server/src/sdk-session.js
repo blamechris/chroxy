@@ -1231,6 +1231,8 @@ export class SdkSession extends BaseSession {
    * Each call creates a new query() with resume to maintain conversation.
    */
   async sendMessage(prompt, attachments, sendOptions = {}) {
+    // #10098: consumed first, so a send nested in this one is judged as ordinary input.
+    const own = this._takeDequeueDispatch()
     // #3539: once `_stdinForwardingDisabled` latches (see #3502/#3402), any
     // further sendMessage calls would be silently dropped on the SidecarProcess
     // PassThrough — the user sees a hung turn instead of an error. Refuse the
@@ -1299,7 +1301,7 @@ export class SdkSession extends BaseSession {
     // #8321: a previous turn's query may still be draining after its result
     // cleared busy. A follow-up then waits in the same outgoing queue and is
     // flushed by that turn's `finally`, so one query() runs at a time.
-    if (this._isBusy || this._drainingTurn || this._mustWaitForDequeue()) {
+    if (this._isBusy || this._drainingTurn || this._mustWaitForDequeue(own)) {
       // #5936 (epic #5935): a send-while-busy follow-up goes into the shared
       // outgoing queue (BaseSession) — flushed FIFO on the next `result`. The
       // overflow cap + the `message_queued` mirror event live in

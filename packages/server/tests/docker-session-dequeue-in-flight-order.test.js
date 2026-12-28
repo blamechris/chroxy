@@ -257,6 +257,56 @@ describe('CliSession: input during an in-flight dequeue waits behind it (#10098)
     assert.equal(s.hasDequeueInFlight, false)
   })
 
+  it('message_dequeued carries the queue length at emit time: window input is still counted (the client keeps it)', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s } = ctx
+    const wire = []
+    s.on('message_queued', (e) => wire.push({ type: 'message_queued', clientMessageId: e.clientMessageId, text: e.text, queueLength: e.queueLength }))
+    s.on('message_dequeued', (e) => wire.push({ type: 'message_dequeued', clientMessageId: e.clientMessageId, queueLength: e.queueLength, reason: e.reason }))
+    s._clearMessageState()
+    await s.sendMessage('C', undefined, { clientMessageId: 'c' })
+    await settle()
+    // The same sequence is replayed through the production store-core handlers in
+    // packages/store-core/src/handlers/outgoing-queue-window-order.test.ts.
+    assert.deepEqual(wire, [
+      { type: 'message_queued', clientMessageId: 'c', text: 'C', queueLength: 1 },
+      { type: 'message_dequeued', clientMessageId: 'b', queueLength: 1, reason: 'flush' },
+    ])
+    assert.deepEqual(s.getOutgoingQueueSnapshot().queuedClientMessageIds, ['c'])
+  })
+
+  it('a refusal at flush also reports the length at emit time', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s } = ctx
+    s._outgoingQueue[0].sendOptions.admitAtFlush = () => false
+    const lens = []
+    s.on('message_dequeued', (e) => lens.push([e.clientMessageId, e.reason, e.queueLength]))
+    s._clearMessageState()
+    await s.sendMessage('C', undefined, { clientMessageId: 'c' })
+    await settle()
+    assert.deepEqual(lens[0], ['b', 'cancelled', 1])
+  })
+
+  it('a send nested in the re-queue of B (a message_queued listener) goes after B, is admitted, and starts no second restart', async (t) => {
+    const ctx = await windowOpen(t)
+    const { s, execs, writes } = ctx
+    s._clearMessageState()
+    s._stoppedByUser = true; s._processReady = false; s._child = null
+    const admissions = []
+    let fired = false
+    s.on('message_queued', (e) => {
+      if (e.clientMessageId === 'b' && !fired) { fired = true; s.sendMessage('X', undefined, { clientMessageId: 'x', onInputAdmission: (a) => admissions.push(a.status) }) }
+    })
+    const before = execs.length
+    await settle()
+    for (let i = 0; i < 4 && !writes.includes('B'); i++) await settle()
+    assert.equal(writes[0], 'B', 'B first')
+    assert.equal(execs.length - before, 1, 'one restart')
+    assert.ok(admissions.length >= 1 && admissions.every((x) => x === 'queued' || x === 'accepted'), `X was admitted: ${admissions}`)
+    await turnEnds(ctx)
+    assert.deepEqual(writes, ['B', 'X'])
+  })
+
   it('a destroy mid-flight sends nothing', async (t) => {
     const { s, writes } = await windowOpen(t)
     s._clearMessageState()

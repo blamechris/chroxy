@@ -1093,6 +1093,8 @@ export class CliSession extends BaseSession {
    * Send a message to Claude via stdin NDJSON.
    */
   async sendMessage(prompt, attachments, options = {}) {
+    // #10098: consumed first, so a send nested in this one is judged as ordinary input.
+    const own = this._takeDequeueDispatch()
     // #9912: a `/model <id>` naming another model would switch only this
     // process's model and reply as if the session had switched. Refused from
     // every route before it can queue (BaseSession._refuseMismatchedModelCommand).
@@ -1104,7 +1106,7 @@ export class CliSession extends BaseSession {
     // #10098: ready and idle, but a dequeued outgoing item has left the queue and its deferred send
     // has not begun: this input is newer, so it queues behind it like any send-while-busy.
     // Checked live, here; the item's own dispatch is exempt.
-    if (this._isBusy || (this._processReady && this._mustWaitForDequeue())) {
+    if (this._isBusy || (this._processReady && this._mustWaitForDequeue(own))) {
       // #5936 (epic #5935): a send-while-busy follow-up now QUEUES into the
       // shared outgoing queue (BaseSession) instead of rejecting with "Already
       // processing a message" — flushed FIFO on the turn-complete `result` (via
@@ -1126,7 +1128,7 @@ export class CliSession extends BaseSession {
       // everything queued, so it goes back to the FRONT of the outgoing queue (one
       // `message_queued`), where the respawn's `_drainOutgoingFirst` warmup, or the revival
       // below, sends it before anything newer.
-      const redispatch = this._dispatchingDequeued
+      const redispatch = own
       if (redispatch) this._requeueDequeuedFirst({ prompt, attachments, sendOptions: options })
 
       // #8038: revive FIRST, before deciding whether THIS input can be
@@ -1154,9 +1156,10 @@ export class CliSession extends BaseSession {
       }
 
       if (redispatch) {
-        // The restart's warmup may have completed synchronously BEFORE the item was back in
-        // the queue: ready and idle then means nothing else will drain it. Otherwise a warmup
-        // still to come must send it first.
+        // The item is queued BEFORE the restart above, so a warmup that completes synchronously
+        // already drained it (flag set by `_restartAfterStop`) and the ready branch below is
+        // defensive: it covers a restart that left the session ready and idle without having
+        // drained, which nothing else would. Otherwise a warmup still to come must send it first.
         if (this._processReady) {
           if (!this._isBusy && !this.hasDequeueInFlight) {
             this._drainOutgoingFirst = true
