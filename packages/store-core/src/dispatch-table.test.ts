@@ -7,7 +7,7 @@ import {
   type ClientStoreAdapter,
 } from './dispatch-table'
 import { isRefusedNotSent, canRestoreNotSent, restorableNotSentIds, MAX_INPUT_DELIVERY_RECORDS } from './input-delivery'
-import { restoreRefusedNotSent } from './handlers/outgoing-queue'
+import { restoreRefusedNotSent, makeThinkingPlaceholder, isOwnArming } from './handlers/outgoing-queue'
 import type {
   ChatMessage,
   SessionInfo,
@@ -3408,6 +3408,213 @@ describe('shared dispatch table', () => {
         { id: 'thinking', type: 'thinking', content: '', timestamp: 0 },
       ])
       expect(env.sessions.s1.queuedMessages).toHaveLength(1)
+    })
+
+    describe('a revived CLI start keeps the working indicator (#10113)', () => {
+      const own = (): ChatMessage[] => [
+        { id: 'uin-1', type: 'user_input', content: 'hi', timestamp: 0 },
+        { id: 'thinking', type: 'thinking', content: '', timestamp: 0 },
+      ]
+      const sentAfterStop = () =>
+        makeAdapter({
+          sessions: {
+            s1: {
+              sessionId: 's1',
+              streamingMessageId: 'pending',
+              pendingClientMessageId: 'uin-1',
+              messages: own(),
+              queuedMessages: [],
+            },
+          },
+        })
+      const queuedOwn = (env: ReturnType<typeof makeAdapter>) =>
+        dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'uin-1', text: 'hi', queueLength: 1 })
+      const flush = (env: ReturnType<typeof makeAdapter>, id = 'uin-1', queueLength = 0) =>
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: id, queueLength, reason: 'flush' })
+
+      it('send, queued echo, flush: the indicator is back, owned by the send, the Queued badge gone', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        // The echo retires the faked turn and remembers the entry waits on the CLI start.
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.queuedMessages).toMatchObject([{ clientMessageId: 'uin-1', awaitingTurnStart: true }])
+        flush(env)
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        expect(env.sessions.s1.pendingClientMessageId).toBe('uin-1')
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1', 'thinking'])
+      })
+
+      it('another client\'s item flushing shows nothing', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'theirs', text: 'x', queueLength: 2 })
+        flush(env, 'theirs', 1)
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1'])
+        // Their entry carries no mark either.
+        expect(env.sessions.s1.queuedMessages).toMatchObject([{ clientMessageId: 'uin-1', awaitingTurnStart: true }])
+      })
+
+      it('an item queued mid-turn (no faked turn to retire) never re-arms on flush', () => {
+        const env = makeAdapter({
+          sessions: {
+            s1: {
+              sessionId: 's1',
+              streamingMessageId: null,
+              pendingClientMessageId: null,
+              messages: [{ id: 'q-1', type: 'user_input', content: 'later', timestamp: 0 }],
+              queuedMessages: [{ clientMessageId: 'q-1', text: 'later', queuedAt: 0, status: 'pending' }],
+            },
+          },
+        })
+        dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'q-1', text: 'later', queueLength: 1 })
+        flush(env, 'q-1')
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['q-1'])
+      })
+
+      it('a real stream already running is left alone by the flush', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        env.sessions.s1.streamingMessageId = 'resp-1'
+        flush(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('resp-1')
+      })
+
+      it('an interrupted or cancelled dequeue (Stop during the wait) does not re-arm', () => {
+        for (const reason of ['interrupted', 'cancelled']) {
+          const env = sentAfterStop()
+          queuedOwn(env)
+          dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'uin-1', queueLength: 0, reason })
+          expect(env.sessions.s1.streamingMessageId).toBeNull()
+          expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(false)
+        }
+      })
+
+      it('session_stopped retires a re-armed pending turn, and leaves a real stream id alone', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        flush(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1'])
+
+        const live = makeAdapter({
+          sessions: { s1: { sessionId: 's1', streamingMessageId: 'resp-1', messages: own(), queuedMessages: [] } },
+        })
+        dispatch(live, { type: 'session_stopped', sessionId: 's1', code: 0 })
+        expect(live.sessions.s1.streamingMessageId).toBe('resp-1')
+      })
+
+      it('agent_idle with no stream_start removes the empty placeholder and clears the owner', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        flush(env)
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1'])
+      })
+
+      it('agent_idle never removes a thinking bubble that has content', () => {
+        const env = sentAfterStop()
+        env.sessions.s1.messages = [
+          { id: 'uin-1', type: 'user_input', content: 'hi', timestamp: 0 },
+          { id: 'th-1', type: 'thinking', content: 'reasoning', timestamp: 0 },
+          { id: 'thinking', type: 'thinking', content: '', timestamp: 0, thinkingStreaming: true },
+        ]
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1', 'th-1', 'thinking'])
+      })
+
+      const stoppedTurnFrames = (env: ReturnType<typeof makeAdapter>) => {
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
+      }
+
+      it('the stopped turn\'s agent_idle and session_stopped before the echo leave the first faked turn whole', () => {
+        const env = sentAfterStop()
+        stoppedTurnFrames(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        expect(env.sessions.s1.pendingClientMessageId).toBe('uin-1')
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(true)
+        queuedOwn(env)
+        flush(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(true)
+      })
+
+      it('once the send is acknowledged as running, agent_idle with no stream leaves nothing behind', () => {
+        const env = sentAfterStop()
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'uin-1', status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1'])
+      })
+
+      it('a re-armed turn whose placeholder was removed ends with its own Stop, queued ack on record', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'uin-1', status: 'queued', delivery: 'queued', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+        flush(env)
+        expect(env.sessions.s1.streamingMessageId).toBe('pending')
+        // A thinking stream_start removes the placeholder (the client handler does this; stand in for it).
+        env.sessions.s1.messages = env.sessions.s1.messages.filter((m) => m.id !== 'thinking')
+        stoppedTurnFrames(env)
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+      })
+
+      it('a lone session_stopped for an acknowledged send retires its turn', () => {
+        const env = sentAfterStop()
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'uin-1', status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+        dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(false)
+      })
+
+      it('a content-bearing bubble that carries the placeholder id is never removed', () => {
+        const env = sentAfterStop()
+        env.sessions.s1.messages = [
+          { id: 'uin-1', type: 'user_input', content: 'hi', timestamp: 0 },
+          { id: 'thinking', type: 'thinking', content: 'reasoning', timestamp: 0 },
+        ]
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'uin-1', status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+        dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+        expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['uin-1', 'thinking'])
+      })
+
+      it('session_stopped after a result already cleared the stream removes a re-armed placeholder', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        flush(env)
+        env.sessions.s1.streamingMessageId = null
+        dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
+        expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+        expect(env.sessions.s1.messages.some((m) => m.id === 'thinking')).toBe(false)
+      })
+
+      it('each arming gets its own token, so a send\'s timer can tell a re-armed turn from its own', () => {
+        const env = sentAfterStop()
+        const first = makeThinkingPlaceholder()
+        env.sessions.s1.messages = [{ id: 'uin-1', type: 'user_input', content: 'hi', timestamp: 0 }, first]
+        expect(isOwnArming(env.sessions.s1.messages, first.pendingArm?.token)).toBe(true)
+        queuedOwn(env)
+        flush(env)
+        expect(isOwnArming(env.sessions.s1.messages, first.pendingArm?.token)).toBe(false)
+      })
+
+      it('a bubble marked Not sent is not given an indicator', () => {
+        const env = sentAfterStop()
+        queuedOwn(env)
+        env.sessions.s1.messages = [{ id: 'uin-1', type: 'user_input', content: 'hi', timestamp: 0, notSent: 'interrupted' }]
+        flush(env)
+        expect(env.sessions.s1.streamingMessageId).toBeNull()
+      })
     })
   })
 

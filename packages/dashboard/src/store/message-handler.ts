@@ -1,4 +1,5 @@
 import { routeDirectoryListing } from './directory-listing-requests';
+import { retirePendingPlaceholder, holdsUnackedFakedTurn } from '@chroxy/store-core';
 import { settleMcpResourceRead } from './mcp-resource-reads';
 import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
@@ -6943,8 +6944,15 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             queueReconcile && !isSessionReplaying(targetId)
               ? queueReconcile.applyTo(currentQueue).queuedMessages
               : currentQueue;
+          // #10113: a turn that ends with no stream_start leaves no empty placeholder or owner behind.
+          // A result that precedes the daemon's acknowledgement of the pending send is the stopped
+          // turn's: the faked turn survives it whole, 'pending' stream id included.
+          const keepFake = holdsUnackedFakedTurn(ss);
+          const retired = retirePendingPlaceholder(ss);
           const patch: Partial<SessionState> = {
             ...resultPatch,
+            ...(keepFake ? { streamingMessageId: ss.streamingMessageId } : {}),
+            ...(retired?.pendingClientMessageId === null ? { pendingClientMessageId: null } : {}),
             // #6756 — `result` is the guaranteed turn boundary; finalise any
             // thinking bubble whose own stream_end was dropped (mirrors the
             // activeTools orphan sweep below).
@@ -6955,7 +6963,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             // own `thinkingStreaming` field.
             // #7326 — marker BEFORE the boundary stamp, so the boundary lands on
             // the marker (the true end of the turn) rather than the bubble above it.
-            messages: markTurnBoundary(appendTurnOutcomeMarker(finalizeThinkingStreams([...ss.messages]), normalized.turnOutcome, replayDedupCache(targetId, ss.messages))),
+            messages: markTurnBoundary(appendTurnOutcomeMarker(finalizeThinkingStreams([...(retired?.messages ?? ss.messages)]), normalized.turnOutcome, replayDedupCache(targetId, ss.messages))),
             ...(reconciledQueue !== currentQueue ? { queuedMessages: reconciledQueue } : {}),
           };
           if (ss.activeTools.length > 0) patch.activeTools = [];

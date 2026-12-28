@@ -287,6 +287,13 @@ export interface ChatMessage {
    */
   thinkingStreaming?: boolean;
   /**
+   * #10113 — set only on the ephemeral `'thinking'` placeholder a client arms for a pending
+   * turn. `token` is distinct per arming, so the send's own safety-net timer can tell whether the
+   * placeholder it armed is still the current one; `fromFlush` marks one re-armed for a revived
+   * CLI start (see `QueuedSessionMessage.awaitingTurnStart`).
+   */
+  pendingArm?: { token: number; fromFlush?: true };
+  /**
    * #6756 — set to `true` once a thinking bubble's accumulated reasoning
    * content hits {@link MAX_THINKING_CONTENT_LEN} and subsequent
    * `thinking_delta` chunks are dropped. Mirrors `toolInputPartialTruncated`;

@@ -49,12 +49,23 @@ export interface FakedFreshTurnState {
   pendingClientMessageId: string | null
 }
 
+/** Session subset {@link QueuedMessagesBuilder.rearmPendingTurn} reads (#10113). */
+export interface RearmTurnState extends FakedFreshTurnState {
+  queuedMessages: QueuedSessionMessage[]
+}
+
 /** The patch a faked-fresh-turn reconcile produces (omitted fields are unchanged). */
 export interface FakedFreshTurnPatch {
   streamingMessageId?: string | null
   messages?: ChatMessage[]
   /** #6302 — null the pending-turn owner when the optimistic turn is retired. */
   pendingClientMessageId?: string | null
+  /**
+   * #10113 — set by the `message_queued` reconcile when it retired this client's own
+   * pending turn: the id of the queue entry that then waits for the CLI to start.
+   * The dispatcher marks that entry `awaitingTurnStart`.
+   */
+  retiredForQueuedId?: string
 }
 
 /**
@@ -79,6 +90,16 @@ export interface QueuedMessagesBuilder {
    * stream-stall safety net.
    */
   reconcileFakedFreshTurn?: (state: FakedFreshTurnState) => FakedFreshTurnPatch | null
+  /**
+   * #10113 — only `handleMessageDequeued` populates this, and only for `reason: 'flush'`
+   * with an id. When the flushed entry carries `awaitingTurnStart` (this client's own send
+   * whose faked turn the queue echo retired) and nothing is streaming, the CLI is starting
+   * but silent: re-arm the pending-turn indicator (the 'thinking' bubble and
+   * `streamingMessageId: 'pending'`, owned by that id) until `stream_start`, a result, an
+   * error or a Stop clears it as it does any faked turn. `queue` is the queue BEFORE
+   * `applyTo` removes the entry. Returns null (no change) otherwise.
+   */
+  rearmPendingTurn?: (state: RearmTurnState) => FakedFreshTurnPatch | null
   /**
    * #9795 — `message_dequeued{interrupted}`: the follow-up's input-delivery record is
    * cancelled, so a retry after a reconnect cannot send a discarded message.
@@ -605,6 +626,104 @@ export function markQueuedCancelRequested(
   return next
 }
 
+let nextArmToken = 1
+
+/**
+ * #10113 — the ephemeral `'thinking'` placeholder a client arms for a pending turn, stamped with
+ * a token distinct from every other arming. `fromFlush` marks one re-armed for a revived CLI start.
+ */
+export function makeThinkingPlaceholder(fromFlush = false): ChatMessage {
+  return {
+    id: 'thinking',
+    type: 'thinking',
+    content: '',
+    timestamp: Date.now(),
+    pendingArm: { token: nextArmToken++, ...(fromFlush ? { fromFlush: true as const } : {}) },
+  }
+}
+
+/**
+ * #10113 — may the send that armed `token` clear the pending turn on its safety-net timer? Not when
+ * another arming (a flush re-arm) replaced its placeholder since. A placeholder that is gone, or
+ * one without a token, keeps the old behaviour: the timer clears.
+ */
+export function isOwnArming(messages: readonly ChatMessage[], token: number | undefined): boolean {
+  const current = messages.find((m) => m.id === 'thinking')?.pendingArm
+  return current === undefined || token === undefined || current.token === token
+}
+
+/** An empty `'thinking'` placeholder: no content, no live reasoning stream. */
+function isEmptyPlaceholder(m: ChatMessage): boolean {
+  return m.id === 'thinking' && m.type === 'thinking' && !m.content && !m.thinkingStreaming
+}
+
+/** Session subset the pending-turn rule reads (#10113). */
+export interface PendingTurnState {
+  messages: ChatMessage[]
+  streamingMessageId?: string | null
+  pendingClientMessageId?: string | null
+  inputDeliveries?: InputDeliveryMap
+}
+
+/**
+ * #10113 — does this session hold a faked turn whose send the daemon has not yet acknowledged
+ * as running? A terminal frame (`result`, `agent_idle`, `session_stopped`) that arrives before
+ * that cannot be the send's own turn end: it belongs to the turn a Stop just ended (the daemon
+ * emits `result`, `agent_idle` and `session_stopped` for it, and they can land after the new
+ * send). Such a turn must survive them whole (placeholder, owner and `'pending'` stream id) so
+ * the send's own `message_queued` echo can still retire and mark it. A turn re-armed for a revived
+ * CLI start (`fromFlush`) is past that point, and so is a send the daemon acknowledged (any status
+ * but `uncertain`, or ever `queued`: its echo has already come). With no acknowledgement ever
+ * arriving (an older daemon) the turn is still bounded by `stream_start` and the send's own
+ * safety-net timer: 5s in the dashboard, and in the app the server's stall window
+ * (`streamStallTimeoutMs`, 300s by default), not 5s.
+ */
+export function holdsUnackedFakedTurn(ss: PendingTurnState): boolean {
+  const owner = ss.pendingClientMessageId
+  if (owner == null || ss.streamingMessageId !== 'pending') return false
+  if (ss.messages.some((m) => m.id === 'thinking' && m.pendingArm?.fromFlush === true)) return false
+  const record = ss.inputDeliveries?.[owner]
+  // The daemon announces a queued send (`message_queued`) before it acknowledges it `queued`, so a
+  // send that was ever acknowledged queued has been through its echo: it is past this rule.
+  if (record?.wasQueued === true) return false
+  return record === undefined || record.status === 'uncertain'
+}
+
+/**
+ * #10113 — a turn ended (`result`, `agent_idle`) or its process went away (`session_stopped`)
+ * with no `stream_start`: drop the empty placeholder the pending send left, clear its owner and
+ * a leftover `'pending'` stream id, so no animated dots outlive the turn. A thinking bubble with
+ * content is never touched. Returns null when there is nothing to clear, and always for a turn
+ * {@link holdsUnackedFakedTurn} says is not yet over.
+ */
+export function retirePendingPlaceholder(
+  ss: PendingTurnState,
+): { messages?: ChatMessage[]; pendingClientMessageId?: null; streamingMessageId?: null } | null {
+  if (holdsUnackedFakedTurn(ss)) return null
+  const placeholder = ss.messages.find(isEmptyPlaceholder)
+  const owned = ss.pendingClientMessageId != null
+  if (!placeholder && !owned) return null
+  const patch: { messages?: ChatMessage[]; pendingClientMessageId?: null; streamingMessageId?: null } = {}
+  if (placeholder) patch.messages = ss.messages.filter((m) => !isEmptyPlaceholder(m))
+  if (owned) patch.pendingClientMessageId = null
+  if (ss.streamingMessageId === 'pending') patch.streamingMessageId = null
+  return patch
+}
+
+/**
+ * #10113 — mark the entry for `id` as waiting on the CLI to start (see
+ * `QueuedSessionMessage.awaitingTurnStart`). Returns `current` when there is no such entry
+ * or it is already marked.
+ */
+export function markAwaitingTurnStart(current: QueuedSessionMessage[], id: string): QueuedSessionMessage[] {
+  const idx = current.findIndex((m) => m.clientMessageId === id)
+  const hit = idx === -1 ? undefined : current[idx]
+  if (!hit || hit.awaitingTurnStart === true) return current
+  const next = current.slice()
+  next[idx] = { ...hit, awaitingTurnStart: true }
+  return next
+}
+
 /**
  * #5937 — remove a queued entry by `clientMessageId`. Used by the dequeue
  * handler and available for a client-initiated cancel. Returns `current`
@@ -678,7 +797,11 @@ export function handleMessageQueued(
     reconcileFakedFreshTurn: ({ streamingMessageId, messages, pendingClientMessageId }) => {
       if (streamingMessageId !== 'pending') return null
       if (!clientMessageId || clientMessageId !== pendingClientMessageId) return null
-      const patch: FakedFreshTurnPatch = { streamingMessageId: null, pendingClientMessageId: null }
+      const patch: FakedFreshTurnPatch = {
+        streamingMessageId: null,
+        pendingClientMessageId: null,
+        retiredForQueuedId: clientMessageId,
+      }
       // Strip the optimistic 'thinking' bubble by its singleton id (matching the
       // canonical filterThinking in utils.ts) — NOT by type, which would also
       // delete real persisted thinking content that carries a non-'thinking' id.
@@ -745,6 +868,26 @@ export function handleMessageDequeued(
   const queueLength = optionalNumber(msg, 'queueLength')
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
+    // #10113 — a flush of this client's own send whose faked turn the queue echo retired.
+    ...(msg.reason === 'flush' && clientMessageId !== undefined
+      ? {
+          rearmPendingTurn: ({ streamingMessageId, messages, queuedMessages }: RearmTurnState): FakedFreshTurnPatch | null => {
+            // Something is already live (a real stream, or another pending turn): leave it.
+            if (streamingMessageId !== null) return null
+            const entry = queuedMessages.find((m) => m.clientMessageId === clientMessageId)
+            if (entry?.awaitingTurnStart !== true) return null
+            // The send's bubble must still be there and not marked "Not sent".
+            const bubble = messages.find((m) => m.type === 'user_input' && m.id === clientMessageId)
+            if (!bubble || bubble.notSent !== undefined) return null
+            const thinking = makeThinkingPlaceholder(true)
+            return {
+              streamingMessageId: 'pending',
+              pendingClientMessageId: clientMessageId,
+              messages: [...messages.filter((m) => m.id !== 'thinking'), thinking],
+            }
+          },
+        }
+      : {}),
     // #9069 — only an interrupt (Stop) means "discarded, not sent".
     ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId) } : {}),
     // #9793 — a `cancelled` frame the daemon sent because the agent exited or failed to start

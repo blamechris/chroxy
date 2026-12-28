@@ -377,6 +377,14 @@ export interface QueuedSessionMessage {
    * leaves on that evidence even while still `'pending'`.
    */
   cancelRequested?: true;
+  /**
+   * #10113: set on an entry whose own faked-fresh "working" turn the `message_queued`
+   * echo retired (the send revived a stopped session, so the daemon queued it behind the
+   * CLI start). When this entry flushes the CLI is starting but nothing is streaming yet, so
+   * the client re-arms the pending-turn indicator until `stream_start`. Only the client that
+   * owned the retired turn writes it; an item queued mid-turn or by another client never has it.
+   */
+  awaitingTurnStart?: true;
 }
 
 export interface Checkpoint {

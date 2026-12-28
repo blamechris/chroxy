@@ -11,6 +11,7 @@ import { isWireMessage, reconnectConnectionIdentity, captureConnectionIdentity, 
  *
  * Desktop web port: React Native / Expo dependencies replaced with browser APIs.
  */
+import { isOwnArming, makeThinkingPlaceholder } from '@chroxy/store-core';
 import type { PermissionEditedInput } from '@chroxy/store-core'
 import { create } from 'zustand';
 import { registerDirectoryListingRequest, clearDirectoryListingRequests } from './directory-listing-requests';
@@ -4553,12 +4554,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       return;
     }
 
-    const thinkingMsg: ChatMessage = {
-      id: 'thinking',
-      type: 'thinking',
-      content: '',
-      timestamp: Date.now(),
-    };
+    const thinkingMsg: ChatMessage = makeThinkingPlaceholder();
 
     // Write user message to terminal buffer for the Output view. #5835 (PR2):
     // skip this synthetic echo for claude-tui — its Output tab now shows the live
@@ -4603,6 +4599,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         // own 'pending' turn this timer must not clear, nor one in another session.
         const ss = get().sessionStates[armedSessionId];
         if (!ss || ss.streamingMessageId !== 'pending' || ss.pendingClientMessageId !== messageId) return;
+        // #10113: a flush re-arms this same send's pending turn with its own placeholder
+        // (the daemon queued the send behind a CLI start). That turn is not this timer's.
+        if (!isOwnArming(ss.messages, thinkingMsg.pendingArm?.token)) return;
         updateSession(armedSessionId, (s) => ({
           messages: filterThinking(s.messages),
           streamingMessageId: null,

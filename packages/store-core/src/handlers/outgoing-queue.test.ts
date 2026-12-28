@@ -239,6 +239,7 @@ describe('handleMessageQueued — faked-fresh-turn reconcile (#6291 / #6302)', (
     expect(patch).toEqual({
       streamingMessageId: null,
       pendingClientMessageId: null,
+      retiredForQueuedId: 'uin-1',
       messages: [userMsg('uin-1')],
     })
   })
@@ -252,7 +253,7 @@ describe('handleMessageQueued — faked-fresh-turn reconcile (#6291 / #6302)', (
       messages: [userMsg('uin-1')],
       pendingClientMessageId: 'uin-1',
     })
-    expect(patch).toEqual({ streamingMessageId: null, pendingClientMessageId: null })
+    expect(patch).toEqual({ streamingMessageId: null, pendingClientMessageId: null, retiredForQueuedId: 'uin-1' })
     expect(patch).not.toHaveProperty('messages')
   })
 
@@ -324,6 +325,7 @@ describe('handleMessageQueued — faked-fresh-turn reconcile (#6291 / #6302)', (
     expect(patch).toEqual({
       streamingMessageId: null,
       pendingClientMessageId: null,
+      retiredForQueuedId: 'uin-1',
       messages: [realThinking, userMsg('uin-1')],
     })
   })
