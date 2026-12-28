@@ -188,7 +188,7 @@ describe('daemonTurnInput roster (#8301)', () => {
     it('CliSession: any not-ready state refuses; the two latches keep their more useful name', () => {
       const s = make(byName('CliSession'))
       s._processReady = false
-      assert.equal(s.daemonTurnRefusal(), 'not-ready', 'still starting / mid-respawn: a wake must not enter _pendingQueue')
+      assert.equal(s.daemonTurnRefusal(), 'not-ready', 'still starting / mid-respawn: a wake must not revive or queue behind the child')
       s._stoppedByUser = true
       assert.equal(s.daemonTurnRefusal(), 'stopped')
       s._stoppedByUser = false
@@ -258,12 +258,13 @@ describe('daemonTurnInput roster (#8301)', () => {
     })
   })
 
-  // The CLI family keeps a SECOND queue, `_pendingQueue`, for input that arrives
-  // while the child is not ready. Its drains call sendMessage directly and never
-  // consult a queued item's flush-time admission, so a wake parked there would
-  // reach the child after a budget pause had been decided (reproduced). The fix is
-  // refusal, not more plumbing: a wake is never handed to a session that is not
-  // ready. Driven through the real watcher, the real manager and the real class.
+  // The CLI family used to keep a SECOND queue for input that arrives while the
+  // child is not ready, whose drains never consulted a queued item's flush-time
+  // admission, so a wake parked there would reach the child after a budget pause
+  // had been decided (reproduced). The fix was refusal: a wake is never handed to
+  // a session that is not ready. Since #10103 such input waits in the outgoing
+  // queue (whose flush does re-check), and the refusal stays: a wake must not
+  // revive a stopped child. Driven through the real watcher, manager and class.
   describe('the CLI startup queue (#8301)', () => {
     const SHA = 'a'.repeat(40)
     const snap = (state, counts) => ({
@@ -307,15 +308,13 @@ describe('daemonTurnInput roster (#8301)', () => {
       it(`${name}: a wake while the process is STARTING is refused not-ready and queued nowhere`, async () => {
         const { session, logs } = await run(byName(name), (s) => { s._processReady = false })
         assert.ok(logs.some((l) => /\(wake: not-ready\)$/.test(l)), JSON.stringify(logs))
-        assert.equal(session._pendingQueue.length, 0, 'not in the startup queue')
-        assert.equal(session.outgoingQueueLength, 0, 'nor in the outgoing queue')
+        assert.equal(session.outgoingQueueLength, 0, 'not in the outgoing queue')
       })
 
-      it(`${name}: a ready, busy session queues the wake in _outgoingQueue (never _pendingQueue)`, async () => {
+      it(`${name}: a ready, busy session queues the wake in _outgoingQueue`, async () => {
         const { session, logs } = await run(byName(name), (s) => { s._processReady = true; s._child = mockChild(); s._isBusy = true })
         assert.ok(logs.some((l) => /\(wake: queued\)$/.test(l)), JSON.stringify(logs))
         assert.equal(session.outgoingQueueLength, 1)
-        assert.equal(session._pendingQueue.length, 0)
         session._child = null
       })
     }
@@ -325,22 +324,28 @@ describe('daemonTurnInput roster (#8301)', () => {
       mgr._costBudget.trackCost('s1', 5)
       session._child = mockChild()
       session._processReady = true
-      session._drainPendingQueue() // the warmup drain
+      session._drainQueueOnReady() // the warmup drain
       assert.deepEqual(session._child.writes, [], 'nothing was parked, so nothing is drained to stdin')
       session._child = null
     })
 
-    it('a refused outgoing item does not strand the startup queue: A runs, the wake is cancelled at A\'s result, and B is dispatched', async () => {
+    it('startup input and a wake queued during A\'s turn leave in arrival order: B runs at A\'s result, the wake is cancelled at B\'s (#10103)', async () => {
       const session = make(byName('CliSession'))
       const child = mockChild()
       session._child = child
       session._processReady = false
       session.sendMessage('A')
       session.sendMessage('B')
-      assert.equal(session._pendingQueue.length, 2, 'precondition: both parked while starting')
+      assert.deepEqual(session._outgoingQueue.map((i) => i.prompt), ['A', 'B'], 'precondition: both queued while starting')
       // The process comes up; the warmup drain dispatches A (and only A: it is busy now).
       session._processReady = true
-      session._drainPendingQueue()
+      session._drainQueueOnReady()
+      const ticks = async () => {
+        await new Promise((resolve) => process.nextTick(resolve))
+        await new Promise((resolve) => process.nextTick(resolve))
+        await new Promise((resolve) => process.nextTick(resolve))
+      }
+      await ticks()
       assert.equal(session._isBusy, true)
       assert.equal(child.writes.length, 1)
       assert.match(child.writes[0], /"A"|\bA\b/)
@@ -348,22 +353,23 @@ describe('daemonTurnInput roster (#8301)', () => {
       let paused = false
       const out = wakeSession(session, 'CI finished on PR #7', { turnInput: true, clientMessageId: 'chroxy-ci-wake-x-1', admitAtFlush: () => !paused })
       assert.equal(out, 'queued')
-      assert.equal(session.outgoingQueueLength, 1)
-      assert.equal(session._pendingQueue.length, 1, 'B is still waiting behind A')
+      assert.deepEqual(session._outgoingQueue.map((i) => i.prompt === 'B' ? 'B' : 'wake'), ['B', 'wake'], 'the wake queues behind the older B')
       const dequeued = []
       session.on('message_dequeued', (e) => dequeued.push(e.reason))
 
-      paused = true // A's result trips the budget pause
       session._clearMessageState() // A's turn ends
-      await new Promise((resolve) => process.nextTick(resolve))
-      await new Promise((resolve) => process.nextTick(resolve))
-      await new Promise((resolve) => process.nextTick(resolve))
-
-      assert.deepEqual(dequeued, ['cancelled'], 'the wake was cancelled at flush')
-      assert.equal(child.writes.length, 2, 'and B was dispatched in its place')
+      await ticks()
+      assert.equal(child.writes.length, 2, 'B, the older input, goes next')
       assert.match(child.writes[1], /"B"|\bB\b/)
+
+      paused = true // B's result trips the budget pause
+      session._clearMessageState() // B's turn ends
+      await ticks()
+
+      assert.deepEqual(dequeued, ['flush', 'cancelled'], 'B was flushed, then the wake was cancelled at its flush')
+      assert.equal(child.writes.length, 2)
       assert.ok(!child.writes.some((w) => w.includes('CI finished')), 'the wake never reached stdin')
-      assert.equal(session._pendingQueue.length, 0)
+      assert.equal(session._outgoingQueue.length, 0)
       session._child = null
     })
   })

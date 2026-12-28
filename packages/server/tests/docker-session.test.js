@@ -57,7 +57,7 @@ class FakeDockerSession extends EventEmitter {
     this._isBusy = false
     this._currentMessageId = null
     this._currentCtx = null
-    this._pendingQueue = []
+    this._outgoingQueue = []
     this._child = null
 
     // Track messages drained at spawn time
@@ -163,9 +163,10 @@ class FakeDockerSession extends EventEmitter {
     this._callSpawn('docker', dockerArgs, { stdio: ['pipe', 'pipe', 'pipe'] })
     this._processReady = true
 
-    // Dequeue the next pending message if not already busy (mirrors real DockerSession)
-    while (this._pendingQueue.length > 0 && !this._isBusy) {
-      const pending = this._pendingQueue.shift()
+    // Dispatch the head of the outgoing queue if not already busy (mirrors the real
+    // DockerSession's inherited `_drainQueueOnReady`, #10103: one queue)
+    while (this._outgoingQueue.length > 0 && !this._isBusy) {
+      const pending = this._outgoingQueue.shift()
       this._drainedMessages.push(pending)
       // In the real code this calls this.sendMessage() which sets _isBusy;
       // we simulate the busy flag directly.
@@ -514,18 +515,18 @@ describe('DockerSession.start()', () => {
   })
 })
 
-describe('DockerSession._spawnPersistentProcess — pending queue drain (#2459)', () => {
+describe('DockerSession._spawnPersistentProcess — queue drain on ready (#2459, #10103)', () => {
   it('drains only the first queued message and keeps the rest in queue', () => {
     const session = new FakeDockerSession({ cwd: '/tmp' })
     session._containerId = 'drain-ctr'
 
     // Queue 3 messages while process is not ready
-    session._pendingQueue.push(
-      { prompt: 'msg-1', attachments: undefined, options: {} },
-      { prompt: 'msg-2', attachments: undefined, options: {} },
-      { prompt: 'msg-3', attachments: undefined, options: {} },
+    session._outgoingQueue.push(
+      { prompt: 'msg-1', attachments: undefined, sendOptions: {} },
+      { prompt: 'msg-2', attachments: undefined, sendOptions: {} },
+      { prompt: 'msg-3', attachments: undefined, sendOptions: {} },
     )
-    assert.equal(session._pendingQueue.length, 3)
+    assert.equal(session._outgoingQueue.length, 3)
 
     // Spawn triggers drain via while loop
     session._spawnPersistentProcess(['-p'])
@@ -535,9 +536,9 @@ describe('DockerSession._spawnPersistentProcess — pending queue drain (#2459)'
     assert.equal(session._drainedMessages[0].prompt, 'msg-1')
 
     // Remaining 2 messages still in queue — NOT silently dropped
-    assert.equal(session._pendingQueue.length, 2)
-    assert.equal(session._pendingQueue[0].prompt, 'msg-2')
-    assert.equal(session._pendingQueue[1].prompt, 'msg-3')
+    assert.equal(session._outgoingQueue.length, 2)
+    assert.equal(session._outgoingQueue[0].prompt, 'msg-2')
+    assert.equal(session._outgoingQueue[1].prompt, 'msg-3')
   })
 
   it('drains nothing when queue is empty', () => {
@@ -547,7 +548,7 @@ describe('DockerSession._spawnPersistentProcess — pending queue drain (#2459)'
     session._spawnPersistentProcess(['-p'])
 
     assert.equal(session._drainedMessages.length, 0)
-    assert.equal(session._pendingQueue.length, 0)
+    assert.equal(session._outgoingQueue.length, 0)
   })
 
   it('does not drain when _isBusy is already true before spawn', () => {
@@ -555,16 +556,16 @@ describe('DockerSession._spawnPersistentProcess — pending queue drain (#2459)'
     session._containerId = 'busy-ctr'
     session._isBusy = true
 
-    session._pendingQueue.push(
-      { prompt: 'should-stay', attachments: undefined, options: {} },
+    session._outgoingQueue.push(
+      { prompt: 'should-stay', attachments: undefined, sendOptions: {} },
     )
 
     session._spawnPersistentProcess(['-p'])
 
     // Message stays in queue because _isBusy was true
     assert.equal(session._drainedMessages.length, 0)
-    assert.equal(session._pendingQueue.length, 1)
-    assert.equal(session._pendingQueue[0].prompt, 'should-stay')
+    assert.equal(session._outgoingQueue.length, 1)
+    assert.equal(session._outgoingQueue[0].prompt, 'should-stay')
   })
 })
 

@@ -1059,7 +1059,7 @@ describe('SessionManager end-to-end — claude-cli (re)spawn gate (#8038)', () =
       // The marker is written by the child itself, so reading it right after
       // the refusal cannot see a spawn that has not run yet; the child handle can.
       assert.equal(session._child, null, 'no child process was created for the refused attempt')
-      assert.equal(session._pendingQueue.length, 0, 'the refused input was never queued behind a child that will not start')
+      assert.equal(session.outgoingQueueLength, 0, 'the refused input was never queued behind a child that will not start')
     } finally {
       if (id) mgr.destroySession(id)
       rmSync(dir, { recursive: true, force: true })

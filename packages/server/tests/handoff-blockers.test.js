@@ -409,8 +409,7 @@ describe('CliSession startup queue (#8281)', () => {
       const s = mkCli()
       s._processReady = false
       await s.sendMessage('parked')
-      assert.equal(s._pendingQueue.length, 1, 'precondition: it went to the startup queue')
-      assert.equal(s.outgoingQueueLength, 0, 'and not the outgoing queue')
+      assert.equal(s.outgoingQueueLength, 1, 'precondition: it went to the outgoing queue (#10103)')
       assert.deepEqual(find(s, 'queued_prompts'), { code: 'queued_prompts', detail: { count: 1 } })
     } finally { cleanupAll() }
   })
@@ -418,13 +417,13 @@ describe('CliSession startup queue (#8281)', () => {
   it('still reports it on the tick a turn ends, before the deferred send starts', async () => {
     try {
       const s = mkCli()
-      s._pendingQueue.push({ prompt: 'next', attachments: undefined, options: {} })
-      s._drainNextPendingAfterResult()
+      s.enqueueOutgoingMessage({ prompt: 'next', attachments: undefined, sendOptions: {} })
+      s._clearMessageState() // the turn ends: the item is shifted, its send deferred a tick
       assert.equal(s._isBusy, false)
       assert.equal(s.isRunning, false, 'the gap `isRunning` cannot see')
       assert.deepEqual(codes(s), ['queued_prompts'])
       await tick()
-      assert.equal(s._pendingQueue.length, 0)
+      assert.equal(s.outgoingQueueLength, 0)
       assert.equal(s._isBusy, true, 'the send began')
       assert.deepEqual(codes(s), ['turn_active'])
     } finally { cleanupAll() }

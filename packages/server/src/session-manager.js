@@ -6280,8 +6280,9 @@ export class SessionManager extends EventEmitter {
       held.claimed = false
       held.token = null
       // Immediately: the file says claimed:true, and a crash before the debounce
-      // would drop a seed that was never sent.
-      this._flushPersistOrWarn(sessionId)
+      // would drop a seed that was never sent. #10103: durable, like the claim it
+      // undoes (a queued input returns its claim this way at once).
+      this._flushPersistOrWarn(sessionId, null, { durable: true })
     }
   }
 

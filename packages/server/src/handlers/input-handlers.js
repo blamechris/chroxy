@@ -1062,12 +1062,49 @@ async function handleInput(ws, client, msg, ctx) {
   // delivered input without the transcript. The claim is observed through an
   // admission callback passed whenever a seed is claimed, separately from the
   // client-ack bookkeeping, so a client without input acks is covered too.
+  // #10103: the seed goes with the input that is WRITTEN first. A provider that
+  // queues this input instead (busy, or still starting) holds it as the user's own
+  // text and the claim is returned at once; when the item leaves the queue its
+  // flush claims the seed again through the same `claimSeedText` (BaseSession
+  // `_queuedPrompt` / `_dispatchPrompt`, via `sendOptions.continuationSeed`).
   const sm = ctx.sessions.sessionManager
-  const seedClaim = sm.claimContinuationSeed?.(targetSessionId) ?? null
-  if (seedClaim?.busy || seedClaim?.unpersisted) {
-    const [reason, message] = seedClaim.busy
-      ? ['continuation_seed_pending', SEED_PENDING_MESSAGE]
-      : ['continuation_seed_unpersisted', 'Could not safely record the start of this continued session (the state file was not written), so nothing was sent. Check disk space and try again.']
+  const selectedContext = preparedContext?.context
+  const buildDispatchText = (seedItem) => {
+    const dispatchContext = seedItem
+      ? { version: 1, items: [seedItem, ...(selectedContext?.items || [])] }
+      : selectedContext
+    return dispatchContext
+      ? prepareInputContext(textToSend, attachmentsWithoutContext, dispatchContext).text
+      : textToSend
+  }
+  // The claim this input holds right now (at most one), settled exactly once.
+  let heldClaim = null
+  const settleSeed = (consumed) => {
+    if (!heldClaim) return
+    const { token } = heldClaim
+    heldClaim = null
+    sm.settleContinuationSeed?.(targetSessionId, token, consumed)
+  }
+  // Claim the seed (if one is still owed) and build the text to write: for this
+  // call, and again at a queued item's flush.
+  const claimSeedText = () => {
+    const claim = sm.claimContinuationSeed?.(targetSessionId) ?? null
+    if (claim?.busy || claim?.unpersisted) return { refusal: claim.busy ? 'busy' : 'unpersisted' }
+    if (claim) heldClaim = claim
+    try {
+      return { text: buildDispatchText(claim?.item) }
+    } catch (err) {
+      settleSeed(false)
+      throw err
+    }
+  }
+  const SEED_UNPERSISTED_MESSAGE = 'Could not safely record the start of this continued session (the state file was not written), so nothing was sent. Check disk space and try again.'
+  const seedRefusal = (refusal) => (refusal === 'busy'
+    ? ['continuation_seed_pending', SEED_PENDING_MESSAGE]
+    : ['continuation_seed_unpersisted', SEED_UNPERSISTED_MESSAGE])
+  const first = claimSeedText()
+  if (first.refusal) {
+    const [reason, message] = seedRefusal(first.refusal)
     // The dashboard restores the draft from a retry-safe rejection but does not
     // render the ack's message, so the refusal is ALSO a session error (the same
     // pairing the budget-paused rejection uses) for the user to read.
@@ -1084,33 +1121,45 @@ async function handleInput(ws, client, msg, ctx) {
     }
     return
   }
-  let seedSettled = !seedClaim
-  const settleSeed = (consumed) => {
-    if (seedSettled) return
-    seedSettled = true
-    sm.settleContinuationSeed?.(targetSessionId, seedClaim.token, consumed)
-  }
+  const dispatchText = first.text
+  const firstClaim = heldClaim
   const observeSeedAdmission = (admission) => {
-    if (seedSettled || !admission || typeof admission !== 'object') return
+    if (!heldClaim || !admission || typeof admission !== 'object') return
     if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settleSeed(false)
+    // `queued` with a claim still held: a provider that queued the text with the seed
+    // in it outside the shared queue (which would have returned the claim). It goes
+    // with that text, so it counts as consumed, as before #10103.
     else if (
       (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
       (admission.status === 'queued' && admission.delivery === 'queued') ||
       (admission.status === 'uncertain' && admission.delivery === 'unknown')
     ) settleSeed(true)
   }
-  let dispatchText
-  try {
-    const dispatchContext = seedClaim
-      ? { version: 1, items: [seedClaim.item, ...(preparedContext?.context.items || [])] }
-      : preparedContext?.context
-    dispatchText = dispatchContext
-      ? prepareInputContext(textToSend, attachmentsWithoutContext, dispatchContext).text
-      : textToSend
-  } catch (err) {
-    settleSeed(false)
-    throw err
+  let plainPrompt = dispatchText
+  if (firstClaim) {
+    try {
+      plainPrompt = buildDispatchText(null)
+    } catch (err) {
+      settleSeed(false)
+      throw err
+    }
   }
+  const continuationSeed = firstClaim
+    ? {
+        plainPrompt,
+        release: () => settleSeed(false),
+        attach: () => {
+          const next = claimSeedText()
+          if (!next.refusal) {
+            const claimed = heldClaim
+            // Returns only the claim this attach took, if its send ends with no outcome.
+            return { prompt: next.text, release: () => { if (claimed && heldClaim === claimed) settleSeed(false) } }
+          }
+          const [reason, message] = seedRefusal(next.refusal)
+          return { admission: { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason, message } }
+        },
+      }
+    : null
   let sendResult
   let admissionFinal = false
   // #10088: a `queued` acknowledgement is not the final outcome. The send leaves
@@ -1207,8 +1256,9 @@ async function handleInput(ws, client, msg, ctx) {
     sendResult = entry.session.sendMessage(dispatchText, attachments, {
       isVoice: !!msg.isVoice,
       clientMessageId: messageId,
-      ...(inputRecord || seedClaim ? { onInputAdmission } : {}),
+      ...(inputRecord || continuationSeed ? { onInputAdmission } : {}),
       ...(preparedContext?.context ? { context: preparedContext.context } : {}),
+      ...(continuationSeed ? { continuationSeed } : {}),
       isAuthorized: authorizedFor(ctx, client),
     })
   } catch (err) {
@@ -1250,9 +1300,12 @@ async function handleInput(ws, client, msg, ctx) {
   // app-server); one that does not is treated as having taken the input once its
   // call settles (a rejected call included: no signal means uncertain, and
   // uncertain counts as consumed). A synchronous return settles it now.
-  if (!seedSettled) {
+  // #10103: only the claim this call took; one a queued item's flush takes later is
+  // settled by that send's own admission.
+  if (firstClaim && heldClaim === firstClaim) {
     if (sendResult && typeof sendResult.then === 'function') {
-      sendResult.then(() => settleSeed(true), () => settleSeed(true))
+      const settleFirst = () => { if (heldClaim === firstClaim) settleSeed(true) }
+      sendResult.then(settleFirst, settleFirst)
     } else {
       settleSeed(true)
     }

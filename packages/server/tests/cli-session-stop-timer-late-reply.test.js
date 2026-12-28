@@ -254,7 +254,7 @@ if (typeof mock.module !== 'function') {
       assert.equal(oldWrites, 0, 'nothing was written to the retired child')
     })
 
-    it('mixed queues keep accepted order: the window follow-up first, then what parked behind the warming child, one turn at a time', async (t) => {
+    it('accepted order is kept: the window follow-up first, then what queued behind the warming child, one turn at a time', async (t) => {
       const session = await startedSession()
       const old = session._child
       const sent = []
@@ -268,23 +268,27 @@ if (typeof mock.module !== 'function') {
       t.mock.timers.tick(5000)
       assert.notEqual(session._child, old)
       assert.equal(session._processReady, false, 'the fresh child is still warming up')
-      await session.sendMessage('B') // parks in the startup queue behind the warming child
+      await session.sendMessage('B') // queues behind A while the fresh child warms (#10103: one queue)
       sent.length = 0
       await until(() => session._processReady && sent.includes('A'), 'A dispatched')
       await new Promise((resolve) => setImmediate(resolve))
       assert.deepEqual(sent, ['A'], 'B waits for A\'s result')
-      assert.equal(session._pendingQueue.length, 1)
+      assert.deepEqual(session._outgoingQueue.map((i) => i.prompt), ['B'])
       session._rl.emit('line', reply('answer A').trim())
       await until(() => sent.includes('B'), 'B dispatched after A\'s result')
       assert.deepEqual(sent, ['A', 'B'])
     })
 
-    it('a warmup that is not the retirement restart leaves the outgoing queue alone', async () => {
+    it('any warmup dispatches the head of the one queue: there is no second queue to put first (#10103)', async () => {
       const session = await startedSession()
       session._isBusy = false
-      session._outgoingQueue.push({ prompt: 'held', attachments: undefined, sendOptions: {} })
-      session._drainPendingQueue()
-      assert.equal(session._outgoingQueue.length, 1, 'crash / model / permission-mode respawns drain what they always did')
+      session.enqueueOutgoingMessage({ prompt: 'held', attachments: undefined, sendOptions: {} })
+      session._drainQueueOnReady()
+      assert.equal(session._outgoingQueue.length, 0)
+      assert.equal(session.hasDequeueInFlight, true, 'held is on its way')
+      await new Promise((resolve) => setImmediate(resolve))
+      clearRealTimers(session)
+      assert.equal(session._isBusy, true, 'held was dispatched')
     })
 
     it('the escalation survives the parent\'s close (production close listener attached): the descendant is SIGKILLed', async (t) => {
@@ -324,14 +328,16 @@ if (typeof mock.module !== 'function') {
       await new Promise((resolve) => setImmediate(resolve))
       // `sent` counts calls: B once (the listener's own send, which parks it), A once (the dequeue).
       assert.equal(sent.filter((p) => p === 'B').length, 1, 'B has not been dispatched ahead of A')
-      assert.equal(session._pendingQueue.length, 1, 'B is still parked')
+      assert.deepEqual(session._outgoingQueue.map((i) => i.prompt), ['B'], 'B is still queued')
       session._rl.emit('line', reply('answer A').trim())
       await until(() => sent.filter((p) => p === 'B').length >= 2, 'B dispatched after A\'s result')
     })
 
-    it('a restart that did not start leaves no stale drain-first flag (respawning, destroying, refused, throwing)', async () => {
+    it('a restart that did not start dispatches nothing and keeps the queue (respawning, destroying, refused, throwing)', async () => {
       const session = await startedSession()
       session._child = null
+      session._processReady = false
+      session.enqueueOutgoingMessage({ prompt: 'held', attachments: undefined, sendOptions: {} })
       for (const arm of [
         () => { session._respawning = true },
         () => { session._destroying = true },
@@ -342,33 +348,12 @@ if (typeof mock.module !== 'function') {
         session._destroying = false
         session._spawnRefusal = null
         session._stoppedByUser = true
-        session._drainOutgoingFirst = true
         arm()
         session._restartAfterStop()
-        assert.equal(session._drainOutgoingFirst, false)
+        assert.equal(session.hasDequeueInFlight, false)
+        assert.deepEqual(session._outgoingQueue.map((i) => i.prompt), ['held'])
       }
       session._destroying = true // keep afterEach teardown inert
-    })
-
-    it('after a no-op restart, a later respawn warmup drains what it always did (outgoing queue untouched)', async () => {
-      const session = await startedSession()
-      session._child = null
-      session._respawning = true
-      session._stoppedByUser = true
-      session._drainOutgoingFirst = true
-      session._restartAfterStop() // no-op: another respawn owns the child
-      session._respawning = false
-      session._isBusy = false
-      session._outgoingQueue.push({ prompt: 'held', attachments: undefined, sendOptions: {} })
-      session._drainPendingQueue() // the warmup of that other respawn
-      assert.equal(session._outgoingQueue.length, 1)
-    })
-
-    it('destroy() clears the drain-first flag', async () => {
-      const session = await startedSession()
-      session._drainOutgoingFirst = true
-      session.destroy()
-      assert.equal(session._drainOutgoingFirst, false)
     })
   })
 }

@@ -138,7 +138,9 @@ describe('DockerSession: the first send after a Stop is not stranded by a synchr
     assert.equal(s._child, null)
     await s.sendMessage('after-stop')
     assert.equal(execs.length, 2, 'a fresh exec was started')
-    assert.equal(s._pendingQueue.length, 0, 'the prompt was not left parked')
+    // #10103: queued like any not-ready input, then dispatched by the fresh exec's warmup drain
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(s._outgoingQueue.length, 0, 'the prompt was not left queued')
     assert.equal(writes.filter((w) => w.includes('after-stop')).length, 1, 'dispatched to the fresh child exactly once')
     assert.equal(s._isBusy, true)
   })

@@ -1287,10 +1287,9 @@ export class BaseSession extends EventEmitter {
    * refused here, before any queueing or dispatch. Returns true when it refused
    * (the caller returns).
    *
-   * A queued item is checked again when it leaves a queue (`dequeueNextOutgoing`,
-   * CliSession's startup-queue drains): the session's model can change while it
-   * waits, and a refusal inside `sendMessage` would end that drain with the
-   * prompts behind it never sent.
+   * A queued item is checked again when it leaves the queue (`dequeueNextOutgoing`):
+   * the session's model can change while it waits, and a refusal inside
+   * `sendMessage` would end that drain with the prompts behind it never sent.
    *
    * Both the prompt as given and the text `sendMessage` will actually write
    * (after the message transforms, `_transformPrompt`) are checked: a transform
@@ -1517,10 +1516,13 @@ export class BaseSession extends EventEmitter {
    * Emits `message_queued` (transient; mirrored to clients via the normalizer)
    * on success so both clients can render the queued bubble.
    *
+   * #10103: a send carrying a continuation seed (`sendOptions.continuationSeed`) is
+   * queued as the user's own text; see `_queuedPrompt`.
+   *
    * @param {{ prompt: any, attachments?: any, sendOptions?: object }} item
    * @returns {boolean} true if the message was queued, false on overflow.
    */
-  enqueueOutgoingMessage({ prompt, attachments, sendOptions } = {}) {
+  enqueueOutgoingMessage({ prompt: given, attachments, sendOptions } = {}) {
     if (this._outgoingQueue.length >= OUTGOING_QUEUE_MAX) {
       this.emit('error', {
         code: 'queue_full',
@@ -1530,6 +1532,8 @@ export class BaseSession extends EventEmitter {
       return false
     }
     const opts = sendOptions || {}
+    const prompt = this._queuedPrompt(given, opts)
+    this._seedRefusalNoticed = false // a new input: a refusal at its flush is explained again
     this._outgoingQueue.push({ prompt, attachments, sendOptions: opts })
     if (typeof opts.clientMessageId === 'string' && opts.clientMessageId.length > 0) {
       this._queuedClientMessageIds.push(opts.clientMessageId)
@@ -1542,6 +1546,77 @@ export class BaseSession extends EventEmitter {
     })
     ;(this._log || log).info(`Queued follow-up message (${this._outgoingQueue.length} pending)`)
     return true
+  }
+
+  /**
+   * #10103 (#8866): the archived transcript a continued session owes the model goes with the
+   * input that is WRITTEN first, not the one that arrived first. The input handler claims the
+   * seed and builds the dispatch text for a send it hopes to write now, and passes
+   * `sendOptions.continuationSeed`:
+   *   - `plainPrompt`: the same input without the seed;
+   *   - `release()`: return the claim it holds, if any, to pending;
+   *   - `attach()`: claim the seed now (if one is still owed) and return
+   *     `{ prompt, release? }`, the text to write and a release for the claim this attach took,
+   *     or `{ admission }`, a refusal (the claim could not be recorded durably).
+   * A queued item therefore holds only the user's text (what is persisted and shown for it),
+   * holds no claim while it waits, and claims the seed at its flush (`_dispatchPrompt`).
+   * @param {any} prompt
+   * @param {{ continuationSeed?: { plainPrompt: any, release: () => void } }} sendOptions
+   * @returns {any} the prompt to hold in the queue
+   */
+  _queuedPrompt(prompt, sendOptions) {
+    const seed = sendOptions?.continuationSeed
+    if (!seed) return prompt
+    try {
+      seed.release()
+    } catch (err) {
+      ;(this._log || log).warn(`Continuation seed release threw: ${err?.message || err}`)
+    }
+    return seed.plainPrompt
+  }
+
+  /**
+   * #10103: the text a flushed item is written with: its queued text, or that text with
+   * the continuation seed if it is the first input to be written (`_queuedPrompt`).
+   * @param {{ prompt: any, sendOptions?: { continuationSeed?: { attach: () => object } } }} item
+   * @returns {{ prompt: any, release?: () => void } | { admission: object }}
+   */
+  _dispatchPrompt(item) {
+    const seed = item.sendOptions?.continuationSeed
+    if (!seed) return { prompt: item.prompt }
+    try {
+      const out = seed.attach()
+      if (out && typeof out === 'object' && 'prompt' in out) {
+        return { prompt: out.prompt, ...(typeof out.release === 'function' ? { release: out.release } : {}) }
+      }
+      if (out?.admission) return { admission: out.admission }
+    } catch (err) {
+      ;(this._log || log).warn(`Continuation seed attach threw; refusing the send: ${err?.message || err}`)
+    }
+    return {
+      admission: {
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+        reason: 'continuation_seed_unavailable', message: 'The archived transcript could not be attached, so nothing was sent. Try again.',
+      },
+    }
+  }
+
+  /**
+   * #10103: a queued input refused at its flush because the continuation seed could not be
+   * claimed safely (the state file could not be written) is otherwise only "Not sent". Say
+   * why, as a session error, once per run of such refusals: each queued item behind it is
+   * refused the same way, and one explanation covers them all. A send that is written, or a
+   * new input entering the queue, starts a new run.
+   * @param {{ reason?: string, message?: string }} admission
+   */
+  _noticeSeedRefusal(admission) {
+    if (this._seedRefusalNoticed) return
+    this._seedRefusalNoticed = true
+    this.emit('error', {
+      code: typeof admission?.reason === 'string' ? admission.reason : 'continuation_seed_unavailable',
+      message: typeof admission?.message === 'string' ? admission.message : 'The archived transcript could not be attached, so nothing was sent.',
+      recoverable: true,
+    })
   }
 
   /**
@@ -1705,17 +1780,35 @@ export class BaseSession extends EventEmitter {
         // clients drop it.
         let deferredAdmission = null
         const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
-        const refused = this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)
+        let refused = this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)
         // #10104: the admission callback can run code that presses Stop; the Stop wins, and its
         // cancellation carries no rejection ack, like the queued items the Stop cancelled.
         if (stoppedSinceShift()) {
           cancelByStop()
           return
         }
+        // #10103: admitted; the continuation seed, if one is still owed, is claimed now and
+        // goes with this item. A seed that cannot be claimed safely refuses the item and
+        // stays pending for the next input.
+        let prompt = item.prompt
+        let releaseSeedClaim = null
+        let seedRefusal = null
+        if (!refused) {
+          const dispatch = this._dispatchPrompt(item)
+          if ('admission' in dispatch) {
+            refused = true
+            deferredAdmission = dispatch.admission
+            seedRefusal = dispatch.admission
+          } else {
+            prompt = dispatch.prompt
+            releaseSeedClaim = dispatch.release || null
+          }
+        }
         if (refused) {
           const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
           this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
           if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
+          if (seedRefusal) this._noticeSeedRefusal(seedRefusal)
           ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
           release()
           this._continueDrainAfterRefusal()
@@ -1727,11 +1820,27 @@ export class BaseSession extends EventEmitter {
         // The send begins now: this item's own dispatch bypasses the window check, input
         // that arrived meanwhile waits behind it.
         release()
+        this._seedRefusalNoticed = false
         this._dispatchingDequeued = true
+        let sent
         try {
-          this.sendMessage(item.prompt, item.attachments, item.sendOptions)
+          sent = this.sendMessage(prompt, item.attachments, item.sendOptions)
+        } catch (err) {
+          // Only a provider whose sendMessage is synchronous throws here (every queueing
+          // provider's is async and rejects instead; see below): return the claim.
+          releaseSeedClaim?.()
+          throw err
         } finally {
           this._dispatchingDequeued = false
+        }
+        // #10103: the provider reports this send's outcome while its call runs, and that
+        // settles the claim the flush took. A call that ends without one (a Stop during
+        // claude-sdk's folder check, a destroy) did not write it: the claim is returned.
+        // A no-op once an outcome settled it. `finally` keeps a rejection unhandled, as
+        // it was before.
+        if (releaseSeedClaim) {
+          if (sent && typeof sent.finally === 'function') sent.finally(releaseSeedClaim)
+          else releaseSeedClaim()
         }
       } finally {
         release()
@@ -1746,9 +1855,11 @@ export class BaseSession extends EventEmitter {
    * bookkeeping as an enqueue (id index, follow-up text) and exactly one `message_queued`
    * (it already emitted `message_dequeued`, so a client shows it as waiting again). Not
    * subject to the cap: refusing it would lose an admitted send.
+   * #10103: a seed its flush claimed is returned; the item is held as the user's text again.
    */
-  _requeueDequeuedFirst({ prompt, attachments, sendOptions }) {
+  _requeueDequeuedFirst({ prompt: given, attachments, sendOptions }) {
     const opts = sendOptions || {}
+    const prompt = this._queuedPrompt(given, opts)
     this._outgoingQueue.unshift({ prompt, attachments, sendOptions: opts })
     if (typeof opts.clientMessageId === 'string' && opts.clientMessageId.length > 0) {
       this._queuedClientMessageIds.unshift(opts.clientMessageId)
@@ -1764,8 +1875,9 @@ export class BaseSession extends EventEmitter {
   /**
    * #8301: the refused item held this turn's drain slot, so keep draining. The
    * default continues with the next outgoing item. A provider with a second
-   * queue behind `_outgoingQueue` (CliSession's startup queue) overrides this to
-   * fall through to it, exactly as its own turn-end drain would have.
+   * queue behind `_outgoingQueue` would override this to fall through to it,
+   * exactly as its own turn-end drain would have (none does since #10103, which
+   * moved CliSession's startup input into `_outgoingQueue`).
    */
   _continueDrainAfterRefusal() {
     if (this._outgoingQueue.length && !this._destroying) this.dequeueNextOutgoing()

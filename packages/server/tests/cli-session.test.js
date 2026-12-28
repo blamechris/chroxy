@@ -150,8 +150,9 @@ describe('CliSession.sendMessage', () => {
     const session = createSession()
     session._processReady = false
     session.sendMessage('queued message')
-    assert.equal(session._pendingQueue.length, 1)
-    assert.deepStrictEqual(session._pendingQueue[0], { prompt: 'queued message', attachments: undefined, options: {} })
+    // #10103: the same outgoing queue a busy session uses
+    assert.equal(session._outgoingQueue.length, 1)
+    assert.deepStrictEqual(session._outgoingQueue[0], { prompt: 'queued message', attachments: undefined, sendOptions: {} })
     assert.equal(session._isBusy, false)
   })
 

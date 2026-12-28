@@ -70,10 +70,10 @@ if (typeof mock.module !== 'function') {
       const errors = []
       const admissions = []
       session.on('error', (error) => errors.push(error))
-      session._pendingQueue.push({
+      session.enqueueOutgoingMessage({
         prompt: 'queued while starting',
         attachments: [],
-        options: { onInputAdmission: (admission) => admissions.push(admission) },
+        sendOptions: { onInputAdmission: (admission) => admissions.push(admission) },
       })
 
       session._spawnPersistentProcess([])
@@ -82,7 +82,7 @@ if (typeof mock.module !== 'function') {
       await waitFor(() => errors.length === 1, { label: 'missing CLI child error' })
 
       assert.equal(session._processReady, false)
-      assert.equal(session._pendingQueue.length, 1, 'failed child must not drain startup input')
+      assert.equal(session._outgoingQueue.length, 1, 'failed child must not drain startup input')
       assert.deepEqual(admissions, [], 'failed child must not claim input admission')
       assert.equal(
         await destroyAndWaitForChildClose(session),
@@ -98,10 +98,10 @@ if (typeof mock.module !== 'function') {
       const confirmations = []
       session.on('error', () => {})
       session.on('ready', (_data, info) => confirmations.push(info?.startupConfirmed !== false))
-      session._pendingQueue.push({
+      session.enqueueOutgoingMessage({
         prompt: 'queued while starting',
         attachments: [],
-        options: { onInputAdmission: (admission) => admissions.push(admission) },
+        sendOptions: { onInputAdmission: (admission) => admissions.push(admission) },
       })
 
       session._spawnPersistentProcess([])
@@ -111,7 +111,7 @@ if (typeof mock.module !== 'function') {
         label: 'spawned CLI child admission',
       })
 
-      assert.equal(session._pendingQueue.length, 0)
+      assert.equal(session._outgoingQueue.length, 0)
       assert.deepEqual(admissions, [{ status: 'accepted', delivery: 'dispatch_started' }])
       assert.deepEqual(confirmations, [false], 'OS spawn is client readiness, not proof of resume')
       session._handleEvent({ type: 'system', subtype: 'init', session_id: 'fixture-cli-conversation' })
