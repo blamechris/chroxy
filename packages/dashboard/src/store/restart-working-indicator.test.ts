@@ -88,15 +88,84 @@ describe('the working indicator across a revival start (#10113)', () => {
     expect(hasThinking()).toBe(false)
   })
 
-  it('a normal faked turn that ends with a result and no stream leaves no placeholder either', () => {
+  const ack = (id = 'mine') =>
+    send({ type: 'input_ack', clientMessageId: id, status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+
+  it('an acknowledged send whose turn ends with a result and no stream leaves no placeholder or owner', () => {
     sendAfterStop()
+    ack()
     send({ type: 'result' })
+    expect(session().streamingMessageId).toBeNull()
     expect(session().pendingClientMessageId).toBeNull()
     expect(hasThinking()).toBe(false)
   })
 
+  it('an acknowledged send whose turn ends with agent_idle and no stream leaves nothing behind', () => {
+    sendAfterStop()
+    ack()
+    send({ type: 'agent_idle' })
+    expect(session().streamingMessageId).toBeNull()
+    expect(session().pendingClientMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('an unacknowledged send keeps its faked turn through a result, then the send\'s own timer ends it (a daemon that never acks)', () => {
+    sendAfterStop()
+    send({ type: 'result' })
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+    vi.advanceTimersByTime(6000)
+    expect(session().streamingMessageId).toBeNull()
+    expect(session().pendingClientMessageId).toBeNull()
+  })
+
+  it('Stop then send at once: the stopped turn\'s result, agent_idle and session_stopped arrive after the send', () => {
+    sendAfterStop()
+    send({ type: 'result' })
+    send({ type: 'agent_idle' })
+    send({ type: 'session_stopped', code: 0 })
+    expect(session().streamingMessageId).toBe('pending')
+    expect(session().pendingClientMessageId).toBe('mine')
+    queuedThenFlushed()
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+    vi.advanceTimersByTime(20_000)
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+    send({ type: 'stream_start', messageId: 'r1' })
+    expect(session().streamingMessageId).toBe('r1')
+    send({ type: 'stream_end', messageId: 'r1' })
+    send({ type: 'result' })
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
+  })
+
+  it('session_stopped and agent_idle before the echo leave the faked turn for it', () => {
+    sendAfterStop()
+    send({ type: 'session_stopped', code: 0 })
+    send({ type: 'agent_idle' })
+    expect(session().streamingMessageId).toBe('pending')
+    queuedThenFlushed()
+    expect(session().streamingMessageId).toBe('pending')
+    expect(hasThinking()).toBe(true)
+  })
+
+  it('a content-bearing bubble that carries the placeholder id is never removed', () => {
+    sendAfterStop()
+    ack()
+    useConnectionStore.setState((st) => ({
+      sessionStates: {
+        ...st.sessionStates,
+        s1: { ...st.sessionStates.s1!, messages: [...st.sessionStates.s1!.messages.filter((m) => m.id !== 'thinking'), { id: 'thinking', type: 'thinking', content: 'reasoning', timestamp: 3 }] },
+      },
+    }) as never)
+    send({ type: 'result' })
+    expect(session().messages.some((m) => m.id === 'thinking' && m.content === 'reasoning')).toBe(true)
+  })
+
   it('a thinking bubble with real content survives a result', () => {
     sendAfterStop()
+    ack()
     useConnectionStore.setState((st) => ({
       sessionStates: {
         ...st.sessionStates,
@@ -127,15 +196,6 @@ describe('the working indicator across a revival start (#10113)', () => {
     send({ type: 'stream_start', messageId: 'th-1', thinking: true })
     vi.advanceTimersByTime(6000)
     expect(session().streamingMessageId).toBeNull()
-  })
-
-  it('a session_stopped that arrives before the send\'s queue echo does not hide the wait', () => {
-    sendAfterStop()
-    send({ type: 'session_stopped', code: 0 })
-    expect(session().streamingMessageId).toBe('pending')
-    queuedThenFlushed()
-    expect(session().streamingMessageId).toBe('pending')
-    expect(hasThinking()).toBe(true)
   })
 
   it('clears on a server error during the wait', () => {

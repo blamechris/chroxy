@@ -139,6 +139,7 @@ import {
   clearBusyReasonTurnMarks,
   markAwaitingTurnStart,
   retirePendingPlaceholder,
+  holdsUnackedFakedTurn,
   handleMessageDequeued,
   handleOutgoingQueueSnapshot,
   type QueuedMessagesBuilder,
@@ -1311,11 +1312,19 @@ function dispatchAgentIdle<S extends DispatchSessionBase>(
   const idlePatch = handleAgentIdle()
   noteTurnEnded(targetId, 'agent_idle') // #8965: streams whose stream_end was missed are over
   if (targetId && adapter.hasSession(targetId)) {
-    adapter.updateSession(targetId, (ss) => ({
-      ...(idlePatch as unknown as Partial<S>),
-      // #10113: an idle with no stream_start leaves no placeholder or owner behind.
-      ...(retirePendingPlaceholder(ss) as unknown as Partial<S> | null),
-    }))
+    adapter.updateSession(targetId, (ss) => {
+      // #10113: an idle that arrives before the daemon has acknowledged the pending send is the
+      // stopped turn's, not this one's: the faked turn survives it whole. Otherwise an idle with no
+      // stream_start leaves no placeholder or owner behind.
+      if (holdsUnackedFakedTurn(ss)) {
+        const { streamingMessageId: _kept, ...rest } = idlePatch
+        return rest as unknown as Partial<S>
+      }
+      return {
+        ...(idlePatch as unknown as Partial<S>),
+        ...(retirePendingPlaceholder(ss) as unknown as Partial<S> | null),
+      }
+    })
   } else {
     adapter.applyNoSessionFallback?.(idlePatch as unknown as Record<string, unknown>)
   }
@@ -2064,10 +2073,10 @@ function dispatchSessionStopped<S extends DispatchSessionBase>(
   )
   if (sessionId && adapter.hasSession(sessionId)) {
     adapter.updateSession(sessionId, (ss) => {
-      // #10113 — the process is gone: a turn re-armed for a CLI start has nothing left to wait for.
-      // Only that turn: a stop that lands before the send's own queue echo must leave the send's
-      // first faked turn for the echo to find.
-      const retired = retirePendingPlaceholder(ss, { onlyReArmed: true })
+      // #10113 — the process is gone: a faked turn that is over (a re-armed one, or one the daemon
+      // acknowledged) has nothing left to wait for. One whose send is not yet acknowledged may be
+      // outlived by this very frame (the Stop's own), so it is left for the send's echo to find.
+      const retired = retirePendingPlaceholder(ss)
       return (retired ? { ...patch, ...retired } : patch) as unknown as Partial<S>
     })
   }

@@ -10,7 +10,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTr
  * Depends on the Zustand store via a late-bound reference (setStore) to
  * avoid circular imports.
  */
-import { retirePendingPlaceholder } from '@chroxy/store-core';
+import { retirePendingPlaceholder, holdsUnackedFakedTurn } from '@chroxy/store-core';
 import { Alert, AppState, Platform } from 'react-native';
 import {
   createKeyPair,
@@ -3875,9 +3875,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
                 ? queueReconcile.applyTo(currentQueue).queuedMessages
                 : currentQueue;
             // #10113: a turn that ends with no stream_start leaves no empty placeholder or owner behind.
+            // A result that precedes the daemon's acknowledgement of the pending send is the stopped
+            // turn's: the faked turn survives it whole, 'pending' stream id included.
+            const keepFake = holdsUnackedFakedTurn(ss);
             const retired = retirePendingPlaceholder(ss);
             return {
               ...resultPatch,
+              ...(keepFake ? { streamingMessageId: ss.streamingMessageId } : {}),
               ...(retired?.pendingClientMessageId === null ? { pendingClientMessageId: null } : {}),
               // #6756 — `result` is the guaranteed turn boundary; finalise any
               // thinking bubble whose own stream_end was dropped.

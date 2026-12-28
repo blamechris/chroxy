@@ -116,13 +116,79 @@ describe('the working indicator across a revival start (#10113)', () => {
     expect(state().streamingMessageId).toBeNull();
   });
 
-  it('a session_stopped that arrives before the send\'s queue echo does not hide the wait', () => {
+  const ack = (id = 'mine') =>
+    send({ type: 'input_ack', clientMessageId: id, status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 });
+
+  it('an acknowledged send whose turn ends with a result and no stream leaves no placeholder or owner', () => {
+    sendAfterStop();
+    ack();
+    send({ type: 'result' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(state().pendingClientMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('an acknowledged send whose turn ends with agent_idle and no stream leaves nothing behind', () => {
+    sendAfterStop();
+    ack();
+    send({ type: 'agent_idle' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(state().pendingClientMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('an unacknowledged send keeps its faked turn through a result, then its own timer ends it (a daemon that never acks)', () => {
+    sendAfterStop();
+    send({ type: 'result' });
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+    jest.advanceTimersByTime(30_000);
+    expect(state().streamingMessageId).toBeNull();
+    expect(state().pendingClientMessageId).toBeNull();
+  });
+
+  it('Stop then send at once: the stopped turn\'s result, agent_idle and session_stopped arrive after the send', () => {
+    sendAfterStop();
+    send({ type: 'result' });
+    send({ type: 'agent_idle' });
+    send({ type: 'session_stopped', code: 0 });
+    expect(state().streamingMessageId).toBe('pending');
+    expect(state().pendingClientMessageId).toBe('mine');
+    queuedThenFlushed();
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+    jest.advanceTimersByTime(30_000);
+    expect(state().streamingMessageId).toBe('pending');
+    expect(hasThinking()).toBe(true);
+    send({ type: 'stream_start', messageId: 'r1' });
+    expect(state().streamingMessageId).toBe('r1');
+    send({ type: 'stream_end', messageId: 'r1' });
+    send({ type: 'result' });
+    expect(state().streamingMessageId).toBeNull();
+    expect(hasThinking()).toBe(false);
+  });
+
+  it('session_stopped and agent_idle before the echo leave the faked turn for it', () => {
     sendAfterStop();
     send({ type: 'session_stopped', code: 0 });
+    send({ type: 'agent_idle' });
     expect(state().streamingMessageId).toBe('pending');
     queuedThenFlushed();
     expect(state().streamingMessageId).toBe('pending');
     expect(hasThinking()).toBe(true);
+  });
+
+  it('a content-bearing bubble that carries the placeholder id is never removed', () => {
+    sendAfterStop();
+    ack();
+    useConnectionStore.setState((st) => ({
+      sessionStates: {
+        ...st.sessionStates,
+        s1: { ...st.sessionStates.s1, messages: [...st.sessionStates.s1.messages.filter((m) => m.id !== 'thinking'), { id: 'thinking', type: 'thinking', content: 'reasoning', timestamp: 3 }] },
+      },
+    }) as never);
+    send({ type: 'result' });
+    expect(state().messages.some((m) => m.id === 'thinking' && m.content === 'reasoning')).toBe(true);
   });
 
   it('clears on a server error during the wait', () => {

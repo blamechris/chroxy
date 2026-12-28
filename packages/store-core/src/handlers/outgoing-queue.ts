@@ -657,26 +657,51 @@ function isEmptyPlaceholder(m: ChatMessage): boolean {
   return m.id === 'thinking' && m.type === 'thinking' && !m.content && !m.thinkingStreaming
 }
 
+/** Session subset the pending-turn rule reads (#10113). */
+export interface PendingTurnState {
+  messages: ChatMessage[]
+  streamingMessageId?: string | null
+  pendingClientMessageId?: string | null
+  inputDeliveries?: InputDeliveryMap
+}
+
+/**
+ * #10113 — does this session hold a faked turn whose send the daemon has not yet acknowledged
+ * as running? A terminal frame (`result`, `agent_idle`, `session_stopped`) that arrives before
+ * that cannot be the send's own turn end: it belongs to the turn a Stop just ended (the daemon
+ * emits `result`, `agent_idle` and `session_stopped` for it, and they can land after the new
+ * send). Such a turn must survive them whole (placeholder, owner and `'pending'` stream id) so
+ * the send's own `message_queued` echo can still retire and mark it. A turn re-armed for a revived
+ * CLI start (`fromFlush`) is past that point, and so is a send acknowledged as running
+ * (any status but `uncertain` or `queued`). With no acknowledgement ever arriving (an older
+ * daemon) the turn is still bounded by the send's own safety-net timer and by `stream_start`.
+ */
+export function holdsUnackedFakedTurn(ss: PendingTurnState): boolean {
+  const owner = ss.pendingClientMessageId
+  if (owner == null || ss.streamingMessageId !== 'pending') return false
+  if (ss.messages.some((m) => m.id === 'thinking' && m.pendingArm?.fromFlush === true)) return false
+  const status = ss.inputDeliveries?.[owner]?.status
+  return status === undefined || status === 'uncertain' || status === 'queued'
+}
+
 /**
  * #10113 — a turn ended (`result`, `agent_idle`) or its process went away (`session_stopped`)
- * with no `stream_start`: drop the empty placeholder the pending send left and clear its owner,
- * so no animated dots outlive the turn. A thinking bubble with content is never touched.
- * Returns null when there is nothing to clear. `onlyReArmed` limits it to a turn re-armed for a
- * revived CLI start (a `session_stopped` that arrives before the send's own queue echo must not
- * retire the send's first faked turn: that echo still has to find it).
+ * with no `stream_start`: drop the empty placeholder the pending send left, clear its owner and
+ * a leftover `'pending'` stream id, so no animated dots outlive the turn. A thinking bubble with
+ * content is never touched. Returns null when there is nothing to clear, and always for a turn
+ * {@link holdsUnackedFakedTurn} says is not yet over.
  */
 export function retirePendingPlaceholder(
-  ss: { messages: ChatMessage[]; pendingClientMessageId?: string | null; streamingMessageId?: string | null },
-  opts?: { onlyReArmed?: boolean },
+  ss: PendingTurnState,
 ): { messages?: ChatMessage[]; pendingClientMessageId?: null; streamingMessageId?: null } | null {
+  if (holdsUnackedFakedTurn(ss)) return null
   const placeholder = ss.messages.find(isEmptyPlaceholder)
-  if (opts?.onlyReArmed && placeholder?.pendingArm?.fromFlush !== true) return null
   const owned = ss.pendingClientMessageId != null
   if (!placeholder && !owned) return null
   const patch: { messages?: ChatMessage[]; pendingClientMessageId?: null; streamingMessageId?: null } = {}
   if (placeholder) patch.messages = ss.messages.filter((m) => !isEmptyPlaceholder(m))
   if (owned) patch.pendingClientMessageId = null
-  if (opts?.onlyReArmed && ss.streamingMessageId === 'pending') patch.streamingMessageId = null
+  if (ss.streamingMessageId === 'pending') patch.streamingMessageId = null
   return patch
 }
 

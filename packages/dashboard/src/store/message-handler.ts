@@ -1,5 +1,5 @@
 import { routeDirectoryListing } from './directory-listing-requests';
-import { retirePendingPlaceholder } from '@chroxy/store-core';
+import { retirePendingPlaceholder, holdsUnackedFakedTurn } from '@chroxy/store-core';
 import { settleMcpResourceRead } from './mcp-resource-reads';
 import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
@@ -6945,9 +6945,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
               ? queueReconcile.applyTo(currentQueue).queuedMessages
               : currentQueue;
           // #10113: a turn that ends with no stream_start leaves no empty placeholder or owner behind.
+          // A result that precedes the daemon's acknowledgement of the pending send is the stopped
+          // turn's: the faked turn survives it whole, 'pending' stream id included.
+          const keepFake = holdsUnackedFakedTurn(ss);
           const retired = retirePendingPlaceholder(ss);
           const patch: Partial<SessionState> = {
             ...resultPatch,
+            ...(keepFake ? { streamingMessageId: ss.streamingMessageId } : {}),
             ...(retired?.pendingClientMessageId === null ? { pendingClientMessageId: null } : {}),
             // #6756 — `result` is the guaranteed turn boundary; finalise any
             // thinking bubble whose own stream_end was dropped (mirrors the
