@@ -292,7 +292,7 @@ export declare const ServerMessageQueuedSchema: z.ZodObject<{
  * was cancelled by an interrupt — the client should remove the queued bubble),
  * and `'cancelled'` (#5943 — the owner cancelled this ONE entry via
  * `cancel_queued` — the client removes just this bubble, leaving the rest of the
- * queue intact). The `queueLength` is the count remaining AFTER this item left.
+ * queue intact). The `queueLength` is the count remaining AFTER this item left; it includes items shifted off the queue but not yet delivered (#10110).
  */
 export declare const ServerMessageDequeuedSchema: z.ZodObject<{
     type: z.ZodLiteral<"message_dequeued">;
