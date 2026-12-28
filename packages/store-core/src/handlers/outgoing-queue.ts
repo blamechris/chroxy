@@ -753,7 +753,10 @@ export function handleMessageDequeued(
       ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_START_FAILED) }
       : {}),
     // #9795 — a discarded follow-up must never be re-sent by a delivery retry.
-    ...(msg.reason === 'interrupted' && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
+    // #10088 — so is one that left the queue without running for any other reason (cancelled by
+    // hand or from another device, refused at flush, start failed): no final acknowledgement
+    // follows its `queued` one, so this settles the record and releases the composer snapshot.
+    ...((msg.reason === 'interrupted' || msg.reason === 'cancelled') && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
     // #9824 — `cancelled` means the follow-up never reached the provider. When the daemon
     // dropped it (its start failed, its admission was refused) the frame says so and every
     // page marks the held bubble "Not sent". Otherwise it is the person's own cancel or

@@ -19,9 +19,9 @@ after(() => rmSync(tmp, { recursive: true, force: true }))
 const QUEUED = { status: 'queued', delivery: 'queued' }
 
 describe('queued input final outcome (#10088)', () => {
-  let session, ctx, client, sent, optsById
+  let mgr, session, ctx, client, sent, optsById
   beforeEach(() => {
-    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 3, stateFilePath: join(tmp, `state-${Math.random().toString(36).slice(2)}.json`) })
+    mgr = new SessionManager({ skipPreflight: true, maxSessions: 3, stateFilePath: join(tmp, `state-${Math.random().toString(36).slice(2)}.json`) })
     session = createMockSession()
     optsById = new Map()
     session.sendMessage = (text, attachments, opts) => { optsById.set(opts.clientMessageId, opts); opts.onInputAdmission(QUEUED) }
@@ -33,6 +33,7 @@ describe('queued input final outcome (#10088)', () => {
         getSession: (id) => mgr.getSession(id),
         isBudgetPaused: () => false,
         recordUserInput: (...a) => mgr.recordUserInput(...a),
+        markUserInputNotSent: (...a) => mgr.markUserInputNotSent(...a),
         recordUserIntent: (id) => mgr.recordUserIntent(id),
         touchActivity: (id) => mgr.touchActivity(id),
         getHistoryCount: () => 0,
@@ -49,7 +50,7 @@ describe('queued input final outcome (#10088)', () => {
       pendingPermissions: new Map(),
       clients: new Map(),
     })
-    client = { id: 'c1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1']) }
+    client = { id: 'c1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1', 'queued_outcome_v1']) }
   })
 
   const send = (data, clientMessageId) => handleSessionMessage(WS, client, { type: 'input', data, clientMessageId }, ctx)
@@ -82,5 +83,36 @@ describe('queued input final outcome (#10088)', () => {
     cb(NOT_ADMITTED_ADMISSION)
     await send('B', 'b1')
     assert.notEqual(acks('b1').at(-1).status, 'duplicate')
+  })
+
+  it('a client without queued_outcome_v1 gets queued as the final ack: nothing follows it', async () => {
+    client.clientCapabilities = new Set(['input_context_v1'])
+    await send('B', 'b1')
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    assert.deepEqual(acks('b1').map((a) => a.status), ['queued'])
+    await send('C', 'c1')
+    optsById.get('c1').onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
+    assert.deepEqual(acks('c1').map((a) => a.status), ['queued'])
+  })
+
+  it('a rejection after queued marks the recorded user message not sent, for any client', async () => {
+    for (const caps of [['input_context_v1', 'queued_outcome_v1'], ['input_context_v1']]) {
+      client.clientCapabilities = new Set(caps)
+      const id = `m-${caps.length}`
+      await send('B text', id)
+      const find = () => mgr._history.getHistory('s1').find((e) => e.messageType === 'user_input' && e.messageId === id)
+      assert.ok(find(), 'recorded at queued')
+      assert.equal(find().notSentReason, undefined)
+      optsById.get(id).onInputAdmission(NOT_ADMITTED_ADMISSION)
+      assert.equal(find().notSentReason, 'refused')
+    }
+  })
+
+  it('a queued send that ran is not marked not sent', async () => {
+    await send('B text', 'b1')
+    optsById.get('b1').onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    const entry = mgr._history.getHistory('s1').find((e) => e.messageId === 'b1')
+    assert.equal(entry.notSentReason, undefined)
   })
 })

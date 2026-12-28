@@ -5943,6 +5943,18 @@ describe('#8593 retained composer lifecycle', () => {
     expect(box.value).toBe('queued draft')
     expect(sendInput.mock.calls).toHaveLength(1)
   })
+  it('releases a queued send cancelled out of the queue: no offer, and no unsaved work left to block a reload', async () => {
+    const { hasUnsavedWork } = await import('./utils/unsaved-work')
+    const { box, sendInput } = setup()
+    fireEvent.change(box, { target: { value: 'queued draft' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    acknowledge(sendInput, 0, 's1', 'queued', false)
+    expect(hasUnsavedWork()).toBe(true)
+    acknowledge(sendInput, 0, 's1', 'cancelled', false)
+    expect(hasUnsavedWork()).toBe(false)
+    expect(box.value).toBe('')
+    expect(screen.queryByTestId('composer-recovery')).toBeNull()
+  })
   it('does not offer a queued send that ran, even for a stray later rejection', () => {
     const { box, sendInput } = setup()
     fireEvent.change(box, { target: { value: 'queued draft' } })

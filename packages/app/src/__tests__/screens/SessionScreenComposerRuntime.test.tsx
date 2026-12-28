@@ -5,7 +5,7 @@ import renderer, { act } from 'react-test-renderer';
 import { View, Text, TouchableOpacity } from 'react-native';
 import { InputBar, type InputBarHandle } from '../../components/InputBar';
 import { useDictationComposer } from '../../hooks/useDictationComposer';
-import { ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, applyInputAcknowledgement, beginInputDelivery } from '@chroxy/store-core';
+import { ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, applyInputAcknowledgement, beginInputDelivery, cancelInputDelivery } from '@chroxy/store-core';
 import { toWireAttachments, MAX_ATTACHMENTS, type Attachment } from '../../utils/attachments';
 const noop = () => { };
 const styles: any = {};
@@ -253,6 +253,19 @@ it('a queued send later rejected as not dispatched has its text offered back', (
     act(() => ackAs(id, 'rejected', 'not_dispatched', true));
     expect(api.inputRef.current.getValue()).toBe('queued original');
     expect(sent).toHaveLength(1);
+    act(() => tree.unmount());
+});
+it('a queued send cancelled out of the queue releases its snapshot and offers nothing (#10088)', () => {
+    const tree = mount();
+    draft(tree, 'queued original');
+    act(() => api.handleSendImpl());
+    const id = sent[0].options.clientMessageId;
+    act(() => ackAs(id, 'queued', 'queued'));
+    act(() => { deliveryState = { ...deliveryState, sessionStates: { ...deliveryState.sessionStates, s1: { messages: [], inputDeliveries: cancelInputDelivery(deliveryState.sessionStates.s1.inputDeliveries, id) } } }; ackStore.setState(deliveryState); });
+    expect(api.inputRef.current.getValue()).toBe('');
+    expect(api.recoveredComposersRef.current.hasWork).toBe(false);
+    act(() => ackAs(id, 'rejected', 'not_dispatched', true));
+    expect(api.inputRef.current.getValue()).toBe('');
     act(() => tree.unmount());
 });
 it('a queued send that ran is never offered back, even for a stray later rejection', () => {

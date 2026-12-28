@@ -2997,8 +2997,9 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // a turn was running has no `message_queued` / `message_dequeued` coming for it: this
           // acknowledgement is the only word it gets, so the badge leaves with it. The message
           // itself stays in the transcript (the failure that follows is the daemon's own error row);
-          // a refusal also marks it not sent (#9844). An entry the daemon DID queue is acknowledged `queued`, and the flush of
-          // it is never acknowledged a second time (the first final admission is the only one).
+          // a refusal also marks it not sent (#9844). An entry the daemon DID queue is acknowledged `queued`; to a client that advertises
+          // `queued_outcome_v1` its flush is acknowledged once more (#10088), `accepted` when it ran or a
+          // retry-safe `rejected` when it was turned away before running. Any other client hears nothing.
           const notQueued = delivery?.delivery === 'dispatch_started' || delivery?.delivery === 'not_dispatched'
           // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
           // daemon's `message_queued`, so only its `message_dequeued` or the snapshot may remove it (a

@@ -1088,6 +1088,7 @@ async function handleInput(ws, client, msg, ctx) {
   const settleSeed = (consumed) => {
     if (seedSettled) return
     seedSettled = true
+    stopWatchingQueuedSeed?.()
     sm.settleContinuationSeed?.(targetSessionId, seedClaim.token, consumed)
   }
   const observeSeedAdmission = (admission) => {
@@ -1095,9 +1096,28 @@ async function handleInput(ws, client, msg, ctx) {
     if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settleSeed(false)
     else if (
       (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
-      (admission.status === 'queued' && admission.delivery === 'queued') ||
       (admission.status === 'uncertain' && admission.delivery === 'unknown')
     ) settleSeed(true)
+    else if (admission.status === 'queued' && admission.delivery === 'queued') watchQueuedSeed()
+  }
+  // #10088: `queued` is not an admission. The claim stays open until the send's final
+  // outcome: it ran (consumed) or was turned away (returned to pending), so a resend of the
+  // text a rejection gave back still carries the archived transcript. A queued send that
+  // leaves the queue WITHOUT running (cancelled, edited, cleared by a Stop, refused at flush)
+  // never reports an admission, so its own `message_dequeued` returns the seed. While the claim
+  // is open a second input is refused (as for any open claim), and a claim never settled is
+  // counted as consumed after its TTL (never attached twice).
+  let seedQueued = false
+  let stopWatchingQueuedSeed = null
+  const watchQueuedSeed = () => {
+    if (seedQueued || seedSettled || typeof entry.session.on !== 'function') return
+    seedQueued = true
+    const onDequeued = (data) => {
+      if (data?.clientMessageId !== messageId || data.reason === 'flush') return
+      settleSeed(false)
+    }
+    entry.session.on('message_dequeued', onDequeued)
+    stopWatchingQueuedSeed = () => entry.session.removeListener?.('message_dequeued', onDequeued)
   }
   let dispatchText
   try {
@@ -1122,6 +1142,11 @@ async function handleInput(ws, client, msg, ctx) {
   // Either ends the wait, so one final outcome per id. Anything else (another
   // `queued`, `uncertain`) proves nothing and is ignored.
   let awaitingQueuedOutcome = false
+  // A client built before `queued_outcome_v1` discards its recovery snapshot at `queued`, so
+  // a rejection after it would only remove the bubble with nothing to offer back. It keeps
+  // today's contract: `queued` is final and no acknowledgement follows. The server-side
+  // truth (history mark, released id, seed) is the same for every client.
+  const queuedOutcomeAcks = client.clientCapabilities?.has?.('queued_outcome_v1') === true
   let forwardedEffectsCommitted = false
   const commitForwardedEffects = () => {
     if (forwardedEffectsCommitted) return
@@ -1144,6 +1169,7 @@ async function handleInput(ws, client, msg, ctx) {
     const rejected = status === 'rejected' && delivery === 'not_dispatched'
     const uncertain = status === 'uncertain' && delivery === 'unknown'
     if (!accepted && !rejected && !uncertain) return
+    const afterQueued = awaitingQueuedOutcome
     if (awaitingQueuedOutcome) {
       if (uncertain || (accepted && status === 'queued')) return
       awaitingQueuedOutcome = false
@@ -1154,8 +1180,14 @@ async function handleInput(ws, client, msg, ctx) {
     admissionFinal = true
     inputRecord.status = status
     inputRecord.delivery = delivery
+    if (rejected && afterQueued) {
+      // Its user message was recorded and shown to every other device when it was queued.
+      // It will not run: mark it not sent so a replay agrees and the resend is not a duplicate.
+      sm.markUserInputNotSent?.(targetSessionId, messageId, 'refused')
+    }
     if (accepted) {
       inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
+      if (afterQueued && !queuedOutcomeAcks) return
       sendInputAck(ws, ctx, inputRecord)
       commitForwardedEffects()
       return
@@ -1174,7 +1206,7 @@ async function handleInput(ws, client, msg, ctx) {
       return
     }
 
-    sendInputAck(ws, ctx, inputRecord, {
+    if (!(afterQueued && !queuedOutcomeAcks)) sendInputAck(ws, ctx, inputRecord, {
       status: 'rejected',
       delivery: 'not_dispatched',
       retrySafe: admission.retrySafe === true,
@@ -1232,11 +1264,13 @@ async function handleInput(ws, client, msg, ctx) {
   // app-server); one that does not is treated as having taken the input once its
   // call settles (a rejected call included: no signal means uncertain, and
   // uncertain counts as consumed). A synchronous return settles it now.
-  if (!seedSettled) {
+  if (!seedSettled && !seedQueued) {
+    // A queued send is settled by its own outcome (above), never by this call returning.
+    const settleUnreported = () => { if (!seedQueued) settleSeed(true) }
     if (sendResult && typeof sendResult.then === 'function') {
-      sendResult.then(() => settleSeed(true), () => settleSeed(true))
+      sendResult.then(settleUnreported, settleUnreported)
     } else {
-      settleSeed(true)
+      settleUnreported()
     }
   }
 }

@@ -116,6 +116,42 @@ describe('continuation seed on the first input (#8866)', () => {
     assert.equal(pending(), false)
   })
 
+  describe('a send acknowledged queued (#10088)', () => {
+    const QUEUED = { status: 'queued', delivery: 'queued' }
+    it('stays claimed (a second input is refused) until it ran: then consumed', async () => {
+      admission = QUEUED
+      await send('first', 'u1')
+      assert.equal(pending(), true)
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, true)
+      await send('second', 'u2')
+      assert.equal(calls.length, 1, 'refused while the claim is open')
+      calls[0].opts.onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
+      assert.equal(pending(), false)
+    })
+    it('queued, then rejected at flush: the seed is pending again and the resend carries it', async () => {
+      admission = QUEUED
+      await send('first', 'u1')
+      calls[0].opts.onInputAdmission({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'not_admitted' })
+      assert.equal(pending(), true)
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
+      admission = { status: 'accepted', delivery: 'dispatch_started' }
+      await send('first', 'u1')
+      assert.ok(calls[1].text.includes(SEED_TEXT_MARK))
+      assert.equal(pending(), false)
+    })
+    it('queued, then cancelled out of the queue without running: the seed is pending again', async () => {
+      admission = QUEUED
+      await send('first', 'u1')
+      session.emit('message_dequeued', { clientMessageId: 'other', reason: 'cancelled' })
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, true, 'another id changes nothing')
+      session.emit('message_dequeued', { clientMessageId: 'u1', reason: 'flush' })
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, true, 'a flush is not an outcome')
+      session.emit('message_dequeued', { clientMessageId: 'u1', reason: 'cancelled' })
+      assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
+      assert.equal(session.listenerCount('message_dequeued'), 0)
+    })
+  })
+
   it('an UNCERTAIN admission counts as CONSUMED: the transcript is never risked twice', async () => {
     admission = { status: 'uncertain', delivery: 'unknown' }
     await send('first try', 'u1')
