@@ -79,6 +79,26 @@ describe('queued continuation claim (#10088)', () => {
     assert.equal(mgr.claimContinuationSeed('s1', 'u2'), null)
   })
 
+  it('a crash whose respawn is refused with the first input in the outgoing queue: the next input is admitted', () => {
+    session._pendingQueue.length = 0
+    session.enqueueOutgoingMessage({ prompt: 'p', attachments: [], sendOptions: { clientMessageId: 'u1' } })
+    assert.equal(session._child, null)
+    // A live-looking start is coming: held.
+    age(5000)
+    assert.equal(session.strandsQueuedInput('u1'), false)
+    session._spawnRefusal = Object.assign(new Error('refused'), { code: 'turn_refused' })
+    assert.equal(session.strandsQueuedInput('u1'), true)
+    assert.equal(mgr.claimContinuationSeed('s1', 'u2'), null)
+  })
+
+  it('a live child will drain its outgoing queue: never stranded', () => {
+    session._pendingQueue.length = 0
+    session.enqueueOutgoingMessage({ prompt: 'p', attachments: [], sendOptions: { clientMessageId: 'u1' } })
+    session._spawnRefusal = Object.assign(new Error('refused'), { code: 'turn_refused' })
+    session._child = {}
+    assert.equal(session.strandsQueuedInput('u1'), false)
+  })
+
   it('a destroyed session holds nothing, and a base session never strands', () => {
     session._destroying = true
     assert.equal(session.holdsQueuedInput('u1'), false)

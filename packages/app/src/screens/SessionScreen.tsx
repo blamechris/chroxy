@@ -2208,8 +2208,8 @@ export function SessionScreen() {
                   queuedIds={queuedIds}
                   onCancelQueued={handleCancelQueued}
                   onEditQueued={handleEditQueued}
-              onRestoreNotSent={handleRestoreNotSent}
-              restorableNotSentIds={restorableNotSentIds}
+                  onRestoreNotSent={handleRestoreNotSent}
+                  restorableNotSentIds={restorableNotSentIds}
                   isPlanPending={isPlanPending}
                   planAllowedPrompts={planAllowedPrompts}
                   onApprovePlan={handleApprovePlan}
@@ -2249,8 +2249,8 @@ export function SessionScreen() {
               queuedIds={queuedIds}
               onCancelQueued={handleCancelQueued}
               onEditQueued={handleEditQueued}
-                  onRestoreNotSent={handleRestoreNotSent}
-                  restorableNotSentIds={restorableNotSentIds}
+              onRestoreNotSent={handleRestoreNotSent}
+              restorableNotSentIds={restorableNotSentIds}
               isPlanPending={isPlanPending}
               planAllowedPrompts={planAllowedPrompts}
               onApprovePlan={handleApprovePlan}

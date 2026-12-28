@@ -920,8 +920,11 @@ export class CliSession extends BaseSession {
    * revives the child. Its continuation claim must not hold that send's successor off.
    */
   strandsQueuedInput(clientMessageId) {
-    return this._noStartComing() &&
-      this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)
+    if (!this._noStartComing()) return false
+    if (this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)) return true
+    // The outgoing queue drains on a live child's turn end. With no child and no start coming (a
+    // crash whose respawn was refused, a retired child whose restart failed) nothing drains it.
+    return !this._child && super.holdsQueuedInput(clientMessageId)
   }
 
   /**

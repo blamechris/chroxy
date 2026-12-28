@@ -210,3 +210,33 @@ describe('canRestoreNotSent (#10088)', () => {
     expect([...restorableNotSentIds(m)]).toEqual(['q'])
   })
 })
+
+describe('the delivery map stays bounded without losing the record being written (#10088)', () => {
+  const ack = (current: any, id: string, status: string, delivery: string, retrySafe: boolean) =>
+    applyInputAcknowledgement(current, { type: 'input_ack', sessionId: 's1', clientMessageId: id, status, delivery, retrySafe, dedupScope: 'process' })
+
+  it('128 sends that stay queued forever never lock out a new send: its record exists and its retry-safe rejection restores the draft', () => {
+    let m: any = {}
+    for (let i = 0; i < 128; i++) m = ack(m, `stale-${i}`, 'queued', 'queued', false)
+    expect(Object.keys(m)).toHaveLength(128)
+    m = beginInputDelivery(m, 'new', undefined, 10, 's1')
+    expect(m.new).toBeDefined()
+    expect(Object.keys(m).length).toBeLessThanOrEqual(128)
+    m = ack(m, 'new', 'rejected', 'not_dispatched', true)
+    expect(m.new).toMatchObject({ status: 'rejected', retrySafe: true })
+    expect(Object.keys(m).length).toBeLessThanOrEqual(128)
+    const restore = vi.fn(() => true)
+    expect(recoverRejectedComposer(m.new, { draft: 'the draft' }, { originalSessionActive: true, composerUnchanged: true, restore })).toBe('restored')
+    expect(restore).toHaveBeenCalledWith({ draft: 'the draft' })
+  })
+
+  it('protects only the newest 64 queued records; settled records keep their room', () => {
+    let m: any = {}
+    for (let i = 0; i < 100; i++) m = ack(m, `q-${i}`, 'queued', 'queued', false)
+    for (let i = 0; i < 40; i++) m = ack(m, `s-${i}`, 'accepted', 'dispatch_started', false)
+    expect(Object.keys(m)).toHaveLength(128)
+    expect(Object.keys(m).filter((k) => k.startsWith('s-'))).toHaveLength(40)
+    expect(m['q-99']).toBeDefined()
+    expect(m['q-0']).toBeUndefined()
+  })
+})

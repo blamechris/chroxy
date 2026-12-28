@@ -84,16 +84,26 @@ export function restorableNotSentIds(records: InputDeliveryMap | undefined): Set
   return ids
 }
 
-function bounded(records: InputDeliveryMap): InputDeliveryMap {
+/** The newest queued records that are protected from eviction (a send that may still be turned away). */
+const PROTECTED_QUEUED_RECORDS = MAX_INPUT_DELIVERY_RECORDS / 2
+
+function bounded(records: InputDeliveryMap, keep?: string): InputDeliveryMap {
   const entries = Object.entries(records)
   if (entries.length <= MAX_INPUT_DELIVERY_RECORDS) return records
   // #10088: a send still waiting in the daemon's queue keeps its record (its later rejection needs
-  // `wasQueued`), so settled records go first, oldest first; queued ones only if nothing else is left.
+  // `wasQueued`), but many records stay `queued` forever (a cancel, a lost final ack, an older
+  // daemon), so the protection is capped to the newest half of the bound. Queued records beyond
+  // those go first (oldest first), then settled ones, so settled records keep room; the record
+  // being written is never evicted. The bound holds whatever the reason a record is stale.
   const oldestFirst = (a: [string, InputDeliveryRecord], b: [string, InputDeliveryRecord]) => a[1].updatedAt - b[1].updatedAt
-  const waiting = entries.filter(([, r]) => r.delivery === 'queued').sort(oldestFirst)
-  const settled = entries.filter(([, r]) => r.delivery !== 'queued').sort(oldestFirst)
+  const candidates = entries.filter(([id]) => id !== keep)
+  const queued = candidates.filter(([, r]) => r.delivery === 'queued').sort(oldestFirst)
+  const settled = candidates.filter(([, r]) => r.delivery !== 'queued').sort(oldestFirst)
+  const unprotected = queued.slice(0, Math.max(0, queued.length - PROTECTED_QUEUED_RECORDS))
+  const protectedQueued = queued.slice(unprotected.length)
   const evict = entries.length - MAX_INPUT_DELIVERY_RECORDS
-  const evicted = new Set([...settled, ...waiting].slice(0, evict).map(([id]) => id))
+  const order = [...unprotected, ...settled, ...protectedQueued]
+  const evicted = new Set(order.slice(0, evict).map(([id]) => id))
   return Object.fromEntries(entries.filter(([id]) => !evicted.has(id)))
 }
 
@@ -117,7 +127,7 @@ export function beginInputDelivery(
       pendingContextItemIds: context?.items.filter((item) => item.lifetime === 'one_turn').map((item) => item.id) ?? [],
       updatedAt: now,
     },
-  })
+  }, clientMessageId)
 }
 
 /** Late/duplicate acknowledgements resolve only their correlated request. */
@@ -152,7 +162,7 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
       ...(wasQueued ? { wasQueued: true as const } : {}),
       updatedAt: Date.now(),
     },
-  })
+  }, ack.clientMessageId)
 }
 
 /** Cancellation/user removal consumes one-shot context without a server retry. */
