@@ -1960,11 +1960,6 @@ function handleTerminalInput(ws, client, msg, ctx) {
   // handler (it calls `writeTerminalInput` directly).
   if (msg.data.includes('\r') || msg.data.includes('\n')) {
     ctx.sessions.sessionManager?.recordUserIntent?.(sid)
-    // #10116: a line submitted in the terminal pane of a continued session is the first
-    // input written there, and it cannot carry the archived transcript. The seed is
-    // forfeited (logged, and noted in the history) rather than left owed for good:
-    // otherwise every later wake would wait on a transcript nothing will deliver.
-    ctx.sessions.sessionManager?.forfeitContinuationSeed?.(sid, 'a line was submitted in the terminal pane')
   }
   entry.session.writeTerminalInput(msg.data)
 }

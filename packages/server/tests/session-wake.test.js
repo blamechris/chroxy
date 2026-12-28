@@ -406,12 +406,21 @@ describe('wakeSession — turn-input route (#8301)', () => {
 describe('wakeSession — a continued session that still owes its archived transcript (#10116)', () => {
   const sourceOf = (owed) => ({ sessionManager: { continuationSeedOwed: (id) => id === 's1' && owed }, sessionId: 's1' })
 
-  it('a claude-tui wake goes through sendMessage while the transcript is owed, never the PTY', () => {
+  it('a claude-tui wake goes through sendMessage while the transcript is owed, never the PTY', async () => {
     const s = tuiSession()
     const turns = []
-    s.sendMessage = (prompt, _a, opts) => { turns.push({ prompt, opts }); opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' }) }
+    // Like ClaudeTuiSession.sendMessage: its admission is reported after the send starts.
+    s.sendMessage = async (prompt, _a, opts) => {
+      turns.push({ prompt, opts })
+      await new Promise((r) => setImmediate(r))
+      opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
+    }
     const sm = { continuationSeedOwed: () => true, claimContinuationSeed: () => null }
-    assert.equal(wakeSession(s, 'you have mail', { seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
+    const admitted = []
+    const outcome = wakeSession(s, 'you have mail', { seedSource: { sessionManager: sm, sessionId: 's1' }, onAdmission: ({ outcome: o }) => admitted.push(o) })
+    assert.equal(outcome, 'pending', 'its admission is still open when the wake returns')
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(admitted, ['injected'])
     assert.deepEqual(s.writes, [])
     assert.equal(turns.length, 1)
     assert.equal(turns[0].prompt, 'you have mail')

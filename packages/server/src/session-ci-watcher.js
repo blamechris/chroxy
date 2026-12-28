@@ -110,6 +110,7 @@
 import { surveySessionPrStatus, isIndeterminate } from './session-pr-status.js'
 import { wakeSession, sanitizeWakeText } from './session-wake.js'
 import { isSeedRefusal } from './continuation-seed-send.js'
+import { createSeedWakeRetry } from './seed-wake-retry.js'
 import { settlePush } from './push.js'
 import { createLogger } from './logger.js'
 import { getErrorMessage } from './utils/error-message.js'
@@ -548,8 +549,8 @@ export class SessionCiWatcher {
       for (const id of this._state.keys()) {
         if (!live.has(id)) this._state.delete(id)
       }
-      for (const id of this._deferred.keys()) {
-        if (!live.has(id)) this._deferred.delete(id)
+      for (const id of [...this._deferred.keys()]) {
+        if (!live.has(id)) this._dropDeferred(id)
       }
 
       const now = this._now()
@@ -873,11 +874,12 @@ export class SessionCiWatcher {
             this._recordWake(sessionId, line, messageId)
           }
           // #10116: a wake refused because the continued session's archived transcript
-          // could not be claimed (another input's claim is open, or the claim could not be
-          // recorded durably), now or at a queued wake's flush. The arm is already
-          // consumed, so it is parked like an `orchestrated` one and retried when the seed
-          // claim settles.
-          if (outcome === 'rejected' && isSeedRefusal(admission)) this._deferSeedWake(sessionId, event)
+          // could not be claimed (another input's claim is open, the claim could not be
+          // recorded durably, or it could not be attached at a queued wake's flush). The
+          // arm is already consumed, so it is parked and retried (`_parkSeedWake`). Any
+          // other final outcome settles a parked wake this send was retrying.
+          if (outcome === 'rejected' && isSeedRefusal(admission)) this._parkSeedWake(sessionId, event)
+          else this._settleParkedSend(sessionId, event, outcome)
           if (!firing) {
             this._log?.info?.(outcome === 'rejected'
               ? `ci-watch: #${event.prNumber} wake for session ${sessionId} rejected late, after dispatch was first attempted (wake: ${outcome})`
@@ -899,25 +901,99 @@ export class SessionCiWatcher {
   }
 
   /**
-   * #10116: park a wake refused for a continuation-seed reason (`seed-pending`), on the
-   * same deferred entries as `orchestrated`. Delivered by `_deliverDeferred` on the
-   * manager's `continuation_seed_settled` (or a driver release), with the usual checks.
+   * #10116: park a wake refused because the continued session's archived transcript could
+   * not be claimed, on the same deferred entries as `orchestrated`, with a bounded retry
+   * (seed-wake-retry.js): attempts on a backoff timer, and at once when the session's seed
+   * claim settles (`_deliverDeferred`). Only for the head this watcher last announced for
+   * that PR: an older head's refusal never replaces a newer head's parked wake. A wake
+   * already parked for this head keeps its retry (a refusal of its own attempt lands here
+   * too, and only ends that attempt).
    */
-  _deferSeedWake(sessionId, event) {
-    if (!this._subscribeReleases || this._stopped) return
-    this._deferWake(sessionId, event, event?.verdict)
+  _parkSeedWake(sessionId, event) {
+    if (this._stopped) return
+    const last = this._state.get(sessionId)?.lastFired
+    if (!last || last.number !== event.prNumber || last.headRefOid !== event.headRefOid) return
+    const existing = this._deferred.get(sessionId)?.get(event.prNumber)
+    if (existing?.retry && existing.event.headRefOid === event.headRefOid) {
+      existing.inFlight = false
+      return
+    }
+    const entry = { event, verdict: event.verdict, retry: null, inFlight: false }
+    entry.retry = createSeedWakeRetry({
+      label: `ci-watch #${event.prNumber} (${sessionId})`,
+      attempt: () => this._attemptParkedSeedWake(sessionId, entry),
+      onGiveUp: () => {
+        if (this._deferred.get(sessionId)?.get(event.prNumber) === entry) this._dropDeferred(sessionId, event.prNumber)
+        this._log?.warn?.(`ci-watch: #${event.prNumber} wake for session ${sessionId} gave up: its continued session's archived transcript could not be claimed in time`)
+      },
+    })
+    this._deferWake(sessionId, event, event.verdict, entry)
+    entry.retry.start()
+  }
+
+  /**
+   * #10116: one retry of a parked seed wake. The usual checks first (still the head last
+   * announced, the session still wakeable); `orchestrated` waits (a release delivers it).
+   * A send that was refused (`busy`, `seed-pending`, `rejected`) or is still open
+   * (`pending`) stays parked until it is delivered or the retry gives up; a session that
+   * cannot be woken at all drops it. The seed claim and a driver's release are `signal`s:
+   * hearing either retries it at once (`_deliverDeferred`).
+   * @returns {'done'|'signal'|'wait'}
+   */
+  _attemptParkedSeedWake(sessionId, entry) {
+    const { event } = entry
+    if (this._stopped || this._deferred.get(sessionId)?.get(event.prNumber) !== entry) return 'done'
+    if (entry.inFlight) return 'wait'
+    const last = this._state.get(sessionId)?.lastFired
+    if (!last || last.number !== event.prNumber || last.headRefOid !== event.headRefOid) {
+      this._dropDeferred(sessionId, event.prNumber)
+      return 'done'
+    }
+    const refusal = this._wakeRefusal(sessionId)
+    if (refusal === 'orchestrated') return 'signal'
+    if (refusal !== null) {
+      this._dropDeferred(sessionId, event.prNumber)
+      this._log?.info?.(`ci-watch: #${event.prNumber} parked wake for session ${sessionId} dropped (wake: ${refusal})`)
+      return 'done'
+    }
+    entry.inFlight = true
+    const outcome = this._sendWake(sessionId, event)
+    this._log?.info?.(`ci-watch: #${event.prNumber} parked wake for session ${sessionId} retried (wake: ${outcome})`)
+    if (this._deferred.get(sessionId)?.get(event.prNumber) !== entry) return 'done' // settled by its admission
+    if (outcome === 'pending') return 'wait' // its admission settles it
+    entry.inFlight = false
+    if (outcome === 'seed-pending') return 'signal'
+    if (outcome === 'busy' || outcome === 'rejected') return 'wait'
+    this._dropDeferred(sessionId, event.prNumber)
+    return 'done'
+  }
+
+  /**
+   * #10116: a final admission of a retried parked wake's send that is not a seed refusal.
+   * Delivered (`injected`, `queued`): no longer parked. Refused (`rejected`, e.g. the
+   * session was busy): that attempt is over, and the next tick tries again.
+   */
+  _settleParkedSend(sessionId, event, outcome) {
+    const entry = this._deferred.get(sessionId)?.get(event.prNumber)
+    if (!entry?.inFlight || entry.event !== event) return
+    if (outcome === 'injected' || outcome === 'queued') this._dropDeferred(sessionId, event.prNumber)
+    else if (outcome === 'rejected') entry.inFlight = false
   }
 
   /** #9301: park a completion whose wake was refused as `orchestrated`. */
-  _deferWake(sessionId, event, verdict) {
+  _deferWake(sessionId, event, verdict, entry = { event, verdict }) {
     let perPr = this._deferred.get(sessionId)
     if (!perPr) { perPr = new Map(); this._deferred.set(sessionId, perPr) }
-    perPr.set(event.prNumber, { event, verdict })
+    perPr.get(event.prNumber)?.retry?.cancel()
+    perPr.set(event.prNumber, entry)
   }
 
   _dropDeferred(sessionId, prNumber) {
     const perPr = this._deferred.get(sessionId)
     if (!perPr) return
+    for (const [n, entry] of perPr) {
+      if (prNumber === undefined || n === prNumber) entry.retry?.cancel()
+    }
     if (prNumber === undefined) perPr.clear(); else perPr.delete(prNumber)
     if (perPr.size === 0) this._deferred.delete(sessionId)
   }
@@ -930,14 +1006,16 @@ export class SessionCiWatcher {
    * KEEPS the entry for the next release; any other refusal drops it, exactly as
    * it would have at fire time. The entry is removed BEFORE dispatch so a
    * re-entrant release cannot deliver it twice.
-   * #10116: also called when a continued session's seed claim settles. A wake that
-   * comes back `seed-pending` is parked again by `_sendWake` for the next settle.
+   * #10116: also called when a continued session's seed claim settles. A wake parked
+   * for a seed reason is retried at once through its own retry (`_parkSeedWake`).
    */
   _deliverDeferred(sessionId) {
     const perPr = this._deferred.get(sessionId)
     if (!perPr || this._stopped) return
     const st = this._state.get(sessionId)
-    for (const [prNumber, { event }] of [...perPr]) {
+    for (const [prNumber, entry] of [...perPr]) {
+      if (entry.retry) { entry.retry.poke(); continue }
+      const { event } = entry
       const last = st?.lastFired
       if (!last || last.number !== prNumber || last.headRefOid !== event.headRefOid) {
         this._dropDeferred(sessionId, prNumber)
@@ -1022,7 +1100,7 @@ export class SessionCiWatcher {
     this._stopped = true
     this._unsubscribeReleases?.()
     this._unsubscribeReleases = null
-    this._deferred.clear()
+    for (const id of [...this._deferred.keys()]) this._dropDeferred(id)
     if (this._timer) {
       clearInterval(this._timer)
       this._timer = null
@@ -1113,7 +1191,8 @@ export function buildSessionCiWatcher({ config, sessionManager, pushManager = nu
         const released = ({ sessionId } = {}) => onReleased(sessionId)
         const destroyed = ({ sessionId } = {}) => onDestroyed(sessionId)
         sessionManager.on('turn_driven_released', released)
-        // #10116: a wake parked as `seed-pending` is retried once the seed claim settles.
+        // #10116: a wake parked as `seed-pending` is retried at once when the seed claim
+        // settles (it also retries on its own timer, see `_parkSeedWake`).
         sessionManager.on('continuation_seed_settled', released)
         sessionManager.on('session_destroyed', destroyed)
         return () => {

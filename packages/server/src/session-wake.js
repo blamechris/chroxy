@@ -66,7 +66,8 @@ const log = createLogger('session-wake')
  *   archived transcript is still owed (#10116); the plain PTY route never returns them.
  *   `seed-pending` (#10116): nothing was sent because the continued session's archived
  *   transcript could not be claimed now (another input's claim is open, or the claim could
- *   not be recorded durably). The caller keeps the wake and retries it on the manager's
+ *   not be recorded durably). The caller keeps the wake and retries it with the bounded
+ *   retry (seed-wake-retry.js): on a backoff timer, and at once on the manager's
  *   `continuation_seed_settled` event.
  */
 

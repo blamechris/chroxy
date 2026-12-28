@@ -74,7 +74,9 @@ export function thrownBeforeDispatch(err) {
 /** Is this admission a refusal because the continuation seed could not be claimed? */
 export function isSeedRefusal(admission) {
   return admission?.status === 'rejected' && typeof admission.reason === 'string' &&
-    (admission.reason === 'continuation_seed_pending' || admission.reason === 'continuation_seed_unpersisted')
+    (admission.reason === 'continuation_seed_pending' || admission.reason === 'continuation_seed_unpersisted' ||
+      // BaseSession `_dispatchPrompt`: the attach at a queued item's flush threw.
+      admission.reason === 'continuation_seed_unavailable')
 }
 
 /**

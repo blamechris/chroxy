@@ -127,6 +127,7 @@ describe('jsonl-subprocess: a throw in the wiring after spawn (#10116)', () => {
     assert.match(error?.message ?? '', /stream guard wiring failed/)
     assert.equal(session._isBusy, false, 'not stuck busy')
     assert.equal(session._process, null)
+    assert.equal(session._skillsPrepended, false, 'the next send still injects the skills (#3225)')
     assert.ok(errors.some((e) => /could not be started/.test(e.message)), 'surfaced as a session error')
     // The session takes the next turn normally.
     const next = await order(session)
@@ -143,6 +144,7 @@ describe('jsonl-subprocess: a throw in the wiring after spawn (#10116)', () => {
     assert.deepEqual(seen, ['accepted', 'rejected'])
     assert.match(error?.message ?? '', /error listener wiring failed/)
     assert.equal(session._isBusy, false)
+    assert.equal(session._skillsPrepended, false, 'the next send still injects the skills (#3225)')
     // A later turn starts at once and is still running when the abandoned child closes.
     await session.sendMessage('slow', undefined, {})
     const live = session._process

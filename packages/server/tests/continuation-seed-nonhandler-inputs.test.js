@@ -302,22 +302,34 @@ describe('continuation seed: a wake refused because the seed cannot be claimed i
   })
 })
 
-/** A claude-tui stand-in: the PTY route types into it; its sendMessage records a turn. */
+/**
+ * A claude-tui stand-in. The PTY route types into it. Its sendMessage is like
+ * ClaudeTuiSession's: busy from the moment the send starts, the admission reported after an
+ * await (so a wake comes back `pending`), and a send while busy refused retry-safe.
+ */
 function fakeTui() {
   class FakeTui extends EventEmitter {
     static isClaudeTui = true
     constructor() {
       super()
       this.isRunning = false
+      this._isBusy = false
       this.typed = []
       this.turns = []
     }
 
     writeTerminalInput(text) { this.typed.push(text); return true }
-    sendMessage(prompt, _attachments, opts = {}) {
+    async sendMessage(prompt, _attachments, opts = {}) {
+      if (this._isBusy) {
+        opts.onInputAdmission?.({ status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'busy' })
+        return { ok: false, reason: 'busy' }
+      }
+      this._isBusy = true
+      await new Promise((r) => setImmediate(r))
+      this._isBusy = false
       this.turns.push(String(prompt))
       opts.onInputAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
-      return Promise.resolve()
+      return undefined
     }
 
     destroy() {}
@@ -325,77 +337,126 @@ function fakeTui() {
   return new FakeTui()
 }
 
+/** A continued claude-tui session owing the archived transcript, with the CI watcher on it. */
 function bootTui() {
   const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: dir, stateFilePath: join(dir, `state-${Math.random().toString(36).slice(2)}.json`) })
   managers.push(mgr)
   const session = fakeTui()
   mgr._sessions.set('tui-1', { session, name: 'TUI', cwd: dir })
   mgr._continuationSeeds.set('tui-1', { seed: seedOf(MARK), claimed: false, claimedAt: 0, token: null })
-  const ctx = nsCtx({
-    sessionManager: mgr,
-    send: mock.fn(),
-    broadcast: mock.fn(),
-    broadcastToSession: mock.fn(),
-    updatePrimary: mock.fn(),
-    getPrimary: mock.fn(),
-    claimPrimary: mock.fn(() => ({})),
-    checkpointManager: { createCheckpoint: mock.fn(() => Promise.resolve()) },
-    permissionSessionMap: new Map(),
-    questionSessionMap: new Map(),
-    pendingPermissions: new Map(),
-    clients: new Map(),
-  })
-  const client = { id: 'c1', activeSessionId: 'tui-1', clientCapabilities: new Set(['input_context_v1']) }
+  const watcher = ciWatcher(mgr, 'tui-1')
+  watchers.push(watcher)
   return {
-    mgr, sid: 'tui-1', session,
-    typeInPane: (data) => handleSessionMessage(WS, client, { type: 'terminal_input', sessionId: 'tui-1', data }, ctx),
+    mgr, sid: 'tui-1', session, watcher,
+    parked: () => watcher._deferred.get('tui-1')?.get(7),
+    /** The claim cannot be recorded durably (`continuation_seed_unpersisted`) until the returned recover(). */
+    diskFails: () => {
+      const real = mgr._flushPersistConfirmedDurable
+      mgr._flushPersistConfirmedDurable = () => false
+      return () => { mgr._flushPersistConfirmedDurable = real }
+    },
   }
 }
+const watchers = []
+afterEach(() => {
+  for (const w of watchers.splice(0)) w.stop()
+  mock.timers.reset()
+})
+const fakeClock = () => mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+/** Advance the fake clock a second at a time, letting each attempt's async send finish. */
+const advance = async (ms) => { for (let t = 0; t < ms; t += 1000) { mock.timers.tick(1000); await ticks() } }
+const carriesCiLine = (turn) => turn.includes(MARK) && turn.endsWith(`User request:\n${CI_LINE}`)
 
 describe('continuation seed: claude-tui wakes (#10116)', () => {
   it('a wake while the transcript is owed goes through sendMessage with the transcript, not the PTY', async () => {
     const t = bootTui()
-    const watcher = ciWatcher(t.mgr, t.sid)
-    try {
-      watcher._fire(t.sid, ciSnapshot(), 'success')
-      await ticks()
-      assert.deepEqual(t.session.typed, [], 'nothing typed into the PTY')
-      assert.equal(t.session.turns.length, 1)
-      assert.ok(t.session.turns[0].includes(MARK) && t.session.turns[0].endsWith(`User request:\n${CI_LINE}`))
-      assert.equal(t.mgr._continuationSeeds.has(t.sid), false, 'consumed')
-    } finally {
-      watcher.stop()
-    }
+    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    assert.deepEqual(t.session.typed, [], 'nothing typed into the PTY')
+    assert.equal(t.session.turns.length, 1)
+    assert.ok(carriesCiLine(t.session.turns[0]))
+    assert.equal(t.mgr._continuationSeeds.has(t.sid), false, 'consumed')
   })
+})
 
-  it('pane-only use forfeits the seed; a later CI wake is delivered to the PTY', async () => {
+describe('continuation seed: the bounded retry of a parked CI wake (#10116)', () => {
+  it('a wake whose claim could not be recorded is delivered by the retry once the disk recovers, with no other input; a busy session only delays it', async () => {
+    fakeClock()
     const t = bootTui()
-    await t.typeInPane('hello from the pane\r')
-    assert.deepEqual(t.session.typed, ['hello from the pane\r'], 'premise: the line reached the PTY')
-    assert.equal(t.mgr._continuationSeeds.has(t.sid), false, 'the seed was forfeited')
-    const note = t.mgr.getHistory(t.sid).find((e) => e.type === 'message' && e.messageType === 'system' && /archived conversation was not sent/.test(e.content))
-    assert.ok(note, 'the history says the transcript was not sent')
-    const watcher = ciWatcher(t.mgr, t.sid)
-    try {
-      watcher._fire(t.sid, ciSnapshot(), 'success')
-      await ticks()
-      assert.deepEqual(t.session.typed.slice(1), [`${CI_LINE}\r`], 'the CI wake was typed into the PTY')
-      assert.equal(t.session.turns.length, 0)
-    } finally {
-      watcher.stop()
-    }
+    const recover = t.diskFails()
+    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    assert.ok(t.parked()?.retry, 'parked with the retry')
+    await advance(15_000)
+    assert.equal(t.session.turns.length, 0, 'the first retry is refused too')
+    recover()
+    t.session._isBusy = true
+    await advance(30_000)
+    assert.equal(t.session.turns.length, 0, 'the session was busy')
+    assert.ok(t.parked(), 'still parked')
+    t.session._isBusy = false
+    await advance(60_000)
+    assert.equal(t.session.turns.length, 1, 'delivered')
+    assert.ok(carriesCiLine(t.session.turns[0]), 'with the transcript')
+    assert.equal(t.parked(), undefined, 'no longer parked')
+    await advance(35 * 60_000)
+    assert.equal(t.session.turns.length, 1, 'delivered once')
+    assert.deepEqual(t.session.typed, [])
   })
 
-  it('a line submitted while another input\'s claim is open leaves the seed to that claim', async () => {
+  it('a claim that is never settled expires; the retry then delivers the plain line', async () => {
+    fakeClock()
     const t = bootTui()
     Object.assign(t.mgr._continuationSeeds.get(t.sid), { claimed: true, claimedAt: Date.now(), token: 'other' })
-    await t.typeInPane('hello\r')
-    assert.equal(t.mgr._continuationSeeds.get(t.sid)?.claimed, true, 'not forfeited under an open claim')
+    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    assert.ok(t.parked())
+    await advance(7 * 60_000)
+    assert.deepEqual(t.session.typed, [`${CI_LINE}\r`], 'typed once the stale claim counted as consumed')
+    assert.equal(t.parked(), undefined)
   })
 
-  it('keystrokes without a submitted line do not forfeit the seed', async () => {
+  it('an older head\'s refusal does not replace the wake parked for a newer head', async () => {
     const t = bootTui()
-    await t.typeInPane('partial')
-    assert.equal(t.mgr._continuationSeeds.has(t.sid), true)
+    Object.assign(t.mgr._continuationSeeds.get(t.sid), { claimed: true, claimedAt: Date.now(), token: 'other' })
+    t.watcher._fire(t.sid, ciSnapshot(7, 'h1'), 'success')
+    await ticks()
+    const older = t.parked().event
+    t.watcher._stateFor(t.sid).lastFired = { number: 7, headRefOid: 'h2' }
+    t.watcher._fire(t.sid, ciSnapshot(7, 'h2'), 'success')
+    await ticks()
+    assert.equal(t.parked().event.headRefOid, 'h2')
+    // A late refusal of the h1 wake (one that queued, refused at its flush) arrives now.
+    t.watcher._parkSeedWake(t.sid, older)
+    assert.equal(t.parked().event.headRefOid, 'h2', 'the newer head stays parked')
+    t.mgr.settleContinuationSeed(t.sid, 'other', false)
+    await ticks()
+    assert.equal(t.session.turns.length, 1, 'one wake delivered')
+    assert.ok(t.session.turns[0].includes(MARK))
+  })
+
+  it('gives up after 30 minutes and drops the wake', async () => {
+    fakeClock()
+    const t = bootTui()
+    t.diskFails()
+    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    const { retry } = t.parked()
+    await advance(31 * 60_000)
+    assert.equal(t.parked(), undefined)
+    assert.equal(retry.finished, true)
+    assert.equal(t.session.turns.length, 0)
+  })
+
+  it('stopping the watcher cancels the retry', async () => {
+    fakeClock()
+    const t = bootTui()
+    t.diskFails()
+    t.watcher._fire(t.sid, ciSnapshot(), 'success')
+    await ticks()
+    const { retry } = t.parked()
+    t.watcher.stop()
+    assert.equal(retry.finished, true)
+    assert.equal(t.watcher._deferred.size, 0)
   })
 })

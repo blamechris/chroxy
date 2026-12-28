@@ -609,6 +609,10 @@ export class JsonlSubprocessSession extends BaseSession {
         })
       }
       abandoned = true
+      // The abandoned child is killed, and its runtime `error` handler (which reverts the
+      // flag on the launch-failure path) may never have been attached: revert it here so
+      // the next send still injects the skills (#3225).
+      if (willPrependSkills) this._skillsPrepended = false
       this._abandonLaunchedChild(proc, err, rl)
       throw err
     } finally {
