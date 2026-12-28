@@ -486,7 +486,7 @@ export function createAcpSessionClass(rawEntry) {
     }
 
     async sendMessage(prompt, attachments, sendOptions = {}) {
-      if (this._isBusy || (this._starting && !this._destroying)) {
+      if (this._isBusy || this._mustWaitForDequeue() || (this._starting && !this._destroying)) {
         const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
         reportInputAdmission(sendOptions, queued
           ? { status: 'queued', delivery: 'queued' }

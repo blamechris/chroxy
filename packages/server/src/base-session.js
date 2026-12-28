@@ -860,6 +860,9 @@ export class BaseSession extends EventEmitter {
     // deferred send (process.nextTick) has not begun yet. A counter, not a
     // boolean, so two shifts landing before the tick cannot clear each other.
     this._dequeuesInFlight = 0
+    // #10098: true only while the deferred dispatch of a dequeued item runs its (synchronous)
+    // admission in `sendMessage`, so that send is not mistaken for new input queued behind it.
+    this._dispatchingDequeued = false
     this._activeAgents = new Map()
     // #7397: toolUseId -> the provider's `task_id` for the same task, recorded
     // from `task_started` (which carries both). `_activeAgents` is keyed by
@@ -1229,6 +1232,16 @@ export class BaseSession extends EventEmitter {
    */
   get hasDequeueInFlight() {
     return this._dequeuesInFlight > 0
+  }
+
+  /**
+   * #10098: new input must wait behind a dequeued item whose deferred send has not begun.
+   * Live at the moment of the send, never cached. False for that item's own dispatch
+   * (`_dispatchingDequeued`), which is the send everything else is waiting for.
+   * @returns {boolean}
+   */
+  _mustWaitForDequeue() {
+    return this._dequeuesInFlight > 0 && !this._dispatchingDequeued
   }
 
   /**
@@ -1647,7 +1660,13 @@ export class BaseSession extends EventEmitter {
       }
       this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'flush' })
       ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
-      this.sendMessage(item.prompt, item.attachments, item.sendOptions)
+      // #10098: this send is the in-flight item itself; input that arrived meanwhile waits behind it.
+      this._dispatchingDequeued = true
+      try {
+        this.sendMessage(item.prompt, item.attachments, item.sendOptions)
+      } finally {
+        this._dispatchingDequeued = false
+      }
     })
     return item
   }

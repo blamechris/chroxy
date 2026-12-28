@@ -1299,7 +1299,7 @@ export class SdkSession extends BaseSession {
     // #8321: a previous turn's query may still be draining after its result
     // cleared busy. A follow-up then waits in the same outgoing queue and is
     // flushed by that turn's `finally`, so one query() runs at a time.
-    if (this._isBusy || this._drainingTurn) {
+    if (this._isBusy || this._drainingTurn || this._mustWaitForDequeue()) {
       // #5936 (epic #5935): a send-while-busy follow-up goes into the shared
       // outgoing queue (BaseSession) — flushed FIFO on the next `result`. The
       // overflow cap + the `message_queued` mirror event live in

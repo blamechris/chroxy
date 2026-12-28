@@ -1112,6 +1112,25 @@ export class CliSession extends BaseSession {
       return
     }
 
+    // #10098: a dequeued outgoing item has left the queue but its deferred send has not begun.
+    // Ready and idle is true for this tick, yet that item is older than this input: park the
+    // input in the startup queue, which the item's turn drains in arrival order after it (and
+    // which any failed dispatch of the item falls through to). Checked live, here, and not
+    // for the item's own dispatch.
+    if (this._processReady && this._mustWaitForDequeue()) {
+      if (this._pendingQueue.length >= 3) {
+        this.emit('error', { message: 'Pending message queue full (max 3) — message discarded' })
+        reportInputAdmission(options, {
+          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+          reason: 'queue_full', message: 'The provider startup queue is full; retry after the session becomes ready.',
+        })
+        return
+      }
+      this._pendingQueue.push({ prompt, attachments, options })
+      reportInputAdmission(options, { status: 'queued', delivery: 'queued' })
+      return
+    }
+
     if (!this._processReady) {
       // #8038: revive FIRST, before deciding whether THIS input can be
       // admitted. `_restartAfterStop` now also fires on a latched spawn
@@ -1136,6 +1155,14 @@ export class CliSession extends BaseSession {
         return
       }
 
+      // #10098: the in-flight item's own dispatch can land here when the child went away between
+      // the shift and the tick. It is older than anything parked in the startup queue and was
+      // already admitted, so it goes first and is not subject to the cap.
+      if (this._dispatchingDequeued) {
+        this._pendingQueue.unshift({ prompt, attachments, options })
+        reportInputAdmission(options, { status: 'queued', delivery: 'queued' })
+        return
+      }
       if (this._pendingQueue.length >= 3) {
         this.emit('error', { message: 'Pending message queue full (max 3) — message discarded' })
         reportInputAdmission(options, {

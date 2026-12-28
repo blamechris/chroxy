@@ -1402,7 +1402,7 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   async sendMessage(prompt, attachments, sendOptions = {}) {
-    if (this._isBusy) {
+    if (this._isBusy || this._mustWaitForDequeue()) {
       const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       reportInputAdmission(sendOptions, queued
         ? { status: 'queued', delivery: 'queued' }
