@@ -24,8 +24,17 @@ after(() => rmSync(cwd, { recursive: true, force: true }))
 const tick = () => new Promise((r) => setImmediate(r))
 
 describe('DockerSession revival keeps FIFO order (#10094)', () => {
-  it('B, D queued behind a stopped turn run before C, which revived the session; B is not re-queued', async () => {
+  it('B, D queued behind a stopped turn run before C, which revived the session; B is not re-queued', async (t) => {
     const s = new DockerSession({ cwd })
+    // Registered up front so it also runs when an assertion throws: the armed 5 min
+    // stream-stall and 2 h hard-cap timers would otherwise keep the process alive and
+    // turn a regression into a runner-timeout hang (#10097).
+    t.after(() => {
+      for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout', '_interruptTimer']) {
+        if (s[k]) { clearTimeout(s[k]); s[k] = null }
+      }
+      s._destroying = true
+    })
     s._containerId = 'abcdef0123456789'
     s.on('error', () => {})
     const execs = []
@@ -62,9 +71,5 @@ describe('DockerSession revival keeps FIFO order (#10094)', () => {
     const forB = events.filter((e) => e[2] === 'b')
     assert.equal(forB.filter((e) => e[0] === 'queued').length, 1, 'B is queued once and never re-queued')
     assert.deepEqual(forB.filter((e) => e[0] === 'dequeued'), [['dequeued', 'flush', 'b']], 'B is flushed exactly once')
-    for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout', '_interruptTimer']) {
-      if (s[k]) { clearTimeout(s[k]); s[k] = null }
-    }
-    s._destroying = true
   })
 })
