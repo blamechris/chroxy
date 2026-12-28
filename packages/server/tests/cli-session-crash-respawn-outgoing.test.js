@@ -174,11 +174,13 @@ if (typeof mock.module !== 'function') {
       assert.deepEqual(session._pendingQueue.map((i) => i.prompt), ['C'])
     })
 
-    it('(c3) a Stop during the respawn delay clears the queue: nothing is sent, nothing lingers', async (t) => {
+    it('(c3) a Stop during the respawn delay clears the queue: no flag is armed and nothing is sent', async (t) => {
       const { session, sent } = await crashedWithQueue(t)
       session.interrupt()
       assert.equal(session._outgoingQueue.length, 0, 'interrupt() cleared the outgoing queue')
       t.mock.timers.tick(1000)
+      // The timer arms the flag only for a non-empty queue: checked before the spawn event can clear it.
+      assert.equal(session._drainOutgoingFirst, false, 'no drain-first flag armed for an empty queue')
       await until(() => session._processReady, 'the respawned child to be ready')
       await new Promise((resolve) => setImmediate(resolve))
       assert.deepEqual(sent, [])

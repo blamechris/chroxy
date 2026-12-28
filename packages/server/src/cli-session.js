@@ -1151,8 +1151,10 @@ export class CliSession extends BaseSession {
       reportInputAdmission(options, { status: 'queued', delivery: 'queued' })
       // #9267: the restart above can finish its warmup synchronously (an existing
       // container, a folder needing no trust scan), i.e. BEFORE this push, leaving
-      // nothing to drain the prompt just parked. Ready and idle now means drain now.
-      if (this._processReady && !this._isBusy) this._drainPendingQueue()
+      // nothing to drain the prompt just parked. Ready and idle now means drain now,
+      // unless that warmup already shifted an older outgoing send whose deferred dispatch
+      // (#10094, `hasDequeueInFlight`) has not begun: this prompt must not overtake it.
+      if (this._processReady && !this._isBusy && !this.hasDequeueInFlight) this._drainPendingQueue()
       return
     }
 
