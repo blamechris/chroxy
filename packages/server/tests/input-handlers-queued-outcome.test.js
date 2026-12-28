@@ -135,6 +135,41 @@ describe('queued input final outcome (#10088)', () => {
     assert.deepEqual(acks('c1').map((a) => a.status), ['queued'])
   })
 
+  // #10095: both clients end the wait at a post-queue `uncertain`, so a `rejected` after it marks
+  // nothing and releases nothing, and the id stays reserved. (The reverse order is the existing
+  // rejected-then-nothing case: a rejection is final and releases the id.)
+  it('a rejection after a post-queue uncertain marks no history and releases no id, with or without the capability', async () => {
+    const UNCERTAIN = { status: 'uncertain', delivery: 'unknown', reason: 'provider_admission_uncertain' }
+    for (const caps of [['input_context_v1', 'queued_outcome_v1'], ['input_context_v1']]) {
+      client.clientCapabilities = new Set(caps)
+      const id = `u-${caps.length}`
+      await send('B text', id)
+      optsById.get(id).onInputAdmission(UNCERTAIN)
+      optsById.get(id).onInputAdmission(NOT_ADMITTED_ADMISSION)
+      const entry = mgr._history.getHistory('s1').find((e) => e.messageType === 'user_input' && e.messageId === id)
+      assert.ok(entry)
+      assert.equal(entry.notSentReason, undefined, `${caps.length} caps: not marked`)
+      await send('B text', id)
+      // a re-sent id is answered from its retained record (`uncertain` or `duplicate`), never admitted afresh
+      assert.ok(['duplicate', 'uncertain'].includes(acks(id).at(-1).status), `${caps.length} caps: id still reserved, got ${acks(id).at(-1).status}`)
+    }
+  })
+
+  it('a rejection first, then an uncertain: the rejection stands for both clients (history marked, id released)', async () => {
+    const UNCERTAIN = { status: 'uncertain', delivery: 'unknown', reason: 'provider_admission_uncertain' }
+    for (const caps of [['input_context_v1', 'queued_outcome_v1'], ['input_context_v1']]) {
+      client.clientCapabilities = new Set(caps)
+      const id = `r-${caps.length}`
+      await send('B text', id)
+      optsById.get(id).onInputAdmission(NOT_ADMITTED_ADMISSION)
+      optsById.get(id).onInputAdmission(UNCERTAIN)
+      const entry = mgr._history.getHistory('s1').find((e) => e.messageType === 'user_input' && e.messageId === id)
+      assert.equal(entry.notSentReason, 'refused')
+      await send('B text', id)
+      assert.notEqual(acks(id).at(-1).status, 'duplicate')
+    }
+  })
+
   it('marking a queued send not sent is persisted', async () => {
     const persisted = mock.method(mgr, '_schedulePersist')
     await send('B', 'b1')

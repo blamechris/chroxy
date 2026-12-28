@@ -31,12 +31,18 @@ export interface InputDeliveryRecord {
    */
   admitted?: true
   /**
-   * #10088: the daemon acknowledged this id as queued at some point (`queued`, or a `duplicate`
-   * of a queued send), kept for the rest of the record's life. A retry-safe rejection that
+   * #10088: the daemon acknowledged this id as queued at some point (`queued`, a `duplicate`
+   * of a queued send, or a final ack carrying `afterQueued`), kept for the rest of the record's life. A retry-safe rejection that
    * follows is a send turned away AFTER it left the composer for good, so the bubble stays,
    * marked not sent, instead of vanishing with nothing to offer.
    */
   wasQueued?: true
+  /**
+   * #10095: this record's CURRENT acknowledgement is a rejection the daemon marked `afterQueued`:
+   * the send left the queue and was then turned away, so it never ran whether or not the refusal is
+   * retry-safe. Unlike `wasQueued` it is not sticky, so a later refusal of a re-used id clears it.
+   */
+  rejectedAfterQueued?: true
   updatedAt: number
 }
 
@@ -60,9 +66,12 @@ export function isRetrySafeNotDispatched(record: InputDeliveryRecord | undefined
  */
 export function isRefusedNotSent(record: InputDeliveryRecord | undefined): boolean {
   if (record?.status !== 'rejected' || record.delivery !== 'not_dispatched' || record.reason === 'payload_mismatch') return false
-  // #10088: a send the daemon queued and then turned away retry-safe never ran. (A refusal that
-  // is not retry-safe stays what #9844 made it: after an admission it is a re-used id.)
+  // #10088: a send the daemon queued and then turned away retry-safe never ran.
   if (record.wasQueued === true && record.retrySafe === true) return true
+  // #10095: so did one the daemon says was rejected after leaving the queue, retry-safe or not, which
+  // matches the history mark `input-handlers.js` writes. (A plain non-retry-safe refusal after an
+  // admission stays what #9844 made it: a re-used id.)
+  if (record.rejectedAfterQueued === true) return true
   return record.retrySafe !== true && record.admitted !== true
 }
 
@@ -146,6 +155,7 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
       ...(ack.message === undefined ? {} : { message: ack.message }),
       ...(admitted ? { admitted: true as const } : {}),
       ...(wasQueued ? { wasQueued: true as const } : {}),
+      ...(ack.status === 'rejected' && ack.afterQueued === true ? { rejectedAfterQueued: true as const } : {}),
       updatedAt: Date.now(),
     },
   })

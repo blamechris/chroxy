@@ -1153,9 +1153,10 @@ async function handleInput(ws, client, msg, ctx) {
     if (awaitingQueuedOutcome) {
       if (accepted && status === 'queued') return
       // A post-queue `uncertain` is the final outcome for a client that follows it; one
-      // that does not has `queued` as its last word.
-      if (uncertain && !queuedOutcomeAcks) return
+      // that does not has `queued` as its last word. Either way the wait ends here, so a
+      // `rejected` that follows it is ignored for both (#10095).
       awaitingQueuedOutcome = false
+      if (uncertain && !queuedOutcomeAcks) return
     } else if (status === 'queued') {
       awaitingQueuedOutcome = true
     }
