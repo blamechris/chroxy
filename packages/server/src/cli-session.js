@@ -977,6 +977,7 @@ export class CliSession extends BaseSession {
       // "session ended (flapping)" final state instead of a transient toast)
       // PLUS `respawn_exhausted` so SessionManager drops the dead session.
       this.emit('error', { code: 'cli_respawn_exhausted', message: `Claude process is flapping — exceeded ${maxPerWindow} respawns in ${Math.round(windowMs / 60000)} minutes` })
+      this._drainOutgoingFirst = false // #10094: no respawn is coming
       this.emit('respawn_exhausted', { reason: 'cli_respawn_rate_capped' })
       return
     }
@@ -987,6 +988,7 @@ export class CliSession extends BaseSession {
       // #5698: see the rate-cap branch above — coded terminal error + the
       // session-dropping `respawn_exhausted` signal.
       this.emit('error', { code: 'cli_respawn_exhausted', message: 'Claude process failed to stay alive after 5 attempts' })
+      this._drainOutgoingFirst = false // #10094: no respawn is coming
       this.emit('respawn_exhausted', { reason: 'cli_respawn_exhausted', attempts: this._respawnCount - 1 })
       return
     }
@@ -1000,7 +1002,19 @@ export class CliSession extends BaseSession {
       this._respawnTimer = null
       this._respawnScheduled = false
       if (!this._destroying) {
-        this.start()
+        // #10094: a crash leaves sends accepted behind the dead turn in the OUTGOING
+        // queue (`_processReady` was already false when the interrupted result was
+        // emitted, so `_clearMessageState` did not flush it). They are older than
+        // anything parked in `_pendingQueue` since, so the respawn's warmup drains them
+        // first, through the same flag the retirement path (#9267) uses.
+        if (this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
+        try {
+          this.start()
+        } catch (err) {
+          this._drainOutgoingFirst = false
+          throw err
+        }
+        if (this._spawnRefusal) this._drainOutgoingFirst = false // the gate refused: no child is coming
       }
     }, delay)
   }
