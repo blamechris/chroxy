@@ -3004,7 +3004,10 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           const notQueued = delivery?.delivery === 'dispatch_started' || delivery?.delivery === 'not_dispatched'
           // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
           // daemon's `message_queued`, so only its `message_dequeued` or the snapshot may remove it (a
-          // re-used id must not take the badge off a message the daemon really holds).
+          // re-used id must not take the badge off a message the daemon really holds). The
+          // retry-safe branch below removes every entry for the id, but only after its own
+          // `stillQueued` check returned early for a confirmed one, so only `pending` entries
+          // can reach that removal: the two branches drop the same set.
           const held = notQueued ? session.queuedMessages?.find(
             item => item.clientMessageId === msg.clientMessageId && item.status === 'pending') : undefined
           if (!held) return { inputDeliveries, ...refusedPatch } as Partial<S>

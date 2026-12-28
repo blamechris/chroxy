@@ -2381,6 +2381,15 @@ jobs:
           node packages/dashboard/scripts/tool-layout.test.mjs | tee /tmp/chroxy-tool-layout.tap
           node scripts/lib/assert-test-count.mjs --min 15 cat /tmp/chroxy-tool-layout.tap > /dev/null
 
+      - name: Verify queued controls hit areas
+        # #10095 — the real ChatView's queued Edit / Cancel and the not-sent Edit pressed at their
+        # boundary points in a real browser: the 44px hit areas never overlap, so a press on Edit
+        # cannot Cancel the message. 4 cases.
+        run: |
+          set -o pipefail
+          node packages/dashboard/scripts/queued-controls-layout.test.mjs | tee /tmp/chroxy-queued-controls-layout.tap
+          node scripts/lib/assert-test-count.mjs --min 4 cat /tmp/chroxy-queued-controls-layout.tap > /dev/null
+
       - name: Verify header controls layout
         # #8618 — the codex header's thinking select and sandbox badge measured
         # in a real browser against every option they can show (5 cases × 3

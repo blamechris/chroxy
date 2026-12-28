@@ -4053,9 +4053,13 @@ button.sidebar-token-view-session-row:hover {
   line-height: 1;
   cursor: pointer;
   position: relative;
+  min-width: 30px;
 }
 
-/* #10095: keep the small visual, give the pointer a 44x44 minimum hit area. */
+/* #10095: keep the small visual, give the pointer a 44x44 minimum hit area. The two targets
+   must not overlap, or a press on Edit's edge would Cancel the message. Edit is at least 30px
+   wide, so its hit area reaches at most 7px past it; Cancel's 44px reaches 13px past its 18px.
+   The 6px row gap plus Cancel's 14px margin leaves exactly 20px = 7 + 13 between their boxes. */
 .msg-queued-edit::after,
 .msg-queued-cancel::after {
   content: '';
@@ -4067,6 +4071,10 @@ button.sidebar-token-view-session-row:hover {
   width: 100%;
   height: 100%;
   transform: translate(-50%, -50%);
+}
+
+.msg-queued-edit + .msg-queued-cancel {
+  margin-left: 14px;
 }
 
 .msg-queued-edit:hover {
