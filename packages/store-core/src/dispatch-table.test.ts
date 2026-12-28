@@ -2757,6 +2757,25 @@ describe('shared dispatch table', () => {
         expect(bubbles(env)).toHaveLength(0)
       })
 
+      it('message_queued with no queued ack, then a retry-safe rejection: the confirmed entry and bubble stay (#10101)', () => {
+        const env = env0()
+        dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'b', text: 'the unsent text', queueLength: 1 })
+        expect(env.sessions.s1.queuedMessages).toMatchObject([{ clientMessageId: 'b', status: 'confirmed' }])
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(env.sessions.s1.queuedMessages).toMatchObject([{ clientMessageId: 'b', status: 'confirmed' }])
+        expect(bubbles(env)).toHaveLength(1)
+        expect(bubbles(env)[0]!.notSent).toBeUndefined()
+        // ignored for state, so a later replay cannot mark it
+        expect(canRestoreNotSent(rec(env))).toBe(false)
+      })
+
+      it('a pending entry (the client guess) with a retry-safe rejection and no queued history is still removed (#10101)', () => {
+        const env = env0([{ clientMessageId: 'b', text: 'the unsent text', queuedAt: 1, status: 'pending' }])
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(bubbles(env)).toHaveLength(0)
+      })
+
       it('a queued /model refused at flush: frames in the server order (queued entry, queued ack, dequeue cancelled/refused, rejection) leave a marked, restorable bubble', () => {
         const env = env0()
         dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'b', text: 'the unsent text', queueLength: 1 })
