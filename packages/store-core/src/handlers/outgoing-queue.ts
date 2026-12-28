@@ -725,14 +725,19 @@ export function markAwaitingTurnStart(current: QueuedSessionMessage[], id: strin
 }
 
 /**
- * #10121 — the process went away (`session_stopped`): every follow-up of this client's own that
- * is still held waits for the CLI to be restarted, so mark it `awaitingTurnStart` as the queue echo
- * does for a send that revived a stopped session. This is how a send made while Stop was still
- * settling (queued as an ordinary follow-up, since the session still read busy) gets its working
- * indicator at its flush. Own means this client began a delivery for the id and the daemon has not
- * refused or cancelled it; another client's item has no such record. A follow-up queued behind a
- * turn that then ends normally never sees `session_stopped` and stays unmarked. Returns `current`
- * when nothing changes.
+ * #10121 — a stop is settling: every follow-up of this client's own that is still held waits for
+ * the next turn to start, so mark it `awaitingTurnStart` as the queue echo does for a send that
+ * revived a stopped session. This is how a send made while Stop was still settling (queued as an
+ * ordinary follow-up, since the session still read busy) gets its working indicator at its flush.
+ * Own means this client began a delivery for the id and the daemon has not refused, expired or
+ * cancelled it (#10124: `accepted`, `queued`, `duplicate` and `uncertain` all count; a real daemon
+ * acks a held send `queued`); another client's item has no such record. A follow-up queued behind a
+ * turn that then ends normally is never marked. Called on `session_stopped` (an acknowledgement of
+ * the Stop; on claude-sdk, claude-tui, Codex and ACP the process stays alive) and on a stop-settled
+ * `result` (see {@link markOwnQueuedOnInterruptedResult}). It is idempotent, so a Stop that
+ * produces both marks once. Follow-ups flush one at a time, so a second marked item re-arms the
+ * indicator briefly after the first item's normal turn, until its own `stream_start`; that is
+ * harmless, since the item is genuinely about to run. Returns `current` when nothing changes.
  */
 export function markOwnQueuedAwaitingTurnStart(
   current: QueuedSessionMessage[] | undefined,
@@ -744,10 +749,29 @@ export function markOwnQueuedAwaitingTurnStart(
     const id = entry.clientMessageId
     if (id === undefined || entry.awaitingTurnStart === true) continue
     const status = deliveries[id]?.status
-    if (status !== 'uncertain' && status !== 'accepted' && status !== 'queued') continue
+    if (status === undefined || status === 'rejected' || status === 'expired' || status === 'cancelled') continue
     next = markAwaitingTurnStart(next, id)
   }
   return next
+}
+
+/**
+ * #10123 — the same mark for a Stop the daemon settled with its 5 s safety timer. A CLI child that
+ * ignores SIGINT is abandoned and the turn is ended with `result{interrupted:true}` plus
+ * `agent_idle`; the abandoned child's close is ignored, so no `session_stopped` follows, yet the
+ * held follow-up is still flushed into a restarted CLI. The wire flags that result `interrupted`
+ * (without `endedByStop`, which the timer path deliberately does not claim), so a live result
+ * carrying either flag marks the client's own held follow-ups. A normal result, or a replayed one
+ * (history), never marks. Returns `current` when nothing changes.
+ */
+export function markOwnQueuedOnInterruptedResult(
+  msg: Record<string, unknown>,
+  current: QueuedSessionMessage[] | undefined,
+  deliveries: InputDeliveryMap | undefined,
+): QueuedSessionMessage[] | undefined {
+  if (msg.replayed === true || typeof msg.historySeq === 'number') return current
+  if (msg.interrupted !== true && msg.endedByStop !== true) return current
+  return markOwnQueuedAwaitingTurnStart(current, deliveries)
 }
 
 /**

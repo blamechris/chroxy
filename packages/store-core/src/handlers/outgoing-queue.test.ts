@@ -8,6 +8,8 @@ import {
   removeQueuedMessage,
   reconcileQueueLength,
   markQueuedCancelRequested,
+  markOwnQueuedAwaitingTurnStart,
+  markOwnQueuedOnInterruptedResult,
 } from './outgoing-queue'
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 
@@ -481,5 +483,44 @@ describe('a cancelled entry that was never acknowledged (#9955)', () => {
     const q = markQueuedCancelRequested([pending('m1', 'a')], 'm1')
     const next = snap(['m1']).applyTo(q).queuedMessages
     expect(next.map((m) => [m.clientMessageId, m.status])).toEqual([['m1', 'confirmed']])
+  })
+})
+
+describe('marking own held follow-ups for a stop (#10123, #10124)', () => {
+  const rec = (status: string) => ({ status }) as never
+  const q = [confirmed('a', 'x'), confirmed('b', 'y')]
+
+  it('marks every status except rejected, expired and cancelled', () => {
+    for (const status of ['uncertain', 'accepted', 'queued', 'duplicate']) {
+      const next = markOwnQueuedAwaitingTurnStart([confirmed('a', 'x')], { a: rec(status) })
+      expect(next?.[0]?.awaitingTurnStart, status).toBe(true)
+    }
+    for (const status of ['rejected', 'expired', 'cancelled']) {
+      const cur = [confirmed('a', 'x')]
+      expect(markOwnQueuedAwaitingTurnStart(cur, { a: rec(status) }), status).toBe(cur)
+    }
+  })
+
+  it('leaves an item with no delivery record (another client\'s) unmarked', () => {
+    const next = markOwnQueuedAwaitingTurnStart(q, { a: rec('queued') })
+    expect(next?.map((m) => m.awaitingTurnStart)).toEqual([true, undefined])
+  })
+
+  describe('markOwnQueuedOnInterruptedResult', () => {
+    const deliveries = { a: rec('queued') }
+    it('marks on an interrupted result, the timer-settled Stop', () => {
+      expect(markOwnQueuedOnInterruptedResult({ interrupted: true }, q, deliveries)?.[0]?.awaitingTurnStart).toBe(true)
+    })
+    it('marks on a result flagged endedByStop', () => {
+      expect(markOwnQueuedOnInterruptedResult({ endedByStop: true }, q, deliveries)?.[0]?.awaitingTurnStart).toBe(true)
+    })
+    it('never marks on a normal result', () => {
+      expect(markOwnQueuedOnInterruptedResult({}, q, deliveries)).toBe(q)
+      expect(markOwnQueuedOnInterruptedResult({ interrupted: false, endedByStop: false }, q, deliveries)).toBe(q)
+    })
+    it('never marks on a replayed interrupted result', () => {
+      expect(markOwnQueuedOnInterruptedResult({ interrupted: true, replayed: true }, q, deliveries)).toBe(q)
+      expect(markOwnQueuedOnInterruptedResult({ interrupted: true, historySeq: 4 }, q, deliveries)).toBe(q)
+    })
   })
 })
