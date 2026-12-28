@@ -426,160 +426,210 @@ export class JsonlSubprocessSession extends BaseSession {
         launchDecided()
       }
     }
-    proc.once('spawn', () => {
-      reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
-    })
-    proc.once('error', () => {
-      reportAdmissionOnce({
-        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'spawn_failed', message: 'The provider process could not be started.',
+    // #10116: everything from here to the end of the wiring runs with the prompt already
+    // in a child's argv. A throw in it must not settle this call before the launch outcome
+    // is reported (the input handler would return a continuation seed the child has, and
+    // the transcript would be sent again). So the wiring is guarded: on a throw the child
+    // is abandoned (killed, the session left idle), and the call still waits for the
+    // outcome before it rejects. If the admission listeners themselves were never
+    // attached, nothing will report the launch, so the outcome is `uncertain` (consumed).
+    let admissionListening = false
+    try {
+      proc.once('spawn', () => {
+        reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
       })
-    })
+      proc.once('error', () => {
+        reportAdmissionOnce({
+          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+          reason: 'spawn_failed', message: 'The provider process could not be started.',
+        })
+      })
+      admissionListening = true
 
-    // Spawn succeeded: argv is committed to the wire, so flip the flag.
-    if (willPrependSkills) {
-      this._skillsPrepended = true
-    }
-
-    this._process = proc
-
-    const ctx = {
-      messageId: this._currentMessageId,
-      didStreamStart: false,
-      didEmitResult: false,
-      proc,
-    }
-    // Two buffers: `stderrBuf` collects high-signal lines (those the
-    // subclass did NOT skip via _shouldSkipStderr); `rawStderrBuf` collects
-    // every line as a fallback so non-zero exits never surface as a bare
-    // "exited with code N" with no detail (#3834). A subclass filter that's
-    // too aggressive — or a CLI that writes its real failure reason in a
-    // line that doesn't match the filter — would otherwise hide the cause.
-    let stderrBuf = ''
-    let rawStderrBuf = ''
-
-    const rl = createInterface({ input: proc.stdout })
-
-    rl.on('line', (line) => {
-      if (this._destroying) return
-      const event = this._parseJsonLine(line)
-      if (!event) return
-      this._processJsonlLine(event, ctx)
-      // #8502: the result went out while the child is still alive and busy; the
-      // close handler owes the refresh once it has cleared busy. Set after the
-      // emit, in the same synchronous stack, before the forwarder's microtask.
-      if (ctx.didEmitResult && this._process === proc) this._busyClearedOwed = true
-    })
-
-    proc.stderr.on('data', (chunk) => {
-      if (this._destroying) return
-      // Split per-line so _shouldSkipStderr is applied to each line individually.
-      // A single data chunk may contain multiple lines; trimming the whole chunk
-      // would cause a skippable line (e.g. DeprecationWarning) to suppress real
-      // error lines that share the same chunk.
-      const lines = chunk.toString().split('\n')
-      for (const line of lines) {
-        const msg = line.trim()
-        if (!msg) continue
-        if (rawStderrBuf.length < DEFAULT_STDERR_CAP) {
-          rawStderrBuf += (rawStderrBuf ? '\n' : '') + msg
-        }
-        if (this._shouldSkipStderr(msg)) continue
-        if (stderrBuf.length < DEFAULT_STDERR_CAP) {
-          stderrBuf += (stderrBuf ? '\n' : '') + msg
-        }
+      // Spawn succeeded: argv is committed to the wire, so flip the flag.
+      if (willPrependSkills) {
+        this._skillsPrepended = true
       }
-    })
 
-    // #5324 (WP-5.2) — guard the child's stdout/stderr streams against an
-    // unhandled 'error' event that would crash the daemon. Shared helper (P2-9);
-    // `_destroying` flips after attach so it is read lazily.
-    guardChildStreams(proc, { destroying: () => this._destroying, log, label: Klass.providerName })
+      this._process = proc
 
-    proc.on('close', (code) => {
-      this._process = null
-      this._isBusy = false
-      this._busyClearedOwed = false
-      // #4881: capture-and-clear BEFORE the _destroying short-circuit so the
-      // flag never leaks past a close even when destroy() fires first.
-      // Mirrors CliSession._handleChildClose (#4602).
-      const wasIntentionalStop = this._consumeIntentionalStop()
-      if (this._destroying) return
-      // Reasoning first: history records a stream when it ends (#9821 / #9848).
-      this._endThinkingBlock(ctx)
-      if (ctx.didStreamStart) {
-        this.emit('stream_end', { messageId: ctx.messageId })
-        ctx.didStreamStart = false
+      const ctx = {
+        messageId: this._currentMessageId,
+        didStreamStart: false,
+        didEmitResult: false,
+        proc,
       }
-      if (wasIntentionalStop) {
-        // #4881: user clicked Stop — interrupt() set the flag, SIGINT brought
-        // the child down. Skip the loud "{provider} process exited with code
-        // N" error surface and emit the quiet `stopped` event for parity
-        // with CliSession (#4868). SIGINT typically exits with 130 or null
-        // depending on the CLI; both are user-initiated and not crashes.
-        this.emit('stopped', { code, stopRequested: true }) // #9241
-        // #9241: BaseSession answered a Stop before any output with the marker, which IS
-        // this turn's one terminal result; the fallback below would be a second.
-        if (this._stopMarkerEmitted) ctx.didEmitResult = true
-      } else if (code !== 0 && code !== null) {
-        // Hook for a provider that must forget per-turn state a failed turn proves bad.
-        this._onTurnFailed(code, ctx)
-        // Prefer high-signal stderr; fall back to raw so the user always
-        // sees *some* explanation when the child died.
-        const sourceBuf = stderrBuf || rawStderrBuf
-        // #3841 — surface a one-shot warning when the raw fallback was the
-        // only signal. That means the subclass's _shouldSkipStderr filter
-        // swallowed every stderr line yet the child still died, so the
-        // filter is over-aggressive and worth tightening.
-        if (!stderrBuf && rawStderrBuf) {
-          log.warn(
-            `[${Klass.providerName}] _shouldSkipStderr filtered all stderr but child exited ${code} — using raw fallback`,
-          )
+      // Two buffers: `stderrBuf` collects high-signal lines (those the
+      // subclass did NOT skip via _shouldSkipStderr); `rawStderrBuf` collects
+      // every line as a fallback so non-zero exits never surface as a bare
+      // "exited with code N" with no detail (#3834). A subclass filter that's
+      // too aggressive — or a CLI that writes its real failure reason in a
+      // line that doesn't match the filter — would otherwise hide the cause.
+      let stderrBuf = ''
+      let rawStderrBuf = ''
+
+      const rl = createInterface({ input: proc.stdout })
+
+      rl.on('line', (line) => {
+        if (this._destroying) return
+        const event = this._parseJsonLine(line)
+        if (!event) return
+        this._processJsonlLine(event, ctx)
+        // #8502: the result went out while the child is still alive and busy; the
+        // close handler owes the refresh once it has cleared busy. Set after the
+        // emit, in the same synchronous stack, before the forwarder's microtask.
+        if (ctx.didEmitResult && this._process === proc) this._busyClearedOwed = true
+      })
+
+      proc.stderr.on('data', (chunk) => {
+        if (this._destroying) return
+        // Split per-line so _shouldSkipStderr is applied to each line individually.
+        // A single data chunk may contain multiple lines; trimming the whole chunk
+        // would cause a skippable line (e.g. DeprecationWarning) to suppress real
+        // error lines that share the same chunk.
+        const lines = chunk.toString().split('\n')
+        for (const line of lines) {
+          const msg = line.trim()
+          if (!msg) continue
+          if (rawStderrBuf.length < DEFAULT_STDERR_CAP) {
+            rawStderrBuf += (rawStderrBuf ? '\n' : '') + msg
+          }
+          if (this._shouldSkipStderr(msg)) continue
+          if (stderrBuf.length < DEFAULT_STDERR_CAP) {
+            stderrBuf += (stderrBuf ? '\n' : '') + msg
+          }
         }
-        const detail = sourceBuf ? `: ${sourceBuf.slice(0, STDERR_SLICE_FOR_ERROR)}` : ''
+      })
+
+      // #5324 (WP-5.2) — guard the child's stdout/stderr streams against an
+      // unhandled 'error' event that would crash the daemon. Shared helper (P2-9);
+      // `_destroying` flips after attach so it is read lazily.
+      guardChildStreams(proc, { destroying: () => this._destroying, log, label: Klass.providerName })
+
+      proc.on('close', (code) => {
+        this._process = null
+        this._isBusy = false
+        this._busyClearedOwed = false
+        // #4881: capture-and-clear BEFORE the _destroying short-circuit so the
+        // flag never leaks past a close even when destroy() fires first.
+        // Mirrors CliSession._handleChildClose (#4602).
+        const wasIntentionalStop = this._consumeIntentionalStop()
+        if (this._destroying) return
+        // Reasoning first: history records a stream when it ends (#9821 / #9848).
+        this._endThinkingBlock(ctx)
+        if (ctx.didStreamStart) {
+          this.emit('stream_end', { messageId: ctx.messageId })
+          ctx.didStreamStart = false
+        }
+        if (wasIntentionalStop) {
+          // #4881: user clicked Stop — interrupt() set the flag, SIGINT brought
+          // the child down. Skip the loud "{provider} process exited with code
+          // N" error surface and emit the quiet `stopped` event for parity
+          // with CliSession (#4868). SIGINT typically exits with 130 or null
+          // depending on the CLI; both are user-initiated and not crashes.
+          this.emit('stopped', { code, stopRequested: true }) // #9241
+          // #9241: BaseSession answered a Stop before any output with the marker, which IS
+          // this turn's one terminal result; the fallback below would be a second.
+          if (this._stopMarkerEmitted) ctx.didEmitResult = true
+        } else if (code !== 0 && code !== null) {
+          // Hook for a provider that must forget per-turn state a failed turn proves bad.
+          this._onTurnFailed(code, ctx)
+          // Prefer high-signal stderr; fall back to raw so the user always
+          // sees *some* explanation when the child died.
+          const sourceBuf = stderrBuf || rawStderrBuf
+          // #3841 — surface a one-shot warning when the raw fallback was the
+          // only signal. That means the subclass's _shouldSkipStderr filter
+          // swallowed every stderr line yet the child still died, so the
+          // filter is over-aggressive and worth tightening.
+          if (!stderrBuf && rawStderrBuf) {
+            log.warn(
+              `[${Klass.providerName}] _shouldSkipStderr filtered all stderr but child exited ${code} — using raw fallback`,
+            )
+          }
+          const detail = sourceBuf ? `: ${sourceBuf.slice(0, STDERR_SLICE_FOR_ERROR)}` : ''
+          this.emit('error', {
+            message: `${Klass.displayLabel} process exited with code ${code}${detail}`,
+          })
+        }
+        if (!ctx.didEmitResult) {
+          this._emitFallbackResult(ctx)
+        } else {
+          // #8502: this turn's `result` went out when its JSONL line was parsed,
+          // while the child was still exiting and `_isBusy` was still true, so the
+          // session_list that result triggered said busy. Nothing else announces
+          // that busy has now cleared, so a client that is not viewing the session
+          // would keep showing it working. The forwarder refreshes the list on this.
+          this.emit('busy_cleared', {})
+        }
+      })
+
+      proc.on('error', (err) => {
+        this._process = null
+        this._isBusy = false
+        this._busyClearedOwed = false
+        // Spawn-level error (ENOENT, EACCES, etc.) means the argv never
+        // reached a real process — revert `_skillsPrepended` so the next
+        // sendMessage retry still injects the prepend bucket (#3225). We
+        // can't distinguish a launch failure from a runtime crash via this
+        // event alone, but in practice 'error' on a ChildProcess fires for
+        // launch failures; runtime crashes flow through 'close' with a
+        // non-zero exit code (where the argv DID reach the process, so
+        // the flag rightly stays true).
+        if (willPrependSkills) {
+          this._skillsPrepended = false
+        }
+        if (this._destroying) return
+        // #6708 — a launch failure here (async ENOENT/EACCES is the REAL missing-
+        // /quarantined-binary path; the sync catch above only sees Node-24 `.cmd`
+        // EINVAL) → label the ATTEMPTED path's cause + fix instead of a bare ENOENT.
+        const labeled = labelBinarySpawnFailure({
+          attemptedPath: err?.path || attemptedBinary,
+          binary: Klass.providerName,
+        })
         this.emit('error', {
-          message: `${Klass.displayLabel} process exited with code ${code}${detail}`,
+          message: labeled || err.message || `Failed to spawn ${Klass.providerName}`,
+        })
+      })
+    } catch (err) {
+      if (!admissionListening) {
+        reportAdmissionOnce({
+          status: 'uncertain', delivery: 'unknown', retrySafe: false,
+          reason: 'launch_setup_failed',
+          message: 'The provider process was started but could not be wired up; it may have received the input. Check the session before resending.',
         })
       }
-      if (!ctx.didEmitResult) {
-        this._emitFallbackResult(ctx)
-      } else {
-        // #8502: this turn's `result` went out when its JSONL line was parsed,
-        // while the child was still exiting and `_isBusy` was still true, so the
-        // session_list that result triggered said busy. Nothing else announces
-        // that busy has now cleared, so a client that is not viewing the session
-        // would keep showing it working. The forwarder refreshes the list on this.
-        this.emit('busy_cleared', {})
-      }
-    })
+      this._abandonLaunchedChild(proc, err)
+      throw err
+    } finally {
+      await launchOutcome
+    }
+  }
 
-    proc.on('error', (err) => {
-      this._process = null
-      this._isBusy = false
-      this._busyClearedOwed = false
-      // Spawn-level error (ENOENT, EACCES, etc.) means the argv never
-      // reached a real process — revert `_skillsPrepended` so the next
-      // sendMessage retry still injects the prepend bucket (#3225). We
-      // can't distinguish a launch failure from a runtime crash via this
-      // event alone, but in practice 'error' on a ChildProcess fires for
-      // launch failures; runtime crashes flow through 'close' with a
-      // non-zero exit code (where the argv DID reach the process, so
-      // the flag rightly stays true).
-      if (willPrependSkills) {
-        this._skillsPrepended = false
-      }
-      if (this._destroying) return
-      // #6708 — a launch failure here (async ENOENT/EACCES is the REAL missing-
-      // /quarantined-binary path; the sync catch above only sees Node-24 `.cmd`
-      // EINVAL) → label the ATTEMPTED path's cause + fix instead of a bare ENOENT.
-      const labeled = labelBinarySpawnFailure({
-        attemptedPath: err?.path || attemptedBinary,
-        binary: Klass.providerName,
-      })
-      this.emit('error', {
-        message: labeled || err.message || `Failed to spawn ${Klass.providerName}`,
-      })
-    })
-    await launchOutcome
+  /**
+   * #10116: the wiring of a launched child threw. Nothing would read its output or see it
+   * exit, so it is killed and the session is left idle (not stuck busy), and the throw is
+   * surfaced as a session error. Every step is best-effort: this runs after something
+   * already failed.
+   * @param {import('child_process').ChildProcess} proc
+   * @param {unknown} err
+   */
+  _abandonLaunchedChild(proc, err) {
+    const Klass = this.constructor
+    if (this._process === proc) this._process = null
+    this._isBusy = false
+    this._busyClearedOwed = false
+    // A late launch or stream error must not reach an emitter with no listener.
+    for (const emitter of [proc, proc?.stdout, proc?.stderr]) {
+      try { emitter?.on?.('error', () => {}) } catch { /* best-effort */ }
+    }
+    // Only a child that has a pid: one whose launch failed has none, and signalling it
+    // could reach this process's own group.
+    if (Number.isInteger(proc?.pid) && proc.pid > 0) {
+      try { proc.kill('SIGTERM') } catch { /* best-effort */ }
+    }
+    log.error(`[${Klass.providerName}] wiring the launched child failed; killed it: ${getErrorMessage(err, 'unknown error')}`)
+    if (!this._destroying) {
+      this.emit('error', { message: `${Klass.displayLabel} could not be started: ${getErrorMessage(err, 'setup failed')}` })
+    }
   }
 }

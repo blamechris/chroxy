@@ -402,3 +402,20 @@ describe('wakeSession — turn-input route (#8301)', () => {
     })
   })
 })
+
+describe('wakeSession — a continued session that still owes its archived transcript (#10116)', () => {
+  const sourceOf = (owed) => ({ sessionManager: { continuationSeedOwed: (id) => id === 's1' && owed }, sessionId: 's1' })
+
+  it('the PTY route holds off (busy) and types nothing while the transcript is owed', () => {
+    const s = tuiSession()
+    assert.equal(wakeSession(s, 'you have mail', { seedSource: sourceOf(true) }), 'busy')
+    assert.deepEqual(s.writes, [])
+  })
+
+  it('the PTY route types as before once nothing is owed, or with no seed source', () => {
+    const s = tuiSession()
+    assert.equal(wakeSession(s, 'you have mail', { seedSource: sourceOf(false) }), 'injected')
+    assert.equal(wakeSession(s, 'again'), 'injected')
+    assert.deepEqual(s.writes, ['you have mail\r', 'again\r'])
+  })
+})

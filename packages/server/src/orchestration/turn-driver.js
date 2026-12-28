@@ -78,6 +78,7 @@
  */
 
 import { hasSpend } from './run-record.js'
+import { sendWithContinuationSeed } from '../continuation-seed-send.js'
 
 export const MAX_ACCUM_BYTES = 2 * 1024 * 1024
 export const DEFAULT_TURN_TIMEOUT_MS = 30 * 60 * 1000
@@ -269,21 +270,37 @@ export class TurnDriver {
 
     // Fire-and-forget send; a rejection (closing socket, etc.) is SEND_FAILED —
     // NEVER leave it unhandled (an unhandled rejection crashes the daemon).
+    // #10116: through the one claim-and-attach path every input takes, so a turn that
+    // is the first input a continued session writes carries the archived transcript
+    // (and one that is queued claims it at its flush). A seed that cannot be claimed
+    // now (another input's claim is open, or the claim could not be recorded durably)
+    // refuses the turn, retry-safe: nothing was sent.
     try {
-      const ret = entry.session.sendMessage(prompt, [], {
-        clientMessageId: `orch-${label || 'turn'}`,
-        // #9242: a provider that QUEUES this send re-asks at flush; a refusal drops the
-        // prompt (never sent) and ends this turn instead of leaving it to time out.
-        ...(typeof admit === 'function'
-          ? {
-              admitAtFlush: () => {
-                const ok = this._admitted(admit)
-                if (!ok) this._finishTurn(ctx, () => ctx.reject(new TurnError('NOT_ADMITTED', `queued turn for session ${sessionId} was not admitted at flush`, { partialText: ctx.text() })))
-                return ok
-              },
-            }
-          : {}),
+      const sent = sendWithContinuationSeed({
+        sessionManager: this._sm,
+        sessionId,
+        session: entry.session,
+        text: prompt,
+        sendOptions: {
+          clientMessageId: `orch-${label || 'turn'}`,
+          // #9242: a provider that QUEUES this send re-asks at flush; a refusal drops the
+          // prompt (never sent) and ends this turn instead of leaving it to time out.
+          ...(typeof admit === 'function'
+            ? {
+                admitAtFlush: () => {
+                  const ok = this._admitted(admit)
+                  if (!ok) this._finishTurn(ctx, () => ctx.reject(new TurnError('NOT_ADMITTED', `queued turn for session ${sessionId} was not admitted at flush`, { partialText: ctx.text() })))
+                  return ok
+                },
+              }
+            : {}),
+        },
       })
+      if (sent.refused) {
+        this._finishTurn(ctx, () => ctx.reject(new TurnError('SEND_FAILED', sent.refused.message, { partialText: ctx.text() })))
+        return
+      }
+      const ret = sent.result
       if (ret && typeof ret.then === 'function') {
         ret.catch((err) => {
           this._finishTurn(ctx, () => ctx.reject(new TurnError('SEND_FAILED', (err && err.message) || 'sendMessage rejected', { partialText: ctx.text() })))

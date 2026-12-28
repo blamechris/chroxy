@@ -23,6 +23,7 @@ import { getProvider } from '../providers.js'
 import { resolveModelId, toShortModelId } from '../models.js'
 import { parseModelCommand, handlesNativeModelCommand, malformedModelCommandMessage, modelSwitchUnsupportedMessage } from '../model-command.js'
 import { resolveModelChangeRequest } from './settings-handlers.js'
+import { SEED_PENDING_MESSAGE, sendWithContinuationSeed } from '../continuation-seed-send.js'
 
 const log = createLogger('ws')
 
@@ -326,9 +327,9 @@ function buildInputConflictError(sessionId, clientMessageId, message = INPUT_CON
   return err
 }
 
-// #8866: the refusal while another input's continuation-seed claim is open. A
-// typed `/model` (#9912) is refused with the same words for the same state.
-const SEED_PENDING_MESSAGE = 'The first message of this continued session is still being delivered. Wait for it to be accepted, then send again.'
+// #8866: SEED_PENDING_MESSAGE is the refusal while another input's continuation-seed
+// claim is open. A typed `/model` (#9912) is refused with the same words for the same
+// state.
 
 /**
  * #9912: a typed `/model <id>` in a session whose provider runs Claude Code
@@ -1066,8 +1067,11 @@ async function handleInput(ws, client, msg, ctx) {
   // #10103: the seed goes with the input that is WRITTEN first. A provider that
   // queues this input instead (busy, or still starting) holds it as the user's own
   // text and the claim is returned at once; when the item leaves the queue its
-  // flush claims the seed again through the same `claimSeedText` (BaseSession
-  // `_queuedPrompt` / `_dispatchPrompt`, via `sendOptions.continuationSeed`).
+  // flush claims the seed again (BaseSession `_queuedPrompt` / `_dispatchPrompt`,
+  // via `sendOptions.continuationSeed`).
+  // #10116: all of this is `sendWithContinuationSeed` (continuation-seed-send.js),
+  // the one claim-and-attach path every input route uses: this handler, TurnDriver
+  // turns and daemon wakes alike.
   const sm = ctx.sessions.sessionManager
   const selectedContext = preparedContext?.context
   const buildDispatchText = (seedItem) => {
@@ -1078,89 +1082,6 @@ async function handleInput(ws, client, msg, ctx) {
       ? prepareInputContext(textToSend, attachmentsWithoutContext, dispatchContext).text
       : textToSend
   }
-  // The claim this input holds right now (at most one), settled exactly once.
-  let heldClaim = null
-  const settleSeed = (consumed) => {
-    if (!heldClaim) return
-    const { token } = heldClaim
-    heldClaim = null
-    sm.settleContinuationSeed?.(targetSessionId, token, consumed)
-  }
-  // Claim the seed (if one is still owed) and build the text to write: for this
-  // call, and again at a queued item's flush.
-  const claimSeedText = () => {
-    const claim = sm.claimContinuationSeed?.(targetSessionId) ?? null
-    if (claim?.busy || claim?.unpersisted) return { refusal: claim.busy ? 'busy' : 'unpersisted' }
-    if (claim) heldClaim = claim
-    try {
-      return { text: buildDispatchText(claim?.item) }
-    } catch (err) {
-      settleSeed(false)
-      throw err
-    }
-  }
-  const SEED_UNPERSISTED_MESSAGE = 'Could not safely record the start of this continued session (the state file was not written), so nothing was sent. Check disk space and try again.'
-  const seedRefusal = (refusal) => (refusal === 'busy'
-    ? ['continuation_seed_pending', SEED_PENDING_MESSAGE]
-    : ['continuation_seed_unpersisted', SEED_UNPERSISTED_MESSAGE])
-  const first = claimSeedText()
-  if (first.refusal) {
-    const [reason, message] = seedRefusal(first.refusal)
-    // The dashboard restores the draft from a retry-safe rejection but does not
-    // render the ack's message, so the refusal is ALSO a session error (the same
-    // pairing the budget-paused rejection uses) for the user to read.
-    sendSessionError(ws, ctx, message)
-    if (inputRecord) {
-      sendInputAck(ws, ctx, inputRecord, {
-        status: 'rejected',
-        delivery: 'not_dispatched',
-        retrySafe: true,
-        reason,
-        message,
-      })
-      releaseInputRequest(ctx, inputRecord)
-    }
-    return
-  }
-  const dispatchText = first.text
-  const firstClaim = heldClaim
-  const observeSeedAdmission = (admission) => {
-    if (!heldClaim || !admission || typeof admission !== 'object') return
-    if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settleSeed(false)
-    // `queued` with a claim still held: a provider that queued the text with the seed
-    // in it outside the shared queue (which would have returned the claim). It goes
-    // with that text, so it counts as consumed, as before #10103.
-    else if (
-      (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
-      (admission.status === 'queued' && admission.delivery === 'queued') ||
-      (admission.status === 'uncertain' && admission.delivery === 'unknown')
-    ) settleSeed(true)
-  }
-  let plainPrompt = dispatchText
-  if (firstClaim) {
-    try {
-      plainPrompt = buildDispatchText(null)
-    } catch (err) {
-      settleSeed(false)
-      throw err
-    }
-  }
-  const continuationSeed = firstClaim
-    ? {
-        plainPrompt,
-        release: () => settleSeed(false),
-        attach: () => {
-          const next = claimSeedText()
-          if (!next.refusal) {
-            const claimed = heldClaim
-            // Returns only the claim this attach took, if its send ends with no outcome.
-            return { prompt: next.text, release: () => { if (claimed && heldClaim === claimed) settleSeed(false) } }
-          }
-          const [reason, message] = seedRefusal(next.refusal)
-          return { admission: { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason, message } }
-        },
-      }
-    : null
   let sendResult
   let admissionFinal = false
   // #10088: a `queued` acknowledgement is not the final outcome. The send leaves
@@ -1189,7 +1110,6 @@ async function handleInput(ws, client, msg, ctx) {
     )
   }
   const onInputAdmission = (admission) => {
-    observeSeedAdmission(admission)
     if (!inputRecord || !admission || typeof admission !== 'object') return
     if (admissionFinal && !awaitingQueuedOutcome) return
     const status = admission.status
@@ -1253,17 +1173,24 @@ async function handleInput(ws, client, msg, ctx) {
     })
     releaseInputRequest(ctx, inputRecord)
   }
+  let sent
   try {
-    sendResult = entry.session.sendMessage(dispatchText, attachments, {
-      isVoice: !!msg.isVoice,
-      clientMessageId: messageId,
-      ...(inputRecord || continuationSeed ? { onInputAdmission } : {}),
-      ...(preparedContext?.context ? { context: preparedContext.context } : {}),
-      ...(continuationSeed ? { continuationSeed } : {}),
-      isAuthorized: authorizedFor(ctx, client),
+    sent = sendWithContinuationSeed({
+      sessionManager: sm,
+      sessionId: targetSessionId,
+      session: entry.session,
+      text: textToSend,
+      buildText: buildDispatchText,
+      attachments,
+      sendOptions: {
+        isVoice: !!msg.isVoice,
+        clientMessageId: messageId,
+        ...(inputRecord ? { onInputAdmission } : {}),
+        ...(preparedContext?.context ? { context: preparedContext.context } : {}),
+        isAuthorized: authorizedFor(ctx, client),
+      },
     })
   } catch (err) {
-    settleSeed(false)
     if (inputRecord && !admissionFinal) {
       inputRecord.status = 'uncertain'
       inputRecord.delivery = 'unknown'
@@ -1274,6 +1201,25 @@ async function handleInput(ws, client, msg, ctx) {
     }
     throw err
   }
+  if (sent.refused) {
+    const { reason, message } = sent.refused
+    // The dashboard restores the draft from a retry-safe rejection but does not
+    // render the ack's message, so the refusal is ALSO a session error (the same
+    // pairing the budget-paused rejection uses) for the user to read.
+    sendSessionError(ws, ctx, message)
+    if (inputRecord) {
+      sendInputAck(ws, ctx, inputRecord, {
+        status: 'rejected',
+        delivery: 'not_dispatched',
+        retrySafe: true,
+        reason,
+        message,
+      })
+      releaseInputRequest(ctx, inputRecord)
+    }
+    return
+  }
+  sendResult = sent.result
   if (sendResult && typeof sendResult.catch === 'function') {
     sendResult.catch((err) => {
       const message = err?.message || String(err)
@@ -1294,26 +1240,6 @@ async function handleInput(ws, client, msg, ctx) {
   // established fire-and-forget history, primary, and peer-echo behavior.
   //
   if (!inputRecord) commitForwardedEffects()
-
-  // #8866 / #10114: a claimed seed whose provider reported no admission while its
-  // call ran. Every in-tree provider reports one before its send settles on every
-  // branch that writes the prompt (sdk, cli and docker, claude-tui, jsonl-subprocess
-  // incl. codex-exec and gemini, byok, acp, codex app-server), and an outcome it
-  // cannot know is reported as `uncertain`, which consumed it above. So a send that
-  // settles with no outcome wrote nothing (claude-sdk's Stop during its folder check,
-  // a destroy, a throw before the write): the claim is returned and the next input
-  // carries the transcript, the rule a queued item's flush follows (#10103). A
-  // rejected call included; a synchronous return settles it now.
-  // #10103: only the claim this call took; one a queued item's flush takes later is
-  // settled by that send's own admission.
-  if (firstClaim && heldClaim === firstClaim) {
-    if (sendResult && typeof sendResult.then === 'function') {
-      const settleFirst = () => { if (heldClaim === firstClaim) settleSeed(false) }
-      sendResult.then(settleFirst, settleFirst)
-    } else {
-      settleSeed(false)
-    }
-  }
 }
 
 function handleInterrupt(ws, client, msg, ctx) {

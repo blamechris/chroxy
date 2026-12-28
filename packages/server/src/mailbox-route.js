@@ -259,7 +259,10 @@ function injectWakeup(server, to, unreadCount) {
   // #8326: deliberately NOT counted or capped by the CI wake cap. A mailbox wake
   // is one-shot ("you have unread mail"), not a self-re-arming loop like
   // wake -> push -> CI -> wake, and it never reaches daemonTurnRefusal.
-  return wakeSession(session, `You have ${countText} — run receive_next to process them.`)
+  // #10116: a continued session whose archived transcript is still owed is not typed
+  // into (`busy`): one line cannot carry the transcript.
+  const seedSource = { sessionManager: server.sessionManager, sessionId: server.sessionManager.agentCommIdSessionId?.(to) ?? null }
+  return wakeSession(session, `You have ${countText} — run receive_next to process them.`, { seedSource })
 }
 
 /**

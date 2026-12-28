@@ -355,6 +355,9 @@ export class SessionCiWatcher {
    *   "this session is gone"; returns the unsubscribe. Absent = a wake refused as
    *   `orchestrated` is dropped (the pre-#9301 behaviour). Attached by `start()`
    *   and detached by `stop()`.
+   * @param {(sessionId: string) => {sessionManager: object, sessionId: string}} [opts.seedSource]
+   *   - #10116: where a session's continuation seed lives (`wakeSession`'s
+   *   `seedSource`). Absent = the wake is sent without the archived transcript.
    * @param {boolean} [opts.wakeAgent] - when false, completions notify the user
    *   but never wake a session (neither the PTY route nor the turn-input route).
    * @param {(wake: {sessionId: string, text: string, messageId: string}) => void} [opts.recordWakeInput]
@@ -386,6 +389,7 @@ export class SessionCiWatcher {
     noteWakeDispatched,
     daemonTurnRefusal,
     subscribeTurnDrivenReleases,
+    seedSource,
     wakeAgent = true,
     tickIntervalMs = DEFAULT_TICK_INTERVAL_MS,
     discoveryIntervalMs = DEFAULT_DISCOVERY_INTERVAL_MS,
@@ -401,6 +405,7 @@ export class SessionCiWatcher {
     this._recordWakeInput = typeof recordWakeInput === 'function' ? recordWakeInput : null
     this._noteWakeDispatched = typeof noteWakeDispatched === 'function' ? noteWakeDispatched : null
     this._daemonTurnRefusal = typeof daemonTurnRefusal === 'function' ? daemonTurnRefusal : null
+    this._seedSource = typeof seedSource === 'function' ? seedSource : null
     this._wakeSeq = 0
     this._subscribeReleases = typeof subscribeTurnDrivenReleases === 'function' ? subscribeTurnDrivenReleases : null
     this._unsubscribeReleases = null
@@ -848,6 +853,8 @@ export class SessionCiWatcher {
       wakeOutcome = wakeSession(this._resolveSession(sessionId), buildAgentWakeText(event), {
         turnInput: true,
         clientMessageId: messageId,
+        // #10116: the first input a continued session writes carries its archived transcript.
+        ...(this._seedSource ? { seedSource: this._seedSource(sessionId) } : {}),
         admitAtFlush: () => this._wakeRefusal(sessionId) === null,
         onAdmission: ({ outcome, line }) => {
           // Visible like a typed turn — but only once it has actually been
@@ -1071,6 +1078,9 @@ export function buildSessionCiWatcher({ config, sessionManager, pushManager = nu
     // #8326: the cap on consecutive daemon wakes with no user-typed input between.
     daemonTurnRefusal: (sessionId) => sessionManager?.daemonTurnRefusal?.(sessionId, { maxConsecutiveWakes }) ?? null,
     noteWakeDispatched: (sessionId) => sessionManager?.noteDaemonWake?.(sessionId),
+    // #10116: where a continued session's archived transcript lives, so a wake that is
+    // its first input carries it.
+    seedSource: (sessionId) => ({ sessionManager, sessionId }),
     // #9301: deliver a wake refused as `orchestrated` once the driver releases.
     subscribeTurnDrivenReleases: sessionManager?.on
       ? ({ onReleased, onDestroyed }) => {

@@ -117,6 +117,21 @@ describe('POST /api/mailbox — auth', () => {
 })
 
 describe('POST /api/mailbox — ping behavior', () => {
+  it('#10116: does not type into a continued claude-tui session that still owes its archived transcript', async () => {
+    const session = idleTuiSession()
+    const server = makeServer({ coder: session })
+    server.sessionManager.agentCommIdSessionId = (id) => (id === 'coder' ? 'sess-coder' : null)
+    server.sessionManager.continuationSeedOwed = (sid) => sid === 'sess-coder'
+    const res = await invoke(handleMailboxPing, server, {
+      headers: bearer(SECRET),
+      body: JSON.stringify({ to: 'coder', from: 'alice', id: 'alice-1', unread_count: 1 }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(res.body.injected, false)
+    assert.equal(res.body.reason, 'busy')
+    assert.deepEqual(session.writes, [])
+  })
+
   it('injects a wakeup into a live idle claude-tui recipient and notifies', async () => {
     const session = idleTuiSession()
     const push = makePushManager()
