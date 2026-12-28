@@ -511,73 +511,107 @@ describe('a queued send refused at flush reports in the order a client needs (#1
   })
 })
 
-describe('onQueuedNotSent: a queued item that leaves the queue unsent tells its sender (#10103)', () => {
-  function withItem(extra = {}) {
+describe('continuation seed rides the item that is written, not the one queued (#10103)', () => {
+  /** What the input handler passes: a claim it may hold, released or re-taken by the queue. */
+  function seedOptions(log, { attach } = {}) {
+    return {
+      plainPrompt: 'plain',
+      release: () => log.push('release'),
+      attach: attach || (() => { log.push('attach'); return { prompt: 'seeded+plain' } }),
+    }
+  }
+  function busyWith(sendOptions) {
     const s = new FakeSession()
     s.on('error', () => {})
     s.sendMessage('running')
-    const reasons = []
-    s.sendMessage('held', undefined, { clientMessageId: 'h', onQueuedNotSent: (r) => reasons.push(r), ...extra })
-    return { s, reasons }
+    s.sendMessage('seeded+plain', undefined, { clientMessageId: 'h', ...sendOptions })
+    return s
   }
 
-  it('a Stop (clearOutgoingQueue)', () => {
-    const { s, reasons } = withItem()
-    s.clearOutgoingQueue()
-    assert.deepEqual(reasons, ['interrupted'])
-  })
-
-  it('a start that failed while sends were held (ACP, reason cancelled)', () => {
-    const { s, reasons } = withItem()
-    s.clearOutgoingQueue({ reason: 'cancelled' })
-    assert.deepEqual(reasons, ['start_failed'])
-  })
-
-  it('a silent discard (emit: false)', () => {
-    const { s, reasons } = withItem()
-    s.clearOutgoingQueue({ emit: false })
-    assert.deepEqual(reasons, ['interrupted'])
-  })
-
-  it('cancel_queued', () => {
-    const { s, reasons } = withItem()
-    assert.equal(s.cancelQueuedMessage('h'), true)
-    assert.deepEqual(reasons, ['cancelled'])
-  })
-
-  it('a refusal at flush', async () => {
-    const { s, reasons } = withItem({ admitAtFlush: () => false })
-    s.completeTurn()
-    await tick()
-    assert.deepEqual(reasons, ['refused'])
-  })
-
-  it('a Stop after the shift, before the deferred send', async () => {
-    const { s, reasons } = withItem()
-    s.completeTurn()
-    s.clearOutgoingQueue()
-    await tick()
-    assert.deepEqual(reasons, ['interrupted'])
-  })
-
-  it('never for a flushed (sent) item, and a throwing callback does not stop the flush', async () => {
-    const { s, reasons } = withItem()
-    s.completeTurn()
-    await tick()
-    assert.deepEqual(reasons, [])
-    assert.deepEqual(s.sent.map((x) => x.prompt), ['running', 'held'])
-    const t = withItem({ onQueuedNotSent: () => { throw new Error('boom') } })
-    assert.equal(t.s.cancelQueuedMessage('h'), true)
-    assert.equal(t.s._outgoingQueue.length, 0)
-  })
-
-  it('onQueuedAgain: an item put back at the front after its flush tells its sender; a throw is contained', () => {
+  it('the queue holds the plain text, everywhere it is read, and the claim is released', () => {
+    const log = []
+    const queued = []
     const s = new FakeSession()
-    s.on('error', () => {})
-    let again = 0
-    s._requeueDequeuedFirst({ prompt: 'p', sendOptions: { clientMessageId: 'p', onQueuedAgain: () => { again++ } } })
-    assert.equal(again, 1)
-    s._requeueDequeuedFirst({ prompt: 'q', sendOptions: { clientMessageId: 'q', onQueuedAgain: () => { throw new Error('boom') } } })
-    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['q', 'p'])
+    s.on('message_queued', (e) => queued.push(e.text))
+    s.sendMessage('running')
+    s.sendMessage('seeded+plain', undefined, { clientMessageId: 'h', continuationSeed: seedOptions(log) })
+    assert.deepEqual(log, ['release'])
+    assert.equal(s._outgoingQueue[0].prompt, 'plain')
+    assert.deepEqual(queued, ['plain'])
+    assert.deepEqual(s.getQueuedFollowUps(), [{ id: 'h', text: 'plain' }])
+  })
+
+  it('the flush claims the seed and writes the text attach returns', async () => {
+    const log = []
+    const s = busyWith({ continuationSeed: seedOptions(log) })
+    s.completeTurn()
+    await tick()
+    assert.deepEqual(log, ['release', 'attach'])
+    assert.equal(s.sent.at(-1).prompt, 'seeded+plain')
+  })
+
+  it('an attach refusal drops the item as refused, with the refusal reported after the dequeue, and the drain goes on', async () => {
+    const log = []
+    const admissions = []
+    const events = []
+    const refusal = { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'continuation_seed_unpersisted' }
+    const s = busyWith({
+      continuationSeed: seedOptions(log, { attach: () => ({ admission: refusal }) }),
+      onInputAdmission: (a) => { admissions.push(a); events.push('admission') },
+    })
+    s.sendMessage('next', undefined, { clientMessageId: 'n' })
+    s.on('message_dequeued', (e) => events.push(`dequeued:${e.clientMessageId}:${e.reason}:${e.notSentReason || ''}`))
+    s.completeTurn()
+    await tick()
+    await tick()
+    assert.deepEqual(events.slice(0, 2), ['dequeued:h:cancelled:refused', 'admission'])
+    assert.deepEqual(admissions.at(-1), refusal)
+    assert.deepEqual(s.sent.map((x) => x.prompt), ['running', 'next'], 'not written; the next item flushes')
+  })
+
+  it('an attach that throws refuses the send rather than writing without the seed', async () => {
+    const admissions = []
+    const s = busyWith({
+      continuationSeed: seedOptions([], { attach: () => { throw new Error('boom') } }),
+      onInputAdmission: (a) => admissions.push(a),
+    })
+    s.completeTurn()
+    await tick()
+    assert.equal(admissions.at(-1)?.status, 'rejected')
+    assert.deepEqual(s.sent.map((x) => x.prompt), ['running'])
+  })
+
+  it('an item refused before the attach (admitAtFlush) never claims the seed', async () => {
+    const log = []
+    const s = busyWith({ continuationSeed: seedOptions(log), admitAtFlush: () => false })
+    s.completeTurn()
+    await tick()
+    assert.deepEqual(log, ['release'], 'no attach')
+  })
+
+  it('an item put back at the front after its flush returns the claim and is held as plain text again', () => {
+    const log = []
+    const s = new FakeSession()
+    s._requeueDequeuedFirst({ prompt: 'seeded+plain', sendOptions: { clientMessageId: 'p', continuationSeed: seedOptions(log) } })
+    assert.deepEqual(log, ['release'])
+    assert.equal(s._outgoingQueue[0].prompt, 'plain')
+  })
+
+  it('a send that throws synchronously at the flush returns the claim', () => {
+    const log = []
+    const s = busyWith({ continuationSeed: seedOptions(log) })
+    s.sendMessage = () => { throw new Error('write failed') }
+    // Run the deferred dispatch by hand so its throw is caught here, not by the process.
+    const deferred = []
+    const realNextTick = process.nextTick
+    process.nextTick = (fn) => { deferred.push(fn) }
+    try {
+      s.completeTurn()
+    } finally {
+      process.nextTick = realNextTick
+    }
+    assert.equal(deferred.length, 1)
+    assert.throws(() => deferred[0](), /write failed/)
+    assert.deepEqual(log, ['release', 'attach', 'release'])
   })
 })

@@ -88,11 +88,7 @@ describe('CliSession not-ready input — queuing when not ready', () => {
     assert.equal(session._outgoingQueue.length, 1)
     assert.deepStrictEqual(session._outgoingQueue[0], { prompt: 'first', attachments: undefined, sendOptions: {} })
     assert.equal(session._isBusy, false)
-    // Nothing ahead of it and nothing in flight: held without a message_queued (the
-    // client keeps the turn it optimistically started). The next one is announced.
-    assert.deepEqual(queued, [])
-    session.sendMessage('second')
-    assert.deepEqual(queued, [{ clientMessageId: undefined, text: 'second', queueLength: 2 }])
+    assert.deepEqual(queued, [{ clientMessageId: undefined, text: 'first', queueLength: 1 }])
   })
 
   it('enqueues several messages in FIFO order', () => {

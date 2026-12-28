@@ -4520,13 +4520,9 @@ export class SessionManager extends EventEmitter {
         // had its first message yet still owes the model its transcript seed; it
         // must survive a daemon restart in that window. Absent otherwise.
         // `claimed` records that the first input is IN FLIGHT: after a crash that
-        // seed is dropped, not re-sent (see coerceContinuationSeed). #10103: an input
-        // the provider only QUEUED has not been sent (the queue is not replayed, and
-        // the input is reported not sent), so its seed is written unclaimed and comes
-        // back after a restart; it is written claimed again, durably, before the
-        // queued input's send begins (`noteContinuationSeedDispatching`).
+        // seed is dropped, not re-sent (see coerceContinuationSeed).
         ...(this._continuationSeeds.has(id)
-          ? { continuationSeed: { ...this._continuationSeeds.get(id).seed, ...(this._continuationSeeds.get(id).claimed && !this._continuationSeeds.get(id).queued ? { claimed: true } : {}) } }
+          ? { continuationSeed: { ...this._continuationSeeds.get(id).seed, ...(this._continuationSeeds.get(id).claimed ? { claimed: true } : {}) } }
           : {}),
         // #8336: the highest history seq this run handed out. The ring buffer's
         // `_seq` stamps are server-internal and stripped from `history` above,
@@ -6229,9 +6225,7 @@ export class SessionManager extends EventEmitter {
     if (!held) return null
     const now = Date.now()
     if (held.claimed) {
-      // #10103: a claim whose input waits in the provider's queue is settled when that
-      // input is sent or leaves the queue unsent, however long that takes: no TTL.
-      if (held.queued || now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return { busy: true }
+      if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return { busy: true }
       log.warn(`Continuation seed for session ${sessionId} was claimed ${now - held.claimedAt}ms ago and never settled; counting it as consumed`)
       this._continuationSeeds.delete(sessionId)
       this._flushPersistOrWarn(sessionId, null, { durable: true })
@@ -6264,46 +6258,7 @@ export class SessionManager extends EventEmitter {
    */
   continuationSeedClaimPending(sessionId) {
     const held = this._continuationSeeds.get(sessionId)
-    return !!held?.claimed && (!!held.queued || Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS)
-  }
-
-  /**
-   * #10103: the input holding the claim was QUEUED by the provider (admission
-   * `queued`), not sent. The claim stays held (a second input is still refused, so
-   * nothing can be delivered before it), and it is settled later: consumed when the
-   * queued input is sent, returned to pending when it leaves the queue unsent (Stop,
-   * `cancel_queued`, a refusal at flush). Until its send begins the seed is written
-   * unclaimed, so a restart, which drops the queue and reports the input not sent,
-   * brings the seed back for the next message.
-   * @param {string} sessionId
-   * @param {string} token
-   */
-  noteContinuationSeedQueued(sessionId, token) {
-    const held = this._continuationSeeds.get(sessionId)
-    if (!held || !held.claimed || held.token !== token || held.queued) return
-    held.queued = true
-    this._flushPersistOrWarn(sessionId)
-  }
-
-  /**
-   * #10103: the queued input holding the claim is about to be sent (called from its
-   * flush-time admission check, before the write). The claim is written as in flight
-   * again, durably, so a crash after the write drops the seed instead of replaying
-   * it. Returns false when that cannot be confirmed: the caller refuses the send, and
-   * its not-sent report returns the seed to pending.
-   * @param {string} sessionId
-   * @param {string} token
-   * @returns {boolean}
-   */
-  noteContinuationSeedDispatching(sessionId, token) {
-    const held = this._continuationSeeds.get(sessionId)
-    if (!held || !held.claimed || held.token !== token || !held.queued) return true
-    held.queued = false
-    held.claimedAt = Date.now()
-    if (this._flushPersistConfirmedDurable(sessionId)) return true
-    held.queued = true
-    log.warn(`Continuation seed for session ${sessionId}: the in-flight claim could not be confirmed durable; refusing the queued first message rather than risk a replay`)
-    return false
+    return !!held?.claimed && Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS
   }
 
   /**
@@ -6324,7 +6279,6 @@ export class SessionManager extends EventEmitter {
     } else {
       held.claimed = false
       held.token = null
-      held.queued = false
       // Immediately: the file says claimed:true, and a crash before the debounce
       // would drop a seed that was never sent.
       this._flushPersistOrWarn(sessionId)
