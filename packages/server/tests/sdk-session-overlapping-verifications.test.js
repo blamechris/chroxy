@@ -178,9 +178,86 @@ describe('overlapping claude-sdk folder verifications (#10071)', () => {
     assert.ok(h.ran('B2') && !h.ran('B1'), 'B1 was stopped; B2 runs')
     assert.equal(session._isBusy, true, 'B2 is running')
     assert.equal(session._isTurnSuperseded(session._turnSeq), false, 'B2 is the live turn')
+    // B2 is a turn started after the Stop: a `stopped` now would end it on the clients.
+    assert.equal(h.stopped.length, 0, 'no stopped during B2')
     h.end(0)
     await until(() => session._liveTurnIds.size === 0 && !session._isBusy)
+    assert.equal(h.stopped.length, 0, 'nor after it: the Stop owes nothing to a later turn')
     session.destroy()
+  })
+
+  /** B1 verifies and is stopped; an older teardown lets busy go; B2 claims after the Stop; B1 resolves first. */
+  async function stoppedB1ThenB2(session, h) {
+    const b1 = h.send('B1')
+    await until(() => verifications.length === 1)
+    await session.interrupt() // stops B1
+    session._isBusy = false // an older turn's teardown
+    const b2 = h.send('B2') // claims after the Stop, unmarked
+    await until(() => verifications.length === 2)
+    verifications[0](true)
+    await settled(b1)
+    assert.equal(h.stopped.length, 0, 'premise: B1 ended quietly while B2 could still start')
+    return { b2 }
+  }
+
+  it('a Stop whose later, unmarked send is refused by admission still reports one stopped', async () => {
+    const { session, h } = setup()
+    const { b2 } = await stoppedB1ThenB2(session, h)
+    h.send('D') // queues behind B2
+    assert.equal(session._outgoingQueue.length, 1, 'premise: D is queued')
+    const admit = session._admitPreparedSend.bind(session)
+    let refusedOnce = false
+    session._admitPreparedSend = (o) => { if (refusedOnce) return admit(o); refusedOnce = true; return false } // B2 is refused
+    verifications[1](true)
+    await settled(b2)
+    assert.equal(h.admissions.B2.at(-1)?.reason, 'not_admitted', 'B2 is reported not admitted')
+    assert.equal(h.stopped.length, 1, 'the Stop is reported once')
+    assert.equal(h.prompts.length, 0, 'nothing ran')
+    await until(() => verifications.length === 3) // D was flushed and started its own verification
+    assert.equal(session._outgoingQueue.length, 0, 'D left the queue')
+    assert.equal(h.stopped.length, 1, 'still once')
+  })
+
+  it('a Stop whose later, unmarked send is stopped too reports one stopped', async () => {
+    const { session, h } = setup()
+    const { b2 } = await stoppedB1ThenB2(session, h)
+    await session.interrupt() // a second Stop, now for B2
+    verifications[1](true)
+    await settled(b2)
+    assert.equal(h.stopped.length, 1, 'one stopped')
+    assert.equal(session._isBusy, false)
+  })
+
+  it('a Stop whose later, unmarked send is overtaken by another admitted turn reports no stopped into that turn', async () => {
+    const { session, h } = setup()
+    const { b2 } = await stoppedB1ThenB2(session, h)
+    session._isBusy = false // another teardown
+    decideNow = true
+    h.send('C') // admitted at once
+    await until(() => h.prompts.length === 1)
+    decideNow = null
+    verifications[1](true)
+    await settled(b2)
+    assert.equal(h.admissions.B2.at(-1)?.reason, 'not_admitted', 'B2 is reported not admitted')
+    assert.equal(h.stopped.length, 0, 'no stopped while C runs')
+    h.end(0)
+    await until(() => session._liveTurnIds.size === 0 && !session._isBusy)
+    assert.equal(h.stopped.length, 0, 'nor at its end')
+  })
+
+  it('a claim refused while an older claim can still start hands the session to that claim', async () => {
+    const { session, h } = setup()
+    h.send('B1')
+    await until(() => verifications.length === 1)
+    const b1Seq = session._claimSeq
+    session._isBusy = false // an older turn's teardown
+    decideNow = true
+    session._admitPreparedSend = () => false
+    await settled(h.send('B2')) // decided at once, refused
+    decideNow = null
+    assert.equal(h.admissions.B2.at(-1)?.reason, 'not_admitted', 'premise: B2 was refused')
+    assert.equal(session._claimOwner, b1Seq, 'B1 holds the session again, not the turn before it')
+    assert.equal(session._isBusy, true, 'and keeps it busy')
   })
 
   it('B verifying, C admitted without a scan, B resolves later: B is not admitted, and C ends as the live turn', async () => {

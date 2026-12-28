@@ -534,10 +534,16 @@ export class SdkSession extends BaseSession {
    * a Stop stops, and it does not hold busy or the queue for anyone.
    */
   _hasStartingClaim() {
+    return this._newestStartingClaim() !== null
+  }
+
+  /** #10071: the claim sequence of the newest send that can still start, or null. */
+  _newestStartingClaim() {
+    let newest = null
     for (const decision of this._pendingDecisions) {
-      if (decision.turnSeqAtClaim === this._turnSeq) return true
+      if (decision.turnSeqAtClaim === this._turnSeq && (newest === null || decision.claimSeq > newest)) newest = decision.claimSeq
     }
-    return false
+    return newest
   }
 
   /**
@@ -940,6 +946,11 @@ export class SdkSession extends BaseSession {
     // verification resolves; `interrupt()` marks them. Never one shared token: two
     // sends can verify at once (an older turn's teardown lets busy go meanwhile).
     this._pendingDecisions = new Set()
+    // #10071: a Stop's `stopped` that a stopped send left unsent because another send
+    // could still start then (one that claimed after the Stop). The last such send to
+    // end without a turn sends it; an admission drops it (that turn started after the
+    // Stop, and a `stopped` would end it on the clients).
+    this._owedStopNotice = false
     // #8321: the turn whose query() generator is still being consumed, from the
     // moment the query is created until its loop's `finally`. Busy state ends at
     // the prompt's `result`, which is BEFORE the generator does (the CLI exits
@@ -1333,8 +1344,16 @@ export class SdkSession extends BaseSession {
     // clearing its Stop flag), and, when no loop is left at all, clears a Stop flag
     // nothing would otherwise clear before it leaked into the next turn's error path.
     // Only while this claim still holds it: a later claim keeps its ownership.
+    // #10071: and while another send can still start, to that send instead: the older
+    // loop still reads as superseded, and that send's own admission or end does the
+    // cleanup (it is the last claim standing).
     const releaseClaim = () => {
       if (this._claimOwner !== claimSeq) return
+      const starting = this._newestStartingClaim()
+      if (starting !== null) {
+        this._claimOwner = starting
+        return
+      }
       this._claimOwner = this._turnSeq
       if (this._liveTurnIds.size === 0) this._clearIntentionalStop()
     }
@@ -1349,7 +1368,7 @@ export class SdkSession extends BaseSession {
       // verification is seen (`interrupt()` marks it). Per send, not one session-wide
       // token: a second send verifying at the same time can neither overwrite it nor
       // clear it, so neither one is misread as stopped when the other resolves first.
-      const decision = { stopped: false, turnSeqAtClaim }
+      const decision = { stopped: false, turnSeqAtClaim, claimSeq }
       this._pendingDecisions.add(decision)
       try {
         projectAllowed = await projectSettingsAllowedAsync(this.cwd)
@@ -1374,7 +1393,8 @@ export class SdkSession extends BaseSession {
     // A claim that ends here without a turn. If another send is still verifying and
     // can still start, busy, the user-Stop label and the queue are that send's: it
     // releases them when it ends without a turn, or keeps them as its turn. Otherwise
-    // this claim releases them, as the end of a turn does. Returns whether it did.
+    // this claim releases them, as the end of a turn does, and its caller sends a
+    // Stop's owed `stopped` (`_owedStopNotice`). Returns whether it released them.
     const endWithoutTurn = () => {
       const anotherStarting = this._hasStartingClaim()
       if (!anotherStarting) this._isBusy = false
@@ -1385,18 +1405,22 @@ export class SdkSession extends BaseSession {
     }
     if (stoppedDuringCheck && !this._destroying) {
       // Stopped before the query started: the turn does not run. A Stop marks every
-      // send then verifying, so when several are, the last one to resolve reports the
-      // one `stopped` (#9241).
+      // send then verifying; when another send can still start, the `stopped` is owed
+      // and the last one to end without a turn reports it, once (#9241).
       if (endWithoutTurn()) {
+        this._owedStopNotice = false
         this.emit('stopped', { stopRequested: true })
         // A send that arrived during the verification was queued: deliver it now, as the
         // end of a stopped turn does.
         if (this._outgoingQueue.length) this.dequeueNextOutgoing()
+      } else {
+        this._owedStopNotice = true
       }
       return
     }
     if (this._destroying) {
       this._isBusy = false
+      this._owedStopNotice = false
       releaseClaim()
       return
     }
@@ -1405,11 +1429,20 @@ export class SdkSession extends BaseSession {
     if (!this._admitPreparedSend(sendOptions)) {
       const released = endWithoutTurn()
       reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
+      if (released && this._owedStopNotice) {
+        // #10071: the last claim standing after a Stop ends without a turn: the Stop
+        // stopped everything that was starting, so it is reported now.
+        this._owedStopNotice = false
+        this.emit('stopped', { stopRequested: true })
+      }
       if (released && this._outgoingQueue.length) this.dequeueNextOutgoing()
       return
     }
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
+    // #10071: ...and owes no earlier Stop a `stopped`: this send claimed after that Stop
+    // (it was not marked), so reporting it now would end this turn on the clients.
+    this._owedStopNotice = false
     // #10069: ...and with no Stop flag armed. Only `interrupt()` arms it, against the
     // query running then, and a Stop during this turn's folder check marks its pending
     // decision instead (#10071: a send overtaken while it verified, for which a Stop
