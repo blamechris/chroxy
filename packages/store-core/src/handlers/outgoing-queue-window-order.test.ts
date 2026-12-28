@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { handleMessageQueued, handleMessageDequeued } from './outgoing-queue'
-import type { QueuedSessionMessage } from '../types'
+import type { ChatMessage, QueuedSessionMessage } from '../types'
 
 /**
  * #10098 — the events a session emits when input C arrives in the tick between B being
@@ -46,5 +46,63 @@ describe('window input and an in-flight dequeue (#10098)', () => {
       ], start)
       expect(queue.map((m) => m.clientMessageId)).toEqual(['c'])
     }
+  })
+})
+
+/**
+ * #10104 — a Stop that lands after B was shifted for dispatch and before B's deferred send.
+ * The server cancels C at the Stop and B at its tick; the frames are the exact sequence pinned
+ * by packages/server/tests/stop-during-dequeue-window.test.js ("wire frames"). Replayed here as
+ * a page that did NOT press Stop (it still holds both entries) sees them.
+ */
+describe('a Stop inside the dequeue window (#10104)', () => {
+  type State = { queuedMessages: QueuedSessionMessage[]; interruptedQueued: QueuedSessionMessage[]; messages: ChatMessage[] }
+  function replayWithNotices(frames: Array<Record<string, unknown>>, start: State): State {
+    let state = start
+    for (const frame of frames) {
+      const b = handleMessageDequeued(frame, 's1')
+      const notice = b.discardNotice?.(state, 1000)
+      state = {
+        ...state,
+        ...(notice ?? {}),
+        queuedMessages: b.applyTo(state.queuedMessages).queuedMessages,
+      }
+    }
+    return state
+  }
+  const held = (): State => ({
+    queuedMessages: [
+      { clientMessageId: 'b', text: 'B', queuedAt: 0, status: 'confirmed' },
+      { clientMessageId: 'c', text: 'C', queuedAt: 0, status: 'confirmed' },
+    ],
+    interruptedQueued: [],
+    messages: [],
+  })
+
+  it('both entries leave, and the one notice names both by their text', () => {
+    const state = replayWithNotices([
+      { type: 'message_dequeued', clientMessageId: 'c', queueLength: 1, reason: 'interrupted' },
+      { type: 'message_dequeued', clientMessageId: 'b', queueLength: 0, reason: 'interrupted' },
+    ], held())
+    expect(state.queuedMessages).toEqual([])
+    const notices = state.messages.filter((m) => m.discardedFollowUps !== undefined)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.discardedFollowUps).toEqual([
+      { id: 'c', preview: 'C' },
+      { id: 'b', preview: 'B' },
+    ])
+  })
+
+  it('a count on C\'s frame that left B out (0) would have trimmed B before its own frame, losing its text', () => {
+    const state = replayWithNotices([
+      { type: 'message_dequeued', clientMessageId: 'c', queueLength: 0, reason: 'interrupted' },
+      { type: 'message_dequeued', clientMessageId: 'b', queueLength: 0, reason: 'interrupted' },
+    ], held())
+    const notice = state.messages.find((m) => m.discardedFollowUps !== undefined)
+    expect(notice?.discardedFollowUps?.find((i) => i.id === 'b')?.preview).toBe('(text unavailable)')
+  })
+
+  it('the B frame cancels B\'s delivery record, like C\'s, so a retry cannot resend it', () => {
+    expect(handleMessageDequeued({ type: 'message_dequeued', clientMessageId: 'b', queueLength: 0, reason: 'interrupted' }, 's1').cancelDeliveryFor).toBe('b')
   })
 })

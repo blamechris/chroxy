@@ -863,6 +863,11 @@ export class BaseSession extends EventEmitter {
     // #10098: true only while the deferred dispatch of a dequeued item runs its (synchronous)
     // admission in `sendMessage`, so that send is not mistaken for new input queued behind it.
     this._dispatchingDequeued = false
+    // #10104: bumped by each Stop (`clearOutgoingQueue` with reason `interrupted`). A dequeued
+    // item reads it when it is shifted and again at its deferred dispatch: a different value
+    // means a Stop landed in between, so the item is cancelled with the rest of the queue
+    // instead of being announced as flushed and sent.
+    this._queueStopGen = 0
     this._activeAgents = new Map()
     // #7397: toolUseId -> the provider's `task_id` for the same task, recorded
     // from `task_started` (which carries both). `_activeAgents` is keyed by
@@ -1621,6 +1626,10 @@ export class BaseSession extends EventEmitter {
    * Emits `message_dequeued` with `reason: 'flush'` so clients transition the
    * bubble from queued → sent.
    *
+   * #10104: a Stop that lands after the shift and before the deferred dispatch
+   * cancels the item like the rest of the queue: `message_dequeued` with
+   * `reason: 'interrupted'`, and nothing is sent.
+   *
    * @returns {object|null} the dequeued item, or null when nothing to flush.
    */
   dequeueNextOutgoing() {
@@ -1628,6 +1637,8 @@ export class BaseSession extends EventEmitter {
     const item = this._outgoingQueue.shift()
     // #8281: the item is off the queue but not yet sent; see `hasDequeueInFlight`.
     this._dequeuesInFlight++
+    // #10104: a Stop between here and the dispatch below changes this; see `_queueStopGen`.
+    const stopGen = this._queueStopGen
     const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
       ? item.sendOptions.clientMessageId
       : undefined
@@ -1649,8 +1660,25 @@ export class BaseSession extends EventEmitter {
         released = true
         this._dequeuesInFlight = Math.max(0, this._dequeuesInFlight - 1)
       }
+      // #10104: a Stop landed after the shift. The item was still queued as far as the Stop's
+      // caller and every client could tell, so it is cancelled with the queue: the same
+      // `interrupted` dequeue the Stop gave the items still queued, and no send. Input that
+      // arrived after the Stop waited behind this item; it is drained now, as the refusal
+      // branch does, so it is not stranded on an idle session.
+      const stoppedSinceShift = () => stopGen !== this._queueStopGen
+      const cancelByStop = () => {
+        const remaining = this._outgoingQueue.length
+        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'interrupted' })
+        ;(this._log || log).info(`Cancelled dequeued follow-up before its send: Stop (${remaining} remaining)`)
+        release()
+        this._continueDrainAfterRefusal()
+      }
       try {
         if (this._destroying) return
+        if (stoppedSinceShift()) {
+          cancelByStop()
+          return
+        }
         // #8301: an item that carries `sendOptions.admitAtFlush` is re-checked HERE,
         // at the moment it would be dispatched — after the preceding turn's
         // `result` has been broadcast and processed on every turn-end path. Its
@@ -1672,7 +1700,14 @@ export class BaseSession extends EventEmitter {
         // clients drop it.
         let deferredAdmission = null
         const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
-        if (this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)) {
+        const refused = this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)
+        // #10104: the admission callback can run code that presses Stop; the Stop wins, and its
+        // cancellation carries no rejection ack, like the queued items the Stop cancelled.
+        if (stoppedSinceShift()) {
+          cancelByStop()
+          return
+        }
+        if (refused) {
           const remaining = this._outgoingQueue.length
           this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
           if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
@@ -1805,27 +1840,53 @@ export class BaseSession extends EventEmitter {
    * follow-up's history entry `start_failed` (it never reached the provider); a Stop
    * is marked `interrupted` by the session manager from the wire reason.
    *
+   * #10104: a Stop (`emit` with reason `interrupted`, what every provider's
+   * `interrupt()` calls) also cancels an item `dequeueNextOutgoing` has shifted
+   * whose deferred dispatch has not begun: it is announced `interrupted` at that
+   * dispatch, in place of the flush, and is not sent (see `_queueStopGen`). Such
+   * an item's id stays in the follow-up index until then, as it does for a flush
+   * (#10063), and each `queueLength` reported here still counts it, so a client
+   * that holds it as queued does not drop it before its own event arrives.
+   *
    * @param {{ emit?: boolean, reason?: string }} [opts]
-   * @returns {number} how many messages were cleared.
+   * @returns {number} how many messages were cleared from the queue (a shifted
+   *   item cancelled at its dispatch is not counted).
    */
   clearOutgoingQueue({ emit = true, reason = 'interrupted' } = {}) {
+    if (emit && reason === 'interrupted') this._queueStopGen++
     if (this._outgoingQueue.length === 0) return 0
     const cleared = this._outgoingQueue.splice(0)
-    this._queuedClientMessageIds.length = 0
-    this._queuedFollowUpText.clear()
-    if (emit) {
+    if (!emit) {
+      this._queuedClientMessageIds.length = 0
+      this._queuedFollowUpText.clear()
+    } else {
+      // #10104: drop only the cleared entries from the id index, before any event, so a listener
+      // reads a consistent index; a shifted item's id leaves it with its own event.
+      for (let i = cleared.length - 1; i >= 0; i--) {
+        const id = cleared[i].sendOptions?.clientMessageId
+        if (typeof id !== 'string' || id.length === 0) continue
+        const at = this._queuedClientMessageIds.lastIndexOf(id)
+        if (at !== -1) this._queuedClientMessageIds.splice(at, 1)
+        if (!this._queuedClientMessageIds.includes(id)) this._queuedFollowUpText.delete(id)
+      }
       // Report a DESCENDING queueLength as each item is removed (cleared.length
       // - 1, - 2, … 0) so the field keeps its documented "count remaining AFTER
       // this item left" meaning — matching dequeueNextOutgoing. The array is
       // already spliced empty, so derive the count from the index rather than
       // reading `_outgoingQueue.length` (which would report 0 for every item).
+      // #10104: plus the shifted items still to be announced: a client holds them as queued
+      // until their own `interrupted` event, and a count below what it holds would make it trim
+      // them early. An item already announced as flushed whose window is still open (a Stop
+      // from inside its own `message_dequeued` listener) is counted too: a count above the
+      // client's never trims, so that is harmless.
+      const shifted = reason === 'interrupted' ? this._dequeuesInFlight : 0
       cleared.forEach((item, i) => {
         const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
           ? item.sendOptions.clientMessageId
           : undefined
         this._emitMessageDequeued({
           clientMessageId,
-          queueLength: cleared.length - i - 1,
+          queueLength: shifted + cleared.length - i - 1,
           reason,
           ...(reason === 'cancelled' ? { notSentReason: 'start_failed' } : {}),
         })
