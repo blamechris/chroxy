@@ -4053,7 +4053,11 @@ button.sidebar-token-view-session-row:hover {
   line-height: 1;
   cursor: pointer;
   position: relative;
+  /* #10095: the row must never squeeze a control: its hit area is sized for these widths. */
+  flex-shrink: 0;
   min-width: 30px;
+  /* above the row's timestamp (an opacity stacking context that otherwise paints over the lower half) */
+  z-index: 1;
 }
 
 /* #10095: keep the small visual, give the pointer a 44x44 minimum hit area. The two targets
@@ -4084,6 +4088,8 @@ button.sidebar-token-view-session-row:hover {
 
 .msg-queued-cancel {
   position: relative;
+  z-index: 1;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;

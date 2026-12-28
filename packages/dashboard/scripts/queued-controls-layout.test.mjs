@@ -38,7 +38,7 @@ describe('queued controls hit areas (#10095)', () => {
         name: 'queued-controls-fixture',
         configureServer(server) {
           server.middlewares.use(async (req, res, next) => {
-            if (req.url !== '/__queued-controls') return next()
+            if (req.url.split('?')[0] !== '/__queued-controls') return next()
             try {
               const html = await server.transformIndexHtml(req.url, '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/scripts/queued-controls-layout.fixture.tsx"></script></body></html>')
               res.setHeader('Content-Type', 'text/html')
@@ -59,59 +59,64 @@ describe('queued controls hit areas (#10095)', () => {
     try { await browser?.close() } finally { await vite?.close() }
   })
 
-  async function withPage(fn) {
-    const page = await browser.newPage({ viewport: { width: 800, height: 700 } })
+  // The chat column: roomy; the narrowest window the dashboard supports (320px, where the viewport is
+  // the column too, see small-window-layout.test.mjs); and 240px, narrower than any supported layout.
+  const WIDTHS = [600, 320, 240]
+
+  async function withPage(width, fn) {
+    const page = await browser.newPage({ viewport: { width: Math.min(800, width), height: 700 } })
     try {
       page.setDefaultTimeout(10000)
-      await page.goto(url)
+      await page.goto(`${url}?width=${width}`)
       await fn(page, await boxes(page))
     } finally {
       await page.close()
     }
   }
 
-  test('the controls keep their small visual size', () => withPage((page, b) => {
-    assert.ok(b.cancel.width <= 20 && b.cancel.height <= 20, `cancel is ${b.cancel.width}x${b.cancel.height}`)
-    assert.ok(b.edit.height < 30 && b.restore.height < 30, 'edit buttons stay compact')
-  }))
+  const IDS = { edit: 'msg-queued-edit-q1', cancel: 'msg-queued-cancel-q1', restore: 'msg-not-sent-restore-n1' }
 
-  test('every control resolves its own 44x44 area around its centre', () => withPage(async (page, b) => {
-    for (const [name, box, id] of [['edit', b.edit, 'msg-queued-edit-q1'], ['cancel', b.cancel, 'msg-queued-cancel-q1'], ['restore', b.restore, 'msg-not-sent-restore-n1']]) {
-      const cx = (box.left + box.right) / 2
-      const cy = (box.top + box.bottom) / 2
-      // (Below a button the row's timestamp paints on top; it is not a control, so only above is probed.)
-      for (const [dx, dy] of [[0, 0], [21, 0], [-21, 0], [0, -10]]) {
-        // Inside the 44px square, clear of the neighbour, the point is this control's.
-        if (name === 'edit' && dx > 0 && cx + dx > b.cancel.left - 13) continue
-        if (name === 'cancel' && dx < 0 && cx + dx < b.edit.right + 7) continue
-        assert.equal(await targetAt(page, cx + dx, cy + dy), id, `${name} at (${dx},${dy})`)
+  for (const width of WIDTHS) {
+    test(`${width}px: the controls keep their size (nothing squeezes them)`, () => withPage(width, (page, b) => {
+      assert.ok(Math.abs(b.cancel.width - 18) < 0.5 && Math.abs(b.cancel.height - 18) < 0.5, `cancel is ${b.cancel.width}x${b.cancel.height}`)
+      assert.ok(b.edit.width >= 29.5 && b.restore.width >= 29.5, `edit is ${b.edit.width}, restore ${b.restore.width}`)
+      assert.ok(b.edit.height < 30 && b.restore.height < 30, 'edit buttons stay compact')
+      assert.ok(b.cancel.left - b.edit.right >= 19.5, `edit and cancel are ${b.cancel.left - b.edit.right}px apart`)
+    }))
+
+    test(`${width}px: the whole 44x44 area of each control, corners and edges included, is its own`, () => withPage(width, async (page, b) => {
+      for (const name of ['edit', 'cancel', 'restore']) {
+        const box = b[name]
+        const cx = (box.left + box.right) / 2
+        const cy = (box.top + box.bottom) / 2
+        const miss = []
+        for (const dx of [-21, -10, 0, 10, 21]) {
+          for (const dy of [-21, -10, 0, 10, 21]) {
+            const got = await targetAt(page, cx + dx, cy + dy)
+            if (got !== IDS[name]) miss.push(`(${dx},${dy}) -> ${got}`)
+          }
+        }
+        assert.deepEqual(miss, [], `${name} area points that are not its own`)
       }
-    }
-  }))
+    }))
 
-  test('the boundary between Edit and Cancel: no point reaches Cancel from Edit, nor the reverse', () => withPage(async (page, b) => {
-    const cy = (b.edit.top + b.edit.bottom) / 2
-    // Edit's own right edge and everything left of the gap midpoint belongs to Edit or nothing, never Cancel.
-    assert.equal(await targetAt(page, b.edit.right - 1, cy), 'msg-queued-edit-q1')
-    assert.equal(await targetAt(page, b.edit.right - 4, cy), 'msg-queued-edit-q1')
-    assert.equal(await targetAt(page, b.cancel.left + 1, cy), 'msg-queued-cancel-q1')
-    // Sweep the whole row between the two boxes: a point is Edit, nothing, or Cancel, in that order only.
-    const order = []
-    for (let x = Math.floor(b.edit.left); x <= Math.ceil(b.cancel.right); x++) order.push(await targetAt(page, x, cy))
-    const seq = order.filter((t, i) => t !== order[i - 1] && t !== null)
-    assert.deepEqual(seq, ['msg-queued-edit-q1', 'msg-queued-cancel-q1'], `sweep order ${JSON.stringify(seq)}`)
-    // No Cancel point lies left of Edit's box, and none of Edit's lie right of Cancel's.
-    const firstCancel = order.indexOf('msg-queued-cancel-q1') + Math.floor(b.edit.left)
-    const lastEdit = order.lastIndexOf('msg-queued-edit-q1') + Math.floor(b.edit.left)
-    assert.ok(lastEdit < firstCancel, `edit ends ${lastEdit}, cancel starts ${firstCancel}`)
-    assert.ok(firstCancel >= b.edit.right, `cancel's area starts at ${firstCancel}, inside Edit's box ending ${b.edit.right}`)
-  }))
+    test(`${width}px: across the row Edit gives way to Cancel once, with no Cancel point inside Edit's box`, () => withPage(width, async (page, b) => {
+      const cy = (b.edit.top + b.edit.bottom) / 2
+      const order = []
+      for (let x = Math.floor(b.edit.left); x <= Math.ceil(b.cancel.right); x++) order.push(await targetAt(page, x, cy))
+      const seq = order.filter((t, i) => t !== order[i - 1] && t !== null)
+      assert.deepEqual(seq, [IDS.edit, IDS.cancel], `sweep order ${JSON.stringify(seq)}`)
+      const firstCancel = order.indexOf(IDS.cancel) + Math.floor(b.edit.left)
+      assert.ok(firstCancel >= b.edit.right, `cancel's area starts at ${firstCancel}, inside Edit's box ending ${b.edit.right}`)
+    }))
 
-  test('a real press on Edit\'s right edge and Cancel\'s left edge reaches the right handler only', () => withPage(async (page, b) => {
-    const cy = (b.edit.top + b.edit.bottom) / 2
-    await page.mouse.click(b.edit.right - 1, cy)
-    await page.mouse.click(b.cancel.left + 1, cy)
-    await page.mouse.click((b.restore.left + b.restore.right) / 2, (b.restore.top + b.restore.bottom) / 2)
-    assert.deepEqual(await page.evaluate(() => window.__clicks), ['edit:q1', 'cancel:q1', 'restore:n1'])
-  }))
+    test(`${width}px: real presses on Edit's right half, Cancel's left half and the not-sent Edit reach only their own handler`, () => withPage(width, async (page, b) => {
+      const cy = (b.edit.top + b.edit.bottom) / 2
+      await page.mouse.click(b.edit.right - 1, cy)
+      await page.mouse.click((b.edit.left + b.edit.right) / 2 + 21, cy) // the report's point: 21px right of Edit's centre
+      await page.mouse.click(b.cancel.left + 1, cy)
+      await page.mouse.click((b.restore.left + b.restore.right) / 2, (b.restore.bottom + 10))
+      assert.deepEqual(await page.evaluate(() => window.__clicks), ['edit:q1', 'edit:q1', 'cancel:q1', 'restore:n1'])
+    }))
+  }
 })
