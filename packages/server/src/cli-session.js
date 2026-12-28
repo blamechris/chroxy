@@ -992,10 +992,11 @@ export class CliSession extends BaseSession {
    * Queue a send in the outgoing queue (`enqueueOutgoingMessage`: the cap and the
    * `message_queued` mirror) and report the admission. Shared by every route that
    * queues rather than writes: busy, a dequeue window, and a child that is not ready.
+   * `announce` is passed to `enqueueOutgoingMessage` (whether `message_queued` is emitted).
    * @returns {boolean} true when queued, false when the queue was full.
    */
-  _queueSend(prompt, attachments, options) {
-    const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions: options })
+  _queueSend(prompt, attachments, options, { announce = true } = {}) {
+    const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions: options }, { announce })
     reportInputAdmission(options, queued
       ? { status: 'queued', delivery: 'queued' }
       : {
@@ -1069,11 +1070,16 @@ export class CliSession extends BaseSession {
       // queue, behind everything already waiting there (startup input, follow-ups typed
       // during an earlier turn), with the same bookkeeping as a send-while-busy:
       // `message_queued`, the restart not-sent record, Stop, `cancel_queued`, the cap.
+      // When nothing is queued or on its way, the only wait is the child coming up: the
+      // item is then held without a `message_queued`, so the client keeps the turn it
+      // optimistically started (thinking indicator) through the start instead of a
+      // Queued badge that the flush removes before the first `stream_start`.
       if (!redispatch) {
+        const announce = this._isBusy || this.hasDequeueInFlight || this._outgoingQueue.length > 0
         // #4828: session-scoped when init has fired (queuing typically happens
         // pre-init or during respawn — both can race with the binding).
         ;(this._log || log).info('Process not ready, queuing message')
-        if (!this._queueSend(prompt, attachments, options)) return
+        if (!this._queueSend(prompt, attachments, options, { announce })) return
       }
 
       // #9267: the restart above can finish its warmup synchronously (an existing
@@ -2812,8 +2818,9 @@ export class CliSession extends BaseSession {
    * (#4602): respawning at stop time fights the thing the user just asked for.
    * But nothing else restarted the child either, so the next sendMessage hit
    * the `!_processReady` branch, was queued (then in a startup queue, since
-   * #10103 in the outgoing queue) — and stranded there forever, because the queue only drains on a start() warmup or after a
-   * `result`, and with no child neither can ever fire. The follow-up was
+   * #10103 in the outgoing queue) — and stranded there forever, because the
+   * queue only drains on a start() warmup or after a `result`, and with no
+   * child neither can ever fire. The follow-up was
    * silently eaten and the 4th one discarded outright ("queue full"). Stop
    * ended the conversation instead of interrupting a turn.
    *

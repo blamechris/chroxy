@@ -1516,10 +1516,23 @@ export class BaseSession extends EventEmitter {
    * Emits `message_queued` (transient; mirrored to clients via the normalizer)
    * on success so both clients can render the queued bubble.
    *
+   * #10103: `announce: false` holds the item with every other piece of bookkeeping
+   * (cap, id index, follow-up text, Stop, `cancel_queued`, the not-sent record) but
+   * emits no `message_queued`. For a send that waits for nothing but a child coming
+   * up (empty queue, nothing in flight): the client keeps showing the turn it
+   * optimistically started instead of a Queued badge that the flush would remove
+   * long before the first `stream_start`.
+   *
+   * `sendOptions.onQueuedNotSent(reason)`, when given, is called once if the item
+   * leaves the queue WITHOUT being sent (a Stop, `cancel_queued`, a refusal at flush,
+   * a cleared queue), with the not-sent reason. It is a local callback, never put on
+   * the wire, like `admitAtFlush`.
+   *
    * @param {{ prompt: any, attachments?: any, sendOptions?: object }} item
+   * @param {{ announce?: boolean }} [opts]
    * @returns {boolean} true if the message was queued, false on overflow.
    */
-  enqueueOutgoingMessage({ prompt, attachments, sendOptions } = {}) {
+  enqueueOutgoingMessage({ prompt, attachments, sendOptions } = {}, { announce = true } = {}) {
     if (this._outgoingQueue.length >= OUTGOING_QUEUE_MAX) {
       this.emit('error', {
         code: 'queue_full',
@@ -1534,13 +1547,32 @@ export class BaseSession extends EventEmitter {
       this._queuedClientMessageIds.push(opts.clientMessageId)
       this._queuedFollowUpText.set(opts.clientMessageId, typeof prompt === 'string' ? prompt : '')
     }
-    this.emit('message_queued', {
-      clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
-      text: typeof prompt === 'string' ? prompt : '',
-      queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
-    })
-    ;(this._log || log).info(`Queued follow-up message (${this._outgoingQueue.length} pending)`)
+    if (announce) {
+      this.emit('message_queued', {
+        clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
+        text: typeof prompt === 'string' ? prompt : '',
+        queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
+      })
+    }
+    ;(this._log || log).info(`Queued follow-up message (${this._outgoingQueue.length} pending${announce ? '' : ', not announced'})`)
     return true
+  }
+
+  /**
+   * #10103: tell the sender that a queued item left the queue without being sent
+   * (`sendOptions.onQueuedNotSent`, see `enqueueOutgoingMessage`). A throwing
+   * callback is logged and ignored: it must not stop the queue's own bookkeeping.
+   * @param {{ sendOptions?: { onQueuedNotSent?: (reason: string) => void } }} item
+   * @param {string} reason
+   */
+  _notifyQueuedNotSent(item, reason) {
+    const cb = item?.sendOptions?.onQueuedNotSent
+    if (typeof cb !== 'function') return
+    try {
+      cb(reason)
+    } catch (err) {
+      ;(this._log || log).warn(`onQueuedNotSent callback threw: ${err?.message || err}`)
+    }
   }
 
   /**
@@ -1673,6 +1705,7 @@ export class BaseSession extends EventEmitter {
       const cancelByStop = () => {
         const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1
         this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'interrupted' })
+        this._notifyQueuedNotSent(item, 'interrupted')
         ;(this._log || log).info(`Cancelled dequeued follow-up before its send: Stop (${remaining} remaining)`)
         release()
         this._continueDrainAfterRefusal()
@@ -1715,6 +1748,7 @@ export class BaseSession extends EventEmitter {
           const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
           this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
           if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
+          this._notifyQueuedNotSent(item, 'refused')
           ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
           release()
           this._continueDrainAfterRefusal()
@@ -1745,6 +1779,10 @@ export class BaseSession extends EventEmitter {
    * bookkeeping as an enqueue (id index, follow-up text) and exactly one `message_queued`
    * (it already emitted `message_dequeued`, so a client shows it as waiting again). Not
    * subject to the cap: refusing it would lose an admitted send.
+   *
+   * #10103: `sendOptions.onQueuedAgain()`, when given, is called: its flush-time admission
+   * (`admitAtFlush`) already ran and may have treated the send as begun, but it is waiting
+   * again, and a restart now would drop it unsent.
    */
   _requeueDequeuedFirst({ prompt, attachments, sendOptions }) {
     const opts = sendOptions || {}
@@ -1758,6 +1796,13 @@ export class BaseSession extends EventEmitter {
       text: typeof prompt === 'string' ? prompt : '',
       queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
     })
+    if (typeof opts.onQueuedAgain === 'function') {
+      try {
+        opts.onQueuedAgain()
+      } catch (err) {
+        ;(this._log || log).warn(`onQueuedAgain callback threw: ${err?.message || err}`)
+      }
+    }
   }
 
   /**
@@ -1861,9 +1906,12 @@ export class BaseSession extends EventEmitter {
     if (emit && reason === 'interrupted') this._queueStopGen++
     if (this._outgoingQueue.length === 0) return 0
     const cleared = this._outgoingQueue.splice(0)
+    const notSentReason = reason === 'interrupted' ? 'interrupted' : reason === 'cancelled' ? 'start_failed' : reason
     if (!emit) {
       this._queuedClientMessageIds.length = 0
       this._queuedFollowUpText.clear()
+      // #10103: discarded silently, still not sent.
+      for (const item of cleared) this._notifyQueuedNotSent(item, notSentReason)
     } else {
       // #10104: drop only the cleared entries from the id index, before any event, so a listener
       // reads a consistent index; a shifted item's id leaves it with its own event.
@@ -1895,6 +1943,7 @@ export class BaseSession extends EventEmitter {
           reason,
           ...(reason === 'cancelled' ? { notSentReason: 'start_failed' } : {}),
         })
+        this._notifyQueuedNotSent(item, notSentReason)
       })
       ;(this._log || log).info(`Cleared ${cleared.length} queued follow-up message(s) (${reason})`)
     }
@@ -1933,10 +1982,11 @@ export class BaseSession extends EventEmitter {
       (item) => item.sendOptions?.clientMessageId === clientMessageId,
     )
     if (idx === -1) return false
-    this._outgoingQueue.splice(idx, 1)
+    const [item] = this._outgoingQueue.splice(idx, 1)
     // #10108: an item shifted for dispatch is still waiting to client eyes; count it.
     const remaining = this._outgoingQueue.length + this._dequeuesInFlight
     this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'cancelled' })
+    this._notifyQueuedNotSent(item, 'cancelled')
     ;(this._log || log).info(`Cancelled queued follow-up message ${clientMessageId} (${remaining} remaining)`)
     return true
   }

@@ -95,17 +95,42 @@ describe('CliSession: startup input and send-while-busy input leave in arrival o
     assert.deepEqual(writes, ['P1', 'P2', 'B', 'C'])
   })
 
-  it('startup input is announced like any queued send: message_queued, then a flush dequeue', async (t) => {
+  it('the first startup input is held unannounced (it is the turn being started); input behind it is announced', async (t) => {
     const { s, events } = make(t)
     const admissions = []
     await send(s, 'P1', 'p1', { onInputAdmission: (a) => admissions.push(a) })
-    await send(s, 'P2', 'p2')
-    assert.deepEqual(events, [['queued', 'p1', 1], ['queued', 'p2', 2]])
+    assert.deepEqual(events, [], 'nothing queued ahead of P1 and nothing in flight: no message_queued')
     assert.deepEqual(admissions, [{ status: 'queued', delivery: 'queued' }])
+    await send(s, 'P2', 'p2')
+    assert.deepEqual(events, [['queued', 'p2', 2]], 'P2 waits behind P1: announced, and the count includes P1')
     s.start()
     await settle()
-    assert.deepEqual(events.slice(2), [['dequeued', 'p1', 'flush', undefined]])
+    assert.deepEqual(events.slice(1), [['dequeued', 'p1', 'flush', undefined]])
     assert.deepEqual(admissions.at(-1), { status: 'accepted', delivery: 'dispatch_started' })
+  })
+
+  it('a send after a Stop that revives the child is not announced as queued: the client keeps its working indicator', async (t) => {
+    const ctx = make(t)
+    const { s, writes, events } = ctx
+    s.start()
+    await send(s, 'A', 'a')
+    s.interrupt()
+    ctx.clearTimers()
+    s._child.emit('close', 0) // the stopped child exits; the session is revivable
+    assert.equal(s._stoppedByUser, true)
+    writes.length = 0
+    const wire = []
+    s.on('message_queued', (e) => wire.push(['message_queued', e.clientMessageId]))
+    s.on('message_dequeued', (e) => wire.push(['message_dequeued', e.clientMessageId, e.reason]))
+    await send(s, 'N', 'n')
+    await settle()
+    ctx.clearTimers()
+    // The frames a client sees for N: no message_queued (which would retire the turn it
+    // optimistically started), then the flush. The same frames are replayed through the
+    // store-core handlers in packages/store-core/src/handlers/outgoing-queue-revival-send.test.ts.
+    assert.deepEqual(wire, [['message_dequeued', 'n', 'flush']])
+    assert.deepEqual(writes, ['N'])
+    assert.equal(events.some((e) => e[0] === 'queued' && e[1] === 'n'), false)
   })
 
   it('startup input is in the queue snapshot, the restart not-sent list and the restart blockers', async (t) => {
@@ -138,7 +163,7 @@ describe('CliSession: startup input and send-while-busy input leave in arrival o
     await send(s, 'P2', 'p2')
     s.interrupt()
     assert.equal(s._outgoingQueue.length, 0)
-    assert.deepEqual(events.slice(2), [['dequeued', 'p1', 'interrupted', undefined], ['dequeued', 'p2', 'interrupted', undefined]])
+    assert.deepEqual(events.filter((e) => e[0] === 'dequeued'), [['dequeued', 'p1', 'interrupted', undefined], ['dequeued', 'p2', 'interrupted', undefined]])
     s.start()
     await settle()
     assert.deepEqual(writes, [], 'nothing the Stop cancelled reaches the child')

@@ -510,3 +510,74 @@ describe('a queued send refused at flush reports in the order a client needs (#1
     assert.deepEqual(await run({ admitAtFlush: () => false }, 'hello'), ['dequeued:cancelled:refused'])
   })
 })
+
+describe('onQueuedNotSent: a queued item that leaves the queue unsent tells its sender (#10103)', () => {
+  function withItem(extra = {}) {
+    const s = new FakeSession()
+    s.on('error', () => {})
+    s.sendMessage('running')
+    const reasons = []
+    s.sendMessage('held', undefined, { clientMessageId: 'h', onQueuedNotSent: (r) => reasons.push(r), ...extra })
+    return { s, reasons }
+  }
+
+  it('a Stop (clearOutgoingQueue)', () => {
+    const { s, reasons } = withItem()
+    s.clearOutgoingQueue()
+    assert.deepEqual(reasons, ['interrupted'])
+  })
+
+  it('a start that failed while sends were held (ACP, reason cancelled)', () => {
+    const { s, reasons } = withItem()
+    s.clearOutgoingQueue({ reason: 'cancelled' })
+    assert.deepEqual(reasons, ['start_failed'])
+  })
+
+  it('a silent discard (emit: false)', () => {
+    const { s, reasons } = withItem()
+    s.clearOutgoingQueue({ emit: false })
+    assert.deepEqual(reasons, ['interrupted'])
+  })
+
+  it('cancel_queued', () => {
+    const { s, reasons } = withItem()
+    assert.equal(s.cancelQueuedMessage('h'), true)
+    assert.deepEqual(reasons, ['cancelled'])
+  })
+
+  it('a refusal at flush', async () => {
+    const { s, reasons } = withItem({ admitAtFlush: () => false })
+    s.completeTurn()
+    await tick()
+    assert.deepEqual(reasons, ['refused'])
+  })
+
+  it('a Stop after the shift, before the deferred send', async () => {
+    const { s, reasons } = withItem()
+    s.completeTurn()
+    s.clearOutgoingQueue()
+    await tick()
+    assert.deepEqual(reasons, ['interrupted'])
+  })
+
+  it('never for a flushed (sent) item, and a throwing callback does not stop the flush', async () => {
+    const { s, reasons } = withItem()
+    s.completeTurn()
+    await tick()
+    assert.deepEqual(reasons, [])
+    assert.deepEqual(s.sent.map((x) => x.prompt), ['running', 'held'])
+    const t = withItem({ onQueuedNotSent: () => { throw new Error('boom') } })
+    assert.equal(t.s.cancelQueuedMessage('h'), true)
+    assert.equal(t.s._outgoingQueue.length, 0)
+  })
+
+  it('onQueuedAgain: an item put back at the front after its flush tells its sender; a throw is contained', () => {
+    const s = new FakeSession()
+    s.on('error', () => {})
+    let again = 0
+    s._requeueDequeuedFirst({ prompt: 'p', sendOptions: { clientMessageId: 'p', onQueuedAgain: () => { again++ } } })
+    assert.equal(again, 1)
+    s._requeueDequeuedFirst({ prompt: 'q', sendOptions: { clientMessageId: 'q', onQueuedAgain: () => { throw new Error('boom') } } })
+    assert.deepEqual(s._outgoingQueue.map((i) => i.prompt), ['q', 'p'])
+  })
+})

@@ -1057,7 +1057,10 @@ async function handleInput(ws, client, msg, ctx) {
   // that refuses selected context, like BYOK with attachments, is unaffected).
   // It is consumed when the provider ADMITS the input, and also when admission
   // is UNCERTAIN (re-sending the transcript twice is worse than losing it once);
-  // a definite rejection or a throw returns it to pending. While a claim is
+  // a definite rejection or a throw returns it to pending. #10103: an input the
+  // provider QUEUES keeps the claim (`noteContinuationSeedQueued`) until it leaves
+  // the queue: consumed when its send begins, returned to pending when it is dropped
+  // unsent (Stop, `cancel_queued`, a refusal at flush: `onQueuedNotSent`). While a claim is
   // unresolved a second input is REFUSED, so nothing can become the first
   // delivered input without the transcript. The claim is observed through an
   // admission callback passed whenever a seed is claimed, separately from the
@@ -1090,15 +1093,34 @@ async function handleInput(ws, client, msg, ctx) {
     seedSettled = true
     sm.settleContinuationSeed?.(targetSessionId, seedClaim.token, consumed)
   }
+  // #10103: the input waits in the provider's queue; its claim is settled when it leaves.
+  let seedQueued = false
+  const canHoldQueuedSeed = typeof sm.noteContinuationSeedQueued === 'function'
   const observeSeedAdmission = (admission) => {
     if (seedSettled || !admission || typeof admission !== 'object') return
     if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settleSeed(false)
     else if (
       (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
-      (admission.status === 'queued' && admission.delivery === 'queued') ||
       (admission.status === 'uncertain' && admission.delivery === 'unknown')
     ) settleSeed(true)
+    else if (admission.status === 'queued' && admission.delivery === 'queued') {
+      if (!canHoldQueuedSeed) settleSeed(true)
+      else if (!seedQueued) {
+        seedQueued = true
+        sm.noteContinuationSeedQueued(targetSessionId, seedClaim.token)
+      }
+    }
   }
+  const seedSendOptions = seedClaim
+    ? {
+        // Before the queued input's send begins: the claim goes back to in flight.
+        admitAtFlush: () => !seedQueued || seedSettled || sm.noteContinuationSeedDispatching?.(targetSessionId, seedClaim.token) !== false,
+        onQueuedNotSent: () => settleSeed(false),
+        // Back in the queue after its flush (the child went away in the dispatch tick):
+        // not sent yet, so the seed is again written unclaimed until the next flush.
+        onQueuedAgain: () => { if (seedQueued && !seedSettled) sm.noteContinuationSeedQueued?.(targetSessionId, seedClaim.token) },
+      }
+    : null
   let dispatchText
   try {
     const dispatchContext = seedClaim
@@ -1209,6 +1231,7 @@ async function handleInput(ws, client, msg, ctx) {
       clientMessageId: messageId,
       ...(inputRecord || seedClaim ? { onInputAdmission } : {}),
       ...(preparedContext?.context ? { context: preparedContext.context } : {}),
+      ...(seedSendOptions || {}),
       isAuthorized: authorizedFor(ctx, client),
     })
   } catch (err) {
@@ -1250,9 +1273,11 @@ async function handleInput(ws, client, msg, ctx) {
   // app-server); one that does not is treated as having taken the input once its
   // call settles (a rejected call included: no signal means uncertain, and
   // uncertain counts as consumed). A synchronous return settles it now.
-  if (!seedSettled) {
+  // A queued input (#10103) is settled when it leaves the queue, not here.
+  if (!seedSettled && !seedQueued) {
     if (sendResult && typeof sendResult.then === 'function') {
-      sendResult.then(() => settleSeed(true), () => settleSeed(true))
+      const settleUnlessQueued = () => { if (!seedQueued) settleSeed(true) }
+      sendResult.then(settleUnlessQueued, settleUnlessQueued)
     } else {
       settleSeed(true)
     }
