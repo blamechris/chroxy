@@ -55,7 +55,8 @@ const body = `
   ${section('  const handleRemoveAttachment =', '  const handleKeyPress =')}
   ${section('  const addAttachment =', '  const handleCamera =')}
   ${section('  const handleSendImpl =', '  // Refresh the live implementation')}
-  publishApi({setActiveSessionId,setTranscript,handleMicPress,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
+  ${section('  const handleRestoreNotSent =', '  const toggleSelection =')}
+  publishApi({handleRestoreNotSent,setActiveSessionId,setTranscript,handleMicPress,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
 `;
 const ui = `  return <View>      {composerRecovery && (
         <View style={styles.composerRecovery} testID="composer-recovery" accessibilityRole="alert">
@@ -651,4 +652,18 @@ describe('per-session composer drafts (#9950)', () => {
         expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['late']);
         act(() => t.unmount());
     });
+});
+
+// #10088: Edit on a "Not sent" bubble puts its text back, only into an empty composer.
+it('the Edit on a not-sent bubble restores its text into an empty composer, and never over a draft', () => {
+    const tree = mount();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    act(() => api.handleRestoreNotSent('b1', 'unsent text'));
+    expect(api.inputRef.current.getValue()).toBe('unsent text');
+    expect(alert).not.toHaveBeenCalled();
+    act(() => api.handleRestoreNotSent('b2', 'another unsent'));
+    expect(api.inputRef.current.getValue()).toBe('unsent text');
+    expect(alert).toHaveBeenCalledTimes(1);
+    alert.mockRestore();
+    act(() => tree.unmount());
 });

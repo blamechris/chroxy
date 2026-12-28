@@ -1702,6 +1702,7 @@ export declare const ServerInputAckSchema: z.ZodObject<{
     acceptedAt: z.ZodOptional<z.ZodNumber>;
     retentionExpiresAt: z.ZodOptional<z.ZodNumber>;
     dedupScope: z.ZodLiteral<"process">;
+    afterQueued: z.ZodOptional<z.ZodLiteral<true>>;
     reason: z.ZodOptional<z.ZodString>;
     message: z.ZodOptional<z.ZodString>;
     context: z.ZodOptional<z.ZodObject<{

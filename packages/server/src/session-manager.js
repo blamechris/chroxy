@@ -6938,6 +6938,21 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #10088: a send recorded as a user message when it was acknowledged `queued` was later
+   * turned away before it ran. Mark it not sent so a replay, or another device, does not show
+   * the rejected attempt as sent (and a resend as a duplicate).
+   * @param {string} sessionId
+   * @param {string} messageId - the send's `clientMessageId`
+   * @param {string} reason - one of NOT_SENT_REASONS
+   * @returns {boolean} true when an entry was newly marked
+   */
+  markUserInputNotSent(sessionId, messageId, reason) {
+    const marked = this._history.markUserInputNotSent(sessionId, messageId, reason)
+    if (marked) this._schedulePersist()
+    return marked
+  }
+
+  /**
    * #8362: the server accepted an answer to a `user_question`. Records it on the
    * history entry (so the restore-time sweep does not call it interrupted) and
    * schedules a persist, since a restart can follow immediately and the question

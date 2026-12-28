@@ -1113,8 +1113,8 @@ export class CliSession extends BaseSession {
       // admission instead of queuing it behind a child that is not coming
       // back on its own. Messages already sitting in `_pendingQueue` from
       // BEFORE this refusal are untouched (their admission was already
-      // reported as `queued`, and `onInputAdmission` is final after its first
-      // call) — they stay queued and are delivered FIFO by the warmup drain
+      // reported as `queued`; the input handler takes the later flush's admission as the
+      // final outcome, #10088) — they stay queued and are delivered FIFO by the warmup drain
       // once a future revival actually spawns.
       if (this._spawnRefusal) {
         reportInputAdmission(options, spawnRefusalAdmission(this._spawnRefusal))

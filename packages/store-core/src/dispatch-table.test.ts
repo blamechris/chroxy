@@ -6,6 +6,8 @@ import {
   DISPATCH_TABLE_TYPES,
   type ClientStoreAdapter,
 } from './dispatch-table'
+import { isRefusedNotSent, canRestoreNotSent, restorableNotSentIds, MAX_INPUT_DELIVERY_RECORDS } from './input-delivery'
+import { restoreRefusedNotSent } from './handlers/outgoing-queue'
 import type {
   ChatMessage,
   SessionInfo,
@@ -2677,6 +2679,102 @@ describe('shared dispatch table', () => {
       expect((env.sessions.s1.messages as Array<{ content: string }>)[0]!.content)
         .toBe('Not sent \u2014 Stop discarded 1 queued message: \u201cgone\u201d')
       expect(env.sessions.s1.interruptedQueued).toEqual([])
+    })
+
+    describe('a queued send turned away before it ran keeps its text (#10088)', () => {
+      const bubble = { id: 'b', type: 'user_input', content: 'the unsent text', timestamp: 1 }
+      const env0 = (queuedMessages: unknown[] = []) => makeAdapter({
+        sessions: { s1: { sessionId: 's1', messages: [bubble], queuedMessages, inputDeliveries: {} } } as never,
+      })
+      const ack = (env: ReturnType<typeof makeAdapter>, status: string, delivery: string, retrySafe = false) =>
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'b', status, delivery, retrySafe, dedupScope: 'process' })
+      const bubbles = (env: ReturnType<typeof makeAdapter>) => env.sessions.s1.messages as Array<{ id: string; notSent?: string }>
+      const rec = (env: ReturnType<typeof makeAdapter>) => (env.sessions.s1.inputDeliveries as Record<string, any>).b
+
+      it('queued, then a retry-safe rejection: the bubble stays, marked not sent', () => {
+        const env = env0()
+        ack(env, 'queued', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)).toHaveLength(1)
+        expect(bubbles(env)[0]!.notSent).toBe('refused')
+        expect(isRefusedNotSent(rec(env))).toBe(true)
+      })
+
+      it('queued, then duplicate/queued, then a rejection: the same', () => {
+        const env = env0()
+        ack(env, 'queued', 'queued')
+        ack(env, 'duplicate', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)[0]!.notSent).toBe('refused')
+      })
+
+      it('queued, then accepted: nothing is marked, and a stray later rejection is not for a held entry', () => {
+        const env = env0()
+        ack(env, 'queued', 'queued')
+        ack(env, 'accepted', 'dispatch_started')
+        expect(bubbles(env)[0]!.notSent).toBeUndefined()
+        expect(isRefusedNotSent(rec(env))).toBe(false)
+      })
+
+      it('a rejection naming an id the daemon still holds queued changes nothing', () => {
+        const env = env0([{ clientMessageId: 'b', text: 'the unsent text', queuedAt: 1, status: 'confirmed' }])
+        ack(env, 'queued', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)).toHaveLength(1)
+        expect(bubbles(env)[0]!.notSent).toBeUndefined()
+        expect((env.sessions.s1.queuedMessages as unknown[])).toHaveLength(1)
+      })
+
+      it('a rejection naming a still-queued id is ignored for state, so a later replay does not mark it', () => {
+        const env = env0([{ clientMessageId: 'b', text: 'the unsent text', queuedAt: 1, status: 'confirmed' }])
+        ack(env, 'queued', 'queued')
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(rec(env).status).toBe('queued')
+        expect(canRestoreNotSent(rec(env))).toBe(false)
+        // a history replay re-applies "not sent" from the delivery records
+        const replayed = restoreRefusedNotSent(env.sessions.s1.messages as never, env.sessions.s1.messages as never, env.sessions.s1.inputDeliveries as never)
+        expect((replayed as Array<{ id: string; notSent?: string }>)[0]!.notSent).toBeUndefined()
+      })
+
+      it('B queued, then its record evicted, then the flagged retry-safe rejection: the bubble is kept and B is restorable', () => {
+        const env = env0()
+        ack(env, 'queued', 'queued')
+        for (let i = 0; i < 130; i++) {
+          dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: `other-${i}`, status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process' })
+        }
+        expect(rec(env)).toBeUndefined()
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'b', queueLength: 0, reason: 'cancelled', notSentReason: 'refused' })
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'b', status: 'rejected', delivery: 'not_dispatched', retrySafe: true, afterQueued: true, dedupScope: 'process' })
+        expect(bubbles(env)).toHaveLength(1)
+        expect(bubbles(env)[0]!.notSent).toBe('refused')
+        expect(rec(env)).toMatchObject({ status: 'rejected', retrySafe: true, wasQueued: true })
+        expect(restorableNotSentIds(env.sessions.s1.inputDeliveries as never).has('b')).toBe(true)
+      })
+
+      it('a retry-safe rejection without afterQueued and with no prior record still removes the bubble', () => {
+        const env = env0()
+        dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'b', status: 'rejected', delivery: 'not_dispatched', retrySafe: true, dedupScope: 'process' })
+        expect(bubbles(env)).toHaveLength(0)
+      })
+
+      it('a queued /model refused at flush: frames in the server order (queued entry, queued ack, dequeue cancelled/refused, rejection) leave a marked, restorable bubble', () => {
+        const env = env0()
+        dispatch(env, { type: 'message_queued', sessionId: 's1', clientMessageId: 'b', text: 'the unsent text', queueLength: 1 })
+        ack(env, 'queued', 'queued')
+        expect((env.sessions.s1.queuedMessages as unknown[]).length).toBe(1)
+        dispatch(env, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'b', queueLength: 0, reason: 'cancelled', notSentReason: 'refused' })
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)).toHaveLength(1)
+        expect(bubbles(env)[0]!.notSent).toBe('refused')
+        expect(rec(env)).toMatchObject({ status: 'rejected', retrySafe: true, wasQueued: true })
+        expect(restorableNotSentIds(env.sessions.s1.inputDeliveries as never).has('b')).toBe(true)
+      })
+
+      it('an immediate retry-safe rejection of a send that was never queued still removes the bubble', () => {
+        const env = env0()
+        ack(env, 'rejected', 'not_dispatched', true)
+        expect(bubbles(env)).toHaveLength(0)
+      })
     })
 
     it('routes a late input acknowledgement to the matching session/request (#7822)', () => {

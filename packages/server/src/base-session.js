@@ -1289,7 +1289,7 @@ export class BaseSession extends EventEmitter {
     }
     ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
     this.emit('error', { code: 'model_command_refused', message: refusal, recoverable: true })
-    // A queued item's admission was already reported (`queued`); the first report is final.
+    // A queued item's admission was already reported (`queued`). The input handler treats `queued` as provisional: a later report from this re-dispatch (rejected, accepted) is the final outcome.
     reportInputAdmission(sendOptions, {
       status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
       reason: 'model_command_refused', message: refusal,
@@ -1633,8 +1633,14 @@ export class BaseSession extends EventEmitter {
       // #9912: so is a `/model` naming a model the session no longer runs (the
       // model changed while it waited); refused here, not in `sendMessage`, so it
       // is reported as not sent and the drain goes on.
-      if (this._refuseMismatchedModelCommand(item.prompt, item.sendOptions) || !this._admitQueuedItem(item)) {
+      // #10088: the refusal's rejection ack must follow `message_dequeued`, never precede it: a client
+      // still holding the confirmed queue entry reads a rejection naming a held id as a refusal of a
+      // re-used id and ignores it. So the refusal is captured here and reported after the dequeue.
+      let deferredAdmission = null
+      const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
+      if (this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)) {
         this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
+        if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
         ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
         this._continueDrainAfterRefusal()
         return

@@ -79,6 +79,8 @@ export {
   rejectInputDeliveryForConflict,
   isRetrySafeNotDispatched,
   isRefusedNotSent,
+  canRestoreNotSent,
+  restorableNotSentIds,
   MAX_INPUT_DELIVERY_RECORDS,
 } from './input-delivery'
 export type {

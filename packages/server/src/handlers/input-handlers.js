@@ -1113,6 +1113,20 @@ async function handleInput(ws, client, msg, ctx) {
   }
   let sendResult
   let admissionFinal = false
+  // #10088: a `queued` acknowledgement is not the final outcome. The send leaves
+  // the queue and calls `sendMessage` again with these same options, and that
+  // second pass reports its own admission. A client that follows it is sent that as
+  // a second acknowledgement: a definite rejection (retry-safe when the provider says
+  // so), which marks the bubble it already shows "Not sent" with the text still on
+  // screen, or `accepted` / `dispatch_started` when it ran, or `uncertain`. The
+  // composer's draft was released at `queued`; recovery is from the transcript. One
+  // final outcome per id; another `queued` proves nothing and is ignored.
+  let awaitingQueuedOutcome = false
+  // A client built before `queued_outcome_v1` discards its recovery snapshot at `queued`, so
+  // a rejection after it would only remove the bubble with nothing to offer back. It keeps
+  // today's contract: `queued` is final and no acknowledgement follows. The server-side
+  // truth (history mark, released id) is the same for every client.
+  const queuedOutcomeAcks = client.clientCapabilities?.has?.('queued_outcome_v1') === true
   let forwardedEffectsCommitted = false
   const commitForwardedEffects = () => {
     if (forwardedEffectsCommitted) return
@@ -1126,7 +1140,8 @@ async function handleInput(ws, client, msg, ctx) {
   }
   const onInputAdmission = (admission) => {
     observeSeedAdmission(admission)
-    if (!inputRecord || admissionFinal || !admission || typeof admission !== 'object') return
+    if (!inputRecord || !admission || typeof admission !== 'object') return
+    if (admissionFinal && !awaitingQueuedOutcome) return
     const status = admission.status
     const delivery = admission.delivery
     const accepted = (status === 'accepted' && delivery === 'dispatch_started') ||
@@ -1134,13 +1149,29 @@ async function handleInput(ws, client, msg, ctx) {
     const rejected = status === 'rejected' && delivery === 'not_dispatched'
     const uncertain = status === 'uncertain' && delivery === 'unknown'
     if (!accepted && !rejected && !uncertain) return
+    const afterQueued = awaitingQueuedOutcome
+    if (awaitingQueuedOutcome) {
+      if (accepted && status === 'queued') return
+      // A post-queue `uncertain` is the final outcome for a client that follows it; one
+      // that does not has `queued` as its last word.
+      if (uncertain && !queuedOutcomeAcks) return
+      awaitingQueuedOutcome = false
+    } else if (status === 'queued') {
+      awaitingQueuedOutcome = true
+    }
 
     admissionFinal = true
     inputRecord.status = status
     inputRecord.delivery = delivery
+    if (rejected && afterQueued) {
+      // Its user message was recorded and shown to every other device when it was queued.
+      // It will not run: mark it not sent so a replay agrees and the resend is not a duplicate.
+      sm.markUserInputNotSent?.(targetSessionId, messageId, 'refused')
+    }
     if (accepted) {
       inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
-      sendInputAck(ws, ctx, inputRecord)
+      if (afterQueued && !queuedOutcomeAcks) return
+      sendInputAck(ws, ctx, inputRecord, afterQueued ? { afterQueued: true } : {})
       commitForwardedEffects()
       return
     }
@@ -1149,6 +1180,7 @@ async function handleInput(ws, client, msg, ctx) {
       // A lost native acknowledgement is terminal uncertainty, not definite
       // dispatch. Retain the reservation so the same id cannot be retried.
       sendInputAck(ws, ctx, inputRecord, {
+        ...(afterQueued ? { afterQueued: true } : {}),
         retrySafe: false,
         reason: typeof admission.reason === 'string' ? admission.reason : 'provider_admission_uncertain',
         message: typeof admission.message === 'string'
@@ -1158,7 +1190,8 @@ async function handleInput(ws, client, msg, ctx) {
       return
     }
 
-    sendInputAck(ws, ctx, inputRecord, {
+    if (!(afterQueued && !queuedOutcomeAcks)) sendInputAck(ws, ctx, inputRecord, {
+      ...(afterQueued ? { afterQueued: true } : {}),
       status: 'rejected',
       delivery: 'not_dispatched',
       retrySafe: admission.retrySafe === true,

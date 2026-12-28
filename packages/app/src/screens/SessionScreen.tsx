@@ -40,7 +40,7 @@ import type { SessionIntervention } from '@chroxy/store-core';
 // of truth for which message types compact mode hides. Converging mobile onto
 // it (instead of a hand-maintained duplicate of the same tool_use/thinking
 // check) keeps dashboard and mobile from silently drifting.
-import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, ComposerRecoveryQueue } from '@chroxy/store-core';
+import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, restorableNotSentIds as restorableNotSentIdsOf, ComposerRecoveryQueue } from '@chroxy/store-core';
 import { USER_SHELL_PROVIDER } from '@chroxy/protocol';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { SessionPicker } from '../components/SessionPicker';
@@ -301,6 +301,9 @@ export function SessionScreen() {
     () => new Set(queuedMessages.map((m) => m.clientMessageId).filter((id): id is string => !!id)),
     [queuedMessages],
   );
+  // #10088 — the bubbles that may offer Edit: this client's own queued sends turned away retry-safe.
+  const inputDeliveries = useConnectionStore((s) => (s.activeSessionId ? s.sessionStates[s.activeSessionId]?.inputDeliveries : undefined));
+  const restorableNotSentIds = useMemo(() => restorableNotSentIdsOf(inputDeliveries), [inputDeliveries]);
   const handleCancelQueued = useCallback((id: string) => { sendCancelQueued(id); }, [sendCancelQueued]);
   // #5699 — reactive count of queued (unsent) messages, surfaced in the
   // reconnect banner so held input isn't invisible to the user.
@@ -878,6 +881,18 @@ export function SessionScreen() {
       focusComposer: () => inputRef.current?.focus(),
     });
   }, [sendCancelQueued]);
+
+  // #10088 — a send the daemon queued and then turned away stays in the transcript marked
+  // "Not sent"; Edit puts its text back in the composer. Text only (attachments are not
+  // restored), and never over a draft: a non-empty composer is left alone.
+  const handleRestoreNotSent = useCallback((_id: string, text: string) => {
+    if ((inputRef.current?.getValue() ?? '').length > 0 || pendingAttachmentsRef.current.length > 0) {
+      Alert.alert('Finish your current message', 'Send or clear the message you are writing first, then edit the unsent one.');
+      return;
+    }
+    inputRef.current?.setValue(text);
+    inputRef.current?.focus();
+  }, []);
 
   const toggleSelection = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -2193,6 +2208,8 @@ export function SessionScreen() {
                   queuedIds={queuedIds}
                   onCancelQueued={handleCancelQueued}
                   onEditQueued={handleEditQueued}
+                  onRestoreNotSent={handleRestoreNotSent}
+                  restorableNotSentIds={restorableNotSentIds}
                   isPlanPending={isPlanPending}
                   planAllowedPrompts={planAllowedPrompts}
                   onApprovePlan={handleApprovePlan}
@@ -2232,6 +2249,8 @@ export function SessionScreen() {
               queuedIds={queuedIds}
               onCancelQueued={handleCancelQueued}
               onEditQueued={handleEditQueued}
+              onRestoreNotSent={handleRestoreNotSent}
+              restorableNotSentIds={restorableNotSentIds}
               isPlanPending={isPlanPending}
               planAllowedPrompts={planAllowedPrompts}
               onApprovePlan={handleApprovePlan}

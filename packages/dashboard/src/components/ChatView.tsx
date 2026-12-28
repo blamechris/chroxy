@@ -257,6 +257,10 @@ export interface ChatViewProps {
    * and the current text so the composer can be pre-filled.
    */
   onEditQueued?: (id: string, text: string) => void
+  /** #10088: put a not-sent message's text back in the composer (only when it is empty). */
+  onRestoreNotSent?: (id: string, text: string) => void
+  /** #10088: the not-sent bubbles this client may offer Edit on (its own queued sends turned away retry-safe). */
+  restorableNotSentIds?: ReadonlySet<string>
   /**
    * #5953 (epic #5951): label for the in-chat "Agent is working" indicator
    * shown at the streaming tail. The parent derives it from the active session's
@@ -546,6 +550,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   notSent,
   onCancelQueued,
   onEditQueued,
+  onRestoreNotSent,
   queuePosition,
 }: {
   id: string
@@ -576,6 +581,8 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   /** #6628: edit this queued follow-up — reopen its text in the composer and
    *  cancel the queued entry (stable callback from ChatView). */
   onEditQueued?: (id: string, text: string) => void
+  /** #10088: put a not-sent message's text back in the composer (only when it is empty). */
+  onRestoreNotSent?: (id: string, text: string) => void
   /** #6392: 1-based send position among queued follow-ups, shown only when more
    *  than one is queued (so a lone queued message stays a plain "Queued"). */
   queuePosition?: number
@@ -643,6 +650,18 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
         {notSent && type === 'user_input' && (
           <span className="msg-queued" data-testid={`msg-not-sent-${id}`}>
             <span className="msg-queued-label msg-queued-label--not-sent">Not sent</span>
+            {onRestoreNotSent && (
+              <button
+                type="button"
+                className="msg-queued-edit"
+                aria-label="Put the unsent message back in the composer"
+                title="Put the unsent message back in the composer"
+                data-testid={`msg-not-sent-restore-${id}`}
+                onClick={() => onRestoreNotSent(id, content)}
+              >
+                Edit
+              </button>
+            )}
           </span>
         )}
         {queued && !notSent && (
@@ -687,7 +706,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
 /** #8231 — how long after a session/phase change an empty list is believed. */
 export const EMPTY_HINT_SETTLE_MS = 500
 
-function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
+function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, onRestoreNotSent, restorableNotSentIds, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
 
   // #8231 — settle window for the first-run hint: restarts whenever the
@@ -1655,6 +1674,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
                   queuePosition={queuePositions?.get(msg.id)}
                   onCancelQueued={onCancelQueued}
                   onEditQueued={onEditQueued}
+                  onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
                 />
               </MessageRowShell>
             )

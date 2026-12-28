@@ -1056,6 +1056,7 @@ export interface DispatchMessageMap {
     acceptedAt?: number
     retentionExpiresAt?: number
     dedupScope: 'process'
+    afterQueued?: true
     reason?: string
     message?: string
     context?: unknown
@@ -2997,8 +2998,9 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // a turn was running has no `message_queued` / `message_dequeued` coming for it: this
           // acknowledgement is the only word it gets, so the badge leaves with it. The message
           // itself stays in the transcript (the failure that follows is the daemon's own error row);
-          // a refusal also marks it not sent (#9844). An entry the daemon DID queue is acknowledged `queued`, and the flush of
-          // it is never acknowledged a second time (the first final admission is the only one).
+          // a refusal also marks it not sent (#9844). An entry the daemon DID queue is acknowledged `queued`; to a client
+          // that advertises `queued_outcome_v1` its flush is acknowledged once more (#10088): `accepted` when it
+          // ran, or a rejection when it was turned away, which marks the bubble not sent (below).
           const notQueued = delivery?.delivery === 'dispatch_started' || delivery?.delivery === 'not_dispatched'
           // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
           // daemon's `message_queued`, so only its `message_dequeued` or the snapshot may remove it (a
@@ -3016,6 +3018,28 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
         const ownedPendingTurn = session.pendingClientMessageId === msg.clientMessageId
         const heldEntry = session.queuedMessages?.find(
           item => item.clientMessageId === msg.clientMessageId && item.status === 'pending')
+        // #10088: a retry-safe rejection of a send the daemon had ACKNOWLEDGED AS QUEUED. The
+        // composer let go of its draft at `queued`, so the bubble is the only copy of the text:
+        // it stays, marked not sent, instead of being removed for a restore that has no snapshot.
+        // Predicate: the record says the id was queued at some point (`wasQueued`, set by a
+        // `queued` ack, or by the final ack's own `afterQueued` flag, and kept), and no confirmed queue entry still holds it
+        // (a rejection naming a still-queued id, a re-used id refused, changes nothing).
+        if (msg.afterQueued === true || delivery?.wasQueued === true) {
+          const stillQueued = !!session.queuedMessages?.some(
+            item => item.clientMessageId === msg.clientMessageId && item.status === 'confirmed')
+          // The ack is ignored for state too: a saved rejected record would let a later replay mark it.
+          if (stillQueued) return {} as Partial<S>
+          const kept = markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
+          return {
+            inputDeliveries,
+            messages: ownedPendingTurn ? kept.filter(message => message.id !== 'thinking') : kept,
+            queuedMessages: session.queuedMessages?.filter(item => item.clientMessageId !== msg.clientMessageId),
+            ...(ownedPendingTurn
+              ? { streamingMessageId: null, pendingClientMessageId: null, isIdle: true }
+              : {}),
+            ...restoreBusyReasonForUnstartedSend(heldEntry),
+          } as Partial<S>
+        }
         return {
           inputDeliveries,
           messages: session.messages.filter(message =>

@@ -485,3 +485,28 @@ describe('outgoing-message queue (#5936)', () => {
     })
   })
 })
+
+describe('a queued send refused at flush reports in the order a client needs (#10088)', () => {
+  class NativeModelSession extends BaseSession {
+    static nativeModelCommand = true
+    sendMessage() { throw new Error('a refused send must not be dispatched') }
+  }
+  const run = async (sendOptions, prompt = '/model opus') => {
+    const session = new NativeModelSession({ cwd: '/tmp', model: 'sonnet' })
+    const order = []
+    session.on('message_dequeued', (d) => order.push(`dequeued:${d.reason}:${d.notSentReason}`))
+    session.on('error', () => {})
+    session.enqueueOutgoingMessage({ prompt, attachments: [], sendOptions: { clientMessageId: 'q1', ...sendOptions, onInputAdmission: (a) => order.push(`admission:${a.status}:${a.retrySafe}:${a.reason}`) } })
+    session.dequeueNextOutgoing()
+    await new Promise((r) => setImmediate(r))
+    return order
+  }
+
+  it('message_dequeued(cancelled, refused) comes BEFORE the retry-safe rejection', async () => {
+    assert.deepEqual(await run({}), ['dequeued:cancelled:refused', 'admission:rejected:true:model_command_refused'])
+  })
+
+  it('a refusal by the flush-time predicate reports no admission and still emits the dequeue', async () => {
+    assert.deepEqual(await run({ admitAtFlush: () => false }, 'hello'), ['dequeued:cancelled:refused'])
+  })
+})

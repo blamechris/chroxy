@@ -32,6 +32,7 @@ import {
   deriveComposerReadiness,
   providerInputReadinessFallback,
   recoverRejectedComposer,
+  restorableNotSentIds as restorableNotSentIdsOf,
   ComposerRecoveryQueue,
   nextMessageId,
   isSessionStarting,
@@ -468,6 +469,9 @@ export function App() {
   // matched to a bubble (and cancelled); a server-confirmed entry with no local
   // id is rare (another device) and simply renders without a badge here.
   // (`onCancelQueued` is derived below, once the store action is bound.)
+  // #10088: the bubbles that may offer Edit: this client's own queued sends turned away retry-safe.
+  const activeInputDeliveries = useConnectionStore(s => (s.activeSessionId ? s.sessionStates[s.activeSessionId]?.inputDeliveries : undefined))
+  const restorableNotSentIds = useMemo(() => restorableNotSentIdsOf(activeInputDeliveries), [activeInputDeliveries])
   const queuedIds = useMemo(
     () => new Set((queuedMessages || []).map(m => m.clientMessageId).filter((id): id is string => !!id)),
     [queuedMessages],
@@ -2138,6 +2142,23 @@ export function App() {
     [sendCancelQueued, activeSessionId, addInfoNotification],
   )
 
+  // #10088 — a send the daemon queued and then turned away stays in the transcript marked
+  // "Not sent"; Edit puts its text back in the composer. Text only (attachments are not
+  // restored), and never over a draft: a non-empty composer is left alone.
+  const onRestoreNotSent = useCallback(
+    (_id: string, text: string) => {
+      const draft = (activeSessionId ? inputDraftsRef.current.get(activeSessionId) : '') ?? ''
+      if (!activeSessionId || draft.length > 0 || fileAttachmentsRef.current.length > 0 || imageAttachmentsRef.current.length > 0) {
+        addInfoNotification('Send or clear the message you are writing first, then edit the unsent one.')
+        return
+      }
+      setInputDraftValue(text)
+      inputDraftsRef.current.set(activeSessionId, text)
+      syncRestoredComposer(activeSessionId)
+    },
+    [activeSessionId, addInfoNotification],
+  )
+
   // #7423 — stage the session's verified CI status as a composer line. The
   // decision logic (format + draft-clobber guard) lives in `runCiPrefill`; this
   // supplies the same effects `onEditQueued` does, and deliberately shares its
@@ -3637,6 +3658,8 @@ export function App() {
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}
+                        onRestoreNotSent={onRestoreNotSent}
+                        restorableNotSentIds={restorableNotSentIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}
@@ -3699,6 +3722,8 @@ export function App() {
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}
+                        onRestoreNotSent={onRestoreNotSent}
+                        restorableNotSentIds={restorableNotSentIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}

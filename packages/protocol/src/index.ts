@@ -69,11 +69,17 @@ export const CLIENT_CAPABILITIES = {
   // client received before the server learned the input. A client without it is sent
   // none, so its card stays without the input until a full replay, as before.
   //
+  // `queued_outcome_v1` (#10088): the client reads a second `input_ack` for a send the daemon
+  // acknowledged `queued` (`accepted` when it ran, `rejected` / `not_dispatched` when it was
+  // turned away, or `uncertain`). The composer lets go of the draft at `queued`; a retry-safe
+  // rejection after it marks that send's bubble "Not sent", with an Edit that puts its text back
+  // in an empty composer. A client without it gets `queued` as the final ack for the id.
+  //
   // `mcp_resource_read_v1` (#6975): the client sends `mcp_resource_read` and handles the
   // `mcp_resource_content` answer (the dashboard's `@`-picker attaches an MCP resource's
   // text). A client without it is answered with an error and never sent the reply type.
-  desktop: ['console', 'environment_panel', 'agent_monitor', 'diff_viewer', 'voice_input', 'input_context_v1', 'permission_outcome_stopped_v1', 'history_error_replay_v1', 'history_thinking_replay_v1', 'history_question_superseded_v1', 'history_inflight_reply_v1', 'paired_credential_confirmation_v1', 'history_tool_input_backfill_v1', 'mcp_resource_read_v1', STARTUP_RESTORE_REPORT_CAPABILITY] as const,
-  mobile: ['push_notifications', 'biometric_lock', 'voice_input', 'live_activity', 'input_context_v1', 'permission_outcome_stopped_v1', 'history_error_replay_v1', 'history_thinking_replay_v1', 'history_question_superseded_v1', 'history_inflight_reply_v1', 'paired_credential_confirmation_v1', 'history_tool_input_backfill_v1'] as const,
+  desktop: ['console', 'environment_panel', 'agent_monitor', 'diff_viewer', 'voice_input', 'input_context_v1', 'permission_outcome_stopped_v1', 'history_error_replay_v1', 'history_thinking_replay_v1', 'history_question_superseded_v1', 'history_inflight_reply_v1', 'paired_credential_confirmation_v1', 'history_tool_input_backfill_v1', 'queued_outcome_v1', 'mcp_resource_read_v1', STARTUP_RESTORE_REPORT_CAPABILITY] as const,
+  mobile: ['push_notifications', 'biometric_lock', 'voice_input', 'live_activity', 'input_context_v1', 'permission_outcome_stopped_v1', 'history_error_replay_v1', 'history_thinking_replay_v1', 'history_question_superseded_v1', 'history_inflight_reply_v1', 'paired_credential_confirmation_v1', 'history_tool_input_backfill_v1', 'queued_outcome_v1'] as const,
 } as const
 
 /**

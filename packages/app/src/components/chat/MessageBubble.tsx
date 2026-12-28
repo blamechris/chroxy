@@ -135,7 +135,7 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
   );
 }
 
-function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
+function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onRestoreNotSent, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
   message: ChatMessage;
   /**
    * #5938 — true when this `user_input` bubble was sent mid-turn and is sitting
@@ -148,6 +148,8 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
   /** #6628 — edit this queued follow-up before it flushes: reopens its text in
    *  the composer and cancels the queued entry. Receives the id and its text. */
   onEditQueued?: (id: string, text: string) => void;
+  /** #10088 — a not-sent message's text goes back in the composer (when it is empty). */
+  onRestoreNotSent?: (id: string, text: string) => void;
   // #6543 (feature B): `editedInput` carries the operator's per-hunk narrowing
   // from a Write/Edit pre-write-diff review — sent on an Approve so the server
   // writes only the kept hunks. `null`/omitted = no narrowing (a plain response);
@@ -664,6 +666,17 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
       {isUser && message.notSent !== undefined && (
         <View style={styles.queuedRow} testID={`msg-not-sent-${message.id}`}>
           <Text style={styles.notSentLabel}>Not sent</Text>
+          {onRestoreNotSent && (
+            <TouchableOpacity
+              onPress={() => onRestoreNotSent(message.id, typeof message.content === 'string' ? message.content : '')}
+              hitSlop={{ top: 14, bottom: 14, left: 12, right: 12 }}
+              accessibilityRole="button"
+              accessibilityLabel="Put the unsent message back in the composer"
+              testID={`msg-not-sent-restore-${message.id}`}
+            >
+              <Text style={styles.queuedEdit}>Edit</Text>
+            </TouchableOpacity>
+          )}
         </View>
       )}
       {isUser && queued && message.notSent === undefined && (
@@ -981,6 +994,7 @@ export const MessageBubble = React.memo(MessageBubbleImpl, (prev, next) => {
     prev.queued === next.queued &&
     (prev.onCancelQueued == null) === (next.onCancelQueued == null) &&
     (prev.onEditQueued == null) === (next.onEditQueued == null) &&
+    (prev.onRestoreNotSent == null) === (next.onRestoreNotSent == null) &&
     (prev.onRetryStreamStall == null) === (next.onRetryStreamStall == null)
   );
 });

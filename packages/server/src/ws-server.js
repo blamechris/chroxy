@@ -456,7 +456,7 @@ function _isSecureRequest(req) {
  *   { type: 'auth_fail',    reason: '...' }           — auth failed
  *   { type: 'server_mode',  mode: 'cli' }             — which backend mode is active
  *   { type: 'message', messageType, content, tool?, options?, timestamp, code?, subtype?, compactMetadata?, mcpPromptExpansion?, messageId?, attemptedResumeId?, authCause?, stdout?, stderr?, timeoutMs?, retrySafe?, delivery?, kind?, thinkingDurationMs?, thinkingTokens?, thinkingPrecedes?, splits?, historySeq?, notSentReason? }                     — parsed chat message
- *   { type: 'input_ack', sessionId, clientMessageId, status, delivery, retrySafe, retentionExpiresAt?, dedupScope, acceptedAt?, reason?, message?, context? } — #7822 correlated input validation/queue acceptance; never provider completion
+ *   { type: 'input_ack', sessionId, clientMessageId, status, delivery, retrySafe, retentionExpiresAt?, dedupScope, acceptedAt?, afterQueued?, reason?, message?, context? } — #7822 correlated input validation/queue acceptance; never provider completion
  *   { type: 'stream_start', messageId: '...', serverTs?, thinking?, thinkingPrecedes? }        — beginning of streaming response
  *   { type: 'stream_delta', messageId, delta, serverTs?, thinking? }         — token-by-token text
  *   { type: 'stream_end', messageId: '...', serverTs?, thinking?, thinkingDurationMs?, thinkingTokens? }        — streaming response complete

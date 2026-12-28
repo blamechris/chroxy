@@ -1,0 +1,144 @@
+/**
+ * #10088 — a send acknowledged `queued` still owes the client one final outcome.
+ * Turned away after it left the queue, it is rejected (retry-safe) for the same
+ * clientMessageId, once; a queued send that runs gets no rejection.
+ */
+import { describe, it, mock, beforeEach, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { handleSessionMessage } from '../src/ws-message-handlers.js'
+import { SessionManager } from '../src/session-manager.js'
+import { NOT_ADMITTED_ADMISSION } from '../src/base-session.js'
+import { createMockSession, nsCtx } from './test-helpers.js'
+
+const WS = {}
+const tmp = mkdtempSync(join(tmpdir(), 'input-queued-'))
+after(() => rmSync(tmp, { recursive: true, force: true }))
+const QUEUED = { status: 'queued', delivery: 'queued' }
+
+describe('queued input final outcome (#10088)', () => {
+  let mgr, session, ctx, client, sent, optsById
+  beforeEach(() => {
+    mgr = new SessionManager({ skipPreflight: true, maxSessions: 3, stateFilePath: join(tmp, `state-${Math.random().toString(36).slice(2)}.json`) })
+    session = createMockSession()
+    optsById = new Map()
+    session.sendMessage = (text, attachments, opts) => { optsById.set(opts.clientMessageId, opts); opts.onInputAdmission(QUEUED) }
+    mgr._sessions.set('s1', { session, name: 'S', cwd: '/tmp' })
+    sent = []
+    const primary = new Map()
+    ctx = nsCtx({
+      sessionManager: {
+        getSession: (id) => mgr.getSession(id),
+        isBudgetPaused: () => false,
+        recordUserInput: (...a) => mgr.recordUserInput(...a),
+        markUserInputNotSent: (...a) => mgr.markUserInputNotSent(...a),
+        recordUserIntent: (id) => mgr.recordUserIntent(id),
+        touchActivity: (id) => mgr.touchActivity(id),
+        getHistoryCount: () => 0,
+        listSessions: () => [],
+      },
+      send: mock.fn((ws, m) => { sent.push(m) }),
+      broadcast: mock.fn(),
+      broadcastToSession: mock.fn(),
+      updatePrimary: mock.fn((sid, cid) => { primary.set(sid, cid) }),
+      getPrimary: mock.fn((sid) => primary.get(sid)),
+      checkpointManager: { createCheckpoint: mock.fn(() => Promise.resolve()) },
+      permissionSessionMap: new Map(),
+      questionSessionMap: new Map(),
+      pendingPermissions: new Map(),
+      clients: new Map(),
+    })
+    client = { id: 'c1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1', 'queued_outcome_v1']) }
+  })
+
+  const send = (data, clientMessageId) => handleSessionMessage(WS, client, { type: 'input', data, clientMessageId }, ctx)
+  const acks = (id) => sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === id)
+
+  it('queued, flushed, then not admitted: one final retry-safe rejection', async () => {
+    await send('B', 'b1')
+    assert.deepEqual(acks('b1').map((a) => a.status), ['queued'])
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    const all = acks('b1')
+    assert.deepEqual(all.map((a) => a.status), ['queued', 'rejected'])
+    assert.equal(all[1].delivery, 'not_dispatched')
+    assert.equal(all[1].retrySafe, true)
+    assert.equal(all[1].reason, 'not_admitted')
+    assert.equal(all[0].afterQueued, undefined)
+    assert.equal(all[1].afterQueued, true)
+  })
+
+  it('queued then dispatched: a final accepted ack, never a rejection', async () => {
+    await send('B', 'b1')
+    const cb = optsById.get('b1').onInputAdmission
+    cb(QUEUED)
+    cb({ status: 'accepted', delivery: 'dispatch_started' })
+    cb(NOT_ADMITTED_ADMISSION)
+    assert.deepEqual(acks('b1').map((a) => `${a.status}/${a.delivery}`), ['queued/queued', 'accepted/dispatch_started'])
+    assert.equal(acks('b1')[1].afterQueued, true)
+  })
+
+  it('a rejected send is released so the same id can be sent again', async () => {
+    await send('B', 'b1')
+    const cb = optsById.get('b1').onInputAdmission
+    cb(NOT_ADMITTED_ADMISSION)
+    await send('B', 'b1')
+    assert.notEqual(acks('b1').at(-1).status, 'duplicate')
+  })
+
+  it('a client without queued_outcome_v1 gets queued as the final ack: nothing follows it', async () => {
+    client.clientCapabilities = new Set(['input_context_v1'])
+    await send('B', 'b1')
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    assert.deepEqual(acks('b1').map((a) => a.status), ['queued'])
+    await send('C', 'c1')
+    optsById.get('c1').onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
+    assert.deepEqual(acks('c1').map((a) => a.status), ['queued'])
+  })
+
+  it('a rejection after queued marks the recorded user message not sent, for any client', async () => {
+    for (const caps of [['input_context_v1', 'queued_outcome_v1'], ['input_context_v1']]) {
+      client.clientCapabilities = new Set(caps)
+      const id = `m-${caps.length}`
+      await send('B text', id)
+      const find = () => mgr._history.getHistory('s1').find((e) => e.messageType === 'user_input' && e.messageId === id)
+      assert.ok(find(), 'recorded at queued')
+      assert.equal(find().notSentReason, undefined)
+      optsById.get(id).onInputAdmission(NOT_ADMITTED_ADMISSION)
+      assert.equal(find().notSentReason, 'refused')
+    }
+  })
+
+  it('a queued send that ran is not marked not sent', async () => {
+    await send('B text', 'b1')
+    optsById.get('b1').onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    const entry = mgr._history.getHistory('s1').find((e) => e.messageId === 'b1')
+    assert.equal(entry.notSentReason, undefined)
+  })
+
+  it('a post-queue uncertain is the final ack for a capable client, and ignored for one without the capability', async () => {
+    const UNCERTAIN = { status: 'uncertain', delivery: 'unknown', reason: 'provider_admission_uncertain' }
+    await send('B', 'b1')
+    optsById.get('b1').onInputAdmission(UNCERTAIN)
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    const all = acks('b1')
+    assert.deepEqual(all.map((a) => a.status), ['queued', 'uncertain'])
+    assert.equal(all[1].retrySafe, false)
+    assert.equal(all[1].afterQueued, true)
+    assert.equal(mgr._history.getHistory('s1').find((e) => e.messageId === 'b1').notSentReason, undefined)
+    client.clientCapabilities = new Set(['input_context_v1'])
+    await send('C', 'c1')
+    optsById.get('c1').onInputAdmission(UNCERTAIN)
+    assert.deepEqual(acks('c1').map((a) => a.status), ['queued'])
+  })
+
+  it('marking a queued send not sent is persisted', async () => {
+    const persisted = mock.method(mgr, '_schedulePersist')
+    await send('B', 'b1')
+    optsById.get('b1').onInputAdmission(NOT_ADMITTED_ADMISSION)
+    assert.ok(persisted.mock.callCount() >= 1)
+  })
+})
