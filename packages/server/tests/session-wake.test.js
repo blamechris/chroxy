@@ -18,12 +18,17 @@ import { CodexAppServerSession } from '../src/codex-app-server-session.js'
 import { UserShellSession } from '../src/user-shell-session.js'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 
-/** A stand-in for ClaudeTuiSession: the positive discriminator lives on the CLASS. */
+/**
+ * A stand-in for ClaudeTuiSession: the positive discriminator lives on the CLASS, and
+ * `isRunning` reports a turn in progress (`_isBusy`), as it does there.
+ */
 function tuiSession({ isRunning = false, write = () => true } = {}) {
   class FakeTui {
     static isClaudeTui = true
+    get isRunning() { return this._isBusy }
+    set isRunning(v) { this._isBusy = v }
     constructor() {
-      this.isRunning = isRunning
+      this._isBusy = isRunning
       this.writes = []
       this.writeTerminalInput = (text) => {
         this.writes.push(text)
@@ -400,5 +405,34 @@ describe('wakeSession — turn-input route (#8301)', () => {
       assert.notEqual(UserShellSession.capabilities.daemonTurnInput, true)
       assert.equal(roster(UserShellSession), 'not-tui')
     })
+  })
+})
+
+describe('wakeSession — a continued session that still owes its archived transcript (#10116)', () => {
+  /** A seed source whose seed is owed and claimable. */
+  const owedSource = () => {
+    const claims = []
+    return { claims, source: { sessionManager: { claimContinuationSeed: (id) => { claims.push(id); return null } }, sessionId: 's1' } }
+  }
+
+  it('claude-tui wakes take the PTY route while a transcript is owed: two back to back are both typed', () => {
+    const s = tuiSession()
+    let sent = 0
+    s.sendMessage = () => { sent++ }
+    const { claims, source } = owedSource()
+    assert.equal(wakeSession(s, 'CI finished', { turnInput: true, seedSource: source }), 'injected')
+    assert.equal(wakeSession(s, 'you have mail', { seedSource: source }), 'injected')
+    assert.deepEqual(s.writes, ['CI finished\r', 'you have mail\r'])
+    assert.equal(sent, 0, 'never through sendMessage')
+    assert.deepEqual(claims, [], 'the seed is not claimed: it stays owed to the next input')
+  })
+
+  it('a turn-input wake whose seed cannot be claimed is sent plain, as before', () => {
+    const s = new FakeTurnSession()
+    const sm = { claimContinuationSeed: () => ({ unpersisted: true }) }
+    assert.equal(wakeSession(s, 'ci done', { turnInput: true, seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
+    assert.equal(s.sent.length, 1)
+    assert.equal(s.sent[0].prompt, 'ci done')
+    assert.equal(s.sent[0].sendOptions.continuationSeed, undefined, 'no seed rides with it')
   })
 })

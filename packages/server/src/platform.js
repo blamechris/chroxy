@@ -1,6 +1,6 @@
 import { writeFileSync, chmodSync, renameSync, unlinkSync, openSync, closeSync, fsyncSync, promises as fsPromises } from 'fs'
 import { dirname } from 'path'
-import { execFileSync } from 'child_process'
+import { ChildProcess, execFileSync } from 'child_process'
 import { createLogger } from './logger.js'
 
 const log = createLogger('platform')
@@ -654,6 +654,9 @@ export function killProcessTree(child, { force = false, ...deps } = {}) {
     try { child.kill('SIGKILL') } catch { /* already gone */ }
     return
   }
+  // #10116: a real child whose launch failed has no pid and nothing to terminate; it is
+  // not signalled at all (see `pidlessChildProcess`).
+  if (pidlessChildProcess(child)) return
   const signal = force ? 'SIGKILL' : 'SIGTERM'
   const kill = deps.kill || process.kill
   // A child that has already exited is NOT walked: Node keeps `child.pid` set
@@ -821,7 +824,22 @@ export function killRecordedTree(child, recorded = [], { force = false, handleOn
     if (table.get(pid)?.started !== started) continue // gone, or a recycled pid
     try { kill(pid, signal) } catch { /* already gone */ }
   }
-  try { child.kill(signal) } catch { /* already gone */ }
+  // #10116: never the handle of a real child with no pid (see killProcessTree).
+  if (!pidlessChildProcess(child)) {
+    try { child.kill(signal) } catch { /* already gone */ }
+  }
+}
+
+/**
+ * #10116: a real ChildProcess with no pid, i.e. one whose launch failed. Before its
+ * `error` tick, Node's `child.kill()` on it becomes `kill(0, signal)` on POSIX, which
+ * signals this daemon's own process group, so it must never be signalled. A stand-in
+ * object that is not a ChildProcess (a test double) is not covered.
+ * @param {unknown} child
+ * @returns {boolean}
+ */
+function pidlessChildProcess(child) {
+  return child instanceof ChildProcess && !(Number.isInteger(child.pid) && child.pid > 0)
 }
 
 /**

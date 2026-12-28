@@ -18,7 +18,7 @@ import { Readable } from 'node:stream'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { handleMailboxPing, handleMailboxRegister } from '../src/mailbox-route.js'
+import { handleMailboxPing, handleMailboxRegister, _owedNudgesForTest } from '../src/mailbox-route.js'
 import { SessionManager } from '../src/session-manager.js'
 
 const SECRET = 'test-ingest-secret-mailbox-0123456789'
@@ -72,7 +72,10 @@ function makePushManager() {
 
 function idleTuiSession() {
   return {
-    isRunning: false,
+    // As in ClaudeTuiSession: `isRunning` reports a turn in progress (`_isBusy`).
+    _isBusy: false,
+    get isRunning() { return this._isBusy },
+    set isRunning(v) { this._isBusy = v },
     writes: [],
     // #5984: injectWakeup gates on the positive claude-tui discriminator
     // (session.constructor.isClaudeTui), not duck-typed writeTerminalInput.
@@ -550,5 +553,50 @@ describe('SessionManager mailbox observability (Control Room snapshot)', () => {
     assert.equal(byId.builder.isTui, true)
     assert.equal(byId.sdk.isTui, false)
     assert.equal(byId.sdk.isBusy, false)
+  })
+})
+
+describe('POST /api/mailbox — a continued session that still owes its archived transcript (#10116)', () => {
+  const MARK = 'the archived question about flags'
+  let mgr
+  let tmpDir
+  afterEach(() => {
+    try { mgr?._sessions?.clear(); mgr?.destroyAll?.() } catch { /* best-effort */ }
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true })
+    mgr = null
+    tmpDir = null
+  })
+
+  it('the nudge is typed into the PTY and reports injected, clearing a nudge owed from an orchestrated refusal; the transcript stays owed', async () => {
+    const { buildContinuationSeed } = await import('../src/archive-continuation.js')
+    tmpDir = mkdtempSync(join(tmpdir(), 'sm-mailbox-seed-'))
+    mgr = new SessionManager({ skipPreflight: true, maxSessions: 10, defaultCwd: '/tmp', stateFilePath: join(tmpDir, 'state.json') })
+    const session = idleTuiSession()
+    let sent = 0
+    session.sendMessage = async () => { sent++; session._isBusy = true }
+    mgr._sessions.set('sid-1', { session, name: 'Coder', cwd: '/tmp' })
+    assert.equal(mgr.registerAgentCommId('sid-1', 'coder'), true)
+    const seed = buildContinuationSeed([
+      { type: 'message', messageType: 'user_input', content: MARK },
+      { type: 'message', messageType: 'response', content: 'the archived answer' },
+    ])
+    mgr._continuationSeeds.set('sid-1', { seed: { ...seed, name: 'Old', archivedAt: 1 }, claimed: false, claimedAt: 0, token: null })
+    const server = { _ingestSecret: SECRET, pushManager: null, sessionManager: mgr }
+    const ping = () => invoke(handleMailboxPing, server, {
+      headers: bearer(SECRET),
+      body: JSON.stringify({ to: 'coder', from: 'alice', id: 'alice-1', unread_count: 1 }),
+    })
+    let driven = true
+    mgr.isAgentCommIdTurnDriven = () => driven
+    assert.equal((await ping()).body.reason, 'orchestrated')
+    assert.ok(_owedNudgesForTest(mgr).get('coder'), 'premise: a nudge is owed')
+    driven = false
+    const res = await ping()
+    assert.equal(res.body.reason, 'injected')
+    assert.equal(session.writes.length, 1)
+    assert.match(session.writes[0], /You have 1 unread mailbox message\(s\)/)
+    assert.equal(sent, 0, 'never through sendMessage')
+    assert.equal(_owedNudgesForTest(mgr).has('coder'), false, 'the owed nudge is cleared')
+    assert.equal(mgr._continuationSeeds.get('sid-1')?.claimed, false, 'the transcript stays owed')
   })
 })

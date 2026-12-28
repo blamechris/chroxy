@@ -1,11 +1,11 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { ChildProcess, spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, statSync, existsSync, renameSync, fsyncSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { pathToFileURL } from 'node:url'
-import { defaultShell, writeFileRestricted, forceKill, killProcessTree, parseDescendantPids, listDescendantPids, isWindows, isMac, cloudflaredInstallHint } from '../src/platform.js'
+import { defaultShell, writeFileRestricted, forceKill, killProcessTree, killRecordedTree, parseDescendantPids, listDescendantPids, isWindows, isMac, cloudflaredInstallHint } from '../src/platform.js'
 
 // Production code in `platform.js` imports from `'fs'` etc. via ESM — the
 // subprocess shims below need to use `file:` URLs for both the `--import`
@@ -688,6 +688,40 @@ try {
       }
       assert.equal(psCalls, 0, 'no ps call for an exited child')
       assert.deepEqual(events, [['child', 'SIGTERM'], ['child', 'SIGTERM']])
+    })
+
+    it('#10116: signals nothing for a real ChildProcess with no pid (a failed launch), forced or not', () => {
+      // Node's child.kill() on a failed spawn, before its error tick, is kill(0, sig): this
+      // process's own group. A ChildProcess stub (no handle, kill overridden) records what
+      // would have been signalled; nothing is actually signalled.
+      for (const pid of [undefined, null, 0, -1, 1.5]) {
+        const { events, kill } = harness()
+        let psCalls = 0
+        const child = Object.create(ChildProcess.prototype)
+        Object.assign(child, { pid, exitCode: null, signalCode: null, kill(sig) { events.push(['child', sig]) } })
+        killProcessTree(child, { ps: () => { psCalls++; return TABLE }, kill })
+        forceKill(child, { ps: () => { psCalls++; return TABLE }, kill })
+        assert.deepEqual(events, [], `nothing signalled for pid ${pid}`)
+        assert.equal(psCalls, 0)
+      }
+      // With a pid, the same stub is signalled as before.
+      const { events, kill } = harness()
+      const child = Object.create(ChildProcess.prototype)
+      Object.assign(child, { pid: 100, exitCode: null, signalCode: null, kill(sig) { events.push(['child', sig]) } })
+      killProcessTree(child, { ps: () => TABLE, kill })
+      assert.deepEqual(events, [[300, 'SIGTERM'], [200, 'SIGTERM'], ['child', 'SIGTERM']])
+    })
+
+    it('#10116: killRecordedTree never signals the handle of a real ChildProcess with no pid', () => {
+      const events = []
+      const child = Object.create(ChildProcess.prototype)
+      Object.assign(child, { pid: undefined, exitCode: null, signalCode: null, kill(sig) { events.push(['child', sig]) } })
+      killRecordedTree(child, [], { kill: (pid, sig) => events.push([pid, sig]), isWindows: false })
+      killRecordedTree(child, [], { kill: (pid, sig) => events.push([pid, sig]), isWindows: false, force: true })
+      assert.deepEqual(events, [])
+      child.pid = 100
+      killRecordedTree(child, [], { kill: (pid, sig) => events.push([pid, sig]), isWindows: false })
+      assert.deepEqual(events, [['child', 'SIGTERM']], 'with a pid, the handle is signalled as before')
     })
 
     it('force:true / forceKill send SIGKILL to the whole tree', () => {

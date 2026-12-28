@@ -7245,6 +7245,7 @@ export class SessionManager extends EventEmitter {
     return wakeSession(session, text, {
       turnInput: true,
       clientMessageId: messageId,
+      seedSource: { sessionManager: this, sessionId }, // #10116
       // Refused when a queued follow-up is about to flush: it will never be a turn.
       admitAtFlush: () => {
         const ok = admit()
