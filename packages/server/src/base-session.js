@@ -1596,6 +1596,16 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
+   * #10088: the send sits in a queue that nothing will drain until another send revives the
+   * session (a startup queue after a Stop). Default: none does.
+   * @param {string} _clientMessageId
+   * @returns {boolean}
+   */
+  strandsQueuedInput(_clientMessageId) {
+    return false
+  }
+
+  /**
    * #5936: flush the head of the outgoing queue. Called on the turn-complete
    * `result` path (`_clearMessageState` for CLI, the post-turn `finally` for
    * SDK). Shifts exactly ONE item and re-dispatches it via `sendMessage` on a
@@ -1643,8 +1653,14 @@ export class BaseSession extends EventEmitter {
       // #9912: so is a `/model` naming a model the session no longer runs (the
       // model changed while it waited); refused here, not in `sendMessage`, so it
       // is reported as not sent and the drain goes on.
-      if (this._refuseMismatchedModelCommand(item.prompt, item.sendOptions) || !this._admitQueuedItem(item)) {
+      // #10088: the refusal's rejection ack must follow `message_dequeued`, never precede it: a client
+      // still holding the confirmed queue entry reads a rejection naming a held id as a refusal of a
+      // re-used id and ignores it. So the refusal is captured here and reported after the dequeue.
+      let deferredAdmission = null
+      const probe = { ...item.sendOptions, onInputAdmission: (admission) => { deferredAdmission = admission } }
+      if (this._refuseMismatchedModelCommand(item.prompt, probe) || !this._admitQueuedItem(item)) {
         this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
+        if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
         ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
         this._continueDrainAfterRefusal()
         return

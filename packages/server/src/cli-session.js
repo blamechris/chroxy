@@ -896,16 +896,32 @@ export class CliSession extends BaseSession {
   }
 
   /**
+   * #10088: no start is coming for the startup queue: a Stop or watchdog retirement
+   * (`_stoppedByUser`, which a failed hook-settings write at start also sets), a spawn refusal, or
+   * a destroyed session. Nothing drains `_pendingQueue` until the next send revives the child.
+   */
+  _noStartComing() {
+    return this._stoppedByUser || !!this._spawnRefusal || this._destroying
+  }
+
+  /**
    * #10088: the startup queue (`_pendingQueue`) holds sends too, and the continuation claim stays
-   * held for them, but only while a start is really coming. After a Stop (`_stoppedByUser`, which
-   * a watchdog retirement also sets) or a spawn refusal nothing drains it until the next send
-   * revives the child, so it does not hold the claim: the claim expires, the next send revives
-   * the child, and the parked message runs with the seed already in its text (delivered once).
+   * held for them while a start is really coming.
    */
   holdsQueuedInput(clientMessageId) {
+    if (this._destroying) return false
     if (super.holdsQueuedInput(clientMessageId)) return true
-    if (this._stoppedByUser || this._spawnRefusal) return false
+    if (this._noStartComing()) return false
     return this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)
+  }
+
+  /**
+   * #10088: the send sits in the startup queue and nothing will drain it until another send
+   * revives the child. Its continuation claim must not hold that send's successor off.
+   */
+  strandsQueuedInput(clientMessageId) {
+    return this._noStartComing() &&
+      this._pendingQueue.some((item) => item.options?.clientMessageId === clientMessageId)
   }
 
   /**

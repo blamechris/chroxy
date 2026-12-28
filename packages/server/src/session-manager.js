@@ -6288,11 +6288,17 @@ export class SessionManager extends EventEmitter {
    * removes the id, and the claim then expires as before (never attached twice).
    */
   _continuationClaimExpired(sessionId, held, now) {
-    if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return false
-    // The cap counts from the claim itself, not from the last refresh.
+    // (a) The cap counts from the claim itself, never from a refresh.
     if (now - (held.firstClaimedAt ?? held.claimedAt) >= CONTINUATION_CLAIM_MAX_HELD_MS) return true
     const session = this._sessions.get(sessionId)?.session
-    return !(held.clientMessageId && session?.holdsQueuedInput?.(held.clientMessageId) === true)
+    const id = held.clientMessageId
+    // (b) Stranded: its send waits in a queue nothing drains until another send revives the
+    // session, so holding the claim would refuse that very send.
+    if (id && session?.strandsQueuedInput?.(id) === true) return true
+    // (c) Within the TTL since the last progress.
+    if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return false
+    // (d) Past it, held while the send still waits in a queue that will drain; (e) else expired.
+    return !(id && session?.holdsQueuedInput?.(id) === true)
   }
 
   /**

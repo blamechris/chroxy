@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
 import { CliSession } from '../src/cli-session.js'
+import { BaseSession } from '../src/base-session.js'
 import { buildContinuationSeed } from '../src/archive-continuation.js'
 
 const tmp = mkdtempSync(join(tmpdir(), 'seed-queued-claim-'))
@@ -57,10 +58,32 @@ describe('queued continuation claim (#10088)', () => {
     assert.equal(mgr.claimContinuationSeed('s1', 'u2'), null)
   })
 
-  it('a refresh does not move the cap: it counts from the claim itself', () => {
+  it('a refresh does not move the cap: a claim just refreshed, but older than the cap, is expired', () => {
     mgr._continuationSeeds.get('s1').firstClaimedAt = Date.now() - 10 * TTL - 1000
     mgr.refreshContinuationSeedClaim('s1', mgr._continuationSeeds.get('s1').token)
-    age(TTL + 1000)
+    assert.ok(Date.now() - mgr._continuationSeeds.get('s1').claimedAt < 1000, 'zero time since the refresh')
     assert.equal(mgr.claimContinuationSeed('s1', 'u2'), null)
+  })
+
+  it('a Stop within the TTL (right after the refresh at queued): the next input is admitted at once', () => {
+    mgr.refreshContinuationSeedClaim('s1', mgr._continuationSeeds.get('s1').token)
+    session._stoppedByUser = true
+    age(5000)
+    assert.equal(session.strandsQueuedInput('u1'), true)
+    assert.equal(mgr.claimContinuationSeed('s1', 'u2'), null)
+  })
+
+  it('a spawn refusal within the TTL: the same', () => {
+    session._spawnRefusal = Object.assign(new Error('refused'), { code: 'turn_refused' })
+    age(5000)
+    assert.equal(mgr.claimContinuationSeed('s1', 'u2'), null)
+  })
+
+  it('a destroyed session holds nothing, and a base session never strands', () => {
+    session._destroying = true
+    assert.equal(session.holdsQueuedInput('u1'), false)
+    assert.equal(session.strandsQueuedInput('u1'), true)
+    assert.equal(new BaseSession({ cwd: '/tmp' }).strandsQueuedInput('u1'), false)
+    session._destroying = false
   })
 })

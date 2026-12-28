@@ -87,8 +87,14 @@ export function restorableNotSentIds(records: InputDeliveryMap | undefined): Set
 function bounded(records: InputDeliveryMap): InputDeliveryMap {
   const entries = Object.entries(records)
   if (entries.length <= MAX_INPUT_DELIVERY_RECORDS) return records
-  entries.sort((a, b) => a[1].updatedAt - b[1].updatedAt)
-  return Object.fromEntries(entries.slice(entries.length - MAX_INPUT_DELIVERY_RECORDS))
+  // #10088: a send still waiting in the daemon's queue keeps its record (its later rejection needs
+  // `wasQueued`), so settled records go first, oldest first; queued ones only if nothing else is left.
+  const oldestFirst = (a: [string, InputDeliveryRecord], b: [string, InputDeliveryRecord]) => a[1].updatedAt - b[1].updatedAt
+  const waiting = entries.filter(([, r]) => r.delivery === 'queued').sort(oldestFirst)
+  const settled = entries.filter(([, r]) => r.delivery !== 'queued').sort(oldestFirst)
+  const evict = entries.length - MAX_INPUT_DELIVERY_RECORDS
+  const evicted = new Set([...settled, ...waiting].slice(0, evict).map(([id]) => id))
+  return Object.fromEntries(entries.filter(([id]) => !evicted.has(id)))
 }
 
 /** A successful socket write remains uncertain until input_ack arrives. */
