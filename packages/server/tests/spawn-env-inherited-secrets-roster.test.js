@@ -110,6 +110,11 @@ const EXEMPT = {
   'checkpoint-manager.js':
     'spawns `git` only (snapshot plumbing under a private index); the inherited ' +
     'secrets are stripped from its env anyway and it is not a permission-hook consumer.',
+  'platform.js':
+    'runs the Windows `whoami` and `icacls` tools only, to stamp an owner-only ' +
+    'ACL (no provider, no hook consumer); like utils/resolve-binary.js it removes ' +
+    'the CHROXY_SECRET_DENYLIST names through the dependency-free ' +
+    'utils/chroxy-secret-names.js.',
   'utils/resolve-binary.js':
     'runs the `which`/`where` PATH lookup only (no provider, no hook consumer); ' +
     'it removes the CHROXY_SECRET_DENYLIST names through the dependency-free ' +
@@ -490,6 +495,7 @@ describe('spawn-env inherited-secrets roster (#7360 / #8113)', () => {
       'daemon-commit.js', // #8324 — the git spawn that reads the commit the daemon started from
       'environments/backends/docker.js', // #8946 — the `docker compose up` env, stripped of session secrets and parent-session markers
       'instruction-policy.js',
+      'platform.js', // the Windows whoami/icacls calls that stamp owner-only ACLs
       'statusline.js',
       'supervisor.js',
       'user-shell-session.js',
