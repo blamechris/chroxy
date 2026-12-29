@@ -1987,7 +1987,8 @@ export class ClaudeTuiSession extends BaseSession {
       return null
     }
     const resolved = this._resolveLiveSessionFile()
-    const transcriptPath = resolved && transcriptPathForSessionData(resolved.data, this._claudeEnv())
+    if (!resolved) return null
+    const transcriptPath = transcriptPathForSessionData(resolved.data, this._claudeEnv())
     if (!transcriptPath) {
       ;(this._log || log).debug?.('Transcript unresolved: no session file owned by the live Claude process')
       return null
@@ -2010,6 +2011,9 @@ export class ClaudeTuiSession extends BaseSession {
       cachedPath: this._resolvedSessionFile,
     })
     this._resolvedSessionFile = resolved?.path || null
+    if (!resolved && allowDirScan) {
+      ;(this._log || log).debug?.('Transcript unresolved: no session file owned by the live Claude process')
+    }
     if (Number.isInteger(resolved?.data.pid) && resolved.data.pid > 0) this._resolvedClaudePid = resolved.data.pid
     return resolved
   }
@@ -2108,7 +2112,7 @@ export class ClaudeTuiSession extends BaseSession {
         ...this._transcriptTaskScanner.modelObservationPosition,
       }
     }
-    this._followedModel = model
+    this._followedModel = model === 'default' || model === 'best' ? null : model
   }
 
   /**
@@ -2157,15 +2161,16 @@ export class ClaudeTuiSession extends BaseSession {
     const position = baseline.scanner.modelObservationPosition
     const fresh = position.count > baseline.count
     const before = this._followedModel || this.model
-    const wildcard = before === 'default' || before === 'best'
+    const wildcard = this.model === 'default' || this.model === 'best'
     // A wildcard's first concrete observation establishes what to follow;
-    // persisting it would pin an alias the user has not changed.
-    const changed = fresh && !wildcard && !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
+    // only fresh observations can establish that comparison, never history.
+    // Persisting the first fresh model would pin an unchanged alias on resume.
+    const changed = fresh && (!wildcard || !!this._followedModel) && !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
     if (changed && !this.setModel(observedModel)) return
     // setModel's hook rescans; entries it consumed must stay behind the baseline.
     this._modelFollowBaseline = { scanner: this._transcriptTaskScanner, ...this._transcriptTaskScanner.modelObservationPosition }
     if (fresh) this._followedModel = observedModel
-    else if (firstObservation) this._followedModel = wildcard ? observedModel : this.model || observedModel
+    else if (firstObservation && !wildcard) this._followedModel = this.model || observedModel
     // Preserve the initial bootedModel announcement for sessions without an
     // explicit selection, without persisting history as a requested model.
     if (!changed && !(firstObservation && !this.model)) return

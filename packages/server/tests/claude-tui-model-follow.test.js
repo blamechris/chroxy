@@ -142,14 +142,17 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     assert.equal(session.model, 'claude-opus-5-6')
   })
 
-  it('baselines resumed history without changing the requested model, persistence or wire', () => {
+  it('baselines resumed history without changing the requested model, persistence or wire', t => {
     const { session, report, changed } = fixture('claude-opus-5-6')
+    const setter = t.mock.method(session, 'setModel')
     report('claude-haiku-5-5')
     session._refreshObservedModel()
     assert.equal(session.bootedModel, 'claude-haiku-5-5', 'historical mismatch remains observable')
     assert.equal(session.modelEvidence.status, 'mismatch')
     assert.equal(session.model, 'claude-opus-5-6')
     assert.equal(manager.serializeState().sessions[0].model, 'claude-opus-5-6')
+    assert.equal(JSON.parse(readFileSync(join(dir, 'sessions.json'), 'utf8')).sessions[0].model, 'claude-opus-5-6')
+    assert.equal(setter.mock.callCount(), 0)
     assert.deepEqual(changed(), [])
 
     // Even another reader advancing the scanner must not consume a fresh switch.
@@ -157,6 +160,8 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     session.getBackgroundTaskSnapshot()
     session._refreshObservedModel()
     assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.equal(setter.mock.callCount(), 1)
+    assert.equal(JSON.parse(readFileSync(join(dir, 'sessions.json'), 'utf8')).sessions[0].model, 'claude-sonnet-5-5')
     assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
   })
 
@@ -176,6 +181,39 @@ describe('claude-tui follows the transcript model (#10007)', () => {
   })
 
   for (const requested of ['default', 'best']) {
+    it(`resumed ${requested} ignores historical Haiku as a switch comparison until fresh Sonnet is observed`, t => {
+      const { session, report, changed } = fixture(requested)
+      const persisted = readFileSync(join(dir, 'sessions.json'), 'utf8')
+      const setter = t.mock.method(session, 'setModel')
+      report('claude-haiku-5-5')
+      session._refreshObservedModel()
+      assert.equal(session.bootedModel, 'claude-haiku-5-5')
+      assert.equal(session.model, requested)
+      assert.equal(setter.mock.callCount(), 0)
+      assert.deepEqual(changed(), [])
+      assert.equal(readFileSync(join(dir, 'sessions.json'), 'utf8'), persisted)
+
+      report('claude-sonnet-5-5')
+      // A different transcript reader must not consume the first fresh model.
+      session.getBackgroundTaskSnapshot()
+      session._refreshObservedModel()
+      assert.equal(session.model, requested, 'the first fresh model must not pin a resumed alias')
+      assert.equal(session.bootedModel, 'claude-sonnet-5-5')
+      assert.equal(setter.mock.callCount(), 0)
+      assert.deepEqual(changed(), [])
+      assert.equal(readFileSync(join(dir, 'sessions.json'), 'utf8'), persisted)
+      assert.equal(manager.serializeState().sessions[0].model, requested)
+
+      report('claude-opus-5-6')
+      session._refreshObservedModel()
+      assert.equal(session.model, 'claude-opus-5-6')
+      assert.equal(setter.mock.callCount(), 1)
+      assert.deepEqual(changed(), [toShortModelId('claude-opus-5-6')])
+      assert.equal(JSON.parse(readFileSync(join(dir, 'sessions.json'), 'utf8')).sessions[0].model, 'claude-opus-5-6')
+      assert.equal(manager.serializeState().sessions[0].model, 'claude-opus-5-6')
+      assert.deepEqual(session.writes, [])
+    })
+
     it(`${requested} stays an alias until a later concrete Sonnet -> Opus switch`, t => {
       const { session, report, changed } = fixture(requested)
       const persisted = readFileSync(join(dir, 'sessions.json'), 'utf8')
@@ -222,8 +260,12 @@ describe('claude-tui follows the transcript model (#10007)', () => {
       assert.deepEqual(changed(), [])
     })
 
-    it(`${requested} keeps historical Sonnet as evidence and follows fresh Opus`, () => {
+    it(`${requested} keeps historical Sonnet as evidence and follows a fresh Sonnet -> Opus switch`, () => {
       const { session, report, changed } = fixture(requested)
+      report('claude-sonnet-5-5')
+      session._refreshObservedModel()
+      assert.equal(session.model, requested)
+      assert.deepEqual(changed(), [])
       report('claude-sonnet-5-5')
       session._refreshObservedModel()
       assert.equal(session.model, requested)
@@ -355,12 +397,16 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     rmSync(sessionFile)
     let now = 0
     t.mock.method(session, '_nowMonotonic', () => now)
+    const logs = []
+    session._log = { debug: msg => logs.push(msg), info() {}, warn() {} }
     const resolve = ClaudeTuiSession.resolveSessionFile.bind(ClaudeTuiSession)
     const scans = []
     t.mock.method(ClaudeTuiSession, 'resolveSessionFile', (...args) => {
       if (args[2]?.allowDirScan) scans.push(now)
       return resolve(...args)
     })
+    assert.equal(session._resolveLiveSessionFile(), null)
+    assert.equal(logs.length, 1, 'live resolution logs failure even without a transcript reader')
     session._resolveTranscriptScanner()
     session._refreshObservedModel()
     session.peekBackgroundTaskSnapshot()
@@ -368,9 +414,13 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     now = 101
     await ready
     assert.deepEqual(scans, [0], 'all readers share one directory scan within 500ms')
+    assert.equal(logs.length, 1, 'unresolved live session files are logged once within the shared throttle')
+    assert.ok(logs[0].includes('session file') && logs[0].includes('live Claude process'))
     now = 500
     session._resolveTranscriptPath()
+    assert.equal(session._resolveLiveSessionFile(), null)
     assert.deepEqual(scans, [0, 500])
+    assert.equal(logs.length, 2, 'resolution logs again when the existing scan throttle allows it')
   })
 
   it('takes the model baseline after the setter hook rescans', t => {
@@ -441,7 +491,7 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
   })
 
-  it('a session file that changes ownership is ignored even after it was cached', () => {
+  it('a session file that changes ownership is ignored even after it was cached', t => {
     const { session, sessionFile, report, changed } = fixture()
     report('claude-haiku-5-5')
     session._refreshObservedModel()
@@ -450,6 +500,7 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     writeFileSync(foreignTranscript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-6' } }) + '\n')
     const logs = []
     session._log = { debug: msg => logs.push(msg), info() {}, warn() {} }
+    t.mock.method(session, '_nowMonotonic', () => session._lastSessionDirScanMs + 500)
     session._refreshObservedModel()
     assert.equal(session.model, 'claude-haiku-5-5')
     assert.deepEqual(changed(), [])
