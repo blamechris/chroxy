@@ -24,6 +24,7 @@
  */
 
 import type { ChatMessage, QueuedSessionMessage } from '../types'
+import { isServerAssignedMessageId } from '../server-assigned-message-id'
 import { resolveSessionId } from './_shared'
 import { getReplayWindowDepth } from '../replay-reconcile'
 import { isRefusedNotSent, type InputDeliveryMap, type InputDeliveryStatus } from '../input-delivery'
@@ -108,9 +109,10 @@ export interface QueuedMessagesBuilder {
   /**
    * #9795 — the snapshot's `notSentClientMessageIds`: marks held bubbles the daemon's
    * history says were not sent, and adds the one notice. Returns the same array when
-   * nothing changes.
+   * nothing changes. The optional queue is the pre-removal queue (including the
+   * local Stop stash), so stored daemon origin survives removal.
    */
-  reconcileMessages?: (messages: ChatMessage[]) => ChatMessage[]
+  reconcileMessages?: (messages: ChatMessage[], queue?: readonly QueuedSessionMessage[]) => ChatMessage[]
   /**
    * #9825 — only `handleOutgoingQueueSnapshot` populates this. Given the queue AFTER
    * `applyTo` and the transcript AFTER the marks above, returns the queue with an entry
@@ -536,7 +538,7 @@ export function stashClearedQueue(
  * last extension was at most COALESCE_MS ago (the window slides, so one Stop's
  * slow burst stays one notice).
  */
-function buildDiscardNotice(clientMessageId: string | undefined, cause: string = NOT_SENT_INTERRUPTED) {
+function buildDiscardNotice(clientMessageId: string | undefined, cause: string = NOT_SENT_INTERRUPTED, origin?: 'daemon' | 'user') {
   return (state: DiscardNoticeState, now: number): DiscardNoticePatch | null => {
     // A dequeue with no id (FIFO head) is only meaningful against the live
     // queue; the stash is keyed by id and must never be consumed positionally.
@@ -549,6 +551,7 @@ function buildDiscardNotice(clientMessageId: string | undefined, cause: string =
         ? undefined
         : state.interruptedQueued.find((m) => m.clientMessageId === clientMessageId)
     const entry = live ?? stashed
+    if (origin === 'daemon' || entry?.origin === 'daemon' || isServerAssignedMessageId(clientMessageId ?? entry?.clientMessageId)) return null
     const stash = stashed ? state.interruptedQueued.filter((m) => m !== stashed) : state.interruptedQueued
     // #9795: a notice rebuilt from the daemon's history may already name this follow-up
     // (the replay arrives before the queue snapshot that reports the same Stop). It is
@@ -842,7 +845,7 @@ export function handleMessageQueued(
   msg: Record<string, unknown>,
   activeSessionId: string | null,
 ): QueuedMessagesBuilder | null {
-  const origin = msg.origin === 'daemon' || msg.origin === 'user' ? msg.origin : undefined
+  const origin = isServerAssignedMessageId(msg.clientMessageId) || msg.origin === 'daemon' ? 'daemon' : msg.origin === 'user' ? 'user' : undefined
   const text = msg.text
   // Only the TYPE is guarded — an empty-string text is a valid queued entry
   // (attachment-only sends carry `text: ''` from the server; see the
@@ -955,6 +958,7 @@ export function handleMessageDequeued(
 ): QueuedMessagesBuilder {
   const clientMessageId = optionalString(msg, 'clientMessageId')
   const queueLength = optionalNumber(msg, 'queueLength')
+  const origin = isServerAssignedMessageId(clientMessageId) || msg.origin === 'daemon' ? 'daemon' : undefined
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
     // #10113 — a flush of this client's own send whose faked turn the queue echo retired.
@@ -978,11 +982,11 @@ export function handleMessageDequeued(
         }
       : {}),
     // #9069 — only an interrupt (Stop) means "discarded, not sent".
-    ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId) } : {}),
+    ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_INTERRUPTED, origin) } : {}),
     // #9793 — a `cancelled` frame the daemon sent because the agent exited or failed to start
     // names the follow-up in a notice too (a person's own cancel carries no reason: no notice).
     ...(msg.reason === 'cancelled' && droppedReasonOf(msg.notSentReason) === NOT_SENT_START_FAILED
-      ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_START_FAILED) }
+      ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_START_FAILED, origin) }
       : {}),
     // #9795 — a discarded follow-up must never be re-sent by a delivery retry.
     ...(msg.reason === 'interrupted' && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
@@ -993,7 +997,8 @@ export function handleMessageDequeued(
     // it either), so the pressing page, a second page and a rebuild agree.
     ...(msg.reason === 'cancelled' && clientMessageId !== undefined
       ? {
-          reconcileMessages: (messages: ChatMessage[]) => {
+          reconcileMessages: (messages: ChatMessage[], queue: readonly QueuedSessionMessage[] = []) => {
+            if (origin === 'daemon' || queue.some((m) => m.clientMessageId === clientMessageId && m.origin === 'daemon')) return messages
             const dropped = droppedReasonOf(msg.notSentReason)
             return dropped !== null
               ? markFollowUpNotSent(messages, clientMessageId, dropped)
@@ -1122,9 +1127,18 @@ export function handleOutgoingQueueSnapshot(
   if (sessionId && getReplayWindowDepth(sessionId) > 0) return null
   const queuedIds = new Set(listed)
   const daemonIds = new Set(parseSnapshotIds(msg.daemonClientMessageIds, 360) ?? [])
-  const originOf = (id: string) => Array.isArray(msg.daemonClientMessageIds)
-    ? (daemonIds.has(id) ? 'daemon' as const : 'user' as const)
-    : undefined
+  const origins = new Map<string, 'daemon' | 'user'>()
+  for (const list of [msg.recentlyDequeued, msg.droppedNotSent]) {
+    if (!Array.isArray(list)) continue
+    for (const entry of list) {
+      if (entry && typeof entry.clientMessageId === 'string' && (entry.origin === 'daemon' || entry.origin === 'user')) origins.set(entry.clientMessageId, entry.origin)
+    }
+  }
+  // Older snapshots omit origin metadata entirely; preserve optional user origins
+  // for those frames, but never let a truncated daemon list override a srv- id.
+  const originOf = (id: string, stored?: 'daemon' | 'user') =>
+    daemonIds.has(id) || isServerAssignedMessageId(id) || origins.get(id) === 'daemon' || stored === 'daemon'
+      ? 'daemon' as const : origins.get(id) ?? stored ?? (Array.isArray(msg.daemonClientMessageIds) ? 'user' as const : undefined)
   const reasons = new Map<string, DequeueReason>()
   if (Array.isArray(msg.recentlyDequeued)) {
     for (const r of msg.recentlyDequeued as unknown[]) {
@@ -1169,7 +1183,7 @@ export function handleOutgoingQueueSnapshot(
       {
         sessionId,
         clientMessageId: m.clientMessageId,
-        origin: m.origin,
+        origin: originOf(m.clientMessageId as string, m.origin),
         reason: reasons.get(m.clientMessageId as string) ?? 'flush',
       },
       activeSessionId,
@@ -1178,10 +1192,12 @@ export function handleOutgoingQueueSnapshot(
     sessionId,
     ...(notSentIds.length > 0 || removeIds.length > 0 || droppedIds.length > 0
       ? {
-          reconcileMessages: (messages: ChatMessage[]) => {
+          reconcileMessages: (messages: ChatMessage[], queue: readonly QueuedSessionMessage[] = []) => {
+            const isDaemon = (id: string) => originOf(id, queue.find((m) => m.clientMessageId === id)?.origin) === 'daemon'
             let marked = messages
-            for (const id of removeIds) marked = removeFollowUpBubble(marked, id)
+            for (const id of removeIds) if (!isDaemon(id)) marked = removeFollowUpBubble(marked, id)
             for (const id of droppedIds) {
+              if (isDaemon(id)) continue
               const before = marked
               const known = droppedReasons.get(id)
               marked = markFollowUpNotSent(marked, id, known ?? NOT_SENT_START_FAILED)
@@ -1198,7 +1214,7 @@ export function handleOutgoingQueueSnapshot(
               // (an older daemon): a named reason is attributed, so start_failed gets its notice.
               if (known === undefined && marked !== before) marked = marked.map((m) => (m.id === id && m.type === 'user_input' ? { ...m, notSentUnattributed: true } : m))
             }
-            for (const id of notSentIds) marked = markFollowUpNotSent(marked, id)
+            for (const id of notSentIds) if (!isDaemon(id)) marked = markFollowUpNotSent(marked, id)
             return settleReplayedDiscardNotices(marked) ?? marked
           },
         }
@@ -1212,10 +1228,10 @@ export function handleOutgoingQueueSnapshot(
             for (const id of listed) {
               if (held.has(id) || restored.has(id)) continue
               const bubble = messages.find((m) => m.type === 'user_input' && m.id === id)
-              if (daemonIds.has(id)) {
+              if (originOf(id) === 'daemon') {
                 restored.set(id, { clientMessageId: id, text: '', queuedAt: bubble?.timestamp ?? 0, status: 'confirmed', origin: 'daemon' })
               } else if (bubble && bubble.notSent === undefined) {
-                restored.set(id, { clientMessageId: id, text: bubble.content, queuedAt: bubble.timestamp, status: 'confirmed', ...(Array.isArray(msg.daemonClientMessageIds) ? { origin: 'user' as const } : {}) })
+                restored.set(id, { clientMessageId: id, text: bubble.content, queuedAt: bubble.timestamp, status: 'confirmed', ...(originOf(id) ? { origin: originOf(id) } : {}) })
               }
             }
             if (restored.size === 0) {
@@ -1251,7 +1267,7 @@ export function handleOutgoingQueueSnapshot(
     applyTo: (current) => {
       const gone = departed(current)
       const needsUpdate = current.some(
-        (m) => hasId(m) && queuedIds.has(m.clientMessageId) && (m.status === 'pending' || (originOf(m.clientMessageId) !== undefined && m.origin !== originOf(m.clientMessageId))),
+        (m) => hasId(m) && queuedIds.has(m.clientMessageId) && (m.status === 'pending' || (originOf(m.clientMessageId, m.origin) !== undefined && m.origin !== originOf(m.clientMessageId, m.origin))),
       )
       if (gone.length === 0 && !needsUpdate) return { queuedMessages: current }
       let next = current
@@ -1259,7 +1275,7 @@ export function handleOutgoingQueueSnapshot(
       if (needsUpdate) {
         next = next.map((m) =>
           hasId(m) && queuedIds.has(m.clientMessageId)
-            ? { ...m, status: 'confirmed' as const, ...(originOf(m.clientMessageId) ? { origin: originOf(m.clientMessageId) } : {}) }
+            ? { ...m, status: 'confirmed' as const, ...(originOf(m.clientMessageId, m.origin) ? { origin: originOf(m.clientMessageId, m.origin) } : {}) }
             : m,
         )
       }

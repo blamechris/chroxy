@@ -1818,7 +1818,7 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
         }
         if (builder.reconcileMessages) {
           const held = (patch as { messages?: ChatMessage[] }).messages ?? ss.messages
-          const cleared = builder.reconcileMessages(held)
+          const cleared = builder.reconcileMessages(held, [...(ss.queuedMessages ?? []), ...(ss.interruptedQueued ?? [])])
           if (cleared !== held) (patch as { messages?: ChatMessage[] }).messages = cleared
         }
         // #9825 — a follow-up the daemon still holds whose bubble the page holds (a rebuilt

@@ -96,6 +96,21 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(after).success)
   })
 
+  it('carries daemon metadata for durable Stop, cancel and dropped ids', () => {
+    const reasons = ['interrupted', 'cancelled', 'start_failed', 'refused', 'daemon_restarted']
+    const history = reasons.flatMap((reason) => ['srv', 'user'].map((prefix) => ({
+      type: 'message', messageType: 'user_input', messageId: `${prefix}-${reason}`, content: 'held', notSentReason: reason,
+    })))
+    const frames = []
+    sendOutgoingQueueSnapshotFor({ sessionManager: managerFor({ s: new FakeSession() }, history), send: (_ws, msg) => frames.push(msg) }, fakeWs(), 's')
+    const [frame] = frames
+    assert.deepEqual(frame.notSentClientMessageIds, ['srv-interrupted', 'user-interrupted'])
+    assert.deepEqual(frame.cancelledClientMessageIds, ['srv-cancelled', 'user-cancelled'])
+    assert.deepEqual(frame.daemonClientMessageIds, reasons.map((reason) => `srv-${reason}`))
+    assert.deepEqual(frame.droppedNotSent, reasons.slice(2).flatMap((reason) => ['srv', 'user'].map((prefix) => ({ clientMessageId: `${prefix}-${reason}`, reason, origin: prefix === 'srv' ? 'daemon' : 'user' }))))
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
+  })
+
   it('lists the queued ids in queue order, with the queue length', async () => {
     const s = busyWithQueue('m1', 'm2')
     const [frame, ...rest] = await subscribe({ s1: s }, 's1')

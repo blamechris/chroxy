@@ -23,7 +23,7 @@ const noop = () => {};
 
 function renderFeed(messages: ChatMessage[], restorable: string[]) {
   const ref = React.createRef<FlatList>();
-  const onRestoreNotSent = jest.fn();
+  const onCancelQueued = jest.fn();
   let tree!: renderer.ReactTestRenderer;
   act(() => {
     tree = renderer.create(
@@ -42,24 +42,24 @@ function renderFeed(messages: ChatMessage[], restorable: string[]) {
         planAllowedPrompts={[]}
         onApprovePlan={noop}
         onFocusInput={noop}
-        onRestoreNotSent={onRestoreNotSent}
+        onRestoreNotSent={noop}
         restorableNotSentIds={new Set(restorable)}
         queuedIds={new Set(['srv-wake', 'uin-1'])}
         queuedMessages={[
           { clientMessageId: 'srv-wake', text: 'internal nudge', queuedAt: 2, status: 'confirmed', origin: 'daemon' },
           { clientMessageId: 'uin-1', text: 'mine', queuedAt: 1, status: 'confirmed', origin: 'user' },
         ]}
-        onCancelQueued={onRestoreNotSent}
+        onCancelQueued={onCancelQueued}
         onEditQueued={noop}
       />,
     );
   });
-  return { tree, onRestoreNotSent };
+  return { tree, onCancelQueued };
 }
 
 
 it('renders daemon wakes as system items with Cancel only and user sends with both controls (#10147)', () => {
-  const { tree, onRestoreNotSent: onCancel } = renderFeed([
+  const { tree, onCancelQueued: onCancel } = renderFeed([
     { id: 'uin-1', type: 'user_input', content: 'mine', timestamp: 1 },
     { id: 'srv-wake', type: 'user_input', content: 'old nudge', timestamp: 2 },
   ] as ChatMessage[], []);
@@ -72,4 +72,18 @@ it('renders daemon wakes as system items with Cancel only and user sends with bo
   expect(tree.root.findAllByProps({ testID: 'msg-queued-cancel-uin-1' }).length).toBeGreaterThan(0);
   const bubbles = tree.root.findAllByType(require('../chat/MessageBubble').MessageBubble);
   expect(bubbles.find((bubble) => bubble.props.message.id === 'srv-wake')!.props.message.type).toBe('system');
+});
+
+it('numbers and renders a mixed queue in authoritative order, including front requeue', () => {
+  const { tree } = renderFeed([{ id: 'uin-1', type: 'user_input', content: 'mine', timestamp: 1 }], []);
+  const bubbles = () => tree.root.findAllByType(require('../chat/MessageBubble').MessageBubble).filter((bubble) => ['srv-wake', 'uin-1'].includes(bubble.props.message.id));
+  expect(bubbles().map((bubble) => bubble.props.message.id)).toEqual(['srv-wake', 'uin-1']);
+  expect(bubbles().map((bubble) => bubble.props.queuePosition)).toEqual([1, 2]);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-srv-wake' })[0]!.props.children).toEqual(['#', 1]);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-cancel-srv-wake' })[0]!.props.accessibilityLabel).toBe('Cancel daemon wake');
+  const viewProps = tree.root.findByType(ChatView).props as React.ComponentProps<typeof ChatView>;
+  act(() => { tree.update(<ChatView {...viewProps} queuedMessages={[...viewProps.queuedMessages!].reverse()} />); });
+  expect(bubbles().map((bubble) => bubble.props.message.id)).toEqual(['uin-1', 'srv-wake']);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-srv-wake' })[0]!.props.children).toEqual(['#', 2]);
+  expect(bubbles().map((bubble) => bubble.props.queuePosition)).toEqual([1, 2]);
 });

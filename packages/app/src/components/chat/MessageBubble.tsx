@@ -135,7 +135,7 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
   );
 }
 
-function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onRestoreNotSent, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
+function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onEditQueued, onRestoreNotSent, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
   message: ChatMessage;
   /**
    * #5938 — true when this `user_input` bubble was sent mid-turn and is sitting
@@ -143,6 +143,7 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onRe
    * "Queued" badge + cancel affordance under the message body.
    */
   queued?: boolean;
+  queuePosition?: number;
   /** #5938 — cancel this queued follow-up by its message id before it flushes. */
   onCancelQueued?: (id: string) => void;
   /** #6628 — edit this queued follow-up before it flushes: reopens its text in
@@ -682,6 +683,7 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onRe
       {(isUser || isSystem) && queued && message.notSent === undefined && (
         <View style={styles.queuedRow} testID={`msg-queued-${message.id}`}>
           <Text style={styles.queuedLabel}>Queued</Text>
+          {queuePosition != null && <Text style={styles.queuedLabel} testID={`msg-queued-position-${message.id}`}>#{queuePosition}</Text>}
           {isUser && onEditQueued && (
             <TouchableOpacity
               onPress={() => onEditQueued(message.id, typeof message.content === 'string' ? message.content : '')}
@@ -709,7 +711,7 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onRe
               // doesn't overlap Edit's across the 10pt gap.
               hitSlop={{ top: 14, bottom: 14, left: 3, right: 12 }}
               accessibilityRole="button"
-              accessibilityLabel="Cancel queued message"
+              accessibilityLabel={isSystem ? 'Cancel daemon wake' : 'Cancel queued message'}
               testID={`msg-queued-cancel-${message.id}`}
             >
               <Text style={styles.queuedCancel}>Cancel</Text>
@@ -992,6 +994,7 @@ export const MessageBubble = React.memo(MessageBubbleImpl, (prev, next) => {
     // enqueue/flush) or the cancel handler's presence changes.
     // #6628 — likewise for the edit handler's presence.
     prev.queued === next.queued &&
+    prev.queuePosition === next.queuePosition &&
     (prev.onCancelQueued == null) === (next.onCancelQueued == null) &&
     (prev.onEditQueued == null) === (next.onEditQueued == null) &&
     (prev.onRestoreNotSent == null) === (next.onRestoreNotSent == null) &&

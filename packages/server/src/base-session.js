@@ -1684,7 +1684,7 @@ export class BaseSession extends EventEmitter {
     // is reconciled by id (`queuedClientMessageIds`, which still lists that item), never by count.
     return {
       queuedClientMessageIds: this._queuedClientMessageIds.filter(fits),
-      daemonClientMessageIds: [...new Set([...this._queuedClientMessageIds, ...this._recentDequeues.map((d) => d.clientMessageId)])].filter((id) => fits(id) && isServerAssignedMessageId(id)),
+      daemonClientMessageIds: [...new Set([...this._queuedClientMessageIds.filter(isServerAssignedMessageId), ...this._recentDequeues.filter((d) => d.origin === 'daemon').map((d) => d.clientMessageId)])].filter(fits),
       queueLength: this._outgoingQueue.length,
       recentlyDequeued: this._recentDequeues.filter((d) => fits(d.clientMessageId)).map((d) => ({ ...d })),
     }

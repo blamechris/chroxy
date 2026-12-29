@@ -687,8 +687,8 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
               <button
                 type="button"
                 className="msg-queued-cancel"
-                aria-label="Cancel queued message"
-                title="Cancel queued message"
+                aria-label={type === 'system' ? 'Cancel daemon wake' : 'Cancel queued message'}
+                title={type === 'system' ? 'Cancel daemon wake' : 'Cancel queued message'}
                 data-testid={`msg-queued-cancel-${id}`}
                 onClick={() => onCancelQueued(id)}
               >
@@ -730,18 +730,29 @@ function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreamin
 
   const messages = useMemo<ChatViewMessage[]>(() => {
     const daemonRows = daemonQueuedMessages(queuedMessages)
-    if (daemonRows.length === 0) return transcriptMessages
-    const ids = new Set(daemonRows.map((row) => row.id))
-    return [...transcriptMessages.filter((row) => !ids.has(row.id)), ...daemonRows]
+    if (!queuedMessages?.length) return transcriptMessages
+    const rows = new Map([...transcriptMessages, ...daemonRows].map((row) => [row.id, row]))
+    const ids = new Set(queuedMessages.map((entry) => entry.clientMessageId))
+    return [...transcriptMessages.filter((row) => !ids.has(row.id)),
+      ...queuedMessages.flatMap((entry) => {
+        const row = entry.clientMessageId ? rows.get(entry.clientMessageId) : undefined
+        return row ? [row] : []
+      })]
   }, [transcriptMessages, queuedMessages])
 
   // #6392 — 1-based send position for each queued follow-up, derived from the
-  // ordered `messages` (queuedIds is an unordered Set). Only built when 2+ are
+  // authoritative queue (queuedIds is an unordered Set). Only built when 2+ are
   // queued, so a single queued message stays a plain "Queued" (no "#1").
   const queuePositions = useMemo(() => {
-    if (!queuedIds || queuedIds.size < 2) return null
     const positions = new Map<string, number>()
     let n = 0
+    if (queuedMessages?.length) {
+      queuedMessages.forEach((entry, index) => {
+        if (entry.clientMessageId) positions.set(entry.clientMessageId, index + 1)
+      })
+      return queuedMessages.length > 1 ? positions : null
+    }
+    if (!queuedIds || queuedIds.size < 2) return null
     for (const m of messages) {
       // #9795: a follow-up marked "Not sent" is never counted as waiting in the queue.
       if (queuedIds.has(m.id) && !(m.type === 'user_input' && m.notSent !== undefined)) positions.set(m.id, ++n)
@@ -749,7 +760,7 @@ function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreamin
     // A single waiting follow-up stays a plain "Queued" (no "#1").
     if (n < 2) return null
     return positions
-  }, [messages, queuedIds])
+  }, [messages, queuedIds, queuedMessages])
 
   const [userScrolledUp, setUserScrolledUpState] = useState(false)
   const programmaticScrollRef = useRef(false)

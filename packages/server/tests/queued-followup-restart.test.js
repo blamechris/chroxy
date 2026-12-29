@@ -162,6 +162,18 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     assert.equal((frame.droppedNotSent ?? []).some((d) => d.clientMessageId === pending.id), false)
   })
 
+  it('keeps a legacy daemon history id classified after restart', () => {
+    const ctx = boot()
+    send(ctx, 'A', 'm-A')
+    // Older histories can hold a user-input entry for a server-assigned wake.
+    send(ctx, 'legacy wake', 'srv-existing')
+    const after = restart(ctx)
+    const frame = snapshotFrame(after)
+    assert.deepEqual(frame.daemonClientMessageIds, ['srv-existing'])
+    assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'srv-existing', reason: 'daemon_restarted', origin: 'daemon' }])
+    assert.equal(after.session.outgoingQueueLength, 0)
+  })
+
   it('reports it once: a second reconnect and a second restore add nothing', () => {
     const first = restart(busyWithB())
     const count = () => first.mgr.getHistory(first.sid).filter((e) => e.messageId === 'm-B').length

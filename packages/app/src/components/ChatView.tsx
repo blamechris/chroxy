@@ -476,14 +476,31 @@ function ChatViewForSession({
   const displayGroups = useMemo(
     () => {
       const daemonRows = daemonQueuedMessages(queuedMessages);
-      const ids = new Set(daemonRows.map((row) => row.id));
+      const groups = insertCompactionMarkers(baseDisplayGroups, [...storeMsgMap.values()]);
+      if (!queuedMessages?.length) return groups;
+      const rows = new Map([
+        ...groups.flatMap((group) => group.type === 'single' ? [group.message] : []),
+        ...daemonRows,
+      ].map((row) => [row.id, row]));
+      const ids = new Set(queuedMessages.map((entry) => entry.clientMessageId));
       return [
-        ...insertCompactionMarkers(baseDisplayGroups, [...storeMsgMap.values()]).filter((group) => group.type !== 'single' || !ids.has(group.message.id)),
-        ...daemonRows.map((message) => ({ type: 'single' as const, message })),
+        ...groups.filter((group) => group.type !== 'single' || !ids.has(group.message.id)),
+        ...queuedMessages.flatMap((entry) => {
+          const message = entry.clientMessageId ? rows.get(entry.clientMessageId) : undefined;
+          return message ? [{ type: 'single' as const, message }] : [];
+        }),
       ];
     },
     [baseDisplayGroups, storeMsgMap, queuedMessages],
   );
+
+  const queuePositions = useMemo(() => {
+    const positions = new Map<string, number>();
+    if (queuedMessages && queuedMessages.length > 1) queuedMessages.forEach((entry, index) => {
+      if (entry.clientMessageId) positions.set(entry.clientMessageId, index + 1);
+    });
+    return positions;
+  }, [queuedMessages]);
 
   // #5517: map every message id (and each id inside an activity group) to its
   // FlatList row index so search-match scroll can target a row by index. Kept
@@ -683,6 +700,7 @@ function ChatViewForSession({
               questionWaiting={waitingQuestionIds.has(msg.id)}
               message={msg}
               queued={queuedIds?.has(msg.id) ?? false}
+              queuePosition={queuePositions.get(msg.id)}
               onCancelQueued={onCancelQueued}
               onEditQueued={onEditQueued}
               onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
@@ -731,6 +749,7 @@ function ChatViewForSession({
       gatedQuestionIds,
       waitingQuestionIds,
       queuedIds,
+      queuePositions,
       onCancelQueued,
       onEditQueued,
       onRestoreNotSent,
