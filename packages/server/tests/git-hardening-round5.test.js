@@ -35,6 +35,7 @@ trackedExec[promisify.custom] = (file, args, opts) => {
 mock.module('node:child_process', { namedExports: { ...cp, execFile: trackedExec } })
 const isolation = await import('../src/session-isolation.js')
 const hardening = await import('../src/git-hardening.js')
+const { emptyGitHooksDir, createPrivateGitTempDir } = await import('../src/git-private-dir.js')
 const { CheckpointManager } = await import('../src/checkpoint-manager.js')
 const { SessionManager } = await import('../src/session-manager.js')
 const { registerProvider } = await import('../src/providers.js')
@@ -152,6 +153,26 @@ describe('daemon git private directories and registration lifecycle', () => {
     await hardening.execFileWithGitConfig(GIT, ['commit', '--allow-empty', '-qm', 'next'], { cwd: repo, env })
     assert.equal(git('log', '-1', '--format=%s').trim(), 'next')
     assert.deepEqual(readdirSync(path), [])
+  })
+  it('refuses and removes a private directory whose owner-only ACL cannot be set', () => {
+    const stamp = () => { throw new Error('ACL unavailable') }
+    assert.throws(() => emptyGitHooksDir({ onWindows: true, stamp }), /Git private directory is unavailable/)
+    assert.equal(existsSync(join(process.env.CHROXY_CONFIG_DIR, 'git-empty-hooks')), false)
+    assert.throws(() => createPrivateGitTempDir({ onWindows: true, stamp }), /Git private directory is unavailable/)
+    assert.deepEqual(readdirSync(process.env.CHROXY_CONFIG_DIR).filter(name => name.startsWith('git-temp-')), [])
+  })
+  it('stamps an owner-only ACL on new private directories only on Windows', () => {
+    const stamped = []
+    const stamp = (path, options) => stamped.push({ path, options })
+    const hooksDir = emptyGitHooksDir({ onWindows: false, stamp })
+    const tempDir = createPrivateGitTempDir({ onWindows: false, stamp })
+    assert.deepEqual(stamped, [])
+    rmSync(hooksDir, { recursive: true })
+    rmSync(tempDir, { recursive: true })
+    assert.equal(emptyGitHooksDir({ onWindows: true, stamp }), hooksDir)
+    assert.equal(createPrivateGitTempDir({ onWindows: true, stamp }) !== tempDir, true)
+    assert.equal(stamped.length, 2)
+    assert.ok(stamped.every(entry => entry.options.inherit === true))
   })
   it('refuses git if the private hooks directory cannot be recreated', skipOnWin('read-only directory mode bits do not block creation on Windows'), async () => {
     const path = await hooks()

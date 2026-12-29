@@ -226,8 +226,8 @@ describe('host git boundary and working tree behavior', () => {
     renameSync(repo, renamed)
     const roots = JSON.parse(readFileSync(join(process.env.CHROXY_CONFIG_DIR, 'isolated-git-roots.json'), 'utf8')).roots
     const saved = roots.find(r => r.path === repo)
-    assert.equal(String(saved.dev), String(statSync(renamed).dev))
-    assert.equal(String(saved.ino), String(statSync(renamed).ino))
+    assert.equal(String(saved.dev), String(statSync(renamed, { bigint: true }).dev))
+    assert.equal(String(saved.ino), String(statSync(renamed, { bigint: true }).ino))
     assert.throws(() => isolation.assertHostGitAllowed(renamed), /isolated sessions/)
     assert.throws(() => isolation.assertHostGitAllowed(join(renamed, 'sub')), /isolated sessions/)
   })

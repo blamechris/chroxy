@@ -13,7 +13,13 @@ import { addLogListener, removeLogListener } from '../src/logger.js'
 import { runCli } from './cli/__helpers/spawn-cli.js'
 
 const GIT = getGitBinary()
-const quote = value => `'${value.replaceAll("'", "'\\''")}'`
+const quote = value => process.platform === 'win32'
+  ? `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, ch => ch + ch)}'`
+  : `'${value.replaceAll("'", "'\\''")}'`
+// Echo a quoted argument back through the shell its quoting targets.
+const shellEcho = (argument, env) => process.platform === 'win32'
+  ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write(${argument})`], { env, encoding: 'utf8' })
+  : execFileSync('/bin/sh', ['-c', `printf '%s' ${argument}`], { env, encoding: 'utf8' })
 
 describe('host proxy selection and isolation registry locking', () => {
   let root, repo, env, saved
@@ -125,7 +131,7 @@ process.exit(r.status ?? 1)
   })
 
   it('names the blocking registration and shell-quotes its release command in errors and logs', () => {
-    const parent = join(root, "parent's $folder `name`")
+    const parent = join(root, "parent's \u2019 $folder `name`")
     const child = join(parent, 'child')
     mkdirSync(child, { recursive: true })
     remember(parent)
@@ -137,8 +143,7 @@ process.exit(r.status ?? 1)
       assert.throws(() => isolation.assertHostGitAllowed(child), err => err.message.endsWith(command))
       assert.ok(messages.some(message => message.endsWith(command)))
       const argument = command.slice('chroxy isolation release '.length)
-      // The release command is quoted for a POSIX shell.
-      if (process.platform !== 'win32') assert.equal(execFileSync('/bin/sh', ['-c', `printf '%s' ${argument}`], { env, encoding: 'utf8' }), parent)
+      assert.equal(shellEcho(argument, env), parent)
       assert.equal(isolation.isolatedGitError(parent).endsWith(command), true)
       assert.ok(isolation.releaseIsolatedRoot(parent).removed > 0)
       assert.doesNotThrow(() => isolation.assertHostGitAllowed(child))
@@ -170,7 +175,7 @@ process.exit(r.status ?? 1)
       assert.ok(/age: 6\d{4}ms/.test(err.message), err.message)
       const suffix = `if no chroxy process is running, remove ${quote(lockPath())}`
       assert.ok(err.message.endsWith(suffix), err.message)
-      if (process.platform !== 'win32') assert.equal(execFileSync('/bin/sh', ['-c', `printf '%s' ${quote(lockPath())}`], { env, encoding: 'utf8' }), lockPath())
+      assert.equal(shellEcho(quote(lockPath()), env), lockPath())
       return true
     })
     assert.equal(readFileSync(lockPath(), 'utf8'), body)

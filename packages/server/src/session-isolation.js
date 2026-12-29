@@ -10,7 +10,11 @@ const refusalNotices = new Set()
 
 export const ISOLATED_GIT_ERROR = 'Git actions from the dashboard are unavailable for isolated sessions'
 
-const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`
+// POSIX shells close and reopen the quote around a single quote; PowerShell doubles
+// it, and also treats the typographic single quotes as quote characters.
+const shellQuote = value => process.platform === 'win32'
+  ? `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, ch => ch + ch)}'`
+  : `'${value.replaceAll("'", "'\\''")}'`
 
 export function isolatedGitError(cwd) {
   return `${ISOLATED_GIT_ERROR}. To release registrations, run: chroxy isolation release ${typeof cwd === 'string' && cwd ? shellQuote(cwd) : '<path>'}`

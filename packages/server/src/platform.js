@@ -48,12 +48,14 @@ function lookupUserSid(exec) {
 }
 
 /** Shared core (#8983): strip inheritance and grant Full control to ONLY `sid` + SYSTEM. THROWS on failure. */
-function applyOwnerOnlyAcl(exec, filePath, sid) {
+function applyOwnerOnlyAcl(exec, filePath, sid, { inherit = false } = {}) {
+  // A directory's grant carries to files created inside it only with (OI)(CI).
+  const full = inherit ? ':(OI)(CI)F' : ':F'
   exec(`${WIN_SYSTEM32}\\icacls.exe`, [
     filePath,
     '/inheritance:r',
-    '/grant:r', `*${sid}:F`,
-    '/grant:r', `*${SID_SYSTEM}:F`,
+    '/grant:r', `*${sid}${full}`,
+    '/grant:r', `*${SID_SYSTEM}${full}`,
   ], { stdio: 'ignore', windowsHide: true, timeout: 5000 })
 }
 
@@ -111,7 +113,7 @@ export function stampWindowsAcl(filePath) {
  * injected `_exec` BYPASSES the process-wide SID cache (neither reads nor writes
  * it), so a mocked failure is never masked by an earlier real or mocked success.
  */
-export function stampWindowsAclStrict(filePath, { _exec, _onWindows = isWindows } = {}) {
+export function stampWindowsAclStrict(filePath, { _exec, _onWindows = isWindows, inherit = false } = {}) {
   if (!_onWindows) return
   const exec = _exec ?? execFileSync
   let sid = _exec ? null : (_cachedUserSid || null)
@@ -124,7 +126,7 @@ export function stampWindowsAclStrict(filePath, { _exec, _onWindows = isWindows 
     if (!_exec) _cachedUserSid = sid
   }
   try {
-    applyOwnerOnlyAcl(exec, filePath, sid)
+    applyOwnerOnlyAcl(exec, filePath, sid, { inherit })
   } catch (err) {
     throw new Error(`icacls could not stamp the owner-only ACL on ${filePath}: ${err?.message || err}`)
   }
