@@ -47,6 +47,7 @@
  * same per-entry narrowing without pulling the whole protocol in.
  */
 
+import { inputAttempt, applyAttemptState } from './input-attempt'
 import type {
   ChatMessage,
   SessionInfo,
@@ -1027,6 +1028,7 @@ export interface DispatchMessageMap {
   // handlers still re-validate defensively at runtime.
   message_queued: {
     type: 'message_queued'
+    attempt?: number
     sessionId: string
     origin?: 'user' | 'daemon'
     clientMessageId?: string
@@ -1035,6 +1037,7 @@ export interface DispatchMessageMap {
   }
   message_dequeued: {
     type: 'message_dequeued'
+    attempt?: number
     sessionId: string
     origin?: 'user' | 'daemon'
     clientMessageId?: string
@@ -1047,6 +1050,7 @@ export interface DispatchMessageMap {
   // never replayed). Mirrors ServerOutgoingQueueSnapshotSchema.
   outgoing_queue_snapshot: {
     type: 'outgoing_queue_snapshot'
+    attempts?: Record<string, number>
     sessionId: string
     daemonClientMessageIds?: string[]
     queuedClientMessageIds: string[]
@@ -1055,6 +1059,7 @@ export interface DispatchMessageMap {
   }
   input_ack: {
     type: 'input_ack'
+    attempt?: number
     sessionId: string
     clientMessageId: string
     status: 'accepted' | 'queued' | 'duplicate' | 'rejected' | 'expired' | 'uncertain'
@@ -1775,6 +1780,9 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
     const builder = handle(msg, adapter.getActiveSessionId())
     if (builder && builder.sessionId && adapter.hasSession(builder.sessionId)) {
       adapter.updateSession(builder.sessionId, (ss) => {
+        const attempt = inputAttempt(msg.attempt)
+        const known = ss.messages.find((m) => m.id === msg.clientMessageId && m.type === 'user_input')?.attempt
+        if (attempt !== undefined && known !== undefined && attempt < known) return {} as Partial<S>
         const next = builder.applyTo(ss.queuedMessages ?? []).queuedMessages
         // Compare against the ORIGINAL field (mirrors dispatchBackgroundWorkChanged):
         // when the builder returned the same array AND the field already held it,
@@ -1782,6 +1790,11 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
         // field was undefined, `next` is a fresh array (!== undefined) → write.
         const patch: Partial<S> =
           next === ss.queuedMessages ? ({} as Partial<S>) : ({ queuedMessages: next } as Partial<S>)
+        if (msg.type === 'message_queued' && attempt !== undefined) {
+          const messages = ss.messages.map((m) => m.type === 'user_input' && m.id === msg.clientMessageId
+            ? applyAttemptState(m, attempt) : m)
+          if (messages.some((m, i) => m !== ss.messages[i])) (patch as { messages?: ChatMessage[] }).messages = messages
+        }
         // #6291 — in the SAME update, retire a client-faked optimistic "working"
         // turn (streamingMessageId: 'pending' + 'thinking' bubble) when this
         // message_queued confirms the send the server actually queued. This makes
@@ -2990,7 +3003,21 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
       if (!adapter.hasSession(msg.sessionId)) return
       adapter.updateSession(msg.sessionId, (session) => {
         const inputDeliveries = applyInputAcknowledgement(session.inputDeliveries ?? {}, msg)
+        const priorDelivery = session.inputDeliveries?.[msg.clientMessageId]
+        // A refused same-attempt outcome can ignore a delayed positive ack for
+        // delivery state while still retiring the send's optimistic badge and busyReason.
+        const sameRefusedAttempt = priorDelivery?.attempt !== undefined
+          && msg.attempt === priorDelivery.attempt && isRefusedNotSent(priorDelivery)
+        if (session.inputDeliveries && inputDeliveries === session.inputDeliveries && !sameRefusedAttempt) return {} as Partial<S>
         const delivery = inputDeliveries[msg.clientMessageId]
+        const originalMessages = session.messages
+        const attempt = inputAttempt(msg.attempt)
+        const held = session.messages.find((m) => m.id === msg.clientMessageId && m.type === 'user_input')
+        if (attempt !== undefined && held?.attempt !== undefined && attempt < held.attempt) return {} as Partial<S>
+        const messages = attempt === undefined ? session.messages : session.messages.map((m) =>
+          m.type === 'user_input' && m.id === msg.clientMessageId
+            ? applyAttemptState(m, attempt, isRefusedNotSent(delivery) ? NOT_SENT_REFUSED : undefined) : m)
+        session = { ...session, messages }
         // The busyReason the daemon reports for this session with no turn running.
         const busyReasonWithoutTurn = (session.backgroundShellCount ?? 0) > 0 ? 'background-shells' as const : null
         // #9912: the dashboard's queued path (taken while a background shell holds an
@@ -3042,9 +3069,9 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // nor for an id the daemon had already admitted (accepted, queued or a duplicate of one).
           const refused = isRefusedNotSent(delivery)
           const markedMessages = refused
-            ? markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
+            ? markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED, attempt)
             : session.messages
-          const refusedPatch = markedMessages === session.messages ? {} : { messages: markedMessages }
+          const refusedPatch = markedMessages === originalMessages ? {} : { messages: markedMessages }
           // #9800: an acknowledgement that says the daemon DISPATCHED the input (the session was
           // idle, so there was nothing to queue behind) or REFUSED it names a message the daemon
           // does not hold in its outgoing queue. A client that showed it as Queued on a guess that
@@ -3089,7 +3116,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
             item => item.clientMessageId === msg.clientMessageId && item.status === 'confirmed')
           // The ack is ignored for state too: a saved rejected record would let a later replay mark it.
           if (stillQueued) return {} as Partial<S>
-          const kept = markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
+          const kept = markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED, attempt)
           return {
             inputDeliveries,
             messages: ownedPendingTurn ? kept.filter(message => message.id !== 'thinking') : kept,

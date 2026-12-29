@@ -130,6 +130,8 @@ export declare const ServerMessageSchema: z.ZodObject<{
     }, z.core.$strip>>>;
     historySeq: z.ZodOptional<z.ZodNumber>;
     notSentReason: z.ZodOptional<z.ZodString>;
+    attempt: z.ZodOptional<z.ZodNumber>;
+    supersededByAttempt: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;
 export declare const ServerToolStartSchema: z.ZodObject<{
     type: z.ZodLiteral<"tool_start">;

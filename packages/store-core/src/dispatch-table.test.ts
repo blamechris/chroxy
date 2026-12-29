@@ -3211,6 +3211,23 @@ describe('shared dispatch table', () => {
           }
         })
 
+        for (const status of ['accepted', 'queued'] as const) {
+          for (const attempt of [undefined, 1, 2]) {
+            for (const reason of ['budget_paused', 'input_conflict']) {
+              it(`${status}@1 survives ${reason} at attempt ${attempt} then duplicate@1`, () => {
+                const env = seed()
+                dispatch(env, ack('b', status, status === 'queued' ? 'queued' : 'dispatch_started', { attempt: 1 }))
+                dispatch(env, ack('b', 'rejected', 'not_dispatched', { attempt, reason }))
+                expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
+                expect((env.sessions.s1.inputDeliveries as Record<string, any>).b.admitted).toBe(true)
+                dispatch(env, ack('b', 'duplicate', 'dispatch_started', { attempt: 1 }))
+                expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
+                expect((env.sessions.s1.inputDeliveries as Record<string, any>).b).toMatchObject({ status: 'duplicate', attempt: 1, admitted: true })
+              })
+            }
+          }
+        }
+
         it('a refusal for an id the daemon had already admitted does not mark it', () => {
           const env = seed()
           dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))
@@ -4416,4 +4433,35 @@ describe('daemon queue departures through shared dispatch (#10147)', () => {
       })
     }
   }
+})
+
+
+it('an ignored same-attempt positive ack still retires the pending badge and busyReason', () => {
+  const env = makeAdapter({ sessions: { s1: {
+    sessionId: 's1', messages: [{ id: 'retry', type: 'user_input', content: 'hello', timestamp: 1, attempt: 1, notSent: 'refused' }],
+    busyReason: 'turn', backgroundShellCount: 0,
+    queuedMessages: [{ clientMessageId: 'retry', text: 'hello', queuedAt: 1, status: 'pending', busyReasonSetToTurn: true }],
+    inputDeliveries: { retry: { clientMessageId: 'retry', sessionId: 's1', attempt: 1, status: 'rejected', delivery: 'not_dispatched',
+      retrySafe: false, pendingContextItemIds: [], updatedAt: 1 } },
+  } } })
+  dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 1,
+    status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process' })
+  expect(env.sessions.s1.queuedMessages).toEqual([])
+  expect(env.sessions.s1.busyReason).toBe(null)
+  expect(env.sessions.s1.messages[0].notSent).toBe('refused')
+})
+
+it('an invalid ack cannot change a refused bubble or consume its pending badge', () => {
+  const env = makeAdapter({ sessions: { s1: {
+    sessionId: 's1', messages: [{ id: 'retry', type: 'user_input', content: 'hello', timestamp: 1, attempt: 1, notSent: 'refused' }],
+    busyReason: 'turn', queuedMessages: [{ clientMessageId: 'retry', text: 'hello', queuedAt: 1, status: 'pending', busyReasonSetToTurn: true }],
+    inputDeliveries: { retry: { clientMessageId: 'retry', sessionId: 's1', attempt: 1, status: 'rejected', delivery: 'not_dispatched',
+      retrySafe: false, pendingContextItemIds: [], updatedAt: 1 } },
+  } } })
+  const before = env.sessions.s1
+  dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 2,
+    status: 'accepted', delivery: 'invalid', retrySafe: false, dedupScope: 'process' })
+  expect(env.sessions.s1.messages).toBe(before.messages)
+  expect(env.sessions.s1.queuedMessages).toBe(before.queuedMessages)
+  expect(env.sessions.s1.busyReason).toBe(before.busyReason)
 })

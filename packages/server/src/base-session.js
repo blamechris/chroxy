@@ -1557,6 +1557,7 @@ export class BaseSession extends EventEmitter {
     }
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
+      ...(opts.attempt ? { attempt: opts.attempt } : {}),
       origin: isServerAssignedMessageId(opts.clientMessageId) ? 'daemon' : 'user',
       text: typeof prompt === 'string' ? prompt : '',
       queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
@@ -1656,7 +1657,7 @@ export class BaseSession extends EventEmitter {
       const at = this._queuedClientMessageIds.indexOf(clientMessageId)
       if (at !== -1) this._queuedClientMessageIds.splice(at, 1)
       if (!this._queuedClientMessageIds.includes(clientMessageId)) this._queuedFollowUpText.delete(clientMessageId)
-      this._recentDequeues.push({ clientMessageId, reason, origin })
+      this._recentDequeues.push({ clientMessageId, reason, origin, ...(payload.attempt ? { attempt: payload.attempt } : {}) })
       if (this._recentDequeues.length > RECENT_DEQUEUES_MAX) {
         this._recentDequeues.splice(0, this._recentDequeues.length - RECENT_DEQUEUES_MAX)
       }
@@ -1768,7 +1769,7 @@ export class BaseSession extends EventEmitter {
       // dequeues overlapping, so this is `- 1`, which equals the queue length when they do not.
       const cancelByStop = () => {
         const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1
-        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'interrupted' })
+        this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'interrupted' })
         ;(this._log || log).info(`Cancelled dequeued follow-up before its send: Stop (${remaining} remaining)`)
         release()
         this._continueDrainAfterRefusal()
@@ -1826,7 +1827,7 @@ export class BaseSession extends EventEmitter {
         }
         if (refused) {
           const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
-          this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
+          this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
           if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
           if (seedRefusal) this._noticeSeedRefusal(seedRefusal)
           ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
@@ -1835,7 +1836,7 @@ export class BaseSession extends EventEmitter {
           return
         }
         const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
-        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'flush' })
+        this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'flush' })
         ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
         // The send begins now: this item's own dispatch bypasses the window check, input
         // that arrived meanwhile waits behind it.
@@ -1863,6 +1864,7 @@ export class BaseSession extends EventEmitter {
               // item not sent without removing any other held follow-up.
               if (rejected && clientMessageId) this._emitMessageDequeued({
                 clientMessageId,
+                ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}),
                 queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
                 reason: 'cancelled',
                 notSentReason: 'refused',
@@ -1916,6 +1918,7 @@ export class BaseSession extends EventEmitter {
     }
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
+      ...(opts.attempt ? { attempt: opts.attempt } : {}),
       origin: isServerAssignedMessageId(opts.clientMessageId) ? 'daemon' : 'user',
       text: typeof prompt === 'string' ? prompt : '',
       queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
@@ -2055,6 +2058,7 @@ export class BaseSession extends EventEmitter {
           : undefined
         this._emitMessageDequeued({
           clientMessageId,
+          ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}),
           queueLength: shifted + cleared.length - i - 1,
           reason,
           ...(reason === 'cancelled' ? { notSentReason: 'start_failed' } : {}),
@@ -2097,10 +2101,10 @@ export class BaseSession extends EventEmitter {
       (item) => item.sendOptions?.clientMessageId === clientMessageId,
     )
     if (idx === -1) return false
-    this._outgoingQueue.splice(idx, 1)
+    const [item] = this._outgoingQueue.splice(idx, 1)
     // #10108: an item shifted for dispatch is still waiting to client eyes; count it.
     const remaining = this._outgoingQueue.length + this._dequeuesInFlight
-    this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'cancelled' })
+    this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'cancelled', notSentReason: 'cancelled' })
     ;(this._log || log).info(`Cancelled queued follow-up message ${clientMessageId} (${remaining} remaining)`)
     return true
   }

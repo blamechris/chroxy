@@ -507,6 +507,7 @@ Object.assign(EVENT_MAP, {
         sessionId: ctx.sessionId,
         origin: isServerAssignedMessageId(data?.clientMessageId) ? 'daemon' : 'user',
         ...(typeof data?.clientMessageId === 'string' ? { clientMessageId: data.clientMessageId } : {}),
+        ...(Number.isSafeInteger(data?.attempt) && data.attempt > 0 ? { attempt: data.attempt } : {}),
         text: typeof data?.text === 'string' ? data.text : '',
         queueLength: typeof data?.queueLength === 'number' ? data.queueLength : 0,
         // #10105: an item put back at the FRONT of the queue (`_requeueDequeuedFirst`); absent = back.
@@ -522,6 +523,7 @@ Object.assign(EVENT_MAP, {
         sessionId: ctx.sessionId,
         origin: isServerAssignedMessageId(data?.clientMessageId) ? 'daemon' : 'user',
         ...(typeof data?.clientMessageId === 'string' ? { clientMessageId: data.clientMessageId } : {}),
+        ...(Number.isSafeInteger(data?.attempt) && data.attempt > 0 ? { attempt: data.attempt } : {}),
         queueLength: typeof data?.queueLength === 'number' ? data.queueLength : 0,
         // #5943: pass the per-item cancel reason through alongside the two
         // slice-① reasons; anything unrecognised collapses to 'flush' (the

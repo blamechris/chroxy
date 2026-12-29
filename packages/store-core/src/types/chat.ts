@@ -477,6 +477,8 @@ export interface ChatMessage {
    * whole text and shows a "Not sent" label where a queued one shows "Queued".
    */
   notSent?: string;
+  /** Newest daemon admission attempt known for this user id. */
+  attempt?: number;
   /**
    * #9793 — set when `notSent` was written from a reconnect snapshot's dropped ids, which
    * do not say whether the daemon refused the follow-up or its start failed. Such a bubble

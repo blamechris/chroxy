@@ -3410,7 +3410,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const userInput = sharedUserInput(msg, get().myClientId, get().activeSessionId, getSessionMessages);
       if (!userInput) break;
       updateSession(userInput.sessionId, (ss) => ({
-        messages: [...ss.messages, userInput.chatMessage],
+        messages: userInput.replaceId
+          ? ss.messages.map((m) => m.id === userInput.replaceId ? userInput.chatMessage : m)
+          : [...ss.messages, userInput.chatMessage],
       }));
       break;
     }

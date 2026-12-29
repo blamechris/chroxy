@@ -1158,6 +1158,7 @@ export const ServerSessionErrorSchema = z.object({
 // explicitly so reconnecting clients do not infer exactly-once delivery forever.
 export const ServerInputAckSchema = z.object({
     type: z.literal('input_ack'),
+    attempt: z.number().int().positive().safe().optional(),
     sessionId: z.string(),
     clientMessageId: z.string().min(1).max(128),
     status: z.enum(['accepted', 'queued', 'duplicate', 'rejected', 'expired', 'uncertain']),

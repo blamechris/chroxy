@@ -2385,6 +2385,14 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   // `cancelledClientMessageIds` are removed by the client (the person took them back),
   // `droppedClientMessageIds` read "Not sent".
   const history = sessionManager.getHistory(sessionId)
+  const latestAttempts = new Map()
+  for (const row of history ?? []) {
+    if (row.type === 'message' && row.messageType === 'user_input' && Number.isSafeInteger(row.attempt) && row.attempt > 0) {
+      latestAttempts.set(row.messageId, Math.max(latestAttempts.get(row.messageId) ?? 0, row.attempt))
+    }
+  }
+  snapshot.recentlyDequeued = snapshot.recentlyDequeued.filter((row) =>
+    !latestAttempts.has(row.clientMessageId) || row.attempt === latestAttempts.get(row.clientMessageId))
   const notSent = notSentClientMessageIds(history)
   const cancelled = cancelledClientMessageIds(history)
   const dropped = droppedClientMessageIds(history)
@@ -2397,8 +2405,11 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   const durableSet = new Set(durableDaemonIds)
   // Live daemon ids beyond the live budget keep their origin only through the `srv-` prefix.
   const liveDaemonIds = [...declaredDaemonIds].filter((id) => !durableSet.has(id)).slice(0, 360 - durableDaemonIds.length)
+  const ids = new Set([...snapshot.queuedClientMessageIds, ...notSent, ...cancelled, ...dropped])
+  const attempts = Object.fromEntries([...ids].filter((id) => latestAttempts.has(id)).map((id) => [id, latestAttempts.get(id)]))
   send(ws, {
     type: 'outgoing_queue_snapshot',
+    ...(Object.keys(attempts).length ? { attempts } : {}),
     ...snapshot,
     // One additive set describes daemon ids in every snapshot id list.
     daemonClientMessageIds: [...liveDaemonIds, ...durableDaemonIds],
@@ -2406,7 +2417,7 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
     ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
     ...(dropped.length > 0 ? { droppedClientMessageIds: dropped } : {}),
     // #9981: the same ids with each one's reason, additive: an older client ignores it.
-    ...(droppedNotSent.length > 0 ? { droppedNotSent: droppedNotSent.map((entry) => ({ ...entry, origin: originOf(entry.clientMessageId) })) } : {}),
+    ...(droppedNotSent.length > 0 ? { droppedNotSent: droppedNotSent.map((entry) => ({ ...entry, origin: originOf(entry.clientMessageId), ...(latestAttempts.has(entry.clientMessageId) ? { attempt: latestAttempts.get(entry.clientMessageId) } : {}) })) } : {}),
     sessionId,
   })
 }
@@ -2455,6 +2466,7 @@ function markedUserInputs(history, accepts) {
   const seen = new Set()
   for (const entry of history) {
     if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input') continue
+    if (entry.supersededByAttempt !== undefined) continue
     if (!entry.notSentReason || !accepts(entry.notSentReason)) continue
     const id = entry.messageId
     if (typeof id !== 'string' || id.length < 1 || id.length > 128 || seen.has(id)) continue

@@ -210,3 +210,65 @@ describe('canRestoreNotSent (#10088)', () => {
     expect([...restorableNotSentIds(m)]).toEqual(['q'])
   })
 })
+
+describe('attempt-scoped acknowledgements (#10152)', () => {
+  it('preserves unacknowledged context when the first attempt identity arrives', () => {
+    const pending = beginInputDelivery({}, 'retry', context, 1, 's1')
+    const records = applyInputAcknowledgement(pending, {
+      type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 1,
+      status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process',
+    })
+    expect(records.retry!.pendingContextItemIds).toEqual(['ocr-1'])
+  })
+})
+
+for (const attempt of [undefined, 12]) {
+  for (const status of ['uncertain', 'rejected'] as const) {
+    it(`replaces a retry-safe refusal with a ${status} resend (attempt=${attempt})`, () => {
+      const before = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 11,
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true, afterQueued: true, dedupScope: 'process',
+      })
+      expect(canRestoreNotSent(before.retry)).toBe(true)
+      const after = applyInputAcknowledgement(before, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt,
+        status, delivery: status === 'uncertain' ? 'unknown' : 'not_dispatched',
+        retrySafe: false, dedupScope: 'process',
+      })
+      expect(after).not.toBe(before)
+      expect(after.retry.status).toBe(status)
+      expect(canRestoreNotSent(after.retry)).toBe(false)
+      expect(after.retry.wasQueued).toBeUndefined()
+    })
+  }
+}
+
+it('a persisted higher attempt clears a refused record after restart and history eviction', () => {
+  const before = applyInputAcknowledgement({}, {
+    type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 11,
+    status: 'rejected', delivery: 'not_dispatched', retrySafe: true, afterQueued: true, dedupScope: 'process',
+  })
+  const after = applyInputAcknowledgement(before, {
+    type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 12,
+    status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process',
+  })
+  expect(after.retry.status).toBe('accepted')
+  expect(canRestoreNotSent(after.retry)).toBe(false)
+})
+
+for (const status of ['accepted', 'queued', 'duplicate'] as const) {
+  for (const attempt of [undefined, 2]) {
+    it(`preserves ${status} evidence without an admitted flag against negative attempt ${attempt}`, () => {
+      const before = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'held', attempt: 1,
+        status, delivery: status === 'queued' ? 'queued' : 'dispatch_started', retrySafe: false, dedupScope: 'process',
+      })
+      delete before.held.admitted
+      const after = applyInputAcknowledgement(before, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'held', attempt,
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true, dedupScope: 'process',
+      })
+      expect(after).toBe(before)
+    })
+  }
+}

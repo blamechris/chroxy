@@ -14,6 +14,7 @@ export type InputDeliveryStatus =
 
 export interface InputDeliveryRecord {
   clientMessageId: string
+  attempt?: number
   sessionId: string | null
   status: InputDeliveryStatus
   delivery: 'dispatch_started' | 'queued' | 'evaluation_held' | 'not_dispatched' | 'unknown'
@@ -129,7 +130,22 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
   const parsed = ServerInputAckSchema.safeParse(value)
   if (!parsed.success) return records
   const ack = parsed.data
-  const previous = records[ack.clientMessageId]
+  const held = records[ack.clientMessageId]
+  const positive = ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate'
+  if (held?.attempt !== undefined && ((ack.attempt === undefined && positive)
+    || (ack.attempt !== undefined && ack.attempt < held.attempt))) return records
+  if (ack.attempt !== undefined && ack.attempt === held?.attempt
+    && isRefusedNotSent(held) && ack.status !== 'rejected') return records
+  // A refusal of a retransmission cannot undo established admission or advance
+  // its identity, which would hide a later duplicate of the original admission.
+  // A retry-safe refused send is different: a resend must replace that outcome.
+  const heldAdmitted = held?.admitted === true || held?.status === 'accepted'
+    || held?.status === 'queued' || held?.status === 'duplicate'
+  if (!positive && ack.attempt !== held?.attempt && heldAdmitted
+    && !isRefusedNotSent(held) && !isRetrySafeNotDispatched(held)) return records
+  // A downgraded daemon's attempt-less non-positive ack still replaces the old
+  // refusal: uncertainty must remove the offer to resend a possibly delivered input.
+  const previous = ack.attempt !== held?.attempt ? undefined : held
   const provesContextAdmission = ack.delivery === 'dispatch_started' || ack.delivery === 'queued'
   const acceptedIds = provesContextAdmission &&
     (ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate')
@@ -144,11 +160,12 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
     ...records,
     [ack.clientMessageId]: {
       clientMessageId: ack.clientMessageId,
+      ...(ack.attempt !== undefined ? { attempt: ack.attempt } : {}),
       sessionId: ack.sessionId,
       status: ack.status,
       delivery: ack.delivery,
       retrySafe: ack.retrySafe,
-      pendingContextItemIds: (previous?.pendingContextItemIds ?? []).filter((id) => !acceptedIds.has(id)),
+      pendingContextItemIds: (held?.pendingContextItemIds ?? []).filter((id) => !acceptedIds.has(id)),
       ...(ack.acceptedAt === undefined ? {} : { acceptedAt: ack.acceptedAt }),
       ...(ack.retentionExpiresAt === undefined ? {} : { retentionExpiresAt: ack.retentionExpiresAt }),
       ...(ack.reason === undefined ? {} : { reason: ack.reason }),

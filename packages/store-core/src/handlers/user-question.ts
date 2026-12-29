@@ -11,6 +11,7 @@
  * Re-exported from ./index (the barrel) so the public surface is unchanged.
  */
 
+import { inputAttempt, applyAttemptState } from '../input-attempt'
 import type { ChatMessage, ChatMessageQuestion } from '../types'
 import { nextMessageId } from '../utils'
 import { parseUserInputMessage } from '../user-input-handler'
@@ -444,6 +445,8 @@ export function questionEndedNotice(
 // ---------------------------------------------------------------------------
 
 export interface UserInputPayload {
+  /** A newer attempt updates the existing bubble under this id. */
+  replaceId?: string
   /** Resolved session for the user_input. */
   sessionId: string
   /**
@@ -479,9 +482,20 @@ export function handleUserInput(
   if (!parsed) return null
   const { sessionId: parsedSessionId, ...parsedMsg } = parsed
   const stableId = typeof msg.messageId === 'string' ? msg.messageId : undefined
-  if (stableId && getSessionMessages(parsedSessionId).some(message => message.id === stableId)) return null
+  const held = stableId ? getSessionMessages(parsedSessionId).find(message => message.id === stableId) : undefined
+  const attempt = inputAttempt(msg.attempt)
+  if (held) {
+    if (attempt === undefined || (held.attempt !== undefined && attempt <= held.attempt)) return null
+    return {
+      sessionId: parsedSessionId,
+      replaceId: stableId,
+      chatMessage: applyAttemptState(held, attempt),
+      content: parsed.content,
+    }
+  }
   const chatMessage: ChatMessage = {
     id: stableId || nextMessageId('user_input'),
+    ...(attempt !== undefined ? { attempt } : {}),
     ...parsedMsg,
   }
   return {

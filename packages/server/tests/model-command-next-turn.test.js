@@ -133,7 +133,7 @@ describe('#9912 /model in a Claude Code (SDK) session: applied to the session, n
       // History and every other client get what was typed, under one id.
       assert.deepEqual(recorded.map((r) => r.text), [`/model ${typed}`])
       // A setting, not a prompt: recorded without naming the session after it.
-      assert.deepEqual(recorded[0].options, { autoLabel: false })
+      assert.deepEqual(recorded[0].options, { autoLabel: false, attempt: 1 })
       const echo = peers.find((m) => m.type === 'user_input')
       assert.equal(echo?.text, `/model ${typed}`)
       assert.equal(echo?.messageId, recorded[0].messageId)

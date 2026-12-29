@@ -257,3 +257,140 @@ describe('refused carry-over ordering and replay authority (#10004)', () => {
     }
   });
 });
+
+import acceptedRetryFrames from '../../../server/tests/fixtures/retry-attempt-accepted.json';
+import refusedRetryFrames from '../../../server/tests/fixtures/retry-attempt-refused.json';
+import restartedRetryFrames from '../../../server/tests/fixtures/retry-attempt-restarted.json';
+
+
+describe('retry attempts from server-produced frames (#10152)', () => {
+  const start = () => {
+    seed();
+    useConnectionStore.setState((st) => ({ sessionStates: {
+      ...st.sessionStates, [SID]: { ...st.sessionStates[SID]!, messages: [
+        { id: 'b1', type: 'user_input', content: 'second', timestamp: 1 },
+      ] },
+    } }) as never);
+  };
+  const live = (frames: Frame[]) => frames.forEach(send);
+  const mark = () => rows('b1')[0]?.notSent;
+  const legacy = (f: Frame): Frame => {
+    const { attempt, supersededByAttempt, attempts, ...rest } = f;
+    return rest;
+  };
+
+  it('a resend after restart and history eviction clears Not sent from the actual server ack', () => {
+    start();
+    live(restartedRetryFrames.refused);
+    expect(mark()).toBe('refused');
+    live(restartedRetryFrames.accepted);
+    expect(mark()).toBeUndefined();
+    expect(rows('b1')).toHaveLength(1);
+  });
+  it('a peer learns the admitted resend from the live echo without a sender ack', () => {
+    start();
+    live(acceptedRetryFrames.queued.peer);
+    live(acceptedRetryFrames.refused.peer);
+    expect(mark()).toBe('refused');
+    live(acceptedRetryFrames.resent.peer);
+    expect(mark()).toBeUndefined();
+    expect(rows('b1')).toHaveLength(1);
+  });
+  it('a newer queued snapshot supersedes an older refusal without an ack or history', () => {
+    start();
+    live(refusedRetryFrames.queued.live);
+    live(refusedRetryFrames.refused.live);
+    send(refusedRetryFrames.resendQueued.snapshot);
+    expect(mark()).toBeUndefined();
+    live(refusedRetryFrames.refused.live);
+    expect(mark()).toBeUndefined();
+  });
+  it('legacy explicit daemon state wins over an identified positive delivery record', () => {
+    start();
+    live(acceptedRetryFrames.resent.live);
+    replay(acceptedRetryFrames.refused.seqLessHistory.map(legacy), true);
+    expect(mark()).toBe('refused');
+    live(acceptedRetryFrames.resent.live);
+    expect(mark()).toBe('refused');
+  });
+  for (const full of [true, false]) {
+    for (const [name, fixture, expected] of [
+      ['accepted', acceptedRetryFrames, undefined], ['refused again', refusedRetryFrames, 'refused'],
+    ] as const) {
+      it(`${name}: live acks, replay and snapshot agree (full=${full})`, () => {
+        start();
+        live(fixture.queued.live);
+        live(fixture.refused.live);
+        expect(mark()).toBe('refused');
+        live(fixture.resent.live);
+        expect(mark()).toBe(expected);
+        replay(fixture.resent.history, full);
+        expect(rows('b1')).toHaveLength(1);
+        expect(mark()).toBe(expected);
+        send(fixture.resent.snapshot);
+        expect(mark()).toBe(expected);
+      });
+      it(`${name}: history alone settles a missed resend ack (full=${full})`, () => {
+        start();
+        live(fixture.queued.live);
+        live(fixture.refused.live);
+        replay(fixture.resent.history, full);
+        send(fixture.resent.snapshot);
+        expect(rows('b1')).toHaveLength(1);
+        expect(mark()).toBe(expected);
+      });
+    }
+    it(`a missed rejection ack cannot be replaced by the older queued ack (full=${full})`, () => {
+      start();
+      live(acceptedRetryFrames.queued.live);
+      replay(acceptedRetryFrames.refused.history, full);
+      live(acceptedRetryFrames.queued.live.filter((f) => f.type === 'input_ack'));
+      expect(mark()).toBe('refused');
+    });
+    it(`a newer live refusal survives older replay and snapshot (full=${full})`, () => {
+      start();
+      live(refusedRetryFrames.queued.live);
+      live(refusedRetryFrames.refused.live);
+      live(refusedRetryFrames.resent.live);
+      replay(acceptedRetryFrames.queued.history, full);
+      send(acceptedRetryFrames.queued.snapshot);
+      expect(mark()).toBe('refused');
+    });
+    it(`an older refusal and snapshot cannot re-mark an accepted resend (full=${full})`, () => {
+      start();
+      live(acceptedRetryFrames.queued.live);
+      live(acceptedRetryFrames.refused.live);
+      live(acceptedRetryFrames.resent.live);
+      replay(acceptedRetryFrames.refused.history, full);
+      send(acceptedRetryFrames.refused.snapshot);
+      live(acceptedRetryFrames.refused.live);
+      expect(mark()).toBeUndefined();
+    });
+    it(`identified seq-less history uses attempts without inferring from row order (full=${full})`, () => {
+      start();
+      live(acceptedRetryFrames.queued.live);
+      live(acceptedRetryFrames.refused.live);
+      const old = acceptedRetryFrames.queued.seqLessHistory;
+      replay([...old, ...old], full);
+      expect(mark()).toBe('refused');
+      replay([...acceptedRetryFrames.resent.seqLessHistory].reverse(), full);
+      expect(mark()).toBeUndefined();
+    });
+    it(`seq-less duplicate history keeps a live refusal (full=${full})`, () => {
+      start();
+      live(acceptedRetryFrames.queued.live);
+      live(acceptedRetryFrames.refused.live);
+      const old = acceptedRetryFrames.queued.seqLessHistory.map(legacy);
+      replay([...old, ...old], full);
+      expect(mark()).toBe('refused');
+    });
+    it(`old-daemon unmarked history and acks retain the refusal (full=${full})`, () => {
+      start();
+      live(acceptedRetryFrames.queued.live.map(legacy));
+      live(acceptedRetryFrames.refused.live.map(legacy));
+      live(acceptedRetryFrames.resent.live.map(legacy));
+      replay(acceptedRetryFrames.queued.seqLessHistory.map(legacy), full);
+      expect(mark()).toBe('refused');
+    });
+  }
+});
