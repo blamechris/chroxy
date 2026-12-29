@@ -11,8 +11,15 @@ export function inputAttemptSequence(stored, history = []) {
 }
 
 /** One bounded counter per session; gaps are harmless, reuse is not. */
-export function allocateInputAttempt(session, history = []) {
+export function allocateInputAttempt(session, history = [], persistReservation) {
   const previous = inputAttemptSequence(session._inputAttemptSeq, history)
   if (previous >= Number.MAX_SAFE_INTEGER) throw new RangeError('Input admission sequence exhausted')
-  return (session._inputAttemptSeq = previous + 1)
+  const next = session._inputAttemptSeq = previous + 1
+  // Restore may allocate before persistence is available. Leave the reservation
+  // untouched so the next live allocation still flushes before exposing its ack.
+  if (persistReservation && next > (session._inputAttemptReservedThrough ?? 0)) {
+    session._inputAttemptReservedThrough = Math.min(Number.MAX_SAFE_INTEGER, next + 63)
+    persistReservation()
+  }
+  return next
 }

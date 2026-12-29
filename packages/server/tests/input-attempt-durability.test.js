@@ -10,6 +10,7 @@ import { declareUnknownCustomization } from './helpers/provider-customization.js
 import { handleSessionMessage } from '../src/ws-message-handlers.js'
 import { sendOutgoingQueueSnapshot } from '../src/ws-history.js'
 import { nsCtx } from './test-helpers.js'
+import { allocateInputAttempt } from '../src/input-attempt-sequence.js'
 
 class AttemptSession extends BaseSession {
   static get capabilities() { return {} }
@@ -45,7 +46,7 @@ async function withSession(run) {
       permissionSessionMap: new Map(), questionSessionMap: new Map() })
     const client = { id: 'c1', activeSessionId: sid, clientCapabilities: new Set(['input_context_v1', 'queued_outcome_v1']) }
     return { frames, ctx, client, session: mgr._sessions.get(sid).session,
-      send: (id = 'retry') => handleSessionMessage({}, client, { type: 'input', data: 'hello', clientMessageId: id }, ctx) }
+      send: (id = 'retry', extra = {}) => handleSessionMessage({}, client, { type: 'input', data: 'hello', clientMessageId: id, ...extra }, ctx) }
   }
   try { await run({ manager, makeManager, connect, sid }) } finally {
     for (const mgr of managers) { await mgr._persistence.whenIdle(); mgr.destroyAll() }
@@ -155,13 +156,16 @@ it('supersedes only not-sent history rows', async () => {
 })
 
 
-it('does not expose an attempt or dispatch if its counter cannot be persisted', async () => {
+it('warns and continues input when its attempt reservation cannot be persisted', async (t) => {
   await withSession(async ({ manager, connect }) => {
     const connection = connect(manager)
+    const warnings = []
+    t.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')))
     manager._flushPersistOrWarn = () => false
-    await assert.rejects(connection.send(), /persist/)
-    assert.equal(connection.session.lastOptions, undefined)
-    assert.equal(connection.frames.filter((f) => f.type === 'input_ack').length, 0)
+    await connection.send()
+    assert.ok(connection.session.lastOptions, 'input still dispatched')
+    assert.equal(connection.frames.find((f) => f.type === 'input_ack').status, 'accepted')
+    assert.ok(warnings.some((line) => /attempt.*persist/i.test(line)), 'failed reservation is warned')
   })
 })
 
@@ -193,4 +197,87 @@ for (const status of ['uncertain', 'rejected']) it(`a ${status} resend commits a
     assert.ok(resend.attempt > refused.attempt)
     assert.equal(resend.afterQueued, undefined)
   })
+})
+
+for (const outcome of [
+  { status: 'accepted', delivery: 'dispatch_started' },
+  { status: 'queued', delivery: 'queued' },
+  { status: 'uncertain', delivery: 'unknown' },
+]) for (const reason of ['budget_paused', 'input_conflict', 'invalid_attachment', 'invalid_context', 'duplicate', 'payload_mismatch', 'expired']) {
+  it(`retains ${outcome.status} identity on retransmission: ${reason}`, async () => {
+    await withSession(async ({ manager, connect }) => {
+      const connection = connect(manager)
+      connection.session.outcome = outcome
+      await connection.send()
+      const initial = connection.frames.find((f) => f.type === 'input_ack')
+      const sequence = connection.session._inputAttemptSeq
+      let extra = {}
+      if (reason === 'budget_paused') manager.isBudgetPaused = () => true
+      if (reason === 'input_conflict') {
+        Object.defineProperty(connection.session, 'isRunning', { value: true })
+        connection.ctx.transport.getPrimary = () => 'other-device'
+      }
+      if (reason === 'invalid_attachment') extra = { attachments: [{ type: 'invalid' }] }
+      if (reason === 'invalid_context') extra = { context: { version: -1 } }
+      if (reason === 'payload_mismatch') extra = { data: 'changed' }
+      if (reason === 'expired') connection.ctx.now = () => initial.retentionExpiresAt + 1
+      await connection.send('retry', extra)
+      const ack = connection.frames.filter((f) => f.type === 'input_ack').at(-1)
+      assert.equal(ack.reason ?? ack.status, reason === 'expired' ? 'dedup_expired'
+        : reason === 'duplicate' && outcome.status === 'uncertain' ? 'delivery_uncertain' : reason)
+      assert.equal(ack.attempt, initial.attempt, 'retained identity is used for every ack')
+      assert.equal(connection.session._inputAttemptSeq, sequence, 'retransmission allocates nothing')
+    })
+  })
+}
+
+it('reserves blocks once, skips empty inputs, and restores above the unused reservation', async () => {
+  await withSession(async ({ manager, makeManager, connect, sid }) => {
+    const connection = connect(manager)
+    const flush = manager._flushPersistOrWarn.bind(manager)
+    let writes = 0
+    manager._flushPersistOrWarn = (...args) => { writes++; return flush(...args) }
+    await connection.send('empty', { data: '  ' })
+    assert.equal(connection.session._inputAttemptSeq, undefined)
+    assert.equal(writes, 0)
+    await connection.send('id-0')
+    const initialWrites = writes // The history sequence also reserves on its first row.
+    assert.ok(initialWrites > 0, 'first allocation persists its reservation')
+    for (let i = 1; i < 64; i++) await connection.send(`id-${i}`)
+    assert.equal(writes, initialWrites, 'no more synchronous flushes within the block')
+    const saved = JSON.parse(readFileSync(manager._stateFilePath, 'utf8')).sessions[0]
+    assert.equal(saved.inputAttemptReservedThrough, 64)
+    await connection.send('next-block')
+    assert.equal(writes, initialWrites + 1)
+    const reserved = JSON.parse(readFileSync(manager._stateFilePath, 'utf8')).sessions[0]
+    assert.equal(reserved.inputAttemptReservedThrough, 128)
+    const restarted = makeManager()
+    restarted._attemptRestoreOne(reserved, true)
+    const second = connect(restarted)
+    await second.send('after-crash')
+    assert.equal(second.frames.find((f) => f.type === 'input_ack').attempt, 129)
+  })
+})
+
+it('allocates restored follow-up identities only for newly marked rows', async () => {
+  await withSession(async ({ manager, makeManager, sid }) => {
+    const saved = manager.serializeState().sessions[0]
+    saved.history = [{ type: 'message', messageType: 'user_input', messageId: 'already', content: 'old', notSentReason: 'refused', attempt: 4 }]
+    saved.inputAttemptSeq = 4
+    saved.pendingFollowUps = [{ id: 'already', text: 'old' }, { id: 'sys-generated', text: '' }, { id: 'empty', text: '' }, { id: 'new', text: 'follow-up' }]
+    const restarted = makeManager()
+    restarted._attemptRestoreOne(saved, true)
+    assert.equal(restarted._sessions.get(sid).session._inputAttemptSeq, 5)
+    assert.equal(restarted.getHistory(sid).find((r) => r.messageId === 'new').attempt, 5)
+  })
+})
+
+it('allocations without a persistence callback do not claim a persisted reservation', () => {
+  const session = {}
+  assert.equal(allocateInputAttempt(session), 1)
+  assert.equal(session._inputAttemptReservedThrough, undefined)
+  let writes = 0
+  assert.equal(allocateInputAttempt(session, [], () => writes++), 2)
+  assert.equal(writes, 1)
+  assert.equal(session._inputAttemptReservedThrough, 65)
 })

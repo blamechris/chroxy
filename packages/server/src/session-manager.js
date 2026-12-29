@@ -4524,6 +4524,7 @@ export class SessionManager extends EventEmitter {
         history,
         // Last issued admission identity survives eviction of every row for an id.
         inputAttemptSeq: inputAttemptSequence(entry.session._inputAttemptSeq, history),
+        inputAttemptReservedThrough: entry.session._inputAttemptReservedThrough,
         // #8866: a session continued as a NEW thread from the archive that has not
         // had its first message yet still owes the model its transcript seed; it
         // must survive a daemon restart in that window. Absent otherwise.
@@ -4938,7 +4939,11 @@ export class SessionManager extends EventEmitter {
       // or corrupt file can carry a fractional / past-2^53 / negative counter straight
       // into the live snapshot. Same coercion as the accumulate path above.
       if (restoredEntry) {
-        restoredEntry.session._inputAttemptSeq = inputAttemptSequence(saved.inputAttemptSeq, saved.history ?? [])
+        restoredEntry.session._inputAttemptReservedThrough = inputAttemptSequence(saved.inputAttemptReservedThrough)
+        restoredEntry.session._inputAttemptSeq = Math.max(
+          restoredEntry.session._inputAttemptReservedThrough,
+          inputAttemptSequence(saved.inputAttemptSeq, saved.history ?? []),
+        )
         const baseline = savedCostBaseline(saved, restoredEntry.provider)
         if (baseline) {
           restoredEntry.lastReportedCost = baseline.cost
@@ -5023,8 +5028,11 @@ export class SessionManager extends EventEmitter {
       // with a malformed one, reports nothing and restores as before.
       let reportedUnsent = false
       for (const { id, text } of boundedPendingFollowUps(saved.pendingFollowUps)) {
-        const attempt = allocateInputAttempt(restoredEntry.session)
-        if (this._history.markRestoredFollowUpNotSent(sessionId, id, text, NOT_SENT_DAEMON_RESTARTED, attempt)) reportedUnsent = true
+        if (this._history.markRestoredFollowUpNotSent(sessionId, id, text, NOT_SENT_DAEMON_RESTARTED)) {
+          const attempt = allocateInputAttempt(restoredEntry.session)
+          SessionMessageHistory.markHeldFollowUp(this._history.getHistory(sessionId), id, NOT_SENT_DAEMON_RESTARTED, attempt)
+          reportedUnsent = true
+        }
       }
       if (reportedUnsent) this._schedulePersist()
       // #8866: an unconsumed new-thread seed (state file: untrusted, re-bounded).

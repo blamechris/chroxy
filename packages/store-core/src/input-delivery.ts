@@ -136,6 +136,13 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
     || (ack.attempt !== undefined && ack.attempt < held.attempt))) return records
   if (ack.attempt !== undefined && ack.attempt === held?.attempt
     && isRefusedNotSent(held) && ack.status !== 'rejected') return records
+  // A refusal of a retransmission cannot undo established admission or advance
+  // its identity, which would hide a later duplicate of the original admission.
+  // A retry-safe refused send is different: a resend must replace that outcome.
+  const heldAdmitted = held?.admitted === true || held?.status === 'accepted'
+    || held?.status === 'queued' || held?.status === 'duplicate'
+  if (!positive && ack.attempt !== held?.attempt && heldAdmitted
+    && !isRefusedNotSent(held) && !isRetrySafeNotDispatched(held)) return records
   // A downgraded daemon's attempt-less non-positive ack still replaces the old
   // refusal: uncertainty must remove the offer to resend a possibly delivered input.
   const previous = ack.attempt !== held?.attempt ? undefined : held

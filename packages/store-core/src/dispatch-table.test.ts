@@ -3211,6 +3211,23 @@ describe('shared dispatch table', () => {
           }
         })
 
+        for (const status of ['accepted', 'queued'] as const) {
+          for (const attempt of [undefined, 1, 2]) {
+            for (const reason of ['budget_paused', 'input_conflict']) {
+              it(`${status}@1 survives ${reason} at attempt ${attempt} then duplicate@1`, () => {
+                const env = seed()
+                dispatch(env, ack('b', status, status === 'queued' ? 'queued' : 'dispatch_started', { attempt: 1 }))
+                dispatch(env, ack('b', 'rejected', 'not_dispatched', { attempt, reason }))
+                expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
+                expect((env.sessions.s1.inputDeliveries as Record<string, any>).b.admitted).toBe(true)
+                dispatch(env, ack('b', 'duplicate', 'dispatch_started', { attempt: 1 }))
+                expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
+                expect((env.sessions.s1.inputDeliveries as Record<string, any>).b).toMatchObject({ status: 'duplicate', attempt: 1, admitted: true })
+              })
+            }
+          }
+        }
+
         it('a refusal for an id the daemon had already admitted does not mark it', () => {
           const env = seed()
           dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))

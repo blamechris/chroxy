@@ -516,11 +516,22 @@ async function handleInput(ws, client, msg, ctx) {
   const supportsInputAck = !!msg.context
     || client.clientCapabilities?.has?.('input_context_v1') === true
 
-  // Allocate before any acknowledgement path, including pre-admission refusals.
-  // Persist before exposing the number so history eviction and a restart cannot reuse it.
-  const attempt = allocateInputAttempt(entry.session, ctx.sessions.sessionManager.getHistory?.(targetSessionId) ?? [])
-  if (ctx.sessions.sessionManager._flushPersistOrWarn?.(targetSessionId) === false) {
-    throw new Error('Could not persist input admission sequence')
+  // Retransmissions keep the admission identity even when an earlier guard refuses
+  // them. Only a new request (including a released retry-safe refusal) allocates.
+  const retained = getInputDedupRecords(ctx).get(targetSessionId)?.get(msg.clientMessageId)
+  const now = typeof ctx.now === 'function' ? ctx.now() : Date.now()
+  const retainedRecord = retained && now <= retained.tombstoneExpiresAt ? retained : null
+  let attempt = retainedRecord?.attempt
+  function getAttempt() {
+    if (retainedRecord) return retainedRecord.attempt
+    if (attempt === undefined) {
+      attempt = allocateInputAttempt(entry.session, ctx.sessions.sessionManager.getHistory?.(targetSessionId) ?? [], () => {
+        if (ctx.sessions.sessionManager._flushPersistOrWarn?.(targetSessionId) === false) {
+          log.warn('Input attempt reservation could not be persisted; input continues with restart identity unconfirmed.')
+        }
+      })
+    }
+    return attempt
   }
 
   if (attachments?.length) {
@@ -528,7 +539,7 @@ async function handleInput(ws, client, msg, ctx) {
     if (err) {
       sendSessionError(ws, ctx, `Invalid attachment: ${err}`)
       if (supportsInputAck) {
-        sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'invalid_attachment', `Invalid attachment: ${err}`, attempt)
+        sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'invalid_attachment', `Invalid attachment: ${err}`, getAttempt())
       }
       return
     }
@@ -547,7 +558,7 @@ async function handleInput(ws, client, msg, ctx) {
       const record = isWellFormedClientMessageId(msg.clientMessageId)
         ? {
             sessionId: targetSessionId,
-            attempt,
+            attempt: getAttempt(),
             clientMessageId: msg.clientMessageId,
             contextItemIds: null,
             status: 'rejected',
@@ -565,7 +576,7 @@ async function handleInput(ws, client, msg, ctx) {
       if (isWellFormedClientMessageId(msg.clientMessageId)) {
         sendInputAck(ws, ctx, {
           sessionId: targetSessionId,
-          attempt,
+          attempt: getAttempt(),
           clientMessageId: msg.clientMessageId,
           contextItemIds: null,
           status: 'rejected',
@@ -579,7 +590,7 @@ async function handleInput(ws, client, msg, ctx) {
       if (isWellFormedClientMessageId(msg.clientMessageId)) {
         sendInputAck(ws, ctx, {
           sessionId: targetSessionId,
-          attempt,
+          attempt: getAttempt(),
           clientMessageId: msg.clientMessageId,
           contextItemIds: null,
           status: 'rejected',
@@ -591,6 +602,7 @@ async function handleInput(ws, client, msg, ctx) {
   }
 
   if ((!text || !text.trim()) && !attachments?.length && !msg.context?.items?.length) return
+  attempt = getAttempt()
   const trimmed = text?.trim() || ''
   const attCount = attachments?.length || 0
   const directAttachmentCount = attachmentsWithoutContext?.length || 0

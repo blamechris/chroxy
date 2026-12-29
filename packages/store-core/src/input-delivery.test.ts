@@ -255,3 +255,20 @@ it('a persisted higher attempt clears a refused record after restart and history
   expect(after.retry.status).toBe('accepted')
   expect(canRestoreNotSent(after.retry)).toBe(false)
 })
+
+for (const status of ['accepted', 'queued', 'duplicate'] as const) {
+  for (const attempt of [undefined, 2]) {
+    it(`preserves ${status} evidence without an admitted flag against negative attempt ${attempt}`, () => {
+      const before = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'held', attempt: 1,
+        status, delivery: status === 'queued' ? 'queued' : 'dispatch_started', retrySafe: false, dedupScope: 'process',
+      })
+      delete before.held.admitted
+      const after = applyInputAcknowledgement(before, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'held', attempt,
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true, dedupScope: 'process',
+      })
+      expect(after).toBe(before)
+    })
+  }
+}
