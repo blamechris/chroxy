@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
@@ -9,6 +10,7 @@ import { EventNormalizer } from '../src/event-normalizer.js'
 import { registerProvider } from '../src/providers.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
 import { toShortModelId } from '../src/models.js'
+import { addLogListener, getLogLevel, removeLogListener, setLogLevel } from '../src/logger.js'
 
 // Only replace the native process. Transcript scanning, model setters, event
 // forwarding, persistence serialization and cost attribution remain real.
@@ -174,21 +176,50 @@ describe('claude-tui follows the transcript model (#10007)', () => {
   })
 
   for (const requested of ['default', 'best']) {
-    it(`${requested} follows a later concrete Sonnet -> Opus switch`, () => {
+    it(`${requested} stays an alias until a later concrete Sonnet -> Opus switch`, t => {
       const { session, report, changed } = fixture(requested)
+      const persisted = readFileSync(join(dir, 'sessions.json'), 'utf8')
+      const setter = t.mock.method(session, 'setModel')
       session._refreshObservedModel() // empty history baseline
       report('claude-sonnet-5-5')
       session._refreshObservedModel()
-      assert.equal(session.model, 'claude-sonnet-5-5', 'the first fresh concrete selection uses the in-app setter too')
-      assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
+      assert.equal(session.model, requested, 'the first concrete observation does not pin the alias')
+      assert.equal(session._followedModel, 'claude-sonnet-5-5')
+      assert.equal(session.bootedModel, 'claude-sonnet-5-5')
+      assert.equal(setter.mock.callCount(), 0)
+      assert.deepEqual(changed(), [])
+      assert.equal(readFileSync(join(dir, 'sessions.json'), 'utf8'), persisted, 'observation does not persist a change')
+      assert.equal(manager.serializeState().sessions[0].model, requested)
       report('claude-sonnet-5-5[1m]')
       session._refreshObservedModel()
-      assert.equal(changed().length, 1, 'equivalent concrete spelling does not broadcast')
+      assert.deepEqual(changed(), [], 'equivalent concrete spelling does not broadcast')
+      assert.equal(setter.mock.callCount(), 0)
       report('claude-opus-5-6')
       session._refreshObservedModel()
       assert.equal(session.model, 'claude-opus-5-6')
-      assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5'), toShortModelId('claude-opus-5-6')])
+      assert.equal(setter.mock.callCount(), 1)
+      assert.deepEqual(changed(), [toShortModelId('claude-opus-5-6')])
       assert.equal(manager.serializeState().sessions[0].model, 'claude-opus-5-6')
+      assert.equal(JSON.parse(readFileSync(join(dir, 'sessions.json'), 'utf8')).sessions[0].model, 'claude-opus-5-6')
+    })
+
+    it(`${requested} still spawns with the alias after observing a concrete model`, async t => {
+      const { session, report, changed } = fixture(requested)
+      session._refreshObservedModel()
+      report('claude-sonnet-5-5')
+      session._refreshObservedModel()
+      session._settingsPath = join(dir, 'settings.json')
+      t.mock.method(session, '_probeLoginBeforeFirstSpawn', async () => {})
+      t.mock.method(session, '_buildCombinedSkillsPrefix', () => '')
+      let args
+      session._ptyModOverride = { spawn: (_cmd, argv) => { args = argv; throw new Error('captured-and-bail') } }
+      session.on('error', () => {})
+      await session._spawnPtyTracked(false)
+      assert.ok(args, 'the real spawn argv builder reaches the fake PTY')
+      assert.equal(args[args.indexOf('--model') + 1], requested)
+      assert.equal(session.model, requested)
+      assert.equal(session._followedModel, null, 'respawn clears the concrete observation')
+      assert.deepEqual(changed(), [])
     })
 
     it(`${requested} keeps historical Sonnet as evidence and follows fresh Opus`, () => {
@@ -241,6 +272,74 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     writeFileSync(sessionFile, JSON.stringify({ pid: session._term.pid, sessionId: session._sessionId, cwd: dir, startedAt: session._ptySpawnStartedAt - 1000 }))
     session._refreshObservedModel()
     assert.equal(session.bootedModel, 'claude-opus-5-6', 'small clock slack is allowed')
+  })
+
+  for (const startedAt of [undefined, null, 'invalid', '2099-01-01T00:00:00.000Z', true, {}]) {
+    it(`uses file mtime for freshness when startedAt is ${JSON.stringify(startedAt)}`, () => {
+      const { session, sessionFile } = fixture()
+      const sessionId = session._sessionId
+      session._ptySpawnStartedAt = Date.now()
+      const contents = JSON.stringify({ pid: session._term.pid, sessionId: 'reused-pid-conversation', cwd: dir, startedAt })
+      writeFileSync(sessionFile, contents)
+      const old = new Date(session._ptySpawnStartedAt - 60_000)
+      utimesSync(sessionFile, old, old)
+      assert.equal(session._resolveTranscriptPath(), null, 'a reused pid with stale mtime is rejected')
+      assert.equal(session._sessionId, sessionId, 'a stale file cannot replace the conversation id')
+
+      writeFileSync(sessionFile, contents)
+      const fresh = new Date(session._ptySpawnStartedAt - 1000)
+      utimesSync(sessionFile, fresh, fresh)
+      assert.equal(session._resolveTranscriptPath(), transcriptPathForSessionFile(sessionFile), 'fresh mtime within clock slack is accepted')
+      assert.equal(session._sessionId, 'reused-pid-conversation')
+    })
+  }
+
+  it('logs a non-finite startedAt and falls back to mtime', () => {
+    const { session, sessionFile } = fixture()
+    session._ptySpawnStartedAt = Date.now()
+    writeFileSync(sessionFile, `{"pid":${session._term.pid},"sessionId":"non-finite-timestamp","cwd":${JSON.stringify(dir)},"startedAt":1e400}`)
+    const logs = []
+    const listener = entry => logs.push(entry)
+    const level = getLogLevel()
+    addLogListener(listener)
+    setLogLevel('debug')
+    try {
+      assert.equal(session._resolveTranscriptPath(), transcriptPathForSessionFile(sessionFile))
+      assert.ok(logs.some(entry => entry.level === 'debug' && entry.message.includes('startedAt') && entry.message.includes('mtime')))
+    } finally {
+      removeLogListener(listener)
+      setLogLevel(level)
+    }
+  })
+
+  it('checks the mtime of the same descriptor used to read the session JSON', t => {
+    const { session, sessionFile } = fixture()
+    session._ptySpawnStartedAt = Date.now()
+    const contents = JSON.stringify({ pid: session._term.pid, sessionId: 'stale-descriptor', cwd: dir })
+    writeFileSync(sessionFile, contents)
+    const old = new Date(session._ptySpawnStartedAt - 60_000)
+    utimesSync(sessionFile, old, old)
+    const replacement = join(dir, 'fresh-session.json')
+    writeFileSync(replacement, contents)
+    const read = fs.readFileSync
+    let replaced = false
+    t.mock.method(fs, 'readFileSync', (source, ...args) => {
+      const result = read(source, ...args)
+      if (!replaced && (source === sessionFile || typeof source === 'number')) {
+        renameSync(replacement, sessionFile)
+        replaced = true
+      }
+      return result
+    })
+    syncBuiltinESMExports()
+    t.after(() => {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    })
+    assert.equal(ClaudeTuiSession.resolveSessionFile(session._sessionId, session._term.pid, {
+      withData: true, startedAfter: session._ptySpawnStartedAt, allowDirScan: false,
+    }), null, 'a fresh replacement path cannot vouch for stale JSON read from the old inode')
+    assert.equal(replaced, true, 'the file was replaced after its JSON was read')
   })
 
   it('rejects a foreign pid after resolving the live process, even with a matching conversation id', () => {

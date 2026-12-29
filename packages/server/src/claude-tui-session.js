@@ -1731,18 +1731,25 @@ export class ClaudeTuiSession extends BaseSession {
     processPid = null, startedAfter = null, cachedPath = null,
   } = {}) {
     const readCandidate = (path, expectedPid) => {
+      let fd
       try {
-        const data = JSON.parse(readFileSync(path, 'utf8'))
+        fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0))
+        const data = JSON.parse(readFileSync(fd, 'utf8'))
         if (!data || typeof data !== 'object') return null
         if (withData) {
           if (expectedPid ? data.pid !== expectedPid : !sessionId || data.sessionId !== sessionId) return null
-          if (data.startedAt != null && startedAfter != null) {
-            const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.parse(data.startedAt)
+          if (startedAfter != null) {
+            const hasStartedAt = Number.isFinite(data.startedAt)
+            if (data.startedAt != null && !hasStartedAt) log.debug('Session file startedAt is not a finite number; using file mtime for freshness')
+            // The metadata must belong to the JSON we read, even if the path
+            // was replaced while it was open.
+            const startedAt = hasStartedAt ? data.startedAt : fstatSync(fd).mtimeMs
             if (!Number.isFinite(startedAt) || startedAt < startedAfter - 2000) return null
           }
         } else if (sessionId && data.sessionId !== sessionId) return null
         return withData ? { path, data } : path
       } catch { return null } // absent / mid-write / unreadable
+      finally { if (fd !== undefined) { try { closeSync(fd) } catch {} } }
     }
     const tried = new Set()
     const tryPath = (path, expectedPid) => {
@@ -2151,12 +2158,14 @@ export class ClaudeTuiSession extends BaseSession {
     const fresh = position.count > baseline.count
     const before = this._followedModel || this.model
     const wildcard = before === 'default' || before === 'best'
-    const changed = fresh && (wildcard || (!claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)))
+    // A wildcard's first concrete observation establishes what to follow;
+    // persisting it would pin an alias the user has not changed.
+    const changed = fresh && !wildcard && !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
     if (changed && !this.setModel(observedModel)) return
     // setModel's hook rescans; entries it consumed must stay behind the baseline.
     this._modelFollowBaseline = { scanner: this._transcriptTaskScanner, ...this._transcriptTaskScanner.modelObservationPosition }
     if (fresh) this._followedModel = observedModel
-    else if (firstObservation) this._followedModel = this.model || observedModel
+    else if (firstObservation) this._followedModel = wildcard ? observedModel : this.model || observedModel
     // Preserve the initial bootedModel announcement for sessions without an
     // explicit selection, without persisting history as a requested model.
     if (!changed && !(firstObservation && !this.model)) return
