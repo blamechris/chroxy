@@ -1507,6 +1507,17 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
+   * Every held item needs an identity, including direct provider sends with no client id.
+   * Keep supplied ids and callbacks intact; copy idless options so assigning the queue id
+   * does not change the caller's history/ack correlation. The server namespace plus 128
+   * random bits stays distinct from client-generated ids and fits the wire's 128-char cap.
+   */
+  _outgoingQueueOptions(sendOptions) {
+    if (typeof sendOptions?.clientMessageId === 'string' && sendOptions.clientMessageId.length > 0) return sendOptions
+    return { ...sendOptions, clientMessageId: `srv-${randomBytes(16).toString('hex')}` }
+  }
+
+  /**
    * #5936: accept a send-while-busy follow-up into the shared outgoing queue.
    * Called by a provider's `sendMessage` when `_isBusy` (the model is mid-turn)
    * INSTEAD of dropping the message (old SDK) or rejecting with an error (old
@@ -1535,7 +1546,7 @@ export class BaseSession extends EventEmitter {
       })
       return false
     }
-    const opts = sendOptions || {}
+    const opts = this._outgoingQueueOptions(sendOptions)
     const prompt = this._queuedPrompt(given, opts)
     this._seedRefusalNoticed = false // a new input: a refusal at its flush is explained again
     this._outgoingQueue.push({ prompt, attachments, sendOptions: opts })
@@ -1844,10 +1855,8 @@ export class BaseSession extends EventEmitter {
                 (admission?.status === 'queued' && admission.delivery === 'queued')
               const uncertain = admission?.status === 'uncertain' && admission.delivery === 'unknown'
               if (rejected || admitted || uncertain) outcomeReported = true
-              // An idless follow-up's `flush` frame already removed it from client queues;
-              // a second idless dequeue would make clients remove the NEXT item instead.
-              // Clients cannot correlate idless items (#10138), so only an id-bearing one
-              // gets the live not-sent frame.
+              // The queue identity survives dispatch, so this second frame marks the same
+              // item not sent without removing any other held follow-up.
               if (rejected && clientMessageId) this._emitMessageDequeued({
                 clientMessageId,
                 queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
@@ -1894,7 +1903,7 @@ export class BaseSession extends EventEmitter {
    * #10103: a seed its flush claimed is returned; the item is held as the user's text again.
    */
   _requeueDequeuedFirst({ prompt: given, attachments, sendOptions }) {
-    const opts = sendOptions || {}
+    const opts = this._outgoingQueueOptions(sendOptions)
     const prompt = this._queuedPrompt(given, opts)
     this._outgoingQueue.unshift({ prompt, attachments, sendOptions: opts })
     if (typeof opts.clientMessageId === 'string' && opts.clientMessageId.length > 0) {

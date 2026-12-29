@@ -152,7 +152,9 @@ describe('CliSession.sendMessage', () => {
     session.sendMessage('queued message')
     // #10103: the same outgoing queue a busy session uses
     assert.equal(session._outgoingQueue.length, 1)
-    assert.deepStrictEqual(session._outgoingQueue[0], { prompt: 'queued message', attachments: undefined, sendOptions: {} })
+    const id = session._outgoingQueue[0].sendOptions.clientMessageId
+    assert.ok(/^srv-[a-f0-9]{32}$/.test(id))
+    assert.deepStrictEqual(session._outgoingQueue[0], { prompt: 'queued message', attachments: undefined, sendOptions: { clientMessageId: id } })
     assert.equal(session._isBusy, false)
   })
 

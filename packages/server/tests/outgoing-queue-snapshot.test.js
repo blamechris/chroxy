@@ -89,12 +89,15 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, 'the schema accepts what the server builds')
   })
 
-  it('counts an entry with no id in queueLength but does not list it', async () => {
+  it('assigns and lists an id for an input that arrived without one', async () => {
     const s = busyWithQueue('m1')
     s.sendMessage('anonymous')
     const [frame] = await subscribe({ s1: s }, 's1')
-    assert.deepEqual(frame.queuedClientMessageIds, ['m1'])
+    const id = s._outgoingQueue[1].sendOptions.clientMessageId
+    assert.ok(/^srv-[a-f0-9]{32}$/.test(id))
+    assert.deepEqual(frame.queuedClientMessageIds, ['m1', id])
     assert.equal(frame.queueLength, 2)
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
   })
 
   it('after an interrupt clears the queue, the ids are in the record as interrupted', async () => {
