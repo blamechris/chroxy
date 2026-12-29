@@ -478,20 +478,6 @@ export interface ChatMessage {
    */
   notSent?: string;
   /**
-   * #10004 — newest replayed attempt for this user id. Sequence numbers keep an
-   * overlapping older replay from changing its state. `supersedesRefusal` means
-   * a distinct newer unmarked row proved a resend was admitted; a single queued
-   * row alone cannot disprove a later client refusal. Seq-less history uses row order.
-   */
-  userInputReplay?: {
-    seq?: number;
-    notSent?: string;
-    supersedesRefusal: boolean;
-    /** A live refusal after this seq cannot be undone by replaying that same old history. */
-    refusedAfterSeq?: number;
-  };
-
-  /**
    * #9793 — set when `notSent` was written from a reconnect snapshot's dropped ids, which
    * do not say whether the daemon refused the follow-up or its start failed. Such a bubble
    * keeps its "Not sent" mark and is never named in a "could not send" notice.

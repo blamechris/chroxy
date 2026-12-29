@@ -58,8 +58,6 @@ export function isReplayDuplicate(
     return cached.some((m) => m.id === messageId && m.type === 'thinking')
   }
 
-  // Identity dedup only: handleMessage reconciles delivery state first, because
-  // the newest history row for a user id wins even when its bubble already exists.
   if (messageId && messageType === 'user_input') {
     return cached.some((m) => m.id === messageId)
   }

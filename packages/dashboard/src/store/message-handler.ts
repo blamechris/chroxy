@@ -42,7 +42,6 @@ import {
   sharedStreamDelta,
   moveEmptyResponseSlotToEnd,
   applyMessageReconcileToSession,
-  applyMessageReconcile,
   handleStreamEnd as sharedStreamEnd,
   // #6756 — extended-thinking (reasoning) content stream.
   handleThinkingStreamStart as sharedThinkingStart,
@@ -1463,14 +1462,7 @@ function applyTranscriptFrame(msg: Record<string, unknown>, get: MsgGet, set: Ms
   // live replay gets; activeSessionId is irrelevant here (unused by the
   // parser) so null is passed.
   const result = sharedMessageHandler(msg, null, true, viewer.messages);
-  if (!result.shouldDispatch) {
-    // Dedup still reconciles state: the newest user row for an id wins here
-    // exactly as it does in a live session's full or delta replay.
-    if (result.reconcile) set({ transcriptViewer: {
-      ...viewer, messages: applyMessageReconcile(viewer.messages, result.reconcile),
-    } });
-    return;
-  }
+  if (!result.shouldDispatch) return;
   set({
     transcriptViewer: {
       ...viewer,
@@ -6752,8 +6744,6 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         const reconcile = result.reconcile;
         if (reconcile && targetId && get().sessionStates[targetId]) {
           updateSession(targetId, (ss) => applyMessageReconcileToSession(ss, reconcile));
-        } else if (reconcile) {
-          set((state) => ({ messages: applyMessageReconcile(state.messages, reconcile) }));
         }
         break;
       }
