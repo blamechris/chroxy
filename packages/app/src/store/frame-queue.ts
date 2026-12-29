@@ -361,7 +361,19 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
             next = taken.length;
             settle(false);
           };
-          cancelSlice = t.schedule(slice);
+          try {
+            cancelSlice = t.schedule(slice);
+          } catch (err) {
+            // The only way a slice can throw (frame handlers and the batch flush are
+            // caught above), and no continuation exists then, so nothing runs later.
+            // One path for the first slice and every continuation: the rest is dropped
+            // and the drain settles as completed, so the caller's teardown runs once
+            // (inside this call for the first slice, from the continuation otherwise).
+            console.error('[ws] Could not schedule the next slice of a closed socket\'s frames:', err);
+            stats.framesDropped += taken.length - next;
+            next = taken.length;
+            settle(true);
+          }
           return;
         }
         // Aborted from inside a frame (a drained frame retired the owner): the

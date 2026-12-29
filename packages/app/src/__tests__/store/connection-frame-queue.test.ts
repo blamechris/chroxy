@@ -35,6 +35,7 @@ import {
   getEncryptionState,
   setLastConnectedUrl,
 } from '../../store/message-handler';
+import * as messageHandler from '../../store/message-handler';
 import { createKeyPair, deriveSharedKey, encrypt, DIRECTION_SERVER } from '../../utils/crypto';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 import { connectBurst, sessionId, type Frame } from '../../test-utils/connect-burst-fixture';
@@ -500,8 +501,14 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
 
       // A tap between slices is handled at once, ahead of the remaining backlog.
       s.send.mockClear();
+      const appliedBeforeTap = applied();
       useConnectionStore.getState().switchSession(sessionId(1));
+      // The tap took effect (the store's active session changed) while no further backlog
+      // frame had run: the next slice is still waiting on its continuation.
+      expect(useConnectionStore.getState().activeSessionId).toBe(sessionId(1));
+      expect(applied()).toBe(appliedBeforeTap);
       expect(applied()).toBeLessThan(N);
+      expect(mt.tasks.length).toBeGreaterThan(0);
 
       mt.runAll();
       expect(applied()).toBe(N);
@@ -531,6 +538,67 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
       await jest.advanceTimersByTimeAsync(120_000);
       await flushPromises();
       expect(ws.instances.length).toBe(dialed + 1);
+    });
+
+    it('a replacing connect() between slices drops the old drain: its teardown never runs and the new socket is untouched', async () => {
+      // `stopHeartbeat` is the first thing a close teardown does, before its stale
+      // guard, so a teardown that ran for the retired socket shows as an extra call
+      // while connect() replaces it. Baseline: the same replacement with no drain.
+      const stop = jest.spyOn(messageHandler, 'stopHeartbeat');
+      await authed();
+      const c0 = stop.mock.calls.length;
+      const s = await open(SAVED.url);
+      const baseline = stop.mock.calls.length - c0;
+      expect(baseline).toBe(0);
+      s.onopen?.();
+      await flushPromises();
+      deliver(s, [AUTH]);
+      mt.runAll();
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('connected');
+      deliver(s, [...filler(), ...errs()]);
+      base = __frameQueueForTests.stats.framesProcessed;
+      closed(s).onclose?.({ code: 1006 });
+      const done = applied();
+      expect(done).toBeGreaterThan(0);
+      expect(done).toBeLessThan(N);
+      expect(mt.tasks.length).toBeGreaterThan(0);
+      const dialed = ws.instances.length;
+
+      // The user (or an auto-dial) replaces the connection while the old socket's
+      // backlog waits for its next slice.
+      const c1 = stop.mock.calls.length;
+      const s2 = await open(SAVED.url);
+      expect(stop.mock.calls.length - c1).toBe(baseline);
+      expect(ws.instances.length).toBe(dialed + 1);
+      s2.onopen?.();
+      await flushPromises();
+      deliver(s2, [AUTH]);
+      mt.runNext(); // (a continuation armed by the new socket's own frames, if any)
+      const phase = useConnectionLifecycleStore.getState().connectionPhase;
+      expect(phase).toBe('connected');
+      const liveSocket = useConnectionStore.getState().socket;
+      expect(liveSocket).not.toBeNull();
+      const errorsBefore = useConnectionStore.getState().serverErrors.length;
+
+      // Whatever is left of the old drain runs out: nothing of it is applied and no
+      // teardown follows.
+      mt.runAll();
+      expect(applied()).toBeLessThan(N);
+      expect(useConnectionStore.getState().serverErrors).toHaveLength(errorsBefore);
+      expect(useConnectionStore.getState().socket).toBe(liveSocket);
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('connected');
+      expect(__frameQueueForTests.pending).toBe(0);
+      // The old teardown's first act is `stopHeartbeat()`, which would silence the
+      // NEW socket's heartbeat: it must still be pinging.
+      s2.send.mockClear();
+      await jest.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 2);
+      expect(s2.send.mock.calls.some((c) => String(c[0]).includes('"ping"'))).toBe(true);
+      // No retry/reconnect path: neither the old teardown's nor a second one.
+      await jest.advanceTimersByTimeAsync(120_000);
+      await flushPromises();
+      expect(ws.instances).toHaveLength(dialed + 1);
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('connected');
+      expect(useConnectionStore.getState().socket).toBe(liveSocket);
     });
 
     it('Disconnect between slices drops the rest and the teardown never runs', async () => {
