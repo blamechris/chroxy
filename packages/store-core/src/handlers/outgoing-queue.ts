@@ -198,6 +198,7 @@ function optionalNumber(msg: Record<string, unknown>, key: string): number | und
 export function reconcileQueueLength(
   current: QueuedSessionMessage[],
   serverQueueLength: number | undefined,
+  protect?: QueuedSessionMessage,
 ): QueuedSessionMessage[] {
   if (typeof serverQueueLength !== 'number' || !Number.isFinite(serverQueueLength)) {
     return current
@@ -207,9 +208,11 @@ export function reconcileQueueLength(
   if (confirmedCount <= target) return current
   // Drop the oldest confirmed orphans (filter walks head→tail) until the
   // confirmed count matches the server's; pending entries always survive.
+  // #10105: `protect` (an entry the server just put back at the FRONT) is never the one
+  // trimmed: the head is otherwise the oldest orphan, and here it is the newest arrival.
   let toDrop = confirmedCount - target
   return current.filter((m) => {
-    if (toDrop > 0 && m.status === 'confirmed') {
+    if (toDrop > 0 && m.status === 'confirmed' && m !== protect) {
       toDrop--
       return false
     }
@@ -806,7 +809,13 @@ export function removeQueuedMessage(
   id: string | undefined,
 ): QueuedSessionMessage[] {
   if (current.length === 0) return current
-  if (id === undefined) return current.slice(1)
+  if (id === undefined) {
+    // #10105: an idless dequeue retires an idless entry. The head may be an id-bearing item
+    // the server just put back at the front, which an idless departure must not remove.
+    const idless = current.findIndex((m) => m.status === 'confirmed' && !m.clientMessageId)
+    const at = idless === -1 ? 0 : idless
+    return [...current.slice(0, at), ...current.slice(at + 1)]
+  }
   const idx = current.findIndex((m) => m.clientMessageId === id)
   if (idx === -1) return current
   return [...current.slice(0, idx), ...current.slice(idx + 1)]
@@ -840,6 +849,12 @@ export function handleMessageQueued(
   if (typeof text !== 'string') return null
   const clientMessageId = optionalString(msg, 'clientMessageId')
   const queueLength = optionalNumber(msg, 'queueLength')
+  // #10105: an already-dequeued item the server put back at the FRONT of its queue. Honoured only
+  // for an item WITH an id: idless entries cannot be told apart, so an idless front frame keeps
+  // the old behaviour and appends at the back. That keeps identity right (an idless dequeue
+  // removes the first idless entry; none is lost or duplicated). The cost is display order only:
+  // an idless re-queued item still shows at the back, as it did before this change.
+  const atFront = msg.position === 'front' && clientMessageId !== undefined
 
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
@@ -896,12 +911,13 @@ export function handleMessageQueued(
         if (existing) {
           // No-op (referential equality) when already confirmed with identical
           // text — a duplicate message_queued must not churn the array.
-          if (existing.status === 'confirmed' && existing.text === text) {
-            return { queuedMessages: reconcileQueueLength(current, queueLength) }
+          if (existing.status === 'confirmed' && existing.text === text && !(atFront && idx > 0)) {
+            return { queuedMessages: reconcileQueueLength(current, queueLength, atFront ? existing : undefined) }
           }
           const next = current.slice()
           next[idx] = { ...existing, text, status: 'confirmed' }
-          return { queuedMessages: reconcileQueueLength(next, queueLength) }
+          if (atFront && idx > 0) next.splice(0, 0, ...next.splice(idx, 1))
+          return { queuedMessages: reconcileQueueLength(next, queueLength, atFront ? next[0] : undefined) }
         }
       }
       const entry: QueuedSessionMessage = {
@@ -910,7 +926,9 @@ export function handleMessageQueued(
         queuedAt: Date.now(),
         status: 'confirmed',
       }
-      return { queuedMessages: reconcileQueueLength([...current, entry], queueLength) }
+      return {
+        queuedMessages: reconcileQueueLength(atFront ? [entry, ...current] : [...current, entry], queueLength, atFront ? entry : undefined),
+      }
     },
   }
 }
@@ -1190,7 +1208,21 @@ export function handleOutgoingQueueSnapshot(
               if (!bubble || bubble.notSent !== undefined) continue
               restored.set(id, { clientMessageId: id, text: bubble.content, queuedAt: bubble.timestamp, status: 'confirmed' })
             }
-            if (restored.size === 0) return queue
+            if (restored.size === 0) {
+              // #10105: the daemon's order is the queue's order even when nothing was restored (it may
+              // have put items back at the FRONT while this page was offline). The confirmed entries the
+              // snapshot lists swap among the slots they already hold, in the snapshot's order; idless,
+              // pending and unlisted entries keep their positions. Referentially unchanged when in order.
+              const slots: number[] = []
+              queue.forEach((m, i) => { if (m.status === 'confirmed' && hasId(m) && held.get(m.clientMessageId) === m && queuedIds.has(m.clientMessageId)) slots.push(i) })
+              const sorted = slots.map((i) => queue[i] as QueuedSessionMessage).sort(
+                (a, b) => listed.indexOf(a.clientMessageId as string) - listed.indexOf(b.clientMessageId as string),
+              )
+              if (sorted.every((m, k) => m === queue[slots[k] as number])) return queue
+              const out = queue.slice()
+              slots.forEach((i, k) => { out[i] = sorted[k] as QueuedSessionMessage })
+              return out
+            }
             // The snapshot lists the ids in queue order: the daemon's order is the queue's order.
             const ordered: QueuedSessionMessage[] = []
             const placed = new Set<QueuedSessionMessage>()

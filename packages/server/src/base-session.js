@@ -1869,6 +1869,8 @@ export class BaseSession extends EventEmitter {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
       text: typeof prompt === 'string' ? prompt : '',
       queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
+      // #10105: tell clients this item sits at the FRONT (not the back) of the queue.
+      position: 'front',
     })
   }
 

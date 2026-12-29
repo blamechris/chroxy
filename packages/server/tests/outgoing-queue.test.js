@@ -631,6 +631,22 @@ describe('continuation seed rides the item that is written, not the one queued (
     assert.equal(s._outgoingQueue[0].prompt, 'plain')
   })
 
+  it('#10105: the re-queue frame carries position front through the normalizer; a plain enqueue does not', () => {
+    const s = new FakeSession()
+    s.sendMessage('a')
+    s.sendMessage('c', undefined, { clientMessageId: 'c' })
+    const frames = []
+    s.on('message_queued', (d) => frames.push(d))
+    s._requeueDequeuedFirst({ prompt: 'B', sendOptions: { clientMessageId: 'b' } })
+    s.sendMessage('d', undefined, { clientMessageId: 'd' })
+    assert.deepEqual(s._outgoingQueue.map((x) => x.prompt), ['B', 'c', 'd'])
+    assert.equal(frames[0].position, 'front')
+    assert.equal(frames[1].position, undefined)
+    const wire = (d) => new EventNormalizer().normalize('message_queued', d, { sessionId: 's1' }).messages[0].msg
+    assert.equal(wire(frames[0]).position, 'front')
+    assert.equal('position' in wire(frames[1]), false)
+  })
+
   it('a send that throws synchronously at the flush returns the claim', () => {
     const log = []
     const s = busyWith({ continuationSeed: seedOptions(log) })

@@ -284,6 +284,7 @@ export declare const ServerMessageQueuedSchema: z.ZodObject<{
     clientMessageId: z.ZodOptional<z.ZodString>;
     text: z.ZodString;
     queueLength: z.ZodNumber;
+    position: z.ZodOptional<z.ZodLiteral<"front">>;
 }, z.core.$loose>;
 /**
  * `message_dequeued` — a queued message left the queue. `reason` distinguishes
