@@ -173,6 +173,123 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
   })
 
+  for (const requested of ['default', 'best']) {
+    it(`${requested} follows a later concrete Sonnet -> Opus switch`, () => {
+      const { session, report, changed } = fixture(requested)
+      session._refreshObservedModel() // empty history baseline
+      report('claude-sonnet-5-5')
+      session._refreshObservedModel()
+      assert.equal(session.model, 'claude-sonnet-5-5', 'the first fresh concrete selection uses the in-app setter too')
+      assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
+      report('claude-sonnet-5-5[1m]')
+      session._refreshObservedModel()
+      assert.equal(changed().length, 1, 'equivalent concrete spelling does not broadcast')
+      report('claude-opus-5-6')
+      session._refreshObservedModel()
+      assert.equal(session.model, 'claude-opus-5-6')
+      assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5'), toShortModelId('claude-opus-5-6')])
+      assert.equal(manager.serializeState().sessions[0].model, 'claude-opus-5-6')
+    })
+
+    it(`${requested} keeps historical Sonnet as evidence and follows fresh Opus`, () => {
+      const { session, report, changed } = fixture(requested)
+      report('claude-sonnet-5-5')
+      session._refreshObservedModel()
+      assert.equal(session.model, requested)
+      assert.deepEqual(changed(), [])
+      report('claude-opus-5-6')
+      session._refreshObservedModel()
+      assert.equal(session.model, 'claude-opus-5-6')
+      assert.deepEqual(changed(), [toShortModelId('claude-opus-5-6')])
+    })
+  }
+
+  for (const wrapper of [false, true]) {
+    it(`follows /clear in the live ${wrapper ? 'wrapper' : 'PTY'} process without hand-updating the conversation id`, () => {
+      const { session, sessionFile, report, changed } = fixture()
+      const pid = session._term.pid + (wrapper ? 1 : 0)
+      const liveFile = join(dirname(sessionFile), `${pid}.json`)
+      writeFileSync(liveFile, JSON.stringify({ pid, sessionId: session._sessionId, cwd: dir, startedAt: Date.now() }))
+      if (wrapper) rmSync(sessionFile)
+      report('claude-haiku-5-5')
+      session._refreshObservedModel()
+      const oldScanner = session._transcriptTaskScanner
+      writeFileSync(liveFile, JSON.stringify({ pid, sessionId: 'after-clear', cwd: dir, startedAt: Date.now() }))
+      const transcript = transcriptPathForSessionFile(liveFile)
+      writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-6' } }) + '\n')
+      session._refreshObservedModel()
+      assert.equal(session._sessionId, 'after-clear')
+      assert.notEqual(session._transcriptTaskScanner, oldScanner)
+      assert.equal(session.bootedModel, 'claude-opus-5-6')
+      assert.equal(session.model, 'claude-haiku-5-5', 'replacement history is baselined')
+      assert.deepEqual(changed(), [])
+      appendFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model: 'claude-sonnet-5-5' } }) + '\n')
+      session._refreshObservedModel()
+      assert.equal(session.model, 'claude-sonnet-5-5')
+      assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
+    })
+  }
+
+  it('rejects a stale process file even when its pid and conversation id match', () => {
+    const { session, sessionFile, report } = fixture()
+    session._ptySpawnStartedAt = Date.now()
+    writeFileSync(sessionFile, JSON.stringify({ pid: session._term.pid, sessionId: session._sessionId, cwd: dir, startedAt: Date.now() - 60_000 }))
+    report('claude-opus-5-6')
+    session._refreshObservedModel()
+    assert.equal(session.bootedModel, null)
+    assert.equal(session._resolveTranscriptPath(), null)
+    writeFileSync(sessionFile, JSON.stringify({ pid: session._term.pid, sessionId: session._sessionId, cwd: dir, startedAt: session._ptySpawnStartedAt - 1000 }))
+    session._refreshObservedModel()
+    assert.equal(session.bootedModel, 'claude-opus-5-6', 'small clock slack is allowed')
+  })
+
+  it('rejects a foreign pid after resolving the live process, even with a matching conversation id', () => {
+    const { session, sessionFile, report } = fixture()
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    writeFileSync(sessionFile, JSON.stringify({ pid: session._term.pid + 1, sessionId: session._sessionId, cwd: dir }))
+    assert.equal(session._resolveTranscriptPath(), null)
+  })
+
+  it('shares the unresolved directory-scan throttle across transcript readers and readiness', async t => {
+    const { session, sessionFile } = fixture()
+    rmSync(sessionFile)
+    let now = 0
+    t.mock.method(session, '_nowMonotonic', () => now)
+    const resolve = ClaudeTuiSession.resolveSessionFile.bind(ClaudeTuiSession)
+    const scans = []
+    t.mock.method(ClaudeTuiSession, 'resolveSessionFile', (...args) => {
+      if (args[2]?.allowDirScan) scans.push(now)
+      return resolve(...args)
+    })
+    session._resolveTranscriptScanner()
+    session._refreshObservedModel()
+    session.peekBackgroundTaskSnapshot()
+    const ready = session._waitForPrompt(100)
+    now = 101
+    await ready
+    assert.deepEqual(scans, [0], 'all readers share one directory scan within 500ms')
+    now = 500
+    session._resolveTranscriptPath()
+    assert.deepEqual(scans, [0, 500])
+  })
+
+  it('takes the model baseline after the setter hook rescans', t => {
+    const { session, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    const onChanged = session._onModelChanged.bind(session)
+    t.mock.method(session, '_onModelChanged', model => {
+      report('claude-sonnet-5-5') // flushed between the initial scan and setter's scan
+      onChanged(model)
+    })
+    report('claude-opus-5-6')
+    session._refreshObservedModel()
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-opus-5-6', 'entries consumed by the setter cannot win on the next poll')
+    assert.deepEqual(changed(), [toShortModelId('claude-opus-5-6')])
+  })
+
   it('a fresh entry on the historical model can override a different requested model', () => {
     const { session, report, changed } = fixture('claude-opus-5-6')
     report('claude-haiku-5-5')
@@ -245,7 +362,7 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     report('claude-haiku-5-5')
     session._refreshObservedModel()
     const newCwd = join(dir, 'moved')
-    writeFileSync(sessionFile, JSON.stringify({ sessionId: session._sessionId, cwd: newCwd }))
+    writeFileSync(sessionFile, JSON.stringify({ pid: session._term.pid, sessionId: session._sessionId, cwd: newCwd }))
     const transcript = transcriptPathForSessionFile(sessionFile)
     mkdirSync(dirname(transcript), { recursive: true })
     writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-6' } }) + '\n')

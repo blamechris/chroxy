@@ -55,7 +55,7 @@ import { formatIdleDuration, formatWatchdogDuration } from './session-timeout-ma
 import { isOperatorTimeoutInRange } from './duration.js'
 import { buildClaudeNativeRouteEnv } from './utils/claude-native-route.js'
 import { materializeAttachments, buildAttachmentsPromptSuffix } from './claude-tui-attachments.js'
-import { TranscriptTaskScanner, transcriptPathForSessionFile } from './transcript-tasks.js'
+import { TranscriptTaskScanner, transcriptPathForSessionData } from './transcript-tasks.js'
 import { ThinkingStreams } from './thinking-stream.js'
 import { extractToolInputSemantics } from './claude-stream-parser.js'
 import { hasPersistedTranscript } from './jsonl-reader.js'
@@ -833,6 +833,8 @@ export class ClaudeTuiSession extends BaseSession {
     // latch) because a respawn under a wrapper shim can land on a new pid, and a
     // retry-FRESH fallback mints a new sessionId → the old path no longer maps.
     this._resolvedSessionFile = null
+    this._resolvedClaudePid = null
+    this._ptySpawnStartedAt = null
     // #6578: last time the readiness probe ran the (readdir-heavy) session-file
     // dir-scan, so it can be throttled to ~2/sec during warmup. -Infinity so the
     // first cold-resolve scans immediately; reset on each (re)spawn.
@@ -1724,7 +1726,34 @@ export class ClaudeTuiSession extends BaseSession {
    * @param {number} ptyPid          the pty child pid (fast-path filename)
    * @returns {string|null}
    */
-  static resolveSessionFile(sessionId, ptyPid, { allowDirScan = true, env = process.env } = {}) {
+  static resolveSessionFile(sessionId, ptyPid, {
+    allowDirScan = true, env = process.env, withData = false,
+    processPid = null, startedAfter = null, cachedPath = null,
+  } = {}) {
+    const readCandidate = (path, expectedPid) => {
+      try {
+        const data = JSON.parse(readFileSync(path, 'utf8'))
+        if (!data || typeof data !== 'object') return null
+        if (withData) {
+          if (expectedPid ? data.pid !== expectedPid : !sessionId || data.sessionId !== sessionId) return null
+          if (data.startedAt != null && startedAfter != null) {
+            const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.parse(data.startedAt)
+            if (!Number.isFinite(startedAt) || startedAt < startedAfter - 2000) return null
+          }
+        } else if (sessionId && data.sessionId !== sessionId) return null
+        return withData ? { path, data } : path
+      } catch { return null } // absent / mid-write / unreadable
+    }
+    const tried = new Set()
+    const tryPath = (path, expectedPid) => {
+      if (!path || tried.has(path)) return null
+      tried.add(path)
+      return readCandidate(path, expectedPid)
+    }
+    // Once resolved, a wrapper's Claude pid is just as authoritative as the
+    // PTY pid. Conversation ids may change inside that same live process.
+    const cached = tryPath(cachedPath, processPid || (cachedPath === this.sessionFilePath(ptyPid, env) ? ptyPid : null))
+    if (cached) return cached
     // Fast path: the pty-pid-named file. When we have no sessionId to match on
     // (older callers), accept it verbatim if it exists — matches the legacy
     // pid-keyed behaviour. With a sessionId, only accept it on a match. This is a
@@ -1732,10 +1761,8 @@ export class ClaudeTuiSession extends BaseSession {
     // part and the caller throttles it via `allowDirScan`.
     if (Number.isInteger(ptyPid) && ptyPid > 0) {
       const fast = this.sessionFilePath(ptyPid, env)
-      try {
-        const data = JSON.parse(readFileSync(fast, 'utf8'))
-        if (!sessionId || data.sessionId === sessionId) return fast
-      } catch { /* not written yet / mid-write race / wrong pid — fall through */ }
+      const result = tryPath(fast, processPid || ptyPid)
+      if (result) return result
     }
     // Dir-scan fallback keyed on sessionId. Nothing to scan for without an id, and
     // callers can suppress the scan (allowDirScan=false) to throttle its per-poll
@@ -1746,10 +1773,8 @@ export class ClaudeTuiSession extends BaseSession {
       for (const name of readdirSync(dir)) {
         if (!name.endsWith('.json')) continue
         const full = join(dir, name)
-        try {
-          const data = JSON.parse(readFileSync(full, 'utf8'))
-          if (data.sessionId === sessionId) return full
-        } catch { /* skip unreadable/half-written sibling files */ }
+        const result = tryPath(full, processPid)
+        if (result) return result
       }
     } catch { /* sessions dir missing / unreadable — degrade to null */ }
     return null
@@ -1948,24 +1973,38 @@ export class ClaudeTuiSession extends BaseSession {
   _resolveTranscriptPath() {
     const pid = this._term && this._term.pid
     if (!Number.isInteger(pid) || pid <= 0) return null
-    const env = this._claudeEnv()
     // Unlike readiness's legacy callers, transcript consumers need a known
     // conversation id before treating any session file as their own.
     if (!this._sessionId) {
       ;(this._log || log).debug?.('Transcript unresolved: no known Claude session id')
       return null
     }
-    let sessionFile = this._resolvedSessionFile
-    if (!sessionFile || !ClaudeTuiSession._sessionFileMatches(sessionFile, this._sessionId)) {
-      sessionFile = ClaudeTuiSession.resolveSessionFile(this._sessionId, pid, { env })
-      this._resolvedSessionFile = sessionFile
-    }
-    const transcriptPath = sessionFile && transcriptPathForSessionFile(sessionFile, env, this._sessionId)
+    const resolved = this._resolveLiveSessionFile()
+    const transcriptPath = resolved && transcriptPathForSessionData(resolved.data, this._claudeEnv())
     if (!transcriptPath) {
-      ;(this._log || log).debug?.('Transcript unresolved: no session file matching the Claude session id')
+      ;(this._log || log).debug?.('Transcript unresolved: no session file owned by the live Claude process')
       return null
     }
+    this._sessionId = resolved.data.sessionId
     return transcriptPath
+  }
+
+  // Every transcript consumer and readiness share this bounded directory scan.
+  // Keep the parsed record so ownership, path and status use one disk read.
+  _resolveLiveSessionFile() {
+    const pid = this._term?.pid
+    if (!Number.isInteger(pid) || pid <= 0) return null
+    const now = this._nowMonotonic()
+    const allowDirScan = now - this._lastSessionDirScanMs >= 500
+    if (allowDirScan) this._lastSessionDirScanMs = now
+    const resolved = ClaudeTuiSession.resolveSessionFile(this._sessionId, pid, {
+      env: this._claudeEnv(), allowDirScan, withData: true,
+      processPid: this._resolvedClaudePid, startedAfter: this._ptySpawnStartedAt,
+      cachedPath: this._resolvedSessionFile,
+    })
+    this._resolvedSessionFile = resolved?.path || null
+    if (Number.isInteger(resolved?.data.pid) && resolved.data.pid > 0) this._resolvedClaudePid = resolved.data.pid
+    return resolved
   }
 
   /**
@@ -2110,11 +2149,14 @@ export class ClaudeTuiSession extends BaseSession {
     if (!baseline) return
     const position = baseline.scanner.modelObservationPosition
     const fresh = position.count > baseline.count
-    const before = this.model || this._followedModel
-    const changed = fresh && !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
+    const before = this._followedModel || this.model
+    const wildcard = before === 'default' || before === 'best'
+    const changed = fresh && (wildcard || (!claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)))
     if (changed && !this.setModel(observedModel)) return
-    this._modelFollowBaseline = { scanner: baseline.scanner, ...position }
-    this._followedModel = observedModel
+    // setModel's hook rescans; entries it consumed must stay behind the baseline.
+    this._modelFollowBaseline = { scanner: this._transcriptTaskScanner, ...this._transcriptTaskScanner.modelObservationPosition }
+    if (fresh) this._followedModel = observedModel
+    else if (firstObservation) this._followedModel = this.model || observedModel
     // Preserve the initial bootedModel announcement for sessions without an
     // explicit selection, without persisting history as a requested model.
     if (!changed && !(firstObservation && !this.model)) return
@@ -4092,6 +4134,7 @@ export class ClaudeTuiSession extends BaseSession {
     // and every respawn then dies the same way.
     this._applySpawnSizeFloor()
     try {
+      this._ptySpawnStartedAt = Date.now()
       // node-pty spawns CLAUDE directly — no cmd.exe routing needed even when
       // the Windows resolver lands on a `claude.cmd` shim. node-pty routes
       // through conpty/cmd.exe internally and runs a `.cmd` fine (verified),
@@ -4151,6 +4194,7 @@ export class ClaudeTuiSession extends BaseSession {
     // (retry-FRESH fallback), so the cached session-file path is stale — force
     // the next readiness probe to re-resolve (and scan immediately).
     this._resolvedSessionFile = null
+    this._resolvedClaudePid = null
     this._lastSessionDirScanMs = -Infinity
 
     this._term.onData((data) => {
@@ -4340,24 +4384,8 @@ export class ClaudeTuiSession extends BaseSession {
     // matching session file this poll" (not "read a non-null status string").
     let sawStatus = false
     const checkReady = () => {
-      // Reuse the cached path when it still resolves to this session's file;
-      // re-resolve (dir-scan) when the cache is cold or has gone stale (file
-      // deleted / sessionId changed). Caching keeps the per-turn probe from
-      // scanning ~/.claude/sessions every poll.
-      let sessFile = this._resolvedSessionFile
-      if (!sessFile || !ClaudeTuiSession._sessionFileMatches(sessFile, this._sessionId)) {
-        // Throttle the readdir-heavy dir-scan to ~2/sec during the cold-resolve
-        // warmup window. The cheap fast-path (pty-pid file read) still runs every
-        // 100ms poll; only the fallback scan is rate-limited — so a MODE-A file
-        // (real pid != pty pid) is still detected within ~500ms of appearing,
-        // negligible against the multi-second warmup.
-        const now = this._nowMonotonic()
-        const allowDirScan = (now - this._lastSessionDirScanMs) >= 500
-        if (allowDirScan) this._lastSessionDirScanMs = now
-        sessFile = ClaudeTuiSession.resolveSessionFile(this._sessionId, pid, { allowDirScan, env: this._claudeEnv() })
-        this._resolvedSessionFile = sessFile
-      }
-      if (!sessFile) {
+      const resolved = this._resolveLiveSessionFile()
+      if (!resolved) {
         // #6601: no session file resolved. Current claude's INTERACTIVE TUI
         // writes no ~/.claude/sessions/<pid>.json at all, so the file probe
         // never resolves and the caller used to burn the full warmup/turn
@@ -4375,7 +4403,7 @@ export class ClaudeTuiSession extends BaseSession {
       }
       // A matching file was resolved → we have this session's readiness signal.
       sawStatus = true
-      const status = ClaudeTuiSession.readSessionStatus(sessFile)
+      const status = typeof resolved.data.status === 'string' ? resolved.data.status : null
       // Ready = a status is present and it's not 'busy' (versions that still
       // write status keep between-turn gating), OR the file exists with no
       // status field at all (current claude — existence IS the ready signal).

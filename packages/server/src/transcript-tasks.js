@@ -165,18 +165,22 @@ export const MAX_THINKING_BLOCK_CHARS = 1024 * 1024
 export function transcriptPathForSessionFile(sessionFilePath, env = process.env, expectedSessionId = null) {
   try {
     const data = JSON.parse(readFileSync(sessionFilePath, 'utf8'))
-    const sessionId = typeof data?.sessionId === 'string' ? data.sessionId : null
-    const cwd = typeof data?.cwd === 'string' ? data.cwd : null
-    if (!sessionId || !cwd) return null
-    if (expectedSessionId && sessionId !== expectedSessionId) return null
-    // Defence-in-depth: the sessionId becomes a path segment. Real ids are
-    // UUIDs; reject anything that could traverse out of the projects dir.
-    if (!/^[A-Za-z0-9-]+$/.test(sessionId)) return null
-    return join(claudeProjectsDir(env), encodeProjectPath(cwd), `${sessionId}.jsonl`)
+    return transcriptPathForSessionData(data, env, expectedSessionId)
   } catch (err) {
     log.debug?.(`transcriptPathForSessionFile failed for ${sessionFilePath}: ${err.message}`)
     return null
   }
+}
+
+/** Derive the path from the same parsed record used to establish ownership. */
+export function transcriptPathForSessionData(data, env = process.env, expectedSessionId = null) {
+  const sessionId = typeof data?.sessionId === 'string' ? data.sessionId : null
+  const cwd = typeof data?.cwd === 'string' ? data.cwd : null
+  if (!sessionId || !cwd) return null
+  if (expectedSessionId && sessionId !== expectedSessionId) return null
+  // The sessionId becomes a path segment; reject traversal out of projects.
+  if (!/^[A-Za-z0-9-]+$/.test(sessionId)) return null
+  return join(claudeProjectsDir(env), encodeProjectPath(cwd), `${sessionId}.jsonl`)
 }
 
 /** Extract every `<tool-use-id>…</tool-use-id>` from a task-notification blob. */
