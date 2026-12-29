@@ -539,6 +539,19 @@ describe('post-flush refusal broadcasts (#10092)', () => {
     ])
   })
 
+  it('an idless refused item sends no second dequeue that would consume the next queued item', async () => {
+    const session = new DeferredSession({ cwd: '/tmp' })
+    const events = []
+    session.on('message_dequeued', (e) => events.push(e))
+    session.enqueueOutgoingMessage({ prompt: 'anon', sendOptions: {} })
+    session.enqueueOutgoingMessage({ prompt: 'next', sendOptions: { clientMessageId: 'q2' } })
+    session.dequeueNextOutgoing()
+    await tick()
+    reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
+    assert.deepEqual(events.map((e) => e.reason), ['flush'])
+    assert.equal(session._outgoingQueue.length, 1, 'the id-bearing item is still queued')
+  })
+
   for (const outcome of [
     { status: 'accepted', delivery: 'dispatch_started' },
     { status: 'uncertain', delivery: 'unknown' },

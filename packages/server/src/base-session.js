@@ -33,6 +33,7 @@ import { PROJECT_INSTRUCTION_BUDGET_BYTES } from './provider-customization.js'
 const log = createLogger('base-session')
 // A provider can put a flushed item back in the queue. Its next dispatch must
 // observe the original admission callback rather than nesting attempt observers.
+// Providers must pass sendOptions through (or spread them) so this key survives a re-queue.
 const DEQUEUED_SEND_OPTIONS = Symbol('dequeuedSendOptions')
 
 /**
@@ -1843,7 +1844,11 @@ export class BaseSession extends EventEmitter {
                 (admission?.status === 'queued' && admission.delivery === 'queued')
               const uncertain = admission?.status === 'uncertain' && admission.delivery === 'unknown'
               if (rejected || admitted || uncertain) outcomeReported = true
-              if (rejected) this._emitMessageDequeued({
+              // An idless follow-up's `flush` frame already removed it from client queues;
+              // a second idless dequeue would make clients remove the NEXT item instead.
+              // Clients cannot correlate idless items (#10138), so only an id-bearing one
+              // gets the live not-sent frame.
+              if (rejected && clientMessageId) this._emitMessageDequeued({
                 clientMessageId,
                 queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
                 reason: 'cancelled',
