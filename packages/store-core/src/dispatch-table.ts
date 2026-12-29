@@ -2074,8 +2074,8 @@ function dispatchSessionStopped<S extends DispatchSessionBase>(
   )
   if (sessionId && adapter.hasSession(sessionId)) {
     adapter.updateSession(sessionId, (ss) => {
-      // #10113 — the Stop is acknowledged (some providers' process is gone, others stay alive): a faked turn that is over (a re-armed one, or one the daemon
-      // acknowledged) has nothing left to wait for. One whose send is not yet acknowledged may be
+      // #10113 — the Stop is acknowledged (some providers' process is gone, others stay alive): a faked turn that is
+      // over (a re-armed one, or one the daemon acknowledged) has nothing left to wait for. One whose send is not yet acknowledged may be
       // outlived by this very frame (the Stop's own), so it is left for the send's echo to find.
       const retired = retirePendingPlaceholder(ss)
       // #10121 — follow-ups of this client's own still held wait for the next turn to start: a send made

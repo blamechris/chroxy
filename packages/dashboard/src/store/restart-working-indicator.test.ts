@@ -303,7 +303,10 @@ describe('a send made while Stop settles (#10121)', () => {
     expect(session().queuedMessages?.[0]?.awaitingTurnStart).toBe(true)
     send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
     send({ type: 'message_queued', clientMessageId: 'mine', text: 'next', queueLength: 1 })
+    // Between the requeue echo and the second flush the item is held again: no indicator yet.
     expect(session().queuedMessages?.[0]?.awaitingTurnStart).toBe(true)
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
     send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
     expect(session().streamingMessageId).toBe('pending')
     expect(hasThinking()).toBe(true)
@@ -313,6 +316,16 @@ describe('a send made while Stop settles (#10121)', () => {
     send({ type: 'stream_start', messageId: 'r1' })
     expect(session().streamingMessageId).toBe('r1')
     expect(session().pendingClientMessageId).toBeNull()
+  })
+
+  it('a replayed interrupted result does not mark the held follow-up (history, not this turn)', () => {
+    sendWhileBusy()
+    send({ type: 'result', interrupted: true, replayed: true })
+    send({ type: 'result', interrupted: true, historySeq: 7 })
+    expect(session().queuedMessages?.[0]?.awaitingTurnStart).not.toBe(true)
+    send({ type: 'message_dequeued', clientMessageId: 'mine', queueLength: 0, reason: 'flush' })
+    expect(session().streamingMessageId).toBeNull()
+    expect(hasThinking()).toBe(false)
   })
 
   it('a follow-up behind a turn that completes normally gets no indicator', () => {

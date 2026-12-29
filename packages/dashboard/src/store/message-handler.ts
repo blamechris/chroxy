@@ -6948,7 +6948,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           // A result that precedes the daemon's acknowledgement of the pending send is the stopped
           // turn's: the faked turn survives it whole, 'pending' stream id included.
           // #10123: a Stop settled by the daemon's 5 s safety timer ends the turn with an `interrupted` result and no
-          // `session_stopped`; the held follow-up still flushes into a restarted CLI, so mark it like #10121 does.
+          // `session_stopped`; the held follow-up still flushes into a restarted CLI, so mark it like #10121 does. A stall or
+          // watchdog result, a crash and an agent's own cancel end the turn the same way and mark too, which is intended.
           const markedQueue = markOwnQueuedOnInterruptedResult(msg, reconciledQueue, ss.inputDeliveries) ?? reconciledQueue;
           const keepFake = holdsUnackedFakedTurn(ss);
           const retired = retirePendingPlaceholder(ss);
