@@ -252,6 +252,13 @@ const CONFIG_SCHEMA = {
   // config file on the dev machine (physical-access proxy for real
   // user confirmation). Added in the 2026-04-11 audit Adversary A5 fix.
   allowAutoPermissionMode: 'boolean',
+  // Permit dockerComposeFile selection from devcontainer.json only when the
+  // server owner enables it. Defaults to false; explicit Compose paths supplied
+  // by the owner remain available independently of this setting.
+  allowDevcontainerCompose: 'boolean',
+  // Permit devcontainer image builds only when the server owner trusts the
+  // project's build inputs. Defaults to false.
+  allowDevcontainerBuild: 'boolean',
   // How a session created WITHOUT a name is named: 'project' (default) gives
   // "<project> <n>" ("chroxy 7", numbers kept per project in a durable store next
   // to session-state.json), 'legacy' keeps "Session <n>". An explicit name always
@@ -1934,6 +1941,8 @@ function envKeyForConfig(key) {
     // generic `ORCHESTRATION` (key.toUpperCase()), which an unrelated
     // environment could plausibly set and have silently honored as config.
     orchestration: 'CHROXY_ORCHESTRATION',
+    allowDevcontainerBuild: 'CHROXY_ALLOW_DEVCONTAINER_BUILD',
+    allowDevcontainerCompose: 'CHROXY_ALLOW_DEVCONTAINER_COMPOSE',
   }
   return envMap[key] || key.toUpperCase()
 }

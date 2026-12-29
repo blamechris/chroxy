@@ -763,6 +763,9 @@ export class SessionManager extends EventEmitter {
     // spawn path — WS create, restoreState, and any internal caller — per the
     // #5985 swarm-audit C3 finding.
     userShellEnabled = false,
+    // Server-only opt-in, forwarded independently of per-session settings.
+    allowDevcontainerCompose = false,
+    allowDevcontainerBuild = false,
     // #9808: when true (default), a session whose turn ended with background work
     // stopped (`setBackgroundStopFollowupHandler`) gets ONE daemon-authored turn
     // saying so. Wired from `sessionCi.wakeOnBackgroundStop` in server-cli.
@@ -1062,6 +1065,8 @@ export class SessionManager extends EventEmitter {
     // a truthy non-boolean (`'true'`, `1`) must NOT open the shell gate. Matches
     // isUserShellEnabled()'s strictness; production passes that helper's boolean.
     this._userShellEnabled = userShellEnabled === true
+    this._allowDevcontainerCompose = allowDevcontainerCompose === true
+    this._allowDevcontainerBuild = allowDevcontainerBuild === true
     this._backgroundStopFollowup = backgroundStopFollowup !== false
     // #6378: normalize to a Set so `.has()` is always safe even if a caller
     // passes undefined/null/array. Default = empty Set (strict validation).
@@ -2727,6 +2732,8 @@ export class SessionManager extends EventEmitter {
     if (containerId) providerOpts.containerId = containerId
     if (containerUser) providerOpts.containerUser = containerUser
     if (containerCliPath) providerOpts.containerCliPath = containerCliPath
+    providerOpts.allowDevcontainerCompose = this._allowDevcontainerCompose
+    providerOpts.allowDevcontainerBuild = this._allowDevcontainerBuild
     // #6771: hand the durable per-project permission rule store to the session so
     // its PermissionManager (SDK / BYOK / codex-app-server) can seed persistent
     // rules for this cwd and persist an `allowAlways` decision. A runtime handle,

@@ -36,6 +36,7 @@ const NON_NESTED = new Map([
   ['config.js:DISCORD_SECRET_KEYS', 'rejected secrets'],
   ['config.js:SESSION_ARCHIVE_POLICY_KEYS', 'subset of SESSION_ARCHIVE_SUPPORTED_KEYS, gated separately'],
   ['credential-store.js:KNOWN_KEYS', 'credential field names, not config shapes'],
+  ['devcontainer-config.js:MOUNT_KEYS', 'Docker mount-string field aliases, not nested provider config keys'],
   ['docker-session.js:FORWARDED_ENV_KEYS', 'environment forwarding'],
   ['environments/backends/docker.js:FORWARDED_ENV_KEYS', 'environment forwarding'],
   ['per-session-settings.js:REQUIRED_DEFINITION_KEYS', 'internal setting definitions'],

@@ -1,8 +1,12 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { EventEmitter } from 'events'
 import { PassThrough } from 'stream'
 import { DockerBackend } from '../../../src/environments/backends/docker.js'
+import { extractMountSource } from '../../../src/devcontainer-config.js'
 import { containerUnsetEnvPrefix, CONTAINER_UNSET_ENV } from '../../../src/environments/backends/container-claude-spawn.js'
 import { CLAUDE_PARENT_SESSION_ENV } from '../../../src/utils/spawn-env.js'
 import { getChroxyHostEnv } from '../../../src/chroxy-host-metadata.js'
@@ -42,6 +46,79 @@ function createMockExecFile({ results = {}, errors = {} } = {}) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('DockerBackend.createEnvironment()', () => {
+  it('binds only the project root when a checked subdirectory changes before launch', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'chroxy-backend-root-'))
+    const cwd = join(base, 'project')
+    const data = join(cwd, 'data')
+    const outside = join(base, 'other')
+    mkdirSync(data, { recursive: true })
+    mkdirSync(outside)
+    const mockExec = createMockExecFile({ results: { run: 'root-ctr\n', exec: '/usr/local\n' } })
+    let launches = 0
+    const backend = new DockerBackend({
+      _execFile(cmd, args, opts, callback) {
+        if (args[0] === 'run') {
+          launches++
+          rmSync(data, { recursive: true })
+          symlinkSync(outside, data, 'dir')
+          assert.equal(realpathSync(data), realpathSync(outside))
+          const sources = args.flatMap((arg, i) => {
+            if (arg === '--mount') return [extractMountSource(args[i + 1])]
+            if (arg === '-v') return [args[i + 1].split(':')[0]]
+            return []
+          })
+          for (const source of sources) assert.equal(realpathSync(source), realpathSync(cwd))
+          assert.equal(sources.length, 2, 'workspace and root overlay must remain')
+        }
+        mockExec(cmd, args, opts, callback)
+      },
+    })
+    try {
+      await backend.createEnvironment({
+        envId: 'env-root', cwd, image: 'node:22-slim',
+        memoryLimit: '2g', cpuLimit: '2', containerUser: 'chroxy',
+        mounts: [`${cwd}:/root-copy:ro`, `${data}:/data`],
+      })
+      assert.equal(launches, 1)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('passes only rebuilt project-root bind mounts through --mount', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'chroxy-backend-mount-'))
+    try {
+      mkdirSync(join(cwd, 'data'))
+      symlinkSync(join(cwd, 'data'), join(cwd, 'link'), 'dir')
+      symlinkSync(cwd, join(cwd, 'root-link'), 'dir')
+      const mockExec = createMockExecFile({ results: { run: 'mount-ctr\n', exec: '/usr/local\n' } })
+      const backend = new DockerBackend({ _execFile: mockExec })
+      await backend.createEnvironment({
+        envId: 'env-mount', cwd, image: 'node:22-slim',
+        memoryLimit: '2g', cpuLimit: '2', containerUser: 'chroxy',
+        mounts: [
+          `target=/data,source=${cwd}/link,type=bind`,
+          `${cwd}/data:/readonly:ro`,
+          `target=/root-copy,source=${cwd}/root-link,type=bind,consistency=cached,bind-propagation=rprivate`,
+          `${cwd}:/root-readonly:ro`,
+          `readonly,type=bind,source=${cwd},target=/first-readonly`,
+          `ro,type=bind,source=${cwd},target=/first-ro`,
+        ],
+      })
+      const args = mockExec.calls.find(c => c.args[0] === 'run').args
+      const mounts = args.flatMap((arg, i) => arg === '--mount' ? [args[i + 1]] : [])
+      assert.deepEqual(mounts, [
+        `type=bind,source=${realpathSync(cwd)},target=/root-copy,consistency=cached,bind-propagation=rprivate`,
+        `type=bind,source=${realpathSync(cwd)},target=/root-readonly,readonly=true`,
+        `type=bind,source=${realpathSync(cwd)},target=/first-readonly,readonly=true`,
+        `type=bind,source=${realpathSync(cwd)},target=/first-ro,readonly=true`,
+      ])
+      assert.equal(args.filter(arg => arg === '-v').length, 1)
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
   it('runs docker run with required security flags', async () => {
     const mockExec = createMockExecFile({
       results: { run: 'abc123\n', exec: '/usr/local\n' },
@@ -50,7 +127,7 @@ describe('DockerBackend.createEnvironment()', () => {
 
     const result = await backend.createEnvironment({
       envId: 'env-test',
-      cwd: '/home/user/project',
+      cwd: tmpdir(),
       image: 'node:22-slim',
       memoryLimit: '2g',
       cpuLimit: '2',
@@ -88,7 +165,7 @@ describe('DockerBackend.createEnvironment()', () => {
 
     await backend.createEnvironment({
       envId: 'env-dash',
-      cwd: '/home/user/project',
+      cwd: tmpdir(),
       image: 'node:22-slim',
       memoryLimit: '2g',
       cpuLimit: '2',

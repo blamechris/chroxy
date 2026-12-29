@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A `docker-byok` session started from a project's devcontainer.json mounts only the project folder itself; sub-folder, single-file and outside-folder mounts listed there are dropped.
+- A project's devcontainer.json can build an image (`build` or `dockerFile`) only when the server owner sets `allowDevcontainerBuild` (or `CHROXY_ALLOW_DEVCONTAINER_BUILD=1`), and can select a Docker Compose stack only with `allowDevcontainerCompose` (or `CHROXY_ALLOW_DEVCONTAINER_COMPOSE=1`). Both are off by default.
+- On Linux, devcontainer.json is used only when the server can confirm that the file it opened is inside the project; otherwise it is ignored with a warning.
+
 ## [0.11.16] - 2026-12-29
 
 ### Added

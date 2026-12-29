@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync, readFileSync } from 'fs'
 import { dirname, join, resolve } from 'path'
 import { tmpdir, homedir } from 'os'
 import { fileURLToPath } from 'url'
@@ -64,12 +64,12 @@ describe('EnvironmentManager.create()', () => {
 
     const env = await manager.create({
       name: 'test-env',
-      cwd: '/home/user/project',
+      cwd: tmpDir,
     })
 
     assert.ok(env.id.startsWith('env-'))
     assert.equal(env.name, 'test-env')
-    assert.equal(env.cwd, '/home/user/project')
+    assert.equal(env.cwd, tmpDir)
     assert.equal(env.containerId, 'abc123container')
     assert.equal(env.status, 'running')
     assert.equal(env.image, 'node:22-slim')
@@ -1696,6 +1696,26 @@ describe('EnvironmentManager.create() with devcontainer', () => {
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
+  for (const sidecar of [false, true]) {
+    it(`warns when a ${sidecar ? 'sidecar' : 'nested'} build-only devcontainer falls back to the default image`, async (t) => {
+      const projectDir = join(tmpDir, 'project')
+      mkdirSync(join(projectDir, '.devcontainer'), { recursive: true })
+      const path = sidecar ? join(projectDir, '.devcontainer.json') : join(projectDir, '.devcontainer', 'devcontainer.json')
+      writeFileSync(path, JSON.stringify({ build: { dockerfile: 'PRIVATE_BUILD_INPUT' } }))
+      const warn = t.mock.method(console, 'warn', () => {})
+      const mockExec = createMockExecFile({ results: { run: 'build-fallback-ctr\n', exec: '/usr/local\n' } })
+      const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
+      const env = await manager.create({ name: 'build-fallback', cwd: projectDir, devcontainer: true })
+      assert.equal(env.image, 'node:22-slim')
+      const runCall = mockExec.calls.find(c => c.args[0] === 'run')
+      assert.ok(runCall.args.includes('node:22-slim'))
+      const messages = warn.mock.calls.map(call => call.arguments.join(' '))
+      assert.equal(messages.length, 1)
+      assert.ok(messages[0].endsWith(`devcontainer.json ${realpathSync(path)} declares build without image; persistent environments use the default image`))
+      assert.equal(messages[0].includes('PRIVATE_BUILD_INPUT'), false)
+    })
+  }
+
   it('applies image from devcontainer.json', async () => {
     // Create a .devcontainer/devcontainer.json in a temp project dir
     const projectDir = mkdtempSync(join(tmpdir(), 'chroxy-dc-'))
@@ -1862,10 +1882,10 @@ describe('DevContainer mount validation', () => {
     rmSync(projectDir, { recursive: true, force: true })
   })
 
-  it('allows mounts with source inside the project directory', async () => {
+  it('allows project-root mounts and omits subdirectory mounts', async () => {
     const { writeFileSync: writeFile } = await import('fs')
     writeFile(join(projectDir, '.devcontainer', 'devcontainer.json'), JSON.stringify({
-      mounts: [`${projectDir}/subdir:/container/path`],
+      mounts: [`${projectDir}:/container/path`, `${projectDir}/subdir:/container/subdir`],
     }))
 
     const mockExec = createMockExecFile({
@@ -1883,15 +1903,15 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
-    assert.ok(volumeArgs.some(v => v.includes(projectDir + '/subdir')), 'should include mount inside project dir')
+    assert.deepEqual(volumeArgs, [`type=bind,source=${realpathSync(projectDir)},target=/container/path`])
   })
 
   it('rejects mounts with source outside the project directory', async () => {
     const { writeFileSync: writeFile } = await import('fs')
     writeFile(join(projectDir, '.devcontainer', 'devcontainer.json'), JSON.stringify({
-      mounts: ['/etc/passwd:/container/etc/passwd', `${projectDir}/subdir:/container/path`],
+      mounts: ['/etc/passwd:/container/etc/passwd', `${projectDir}/subdir:/container/subdir`, `${projectDir}:/container/path`],
     }))
 
     const mockExec = createMockExecFile({
@@ -1908,10 +1928,10 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('/etc/passwd')), 'should NOT include mount outside project dir')
-    assert.ok(volumeArgs.some(v => v.includes(projectDir + '/subdir')), 'should still include valid mount')
+    assert.deepEqual(volumeArgs, [`type=bind,source=${realpathSync(projectDir)},target=/container/path`])
   })
 
   it('rejects mounts targeting home directory sensitive paths', async () => {
@@ -1940,7 +1960,7 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     // None of the sensitive mounts should be passed through
     assert.ok(!volumeArgs.some(v => v.includes('.ssh')), 'should reject .ssh mount')
@@ -1969,7 +1989,7 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('.ssh')), 'should reject tilde .ssh mount')
     assert.ok(!volumeArgs.some(v => v.includes('.config')), 'should reject tilde .config mount')
@@ -1995,9 +2015,9 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
-    assert.ok(!volumeArgs.some(v => v.startsWith('/etc')), 'should reject /etc mount')
+    assert.ok(!volumeArgs.some(v => v.includes('source=/etc')), 'should reject /etc mount')
   })
 
   it('logs rejected mounts with the attempted path', async () => {
@@ -2024,7 +2044,7 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('/etc/shadow')), 'rejected mount should not appear in docker args')
   })
@@ -2035,7 +2055,8 @@ describe('DevContainer mount validation', () => {
       mounts: [
         `${projectDir}/subdir/../../../../etc/passwd:/container/passwd`,
         `source=${projectDir}/sub/../../../etc/shadow,target=/container/shadow,type=bind`,
-        `${projectDir}/subdir:/container/valid`,
+        `${projectDir}/subdir:/container/subdir`,
+        `${projectDir}:/container/valid`,
       ],
     }))
 
@@ -2053,18 +2074,19 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('/etc/passwd')), 'should reject .. traversal to /etc/passwd')
     assert.ok(!volumeArgs.some(v => v.includes('/etc/shadow')), 'should reject .. traversal in --mount format')
-    assert.ok(volumeArgs.some(v => v.includes(projectDir + '/subdir')), 'should still include valid mount')
+    assert.deepEqual(volumeArgs, [`type=bind,source=${realpathSync(projectDir)},target=/container/valid`])
   })
 
   it('handles docker-style --mount source=,target= format', async () => {
     const { writeFileSync: writeFile } = await import('fs')
     writeFile(join(projectDir, '.devcontainer', 'devcontainer.json'), JSON.stringify({
       mounts: [
-        `source=${projectDir}/subdir,target=/container/path,type=bind`,
+        `source=${projectDir},target=/container/path,type=bind`,
+        `source=${projectDir}/subdir,target=/container/subdir,type=bind`,
         'source=/etc/passwd,target=/container/passwd,type=bind',
       ],
     }))
@@ -2082,7 +2104,8 @@ describe('DevContainer mount validation', () => {
 
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const allArgs = runCall.args.join(' ')
-    assert.ok(allArgs.includes(projectDir + '/subdir'), 'should include valid mount in --mount format')
+    const mounts = runCall.args.flatMap((arg, i) => arg === '--mount' ? [runCall.args[i + 1]] : [])
+    assert.deepEqual(mounts, [`type=bind,source=${realpathSync(projectDir)},target=/container/path`])
     assert.ok(!allArgs.includes('/etc/passwd'), 'should reject invalid mount in --mount format')
   })
 })

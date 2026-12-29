@@ -2,8 +2,8 @@ import { EventEmitter } from 'events'
 import { assertAuthorized } from './connection-authority.js'
 import { randomBytes } from 'crypto'
 import { execFile } from 'child_process'
-import { existsSync, readFileSync, mkdirSync } from 'fs'
-import { dirname } from 'path'
+import { existsSync, readFileSync, mkdirSync, realpathSync } from 'fs'
+import { dirname, join } from 'path'
 import { writeFileRestricted } from './platform.js'
 import { createLogger } from './logger.js'
 import { VALID_USERNAME_RE } from './utils/validation-patterns.js'
@@ -164,6 +164,10 @@ export class EnvironmentManager extends EventEmitter {
     if (!cwd?.trim()) throw new Error('Environment cwd is required')
     cwd = cwd.trim()
 
+    // Keep discovery, validation and launch on the same canonical workspace.
+    const projectRoot = devcontainer ? realpathSync(cwd) : undefined
+    if (projectRoot) cwd = projectRoot
+
     // Merge devcontainer.json when requested (explicit opts win).
     // Parsing/validation logic lives in `devcontainer-config.js` so the
     // persistent-environment path here and the per-session DockerByokSession
@@ -186,6 +190,10 @@ export class EnvironmentManager extends EventEmitter {
     }
 
     const resolvedImage = image || dcConfig.image || DEFAULT_IMAGE
+    if (dcConfig.build && !image && !dcConfig.image) {
+      const filePath = join(dcConfig.dir, dcConfig.dir === cwd ? '.devcontainer.json' : 'devcontainer.json')
+      log.warn(`devcontainer.json ${filePath} declares build without image; persistent environments use the default image`)
+    }
     const resolvedMemory = memoryLimit || DEFAULT_MEMORY_LIMIT
     const resolvedCpu = cpuLimit || DEFAULT_CPU_LIMIT
 
@@ -193,7 +201,7 @@ export class EnvironmentManager extends EventEmitter {
 
     // Validate devcontainer mounts and env before passing to Docker.
     // Shared helpers from `devcontainer-config.js` (#5077).
-    const validatedMounts = validateMounts(dcConfig.mounts, cwd, { logger: log })
+    const validatedMounts = validateMounts(dcConfig.mounts, cwd, { logger: log, projectRoot, rootOnly: true, longForm: true })
     const validatedEnv = sanitizeContainerEnv(dcConfig.containerEnv, { logger: log })
 
     // #4556: caller-supplied workspacePVC wins; otherwise fall back to the
@@ -205,6 +213,7 @@ export class EnvironmentManager extends EventEmitter {
     const { containerId, containerCliPath } = await this._backend.createEnvironment({
       envId: id,
       cwd,
+      projectRoot,
       image: resolvedImage,
       memoryLimit: resolvedMemory,
       cpuLimit: resolvedCpu,
@@ -354,6 +363,7 @@ export class EnvironmentManager extends EventEmitter {
       log.info(`Restoring environment "${env.name}" from snapshot "${snap.name}"`)
 
       const oldContainerId = env.containerId
+      const projectRoot = realpathSync(env.cwd)
 
       // Rename old container so the new one can reuse the chroxy-env-{envId} name
       await this._backend.renameEnvironment(oldContainerId, `chroxy-env-${envId}-old`)
@@ -364,7 +374,8 @@ export class EnvironmentManager extends EventEmitter {
       // full setup would fail on a pre-configured image.
       const containerId = await this._backend.restoreEnvironment({
         envId,
-        cwd: env.cwd,
+        cwd: projectRoot,
+        projectRoot,
         image: snap.image,
         memoryLimit: env.memoryLimit || DEFAULT_MEMORY_LIMIT,
         cpuLimit: env.cpuLimit || DEFAULT_CPU_LIMIT,
@@ -389,6 +400,7 @@ export class EnvironmentManager extends EventEmitter {
       await this._backend.destroyEnvironment(oldContainerId)
 
       env.containerId = containerId
+      env.cwd = projectRoot
       env.status = 'running'
 
       this._persist()
