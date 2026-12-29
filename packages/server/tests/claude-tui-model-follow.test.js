@@ -312,7 +312,7 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     }
   })
 
-  it('checks the mtime of the same descriptor used to read the session JSON', t => {
+  it('checks the mtime of the same descriptor used to read the session JSON', { skip: process.platform === 'win32' ? 'win32 cannot rename over a file that is open, so the replacement race cannot happen there' : false }, t => {
     const { session, sessionFile } = fixture()
     session._ptySpawnStartedAt = Date.now()
     const contents = JSON.stringify({ pid: session._term.pid, sessionId: 'stale-descriptor', cwd: dir })
