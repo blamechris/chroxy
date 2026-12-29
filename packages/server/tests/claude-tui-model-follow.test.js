@@ -72,7 +72,7 @@ describe('claude-tui follows the transcript model (#10007)', () => {
       type: 'assistant', message: { role: 'assistant', model: observed, content: [{ type: 'text', text: 'ok' }] },
     }) + '\n')
     const changed = () => messages.filter(msg => msg.type === 'model_changed').map(msg => msg.model)
-    return { id, session, report, messages, changed }
+    return { id, session, sessionFile, transcript, report, messages, changed }
   }
 
   it('a switched model follows through the setter, wire frame, persistence, later cost and context window', () => {
@@ -122,6 +122,7 @@ describe('claude-tui follows the transcript model (#10007)', () => {
   it('a raw-terminal turn is observed even without sendMessage, and polling stops on PTY exit', t => {
     t.mock.timers.enable({ apis: ['setInterval'] })
     const { session, report, messages, changed } = fixture()
+    t.mock.method(session, '_scheduleRespawn', () => {})
     report('claude-haiku-5-5')
     t.mock.timers.tick(1000)
     messages.length = 0
@@ -137,5 +138,179 @@ describe('claude-tui follows the transcript model (#10007)', () => {
     t.mock.timers.tick(2000)
     assert.deepEqual(changed(), [])
     assert.equal(session.model, 'claude-opus-5-6')
+  })
+
+  it('baselines resumed history without changing the requested model, persistence or wire', () => {
+    const { session, report, changed } = fixture('claude-opus-5-6')
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.bootedModel, 'claude-haiku-5-5', 'historical mismatch remains observable')
+    assert.equal(session.modelEvidence.status, 'mismatch')
+    assert.equal(session.model, 'claude-opus-5-6')
+    assert.equal(manager.serializeState().sessions[0].model, 'claude-opus-5-6')
+    assert.deepEqual(changed(), [])
+
+    // Even another reader advancing the scanner must not consume a fresh switch.
+    report('claude-sonnet-5-5')
+    session.getBackgroundTaskSnapshot()
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
+  })
+
+  it('an in-app selection consumes older unscanned entries but a fresh entry still wins', () => {
+    const { session, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    report('claude-sonnet-5-5')
+    assert.equal(session.setModel('claude-opus-5-6'), true)
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-opus-5-6')
+    assert.deepEqual(changed(), [])
+    report('claude-sonnet-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
+  })
+
+  it('a fresh entry on the historical model can override a different requested model', () => {
+    const { session, report, changed } = fixture('claude-opus-5-6')
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-opus-5-6')
+    assert.deepEqual(changed(), [])
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [toShortModelId('claude-haiku-5-5')])
+  })
+
+  it('a wrapper session file works without any PTY PID file', () => {
+    const { session, sessionFile, report, changed } = fixture()
+    writeFileSync(join(dirname(sessionFile), `${session._term.pid + 1}.json`), readFileSync(sessionFile))
+    rmSync(sessionFile)
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.bootedModel, 'claude-haiku-5-5')
+    report('claude-opus-5-6')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-opus-5-6')
+    assert.deepEqual(changed(), [toShortModelId('claude-opus-5-6')])
+  })
+
+  it('without a known session id no transcript model is followed', () => {
+    const { session, report, changed } = fixture()
+    session._sessionId = null
+    report('claude-opus-5-6')
+    session._refreshObservedModel()
+    assert.equal(session.bootedModel, null)
+    assert.equal(session.model, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [])
+  })
+
+  it('wrapper session files follow the known conversation even with a foreign PTY PID file', () => {
+    const { session, sessionFile, report, changed } = fixture()
+    const wrapperFile = join(dirname(sessionFile), `${session._term.pid + 1}.json`)
+    writeFileSync(wrapperFile, readFileSync(sessionFile))
+    writeFileSync(sessionFile, JSON.stringify({ sessionId: 'foreign-conversation', cwd: dir }))
+    const foreignTranscript = transcriptPathForSessionFile(sessionFile)
+    writeFileSync(foreignTranscript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-6' } }) + '\n')
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.bootedModel, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [])
+    report('claude-sonnet-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.deepEqual(changed(), [toShortModelId('claude-sonnet-5-5')])
+  })
+
+  it('a session file that changes ownership is ignored even after it was cached', () => {
+    const { session, sessionFile, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    writeFileSync(sessionFile, JSON.stringify({ sessionId: 'foreign-conversation', cwd: dir }))
+    const foreignTranscript = transcriptPathForSessionFile(sessionFile)
+    writeFileSync(foreignTranscript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-6' } }) + '\n')
+    const logs = []
+    session._log = { debug: msg => logs.push(msg), info() {}, warn() {} }
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [])
+    assert.ok(logs.length > 0, 'unresolvable ownership is debug logged')
+  })
+
+  it('a changed transcript path establishes a new history baseline', () => {
+    const { session, sessionFile, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    const newCwd = join(dir, 'moved')
+    writeFileSync(sessionFile, JSON.stringify({ sessionId: session._sessionId, cwd: newCwd }))
+    const transcript = transcriptPathForSessionFile(sessionFile)
+    mkdirSync(dirname(transcript), { recursive: true })
+    writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-6' } }) + '\n')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [])
+    appendFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model: 'claude-sonnet-5-5' } }) + '\n')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-sonnet-5-5')
+  })
+
+  it('a respawn baselines entries from the previous PTY before following fresh entries', async t => {
+    const { session, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    report('claude-opus-5-6')
+    t.mock.method(session, '_spawnPty', () => {})
+    await session._spawnPtyTracked(false)
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [])
+    report('claude-sonnet-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-sonnet-5-5')
+  })
+
+  it('truncated history is baselined again before fresh entries can switch the model', () => {
+    const { session, transcript, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-6' } }) + '\n')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [])
+    report('claude-sonnet-5-5')
+    session._refreshObservedModel()
+    assert.equal(session.model, 'claude-sonnet-5-5')
+  })
+
+  it('sidechain and synthetic entries cannot cause a model switch', () => {
+    const { session, transcript, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    session._refreshObservedModel()
+    for (const entry of [
+      { type: 'assistant', isSidechain: true, message: { model: 'claude-opus-5-6' } },
+      { type: 'assistant', message: { model: '<synthetic>' } },
+    ]) {
+      appendFileSync(transcript, JSON.stringify(entry) + '\n')
+      session._refreshObservedModel()
+    }
+    assert.equal(session.model, 'claude-haiku-5-5')
+    assert.deepEqual(changed(), [])
+  })
+
+  it('destroy stops the observed-model poll', async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    const { session, report, changed } = fixture()
+    report('claude-haiku-5-5')
+    t.mock.timers.tick(1000)
+    assert.ok(session._observedModelPollTimer)
+    await session.destroy()
+    assert.equal(session._observedModelPollTimer, null)
+    report('claude-opus-5-6')
+    t.mock.timers.tick(2000)
+    assert.deepEqual(changed(), [])
   })
 })

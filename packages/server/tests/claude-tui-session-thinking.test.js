@@ -70,7 +70,7 @@ describe('ClaudeTuiSession — thinking blocks from the transcript (#7393)', () 
 
   // --- fixtures -------------------------------------------------------------
 
-  function writeSessFile(pid = fakePid, sessionId = 'sess-7393') {
+  function writeSessFile(pid = fakePid, sessionId = 'test-7393') {
     const path = join(fakeHome, '.claude', 'sessions', `${pid}.json`)
     writeFileSync(path, JSON.stringify({ pid, sessionId, cwd: fakeCwd, startedAt: Date.now() }))
     return path

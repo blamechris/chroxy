@@ -456,6 +456,7 @@ export class ClaudeTuiSession extends BaseSession {
     // native journal. A boot on a different model must still be reported (#7855).
     this._requestedModel = this.model
     this._followedModel = null
+    this._modelFollowBaseline = null
     this._observedModelPollTimer = null
     this.on('ready', () => this._startObservedModelPoll())
     // ClaudeTuiSession-local opts (not BaseSession opts — see buildBaseSessionOpts).
@@ -1906,7 +1907,17 @@ export class ClaudeTuiSession extends BaseSession {
    * `getBackgroundTaskSnapshot()`.
    */
   _scanTranscript() {
-    return this._resolveTranscriptScanner()?.scan() ?? null
+    const scanner = this._resolveTranscriptScanner()
+    if (!scanner) return null
+    const snapshot = scanner.scan()
+    const position = scanner.modelObservationPosition
+    const baseline = this._modelFollowBaseline
+    if (snapshot.authFailureCount !== null &&
+        (!baseline || baseline.scanner !== scanner || baseline.generation !== position.generation)) {
+      this._modelFollowBaseline = { scanner, ...position }
+      this._followedModel = null
+    }
+    return snapshot
   }
 
   /**
@@ -1938,7 +1949,23 @@ export class ClaudeTuiSession extends BaseSession {
     const pid = this._term && this._term.pid
     if (!Number.isInteger(pid) || pid <= 0) return null
     const env = this._claudeEnv()
-    return transcriptPathForSessionFile(ClaudeTuiSession.sessionFilePath(pid, env), env)
+    // Unlike readiness's legacy callers, transcript consumers need a known
+    // conversation id before treating any session file as their own.
+    if (!this._sessionId) {
+      ;(this._log || log).debug?.('Transcript unresolved: no known Claude session id')
+      return null
+    }
+    let sessionFile = this._resolvedSessionFile
+    if (!sessionFile || !ClaudeTuiSession._sessionFileMatches(sessionFile, this._sessionId)) {
+      sessionFile = ClaudeTuiSession.resolveSessionFile(this._sessionId, pid, { env })
+      this._resolvedSessionFile = sessionFile
+    }
+    const transcriptPath = sessionFile && transcriptPathForSessionFile(sessionFile, env, this._sessionId)
+    if (!transcriptPath) {
+      ;(this._log || log).debug?.('Transcript unresolved: no session file matching the Claude session id')
+      return null
+    }
+    return transcriptPath
   }
 
   /**
@@ -2019,9 +2046,23 @@ export class ClaudeTuiSession extends BaseSession {
   }
 
   // SessionManager attributes priced results through currentModel. Native TUI
-  // results still carry null cost/usage; observing a model invents neither.
+  // results still carry null cost/usage. The switch turn would be priced on
+  // the old model; only later results use the newly followed model.
   get currentModel() {
     return this.model || this.bootedModel
+  }
+
+  _onModelChanged(model) {
+    // Consume entries already on disk at an in-app selection, even if another
+    // reader has not scanned them yet. Only a later entry may override it.
+    this._scanTranscript()
+    if (this._modelFollowBaseline) {
+      this._modelFollowBaseline = {
+        scanner: this._transcriptTaskScanner,
+        ...this._transcriptTaskScanner.modelObservationPosition,
+      }
+    }
+    this._followedModel = model
   }
 
   /**
@@ -2045,8 +2086,8 @@ export class ClaudeTuiSession extends BaseSession {
 
   /**
    * Read message.model through the shared scanner, bypassing background-task
-   * poll bookkeeping. Track the last followed value separately from bootedModel:
-   * a ready/result consumer may already have adopted that field re-entrantly.
+   * poll bookkeeping. Keep history as evidence; only entries after the scanner
+   * baseline can change the selected model. Other readers may scan them first.
    * Apply changes through setModel (whose TUI hook never writes to the PTY),
    * then use the existing ready -> model_changed path. Equivalent aliases,
    * date pins and context suffixes use the existing Claude comparison.
@@ -2063,12 +2104,20 @@ export class ClaudeTuiSession extends BaseSession {
       return
     }
     if (!observedModel) return
-    if (!this._followedModel) this._reportModelMismatch()
-    const before = this._followedModel || this.model
-    const changed = !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
+    const firstObservation = !this._followedModel
+    if (firstObservation) this._reportModelMismatch()
+    const baseline = this._modelFollowBaseline
+    if (!baseline) return
+    const position = baseline.scanner.modelObservationPosition
+    const fresh = position.count > baseline.count
+    const before = this.model || this._followedModel
+    const changed = fresh && !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
     if (changed && !this.setModel(observedModel)) return
+    this._modelFollowBaseline = { scanner: baseline.scanner, ...position }
     this._followedModel = observedModel
-    if (!changed) return
+    // Preserve the initial bootedModel announcement for sessions without an
+    // explicit selection, without persisting history as a requested model.
+    if (!changed && !(firstObservation && !this.model)) return
     if (this._ptyExited || !this._processReady || this._destroying) {
       ;(this._log || log).debug?.(
         `Observed model ${this.bootedModel} from transcript, but the PTY is not live — ` +
@@ -2851,6 +2900,8 @@ export class ClaudeTuiSession extends BaseSession {
    * exactly once, after the marker verdict and the wiped-conversation notice.
    */
   async _spawnPtyTracked(permissionsEnabled) {
+    this._modelFollowBaseline = null
+    this._followedModel = null
     this._spawnInFlight = true
     try {
       await this._spawnPty(permissionsEnabled)

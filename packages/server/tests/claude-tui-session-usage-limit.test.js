@@ -66,7 +66,7 @@ describe('ClaudeTuiSession — usage limit surfaced in the chat (#8400)', () => 
 
   // --- fixtures -------------------------------------------------------------
 
-  function writeSessFile(pid = fakePid, sessionId = 'sess-8400') {
+  function writeSessFile(pid = fakePid, sessionId = 'test-8400') {
     const path = join(fakeHome, '.claude', 'sessions', `${pid}.json`)
     writeFileSync(path, JSON.stringify({ pid, sessionId, cwd: fakeCwd, startedAt: Date.now() }))
     return path

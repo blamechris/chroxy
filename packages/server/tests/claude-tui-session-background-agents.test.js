@@ -626,6 +626,7 @@ describe('ClaudeTuiSession background-agent tracking (#7396)', () => {
       const oldPath = transcriptPath
       const sessFile = join(fakeHome, '.claude', 'sessions', `${fakePid}.json`)
       writeFileSync(sessFile, JSON.stringify({ pid: fakePid, sessionId: 'uuid-after-clear', cwd: fakeCwd, startedAt: Date.now() }))
+      s._sessionId = 'uuid-after-clear'
       const newPath = transcriptPathForSessionFile(sessFile)
       assert.notEqual(newPath, oldPath, 'precondition: the session file now names another transcript')
       mkdirSync(dirname(newPath), { recursive: true })
@@ -640,6 +641,7 @@ describe('ClaudeTuiSession background-agent tracking (#7396)', () => {
       const { s, events } = await confirmed()
       const sessFile = join(fakeHome, '.claude', 'sessions', `${fakePid}.json`)
       writeFileSync(sessFile, JSON.stringify({ pid: fakePid, sessionId: 'uuid-after-clear', cwd: fakeCwd, startedAt: Date.now() }))
+      s._sessionId = 'uuid-after-clear'
       const newPath = transcriptPathForSessionFile(sessFile)
       mkdirSync(dirname(newPath), { recursive: true })
       writeFileSync(newPath, '')

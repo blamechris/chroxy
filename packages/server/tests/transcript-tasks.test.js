@@ -86,6 +86,14 @@ function writeTranscript(lines, name = 'session.jsonl') {
 // ---------------------------------------------------------------------------
 
 describe('transcriptPathForSessionFile', () => {
+  it('validates ownership on the same read that derives the transcript path', () => {
+    const sessFile = join(dir, '123.json')
+    writeFileSync(sessFile, JSON.stringify({ sessionId: 'own-conversation', cwd: dir }))
+    assert.ok(transcriptPathForSessionFile(sessFile, process.env, 'own-conversation'))
+    writeFileSync(sessFile, JSON.stringify({ sessionId: 'other-conversation', cwd: dir }))
+    assert.equal(transcriptPathForSessionFile(sessFile, process.env, 'own-conversation'), null)
+  })
+
   it('derives the projects-dir transcript path from sessionId + cwd', () => {
     const sessFile = join(dir, '123.json')
     writeFileSync(sessFile, JSON.stringify({

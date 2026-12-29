@@ -67,7 +67,7 @@ describe('ClaudeTuiSession — expired login from the transcript (#8223)', () =>
 
   // --- fixtures -------------------------------------------------------------
 
-  function writeSessFile(pid = fakePid, sessionId = 'sess-8223') {
+  function writeSessFile(pid = fakePid, sessionId = 'test-8223') {
     const path = join(fakeHome, '.claude', 'sessions', `${pid}.json`)
     writeFileSync(path, JSON.stringify({ pid, sessionId, cwd: fakeCwd, startedAt: Date.now() }))
     return path
