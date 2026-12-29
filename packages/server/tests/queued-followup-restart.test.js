@@ -158,6 +158,62 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     })
   }
 
+  it('dispatch-written retirement is idempotent and independent of admission (#10160)', async () => {
+    const ctx = busyWithB()
+    const end = Promise.withResolvers()
+    const admissions = []
+    const settled = []
+    let options
+    ctx.session._outgoingQueue[0].sendOptions.onInputAdmission = (value) => admissions.push(value)
+    ctx.session.on('follow_up_settled', () => settled.push(ctx.session.getQueuedFollowUps()))
+    ctx.session.sendMessage = (_prompt, _attachments, sendOptions) => {
+      options = sendOptions
+      return end.promise
+    }
+    ctx.session.completeTurn()
+    await tick()
+    try {
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [{ id: 'm-B', text: 'B' }])
+      options.onDispatchWritten?.()
+      options.onDispatchWritten?.()
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [], 'writing dispatch retires restart recovery')
+      assert.deepEqual(settled, [[]], 'retirement is persisted once')
+      assert.deepEqual(admissions, [], 'retirement is not admission')
+      reportInputAdmission(options, { status: 'accepted', delivery: 'dispatch_started' })
+      assert.equal(admissions.length, 1)
+      assert.equal(settled.length, 1)
+    } finally {
+      end.resolve()
+      await tick()
+    }
+  })
+
+  it('dispatch-written retirement cannot remove a requeued follow-up (#10160)', async () => {
+    const ctx = busyWithB()
+    const end = Promise.withResolvers()
+    let options
+    ctx.session.sendMessage = (_prompt, _attachments, sendOptions) => {
+      options = sendOptions
+      return end.promise
+    }
+    ctx.session.completeTurn()
+    await tick()
+    ctx.session._requeueDequeuedFirst({ prompt: 'B', sendOptions: options })
+    options.onDispatchWritten?.()
+    end.resolve()
+    await tick()
+    assert.deepEqual(ctx.session.getQueuedFollowUps(), [{ id: 'm-B', text: 'B' }], 'the next flush owns recovery')
+    const settled = []
+    ctx.session.on('follow_up_settled', () => settled.push(true))
+    ctx.session.sendMessage = (_prompt, _attachments, sendOptions) => { options = sendOptions }
+    ctx.session.dequeueNextOutgoing()
+    await tick()
+    options.onDispatchWritten?.()
+    options.onDispatchWritten?.()
+    assert.deepEqual(ctx.session.getQueuedFollowUps(), [], 'the next dispatch retires its own recovery')
+    assert.equal(settled.length, 1)
+  })
+
   it('lists recovery in queue order after a front requeue, with in-flight sends first (#10160)', async () => {
     const ctx = busyWithB()
     const end = Promise.withResolvers()

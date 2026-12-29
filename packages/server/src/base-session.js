@@ -858,8 +858,8 @@ export class BaseSession extends EventEmitter {
     // `_emitMessageDequeued`, emptied with the queue) so the snapshot never has
     // to read the queue itself: the queue is only touched by its checked drains.
     this._queuedClientMessageIds = []
-    // #9802 / #10160: recovery text by id, retained through a flush until the provider's
-    // admission callback settles dispatch. The live queue index can drop an item sooner.
+    // #9802 / #10160: recovery text by id, retained through a flush until the
+    // provider reports dispatch or admission. The live queue index can drop it sooner.
     this._queuedFollowUpText = new Map()
     // #8281: prompts `dequeueNextOutgoing()` has shifted off the queue whose
     // deferred send (process.nextTick) has not begun yet. A counter, not a
@@ -1657,7 +1657,7 @@ export class BaseSession extends EventEmitter {
       const at = this._queuedClientMessageIds.indexOf(clientMessageId)
       if (at !== -1) this._queuedClientMessageIds.splice(at, 1)
       // A flush can still be awaiting provider preflight. Only a cancellation or
-      // the provider's admission below may retire its restart-recovery text.
+      // the provider's dispatch/admission below may retire its restart-recovery text.
       if (reason !== 'flush' && !this._queuedClientMessageIds.includes(clientMessageId)) this._queuedFollowUpText.delete(clientMessageId)
       this._recentDequeues.push({ clientMessageId, reason, origin, ...(payload.attempt ? { attempt: payload.attempt } : {}) })
       if (this._recentDequeues.length > RECENT_DEQUEUES_MAX) {
@@ -1704,9 +1704,9 @@ export class BaseSession extends EventEmitter {
    * when the session is being destroyed (`_destroying`), so a close, a destroy or a crash in
    * that tick means the prompt never reaches the provider, and listing it keeps it reported as
    * not sent. #10160: the flush is only a live queue transition: an async provider may
-   * still be verifying its folder. Retain the recovery text until its admission reports
-   * dispatch_started (or uncertainty, which must not invite a resend). That callback
-   * triggers a persist without the entry. A crash before that write lands can still
+   * still be verifying its folder. Retain the recovery text until the provider reports
+   * dispatch written, dispatch_started or uncertainty (unsafe to invite a resend).
+   * That callback triggers a persist without the entry. A crash before that write lands can still
    * report a prompt that ran (the known stale-write window).
    *
    * @returns {Array<{ id: string, text: string }>}
@@ -1857,9 +1857,17 @@ export class BaseSession extends EventEmitter {
         // A re-queue transfers responsibility to its next flush; accepted/uncertain
         // outcomes settle this attempt, so a stray later rejection cannot undo them.
         let outcomeReported = false
+        const retireRecovery = () => {
+          if (!this._queuedClientMessageIds.includes(clientMessageId) && this._queuedFollowUpText.delete(clientMessageId)) {
+            this.emit('follow_up_settled')
+          }
+        }
         const dispatchOptions = {
           ...item.sendOptions,
           [DEQUEUED_SEND_OPTIONS]: item.sendOptions,
+          // Providers whose RPC acknowledgement can lag behind a completed turn
+          // retire restart recovery at the transport boundary, without admission.
+          onDispatchWritten: retireRecovery,
           onInputAdmission: (admission) => {
             if (!outcomeReported) {
               const rejected = admission?.status === 'rejected' && admission.delivery === 'not_dispatched'
@@ -1868,13 +1876,10 @@ export class BaseSession extends EventEmitter {
                 (admission?.status === 'queued' && admission.delivery === 'queued')
               const uncertain = admission?.status === 'uncertain' && admission.delivery === 'unknown'
               if (rejected || admitted || uncertain) outcomeReported = true
-              // #10160: the provider's existing admission boundary, rather than the
-              // flush, ends recovery. A re-queue keeps its text for the next attempt;
-              // an uncertain dispatch is also unsafe to offer for resend on restore.
-              if ((started || uncertain) && !this._queuedClientMessageIds.includes(clientMessageId) &&
-                  this._queuedFollowUpText.delete(clientMessageId)) {
-                this.emit('follow_up_settled')
-              }
+              // #10160: dispatch/admission, rather than the flush, ends recovery.
+              // A re-queue keeps its text for the next attempt; an uncertain
+              // dispatch is also unsafe to offer for resend on restore.
+              if (started || uncertain) retireRecovery()
               // The queue identity survives dispatch, so this second frame marks the same
               // item not sent without removing any other held follow-up.
               if (rejected && clientMessageId) this._emitMessageDequeued({
