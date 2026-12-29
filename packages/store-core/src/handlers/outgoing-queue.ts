@@ -26,7 +26,7 @@
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 import { resolveSessionId } from './_shared'
 import { getReplayWindowDepth } from '../replay-reconcile'
-import { isRefusedNotSent, type InputDeliveryMap } from '../input-delivery'
+import { isRefusedNotSent, type InputDeliveryMap, type InputDeliveryStatus } from '../input-delivery'
 
 /**
  * Subset of session-state the queue handlers read to reconcile a faked-fresh
@@ -690,8 +690,9 @@ export function holdsUnackedFakedTurn(ss: PendingTurnState): boolean {
 }
 
 /**
- * #10113 — a turn ended (`result`, `agent_idle`) or its process went away (`session_stopped`)
- * with no `stream_start`: drop the empty placeholder the pending send left, clear its owner and
+ * #10113 — a turn ended (`result`, `agent_idle`) or a Stop was acknowledged (`session_stopped`;
+ * on claude-sdk, claude-tui, Codex and ACP it is only an acknowledgement and the process stays
+ * alive) with no `stream_start`: drop the empty placeholder the pending send left, clear its owner and
  * a leftover `'pending'` stream id, so no animated dots outlive the turn. A thinking bubble with
  * content is never touched. Returns null when there is nothing to clear, and always for a turn
  * {@link holdsUnackedFakedTurn} says is not yet over.
@@ -725,6 +726,21 @@ export function markAwaitingTurnStart(current: QueuedSessionMessage[], id: strin
 }
 
 /**
+ * Whether a delivery record in this status makes its held follow-up this client's own. A `Record`
+ * over every {@link InputDeliveryStatus}, so a status added later fails to compile until it is
+ * classified here (a bare exclusion list would silently count it as own).
+ */
+const OWN_DELIVERY_STATUS: Record<InputDeliveryStatus, boolean> = {
+  uncertain: true,
+  accepted: true,
+  queued: true,
+  duplicate: true,
+  rejected: false,
+  expired: false,
+  cancelled: false,
+}
+
+/**
  * #10121 — a stop is settling: every follow-up of this client's own that is still held waits for
  * the next turn to start, so mark it `awaitingTurnStart` as the queue echo does for a send that
  * revived a stopped session. This is how a send made while Stop was still settling (queued as an
@@ -749,7 +765,7 @@ export function markOwnQueuedAwaitingTurnStart(
     const id = entry.clientMessageId
     if (id === undefined || entry.awaitingTurnStart === true) continue
     const status = deliveries[id]?.status
-    if (status === undefined || status === 'rejected' || status === 'expired' || status === 'cancelled') continue
+    if (status === undefined || !OWN_DELIVERY_STATUS[status]) continue
     next = markAwaitingTurnStart(next, id)
   }
   return next
@@ -761,8 +777,11 @@ export function markOwnQueuedAwaitingTurnStart(
  * `agent_idle`; the abandoned child's close is ignored, so no `session_stopped` follows, yet the
  * held follow-up is still flushed into a restarted CLI. The wire flags that result `interrupted`
  * (without `endedByStop`, which the timer path deliberately does not claim), so a live result
- * carrying either flag marks the client's own held follow-ups. A normal result, or a replayed one
- * (history), never marks. Returns `current` when nothing changes.
+ * carrying either flag marks the client's own held follow-ups. The same marking also happens on
+ * a stall or watchdog result, a crash, and an agent's own cancel: each ends the turn the same way
+ * and the held follow-up is flushed into a restarted CLI, so the mark is intended and harmless.
+ * A normal result, or a replayed one (history), never marks. Returns `current` when nothing
+ * changes.
  */
 export function markOwnQueuedOnInterruptedResult(
   msg: Record<string, unknown>,
