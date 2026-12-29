@@ -13,9 +13,9 @@ import { addLogListener, removeLogListener } from '../src/logger.js'
 import { runCli } from './cli/__helpers/spawn-cli.js'
 
 const GIT = getGitBinary()
-const quote = value => process.platform === 'win32'
-  ? `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, ch => ch + ch)}'`
-  : `'${value.replaceAll("'", "'\\''")}'`
+const quote = isolation.shellQuote
+// Quotes for scripts run by a POSIX shell.
+const posixQuote = value => `'${value.replaceAll("'", "'\\''")}'`
 // Echo a quoted argument back through the shell its quoting targets.
 const shellEcho = (argument, env) => process.platform === 'win32'
   ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write(${argument})`], { env, encoding: 'utf8' })
@@ -43,7 +43,7 @@ const r = cp.spawnSync(${JSON.stringify(GIT)}, ['upload-pack', ${JSON.stringify(
 process.exit(r.status ?? 1)
 `)
     const path = join(root, name)
-    writeFileSync(path, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(bridge)} "$@"\n`, { mode: 0o700 })
+    writeFileSync(path, `#!/bin/sh\nexec ${posixQuote(process.execPath)} ${posixQuote(bridge)} "$@"\n`, { mode: 0o700 })
     return { path, marker }
   }
   beforeEach(() => {

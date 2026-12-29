@@ -19,7 +19,9 @@ import { runCli } from './cli/__helpers/spawn-cli.js'
 
 const GIT = getGitBinary()
 const execAsync = promisify(execFile)
-const quote = value => `'${value.replaceAll("'", "'\\''")}'`
+const quote = isolation.shellQuote
+// Quotes for scripts run by the POSIX shell git uses.
+const posixQuote = value => `'${value.replaceAll("'", "'\\''")}'`
 
 describe('git transport and persistent boundary behavior', () => {
   let root, repo, env, saved
@@ -70,12 +72,12 @@ describe('git transport and persistent boundary behavior', () => {
     const blob = git('rev-parse', 'HEAD:file.txt').trim()
     assert.ok(gitAt(clone, 'rev-list', '--objects', '--all', '--missing=print').includes(`?${blob}`))
     const marker = join(root, 'local-proxy-ran')
-    const local = script('local-proxy', `echo ran > ${quote(marker)}\nexit 1`)
+    const local = script('local-proxy', `echo ran > ${posixQuote(marker)}\nexit 1`)
     // Consume the git protocol's initial request, then serve upload-pack over
     // the existing pipes. This exercises git:// without opening a socket.
     const bridge = join(root, 'proxy.cjs')
     writeFileSync(bridge, `const fs = require('node:fs')\nconst cp = require('node:child_process')\nfunction read(n) { const b = Buffer.alloc(n); let p = 0; while (p < n) { const k = fs.readSync(0, b, p, n - p, null); if (!k) throw Error('short request'); p += k } return b }\nconst size = parseInt(read(4).toString(), 16)\nread(size - 4)\nconst r = cp.spawnSync(${JSON.stringify(GIT)}, ['upload-pack', ${JSON.stringify(repo)}], { stdio: 'inherit' })\nprocess.exit(r.status ?? 1)\n`)
-    const trusted = script('trusted-proxy', `exec ${quote(process.execPath)} ${quote(bridge)}`)
+    const trusted = script('trusted-proxy', `exec ${posixQuote(process.execPath)} ${posixQuote(bridge)}`)
     git('config', '--global', 'core.gitProxy', trusted)
     gitAt(clone, 'config', 'remote.origin.url', 'git://fixture/repository')
     gitAt(clone, 'config', 'core.gitProxy', local)
@@ -91,7 +93,7 @@ describe('git transport and persistent boundary behavior', () => {
 
   it('refuses a git-protocol promisor with a local proxy before lazy fetch invokes it', async () => {
     const marker = join(root, 'proxy-ran')
-    const proxy = script('local-proxy', `echo ran > ${quote(marker)}\nexit 1`)
+    const proxy = script('local-proxy', `echo ran > ${posixQuote(marker)}\nexit 1`)
     git('config', 'extensions.partialClone', 'origin')
     git('config', 'remote.origin.promisor', 'true')
     git('config', 'remote.origin.url', 'git://fixture/repository')
@@ -151,8 +153,8 @@ describe('git transport and persistent boundary behavior', () => {
       const clone = join(root, 'partial')
       gitAt(root, '-c', 'protocol.file.allow=always', 'clone', '--filter=blob:none', '--no-checkout', `file://${repo}`, clone)
       const marker = join(root, 'local-ssh-ran')
-      const local = script('local-ssh', `echo ran > ${quote(marker)}\nexit 1`)
-      const ssh = script('ssh', `case "$*" in *git-receive-pack*) exec ${quote(GIT)} receive-pack ${quote(remote)};; *) exec ${quote(GIT)} upload-pack ${quote(repo)};; esac`)
+      const local = script('local-ssh', `echo ran > ${posixQuote(marker)}\nexit 1`)
+      const ssh = script('ssh', `case "$*" in *git-receive-pack*) exec ${posixQuote(GIT)} receive-pack ${posixQuote(remote)};; *) exec ${posixQuote(GIT)} upload-pack ${posixQuote(repo)};; esac`)
       const unused = script('unused', 'exit 1')
       const sshEnv = { ...env, GIT_SSH_VARIANT: 'ssh' }
       if (source === 'default') sshEnv.PATH = `${root}:${env.PATH}`
@@ -165,7 +167,7 @@ describe('git transport and persistent boundary behavior', () => {
         git('config', '--global', 'core.sshCommand', source === 'global' ? ssh : unused)
         sshEnv.GIT_SSH = unused
       }
-      if (source === 'inherited') sshEnv.GIT_SSH_COMMAND = quote(ssh)
+      if (source === 'inherited') sshEnv.GIT_SSH_COMMAND = posixQuote(ssh)
       git('config', 'core.sshCommand', local)
       gitAt(clone, 'config', 'core.sshCommand', local)
       gitAt(clone, 'config', 'remote.origin.url', 'ssh://fixture/repository')

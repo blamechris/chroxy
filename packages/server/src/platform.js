@@ -50,12 +50,12 @@ function lookupUserSid(exec) {
 /** Shared core (#8983): strip inheritance and grant Full control to ONLY `sid` + SYSTEM. THROWS on failure. */
 function applyOwnerOnlyAcl(exec, filePath, sid, { inherit = false } = {}) {
   // A directory's grant carries to files created inside it only with (OI)(CI).
-  const full = inherit ? ':(OI)(CI)F' : ':F'
+  const access = inherit ? '(OI)(CI)F' : 'F'
   exec(`${WIN_SYSTEM32}\\icacls.exe`, [
     filePath,
     '/inheritance:r',
-    '/grant:r', `*${sid}${full}`,
-    '/grant:r', `*${SID_SYSTEM}${full}`,
+    '/grant:r', `*${sid}:${access}`,
+    '/grant:r', `*${SID_SYSTEM}:${access}`,
   ], { stdio: 'ignore', windowsHide: true, timeout: 5000 })
 }
 

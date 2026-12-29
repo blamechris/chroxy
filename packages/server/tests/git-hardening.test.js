@@ -21,7 +21,8 @@ import { createGitOps as createOrchestrationGitOps } from '../src/orchestration/
 import { GIT, disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
 
 const execAsync = promisify(execFile)
-const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`
+// Quotes for the POSIX shell git runs scripts and hooks with.
+const quote = value => `'${value.replaceAll("'", "'\\''")}'`
 
 describe('session git config', () => {
   let root, repo, marker, ops, replies, resolveCwd, validate

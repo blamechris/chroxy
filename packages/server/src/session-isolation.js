@@ -12,12 +12,15 @@ export const ISOLATED_GIT_ERROR = 'Git actions from the dashboard are unavailabl
 
 // POSIX shells close and reopen the quote around a single quote; PowerShell doubles
 // it, and also treats the typographic single quotes as quote characters.
-const shellQuote = value => process.platform === 'win32'
+export const shellQuote = value => process.platform === 'win32'
   ? `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, ch => ch + ch)}'`
   : `'${value.replaceAll("'", "'\\''")}'`
 
+// The quoting above targets PowerShell on Windows, so the hint names the shell.
+const runHint = () => process.platform === 'win32' ? 'in PowerShell run' : 'run'
+
 export function isolatedGitError(cwd) {
-  return `${ISOLATED_GIT_ERROR}. To release registrations, run: chroxy isolation release ${typeof cwd === 'string' && cwd ? shellQuote(cwd) : '<path>'}`
+  return `${ISOLATED_GIT_ERROR}. To release registrations, ${runHint()}: chroxy isolation release ${typeof cwd === 'string' && cwd ? shellQuote(cwd) : '<path>'}`
 }
 
 /** Worktree placement does not change the provider's execution boundary. */
@@ -270,7 +273,7 @@ function refuseRegisteredRoot(root) {
   const notice = `${configPath('isolated-git-roots.json')}:${root.path}`
   if (!refusalNotices.has(notice)) {
     refusalNotices.add(notice)
-    log.warn(`Daemon git refused for registered root ${JSON.stringify(root.path)}. To trust it again, run: chroxy isolation release ${shellQuote(root.path)}`)
+    log.warn(`Daemon git refused for registered root ${JSON.stringify(root.path)}. To trust it again, ${runHint()}: chroxy isolation release ${shellQuote(root.path)}`)
   }
   throw new Error(isolatedGitError(root.path))
 }
