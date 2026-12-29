@@ -51,7 +51,8 @@ import { writeFile, unlink } from 'fs/promises'
 import { tmpdir } from 'os'
 import { randomBytes } from 'crypto'
 import { GIT } from '../git.js'
-import { validateGitPath, unresolvablePathError, fileOpErrorMessage } from './common.js'
+import { clientSafeError, validateGitPath, unresolvablePathError, fileOpErrorMessage } from './common.js'
+import { validateCwdAllowed } from '../handler-utils.js'
 import { truncateForLog } from './reader.js'
 import { redactAbsolutePaths } from '../session-pr-status.js'
 import { isPathWithin } from '../utils/path-containment.js'
@@ -369,12 +370,36 @@ function isDegenerateUntrackedPath(untrackedPath) {
  * @param {Function} sendFn - (ws, message) => void
  * @param {Function} resolveSessionCwd - shared CWD resolver
  * @param {Function} validatePathWithinCwd - shared path validator
- * @param {string} workspaceRoot - workspace root directory; git ops are restricted to paths within it
+ * @param {object|Function|string} [config] - Cwd policy, getter, or { getConfig, defaultRoot };
+ *   a legacy root string keeps root-only authorization
  * @param {Function} [execImpl] - injectable promisified execFile seam (defaults to the real one; the
  *   git_create_pr tests inject a mock so no real branch is pushed or PR opened)
  * @returns {Object} git operation methods
  */
-export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, workspaceRoot, execImpl = execFileAsync) {
+export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, config, execImpl = execFileAsync) {
+  const legacyRoot = typeof config === 'string'
+  const defaultRoot = legacyRoot ? config : config?.defaultRoot
+  const getConfig = typeof config === 'function'
+    ? config
+    : config?.getConfig || (() => config)
+
+  async function authorizeGitCwd(cwd, policy) {
+    if (!legacyRoot && validateCwdAllowed(cwd, policy) === null) return
+    // Blank-cwd sessions inherit the daemon's default even when creation policy
+    // excludes it. Preserve that existing root check without adding a deny-list.
+    if (defaultRoot) return validateGitPath(cwd, defaultRoot)
+    throw clientSafeError('Access denied: session directory is not allowed by workspace policy', { code: 'EACCES' })
+  }
+
+  async function resolveGitCwd(sessionCwd) {
+    const policy = getConfig()
+    await authorizeGitCwd(sessionCwd, policy)
+    const cwdReal = await resolveSessionCwd(sessionCwd)
+    // The shared resolver caches realpaths. Authorize the actual execution cwd
+    // too, in case a symlink or the workspace settings changed since caching.
+    if (cwdReal !== sessionCwd) await authorizeGitCwd(cwdReal, policy)
+    return cwdReal
+  }
 
   /**
    * The ONE stage/unstage containment check (#7281, #8016, #9156): resolve `file`
@@ -449,8 +474,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
     }
 
     try {
-      await validateGitPath(sessionCwd, workspaceRoot)
-      const cwdReal = await resolveSessionCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd)
 
       // Get current branch
       let branch = null
@@ -653,8 +677,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
     }
 
     try {
-      await validateGitPath(sessionCwd, workspaceRoot)
-      const cwdReal = await resolveSessionCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd)
 
       // Get all branches
       const { stdout } = await execFileAsync(GIT, ['branch', '-a', '--no-color'], {
@@ -718,8 +741,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
     }
 
     try {
-      await validateGitPath(sessionCwd, workspaceRoot)
-      const cwdReal = await resolveSessionCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd)
       // Validate each file path is within session CWD (prevents path traversal)
       const validatedFiles = []
       for (const file of files) {
@@ -775,8 +797,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
     }
 
     try {
-      await validateGitPath(sessionCwd, workspaceRoot)
-      const cwdReal = await resolveSessionCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd)
       // Validate each file path is within session CWD (prevents path traversal)
       const validatedFiles = []
       for (const file of files) {
@@ -832,8 +853,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
     }
 
     try {
-      await validateGitPath(sessionCwd, workspaceRoot)
-      const cwdReal = await resolveSessionCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd)
       if (!stillAuthorized(isAuthorized)) return
       const { stdout } = await execFileAsync(GIT, ['commit', '-m', message.trim()], {
         cwd: cwdReal,
@@ -889,8 +909,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
     }
 
     try {
-      await validateGitPath(sessionCwd, workspaceRoot)
-      const cwdReal = await resolveSessionCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd)
 
       // 1. Current branch (reject detached HEAD / not-a-repo).
       let branch = null

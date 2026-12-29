@@ -11,10 +11,11 @@ import { createMemoryOps } from './memory.js'
  * and slash command / agent listing.
  *
  * @param {Function} sendFn - (ws, message) => void — sends a message to a single client
- * @param {string} [workspaceRoot] - Optional workspace root to restrict git operations (defaults to home directory)
+ * @param {object|Function|string} [config] - Cwd policy, getter, or { getConfig, defaultRoot };
+ *   a legacy root string keeps root-only authorization (defaults to home directory)
  * @returns {Object} File operation methods
  */
-export function createFileOps(sendFn, workspaceRoot) {
+export function createFileOps(sendFn, config = homedir()) {
   // Cache resolved CWD real paths with TTL to avoid repeated syscalls
   // while allowing stale entries to be refreshed if symlinks change.
   const _cwdRealCache = new Map()
@@ -24,12 +25,9 @@ export function createFileOps(sendFn, workspaceRoot) {
   const boundResolve = (sessionCwd) => resolveSessionCwd(sessionCwd, _cwdRealCache, CWD_CACHE_TTL)
   const boundValidate = (absPath, sessionCwd) => validatePathWithinCwd(absPath, sessionCwd, _cwdRealCache, CWD_CACHE_TTL)
 
-  // Git operations are restricted to the workspace root (defaults to home directory)
-  const gitWorkspaceRoot = workspaceRoot || homedir()
-
   const browser = createBrowserOps(sendFn, boundResolve, boundValidate)
   const reader = createReaderOps(sendFn, boundResolve, boundValidate)
-  const git = createGitOps(sendFn, boundResolve, boundValidate, gitWorkspaceRoot)
+  const git = createGitOps(sendFn, boundResolve, boundValidate, config)
   const memory = createMemoryOps(sendFn, boundResolve)
 
   return {
