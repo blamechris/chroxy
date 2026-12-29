@@ -37,7 +37,7 @@ import { stderrIndicatesUnknownResume, stderrIndicatesUnknownResumeCompacted } f
 import { discoverConfiguredMcpServers } from './byok-mcp-config.js'
 import { CLAUDE_TUI_CUSTOMIZATION } from './provider-customization.js'
 import { ALLOWED_MODEL_IDS } from './models.js'
-import { buildModelEvidence, MODEL_MISMATCH_CODE } from './claude-model-request.js'
+import { buildModelEvidence, claudeModelMatchesRequest, MODEL_MISMATCH_CODE } from './claude-model-request.js'
 import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata, resolveClaudeCliModelId } from './claude-model-catalog.js'
 import { RespawnRateLimiter } from './utils/respawn-rate-limiter.js'
 import { classifyUsageLimit } from './claude-tui/usage-limit.js'
@@ -55,7 +55,7 @@ import { formatIdleDuration, formatWatchdogDuration } from './session-timeout-ma
 import { isOperatorTimeoutInRange } from './duration.js'
 import { buildClaudeNativeRouteEnv } from './utils/claude-native-route.js'
 import { materializeAttachments, buildAttachmentsPromptSuffix } from './claude-tui-attachments.js'
-import { TranscriptTaskScanner, transcriptPathForSessionFile } from './transcript-tasks.js'
+import { TranscriptTaskScanner, transcriptPathForSessionData } from './transcript-tasks.js'
 import { ThinkingStreams } from './thinking-stream.js'
 import { extractToolInputSemantics } from './claude-stream-parser.js'
 import { hasPersistedTranscript } from './jsonl-reader.js'
@@ -452,6 +452,13 @@ export class ClaudeTuiSession extends BaseSession {
 
   constructor(opts = {}) {
     super(buildBaseSessionOpts(opts, { provider: opts.provider || 'claude-tui' }))
+    // Keep the create request as evidence even as the active model follows the
+    // native journal. A boot on a different model must still be reported (#7855).
+    this._requestedModel = this.model
+    this._followedModel = null
+    this._modelFollowBaseline = null
+    this._observedModelPollTimer = null
+    this.on('ready', () => this._startObservedModelPoll())
     // ClaudeTuiSession-local opts (not BaseSession opts — see buildBaseSessionOpts).
     const { port, firstOutputTimeoutMs, skipPermissions, resumeSessionId, conversationPersisted, monotonicNow } = opts
     this._connectionChildEnv = opts.connectionChildEnv && typeof opts.connectionChildEnv === 'object'
@@ -826,6 +833,8 @@ export class ClaudeTuiSession extends BaseSession {
     // latch) because a respawn under a wrapper shim can land on a new pid, and a
     // retry-FRESH fallback mints a new sessionId → the old path no longer maps.
     this._resolvedSessionFile = null
+    this._resolvedClaudePid = null
+    this._ptySpawnStartedAt = null
     // #6578: last time the readiness probe ran the (readdir-heavy) session-file
     // dir-scan, so it can be throttled to ~2/sec during warmup. -Infinity so the
     // first cold-resolve scans immediately; reset on each (re)spawn.
@@ -1717,7 +1726,41 @@ export class ClaudeTuiSession extends BaseSession {
    * @param {number} ptyPid          the pty child pid (fast-path filename)
    * @returns {string|null}
    */
-  static resolveSessionFile(sessionId, ptyPid, { allowDirScan = true, env = process.env } = {}) {
+  static resolveSessionFile(sessionId, ptyPid, {
+    allowDirScan = true, env = process.env, withData = false,
+    processPid = null, startedAfter = null, cachedPath = null,
+  } = {}) {
+    const readCandidate = (path, expectedPid) => {
+      let fd
+      try {
+        fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0))
+        const data = JSON.parse(readFileSync(fd, 'utf8'))
+        if (!data || typeof data !== 'object') return null
+        if (withData) {
+          if (expectedPid ? data.pid !== expectedPid : !sessionId || data.sessionId !== sessionId) return null
+          if (startedAfter != null) {
+            const hasStartedAt = Number.isFinite(data.startedAt)
+            if (data.startedAt != null && !hasStartedAt) log.debug('Session file startedAt is not a finite number; using file mtime for freshness')
+            // The metadata must belong to the JSON we read, even if the path
+            // was replaced while it was open.
+            const startedAt = hasStartedAt ? data.startedAt : fstatSync(fd).mtimeMs
+            if (!Number.isFinite(startedAt) || startedAt < startedAfter - 2000) return null
+          }
+        } else if (sessionId && data.sessionId !== sessionId) return null
+        return withData ? { path, data } : path
+      } catch { return null } // absent / mid-write / unreadable
+      finally { if (fd !== undefined) { try { closeSync(fd) } catch {} } }
+    }
+    const tried = new Set()
+    const tryPath = (path, expectedPid) => {
+      if (!path || tried.has(path)) return null
+      tried.add(path)
+      return readCandidate(path, expectedPid)
+    }
+    // Once resolved, a wrapper's Claude pid is just as authoritative as the
+    // PTY pid. Conversation ids may change inside that same live process.
+    const cached = tryPath(cachedPath, processPid || (cachedPath === this.sessionFilePath(ptyPid, env) ? ptyPid : null))
+    if (cached) return cached
     // Fast path: the pty-pid-named file. When we have no sessionId to match on
     // (older callers), accept it verbatim if it exists — matches the legacy
     // pid-keyed behaviour. With a sessionId, only accept it on a match. This is a
@@ -1725,10 +1768,8 @@ export class ClaudeTuiSession extends BaseSession {
     // part and the caller throttles it via `allowDirScan`.
     if (Number.isInteger(ptyPid) && ptyPid > 0) {
       const fast = this.sessionFilePath(ptyPid, env)
-      try {
-        const data = JSON.parse(readFileSync(fast, 'utf8'))
-        if (!sessionId || data.sessionId === sessionId) return fast
-      } catch { /* not written yet / mid-write race / wrong pid — fall through */ }
+      const result = tryPath(fast, processPid || ptyPid)
+      if (result) return result
     }
     // Dir-scan fallback keyed on sessionId. Nothing to scan for without an id, and
     // callers can suppress the scan (allowDirScan=false) to throttle its per-poll
@@ -1739,10 +1780,8 @@ export class ClaudeTuiSession extends BaseSession {
       for (const name of readdirSync(dir)) {
         if (!name.endsWith('.json')) continue
         const full = join(dir, name)
-        try {
-          const data = JSON.parse(readFileSync(full, 'utf8'))
-          if (data.sessionId === sessionId) return full
-        } catch { /* skip unreadable/half-written sibling files */ }
+        const result = tryPath(full, processPid)
+        if (result) return result
       }
     } catch { /* sessions dir missing / unreadable — degrade to null */ }
     return null
@@ -1900,7 +1939,17 @@ export class ClaudeTuiSession extends BaseSession {
    * `getBackgroundTaskSnapshot()`.
    */
   _scanTranscript() {
-    return this._resolveTranscriptScanner()?.scan() ?? null
+    const scanner = this._resolveTranscriptScanner()
+    if (!scanner) return null
+    const snapshot = scanner.scan()
+    const position = scanner.modelObservationPosition
+    const baseline = this._modelFollowBaseline
+    if (snapshot.authFailureCount !== null &&
+        (!baseline || baseline.scanner !== scanner || baseline.generation !== position.generation)) {
+      this._modelFollowBaseline = { scanner, ...position }
+      this._followedModel = null
+    }
+    return snapshot
   }
 
   /**
@@ -1931,8 +1980,38 @@ export class ClaudeTuiSession extends BaseSession {
   _resolveTranscriptPath() {
     const pid = this._term && this._term.pid
     if (!Number.isInteger(pid) || pid <= 0) return null
-    const env = this._claudeEnv()
-    return transcriptPathForSessionFile(ClaudeTuiSession.sessionFilePath(pid, env), env)
+    // Unlike readiness's legacy callers, transcript consumers need a known
+    // conversation id before treating any session file as their own.
+    if (!this._sessionId) {
+      ;(this._log || log).debug?.('Transcript unresolved: no known Claude session id')
+      return null
+    }
+    const resolved = this._resolveLiveSessionFile()
+    const transcriptPath = resolved && transcriptPathForSessionData(resolved.data, this._claudeEnv())
+    if (!transcriptPath) {
+      ;(this._log || log).debug?.('Transcript unresolved: no session file owned by the live Claude process')
+      return null
+    }
+    this._sessionId = resolved.data.sessionId
+    return transcriptPath
+  }
+
+  // Every transcript consumer and readiness share this bounded directory scan.
+  // Keep the parsed record so ownership, path and status use one disk read.
+  _resolveLiveSessionFile() {
+    const pid = this._term?.pid
+    if (!Number.isInteger(pid) || pid <= 0) return null
+    const now = this._nowMonotonic()
+    const allowDirScan = now - this._lastSessionDirScanMs >= 500
+    if (allowDirScan) this._lastSessionDirScanMs = now
+    const resolved = ClaudeTuiSession.resolveSessionFile(this._sessionId, pid, {
+      env: this._claudeEnv(), allowDirScan, withData: true,
+      processPid: this._resolvedClaudePid, startedAfter: this._ptySpawnStartedAt,
+      cachedPath: this._resolvedSessionFile,
+    })
+    this._resolvedSessionFile = resolved?.path || null
+    if (Number.isInteger(resolved?.data.pid) && resolved.data.pid > 0) this._resolvedClaudePid = resolved.data.pid
+    return resolved
   }
 
   /**
@@ -1988,7 +2067,7 @@ export class ClaudeTuiSession extends BaseSession {
    */
   get modelEvidence() {
     return buildModelEvidence({
-      requested: this.model,
+      requested: this._requestedModel,
       observed: this._observedModelAt ? this.bootedModel : null,
       observedAt: this._observedModelAt || null,
     })
@@ -2012,48 +2091,84 @@ export class ClaudeTuiSession extends BaseSession {
     this.emit('error', { code: MODEL_MISMATCH_CODE, message })
   }
 
+  // SessionManager attributes priced results through currentModel. Native TUI
+  // results still carry null cost/usage. The switch turn would be priced on
+  // the old model; only later results use the newly followed model.
+  get currentModel() {
+    return this.model || this.bootedModel
+  }
+
+  _onModelChanged(model) {
+    // Consume entries already on disk at an in-app selection, even if another
+    // reader has not scanned them yet. Only a later entry may override it.
+    this._scanTranscript()
+    if (this._modelFollowBaseline) {
+      this._modelFollowBaseline = {
+        scanner: this._transcriptTaskScanner,
+        ...this._transcriptTaskScanner.modelObservationPosition,
+      }
+    }
+    this._followedModel = model
+  }
+
   /**
-   * #7327 — turn-end readiness edge: re-scan the transcript via
-   * `_scanTranscript()` (the SAME incremental TranscriptTaskScanner
-   * `getBackgroundTaskSnapshot()` drives — this is not a second journal
-   * reader, and per review C1 it deliberately bypasses
-   * `getBackgroundTaskSnapshot()`'s poll bookkeeping) and, only when the
-   * observation actually moved `bootedModel`, re-emit `ready`. That is the
-   * exact path CliSession/SdkSession use to report their own booted model
-   * (event-normalizer's `ready` handler computes `model_changed` from
-   * `data.model || entry.session.model || entry.session.bootedModel`), so
-   * clients pick up the change the same way they pick up a CLI/SDK boot.
-   *
-   * Called from `_clearTurnEndState()` — i.e. OUTSIDE the `ready` handler's
-   * own call stack — so the re-emit here cannot recurse into itself the way
-   * emitting from inside `getBackgroundTaskSnapshot()` would.
-   *
-   * Review C2: `bootedModel` is still adopted even when the PTY has died —
-   * the per-PID session file a crash leaves behind is a legitimate late
-   * observation — but the `ready` EMIT is skipped whenever `_ptyExited`,
-   * `!_processReady` or `_destroying`, because `ready` on a dead/tearing-
-   * down PTY is not a live, respondable session (the #5316/#8043
-   * contract). Nothing is lost: the next boot/respawn's own plain
-   * per-session-start `ready` emit (see the class's other two `emit('ready',
-   * ...)` call sites) recomputes `model_changed` from the already-adopted
-   * `bootedModel`.
-   *
-   * A no-op (no emit) when nothing changed — the common case once a model
-   * has been observed, since most turns don't change it — or when the
-   * transcript / PTY pid isn't resolvable yet (degrades silently, matching
-   * `_scanTranscript()`'s own contract). Never throws.
+   * #10007: terminal_input turns never enter sendMessage's turn-end funnel.
+   * Poll the existing incremental transcript scanner while the PTY is live,
+   * also catching journal writes flushed after Stop. Busy managed turns use
+   * _clearTurnEndState instead so BaseSession.setModel's busy guard still holds.
+   */
+  _startObservedModelPoll() {
+    if (this._observedModelPollTimer || !this._processReady || this._ptyExited || this._destroying) return
+    this._observedModelPollTimer = setInterval(() => {
+      if (!this._isBusy && this._processReady && !this._ptyExited && !this._destroying) this._refreshObservedModel()
+    }, 1000)
+    this._observedModelPollTimer.unref?.()
+  }
+
+  _stopObservedModelPoll() {
+    if (this._observedModelPollTimer) clearInterval(this._observedModelPollTimer)
+    this._observedModelPollTimer = null
+  }
+
+  /**
+   * Read message.model through the shared scanner, bypassing background-task
+   * poll bookkeeping. Keep history as evidence; only entries after the scanner
+   * baseline can change the selected model. Other readers may scan them first.
+   * Apply changes through setModel (whose TUI hook never writes to the PTY),
+   * then use the existing ready -> model_changed path. Equivalent aliases,
+   * date pins and context suffixes use the existing Claude comparison.
+   * Dead PTYs can supply evidence but must never be announced ready.
    */
   _refreshObservedModel() {
-    const before = this.bootedModel
+    let observedModel
     try {
       const snapshot = this._scanTranscript()
-      if (snapshot) this._adoptObservedModel(snapshot.observedModel)
+      observedModel = snapshot?.observedModel
+      this._adoptObservedModel(observedModel)
     } catch (err) {
       ;(this._log || log).debug?.(`_refreshObservedModel scan failed: ${err.message}`)
       return
     }
-    this._reportModelMismatch()
-    if (this.bootedModel === before) return
+    if (!observedModel) return
+    const firstObservation = !this._followedModel
+    if (firstObservation) this._reportModelMismatch()
+    const baseline = this._modelFollowBaseline
+    if (!baseline) return
+    const position = baseline.scanner.modelObservationPosition
+    const fresh = position.count > baseline.count
+    const before = this._followedModel || this.model
+    const wildcard = before === 'default' || before === 'best'
+    // A wildcard's first concrete observation establishes what to follow;
+    // persisting it would pin an alias the user has not changed.
+    const changed = fresh && !wildcard && !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
+    if (changed && !this.setModel(observedModel)) return
+    // setModel's hook rescans; entries it consumed must stay behind the baseline.
+    this._modelFollowBaseline = { scanner: this._transcriptTaskScanner, ...this._transcriptTaskScanner.modelObservationPosition }
+    if (fresh) this._followedModel = observedModel
+    else if (firstObservation) this._followedModel = wildcard ? observedModel : this.model || observedModel
+    // Preserve the initial bootedModel announcement for sessions without an
+    // explicit selection, without persisting history as a requested model.
+    if (!changed && !(firstObservation && !this.model)) return
     if (this._ptyExited || !this._processReady || this._destroying) {
       ;(this._log || log).debug?.(
         `Observed model ${this.bootedModel} from transcript, but the PTY is not live — ` +
@@ -2062,7 +2177,7 @@ export class ClaudeTuiSession extends BaseSession {
       return
     }
     ;(this._log || log).info(`Observed model from transcript: ${this.bootedModel}`)
-    this.emit('ready', { sessionId: this._sessionId, model: this.model, tools: [] })
+    this.emit('ready', { sessionId: this._sessionId, model: this.model, tools: [] }, { modelChanged: true })
   }
 
   /**
@@ -2836,6 +2951,8 @@ export class ClaudeTuiSession extends BaseSession {
    * exactly once, after the marker verdict and the wiped-conversation notice.
    */
   async _spawnPtyTracked(permissionsEnabled) {
+    this._modelFollowBaseline = null
+    this._followedModel = null
     this._spawnInFlight = true
     try {
       await this._spawnPty(permissionsEnabled)
@@ -2950,6 +3067,7 @@ export class ClaudeTuiSession extends BaseSession {
     if (this._ptyExited) return
     this._ptyExited = true
     this._processReady = false
+    this._stopObservedModelPoll()
     // #5317 (WP-2.3) — the process is confirmed gone (onExit/close/error fired),
     // so cancel any pending SIGKILL escalation destroy() armed. Doing this here
     // (rather than via a timer-only check) is what closes the pid-reuse window:
@@ -4025,6 +4143,7 @@ export class ClaudeTuiSession extends BaseSession {
     // and every respawn then dies the same way.
     this._applySpawnSizeFloor()
     try {
+      this._ptySpawnStartedAt = Date.now()
       // node-pty spawns CLAUDE directly — no cmd.exe routing needed even when
       // the Windows resolver lands on a `claude.cmd` shim. node-pty routes
       // through conpty/cmd.exe internally and runs a `.cmd` fine (verified),
@@ -4084,6 +4203,7 @@ export class ClaudeTuiSession extends BaseSession {
     // (retry-FRESH fallback), so the cached session-file path is stale — force
     // the next readiness probe to re-resolve (and scan immediately).
     this._resolvedSessionFile = null
+    this._resolvedClaudePid = null
     this._lastSessionDirScanMs = -Infinity
 
     this._term.onData((data) => {
@@ -4273,24 +4393,8 @@ export class ClaudeTuiSession extends BaseSession {
     // matching session file this poll" (not "read a non-null status string").
     let sawStatus = false
     const checkReady = () => {
-      // Reuse the cached path when it still resolves to this session's file;
-      // re-resolve (dir-scan) when the cache is cold or has gone stale (file
-      // deleted / sessionId changed). Caching keeps the per-turn probe from
-      // scanning ~/.claude/sessions every poll.
-      let sessFile = this._resolvedSessionFile
-      if (!sessFile || !ClaudeTuiSession._sessionFileMatches(sessFile, this._sessionId)) {
-        // Throttle the readdir-heavy dir-scan to ~2/sec during the cold-resolve
-        // warmup window. The cheap fast-path (pty-pid file read) still runs every
-        // 100ms poll; only the fallback scan is rate-limited — so a MODE-A file
-        // (real pid != pty pid) is still detected within ~500ms of appearing,
-        // negligible against the multi-second warmup.
-        const now = this._nowMonotonic()
-        const allowDirScan = (now - this._lastSessionDirScanMs) >= 500
-        if (allowDirScan) this._lastSessionDirScanMs = now
-        sessFile = ClaudeTuiSession.resolveSessionFile(this._sessionId, pid, { allowDirScan, env: this._claudeEnv() })
-        this._resolvedSessionFile = sessFile
-      }
-      if (!sessFile) {
+      const resolved = this._resolveLiveSessionFile()
+      if (!resolved) {
         // #6601: no session file resolved. Current claude's INTERACTIVE TUI
         // writes no ~/.claude/sessions/<pid>.json at all, so the file probe
         // never resolves and the caller used to burn the full warmup/turn
@@ -4308,7 +4412,7 @@ export class ClaudeTuiSession extends BaseSession {
       }
       // A matching file was resolved → we have this session's readiness signal.
       sawStatus = true
-      const status = ClaudeTuiSession.readSessionStatus(sessFile)
+      const status = typeof resolved.data.status === 'string' ? resolved.data.status : null
       // Ready = a status is present and it's not 'busy' (versions that still
       // write status keep between-turn gating), OR the file exists with no
       // status field at all (current claude — existence IS the ready signal).
@@ -7322,6 +7426,7 @@ export class ClaudeTuiSession extends BaseSession {
     // #5431: stop the background-task transcript re-scan so a late tick
     // can't emit background_tasks_changed into a torn-down listener set.
     this._stopBackgroundTaskPoll()
+    this._stopObservedModelPoll()
     // #9432 — test-only seam, inert unless a test harness registers a function
     // under this global symbol (tests/_setup.mjs does; production never does).
     // The Symbol.for key is reserved for tests.

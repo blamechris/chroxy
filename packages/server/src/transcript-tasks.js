@@ -159,22 +159,28 @@ export const MAX_THINKING_BLOCK_CHARS = 1024 * 1024
  * callers treat null as "no transcript available, degrade to plain ready".
  * @param {string} sessionFilePath
  * @param {Record<string, string|undefined>} [env] - env claude runs with (picks the projects root)
+ * @param {string|null} [expectedSessionId] - require this conversation on the path-deriving read
  * @returns {string|null}
  */
-export function transcriptPathForSessionFile(sessionFilePath, env = process.env) {
+export function transcriptPathForSessionFile(sessionFilePath, env = process.env, expectedSessionId = null) {
   try {
     const data = JSON.parse(readFileSync(sessionFilePath, 'utf8'))
-    const sessionId = typeof data?.sessionId === 'string' ? data.sessionId : null
-    const cwd = typeof data?.cwd === 'string' ? data.cwd : null
-    if (!sessionId || !cwd) return null
-    // Defence-in-depth: the sessionId becomes a path segment. Real ids are
-    // UUIDs; reject anything that could traverse out of the projects dir.
-    if (!/^[A-Za-z0-9-]+$/.test(sessionId)) return null
-    return join(claudeProjectsDir(env), encodeProjectPath(cwd), `${sessionId}.jsonl`)
+    return transcriptPathForSessionData(data, env, expectedSessionId)
   } catch (err) {
     log.debug?.(`transcriptPathForSessionFile failed for ${sessionFilePath}: ${err.message}`)
     return null
   }
+}
+
+/** Derive the path from the same parsed record used to establish ownership. */
+export function transcriptPathForSessionData(data, env = process.env, expectedSessionId = null) {
+  const sessionId = typeof data?.sessionId === 'string' ? data.sessionId : null
+  const cwd = typeof data?.cwd === 'string' ? data.cwd : null
+  if (!sessionId || !cwd) return null
+  if (expectedSessionId && sessionId !== expectedSessionId) return null
+  // The sessionId becomes a path segment; reject traversal out of projects.
+  if (!/^[A-Za-z0-9-]+$/.test(sessionId)) return null
+  return join(claudeProjectsDir(env), encodeProjectPath(cwd), `${sessionId}.jsonl`)
 }
 
 /** Extract every `<tool-use-id>…</tool-use-id>` from a task-notification blob. */
@@ -231,6 +237,8 @@ export class TranscriptTaskScanner {
   }
 
   _reset() {
+    this._modelObservationGeneration = (this._modelObservationGeneration || 0) + 1
+    this._modelObservationCount = 0
     this._offset = 0
     this._remainder = ''
     // Set when a capped read skipped ahead — the first "line" of the new
@@ -343,6 +351,12 @@ export class TranscriptTaskScanner {
    */
   get discardCount() {
     return this._discardCount
+  }
+
+  // Separate from the wire snapshot: model followers baseline history by entry
+  // count, and must baseline again if rotation makes the scanner reread it.
+  get modelObservationPosition() {
+    return { generation: this._modelObservationGeneration, count: this._modelObservationCount }
   }
 
   /**
@@ -497,6 +511,7 @@ export class TranscriptTaskScanner {
         typeof observedModel === 'string' && observedModel && observedModel !== SYNTHETIC_MODEL
       ) {
         this._observedModel = observedModel
+        this._modelObservationCount++
       }
       const blocks = entry?.message?.content
       if (Array.isArray(blocks)) {
