@@ -292,6 +292,9 @@ export const ServerMessageQueuedSchema = z.object({
   clientMessageId: z.string().optional(),
   text: z.string(),
   queueLength: z.number().int().nonnegative(),
+  // #10105: `'front'` when an already-dequeued item was put back at the FRONT of the queue
+  // (the child was gone at its dispatch tick); absent means it joined the back. Old clients ignore it.
+  position: z.literal('front').optional(),
 }).passthrough()
 
 /**

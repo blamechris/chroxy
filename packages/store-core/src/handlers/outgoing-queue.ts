@@ -840,6 +840,8 @@ export function handleMessageQueued(
   if (typeof text !== 'string') return null
   const clientMessageId = optionalString(msg, 'clientMessageId')
   const queueLength = optionalNumber(msg, 'queueLength')
+  // #10105: an already-dequeued item the server put back at the FRONT of its queue.
+  const atFront = msg.position === 'front'
 
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
@@ -896,11 +898,12 @@ export function handleMessageQueued(
         if (existing) {
           // No-op (referential equality) when already confirmed with identical
           // text — a duplicate message_queued must not churn the array.
-          if (existing.status === 'confirmed' && existing.text === text) {
+          if (existing.status === 'confirmed' && existing.text === text && !(atFront && idx > 0)) {
             return { queuedMessages: reconcileQueueLength(current, queueLength) }
           }
           const next = current.slice()
           next[idx] = { ...existing, text, status: 'confirmed' }
+          if (atFront && idx > 0) next.splice(0, 0, ...next.splice(idx, 1))
           return { queuedMessages: reconcileQueueLength(next, queueLength) }
         }
       }
@@ -910,7 +913,7 @@ export function handleMessageQueued(
         queuedAt: Date.now(),
         status: 'confirmed',
       }
-      return { queuedMessages: reconcileQueueLength([...current, entry], queueLength) }
+      return { queuedMessages: reconcileQueueLength(atFront ? [entry, ...current] : [...current, entry], queueLength) }
     },
   }
 }

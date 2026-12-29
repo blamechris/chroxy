@@ -507,6 +507,8 @@ Object.assign(EVENT_MAP, {
         ...(typeof data?.clientMessageId === 'string' ? { clientMessageId: data.clientMessageId } : {}),
         text: typeof data?.text === 'string' ? data.text : '',
         queueLength: typeof data?.queueLength === 'number' ? data.queueLength : 0,
+        // #10105: an item put back at the FRONT of the queue (`_requeueDequeuedFirst`); absent = back.
+        ...(data?.position === 'front' ? { position: 'front' } : {}),
       },
     }],
   }),
