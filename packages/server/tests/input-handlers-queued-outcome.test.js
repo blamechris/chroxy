@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { handleSessionMessage } from '../src/ws-message-handlers.js'
 import { SessionManager } from '../src/session-manager.js'
-import { NOT_ADMITTED_ADMISSION } from '../src/base-session.js'
+import { BaseSession, NOT_ADMITTED_ADMISSION, reportInputAdmission } from '../src/base-session.js'
+import { EventNormalizer } from '../src/event-normalizer.js'
 import { createMockSession, nsCtx } from './test-helpers.js'
 
 const WS = {}
@@ -55,6 +56,51 @@ describe('queued input final outcome (#10088)', () => {
 
   const send = (data, clientMessageId) => handleSessionMessage(WS, client, { type: 'input', data, clientMessageId }, ctx)
   const acks = (id) => sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === id)
+
+  for (const retrySafe of [true, false]) {
+    it(`broadcasts one session-scoped not-sent verdict before the post-flush rejection (retrySafe=${retrySafe})`, async () => {
+      class QueuingSession extends BaseSession {
+        sendMessage(prompt, attachments, options) {
+          if (!this._takeDequeueDispatch()) {
+            this.enqueueOutgoingMessage({ prompt, attachments, sendOptions: options })
+            reportInputAdmission(options, QUEUED)
+          } else {
+            // Model async provider preparation that refuses AFTER the flush.
+            this.finishAdmission = (admission) => reportInputAdmission(options, admission)
+          }
+        }
+      }
+      session = new QueuingSession({ cwd: '/tmp' })
+      mgr._sessions.set('s1', { session, name: 'S', cwd: '/tmp' })
+      mgr._wireSessionEvents('s1', session)
+      const normalizer = new EventNormalizer()
+      mgr.on('session_event', ({ sessionId, event, data }) => {
+        for (const { msg } of normalizer.normalize(event, data, { sessionId })?.messages ?? []) sent.push(msg)
+      })
+      await send('B text', 'b1')
+      session.dequeueNextOutgoing()
+      await new Promise((resolve) => setImmediate(resolve))
+      const rejection = {
+        status: 'rejected', delivery: 'not_dispatched', retrySafe,
+        reason: retrySafe ? 'not_admitted' : 'connection_not_authorized',
+      }
+      session.finishAdmission(rejection)
+      session.finishAdmission(rejection)
+      const verdicts = sent.filter((m) => m.type === 'message_dequeued' && m.notSentReason)
+      assert.deepEqual(verdicts, [{
+        type: 'message_dequeued', sessionId: 's1', clientMessageId: 'b1',
+        queueLength: 0, reason: 'cancelled', notSentReason: 'refused',
+      }])
+      assert.deepEqual(sent.filter((m) => ['message_queued', 'message_dequeued', 'input_ack'].includes(m.type))
+        .map((m) => `${m.type}:${m.status ?? m.reason}`), [
+        'message_queued:undefined', 'input_ack:queued', 'message_dequeued:flush',
+        'message_dequeued:cancelled', 'input_ack:rejected',
+      ])
+      assert.equal(acks('b1')[1].retrySafe, retrySafe)
+      assert.equal(acks('b1')[1].afterQueued, true)
+      assert.equal(mgr._history.getHistory('s1').find((e) => e.messageId === 'b1').notSentReason, 'refused')
+    })
+  }
 
   it('queued, flushed, then not admitted: one final retry-safe rejection', async () => {
     await send('B', 'b1')

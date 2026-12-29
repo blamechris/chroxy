@@ -1125,7 +1125,11 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
     assert.equal(errs.length, 1)
     assert.ok(/does not support attachments yet/.test(errs[0]))
     assert.equal(ev.filter(([e]) => e === 'result').length, 1, 'the plain send is delivered once')
-    assert.deepEqual(ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => p.clientMessageId), ['att', 'B'])
+    // #10092: the refused send leaves the queue (flush), then every client is told it was not sent.
+    assert.deepEqual(
+      ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.notSentReason]),
+      [['att', 'flush', undefined], ['att', 'cancelled', 'refused'], ['B', 'flush', undefined]],
+    )
   })
 
   it('a refused queued send behind a busy turn does not strand the sends behind it', async () => {
