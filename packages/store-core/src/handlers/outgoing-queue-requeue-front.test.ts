@@ -118,13 +118,13 @@ describe('front re-queue, round 2 (#10105)', () => {
     expect(b.restoreQueued!(b.applyTo(start).queuedMessages, [])).toBe(start)
   })
 
-  it('a snapshot reorder keeps a pending entry and an idless entry in place', () => {
+  it('a snapshot reorder anchors an idless entry to C and keeps a pending entry last', () => {
     const pending = entry('p', { status: 'pending' })
     const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
     const start = [entry('b'), idless, entry('c'), pending]
     const b = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['c', 'b'], queueLength: 2 }, 's1')!
     const out = b.restoreQueued!(b.applyTo(start).queuedMessages, [])
-    expect(out.map((m) => m.clientMessageId ?? 'X')).toEqual(['c', 'X', 'b', 'p'])
+    expect(out.map((m) => m.clientMessageId ?? 'X')).toEqual(['X', 'c', 'b', 'p'])
   })
 
   it('a snapshot keeps an idless confirmed head in FIFO order without replacing the array', () => {
@@ -141,7 +141,7 @@ describe('front re-queue, round 2 (#10105)', () => {
     const start = [idless, entry('c'), entry('b')]
     const snapshot = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 3 }, 's1')!
     const queue = snapshot.restoreQueued!(snapshot.applyTo(start).queuedMessages, [])
-    expect(queue).toEqual([idless, start[2], start[1]])
+    expect(queue).toEqual([start[2], idless, start[1]])
     expect(snapshot.restoreQueued!(snapshot.applyTo(queue).queuedMessages, [])).toBe(queue)
   })
 
@@ -160,14 +160,14 @@ describe('front re-queue, round 2 (#10105)', () => {
     expect(queue.every((m) => m.status === 'confirmed')).toBe(true)
   })
 
-  it('a snapshot keeps idless slots within the confirmed block and pending sends in relative order', () => {
+  it('a snapshot anchors an idless entry to B and keeps pending sends in relative order', () => {
     const p = entry('p', { status: 'pending' })
     const q = entry('q', { status: 'pending' })
     const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
     const start = [p, entry('c'), q, idless, entry('b')]
     const snapshot = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 3 }, 's1')!
     const queue = snapshot.restoreQueued!(snapshot.applyTo(start).queuedMessages, [])
-    expect(queue).toEqual([start[4], idless, start[1], p, q])
+    expect(queue).toEqual([idless, start[4], start[1], p, q])
     expect(snapshot.restoreQueued!(snapshot.applyTo(queue).queuedMessages, [])).toBe(queue)
   })
 
