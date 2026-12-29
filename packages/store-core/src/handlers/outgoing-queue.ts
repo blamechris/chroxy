@@ -849,8 +849,12 @@ export function handleMessageQueued(
   if (typeof text !== 'string') return null
   const clientMessageId = optionalString(msg, 'clientMessageId')
   const queueLength = optionalNumber(msg, 'queueLength')
-  // #10105: an already-dequeued item the server put back at the FRONT of its queue.
-  const atFront = msg.position === 'front'
+  // #10105: an already-dequeued item the server put back at the FRONT of its queue. Honoured only
+  // for an item WITH an id: idless entries cannot be told apart, so an idless front frame keeps
+  // the old behaviour and appends at the back. That keeps identity right (an idless dequeue
+  // removes the first idless entry; none is lost or duplicated). The cost is display order only:
+  // an idless re-queued item still shows at the back, as it did before this change.
+  const atFront = msg.position === 'front' && clientMessageId !== undefined
 
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
@@ -908,7 +912,7 @@ export function handleMessageQueued(
           // No-op (referential equality) when already confirmed with identical
           // text — a duplicate message_queued must not churn the array.
           if (existing.status === 'confirmed' && existing.text === text && !(atFront && idx > 0)) {
-            return { queuedMessages: reconcileQueueLength(current, queueLength) }
+            return { queuedMessages: reconcileQueueLength(current, queueLength, atFront ? existing : undefined) }
           }
           const next = current.slice()
           next[idx] = { ...existing, text, status: 'confirmed' }

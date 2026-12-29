@@ -50,9 +50,9 @@ describe('re-queue at the front (#10105)', () => {
     expect(b?.applyTo(start).queuedMessages).toBe(start)
   })
 
-  it('a re-queued item with no id is placed at the front', () => {
+  it('a re-queued item with no id keeps the old behaviour: appended at the back', () => {
     const queue = replay([{ type: 'message_queued', text: 'X', queueLength: 2, position: 'front' }], [entry('c')])
-    expect(queue.map((m) => m.text)).toEqual(['X', 'C'])
+    expect(queue.map((m) => m.text)).toEqual(['C', 'X'])
   })
 
   it('indicator behaviour is unchanged: the requeue echo does not drop awaitingTurnStart, and a flush still re-arms', () => {
@@ -71,14 +71,34 @@ describe('re-queue at the front (#10105)', () => {
 })
 
 describe('front re-queue, round 2 (#10105)', () => {
-  it('idless C between id-bearing B and D: B dequeue + front, C dequeue + front gives [C, B, D]', () => {
+  // Idless front frames append (identity over order), so with C idless the display order is
+  // [B, D, C]: B moved to the front, C was removed by its idless dequeue and re-appended. The
+  // server holds [C, B, D]; every item appears exactly once, which is what Edit/Cancel need.
+  it('idless C between id-bearing B and D: B at the front, C appended, nothing lost or duplicated', () => {
     const queue = replay([
       { type: 'message_dequeued', clientMessageId: 'b', queueLength: 2, reason: 'flush' },
       { type: 'message_queued', clientMessageId: 'b', text: 'B', queueLength: 3, position: 'front' },
       { type: 'message_dequeued', queueLength: 2, reason: 'flush' },
       { type: 'message_queued', text: 'C', queueLength: 3, position: 'front' },
     ], [entry('b'), { text: 'C', queuedAt: 0, status: 'confirmed' }, entry('d')])
-    expect(queue.map((m) => m.clientMessageId ?? 'C')).toEqual(['C', 'b', 'd'])
+    expect(queue.map((m) => m.clientMessageId ?? 'C')).toEqual(['b', 'd', 'C'])
+  })
+
+  it('both B and C idless: each of B, C, D appears exactly once (appended order)', () => {
+    const idless = (t: string): QueuedSessionMessage => ({ text: t, queuedAt: 0, status: 'confirmed' })
+    const queue = replay([
+      { type: 'message_dequeued', queueLength: 2, reason: 'flush' },
+      { type: 'message_queued', text: 'B', queueLength: 3, position: 'front' },
+      { type: 'message_dequeued', queueLength: 2, reason: 'flush' },
+      { type: 'message_queued', text: 'C', queueLength: 3, position: 'front' },
+    ], [idless('B'), idless('C'), entry('d')])
+    expect(queue.map((m) => m.text).sort()).toEqual(['B', 'C', 'D'])
+    expect(queue.map((m) => m.text)).toEqual(['D', 'B', 'C'])
+  })
+
+  it('a front frame for an already-confirmed head entry still protects it from the count trim', () => {
+    const queue = replay([{ type: 'message_queued', clientMessageId: 'b', text: 'B', queueLength: 2, position: 'front' }], [entry('b'), entry('x'), entry('c')])
+    expect(ids(queue)).toEqual(['b', 'c'])
   })
 
   it('an idless dequeue with no idless entry still removes the head', () => {
