@@ -1,5 +1,5 @@
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
-import { dirname, basename } from 'node:path'
+import { dirname } from 'node:path'
 import { configPath } from './config-dir.js'
 import { stampWindowsAclStrict } from './platform.js'
 
@@ -32,20 +32,39 @@ function restrictToOwner(path, { onWindows = process.platform === 'win32', stamp
 
 const WINDOWS_HOOKS_PREFIX = 'git-empty-hooks'
 let windowsHooksDir
+let exitCleanupRegistered = false
+
+/** Remove a folder this process created; a link is unlinked, never followed. */
+function removeOwnFolder(path) {
+  try { rmSync(path, { recursive: !lstatSync(path).isSymbolicLink(), force: true }) } catch { /* best effort */ }
+}
+
+/** Exit handler body: drop the folder this process created, if any. */
+export function removeOwnWindowsHooksDir() {
+  const path = windowsHooksDir
+  windowsHooksDir = undefined
+  if (path) removeOwnFolder(path)
+}
 
 /**
  * Windows cannot verify a reused folder's owner or ACL, so the unused hooks
  * directory there is never a fixed, pre-existing name: each process creates its
- * own unpredictable folder, restricts it to the owner and caches it. Folders
- * left by earlier processes or older builds are removed when this user can
- * delete them; links are unlinked, never followed.
+ * own unpredictable folder, restricts it to the owner and caches it. The old
+ * fixed-name folder from earlier builds is removed when this user can delete
+ * it. A process removes only folders it created itself (when replacing its
+ * cache and at exit); folders of other running processes are left alone, and a
+ * crash may leave an empty folder behind.
+ *
+ * The config folder must be private to the user. An account that can write it
+ * can already change what Chroxy runs, so this folder does not try to defend
+ * against that.
  */
 function windowsEmptyHooksDir(options) {
   const root = configPath()
   if (windowsHooksDir && dirname(windowsHooksDir) === root) {
     try { return verifyPrivateGitDir(windowsHooksDir, { empty: true }) } catch { /* recreate below */ }
   }
-  windowsHooksDir = undefined
+  removeOwnWindowsHooksDir()
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const path = mkdtempSync(configPath(`${WINDOWS_HOOKS_PREFIX}-`))
   restrictToOwner(path, options)
@@ -53,15 +72,12 @@ function windowsEmptyHooksDir(options) {
     rmSync(path, { recursive: true, force: true })
     throw err
   }
-  try {
-    for (const name of readdirSync(root)) {
-      if (name !== WINDOWS_HOOKS_PREFIX && !name.startsWith(`${WINDOWS_HOOKS_PREFIX}-`)) continue
-      const stale = configPath(name)
-      if (basename(stale) === basename(path)) continue
-      try { rmSync(stale, { recursive: !lstatSync(stale).isSymbolicLink(), force: true }) } catch { /* not ours to delete */ }
-    }
-  } catch { /* listing is best effort */ }
+  removeOwnFolder(configPath(WINDOWS_HOOKS_PREFIX))
   windowsHooksDir = path
+  if (!exitCleanupRegistered) {
+    exitCleanupRegistered = true
+    process.once('exit', removeOwnWindowsHooksDir)
+  }
   return path
 }
 
