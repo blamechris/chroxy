@@ -1316,7 +1316,11 @@ export function reconcileReplayEnd(
   messages: readonly unknown[],
   latestSeq?: unknown,
   live: ReplayEndLiveState = {},
-): { swappedMessages: unknown[] | null } {
+): {
+  swappedMessages: unknown[] | null
+  /** Pre-rebuild rows only, for restoring local bubbles by their original neighbours. */
+  previousMessages?: readonly unknown[]
+} {
   if (sessionId && typeof latestSeq === 'number' && Number.isFinite(latestSeq)) {
     recordHistorySeq(sessionId, latestSeq)
   }
@@ -1373,7 +1377,7 @@ export function reconcileReplayEnd(
   const discardedPrefix = messages.slice(0, cut)
   const freshened = freshenInFlightReplies(discardedPrefix, ordered, live, inFlightResponseIds)
   const carried = carriedLiveMessages(discardedPrefix, freshened, live, inFlightResponseIds)
-  if (carried.length === 0) return { swappedMessages: freshened }
+  if (carried.length === 0) return { swappedMessages: freshened, previousMessages: discardedPrefix }
   // #9825: a carried live row (the turn's waiting / streaming row) belongs to the turn that
   // is running, and a queued follow-up is held BEHIND that turn: live, the follow-up's bubble
   // is appended after the row. Replayed history records the follow-up when it was admitted,
@@ -1385,7 +1389,7 @@ export function reconcileReplayEnd(
     if (row?.type !== 'user_input' || row.notSent !== undefined || typeof row.id !== 'string' || !queuedIds.has(row.id)) break
     at--
   }
-  return { swappedMessages: [...freshened.slice(0, at), ...carried, ...freshened.slice(at)] }
+  return { swappedMessages: [...freshened.slice(0, at), ...carried, ...freshened.slice(at)], previousMessages: discardedPrefix }
 }
 
 /**

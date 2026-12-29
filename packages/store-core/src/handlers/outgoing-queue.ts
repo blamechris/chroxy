@@ -375,19 +375,12 @@ export function markFollowUpNotSent(
 }
 
 /**
- * #9972 — re-apply "Not sent" to the messages the daemon refused, after a history replay.
- *
- * The daemon records a user message at admission, so a refused one is not in its history. A full
- * rebuild drops the page's own bubble with the rest of the old prefix; a replay that does hold
- * the entry brings it back unmarked. Either way the person would see a message that was never
- * delivered read as delivered, or vanish. The page still knows: the input delivery record says
- * which ids were refused, and a bubble already marked `refused` says so itself (what a reload
- * restores from storage, where the record is gone).
- *
- * `messages` is the transcript after the replay; `previous` the one before it (the bubbles a
- * rebuild discarded). A refused id present in `messages` unmarked is marked; one absent is
- * carried from `previous` at the end, marked. A bubble with another mark keeps it. Returns
- * `messages` itself when nothing changes, and never touches a message that was not refused.
+ * #9972 / #10004 — restore refused bubbles after a history replay. `previous` is the
+ * pre-rebuild prefix (or the current list for a delta), without newly replayed rows.
+ * Anchor missing bubbles by stable id: after the nearest earlier survivor, otherwise
+ * before the first later survivor, otherwise append. Shared anchors retain old order.
+ * ChatMessage.id holds the wire messageId / optimistic clientMessageId in both clients.
+ * Returns `messages` itself when nothing changes; neither input is mutated.
  */
 export function restoreRefusedNotSent(
   messages: ChatMessage[],
@@ -398,23 +391,44 @@ export function restoreRefusedNotSent(
   for (const m of previous) if (m.type === 'user_input' && m.notSent === NOT_SENT_REFUSED) refused.add(m.id)
   for (const [id, record] of Object.entries(deliveries ?? {})) if (isRefusedNotSent(record)) refused.add(id)
   if (refused.size === 0) return messages
-  const present = new Set<string>()
   let changed = false
   const marked = messages.map((m) => {
     if (m.type !== 'user_input' || !refused.has(m.id)) return m
-    present.add(m.id)
+    // Explicit daemon state wins. Otherwise retain the client's refusal: input-handlers.js
+    // records queued input before it can be refused on dequeue, so history presence alone
+    // does not prove dispatch. An existing persisted refusal supplies the same evidence.
     if (m.notSent !== undefined) return m
     changed = true
     return { ...m, notSent: NOT_SENT_REFUSED }
   })
-  const carried: ChatMessage[] = []
-  for (const m of previous) {
+  const positions = new Map(marked.map((m, i) => [m.id, i]))
+  const present = new Set(positions.keys())
+  // Precompute the first later survivor so a missing prefix stays linear in history size.
+  const later: (number | undefined)[] = new Array(previous.length)
+  let next: number | undefined
+  for (let i = previous.length - 1; i >= 0; i--) {
+    later[i] = next
+    next = positions.get(previous[i]!.id) ?? next
+  }
+  const insertions = new Map<number, ChatMessage[]>()
+  let earlier: number | undefined
+  for (let i = 0; i < previous.length; i++) {
+    const m = previous[i]!
+    earlier = positions.get(m.id) ?? earlier
     if (m.type !== 'user_input' || !refused.has(m.id) || present.has(m.id)) continue
     present.add(m.id)
-    carried.push(m.notSent === NOT_SENT_REFUSED ? m : { ...m, notSent: m.notSent ?? NOT_SENT_REFUSED })
+    const at = earlier !== undefined ? earlier + 1 : later[i] ?? marked.length
+    const bucket = insertions.get(at) ?? []
+    bucket.push(m.notSent === NOT_SENT_REFUSED ? m : { ...m, notSent: m.notSent ?? NOT_SENT_REFUSED })
+    insertions.set(at, bucket)
   }
-  if (!changed && carried.length === 0) return messages
-  return [...marked, ...carried]
+  if (insertions.size === 0) return changed ? marked : messages
+  const restored: ChatMessage[] = []
+  for (let i = 0; i <= marked.length; i++) {
+    for (const m of insertions.get(i) ?? []) restored.push(m)
+    if (i < marked.length) restored.push(marked[i]!)
+  }
+  return restored
 }
 
 /**

@@ -231,3 +231,47 @@ describe('post-queue refusals reach every live view (#10092)', () => {
     expect(rows('bad')[0]!.notSent).toBe('refused');
   });
 });
+
+
+describe('refused carry-over ordering and replay authority (#10004)', () => {
+  it.each([
+    { name: 'middle bubble', before: ['u1', 'bad', 'r1'], history: ['u1', 'r1'], expected: ['u1', 'bad', 'r1'] },
+    { name: 'several bubbles on one anchor', before: ['u1', 'bad', 'gone', 'bad2', 'r1'], history: ['u1', 'r1'], expected: ['u1', 'bad', 'bad2', 'r1'] },
+    { name: 'no earlier survivor', before: ['gone', 'bad', 'bad2', 'r1'], history: ['new', 'r1'], expected: ['new', 'bad', 'bad2', 'r1'] },
+    { name: 'nothing survives', before: ['gone', 'bad', 'bad2'], history: ['new'], expected: ['new', 'bad', 'bad2'] },
+    { name: 'empty history', before: ['gone', 'bad'], history: [], expected: ['bad'] },
+  ])('a full rebuild orders $name by surviving ids', ({ before, history, expected }) => {
+    seed();
+    useConnectionStore.setState((st) => ({
+      sessionStates: { ...st.sessionStates, [SID]: { ...st.sessionStates[SID]!, messages: before.map((id) => ({
+        id, type: id === 'r1' ? 'response' as const : 'user_input' as const, content: id, timestamp: 1,
+      })) } },
+    }) as never);
+    for (const id of before.filter((id) => id.startsWith('bad'))) refuse(id);
+    const frames = history.map((id, i) => entry(id === 'r1' ? 'response' : 'user_input', id, id, i + 1));
+    replay(frames, true);
+    expect(state().messages.map((m) => m.id)).toEqual(expected);
+    for (const id of before.filter((id) => id.startsWith('bad'))) expect(rows(id)[0]!.notSent).toBe('refused');
+    replay(frames, true);
+    expect(state().messages.map((m) => m.id)).toEqual(expected);
+  });
+
+  it('keeps client refusal evidence on an unmarked row rejected after it was queued', () => {
+    seed();
+    send({ type: 'input_ack', sessionId: SID, clientMessageId: 'bad', status: 'queued', delivery: 'queued', retrySafe: false, dedupScope: 'process' });
+    refuse('bad', { afterQueued: true, reason: 'connection_not_authorized' });
+    replay([...accepted(), entry('user_input', 'bad', 'the refused one', 3)], true);
+    expect(rows('bad')).toHaveLength(1);
+    expect(rows('bad')[0]!.notSent).toBe('refused');
+  });
+
+  it.each([true, false])('daemon marks win over a client refusal (fullHistory=%s)', (fullHistory) => {
+    for (const notSentReason of ['interrupted', 'refused', 'cancelled', 'start_failed', 'daemon_restarted', 'future_drop_reason']) {
+      seed();
+      refuse('bad');
+      replay([...accepted(), { ...entry('user_input', 'bad', 'the refused one', 3), notSentReason }], fullHistory);
+      expect(rows('bad')).toHaveLength(1);
+      expect(rows('bad')[0]!.notSent).toBe(notSentReason);
+    }
+  });
+});

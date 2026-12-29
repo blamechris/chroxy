@@ -3321,7 +3321,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           const endSession = get().sessionStates[endTargetId]!;
           // #8960 — hand over the live stream id so the swap keeps a response
           // that is still streaming (it is not in server history yet).
-          const { swappedMessages } = reconcileReplayEnd(
+          const { swappedMessages, previousMessages } = reconcileReplayEnd(
             endTargetId,
             endSession.messages,
             endLatestSeq,
@@ -3333,11 +3333,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
                 .filter((id): id is string => typeof id === 'string'),
             },
           );
-          // #9972 — a message the daemon refused is not in its history: the rebuild drops
-          // the page's bubble, or the replay brings it back unmarked. Mark it again from the
-          // delivery record (or from the bubble's own mark), on a delta replay too.
+          // #10004: anchor carried refusals against the pre-rebuild prefix only. Newly
+          // replayed rows were never neighbours of a missing bubble in the old list.
           const afterSwap = (swappedMessages ?? endSession.messages) as SessionState['messages'];
-          const restored = restoreRefusedNotSent(afterSwap, endSession.messages, endSession.inputDeliveries);
+          const restored = restoreRefusedNotSent(
+            afterSwap, (previousMessages ?? endSession.messages) as SessionState['messages'], endSession.inputDeliveries,
+          );
           if (swappedMessages || restored !== endSession.messages) {
             updateSession(endTargetId, () => ({ messages: restored }));
           }

@@ -396,9 +396,9 @@ export function handleMessage(
   if (notSent !== undefined) {
     const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
     if (held) {
-      // A snapshot's dropped-id list cannot attribute the mark. A replay can,
-      // so replace that provisional reason and let replay-end build its notice.
-      if (held.notSent !== undefined && held.notSentUnattributed !== true) return empty
+      // #10004: explicit daemon history wins over a local refusal or a snapshot's
+      // provisional reason, including on a delta replay that keeps the held row.
+      if (held.notSent === notSent && held.notSentUnattributed !== true) return empty
       return {
         shouldDispatch: false,
         reconcile: {
