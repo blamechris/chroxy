@@ -151,8 +151,12 @@ function withRegistryLock(fn) {
   let fd
   for (;;) {
     try { fd = openSync(lock, 'wx', 0o600); break } catch (err) {
-      if (err.code !== 'EEXIST') throw err
-      if (Date.now() >= deadline) throw registryLockTimeout(lock)
+      // On Windows a lock file another process has just removed stays
+      // "delete pending" until that process closes it, and creating it
+      // meanwhile fails with EPERM; that is the same wait as EEXIST.
+      const busy = err.code === 'EEXIST' || (process.platform === 'win32' && err.code === 'EPERM')
+      if (!busy) throw err
+      if (Date.now() >= deadline) throw err.code === 'EEXIST' ? registryLockTimeout(lock) : err
       Atomics.wait(wait, 0, 0, 10)
     }
   }
