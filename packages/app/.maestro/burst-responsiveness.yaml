@@ -1,0 +1,84 @@
+appId: com.blamechris.chroxy
+name: Tab tap switches within 1 s during a 12x1000 connect burst (#9925)
+---
+
+# #9925 — a phone that connects to a daemon with 12 long sessions receives about
+# 12,000 history entries back to back. A tap on another session's tab must take
+# effect within 1 s and must not queue behind the whole burst.
+#
+# LOCAL / MANUAL flow, not in run-all.yaml: it needs the mock server started with
+# a burst, which would slow every other flow. Run it with:
+#   MOCK_BURST=12x1000 bash packages/app/.maestro/scripts/start-mock-server.sh
+#   maestro test [-e CHROXY_MAESTRO_* ...] packages/app/.maestro/burst-responsiveness.yaml
+# Without MOCK_BURST the tab does not exist and the flow fails on purpose.
+#
+# 12x1000 vs 12x5000: on an iOS simulator on a fast Mac, Maestro's own step
+# latency (a few seconds from Connect to the tab tap) is longer than the whole
+# 12x1000 burst takes to apply, so the "still in the burst" guard below fails
+# there (the switch itself passes). Use a longer burst so the tap lands inside it:
+#   MOCK_BURST=12x5000 bash packages/app/.maestro/scripts/start-mock-server.sh
+#   maestro test ... -e BURST_ENTRIES=5000 packages/app/.maestro/burst-responsiveness.yaml
+#
+# What it measures: tap on "Burst session 2" -> that tab reports selected. It is
+# the store's active-session change, so it fails if the tap waits behind the
+# burst. Haptic timing cannot be measured from Maestro. The bound starts when
+# the tap command returns, so it excludes the tap command's own overhead.
+#
+# How the tap is known to land during the burst: the flow does its own connect
+# (the shared setup/ensure-session-screen.yaml waits several seconds after
+# Connect, by which time the burst has been applied) and taps the tab as soon as
+# the burst's second session_list makes it exist, i.e. at the start of the
+# replay. After the switch it asserts Burst session 2's LAST entry ("answer 1000
+# of burst-2", the final chunk of the replay) is not on screen yet, then waits
+# for it: the burst was still being applied when the switch was asserted. If the
+# burst were already done, that assertNotVisible fails the flow.
+
+# Connect by hand, with no waits between Connect and the tab tap.
+- clearState
+- setPermissions:
+    permissions:
+      all: allow
+- runFlow: setup/launch-app.yaml
+- extendedWaitUntil:
+    visible:
+      text: "Connect to Chroxy"
+    timeout: 15000
+- tapOn:
+    id: "connect-manual-toggle"
+- tapOn:
+    id: "connect-server-url"
+- eraseText: 50
+- inputText: "ws://localhost:9876"
+- tapOn:
+    id: "connect-api-token"
+- eraseText: 50
+- inputText: "test-token-maestro"
+- tapOn:
+    id: "connect-submit"
+
+# The tab exists once the burst's session_list arrives; tap it straight away.
+- tapOn:
+    text: "Session Burst session 2.*"
+
+# The switch must happen within the bound, not after the burst.
+- extendedWaitUntil:
+    visible:
+      text: "Session Burst session 2.*"
+      selected: true
+    timeout: 1000
+
+- takeScreenshot: burst-switched
+
+# Entries per session of the mock's burst; pass -e BURST_ENTRIES=<n> if the mock
+# was started with a different MOCK_BURST=<s>x<n> (default 1000). Set here, after
+# launch-app.yaml, which resets the script output.
+- evalScript: "${output.burstEntries = typeof BURST_ENTRIES === 'undefined' ? 1000 : Number(BURST_ENTRIES)}"
+
+# The burst was still being applied at that point: session 2's last entry has
+# not landed yet, and arrives afterwards.
+- assertNotVisible:
+    text: ".*answer ${output.burstEntries} of burst-2.*"
+- extendedWaitUntil:
+    visible:
+      text: ".*answer ${output.burstEntries} of burst-2.*"
+    timeout: 240000
