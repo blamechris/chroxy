@@ -54,12 +54,11 @@ for (const [method, params] of evidence) {
       const session = manager._sessions.get(sid).session
       const admissions = []
       manager.recordUserInput(sid, 'follow-up', 'm-B')
-      session._isBusy = true
+      session._openTurn('old-turn')
       await session.sendMessage('follow-up', [], {
         clientMessageId: 'm-B', onInputAdmission: (admission) => admissions.push(admission),
       })
-      session._isBusy = false
-      session.dequeueNextOutgoing()
+      session._failTurn('Codex turn timed out with no result')
       await new Promise((resolve) => process.nextTick(resolve))
       assert.deepEqual(session.getQueuedFollowUps(), [{ id: 'm-B', text: 'follow-up' }])
       admissions.length = 0 // enqueue is a separate admission
@@ -67,11 +66,12 @@ for (const [method, params] of evidence) {
         method: notificationMethod, params: { threadId: 'thread-10160', ...notificationParams },
       })
       try {
-        // Other threads and already ended turns cannot admit this dispatch.
+        // Other threads and locally ended turns cannot admit this dispatch.
         session._client.emit('notification', { method, params: { ...params, threadId: 'other-thread' } })
-        session._noteNativeTurnEnded('old-turn')
         notify('turn/completed', { turn: { id: 'old-turn', status: 'completed' } })
         assert.equal(admissions.length, 0)
+        // Item output and completion need a start that binds this dispatch first.
+        if (method !== 'turn/started') notify('turn/started', { turn: { id: 'turn-10160' } })
         notify(method, params)
         assert.deepEqual(session.getQueuedFollowUps(), [], 'native turn evidence retires recovery before the RPC ack')
         assert.deepEqual(admissions, [{ status: 'accepted', delivery: 'dispatch_started' }])
@@ -91,4 +91,81 @@ for (const [method, params] of evidence) {
       }
     })
   }
+}
+
+const unrelatedNotifications = [
+  ['locally ended item delta', 'local', 'item/agentMessage/delta', { turnId: 'turn-A', delta: 'old answer' }],
+  ['locally ended completion', 'local', 'turn/completed', { turn: { id: 'turn-A', status: 'completed' } }],
+  ['locally ended start', 'local', 'turn/started', { turn: { id: 'turn-A' } }],
+  ['natively ended item delta', 'native', 'item/agentMessage/delta', { turnId: 'turn-A', delta: 'old answer' }],
+  ['natively ended completion', 'native', 'turn/completed', { turn: { id: 'turn-A', status: 'completed' } }],
+  ['natively ended start', 'native', 'turn/started', { turn: { id: 'turn-A' } }],
+  ['unbound item delta', 'local', 'item/agentMessage/delta', { turnId: 'unknown-turn', delta: 'unbound answer' }],
+  ['unbound completion', 'local', 'turn/completed', { turn: { id: 'unknown-turn', status: 'completed' } }],
+  ['item delta without turnId', 'local', 'item/agentMessage/delta', { delta: 'unidentified answer' }],
+  ['completion without turnId', 'local', 'turn/completed', { turn: { status: 'completed' } }],
+  ['start without turnId', 'local', 'turn/started', { turn: {} }],
+  ['previously observed start', 'local', 'turn/started', { turn: { id: 'observed-turn' } }],
+]
+
+for (const [label, ending, method, params] of unrelatedNotifications) {
+  it(`${label} cannot admit a pending follow-up or suppress its explicit refusal (#10160)`, async () => {
+    const stateFilePath = join(dir, `refused-${label.replaceAll(' ', '-')}.json`)
+    const manager = new SessionManager({ skipPreflight: true, defaultCwd: dir, stateFilePath })
+    managers.push(manager)
+    const sid = manager.createSession({ cwd: dir, provider: 'codex-followup-restart-10160' })
+    const session = manager._sessions.get(sid).session
+    const notify = (notificationMethod, notificationParams) => session._client.emit('notification', {
+      method: notificationMethod, params: { threadId: 'thread-10160', ...notificationParams },
+    })
+    // Exercise actual turn dispatch, queue draining and timeout bookkeeping;
+    // only the RPC transport is held instead of launching a provider binary.
+    const firstSend = session.sendMessage('first turn')
+    session.rpc.resolve({ turn: { id: 'turn-A' } })
+    await firstSend
+    notify('item/agentMessage/delta', { turnId: 'observed-turn', delta: 'earlier observation' })
+    session.rpc = Promise.withResolvers()
+    const admissions = []
+    const dequeued = []
+    const output = []
+    session.on('message_dequeued', (event) => dequeued.push(event))
+    session.on('stream_delta', (event) => output.push(event))
+    manager.recordUserInput(sid, 'follow-up', 'm-B')
+    await session.sendMessage('follow-up', [], {
+      clientMessageId: 'm-B', onInputAdmission: (admission) => admissions.push(admission),
+    })
+    if (ending === 'local') session._failTurn('Codex turn timed out with no result')
+    else notify('turn/completed', { turn: { id: 'turn-A', status: 'completed' } })
+    await new Promise((resolve) => process.nextTick(resolve))
+    const pendingTurn = session._activeTurn
+    assert.equal(pendingTurn.turnId, null)
+    assert.deepEqual(session.getQueuedFollowUps(), [{ id: 'm-B', text: 'follow-up' }])
+    admissions.length = 0
+    try {
+      notify(method, params)
+      const recoveryBeforeRefusal = session.getQueuedFollowUps()
+      const activeBeforeRefusal = session._activeTurn
+      const boundBeforeRefusal = pendingTurn.turnId
+      session.rpc.reject(Object.assign(new Error('turn already running'), { jsonRpcCode: -32600 }))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(admissions.map(({ status, delivery }) => ({ status, delivery })), [
+        { status: 'rejected', delivery: 'not_dispatched' },
+      ], 'unrelated notifications cannot suppress the explicit refusal')
+      assert.deepEqual(recoveryBeforeRefusal, [{ id: 'm-B', text: 'follow-up' }], 'recovery survives until refusal')
+      assert.equal(activeBeforeRefusal, pendingTurn, 'unrelated completion cannot end the pending turn')
+      assert.equal(boundBeforeRefusal, null, 'unrelated notifications cannot bind the dispatch')
+      assert.deepEqual(output, [], 'unrelated output cannot be attributed to the follow-up')
+      assert.deepEqual(dequeued.map(({ reason, notSentReason }) => ({ reason, notSentReason })), [
+        { reason: 'flush', notSentReason: undefined },
+        { reason: 'cancelled', notSentReason: 'refused' },
+      ])
+      assert.equal(manager.getHistory(sid).find((row) => row.messageId === 'm-B').notSentReason, 'refused')
+      assert.deepEqual(session.getQueuedFollowUps(), [], 'rejection retires recovery with a not-sent outcome')
+      await manager._persistence.whenIdle()
+      assert.equal(JSON.parse(readFileSync(stateFilePath, 'utf8')).sessions[0].pendingFollowUps, undefined)
+    } finally {
+      session.rpc.resolve({ turn: { id: 'turn-B' } })
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  })
 }
