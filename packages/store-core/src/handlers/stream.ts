@@ -11,6 +11,7 @@
  */
 
 import type { ActiveTool, ChatMessage, ContextOccupancy, ContextUsage, ToolResultImage } from '../types'
+import { isServerAssignedMessageId } from '../server-assigned-message-id'
 import { nextMessageId } from '../utils'
 import { isReplayDuplicate, completeHeldResponseStream, isResponseStreamBubbleId } from '../replay-dedup'
 import { getReplayWindowDepth, noteStreamClosed, noteStreamOpen, noteTurnEnded } from '../replay-reconcile'
@@ -316,6 +317,7 @@ export function handleMessage(
   if (msgType === 'user_input' && !receivingHistoryReplay) return empty
 
   const stableMessageId = typeof msg.messageId === 'string' ? msg.messageId : undefined
+  if (msgType === 'user_input' && isServerAssignedMessageId(stableMessageId)) return empty
 
   // #6630: a replayed reasoning entry for a bubble the client already holds is
   // normally a duplicate -- but not when the held copy is the PARTIAL one. A

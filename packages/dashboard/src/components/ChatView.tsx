@@ -17,7 +17,7 @@
  * survives a row scrolling out of and back into the window.
  */
 import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, type ReactNode, type CSSProperties } from 'react'
-import { bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
+import { daemonQueuedMessages, type QueuedSessionMessage, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
 import { WorkingIndicator } from './WorkingIndicator'
 import { MarkdownBody } from './MarkdownBody'
 import { CopyButton } from './CopyButton'
@@ -239,6 +239,8 @@ export interface ChatViewProps {
   scrollToBottomSignal?: number
   /** An explicit jump to a pending permission, including one outside the rendered window. */
   revealMessage?: { id: string }
+  /** Entries in authoritative queue order, including daemon wakes. */
+  queuedMessages?: readonly QueuedSessionMessage[]
   /**
    * #5939 (epic #5935 ④): ids of `user_input` messages currently held in the
    * server's outgoing queue (send-while-busy). A row whose id is in this set
@@ -670,7 +672,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
             {queuePosition != null && (
               <span className="msg-queued-position" data-testid={`msg-queued-position-${id}`}>#{queuePosition}</span>
             )}
-            {onEditQueued && (
+            {onEditQueued && type === 'user_input' && (
               <button
                 type="button"
                 className="msg-queued-edit"
@@ -686,8 +688,8 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
               <button
                 type="button"
                 className="msg-queued-cancel"
-                aria-label="Cancel queued message"
-                title="Cancel queued message"
+                aria-label={type === 'system' ? 'Cancel daemon wake' : 'Cancel queued message'}
+                title={type === 'system' ? 'Cancel daemon wake' : 'Cancel queued message'}
                 data-testid={`msg-queued-cancel-${id}`}
                 onClick={() => onCancelQueued(id)}
               >
@@ -706,7 +708,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
 /** #8231 — how long after a session/phase change an empty list is believed. */
 export const EMPTY_HINT_SETTLE_MS = 500
 
-function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, onRestoreNotSent, restorableNotSentIds, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
+function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, onRestoreNotSent, restorableNotSentIds, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
 
   // #8231 — settle window for the first-run hint: restarts whenever the
@@ -727,13 +729,33 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     }
   }, [settleKey])
 
+  const messages = useMemo<ChatViewMessage[]>(() => {
+    const daemonRows = daemonQueuedMessages(queuedMessages)
+    if (!queuedMessages?.length) return transcriptMessages
+    const rows = new Map([...transcriptMessages, ...daemonRows].map((row) => [row.id, row]))
+    const ids = new Set(queuedMessages.map((entry) => entry.clientMessageId))
+    return [...transcriptMessages.filter((row) => !ids.has(row.id)),
+      ...queuedMessages.flatMap((entry) => {
+        const row = entry.clientMessageId ? rows.get(entry.clientMessageId) : undefined
+        return row ? [row] : []
+      })]
+  }, [transcriptMessages, queuedMessages])
+
   // #6392 — 1-based send position for each queued follow-up, derived from the
-  // ordered `messages` (queuedIds is an unordered Set). Only built when 2+ are
+  // authoritative queue (queuedIds is an unordered Set). Only built when 2+ are
   // queued, so a single queued message stays a plain "Queued" (no "#1").
   const queuePositions = useMemo(() => {
-    if (!queuedIds || queuedIds.size < 2) return null
     const positions = new Map<string, number>()
     let n = 0
+    if (queuedMessages?.length) {
+      const rendered = new Map(messages.map((m) => [m.id, m]))
+      for (const entry of queuedMessages) {
+        const row = entry.clientMessageId ? rendered.get(entry.clientMessageId) : undefined
+        if (row && !(row.type === 'user_input' && row.notSent !== undefined)) positions.set(row.id, ++n)
+      }
+      return n > 1 ? positions : null
+    }
+    if (!queuedIds || queuedIds.size < 2) return null
     for (const m of messages) {
       // #9795: a follow-up marked "Not sent" is never counted as waiting in the queue.
       if (queuedIds.has(m.id) && !(m.type === 'user_input' && m.notSent !== undefined)) positions.set(m.id, ++n)
@@ -741,7 +763,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     // A single waiting follow-up stays a plain "Queued" (no "#1").
     if (n < 2) return null
     return positions
-  }, [messages, queuedIds])
+  }, [messages, queuedIds, queuedMessages])
 
   const [userScrolledUp, setUserScrolledUpState] = useState(false)
   const programmaticScrollRef = useRef(false)

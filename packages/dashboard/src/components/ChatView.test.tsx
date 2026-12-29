@@ -2228,3 +2228,71 @@ describe('ThinkingDots', () => {
     expect(dots.length).toBe(3)
   })
 })
+
+describe('daemon queue rows', () => {
+  it('renders a queued daemon wake as a system item with Cancel only, alongside an editable user send (#10147)', () => {
+    const onCancelQueued = vi.fn()
+    const { container, rerender } = render(<ChatView
+      messages={[{ id: 'uin-1', type: 'user_input', content: 'mine', timestamp: 1 }, { id: 'srv-wake', type: 'user_input', content: 'old nudge', timestamp: 2 }]}
+      isStreaming={false}
+      queuedIds={new Set(['srv-wake', 'uin-1'])}
+      queuedMessages={[
+        { clientMessageId: 'srv-wake', text: 'internal nudge', queuedAt: 2, status: 'confirmed', origin: 'daemon' },
+        { clientMessageId: 'uin-1', text: 'mine', queuedAt: 1, status: 'confirmed', origin: 'user' },
+      ]}
+      onCancelQueued={onCancelQueued} onEditQueued={vi.fn()}
+    />)
+    expect(screen.getByText('Daemon wake').closest('.msg-row-system')).not.toBeNull()
+    expect(container.querySelector('[data-testid="msg-srv-wake"] .msg.user')).toBeNull()
+    expect(screen.queryByTestId('msg-queued-edit-srv-wake')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('msg-queued-cancel-srv-wake'))
+    expect(onCancelQueued).toHaveBeenCalledWith('srv-wake')
+    expect(screen.getByTestId('msg-queued-edit-uin-1')).toBeInTheDocument()
+    expect(screen.getByTestId('msg-queued-cancel-uin-1')).toBeInTheDocument()
+    expect(screen.getByTestId('msg-queued-position-srv-wake')).toHaveTextContent('#1')
+    expect(screen.getByTestId('msg-queued-position-uin-1')).toHaveTextContent('#2')
+    expect(screen.getByTestId('msg-queued-cancel-srv-wake')).toHaveAccessibleName('Cancel daemon wake')
+    const rows = () => [...container.querySelectorAll('[data-testid="msg-srv-wake"], [data-testid="msg-uin-1"]')].map((node) => node.getAttribute('data-testid'))
+    expect(rows()).toEqual(['msg-srv-wake', 'msg-uin-1'])
+    rerender(<ChatView messages={[{ id: 'uin-1', type: 'user_input', content: 'mine', timestamp: 1 }]} isStreaming={false}
+      queuedIds={new Set(['srv-wake', 'uin-1'])} queuedMessages={[
+        { clientMessageId: 'uin-1', text: 'mine', queuedAt: 1, status: 'confirmed', origin: 'user' },
+        { clientMessageId: 'srv-wake', text: 'internal nudge', queuedAt: 2, status: 'confirmed', origin: 'daemon' },
+      ]} />)
+    expect(rows()).toEqual(['msg-uin-1', 'msg-srv-wake'])
+    expect(screen.getByTestId('msg-queued-position-uin-1')).toHaveTextContent('#1')
+    expect(screen.getByTestId('msg-queued-position-srv-wake')).toHaveTextContent('#2')
+    rerender(<ChatView messages={[]} isStreaming={false} queuedMessages={[]} />)
+    expect(screen.queryByText('Daemon wake')).not.toBeInTheDocument()
+  })
+
+})
+
+
+describe('visible queue numbering (#10147)', () => {
+  it('starts at one after missing and not-sent user rows', () => {
+    render(<ChatView messages={[
+      { id: 'dropped', type: 'user_input', content: 'not sent', timestamp: 1, notSent: 'daemon_restarted' },
+      { id: 'a', type: 'user_input', content: 'A', timestamp: 2 },
+      { id: 'b', type: 'user_input', content: 'B', timestamp: 3 },
+    ]} isStreaming={false} queuedIds={new Set(['missing', 'dropped', 'a', 'b'])} queuedMessages={
+      ['missing', 'dropped', 'a', 'b'].map((id) => ({ clientMessageId: id, text: id, queuedAt: 1, status: 'confirmed' as const }))
+    } />)
+    expect(screen.getByTestId('msg-queued-position-a')).toHaveTextContent('#1')
+    expect(screen.getByTestId('msg-queued-position-b')).toHaveTextContent('#2')
+    expect(screen.queryByTestId('msg-queued-position-dropped')).not.toBeInTheDocument()
+  })
+
+  it('numbers daemon A then user B after the live enqueue race', async () => {
+    const { handleMessageQueued } = await import('@chroxy/store-core')
+    let queue = [{ clientMessageId: 'b', text: 'B', queuedAt: 1, status: 'pending' as const }] as import('@chroxy/store-core').QueuedSessionMessage[]
+    for (const [clientMessageId, text, queueLength] of [['srv-a', 'A', 1], ['b', 'B', 2]] as const) {
+      queue = handleMessageQueued({ clientMessageId, text, queueLength }, 's')!.applyTo(queue).queuedMessages
+    }
+    const { container } = render(<ChatView messages={[{ id: 'b', type: 'user_input', content: 'B', timestamp: 1 }]} isStreaming={false}
+      queuedIds={new Set(['srv-a', 'b'])} queuedMessages={queue} />)
+    expect([...container.querySelectorAll('[data-testid="msg-srv-a"], [data-testid="msg-b"]')].map((node) => node.getAttribute('data-testid'))).toEqual(['msg-srv-a', 'msg-b'])
+    expect(screen.getByTestId('msg-queued-position-srv-a')).toHaveTextContent('#1')
+    expect(screen.getByTestId('msg-queued-position-b')).toHaveTextContent('#2')
+  })
+})

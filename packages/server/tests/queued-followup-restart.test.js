@@ -162,6 +162,18 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     assert.equal((frame.droppedNotSent ?? []).some((d) => d.clientMessageId === pending.id), false)
   })
 
+  it('keeps a legacy daemon history id classified after restart', () => {
+    const ctx = boot()
+    send(ctx, 'A', 'm-A')
+    // Older histories can hold a user-input entry for a server-assigned wake.
+    send(ctx, 'legacy wake', 'srv-existing')
+    const after = restart(ctx)
+    const frame = snapshotFrame(after)
+    assert.deepEqual(frame.daemonClientMessageIds, ['srv-existing'])
+    assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'srv-existing', reason: 'daemon_restarted', origin: 'daemon' }])
+    assert.equal(after.session.outgoingQueueLength, 0)
+  })
+
   it('reports it once: a second reconnect and a second restore add nothing', () => {
     const first = restart(busyWithB())
     const count = () => first.mgr.getHistory(first.sid).filter((e) => e.messageId === 'm-B').length
@@ -253,7 +265,7 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const after = restart(busyWithB())
       assert.equal(userEntry(after, 'm-B').notSentReason, 'daemon_restarted')
       const frame = snapshotFrame(after)
-      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'daemon_restarted' }])
+      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'daemon_restarted', origin: 'user' }])
       assert.deepEqual(frame.droppedClientMessageIds, ['m-B'], 'the id list still names it, for a client that does not know the reason')
       assert.equal(frame.notSentClientMessageIds, undefined, 'it is not a Stop discard')
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, true)
@@ -281,7 +293,7 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const after = restore(ctx)
       assert.equal(userEntry(after, 'm-B').notSentReason, 'start_failed', 'kept, not normalised to unknown')
       const frame = snapshotFrame(after)
-      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'start_failed' }])
+      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'start_failed', origin: 'user' }])
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, true)
     })
 

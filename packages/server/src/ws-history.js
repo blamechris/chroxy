@@ -4,6 +4,7 @@
  * Extracted from ws-server.js to separate the post-authentication
  * handshake and history replay concerns from core server orchestration.
  */
+import { isServerAssignedMessageId } from './server-assigned-message-id.js'
 import { toShortModelId, getRegistryForProvider, resolveRosterProvider } from './models.js'
 import { getPermissionModes, isSessionViewer } from './handler-utils.js'
 import { buildThinkingLevelChanged } from './thinking-level-wire.js'
@@ -2388,14 +2389,17 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   const cancelled = cancelledClientMessageIds(history)
   const dropped = droppedClientMessageIds(history)
   const droppedNotSent = droppedNotSentEntries(history)
+  const originOf = (id) => isServerAssignedMessageId(id) ? 'daemon' : 'user'
   send(ws, {
     type: 'outgoing_queue_snapshot',
     ...snapshot,
+    // One additive set describes daemon ids in every snapshot id list.
+    daemonClientMessageIds: [...new Set([...(snapshot.daemonClientMessageIds || []), ...notSent, ...cancelled, ...dropped])].filter((id) => originOf(id) === 'daemon').slice(0, 360),
     ...(notSent.length > 0 ? { notSentClientMessageIds: notSent } : {}),
     ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
     ...(dropped.length > 0 ? { droppedClientMessageIds: dropped } : {}),
     // #9981: the same ids with each one's reason, additive: an older client ignores it.
-    ...(droppedNotSent.length > 0 ? { droppedNotSent } : {}),
+    ...(droppedNotSent.length > 0 ? { droppedNotSent: droppedNotSent.map((entry) => ({ ...entry, origin: originOf(entry.clientMessageId) })) } : {}),
     sessionId,
   })
 }

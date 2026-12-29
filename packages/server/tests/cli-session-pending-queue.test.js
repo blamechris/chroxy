@@ -90,7 +90,7 @@ describe('CliSession not-ready input — queuing when not ready', () => {
     assert.ok(/^srv-[a-f0-9]{32}$/.test(id))
     assert.deepStrictEqual(session._outgoingQueue[0], { prompt: 'first', attachments: undefined, sendOptions: { clientMessageId: id } })
     assert.equal(session._isBusy, false)
-    assert.deepEqual(queued, [{ clientMessageId: id, text: 'first', queueLength: 1 }])
+    assert.deepEqual(queued, [{ clientMessageId: id, origin: 'daemon', text: 'first', queueLength: 1 }])
   })
 
   it('enqueues several messages in FIFO order', () => {

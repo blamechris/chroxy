@@ -1429,3 +1429,7 @@ export {
 export type { FolderTrustEntry, FolderTrustRequest, FolderTrustReadOnlyReason } from './folder-trust'
 
 export { fuzzyScore, fuzzyRank } from './fuzzy-match'
+
+export { daemonQueuedMessages } from './daemon-queued-messages'
+
+export { isServerAssignedMessageId } from './server-assigned-message-id'

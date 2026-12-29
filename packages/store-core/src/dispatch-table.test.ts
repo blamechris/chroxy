@@ -4395,3 +4395,25 @@ describe('model_changed keeps the session-list entry in step (#8962)', () => {
     expect(env.flat.sessions).toBeUndefined()
   })
 })
+
+describe('daemon queue departures through shared dispatch (#10147)', () => {
+  for (const reason of ['interrupted', 'start_failed', 'refused']) {
+    for (const snapshot of [false, true]) {
+      it(`keeps a stored daemon bubble unmarked for ${snapshot ? 'snapshot' : 'live'} ${reason}`, () => {
+        const messages: ChatMessage[] = [{ id: 'legacy-wake', type: 'user_input', content: 'legacy', timestamp: 1 }]
+        const env = makeAdapter({ activeSessionId: 's1', sessions: { s1: {
+          sessionId: 's1', messages,
+          queuedMessages: [{ clientMessageId: 'legacy-wake', text: 'internal', queuedAt: 1, status: 'confirmed', origin: 'daemon' }],
+        } } })
+        const frame = snapshot
+          ? { type: 'outgoing_queue_snapshot', sessionId: 's1', queuedClientMessageIds: [],
+              ...(reason === 'interrupted' ? { notSentClientMessageIds: ['legacy-wake'] } : { droppedNotSent: [{ clientMessageId: 'legacy-wake', reason }] }) }
+          : { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'legacy-wake', queueLength: 0,
+              reason: reason === 'interrupted' ? 'interrupted' : 'cancelled', notSentReason: reason }
+        expect(dispatch(env, frame)).toBe(true)
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(env.sessions.s1.messages).toEqual(messages)
+      })
+    }
+  }
+})

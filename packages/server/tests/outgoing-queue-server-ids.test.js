@@ -67,7 +67,7 @@ describe('server identities for outgoing items (#10138)', () => {
       assert.equal(schema.safeParse(frame).success, true)
     }
     const snapshot = s.getOutgoingQueueSnapshot()
-    assert.deepEqual(snapshot.recentlyDequeued, Array(3).fill({ clientMessageId: id, reason: 'flush' }))
+    assert.deepEqual(snapshot.recentlyDequeued, Array(3).fill({ clientMessageId: id, reason: 'flush', origin: 'daemon' }))
     assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse({ type: 'outgoing_queue_snapshot', sessionId: 's', ...snapshot }).success, true)
   })
 
@@ -88,7 +88,7 @@ describe('server identities for outgoing items (#10138)', () => {
       }
       const reasons = exit === 'refuse-after-flush' ? ['flush', 'cancelled'] : [exit === 'interrupt' ? 'interrupted' : 'cancelled']
       assert.deepEqual(frames.map((m) => [m.clientMessageId, m.reason]), reasons.map((reason) => [id, reason]))
-      assert.deepEqual(s.getOutgoingQueueSnapshot().recentlyDequeued, reasons.map((reason) => ({ clientMessageId: id, reason })))
+      assert.deepEqual(s.getOutgoingQueueSnapshot().recentlyDequeued, reasons.map((reason) => ({ clientMessageId: id, reason, origin: 'daemon' })))
     })
   }
 })

@@ -619,3 +619,16 @@ describe('buildChatViewMessages', () => {
     })
   })
 })
+
+
+it('hides legacy server-assigned user bubbles before settlement, with or without a not-sent mark (#10147)', () => {
+  for (const notSent of [undefined, 'daemon_restarted']) {
+    const out = buildChatViewMessages([
+      msg({ id: 'srv-existing', type: 'user_input', content: 'internal wake', notSent }),
+      msg({ id: 'client-existing', type: 'user_input', content: 'mine', notSent }),
+    ], null)
+    expect(out.chatMessages.map((m) => m.id)).toEqual(['client-existing'])
+    expect(out.displayGroups.flatMap((g) => g.type === 'single' ? [g.message.id] : g.messages.map((m) => m.id))).toEqual(['client-existing'])
+    expect(out.chatMessages[0]?.notSent).toBe(notSent)
+  }
+})

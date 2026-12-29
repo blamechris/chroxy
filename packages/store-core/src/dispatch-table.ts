@@ -1028,6 +1028,7 @@ export interface DispatchMessageMap {
   message_queued: {
     type: 'message_queued'
     sessionId: string
+    origin?: 'user' | 'daemon'
     clientMessageId?: string
     text: string
     queueLength: number
@@ -1035,6 +1036,7 @@ export interface DispatchMessageMap {
   message_dequeued: {
     type: 'message_dequeued'
     sessionId: string
+    origin?: 'user' | 'daemon'
     clientMessageId?: string
     queueLength: number
     // #5943 adds 'cancelled' (per-item cancel via cancel_queued) alongside the
@@ -1046,9 +1048,10 @@ export interface DispatchMessageMap {
   outgoing_queue_snapshot: {
     type: 'outgoing_queue_snapshot'
     sessionId: string
+    daemonClientMessageIds?: string[]
     queuedClientMessageIds: string[]
     queueLength: number
-    recentlyDequeued: { clientMessageId: string; reason: 'flush' | 'interrupted' | 'cancelled' }[]
+    recentlyDequeued: { clientMessageId: string; origin?: 'user' | 'daemon'; reason: 'flush' | 'interrupted' | 'cancelled' }[]
   }
   input_ack: {
     type: 'input_ack'
@@ -1815,7 +1818,7 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
         }
         if (builder.reconcileMessages) {
           const held = (patch as { messages?: ChatMessage[] }).messages ?? ss.messages
-          const cleared = builder.reconcileMessages(held)
+          const cleared = builder.reconcileMessages(held, [...(ss.queuedMessages ?? []), ...(ss.interruptedQueued ?? [])])
           if (cleared !== held) (patch as { messages?: ChatMessage[] }).messages = cleared
         }
         // #9825 — a follow-up the daemon still holds whose bubble the page holds (a rebuilt

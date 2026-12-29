@@ -79,8 +79,8 @@ describe('CliSession: a Stop inside the dequeue window cancels the shifted item 
     const snap = s.getOutgoingQueueSnapshot()
     assert.deepEqual(snap.queuedClientMessageIds, [])
     assert.deepEqual(snap.recentlyDequeued.slice(-2), [
-      { clientMessageId: 'c', reason: 'interrupted' },
-      { clientMessageId: 'b', reason: 'interrupted' },
+      { clientMessageId: 'c', reason: 'interrupted', origin: 'user' },
+      { clientMessageId: 'b', reason: 'interrupted', origin: 'user' },
     ])
     assert.deepEqual(s.getQueuedFollowUps(), [])
   })

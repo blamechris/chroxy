@@ -70,9 +70,10 @@ describe('real server queue frames through store-core (#10138)', () => {
       messages: [{ id: 'thinking', type: 'thinking', content: '', timestamp: 0 }],
     })).toBeNull()
     const queue = builder.applyTo([pending]).queuedMessages
-    expect(queue[0]).toBe(pending)
-    expect(queue[1]).toMatchObject({ clientMessageId: frame.clientMessageId, status: 'confirmed' })
-    expect(queue[1].awaitingTurnStart).toBeUndefined()
-    expect(queue[1].busyReasonSetToTurn).toBeUndefined()
+    expect(queue.map((entry) => entry.clientMessageId)).toEqual([frame.clientMessageId, pending.clientMessageId])
+    expect(queue[1]).toBe(pending)
+    expect(queue[0]).toMatchObject({ clientMessageId: frame.clientMessageId, status: 'confirmed' })
+    expect(queue[0].awaitingTurnStart).toBeUndefined()
+    expect(queue[0].busyReasonSetToTurn).toBeUndefined()
   })
 })

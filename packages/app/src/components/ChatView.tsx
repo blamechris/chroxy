@@ -27,7 +27,7 @@ import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
 import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
-import { buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
+import { daemonQueuedMessages, type QueuedSessionMessage, buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
 import { usePermissionAnnouncer } from '../hooks/usePermissionAnnouncer';
 import type { PermissionEditedInput } from '@chroxy/store-core';
@@ -83,6 +83,8 @@ export interface ChatViewProps {
   isSelectingRef: React.MutableRefObject<boolean>;
   onToggleSelection: (id: string) => void;
   streamingMessageId: string | null;
+  /** Entries in authoritative queue order, including daemon wakes. */
+  queuedMessages?: readonly QueuedSessionMessage[];
   /**
    * #5938 — clientMessageIds of the active session's user bubbles that are
    * currently queued (sent mid-turn, awaiting flush). A matching `user_input`
@@ -231,6 +233,7 @@ function ChatViewForSession({
   onToggleSelection,
   streamingMessageId,
   queuedIds,
+  queuedMessages,
   onCancelQueued,
   onEditQueued,
   onRestoreNotSent,
@@ -472,9 +475,36 @@ function ChatViewForSession({
   // messages through its own filter for any of it to run (#7186). See
   // insertCompactionMarkers's doc comment for the full placement rationale.
   const displayGroups = useMemo(
-    () => insertCompactionMarkers(baseDisplayGroups, [...storeMsgMap.values()]),
-    [baseDisplayGroups, storeMsgMap],
+    () => {
+      const daemonRows = daemonQueuedMessages(queuedMessages);
+      const groups = insertCompactionMarkers(baseDisplayGroups, [...storeMsgMap.values()]);
+      if (!queuedMessages?.length) return groups;
+      const rows = new Map([
+        ...groups.flatMap((group) => group.type === 'single' ? [group.message] : []),
+        ...daemonRows,
+      ].map((row) => [row.id, row]));
+      const ids = new Set(queuedMessages.map((entry) => entry.clientMessageId));
+      return [
+        ...groups.filter((group) => group.type !== 'single' || !ids.has(group.message.id)),
+        ...queuedMessages.flatMap((entry) => {
+          const message = entry.clientMessageId ? rows.get(entry.clientMessageId) : undefined;
+          return message ? [{ type: 'single' as const, message }] : [];
+        }),
+      ];
+    },
+    [baseDisplayGroups, storeMsgMap, queuedMessages],
   );
+
+  const queuePositions = useMemo(() => {
+    const positions = new Map<string, number>();
+    const rendered = new Map(displayGroups.flatMap((group) => group.type === 'single' ? [[group.message.id, group.message] as const] : []));
+    let n = 0;
+    for (const entry of queuedMessages ?? []) {
+      const row = entry.clientMessageId ? rendered.get(entry.clientMessageId) : undefined;
+      if (row && !(row.type === 'user_input' && row.notSent !== undefined)) positions.set(row.id, ++n);
+    }
+    return n > 1 ? positions : new Map<string, number>();
+  }, [queuedMessages, displayGroups]);
 
   // #5517: map every message id (and each id inside an activity group) to its
   // FlatList row index so search-match scroll can target a row by index. Kept
@@ -673,7 +703,8 @@ function ChatViewForSession({
               questionGated={gatedQuestionIds.has(msg.id)}
               questionWaiting={waitingQuestionIds.has(msg.id)}
               message={msg}
-              queued={msg.type === 'user_input' && (queuedIds?.has(msg.id) ?? false)}
+              queued={queuedIds?.has(msg.id) ?? false}
+              queuePosition={queuePositions.get(msg.id)}
               onCancelQueued={onCancelQueued}
               onEditQueued={onEditQueued}
               onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
@@ -722,6 +753,7 @@ function ChatViewForSession({
       gatedQuestionIds,
       waitingQuestionIds,
       queuedIds,
+      queuePositions,
       onCancelQueued,
       onEditQueued,
       onRestoreNotSent,

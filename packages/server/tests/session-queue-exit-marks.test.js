@@ -237,10 +237,10 @@ describe('the snapshot names each dropped follow-up\'s reason (#9981)', () => {
       }
       const refused = await snapFor('s1')
       assert.deepEqual(refused.droppedClientMessageIds, ['q-refused'])
-      assert.deepEqual(refused.droppedNotSent, [{ clientMessageId: 'q-refused', reason: 'refused' }])
+      assert.deepEqual(refused.droppedNotSent, [{ clientMessageId: 'q-refused', reason: 'refused', origin: 'user' }])
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(refused).success, true)
       const started = await snapFor('s2')
-      assert.deepEqual(started.droppedNotSent, [{ clientMessageId: 'q-start', reason: 'start_failed' }])
+      assert.deepEqual(started.droppedNotSent, [{ clientMessageId: 'q-start', reason: 'start_failed', origin: 'user' }])
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(started).success, true)
     } finally {
       mgr.destroyAll()

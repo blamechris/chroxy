@@ -2207,6 +2207,7 @@ export function SessionScreen() {
                   streamingMessageId={streamingMessageId}
                   queuedIds={queuedIds}
                   onCancelQueued={handleCancelQueued}
+                  queuedMessages={queuedMessages}
                   onEditQueued={handleEditQueued}
                   onRestoreNotSent={handleRestoreNotSent}
                   restorableNotSentIds={restorableNotSentIds}
@@ -2248,6 +2249,7 @@ export function SessionScreen() {
               streamingMessageId={streamingMessageId}
               queuedIds={queuedIds}
               onCancelQueued={handleCancelQueued}
+              queuedMessages={queuedMessages}
               onEditQueued={handleEditQueued}
               onRestoreNotSent={handleRestoreNotSent}
               restorableNotSentIds={restorableNotSentIds}

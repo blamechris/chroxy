@@ -3657,6 +3657,7 @@ export function App() {
                         revealMessage={activePendingJump?.permission}
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
+                        queuedMessages={queuedMessages}
                         onEditQueued={onEditQueued}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
@@ -3721,6 +3722,7 @@ export function App() {
                         revealMessage={activePendingJump?.permission}
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
+                        queuedMessages={queuedMessages}
                         onEditQueued={onEditQueued}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
