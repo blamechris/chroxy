@@ -5,6 +5,7 @@ import { WebSocketServer } from 'ws'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
+import { createRequire } from 'module'
 import { PagesStore } from './pages-store.js'
 import { ShellApprovalStore } from './shell-approval-store.js'
 import { finalizeShellCreate } from './handlers/session-handlers.js'
@@ -99,6 +100,99 @@ export function resolvePendingConnectionsPerSource(value) {
 // One log line per this many milliseconds for refused upgrades; the ones in
 // between are counted and reported in the next line.
 const PREAUTH_REFUSAL_LOG_INTERVAL_MS = 10_000
+
+// What a connection may send before it authenticates: login and pairing frames
+// are a few KB at most. The largest a real client sends is an auth carrying its
+// history-cursor map, about 4 KB at 64 cursors (MAX_CLIENT_HISTORY_CURSORS in
+// store-core, MAX_HISTORY_CURSORS in ws-auth.js). The auth schema's own maximum
+// can exceed PRE_AUTH_MAX_FRAME_BYTES; the cap wins by design. A pair_request
+// connection waits for approval without sending and is closed by the auth
+// timeout like any other connection that has not authenticated. An over-size
+// frame, or more frames than the allowance in a window, closes the connection
+// before the frame is parsed. Authenticated connections keep the general limits.
+export const PRE_AUTH_MAX_FRAME_BYTES = 64 * 1024
+export const PRE_AUTH_FRAME_WINDOW_MS = 10_000
+export const PRE_AUTH_MAX_FRAMES_PER_WINDOW = 20
+// Chunks the receiver may hold for one incomplete frame before login. A login
+// frame arrives in a few chunks; ws's general default is 262,144.
+export const PRE_AUTH_MAX_BUFFERED_CHUNKS = 1024
+// How long a connection that has not authenticated has to finish a closing
+// handshake the server started, before its socket is dropped.
+export const PRE_AUTH_CLOSE_GRACE_MS = 1000
+const AUTH_TIMEOUT_MS = 10_000
+
+let wsVersion = 'unknown'
+try { wsVersion = createRequire(import.meta.url)('ws/package.json').version } catch { /* no package.json export */ }
+
+// ws Receiver states (lib/receiver.js) that dropBeforeLogin relies on. They are
+// internal, so the receiver is only rewound on a ws release whose numbering has
+// been checked; elsewhere a drop falls back to the payload caps and terminate.
+const RECEIVER_STATES_CHECKED_FOR = new Set(['8.23.1'])
+const RECEIVER_GET_INFO = 0
+const RECEIVER_INFLATING = 5
+const RECEIVER_DEFER_EVENT = 6
+const CLOSE_OPCODE = 0x08
+
+/** Whether `receiver` has the fields dropBeforeLogin uses to discard input. */
+function receiverCanDiscard(receiver) {
+  return RECEIVER_STATES_CHECKED_FOR.has(wsVersion) && Boolean(receiver) && Array.isArray(receiver._buffers) && Number.isFinite(receiver._bufferedBytes) &&
+    typeof receiver._loop === 'boolean' && Number.isFinite(receiver._opcode) && Number.isFinite(receiver._state)
+}
+
+const droppedBeforeLogin = new WeakSet()
+
+/**
+ * Drop the socket of a connection that has never logged in, and discard what
+ * ws has read from it but not yet parsed. The receiver is put in the state ws
+ * itself uses after a close frame, in which every further write is discarded
+ * unparsed; a message being inflated may finish once. The payload caps go to 1
+ * byte (ws treats 0 as unlimited) so an inflation in progress stops at its
+ * next chunk.
+ */
+function dropBeforeLogin(ws) {
+  droppedBeforeLogin.add(ws)
+  const receiver = ws._receiver
+  if (receiverCanDiscard(receiver)) {
+    receiver._buffers.length = 0
+    receiver._bufferedBytes = 0
+    receiver._loop = false
+    receiver._opcode = CLOSE_OPCODE
+    if (receiver._state !== RECEIVER_INFLATING && receiver._state !== RECEIVER_DEFER_EVENT) receiver._state = RECEIVER_GET_INFO
+  }
+  if (receiver && Number.isFinite(receiver._maxPayload)) receiver._maxPayload = 1
+  const deflate = ws._extensions?.['permessage-deflate']
+  if (deflate && Number.isFinite(deflate._maxPayload)) deflate._maxPayload = 1
+  try { ws.terminate() } catch { /* already gone */ }
+}
+
+const boundedCloses = new WeakSet()
+
+/**
+ * Bound the closing handshake of a connection that has never logged in: its
+ * socket is dropped if the handshake has not finished within
+ * PRE_AUTH_CLOSE_GRACE_MS. A frame that arrives meanwhile drops it at once
+ * (see the connection handler). Idempotent; nothing to do once closed.
+ */
+function boundCloseBeforeLogin(ws) {
+  if (ws.readyState === 3 || boundedCloses.has(ws)) return
+  boundedCloses.add(ws)
+  const timer = setTimeout(() => dropBeforeLogin(ws), PRE_AUTH_CLOSE_GRACE_MS)
+  timer.unref()
+  ws.once('close', () => clearTimeout(timer))
+}
+
+/** Close a connection that has never logged in, with the bounded handshake above. */
+function closeBeforeLogin(ws, code, reason) {
+  boundCloseBeforeLogin(ws)
+  ws.close(code, reason)
+}
+
+/** Byte length of a `ws` message payload (Buffer, ArrayBuffer, Buffer[] or string). */
+function rawByteLength(raw) {
+  if (typeof raw === 'string') return Buffer.byteLength(raw)
+  if (Array.isArray(raw)) return raw.reduce((n, b) => n + b.length, 0)
+  return raw.byteLength ?? raw.length ?? 0
+}
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -759,6 +853,7 @@ export class WsServer {
     // preAuthSource). Local connections are limited by this alone.
     this._maxPendingConnectionsPerSource = resolvePendingConnectionsPerSource(maxPendingConnectionsPerSource)
     this._preAuthRefusalLog = { lastAt: 0, suppressed: 0 }
+    this._warnedPreAuthLimits = false
     // #5356 (visibility layer): exposure snapshot surfaced in auth_ok so the
     // dashboard can warn about non-loopback binds / public quick tunnels.
     // _boundHost is set in start(); _quickTunnelActive by server-cli when a
@@ -2607,6 +2702,27 @@ export class WsServer {
         log.info(`Client ${clientId} auto-authenticated (--no-auth)`)
       }
 
+      // Whether this connection has ever completed login. The pre-login bounds
+      // below apply only until then: a connection that logged in and was later
+      // signed out keeps the general behaviour.
+      let loggedIn = !this.authRequired
+      const beforeFirstLogin = () => {
+        if (!loggedIn && this.clients.get(ws)?.authenticated) loggedIn = true
+        return !loggedIn
+      }
+
+      // Every close of this connection that starts before its first login (an
+      // auth or pairing failure, a limit, the auth timeout, a receiver error
+      // inside ws, the peer's own close) gets the bounded handshake of
+      // boundCloseBeforeLogin.
+      if (this.authRequired) {
+        const startClose = ws.close
+        ws.close = (...args) => {
+          if (beforeFirstLogin()) boundCloseBeforeLogin(ws)
+          return startClose.apply(ws, args)
+        }
+      }
+
       // Auto-disconnect if not authenticated within 10s (skip when auth is disabled)
       const authTimeout = this.authRequired
         ? setTimeout(() => {
@@ -2615,13 +2731,85 @@ export class WsServer {
               this._send(ws, { type: 'auth_fail', reason: 'timeout' })
               ws.close()
             }
-          }, 10_000)
+          }, this._authTimeoutMs ?? AUTH_TIMEOUT_MS)
         : null
 
+      // Bound assembly, fragment count and inflation before login. ws has no
+      // per-connection setters, so check its internals and warn once per server
+      // if they change. Message-level checks remain active in that case.
+      const receiver = ws._receiver
+      const deflate = ws._extensions?.['permessage-deflate']
+      const capPayload = receiver && Number.isFinite(receiver._maxPayload)
+      const capFragments = receiver && Number.isFinite(receiver._maxFragments)
+      const capChunks = receiver && Number.isFinite(receiver._maxBufferedChunks)
+      const capDeflate = deflate && Number.isFinite(deflate._maxPayload)
+      const generalChunks = capChunks ? receiver._maxBufferedChunks : 0
+      let preAuthLimitsActive = this.authRequired
+      if (preAuthLimitsActive) {
+        const maxPayload = Math.min(this._maxPayload, PRE_AUTH_MAX_FRAME_BYTES)
+        // A message may use at most the same number of fragments as the frame
+        // allowance. Zero is ws's general unlimited-fragments setting.
+        const maxFragments = this.wss.options.maxFragments > 0
+          ? Math.min(this.wss.options.maxFragments, PRE_AUTH_MAX_FRAMES_PER_WINDOW)
+          : PRE_AUTH_MAX_FRAMES_PER_WINDOW
+        if (capPayload) receiver._maxPayload = maxPayload
+        if (capFragments) receiver._maxFragments = maxFragments
+        // Zero is ws's unlimited setting here too.
+        if (capChunks) receiver._maxBufferedChunks = generalChunks > 0 ? Math.min(generalChunks, PRE_AUTH_MAX_BUFFERED_CHUNKS) : PRE_AUTH_MAX_BUFFERED_CHUNKS
+        if (capDeflate) deflate._maxPayload = maxPayload
+        if ((!capPayload || !capFragments || !capChunks || !receiverCanDiscard(receiver) || (deflate && !capDeflate)) && !this._warnedPreAuthLimits) {
+          this._warnedPreAuthLimits = true
+          log.warn(`ws ${wsVersion}: pre-login receiver/deflate limits unavailable; message-level size and frame-count checks remain active`)
+        }
+      }
+      let preAuthWindowStart = 0
+      let preAuthFrames = 0
+      // One allowance for everything a connection sends before its first login:
+      // data messages and protocol ping/pong frames. Returns true when it is spent.
+      const preAuthAllowanceSpent = () => {
+        const now = Date.now()
+        if (now - preAuthWindowStart >= PRE_AUTH_FRAME_WINDOW_MS) {
+          preAuthWindowStart = now
+          preAuthFrames = 0
+        }
+        return ++preAuthFrames > PRE_AUTH_MAX_FRAMES_PER_WINDOW
+      }
+      // A connection that has never logged in and is already closing gets no
+      // further frames handled: the first one drops its socket.
+      const endIfClosingBeforeLogin = () => {
+        if (ws.readyState === 1 || !beforeFirstLogin()) return false
+        dropBeforeLogin(ws)
+        return true
+      }
+      const controlFrame = () => {
+        if (endIfClosingBeforeLogin()) return
+        if (ws.readyState === 1 && beforeFirstLogin() && preAuthAllowanceSpent()) {
+          log.warn('Closing a connection that sent too many frames before login')
+          closeBeforeLogin(ws, 1008, 'too many frames before login')
+        }
+      }
+      ws.on('ping', controlFrame)
+      ws.on('pong', controlFrame)
+
       ws.on('message', (raw) => {
+        if (endIfClosingBeforeLogin()) return
         // Once a close has begun (e.g. after an auth failure) frames already in
         // flight must not be dispatched.
         if (ws.readyState !== 1) return
+        // Before login: bound what is read and how often, ahead of any decoding
+        // or parsing (see PRE_AUTH_MAX_FRAME_BYTES).
+        if (beforeFirstLogin()) {
+          if (rawByteLength(raw) > PRE_AUTH_MAX_FRAME_BYTES) {
+            log.warn('Closing a connection that sent an over-size frame before login')
+            closeBeforeLogin(ws, 1009, 'frame too large before login')
+            return
+          }
+          if (preAuthAllowanceSpent()) {
+            log.warn('Closing a connection that sent too many frames before login')
+            closeBeforeLogin(ws, 1008, 'too many frames before login')
+            return
+          }
+        }
         let msg
         try {
           msg = JSON.parse(raw.toString())
@@ -2692,6 +2880,15 @@ export class WsServer {
             // Best-effort — client may already be disconnected
           }
         })
+        // Login/pairing handling is synchronous. Restore exactly once, before
+        // the receiver proceeds to the next message (even in the same read).
+        if (preAuthLimitsActive && !beforeFirstLogin()) {
+          preAuthLimitsActive = false
+          if (capPayload) receiver._maxPayload = this._maxPayload
+          if (capFragments) receiver._maxFragments = this.wss.options.maxFragments
+          if (capChunks) receiver._maxBufferedChunks = generalChunks
+          if (capDeflate) deflate._maxPayload = this._maxPayload
+        }
       })
 
       ws.on('close', () => {
@@ -2726,7 +2923,17 @@ export class WsServer {
       })
 
       ws.on('error', (err) => {
+        // Input refused after the socket was dropped (dropBeforeLogin).
+        if (droppedBeforeLogin.has(ws)) {
+          log.debug(`Client error after a pre-login drop: ${err.message}`)
+          return
+        }
         log.error(`Client error: ${err.message}`)
+        if (beforeFirstLogin()) {
+          // Receiver errors may already have started ws's closing handshake.
+          // Apply the same grace period as other pre-login limit closures.
+          closeBeforeLogin(ws, 1008, 'invalid frame before login')
+        }
       })
     })
 
