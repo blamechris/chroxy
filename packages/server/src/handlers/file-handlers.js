@@ -140,30 +140,34 @@ function handleGetDiff(ws, client, msg, ctx) {
 
 function handleGitStatus(ws, client, msg, ctx) {
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitStatus(ws, entry?.cwd || null, { confineToCwd: isBoundClient(client) })
+  ctx.services.fileOps.gitStatus(ws, entry?.cwd || null, { confineToCwd: isBoundClient(client), ...gitWorktreeOptions(entry) })
 }
 
 function handleGitBranches(ws, client, msg, ctx) {
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitBranches(ws, entry?.cwd || null, { confineToCwd: isBoundClient(client) })
+  ctx.services.fileOps.gitBranches(ws, entry?.cwd || null, { confineToCwd: isBoundClient(client), ...gitWorktreeOptions(entry) })
+}
+
+function gitWorktreeOptions(entry) {
+  return entry?.worktreePath ? { worktreeRoot: entry.worktreePath } : {}
 }
 
 function handleGitStage(ws, client, msg, ctx) {
   if (rejectMutationIfBound(ws, client, msg, ctx, 'git_stage')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitStage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client))
+  ctx.services.fileOps.gitStage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry))
 }
 
 function handleGitUnstage(ws, client, msg, ctx) {
   if (rejectMutationIfBound(ws, client, msg, ctx, 'git_unstage')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitUnstage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client))
+  ctx.services.fileOps.gitUnstage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry))
 }
 
 function handleGitCommit(ws, client, msg, ctx) {
   if (rejectMutationIfBound(ws, client, msg, ctx, 'git_commit')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitCommit(ws, msg.message, entry?.cwd || null, authorizedFor(ctx, client))
+  ctx.services.fileOps.gitCommit(ws, msg.message, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry))
 }
 
 function handleGitCreatePr(ws, client, msg, ctx) {
@@ -177,6 +181,7 @@ function handleGitCreatePr(ws, client, msg, ctx) {
     { title: msg.title, body: msg.body, base: msg.base, draft: msg.draft },
     entry?.cwd || null,
     authorizedFor(ctx, client),
+    gitWorktreeOptions(entry),
   )
 }
 

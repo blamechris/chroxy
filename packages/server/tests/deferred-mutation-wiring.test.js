@@ -44,12 +44,12 @@ describe('handlers pass the connection authority to the work they start', () => 
   it('file handlers: write, append, stage, unstage, commit, create PR', async () => {
     const f = flag()
     const grabbed = {}
-    const grab = (name) => createSpy((...args) => { grabbed[name] = args[args.length - 1] })
-    // write_file and append_memory also carry a trailing options bag (#8337); the authority is the function.
+    // write_file and append_memory (#8337) and the Git mutations (#10141) also carry a trailing
+    // options bag; the authority is the function.
     const grabFn = (name) => createSpy((...args) => { grabbed[name] = args.find((a) => typeof a === 'function') })
     const fileOps = {
-      writeFile: grabFn('write'), appendMemory: grabFn('append'), gitStage: grab('stage'),
-      gitUnstage: grab('unstage'), gitCommit: grab('commit'), gitCreatePR: grab('pr'),
+      writeFile: grabFn('write'), appendMemory: grabFn('append'), gitStage: grabFn('stage'),
+      gitUnstage: grabFn('unstage'), gitCommit: grabFn('commit'), gitCreatePR: grabFn('pr'),
     }
     const ctx = nsCtx({
       isConnectionAuthorized: () => f.ok,

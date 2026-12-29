@@ -8,10 +8,12 @@ import { WsServer } from '../src/ws-server.js'
 import { validateCwdAllowed } from '../src/handler-utils.js'
 import { createGitOps } from '../src/ws-file-ops/git.js'
 import { createFileOps } from '../src/ws-file-ops/index.js'
+import { configPath } from '../src/config-dir.js'
+import { fileHandlers } from '../src/handlers/file-handlers.js'
 import { GIT, disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
 
 describe('Git uses the session creation cwd policy (#9935)', () => {
-  let root, startup, sibling, outside, outsideHome, protectedCwd, subdir, server
+  let root, startup, sibling, outside, outsideHome, protectedCwd, subdir, worktree, otherWorktree, configRepo, server
   const replies = []
   const ws = {}
   const git = (cwd, ...args) => execFileSync(GIT, args, { cwd, encoding: 'utf8', stdio: 'pipe' })
@@ -26,7 +28,10 @@ describe('Git uses the session creation cwd policy (#9935)', () => {
     outside = join(root, 'outside')
     outsideHome = mkdtempSync(join(tmpdir(), 'git-default-cwd-'))
     protectedCwd = join(homedir(), '.ssh', 'git-cwd-policy')
-    for (const cwd of [startup, sibling, outside, outsideHome, protectedCwd]) {
+    worktree = configPath('worktrees', 'git-cwd-policy-session')
+    otherWorktree = configPath('worktrees', 'git-cwd-policy-other')
+    configRepo = configPath('git-cwd-policy-repo')
+    for (const cwd of [startup, sibling, outside, outsideHome, protectedCwd, worktree, otherWorktree, configRepo]) {
       mkdirSync(join(cwd, 'sub'), { recursive: true })
       git(cwd, 'init', '-b', 'main')
       disableRepoAutoGc(cwd)
@@ -41,16 +46,21 @@ describe('Git uses the session creation cwd policy (#9935)', () => {
     }
     subdir = join(sibling, 'sub')
     symlinkSync(join(startup, 'file.txt'), join(subdir, 'escape.txt'))
+    symlinkSync(join(otherWorktree, 'file.txt'), join(worktree, 'escape.txt'))
+    symlinkSync(otherWorktree, join(worktree, 'escape-dir'))
+    symlinkSync(configRepo, configPath('worktrees', 'git-cwd-policy-escape'))
   })
 
   after(() => {
     if (root) rmDirRobust(root)
     if (outsideHome) rmDirRobust(outsideHome)
     if (protectedCwd) rmDirRobust(protectedCwd)
+    for (const cwd of [worktree, otherWorktree, configRepo]) if (cwd) rmDirRobust(cwd)
+    unlinkSync(configPath('worktrees', 'git-cwd-policy-escape'))
   })
 
   beforeEach(() => {
-    for (const cwd of [startup, sibling, outside, outsideHome, protectedCwd]) git(cwd, 'reset', '--mixed', 'HEAD')
+    for (const cwd of [startup, sibling, outside, outsideHome, protectedCwd, worktree, otherWorktree, configRepo]) git(cwd, 'reset', '--mixed', 'HEAD')
     replies.length = 0
     // Exercise the production factory wiring without starting a listener.
     server = new WsServer({
@@ -178,6 +188,113 @@ describe('Git uses the session creation cwd policy (#9935)', () => {
         } finally {
           unlinkSync(alias)
         }
+      })
+    }
+  }
+
+  const invokeWorktree = (op, cwd, worktreeRoot = worktree) => op === 'gitStage'
+    ? server._fileOps.gitStage(ws, ['file.txt'], cwd, undefined, { worktreeRoot })
+    : server._fileOps.gitStatus(ws, cwd, { worktreeRoot })
+
+  function invokeHandler(op, entry, msg = {}) {
+    let pending
+    const ctx = {
+      sessions: { sessionManager: { getSession: () => entry } },
+      services: { fileOps: { [op]: (...args) => { pending = server._fileOps[op](...args) } } },
+    }
+    fileHandlers[op === 'gitStage' ? 'git_stage' : 'git_status'](ws, { activeSessionId: 'session' }, { files: ['file.txt'], ...msg }, ctx)
+    return pending
+  }
+
+  for (const op of ['gitStatus', 'gitStage']) {
+    it(`${op} uses the session entry worktree through the file handler`, async () => {
+      await invokeHandler(op, { cwd: worktree, worktreePath: worktree }, { worktreeRoot: configRepo })
+      assert.equal(last().error, null)
+      if (op === 'gitStage') assert.equal(git(worktree, 'diff', '--cached', '--name-only').trim(), 'file.txt')
+      else assert.ok(last().unstaged.some((entry) => entry.path === 'file.txt'))
+    })
+
+    it(`${op} ignores client worktree paths for a non-worktree session`, async () => {
+      const beforeIndex = index(worktree)
+      await invokeHandler(op, { cwd: worktree, worktreePath: null }, {
+        cwd: worktree, worktreePath: worktree, worktreeRoot: worktree,
+      })
+      assert.ok(last().error?.includes('Access denied'), last().error)
+      assert.equal(index(worktree), beforeIndex)
+    })
+
+    it(`${op} allows the recorded worktree when the default cwd excludes the config dir`, async () => {
+      assert.ok(validateCwdAllowed(worktree, server.config), 'creation must still deny the config directory')
+      await invokeWorktree(op, worktree)
+      assert.equal(last().error, null)
+      if (op === 'gitStage') {
+        assert.equal(git(worktree, 'diff', '--cached', '--name-only').trim(), 'file.txt')
+        assert.equal(git(startup, 'diff', '--cached', '--name-only'), '')
+      } else {
+        assert.ok(last().unstaged.some((entry) => entry.path === 'file.txt'))
+      }
+    })
+
+    it(`${op} confines worktree authorization to the recorded root`, async () => {
+      await invokeWorktree(op, worktree)
+      assert.equal(last().error, null, 'positive control: the owned worktree is allowed')
+      for (const cwd of [otherWorktree, configRepo, join(worktree, 'escape-dir')]) {
+        const beforeIndex = index(cwd)
+        await invokeWorktree(op, cwd)
+        assert.equal(last().error, 'Access denied: git operations are restricted to the workspace directory')
+        assert.equal(index(cwd), beforeIndex)
+      }
+    })
+
+    it(`${op} refuses a recorded worktree root outside the expected worktrees directory`, async () => {
+      await invokeWorktree(op, worktree)
+      assert.equal(last().error, null, 'positive control: the owned worktree is allowed')
+      for (const invalidRoot of [configRepo, configPath('worktrees', 'git-cwd-policy-escape'), configPath('worktrees')]) {
+        const cwd = invalidRoot === configPath('worktrees') ? worktree : configRepo
+        const beforeIndex = index(cwd)
+        await invokeWorktree(op, cwd, invalidRoot)
+        assert.ok(last().error?.includes('Access denied'), last().error)
+        assert.equal(last().error.includes(cwd), false, 'errors must not expose absolute paths')
+        assert.equal(index(cwd), beforeIndex)
+      }
+    })
+
+    it(`${op} re-checks the cached execution cwd against the recorded worktree`, async () => {
+      const alias = join(worktree, 'cached-alias')
+      symlinkSync(otherWorktree, alias)
+      try {
+        await server._fileOps.readFile(ws, 'file.txt', alias)
+        assert.equal(last().error, null)
+        unlinkSync(alias)
+        symlinkSync(join(worktree, 'sub'), alias)
+        await invokeWorktree(op, worktree)
+        assert.equal(last().error, null, 'positive control: worktree authorization is active')
+        const beforeIndex = index(otherWorktree)
+        await invokeWorktree(op, alias)
+        assert.ok(last().error?.includes('Access denied'), last().error)
+        assert.equal(index(otherWorktree), beforeIndex)
+      } finally {
+        unlinkSync(alias)
+      }
+    })
+  }
+
+  for (const op of ['gitStage', 'gitUnstage']) {
+    for (const file of ['../git-cwd-policy-other/file.txt', 'escape.txt']) {
+      it(`${op} keeps per-file confinement in an authorized worktree for ${file}`, async () => {
+        await invokeWorktree('gitStage', worktree)
+        assert.equal(last().error, null, 'positive control: ordinary worktree files can be staged')
+        if (op === 'gitUnstage') {
+          git(worktree, 'add', '--', 'escape.txt')
+          await server._fileOps.gitUnstage(ws, ['file.txt'], worktree, undefined, { worktreeRoot: worktree })
+          assert.equal(last().error, null)
+        }
+        const beforeIndex = index(worktree)
+        const beforeOtherIndex = index(otherWorktree)
+        await server._fileOps[op](ws, [file], worktree, undefined, { worktreeRoot: worktree })
+        assert.ok(last().error?.includes('Access denied'), last().error)
+        assert.equal(index(worktree), beforeIndex)
+        assert.equal(index(otherWorktree), beforeOtherIndex)
       })
     }
   }
