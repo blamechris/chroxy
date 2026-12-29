@@ -368,7 +368,24 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
         // caller's teardown still runs, as it did when the drain was one block.
         settle(true);
       };
-      slice();
+      // `slice()` can only throw from `t.schedule` (the frame handlers and the
+      // batch's flush are caught inside it), and that runs before any continuation
+      // exists, so there is nothing orphaned to run later. What WOULD be left is
+      // this drain stuck in `draining` with its waiting frames: end it here (its
+      // callbacks get `completed: false`) and let the caller's catch run the teardown.
+      try {
+        slice();
+      } catch (err) {
+        // (assigned inside `slice`, which TypeScript's flow analysis cannot see)
+        const pending = cancelSlice as (() => void) | null;
+        if (pending) { pending(); cancelSlice = null; }
+        if (o.draining) {
+          stats.framesDropped += taken.length - next;
+          next = taken.length;
+          settle(false);
+        }
+        throw err;
+      }
     },
     reset() {
       // A drain in progress (a drained frame disconnected) stops too.

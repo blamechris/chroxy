@@ -1889,6 +1889,11 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // rather than closed: replaced by a new connect (`retireSocket`), a
       // handshake timeout, user Disconnect or Forget, and the fail-closed
       // crypto paths in `processFrame`.
+      // Clear the handshake timer as the drain starts, so a long sliced drain cannot
+      // let it fire first. Only for the CURRENT attempt (as the teardown's own clear
+      // below, after its stale guard): a late stale close must not cancel the timer of
+      // the attempt that replaced this one.
+      if (myAttemptId === connectionAttemptId) clearHandshakeTimer();
       drainClosingSocket(frameOwner, () => {
         stopHeartbeat();
 
@@ -1998,6 +2003,8 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     socket.onerror = (event: Event) => {
       // #9925 — same as onclose: the errored socket's queued frames are applied
       // before its teardown (the close that pairs with this error finds none).
+      // Same early clear as onclose (current attempt only).
+      if (myAttemptId === connectionAttemptId) clearHandshakeTimer();
       drainClosingSocket(frameOwner, () => {
         // Stale socket from a previous connection attempt — ignore
         if (myAttemptId !== connectionAttemptId) return;

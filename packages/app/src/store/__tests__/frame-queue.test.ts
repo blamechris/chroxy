@@ -289,6 +289,35 @@ describe('frame queue drain (#9925: a closed socket\'s frames are applied before
     expect(h.seen).toHaveLength(done);
   });
 
+  it('a scheduler that throws while the first slice yields settles the drain as not completed and rethrows', () => {
+    let clock = 0;
+    let broken = false;
+    const q = createFrameQueue({
+      timing: () => ({
+        now: () => clock,
+        budgetMs: 2,
+        schedule() {
+          if (broken) throw new Error('no scheduler');
+          return () => undefined;
+        },
+      }),
+      batch: (fn) => fn(),
+    });
+    const seen: unknown[] = [];
+    const owner = q.createOwner((d) => { seen.push(d); clock += 1; });
+    // Two frames run live and spend the slice; the other four wait.
+    for (let i = 1; i <= 6; i++) q.enqueue(owner, i);
+    expect(q.pending).toBe(4);
+    broken = true;
+    const settled: boolean[] = [];
+    expect(() => q.drain(owner, (c) => settled.push(c))).toThrow('no scheduler');
+    // The drain is over (not stuck mid-way) and the caller's catch owns the teardown.
+    expect(settled).toEqual([false]);
+    const again: boolean[] = [];
+    q.drain(owner, (c) => again.push(c));
+    expect(again).toEqual([true]);
+  });
+
   it('leaves other owners\' frames queued in order, and ignores the drained owner\'s later frames', () => {
     const h = harness(2);
     const a = h.queue.createOwner(h.processor('a'));
