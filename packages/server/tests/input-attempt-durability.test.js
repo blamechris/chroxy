@@ -232,7 +232,7 @@ for (const outcome of [
 }
 
 it('reserves blocks once, skips empty inputs, and restores above the unused reservation', async () => {
-  await withSession(async ({ manager, makeManager, connect, sid }) => {
+  await withSession(async ({ manager, makeManager, connect }) => {
     const connection = connect(manager)
     const flush = manager._flushPersistOrWarn.bind(manager)
     let writes = 0
