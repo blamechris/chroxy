@@ -2228,3 +2228,26 @@ describe('ThinkingDots', () => {
     expect(dots.length).toBe(3)
   })
 })
+
+  it('renders a queued daemon wake as a system item with Cancel only, alongside an editable user send (#10147)', () => {
+    const onCancelQueued = vi.fn()
+    const { container, rerender } = render(<ChatView
+      messages={[{ id: 'uin-1', type: 'user_input', content: 'mine', timestamp: 1 }, { id: 'srv-wake', type: 'user_input', content: 'old nudge', timestamp: 2 }]}
+      isStreaming={false}
+      queuedIds={new Set(['srv-wake', 'uin-1'])}
+      queuedMessages={[
+        { clientMessageId: 'srv-wake', text: 'internal nudge', queuedAt: 2, status: 'confirmed', origin: 'daemon' },
+        { clientMessageId: 'uin-1', text: 'mine', queuedAt: 1, status: 'confirmed', origin: 'user' },
+      ]}
+      onCancelQueued={onCancelQueued} onEditQueued={vi.fn()}
+    />)
+    expect(screen.getByText('Daemon wake').closest('.msg-row-system')).not.toBeNull()
+    expect(container.querySelector('[data-testid="msg-srv-wake"] .msg.user')).toBeNull()
+    expect(screen.queryByTestId('msg-queued-edit-srv-wake')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('msg-queued-cancel-srv-wake'))
+    expect(onCancelQueued).toHaveBeenCalledWith('srv-wake')
+    expect(screen.getByTestId('msg-queued-edit-uin-1')).toBeInTheDocument()
+    expect(screen.getByTestId('msg-queued-cancel-uin-1')).toBeInTheDocument()
+    rerender(<ChatView messages={[]} isStreaming={false} queuedMessages={[]} />)
+    expect(screen.queryByText('Daemon wake')).not.toBeInTheDocument()
+  })

@@ -358,6 +358,8 @@ export interface DevPreviewRequestState {
  *   in-flight optimistic entry from a server-confirmed one.
  */
 export interface QueuedSessionMessage {
+  /** Missing on legacy entries; treated as a user send. */
+  origin?: 'user' | 'daemon';
   clientMessageId?: string;
   text: string;
   queuedAt: number;

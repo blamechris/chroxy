@@ -1314,6 +1314,7 @@ function handleInterrupt(ws, client, msg, ctx) {
 function handleCancelQueued(ws, client, msg, ctx) {
   const entry = resolveSession(ctx, msg, client)
   if (entry) {
+    // Server-assigned ids are accepted on purpose: the user may dismiss a queued daemon wake.
     const cancelled = entry.session.cancelQueuedMessage(msg.clientMessageId)
     log.info(`cancel_queued ${msg.clientMessageId} from ${client.id} → ${cancelled ? 'removed' : 'no-op (not queued)'}`)
     if (!cancelled) {

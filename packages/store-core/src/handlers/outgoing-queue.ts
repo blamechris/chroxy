@@ -842,6 +842,7 @@ export function handleMessageQueued(
   msg: Record<string, unknown>,
   activeSessionId: string | null,
 ): QueuedMessagesBuilder | null {
+  const origin = msg.origin === 'daemon' || msg.origin === 'user' ? msg.origin : undefined
   const text = msg.text
   // Only the TYPE is guarded — an empty-string text is a valid queued entry
   // (attachment-only sends carry `text: ''` from the server; see the
@@ -911,17 +912,18 @@ export function handleMessageQueued(
         if (existing) {
           // No-op (referential equality) when already confirmed with identical
           // text — a duplicate message_queued must not churn the array.
-          if (existing.status === 'confirmed' && existing.text === text && !(atFront && idx > 0)) {
+          if (existing.status === 'confirmed' && existing.text === text && (origin === undefined || existing.origin === origin) && !(atFront && idx > 0)) {
             return { queuedMessages: reconcileQueueLength(current, queueLength, atFront ? existing : undefined) }
           }
           const next = current.slice()
-          next[idx] = { ...existing, text, status: 'confirmed' }
+          next[idx] = { ...existing, text, ...(origin ? { origin } : {}), status: 'confirmed' }
           if (atFront && idx > 0) next.splice(0, 0, ...next.splice(idx, 1))
           return { queuedMessages: reconcileQueueLength(next, queueLength, atFront ? next[0] : undefined) }
         }
       }
       const entry: QueuedSessionMessage = {
         clientMessageId,
+        ...(origin ? { origin } : {}),
         text,
         queuedAt: Date.now(),
         status: 'confirmed',
@@ -1119,6 +1121,10 @@ export function handleOutgoingQueueSnapshot(
   const sessionId = resolveSessionId(msg, activeSessionId)
   if (sessionId && getReplayWindowDepth(sessionId) > 0) return null
   const queuedIds = new Set(listed)
+  const daemonIds = new Set(parseSnapshotIds(msg.daemonClientMessageIds, 360) ?? [])
+  const originOf = (id: string) => Array.isArray(msg.daemonClientMessageIds)
+    ? (daemonIds.has(id) ? 'daemon' as const : 'user' as const)
+    : undefined
   const reasons = new Map<string, DequeueReason>()
   if (Array.isArray(msg.recentlyDequeued)) {
     for (const r of msg.recentlyDequeued as unknown[]) {
@@ -1163,6 +1169,7 @@ export function handleOutgoingQueueSnapshot(
       {
         sessionId,
         clientMessageId: m.clientMessageId,
+        origin: m.origin,
         reason: reasons.get(m.clientMessageId as string) ?? 'flush',
       },
       activeSessionId,
@@ -1205,8 +1212,11 @@ export function handleOutgoingQueueSnapshot(
             for (const id of listed) {
               if (held.has(id) || restored.has(id)) continue
               const bubble = messages.find((m) => m.type === 'user_input' && m.id === id)
-              if (!bubble || bubble.notSent !== undefined) continue
-              restored.set(id, { clientMessageId: id, text: bubble.content, queuedAt: bubble.timestamp, status: 'confirmed' })
+              if (daemonIds.has(id)) {
+                restored.set(id, { clientMessageId: id, text: '', queuedAt: bubble?.timestamp ?? 0, status: 'confirmed', origin: 'daemon' })
+              } else if (bubble && bubble.notSent === undefined) {
+                restored.set(id, { clientMessageId: id, text: bubble.content, queuedAt: bubble.timestamp, status: 'confirmed', ...(Array.isArray(msg.daemonClientMessageIds) ? { origin: 'user' as const } : {}) })
+              }
             }
             if (restored.size === 0) {
               // #10105: the daemon's order is the queue's order even when nothing was restored (it may
@@ -1240,16 +1250,16 @@ export function handleOutgoingQueueSnapshot(
       : {}),
     applyTo: (current) => {
       const gone = departed(current)
-      const unconfirmed = current.some(
-        (m) => m.status === 'pending' && hasId(m) && queuedIds.has(m.clientMessageId),
+      const needsUpdate = current.some(
+        (m) => hasId(m) && queuedIds.has(m.clientMessageId) && (m.status === 'pending' || (originOf(m.clientMessageId) !== undefined && m.origin !== originOf(m.clientMessageId))),
       )
-      if (gone.length === 0 && !unconfirmed) return { queuedMessages: current }
+      if (gone.length === 0 && !needsUpdate) return { queuedMessages: current }
       let next = current
       for (const m of gone) next = dequeueFor(m).applyTo(next).queuedMessages
-      if (unconfirmed) {
+      if (needsUpdate) {
         next = next.map((m) =>
-          m.status === 'pending' && hasId(m) && queuedIds.has(m.clientMessageId)
-            ? { ...m, status: 'confirmed' as const }
+          hasId(m) && queuedIds.has(m.clientMessageId)
+            ? { ...m, status: 'confirmed' as const, ...(originOf(m.clientMessageId) ? { origin: originOf(m.clientMessageId) } : {}) }
             : m,
         )
       }

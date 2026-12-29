@@ -282,6 +282,10 @@ export declare const ServerMessageQueuedSchema: z.ZodObject<{
     type: z.ZodLiteral<"message_queued">;
     sessionId: z.ZodString;
     clientMessageId: z.ZodOptional<z.ZodString>;
+    origin: z.ZodOptional<z.ZodEnum<{
+        daemon: "daemon";
+        user: "user";
+    }>>;
     text: z.ZodString;
     queueLength: z.ZodNumber;
     position: z.ZodOptional<z.ZodLiteral<"front">>;
@@ -299,6 +303,10 @@ export declare const ServerMessageDequeuedSchema: z.ZodObject<{
     type: z.ZodLiteral<"message_dequeued">;
     sessionId: z.ZodString;
     clientMessageId: z.ZodOptional<z.ZodString>;
+    origin: z.ZodOptional<z.ZodEnum<{
+        daemon: "daemon";
+        user: "user";
+    }>>;
     queueLength: z.ZodNumber;
     reason: z.ZodEnum<{
         interrupted: "interrupted";
@@ -325,9 +333,14 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
     type: z.ZodLiteral<"outgoing_queue_snapshot">;
     sessionId: z.ZodString;
     queuedClientMessageIds: z.ZodArray<z.ZodString>;
+    daemonClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
     queueLength: z.ZodNumber;
     recentlyDequeued: z.ZodArray<z.ZodObject<{
         clientMessageId: z.ZodString;
+        origin: z.ZodOptional<z.ZodEnum<{
+            daemon: "daemon";
+            user: "user";
+        }>>;
         reason: z.ZodEnum<{
             interrupted: "interrupted";
             flush: "flush";
@@ -339,6 +352,10 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
     droppedClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
     droppedNotSent: z.ZodOptional<z.ZodArray<z.ZodObject<{
         clientMessageId: z.ZodString;
+        origin: z.ZodOptional<z.ZodEnum<{
+            daemon: "daemon";
+            user: "user";
+        }>>;
         reason: z.ZodEnum<{
             refused: "refused";
             start_failed: "start_failed";

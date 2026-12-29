@@ -17,7 +17,7 @@
  * survives a row scrolling out of and back into the window.
  */
 import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, type ReactNode, type CSSProperties } from 'react'
-import { bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
+import { daemonQueuedMessages, type QueuedSessionMessage, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
 import { WorkingIndicator } from './WorkingIndicator'
 import { MarkdownBody } from './MarkdownBody'
 import { CopyButton } from './CopyButton'
@@ -247,6 +247,7 @@ export interface ChatViewProps {
    * interrupt). A `Set` of scalars keeps the per-row prop a stable boolean so
    * the row memo still skips unaffected rows.
    */
+  queuedMessages?: readonly QueuedSessionMessage[]
   queuedIds?: ReadonlySet<string>
   /** #5939: cancel a single queued follow-up by its message id (cancel_queued). */
   onCancelQueued?: (id: string) => void
@@ -670,7 +671,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
             {queuePosition != null && (
               <span className="msg-queued-position" data-testid={`msg-queued-position-${id}`}>#{queuePosition}</span>
             )}
-            {onEditQueued && (
+            {onEditQueued && type === 'user_input' && (
               <button
                 type="button"
                 className="msg-queued-edit"
@@ -706,7 +707,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
 /** #8231 — how long after a session/phase change an empty list is believed. */
 export const EMPTY_HINT_SETTLE_MS = 500
 
-function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, onRestoreNotSent, restorableNotSentIds, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
+function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, onRestoreNotSent, restorableNotSentIds, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
 
   // #8231 — settle window for the first-run hint: restarts whenever the
@@ -726,6 +727,13 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
       setSettledFor(null)
     }
   }, [settleKey])
+
+  const messages = useMemo<ChatViewMessage[]>(() => {
+    const daemonRows = daemonQueuedMessages(queuedMessages)
+    if (daemonRows.length === 0) return transcriptMessages
+    const ids = new Set(daemonRows.map((row) => row.id))
+    return [...transcriptMessages.filter((row) => !ids.has(row.id)), ...daemonRows]
+  }, [transcriptMessages, queuedMessages])
 
   // #6392 — 1-based send position for each queued follow-up, derived from the
   // ordered `messages` (queuedIds is an unordered Set). Only built when 2+ are

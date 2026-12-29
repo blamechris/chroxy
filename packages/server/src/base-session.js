@@ -9,7 +9,7 @@
 import { EventEmitter } from 'events'
 import { stillAuthorized } from './connection-authority.js'
 import { randomBytes } from 'crypto'
-import { SERVER_ASSIGNED_ID_PREFIX } from './server-assigned-message-id.js'
+import { SERVER_ASSIGNED_ID_PREFIX, isServerAssignedMessageId } from './server-assigned-message-id.js'
 import { resolveModelId } from './models.js'
 import { modelCommandMismatch, modelSwitchUnsupportedMessage } from './model-command.js'
 import {
@@ -1557,6 +1557,7 @@ export class BaseSession extends EventEmitter {
     }
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
+      origin: isServerAssignedMessageId(opts.clientMessageId) ? 'daemon' : 'user',
       text: typeof prompt === 'string' ? prompt : '',
       queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
     })
@@ -1650,16 +1651,17 @@ export class BaseSession extends EventEmitter {
    */
   _emitMessageDequeued(payload) {
     const { clientMessageId, reason } = payload
+    const origin = isServerAssignedMessageId(clientMessageId) ? 'daemon' : 'user'
     if (typeof clientMessageId === 'string' && clientMessageId.length > 0) {
       const at = this._queuedClientMessageIds.indexOf(clientMessageId)
       if (at !== -1) this._queuedClientMessageIds.splice(at, 1)
       if (!this._queuedClientMessageIds.includes(clientMessageId)) this._queuedFollowUpText.delete(clientMessageId)
-      this._recentDequeues.push({ clientMessageId, reason })
+      this._recentDequeues.push({ clientMessageId, reason, origin })
       if (this._recentDequeues.length > RECENT_DEQUEUES_MAX) {
         this._recentDequeues.splice(0, this._recentDequeues.length - RECENT_DEQUEUES_MAX)
       }
     }
-    this.emit('message_dequeued', payload)
+    this.emit('message_dequeued', { ...payload, origin })
   }
 
   /**
@@ -1682,6 +1684,7 @@ export class BaseSession extends EventEmitter {
     // is reconciled by id (`queuedClientMessageIds`, which still lists that item), never by count.
     return {
       queuedClientMessageIds: this._queuedClientMessageIds.filter(fits),
+      daemonClientMessageIds: [...new Set([...this._queuedClientMessageIds, ...this._recentDequeues.map((d) => d.clientMessageId)])].filter((id) => fits(id) && isServerAssignedMessageId(id)),
       queueLength: this._outgoingQueue.length,
       recentlyDequeued: this._recentDequeues.filter((d) => fits(d.clientMessageId)).map((d) => ({ ...d })),
     }
@@ -1913,6 +1916,7 @@ export class BaseSession extends EventEmitter {
     }
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
+      origin: isServerAssignedMessageId(opts.clientMessageId) ? 'daemon' : 'user',
       text: typeof prompt === 'string' ? prompt : '',
       queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
       // #10105: tell clients this item sits at the FRONT (not the back) of the queue.

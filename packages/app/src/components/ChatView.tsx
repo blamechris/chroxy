@@ -27,7 +27,7 @@ import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
 import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
-import { buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
+import { daemonQueuedMessages, type QueuedSessionMessage, buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
 import { usePermissionAnnouncer } from '../hooks/usePermissionAnnouncer';
 import type { PermissionEditedInput } from '@chroxy/store-core';
@@ -90,6 +90,7 @@ export interface ChatViewProps {
    * SessionScreen from the store's `queuedMessages` so it survives the
    * session-switch re-render without leaking across sessions.
    */
+  queuedMessages?: readonly QueuedSessionMessage[];
   queuedIds?: Set<string>;
   /** #5938 — cancel a still-queued follow-up by its clientMessageId. */
   onCancelQueued?: (id: string) => void;
@@ -231,6 +232,7 @@ function ChatViewForSession({
   onToggleSelection,
   streamingMessageId,
   queuedIds,
+  queuedMessages,
   onCancelQueued,
   onEditQueued,
   onRestoreNotSent,
@@ -472,8 +474,15 @@ function ChatViewForSession({
   // messages through its own filter for any of it to run (#7186). See
   // insertCompactionMarkers's doc comment for the full placement rationale.
   const displayGroups = useMemo(
-    () => insertCompactionMarkers(baseDisplayGroups, [...storeMsgMap.values()]),
-    [baseDisplayGroups, storeMsgMap],
+    () => {
+      const daemonRows = daemonQueuedMessages(queuedMessages);
+      const ids = new Set(daemonRows.map((row) => row.id));
+      return [
+        ...insertCompactionMarkers(baseDisplayGroups, [...storeMsgMap.values()]).filter((group) => group.type !== 'single' || !ids.has(group.message.id)),
+        ...daemonRows.map((message) => ({ type: 'single' as const, message })),
+      ];
+    },
+    [baseDisplayGroups, storeMsgMap, queuedMessages],
   );
 
   // #5517: map every message id (and each id inside an activity group) to its
@@ -673,7 +682,7 @@ function ChatViewForSession({
               questionGated={gatedQuestionIds.has(msg.id)}
               questionWaiting={waitingQuestionIds.has(msg.id)}
               message={msg}
-              queued={msg.type === 'user_input' && (queuedIds?.has(msg.id) ?? false)}
+              queued={queuedIds?.has(msg.id) ?? false}
               onCancelQueued={onCancelQueued}
               onEditQueued={onEditQueued}
               onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}

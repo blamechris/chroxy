@@ -64,7 +64,7 @@ describe('outgoing-message queue (#5936)', () => {
       assert.equal(s.outgoingQueueLength, 1)
       assert.equal(s.sent.length, 1, 'a queued message is NOT sent immediately')
       assert.equal(queued.length, 1)
-      assert.deepEqual(queued[0], { clientMessageId: 'uin-7', text: 'follow-up', queueLength: 1 })
+      assert.deepEqual(queued[0], { clientMessageId: 'uin-7', text: 'follow-up', queueLength: 1, origin: 'user' })
     })
 
     it('assigns clientMessageId on message_queued when none was supplied', () => {
@@ -264,7 +264,7 @@ describe('outgoing-message queue (#5936)', () => {
       assert.equal(ok, true)
       assert.equal(s.outgoingQueueLength, 2, 'cancelled item removed; the other two remain')
       // #9824: `notSentReason` is the session's note to the manager (the history mark); the wire frame omits it.
-      assert.deepEqual(dequeued, [{ clientMessageId: 'uin-2', queueLength: 2, reason: 'cancelled', notSentReason: 'cancelled' }])
+      assert.deepEqual(dequeued, [{ clientMessageId: 'uin-2', queueLength: 2, reason: 'cancelled', notSentReason: 'cancelled', origin: 'user' }])
     })
 
     it('still flushes the surviving entries FIFO after a mid-queue cancel', async () => {
@@ -407,17 +407,17 @@ describe('outgoing-message queue (#5936)', () => {
       assert.deepEqual(s.sent.map((m) => m.prompt), ['turn', 'typed'])
     })
 
-    it('never puts the predicate on the wire: message_queued carries only id, text and length', () => {
+    it('never puts the predicate on the wire: message_queued carries only id, origin, text and length', () => {
       const s = new FakeSession()
       s.sendMessage('turn')
       const queued = []
       s.on('message_queued', (e) => queued.push(e))
       s.sendMessage('wake', undefined, { clientMessageId: 'w1', admitAtFlush: () => true })
-      assert.deepEqual(queued, [{ clientMessageId: 'w1', text: 'wake', queueLength: 1 }])
+      assert.deepEqual(queued, [{ clientMessageId: 'w1', text: 'wake', queueLength: 1, origin: 'user' }])
       // `deepEqual` above is the real check: it fails if any extra key — the
       // predicate included — rides on the event. (A JSON.stringify scan cannot:
       // JSON silently drops function values.)
-      assert.deepEqual(Object.keys(queued[0]).sort(), ['clientMessageId', 'queueLength', 'text'])
+      assert.deepEqual(Object.keys(queued[0]).sort(), ['clientMessageId', 'origin', 'queueLength', 'text'])
     })
 
     it('a destroy landing before the flush tick drops the item without evaluating the predicate', async () => {
@@ -445,6 +445,7 @@ describe('outgoing-message queue (#5936)', () => {
       assert.deepEqual(out.messages[0].msg, {
         type: 'message_queued',
         sessionId: 'sess-1',
+        origin: 'user',
         clientMessageId: 'uin-9',
         text: 'hi',
         queueLength: 2,
@@ -460,6 +461,7 @@ describe('outgoing-message queue (#5936)', () => {
       assert.deepEqual(out.messages[0].msg, {
         type: 'message_dequeued',
         sessionId: 'sess-1',
+        origin: 'user',
         queueLength: 0,
         reason: 'flush',
       })
@@ -535,8 +537,8 @@ describe('post-flush refusal broadcasts (#10092)', () => {
     reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
     reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
     assert.deepEqual(events, [
-      { clientMessageId: 'q1', queueLength: 0, reason: 'flush' },
-      { clientMessageId: 'q1', queueLength: 1, reason: 'cancelled', notSentReason: 'refused' },
+      { clientMessageId: 'q1', queueLength: 0, reason: 'flush', origin: 'user' },
+      { clientMessageId: 'q1', queueLength: 1, reason: 'cancelled', notSentReason: 'refused', origin: 'user' },
     ])
   })
 

@@ -278,6 +278,8 @@ export const ServerMessageQueuedSchema = z.object({
     // Echoed when the sender supplied a well-formed clientMessageId so the
     // originating client can match this queued entry to its optimistic copy.
     clientMessageId: z.string().optional(),
+    // Absent from older daemons; clients treat legacy entries as user sends.
+    origin: z.enum(['user', 'daemon']).optional(),
     text: z.string(),
     queueLength: z.number().int().nonnegative(),
     // #10105: `'front'` when an already-dequeued item was put back at the FRONT of the queue
@@ -297,6 +299,8 @@ export const ServerMessageDequeuedSchema = z.object({
     type: z.literal('message_dequeued'),
     sessionId: z.string(),
     clientMessageId: z.string().optional(),
+    // Absent from older daemons; clients treat legacy entries as user sends.
+    origin: z.enum(['user', 'daemon']).optional(),
     queueLength: z.number().int().nonnegative(),
     reason: z.enum(['flush', 'interrupted', 'cancelled']),
     // #9824: on a `cancelled` frame only. `cancelled` alone is the person's own cancel (or edit):
@@ -323,9 +327,12 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
     type: z.literal('outgoing_queue_snapshot'),
     sessionId: z.string(),
     queuedClientMessageIds: z.array(z.string().min(1).max(128)).max(10),
+    // Daemon ids across all snapshot lists; existing id arrays keep their shape.
+    daemonClientMessageIds: z.array(z.string().min(1).max(128)).max(360).optional(),
     queueLength: z.number().int().nonnegative(),
     recentlyDequeued: z.array(z.object({
         clientMessageId: z.string().min(1).max(128),
+        origin: z.enum(['user', 'daemon']).optional(),
         reason: z.enum(['flush', 'interrupted', 'cancelled']),
     })).max(50),
     // #9795 — ids of the follow-ups the daemon's HISTORY holds marked "not sent" (a Stop
@@ -351,6 +358,7 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
     // an older daemon sees it absent and falls back to the id list. Absent from an older daemon.
     droppedNotSent: z.array(z.object({
         clientMessageId: z.string().min(1).max(128),
+        origin: z.enum(['user', 'daemon']).optional(),
         reason: z.enum(['start_failed', 'refused', 'daemon_restarted']),
     })).max(100).optional(),
 }).passthrough();

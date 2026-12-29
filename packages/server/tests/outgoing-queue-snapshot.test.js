@@ -78,6 +78,24 @@ function busyWithQueue(...ids) {
 }
 
 describe('outgoing_queue_snapshot (#9734)', () => {
+  it('replays daemon origin metadata and keeps daemon cancellation available (#10147)', async () => {
+    const session = busyWithQueue('uin-user')
+    session.enqueueOutgoingMessage({ prompt: 'mailbox nudge' })
+    const [before] = await subscribe({ s1: session }, 's1')
+    const id = before.queuedClientMessageIds[1]
+    assert.ok(id.startsWith('srv-'))
+    assert.deepEqual(before.daemonClientMessageIds, [id])
+    const events = []
+    session.on('message_dequeued', (event) => events.push(event))
+    inputHandlers.cancel_queued(fakeWs(), { id: 'c1', activeSessionId: 's1' }, { type: 'cancel_queued', clientMessageId: id }, nsCtx({ sessionManager: managerFor({ s1: session }) }))
+    assert.deepEqual(events.map(({ clientMessageId, reason, origin }) => ({ clientMessageId, reason, origin })), [{ clientMessageId: id, reason: 'cancelled', origin: 'daemon' }])
+    const [after] = await subscribe({ s1: session }, 's1')
+    assert.deepEqual(after.queuedClientMessageIds, ['uin-user'])
+    assert.deepEqual(after.daemonClientMessageIds, [id])
+    assert.deepEqual(after.recentlyDequeued, [{ clientMessageId: id, reason: 'cancelled', origin: 'daemon' }])
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(after).success)
+  })
+
   it('lists the queued ids in queue order, with the queue length', async () => {
     const s = busyWithQueue('m1', 'm2')
     const [frame, ...rest] = await subscribe({ s1: s }, 's1')
@@ -109,8 +127,8 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     assert.deepEqual(frame.queuedClientMessageIds, [])
     assert.equal(frame.queueLength, 0)
     assert.deepEqual(frame.recentlyDequeued, [
-      { clientMessageId: 'm1', reason: 'interrupted' },
-      { clientMessageId: 'm2', reason: 'interrupted' },
+      { clientMessageId: 'm1', reason: 'interrupted', origin: 'user' },
+      { clientMessageId: 'm2', reason: 'interrupted', origin: 'user' },
     ])
     // The record and the live event are written from the same values.
     assert.deepEqual(live.map((e) => [e.clientMessageId, e.reason]), frame.recentlyDequeued.map((d) => [d.clientMessageId, d.reason]))
@@ -121,7 +139,7 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     s.completeTurn()
     await tick()
     const [frame] = await subscribe({ s1: s }, 's1')
-    assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'flush' }])
+    assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'flush', origin: 'user' }])
     assert.deepEqual(frame.queuedClientMessageIds, ['m2'])
   })
 
@@ -129,7 +147,7 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     const s = busyWithQueue('m1', 'm2')
     s.cancelQueuedMessage('m1')
     const [frame] = await subscribe({ s1: s }, 's1')
-    assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'cancelled' }])
+    assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'cancelled', origin: 'user' }])
     assert.deepEqual(frame.queuedClientMessageIds, ['m2'])
   })
 
@@ -140,7 +158,7 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     s.completeTurn()
     await tick()
     const [frame] = await subscribe({ s1: s }, 's1')
-    assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'cancelled' }])
+    assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'cancelled', origin: 'user' }])
   })
 
   it('never keeps more than the newest 50 outcomes, oldest dropped', async () => {
@@ -195,7 +213,7 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     })
   })
 
-  it('carries exactly the three fields, whatever has rolled over', async () => {
+  it('carries exactly the queue fields and daemon id set, whatever has rolled over', async () => {
     const s = busyWithQueue('m1')
     s.cancelQueuedMessage('m1')
     for (let i = 0; i < RECENT_DEQUEUES_MAX + 3; i++) {
@@ -203,7 +221,7 @@ describe('outgoing_queue_snapshot (#9734)', () => {
       s.cancelQueuedMessage(`id-${i}`)
     }
     const [frame] = await subscribe({ s1: s }, 's1')
-    assert.deepEqual(Object.keys(frame).sort(), ['queueLength', 'queuedClientMessageIds', 'recentlyDequeued', 'sessionId', 'type'])
+    assert.deepEqual(Object.keys(frame).sort(), ['daemonClientMessageIds', 'queueLength', 'queuedClientMessageIds', 'recentlyDequeued', 'sessionId', 'type'])
     assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
   })
 
@@ -272,7 +290,7 @@ describe('outgoing_queue_snapshot goes after the replay, once per replay (#9734)
     sendPostAuthInfo(hctx, ws)
     await flush()
     afterEnd(frames)
-    assert.deepEqual(snapshotsOf(frames)[0].recentlyDequeued, [{ clientMessageId: 'm1', reason: 'interrupted' }])
+    assert.deepEqual(snapshotsOf(frames)[0].recentlyDequeued, [{ clientMessageId: 'm1', reason: 'interrupted', origin: 'user' }])
   })
 
   it('sendSessionInfo alone sends no snapshot (it runs ahead of the replay)', () => {
@@ -403,7 +421,7 @@ describe('cancel_queued for an id the daemon does not hold (#9883)', () => {
     const { ctx, sent } = cancelCtx({ s1: s })
     inputHandlers.cancel_queued(fakeWs(), { id: 'c1', activeSessionId: 's1' }, { type: 'cancel_queued', clientMessageId: 'm1' }, ctx)
     assert.deepEqual(typesOf(sent), ['outgoing_queue_snapshot'])
-    assert.deepEqual(sent[0].recentlyDequeued, [{ clientMessageId: 'm1', reason: 'flush' }])
+    assert.deepEqual(sent[0].recentlyDequeued, [{ clientMessageId: 'm1', reason: 'flush', origin: 'user' }])
   })
 
   it('a successful cancel sends the dequeue through the session, not a snapshot', () => {

@@ -1,3 +1,4 @@
+import { isServerAssignedMessageId } from './server-assigned-message-id.js'
 import { performance } from 'node:perf_hooks'
 import { toShortModelId } from './models.js'
 import { createLogger } from './logger.js'
@@ -504,6 +505,7 @@ Object.assign(EVENT_MAP, {
       msg: {
         type: 'message_queued',
         sessionId: ctx.sessionId,
+        origin: isServerAssignedMessageId(data?.clientMessageId) ? 'daemon' : 'user',
         ...(typeof data?.clientMessageId === 'string' ? { clientMessageId: data.clientMessageId } : {}),
         text: typeof data?.text === 'string' ? data.text : '',
         queueLength: typeof data?.queueLength === 'number' ? data.queueLength : 0,
@@ -518,6 +520,7 @@ Object.assign(EVENT_MAP, {
       msg: {
         type: 'message_dequeued',
         sessionId: ctx.sessionId,
+        origin: isServerAssignedMessageId(data?.clientMessageId) ? 'daemon' : 'user',
         ...(typeof data?.clientMessageId === 'string' ? { clientMessageId: data.clientMessageId } : {}),
         queueLength: typeof data?.queueLength === 'number' ? data.queueLength : 0,
         // #5943: pass the per-item cancel reason through alongside the two

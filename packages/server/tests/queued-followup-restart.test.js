@@ -253,7 +253,7 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const after = restart(busyWithB())
       assert.equal(userEntry(after, 'm-B').notSentReason, 'daemon_restarted')
       const frame = snapshotFrame(after)
-      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'daemon_restarted' }])
+      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'daemon_restarted', origin: 'user' }])
       assert.deepEqual(frame.droppedClientMessageIds, ['m-B'], 'the id list still names it, for a client that does not know the reason')
       assert.equal(frame.notSentClientMessageIds, undefined, 'it is not a Stop discard')
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, true)
@@ -281,7 +281,7 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const after = restore(ctx)
       assert.equal(userEntry(after, 'm-B').notSentReason, 'start_failed', 'kept, not normalised to unknown')
       const frame = snapshotFrame(after)
-      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'start_failed' }])
+      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'start_failed', origin: 'user' }])
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, true)
     })
 

@@ -679,10 +679,10 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onRe
           )}
         </View>
       )}
-      {isUser && queued && message.notSent === undefined && (
+      {(isUser || isSystem) && queued && message.notSent === undefined && (
         <View style={styles.queuedRow} testID={`msg-queued-${message.id}`}>
           <Text style={styles.queuedLabel}>Queued</Text>
-          {onEditQueued && (
+          {isUser && onEditQueued && (
             <TouchableOpacity
               onPress={() => onEditQueued(message.id, typeof message.content === 'string' ? message.content : '')}
               // #6628 — ~44pt tap target (vertical via top/bottom:14). Horizontal
