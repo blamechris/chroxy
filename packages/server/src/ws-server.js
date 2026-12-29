@@ -1,6 +1,6 @@
+import { execFileWithGitConfigSync } from './git-hardening.js'
 import { createServer } from 'http'
 import { randomBytes, randomUUID } from 'crypto'
-import { execFileSync } from 'child_process'
 import { WebSocketServer } from 'ws'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
@@ -305,8 +305,8 @@ async function checkLatestVersion(packageName) {
 
 function getGitInfo() {
   try {
-    const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { stdio: ['pipe', 'pipe', 'pipe'] }).toString().trim()
-    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { stdio: ['pipe', 'pipe', 'pipe'] }).toString().trim()
+    const commit = execFileWithGitConfigSync('git', ['rev-parse', '--short', 'HEAD'], { stdio: ['pipe', 'pipe', 'pipe'] }).toString().trim()
+    const branch = execFileWithGitConfigSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { stdio: ['pipe', 'pipe', 'pipe'] }).toString().trim()
     return { commit, branch }
   } catch {
     return { commit: 'unknown', branch: 'unknown' }
@@ -503,7 +503,7 @@ function _isSecureRequest(req) {
  *   { type: 'session_archive_policy_result', ok, policy?{enabled,maxEntries,maxAgeDays,maxMegabytes}, deleted?, requestId?, refused?, code?, message? } — reply to set_session_archive_policy; policy is what is now in force. ok:false codes: SESSION_ARCHIVE_POLICY_INVALID, SESSION_ARCHIVE_POLICY_PERSIST_FAILED (nothing applied), SESSION_ARCHIVE_PURGE_PARTIAL (policy applied, some records could not be removed), SESSION_ARCHIVE_POLICY_FORBIDDEN_BOUND_CLIENT (refused:true). DASHBOARD-ONLY (PLATFORM_SPECIFIC)
  *   { type: 'provider_connection', requestId?, provider, connected, keySource?: 'store'|'env'|'none', modelCount?: number|null, envOverrides?, restartRequired?, warning? } — reply to provider_connect / provider_disconnect / provider_connection_status, to the requester only (never broadcast); carries no key, masked or not (#9579)
  *   { type: 'folder_trust_state', sessionId, status, summary?{files,mcpServers,hooks,statusLine,enabledPlugins,counts,warnings,hasCommandBearingFiles,untrustable}, digest?, appliesFrom, launchedWithProject? } — whether the session folder's project settings load: status trusted|untrusted (every folder starts untrusted, one with nothing command-bearing included); summary (commands and args, environment KEYS only) and digest are removed for a session-bound client; appliesFrom next_turn (claude-sdk) | restart (claude-cli, claude-tui, docker variants); a provider that does not run claude gets no frame. launchedWithProject (restart providers only): whether the RUNNING process was launched with project settings, which it keeps until it restarts. Sent when a session is ready, on subscribe/switch, and after a trust change. Handled by both clients.
- *   { type: 'folder_trust_result', sessionId, ok, status, error?, requestId? } — reply to trust_folder / untrust_folder to the requester; status is the folder's state after the change. Handled by both clients.
+ *   { type: 'folder_trust_result', sessionId, ok, status, error?, warning?, requestId? } — reply to trust_folder / untrust_folder to the requester; status is the folder's state after the change; `warning` is set when trust was saved but a follow-up step failed. Handled by both clients.
  *   { type: 'session_error', message, category?, sessionId?, recoverable?, code?, reason?, requestId?, boundSessionId?, boundSessionName?, primaryClientId?, attemptedSessionId?, activityId? } — session operation error
  *   { type: 'history_replay_start', sessionId, fullHistory?, truncated?, conversationId?, latestSeq? } — beginning of history replay
  *   { type: 'history_replay_end', sessionId, latestSeq?, resumeCursor?, incomplete?, failedSeq? } — end of history replay; resumeCursor is the canonical reconnect cursor certified only by a completed non-tail replay (latestSeq may use a separate ordering band); incomplete: true carries neither cursor

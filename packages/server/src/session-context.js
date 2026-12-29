@@ -1,8 +1,9 @@
-import { execFile } from 'child_process'
+import { sessionRunsIsolated } from './session-isolation.js'
 import { realpath } from 'fs/promises'
 import { readContainedTextFile } from './utils/regular-file.js'
 import { basename, join } from 'path'
 import { GIT } from './git.js'
+import { sessionGitConfigArgs, assertSessionGitConfig, execFileWithGitConfig } from './git-hardening.js'
 
 const TIMEOUT_MS = 3000
 
@@ -12,16 +13,22 @@ const TIMEOUT_MS = 3000
  * results on failure (graceful degradation).
  *
  * @param {string} cwd - Working directory to inspect
+ * @param {object} [entry] - Session entry used to determine its execution boundary
  * @returns {Promise<{ gitBranch, gitDirty, gitAhead, projectName }>}
  */
-export async function readSessionContext(cwd) {
+export async function readSessionContext(cwd, entry) {
+  if (sessionRunsIsolated(entry)) {
+    return { gitBranch: null, gitDirty: 0, gitAhead: 0, projectName: await readProjectName(cwd) }
+  }
+  const gitConfig = await sessionGitConfigArgs(cwd)
+  assertSessionGitConfig(gitConfig)
   const [gitBranch, gitDirty, gitAhead, projectName] = await Promise.all([
-    gitCommand(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => null),
-    gitCommand(cwd, ['status', '--porcelain']).then(
+    gitCommand(cwd, [...gitConfig.args, 'rev-parse', '--abbrev-ref', 'HEAD']).catch(() => null),
+    gitCommand(cwd, [...gitConfig.args, 'status', '--porcelain']).then(
       (out) => out.split('\n').filter(Boolean).length,
       () => 0,
     ),
-    gitCommand(cwd, ['rev-list', '--count', '@{upstream}..HEAD']).then(
+    gitCommand(cwd, [...gitConfig.args, 'rev-list', '--count', '@{upstream}..HEAD']).then(
       (out) => parseInt(out, 10) || 0,
       () => 0,
     ),
@@ -31,13 +38,9 @@ export async function readSessionContext(cwd) {
   return { gitBranch, gitDirty, gitAhead, projectName }
 }
 
-function gitCommand(cwd, args) {
-  return new Promise((resolve, reject) => {
-    execFile(GIT, args, { cwd, timeout: TIMEOUT_MS }, (err, stdout) => {
-      if (err) return reject(err)
-      resolve(stdout.trim())
-    })
-  })
+async function gitCommand(cwd, args) {
+  const { stdout } = await execFileWithGitConfig(GIT, args, { cwd, timeout: TIMEOUT_MS })
+  return stdout.trim()
 }
 
 async function readProjectName(cwd) {

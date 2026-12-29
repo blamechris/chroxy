@@ -1,3 +1,4 @@
+import { spawnWithGitConfigSync } from './git-hardening.js'
 /**
  * The commit this daemon was started from (#8324).
  *
@@ -12,7 +13,6 @@
  * other project would otherwise report THAT project's HEAD. Any failure
  * (git missing, not a checkout, timeout, odd output) is `null`; this never throws.
  */
-import { spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import path, { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,7 +25,7 @@ const FULL_SHA = /^[0-9a-f]{40}$/
  * @param {{ spawn?: Function }} [deps]
  * @returns {string|null} 40-hex HEAD, or null
  */
-export function resolveRepoCommit(dir, { spawn = spawnSync } = {}) {
+export function resolveRepoCommit(dir, { spawn = spawnWithGitConfigSync } = {}) {
   // One retry: a CPU spike at restart can time a single attempt out, and a good
   // build that reports `commit: null` is judged unverified and rolled back.
   return attempt(dir, spawn) ?? attempt(dir, spawn)

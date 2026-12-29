@@ -60,7 +60,7 @@ describe('git views for a session-scoped connection', () => {
 
   it('a confined diff holds only files inside the session directory', async () => {
     out.length = 0
-    await fileOps.getDiff({}, undefined, mine(), { confineToCwd: true })
+    await fileOps.getDiff({}, undefined, mine(), { confineToCwd: true, isolated: false })
     const reply = last()
     assert.equal(reply.error, null)
     const paths = diffPaths(reply)
@@ -72,14 +72,14 @@ describe('git views for a session-scoped connection', () => {
 
   it('a confined diff does not carry a rename whose source is outside', async () => {
     out.length = 0
-    await fileOps.getDiff({}, undefined, mine(), { confineToCwd: true })
+    await fileOps.getDiff({}, undefined, mine(), { confineToCwd: true, isolated: false })
     const text = JSON.stringify(last())
     assert.equal(text.includes('theirs/moved.txt'), false)
   })
 
   it('a confined status lists only paths inside the session directory', async () => {
     out.length = 0
-    await fileOps.gitStatus({}, mine(), { confineToCwd: true })
+    await fileOps.gitStatus({}, mine(), { confineToCwd: true, isolated: false })
     const reply = last()
     assert.equal(reply.error, null)
     const all = [...reply.staged, ...reply.unstaged].map((e) => e.path).concat(reply.untracked)
@@ -97,7 +97,7 @@ describe('git views for a session-scoped connection', () => {
 
   it('confined branches name only the checked-out branch', async () => {
     out.length = 0
-    await fileOps.gitBranches({}, mine(), { confineToCwd: true })
+    await fileOps.gitBranches({}, mine(), { confineToCwd: true, isolated: false })
     assert.deepEqual(last().branches.map((b) => b.name), ['main'])
     out.length = 0
     await fileOps.gitBranches({}, mine())
@@ -123,7 +123,7 @@ describe('git views for a session-scoped connection', () => {
         fileHandlers[type]({}, { activeSessionId: 's', boundSessionId: 's' }, { sessionId: 's' }, ctxWith(calls))
         fileHandlers[type]({}, { activeSessionId: 's' }, { sessionId: 's' }, ctxWith(calls))
         fileHandlers[type]({}, { activeSessionId: 's', boundSessionId: '' }, { sessionId: '' }, ctxWith(calls))
-        assert.deepEqual(calls.map((c) => c[1]), [{ confineToCwd: true }, { confineToCwd: false }, { confineToCwd: true }], name)
+        assert.deepEqual(calls.map((c) => c[1]), [{ confineToCwd: true, isolated: false }, { confineToCwd: false, isolated: false }, { confineToCwd: true, isolated: false }], name)
       })
     }
   })

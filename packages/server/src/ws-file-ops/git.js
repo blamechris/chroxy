@@ -1,3 +1,4 @@
+import { isolatedGitError } from '../session-isolation.js'
 /**
  * Git operations for the WsServer file-ops surface: status, branches, stage,
  * unstage, commit, create PR.
@@ -45,12 +46,10 @@
  */
 import { normalize, resolve, join, relative, sep, isAbsolute } from 'path'
 import { stillAuthorized } from '../connection-authority.js'
-import { execFile as execFileCb } from 'child_process'
-import { promisify } from 'util'
-import { writeFile, unlink, realpath } from 'fs/promises'
-import { tmpdir } from 'os'
-import { randomBytes } from 'crypto'
+import { writeFile, rm, realpath } from 'fs/promises'
+import { createPrivateGitTempDir, verifyPrivateGitDir } from '../git-private-dir.js'
 import { GIT } from '../git.js'
+import { sessionGitConfigArgs, assertSessionGitConfig, gitConfigEnv, execFileWithGitConfig as execFileAsync } from '../git-hardening.js'
 import { clientSafeError, validateGitPath, unresolvablePathError, fileOpErrorMessage } from './common.js'
 import { validateCwdAllowed } from '../handler-utils.js'
 import { truncateForLog } from './reader.js'
@@ -61,7 +60,6 @@ import { configPath } from '../config-dir.js'
 
 const log = createLogger('ws')
 
-const execFileAsync = promisify(execFileCb)
 
 // #9156 — how many status paths are containment-checked at once.
 const STATUS_CHECK_CONCURRENCY = 16
@@ -116,9 +114,9 @@ function extractPrNumber(url) {
  * it can't be determined, in which case the caller omits `--base` and lets `gh`
  * pick the repo default via the API.
  */
-async function resolveDefaultBase(execImpl, cwdReal) {
+async function resolveDefaultBase(execImpl, cwdReal, gitArgs) {
   try {
-    const { stdout } = await execImpl(GIT, ['rev-parse', '--abbrev-ref', 'origin/HEAD'], { cwd: cwdReal, timeout: 5000 })
+    const { stdout } = await execImpl(GIT, [...gitArgs, 'rev-parse', '--abbrev-ref', 'origin/HEAD'], { cwd: cwdReal, timeout: 5000 })
     const ref = (stdout || '').trim() // e.g. "origin/main"
     if (ref && ref !== 'origin/HEAD') {
       return ref.startsWith('origin/') ? ref.slice('origin/'.length) : ref
@@ -384,6 +382,14 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     ? config
     : config?.getConfig || (() => config)
 
+  async function resolveGitConfig(cwd, transport = false) {
+    try {
+      const gitConfig = await sessionGitConfigArgs(cwd, { execImpl })
+      assertSessionGitConfig(gitConfig, { transport })
+      return gitConfig
+    } catch (err) { throw clientSafeError(err.message) }
+  }
+
   async function authorizeGitCwd(cwd, policy, worktreeRoot) {
     if (!legacyRoot && validateCwdAllowed(cwd, policy) === null) return
     // Worktree roots come only from the session entry validated by SessionManager.
@@ -473,26 +479,28 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
    * or beneath the session's own directory; without it paths outside are
    * reported relative to the session directory (`../x`).
    */
-  async function gitStatus(ws, sessionCwd, { confineToCwd = false, worktreeRoot } = {}) {
-    if (!sessionCwd) {
+  async function gitStatus(ws, sessionCwd, { confineToCwd = false, worktreeRoot, isolated = false } = {}) {
+    if (!sessionCwd || isolated) {
       sendFn(ws, {
         type: 'git_status_result',
         branch: null,
         staged: [],
         unstaged: [],
         untracked: [],
-        error: 'Git status is not available in this mode',
+        error: isolated ? isolatedGitError(sessionCwd) : 'Git status is not available in this mode',
       })
       return
     }
 
     try {
       const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
+      const gitConfig = await resolveGitConfig(cwdReal)
+      const gitArgs = gitConfig.args
 
       // Get current branch
       let branch = null
       try {
-        const { stdout } = await execFileAsync(GIT, ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        const { stdout } = await execImpl(GIT, [...gitArgs, 'rev-parse', '--abbrev-ref', 'HEAD'], {
           cwd: cwdReal,
           timeout: 5000,
         })
@@ -514,7 +522,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
       // practice.
       let repoRoot = cwdReal
       try {
-        const { stdout } = await execFileAsync(GIT, ['rev-parse', '--show-toplevel'], {
+        const { stdout } = await execImpl(GIT, [...gitArgs, 'rev-parse', '--show-toplevel'], {
           cwd: cwdReal,
           timeout: 5000,
         })
@@ -537,7 +545,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
       //    (destination, then source) instead of an ambiguous
       //    `<path> -> <path>` text join, which a path containing the literal
       //    substring ' -> ' would mis-split.
-      const { stdout: statusOutput } = await execFileAsync(GIT, ['status', '--porcelain=v1', '-z', ...(confineToCwd ? ['--', '.'] : [])], {
+      const { stdout: statusOutput } = await execImpl(GIT, [...gitArgs, 'status', '--porcelain=v1', '-z', ...(confineToCwd ? ['--', '.'] : [])], {
         cwd: cwdReal,
         maxBuffer: 1024 * 1024,
         timeout: 10000,
@@ -678,22 +686,24 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
    * session's own checkout is on: the rest of the list describes the repository
    * and the other worktrees and sessions that use it.
    */
-  async function gitBranches(ws, sessionCwd, { confineToCwd = false, worktreeRoot } = {}) {
-    if (!sessionCwd) {
+  async function gitBranches(ws, sessionCwd, { confineToCwd = false, worktreeRoot, isolated = false } = {}) {
+    if (!sessionCwd || isolated) {
       sendFn(ws, {
         type: 'git_branches_result',
         branches: [],
         currentBranch: null,
-        error: 'Git branches is not available in this mode',
+        error: isolated ? isolatedGitError(sessionCwd) : 'Git branches is not available in this mode',
       })
       return
     }
 
     try {
       const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
+      const gitConfig = await resolveGitConfig(cwdReal)
+      const gitArgs = gitConfig.args
 
       // Get all branches
-      const { stdout } = await execFileAsync(GIT, ['branch', '-a', '--no-color'], {
+      const { stdout } = await execImpl(GIT, [...gitArgs, 'branch', '-a', '--no-color'], {
         cwd: cwdReal,
         maxBuffer: 512 * 1024,
         timeout: 5000,
@@ -742,9 +752,9 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
   }
 
   /** Stage specified files via git add */
-  async function gitStage(ws, files, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
-    if (!sessionCwd) {
-      sendFn(ws, { type: 'git_stage_result', error: 'Git staging is not available in this mode' })
+  async function gitStage(ws, files, sessionCwd, isAuthorized, { worktreeRoot, isolated = false } = {}) {
+    if (!sessionCwd || isolated) {
+      sendFn(ws, { type: 'git_stage_result', error: isolated ? isolatedGitError(sessionCwd) : 'Git staging is not available in this mode' })
       return
     }
 
@@ -755,6 +765,8 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
 
     try {
       const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
+      const gitConfig = await resolveGitConfig(cwdReal)
+      const gitArgs = gitConfig.args
       // Validate each file path is within session CWD (prevents path traversal)
       const validatedFiles = []
       for (const file of files) {
@@ -785,7 +797,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
         validatedFiles.push(pathspec)
       }
       if (!stillAuthorized(isAuthorized)) return
-      await execFileAsync(GIT, ['--literal-pathspecs', 'add', '--', ...validatedFiles], {
+      await execImpl(GIT, [...gitArgs, '--literal-pathspecs', 'add', '--', ...validatedFiles], {
         cwd: cwdReal,
         timeout: 10000,
         env: gitEnvWithoutPathspecModes(),
@@ -798,9 +810,9 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
   }
 
   /** Unstage specified files via git reset HEAD */
-  async function gitUnstage(ws, files, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
-    if (!sessionCwd) {
-      sendFn(ws, { type: 'git_unstage_result', error: 'Git unstaging is not available in this mode' })
+  async function gitUnstage(ws, files, sessionCwd, isAuthorized, { worktreeRoot, isolated = false } = {}) {
+    if (!sessionCwd || isolated) {
+      sendFn(ws, { type: 'git_unstage_result', error: isolated ? isolatedGitError(sessionCwd) : 'Git unstaging is not available in this mode' })
       return
     }
 
@@ -811,6 +823,8 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
 
     try {
       const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
+      const gitConfig = await resolveGitConfig(cwdReal)
+      const gitArgs = gitConfig.args
       // Validate each file path is within session CWD (prevents path traversal)
       const validatedFiles = []
       for (const file of files) {
@@ -841,7 +855,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
         validatedFiles.push(pathspec)
       }
       if (!stillAuthorized(isAuthorized)) return
-      await execFileAsync(GIT, ['--literal-pathspecs', 'reset', 'HEAD', '--', ...validatedFiles], {
+      await execImpl(GIT, [...gitArgs, '--literal-pathspecs', 'reset', 'HEAD', '--', ...validatedFiles], {
         cwd: cwdReal,
         timeout: 10000,
         env: gitEnvWithoutPathspecModes(),
@@ -854,9 +868,9 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
   }
 
   /** Create a git commit with the given message */
-  async function gitCommit(ws, message, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
-    if (!sessionCwd) {
-      sendFn(ws, { type: 'git_commit_result', hash: null, message: null, error: 'Git commit is not available in this mode' })
+  async function gitCommit(ws, message, sessionCwd, isAuthorized, { worktreeRoot, isolated = false } = {}) {
+    if (!sessionCwd || isolated) {
+      sendFn(ws, { type: 'git_commit_result', hash: null, message: null, error: isolated ? isolatedGitError(sessionCwd) : 'Git commit is not available in this mode' })
       return
     }
 
@@ -867,8 +881,10 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
 
     try {
       const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
+      const gitConfig = await resolveGitConfig(cwdReal)
+      const gitArgs = gitConfig.args
       if (!stillAuthorized(isAuthorized)) return
-      const { stdout } = await execFileAsync(GIT, ['commit', '-m', message.trim()], {
+      const { stdout } = await execImpl(GIT, [...gitArgs, 'commit', '-m', message.trim()], {
         cwd: cwdReal,
         timeout: 30000,
       })
@@ -906,14 +922,14 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
    * @param {{ title?: string, body?: string, base?: string, draft?: boolean }} opts
    * @param {string|null} sessionCwd
    */
-  async function gitCreatePR(ws, opts, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
+  async function gitCreatePR(ws, opts, sessionCwd, isAuthorized, { worktreeRoot, isolated = false } = {}) {
     const title = typeof opts?.title === 'string' ? opts.title.trim() : ''
     const body = typeof opts?.body === 'string' ? opts.body : ''
     const requestedBase = typeof opts?.base === 'string' ? opts.base.trim() : ''
     const draft = opts?.draft === true
 
-    if (!sessionCwd) {
-      sendFn(ws, prResult({ error: 'PR creation is not available in this mode' }))
+    if (!sessionCwd || isolated) {
+      sendFn(ws, prResult({ error: isolated ? isolatedGitError(sessionCwd) : 'PR creation is not available in this mode' }))
       return
     }
     if (!title) {
@@ -923,11 +939,13 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
 
     try {
       const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
+      const gitConfig = await resolveGitConfig(cwdReal, true)
+      const gitArgs = gitConfig.args
 
       // 1. Current branch (reject detached HEAD / not-a-repo).
       let branch = null
       try {
-        const { stdout } = await execImpl(GIT, ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: cwdReal, timeout: 5000 })
+        const { stdout } = await execImpl(GIT, [...gitArgs, 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: cwdReal, timeout: 5000 })
         branch = (stdout || '').trim()
       } catch {
         sendFn(ws, prResult({ error: 'Not a git repository' }))
@@ -939,7 +957,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
       }
 
       // 2. Base branch — explicit, else the repo default (origin/HEAD).
-      const base = requestedBase || (await resolveDefaultBase(execImpl, cwdReal))
+      const base = requestedBase || (await resolveDefaultBase(execImpl, cwdReal, gitArgs))
       if (base && base === branch) {
         sendFn(ws, prResult({ branch, base, error: `The current branch (${branch}) is the base branch — create a feature branch before opening a PR` }))
         return
@@ -948,7 +966,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
       // 3. Push the branch (set upstream). No-op when already up to date.
       if (!stillAuthorized(isAuthorized)) return
       try {
-        await execImpl(GIT, ['push', '--set-upstream', 'origin', branch], { cwd: cwdReal, timeout: 120000 })
+        await execImpl(GIT, [...gitArgs, 'push', '--set-upstream', 'origin', branch], { cwd: cwdReal, timeout: 120000, env: { ...process.env, GIT_PROTOCOL_FROM_USER: '0' } })
       } catch (err) {
         sendFn(ws, prResult({ branch, base: base || null, error: mapPushError(err) }))
         return
@@ -961,18 +979,21 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
       // of argv. The empty-body case writes an empty file (gh reads it as an
       // empty body without opening an editor). (#6934)
       if (!stillAuthorized(isAuthorized)) return
-      const bodyFile = join(tmpdir(), `chroxy-pr-body-${randomBytes(8).toString('hex')}.md`)
+      const bodyDir = createPrivateGitTempDir()
+      const bodyFile = join(bodyDir, 'body.md')
       let stdout = ''
       let stderr = ''
       try {
-        await writeFile(bodyFile, body, 'utf8')
+        verifyPrivateGitDir(bodyDir, { empty: true })
+        await writeFile(bodyFile, body, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+        verifyPrivateGitDir(bodyDir)
 
         const args = ['pr', 'create', '--title', title, '--body-file', bodyFile, '--head', branch]
         if (base) args.push('--base', base)
         if (draft) args.push('--draft')
 
         try {
-          const res = await execImpl('gh', args, { cwd: cwdReal, timeout: 120000 })
+          const res = await execImpl('gh', args, { cwd: cwdReal, timeout: 120000, env: gitConfigEnv(gitArgs) })
           stdout = res?.stdout || ''
           stderr = res?.stderr || ''
         } catch (err) {
@@ -983,7 +1004,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
       } finally {
         // Best-effort cleanup — never fail the create because the temp body-file
         // couldn't be removed.
-        await unlink(bodyFile).catch(() => {})
+        await rm(bodyDir, { recursive: true, force: true }).catch(() => {})
       }
 
       // gh prints the created PR URL on stdout, but can emit it on stderr (or

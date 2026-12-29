@@ -802,6 +802,7 @@ async function handleInput(ws, client, msg, ctx) {
       sessionId: targetSessionId,
       resumeSessionId: entry.session.resumeSessionId,
       cwd: entry.cwd,
+      entry,
       description: trimmed.slice(0, 100),
       messageCount: ctx.sessions.sessionManager.getHistoryCount(targetSessionId),
       // #6766: capture the fork boundary (last assistant transcript UUID of the

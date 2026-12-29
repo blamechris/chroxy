@@ -1,3 +1,4 @@
+import { assertSessionGitPrefix } from './test-helpers.js'
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, unlinkSync, symlinkSync, chmodSync } from 'node:fs'
@@ -23,7 +24,7 @@ const MARKER = 'fixture-marker-5e2a'
 
 // What getDiff pins on every `git diff` call (see DIFF_PIN_CONFIG / DIFF_HEADER_ARGS in reader.js).
 const PIN_CONFIG = ['-c', 'diff.relative=false']
-const PIN_OPTIONS = ['--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-color']
+const PIN_OPTIONS = ['--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-textconv', '--no-color']
 
 describe('get_diff leaves files directly in the config directory out of the reply', () => {
   let root, repo, cfg, fileOps, savedEnv
@@ -388,6 +389,7 @@ describe('get_diff fails closed when it cannot tell whether a changed file is in
     const calls = []
     const sent = []
     const execImpl = async (file, args, opts) => {
+      args = assertSessionGitPrefix(args)
       calls.push(args.slice(0, 2).join(' '))
       return route(args, opts)
     }
@@ -402,6 +404,7 @@ describe('get_diff fails closed when it cannot tell whether a changed file is in
     return (rawArgs) => {
       // getDiff puts `-c diff.relative=false` before the subcommand.
       const args = rawArgs[0] === '-c' ? rawArgs.slice(2) : rawArgs
+      if (args[0] === 'config') return { stdout: '' }
       if (args[0] === 'rev-parse' && args[1] === '--git-dir') return { stdout: '.git\n' }
       if (args[0] === 'rev-parse' && args[1] === '--verify') return { stdout: FAKE_OID + '\n' }
       if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return toplevel()

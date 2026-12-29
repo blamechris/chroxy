@@ -176,6 +176,7 @@ export declare const ServerFolderTrustResultSchema: z.ZodObject<{
         untrusted: "untrusted";
     }>;
     error: z.ZodOptional<z.ZodString>;
+    warning: z.ZodOptional<z.ZodString>;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const ServerPlanStartedSchema: z.ZodObject<{

@@ -1,3 +1,5 @@
+import { execFileWithGitConfig, sessionGitConfigArgs, assertSessionGitConfig } from '../git-hardening.js'
+import { assertHostGitAllowed } from '../session-isolation.js'
 /**
  * Git operations for the orchestration write path (epic #6691, step E-3).
  *
@@ -24,15 +26,13 @@
  * `createGitOps(...)` so the suite can drive it against temp repos.
  */
 
-import { execFile as execFileCb } from 'node:child_process'
-import { promisify } from 'node:util'
 import { join, resolve, sep } from 'node:path'
 import { rmSync, mkdirSync, existsSync } from 'node:fs'
 import { GIT } from '../git.js'
 import { configDir } from '../config-dir.js'
 import { assertSafeArgvValue } from '../utils/argv-safety.js'
 
-const execFileAsync = promisify(execFileCb)
+const execFileAsync = execFileWithGitConfig
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_BUFFER = 8 * 1024 * 1024
@@ -115,6 +115,7 @@ export function createGitOps({ git = GIT, now = () => Date.now(), worktreesRoot 
   // failure modes instead of try/catch everywhere.
   const run = async (args, { timeout = DEFAULT_TIMEOUT_MS, maxBuffer = DEFAULT_MAX_BUFFER } = {}) => {
     try {
+      assertHostGitAllowed(args[0] === '-C' ? args[1] : process.cwd())
       const { stdout, stderr } = await execFileAsync(gitBin(), args, { timeout, maxBuffer })
       return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' }
     } catch (err) {
@@ -329,6 +330,10 @@ export function createGitOps({ git = GIT, now = () => Date.now(), worktreesRoot 
     if (target === base || !target.startsWith(base + sep)) {
       throw new GitOpsError(`refusing to remove a path outside the worktrees root: ${worktreePath}`)
     }
+    assertHostGitAllowed(repoDir)
+    assertHostGitAllowed(target)
+    const config = await sessionGitConfigArgs(repoDir)
+    assertSessionGitConfig(config)
     const r = await run(['-C', repoDir, 'worktree', 'remove', '--force', target])
     if (r.ok) return { removed: true, method: 'git' }
     if (fs.existsSync(target)) {

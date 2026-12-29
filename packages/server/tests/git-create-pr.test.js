@@ -1,3 +1,4 @@
+import { assertSessionGitPrefix } from './test-helpers.js'
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, realpath, readFile } from 'fs/promises'
@@ -30,6 +31,7 @@ function router(spec = {}) {
   const calls = { all: [], push: null, gh: null, ghBodyFile: null, ghBody: null }
   const exec = async (file, args) => {
     calls.all.push({ file, args })
+    if (file === GIT) args = assertSessionGitPrefix(args)
     if (file === GIT && args[0] === 'rev-parse' && args[2] === 'HEAD') {
       return resolveOrThrow(spec.revParseHead ?? { stdout: 'feat/pr\n' })
     }
@@ -123,7 +125,7 @@ describe('gitCreatePR (#6876)', () => {
     assert.equal(responses[0].number, 9)
     assert.equal(responses[0].base, 'develop')
     // origin/HEAD must NOT have been consulted when base is explicit.
-    assert.ok(!calls.all.some(c => c.args[2] === 'origin/HEAD'))
+    assert.ok(!calls.all.some(c => c.file === GIT && assertSessionGitPrefix(c.args)[2] === 'origin/HEAD'))
     assert.deepEqual(calls.gh, [
       'pr', 'create', '--title', 't', '--body-file', calls.ghBodyFile, '--head', 'feat/pr', '--base', 'develop', '--draft',
     ])

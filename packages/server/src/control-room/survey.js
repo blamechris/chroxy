@@ -1,3 +1,5 @@
+import { execFileWithGitConfig } from '../git-hardening.js'
+import { assertHostGitAllowed } from '../session-isolation.js'
 /**
  * Control Room v2 (#5173) — host/repo git + gh survey + verdict engine.
  *
@@ -27,15 +29,13 @@
  *   - onboarded   — clean tree on the pull model.
  */
 
-import { execFile } from 'child_process'
-import { promisify } from 'util'
 import { readFile } from 'fs/promises'
 import { join } from 'path'
 import { resolveRepoSet } from './repo-set.js'
 import { getErrorMessage } from '../utils/error-message.js'
 import { DEFAULT_CONCURRENCY, EXEC_TIMEOUT_MS } from './constants.js'
 
-const execFileAsync = promisify(execFile)
+const execFileAsync = execFileWithGitConfig
 
 /**
  * stdout cap for every git/gh probe (#5241). Node's execFile default is 1 MB,
@@ -79,6 +79,7 @@ export const DEFAULT_THRESHOLDS = {
  */
 async function tryExec(execFn, file, args, cwd) {
   try {
+    assertHostGitAllowed(cwd)
     const { stdout } = await execFn(file, args, { cwd, maxBuffer: EXEC_MAX_BUFFER, timeout: EXEC_TIMEOUT_MS })
     return typeof stdout === 'string' ? stdout.trim() : ''
   } catch {
@@ -473,6 +474,7 @@ async function surveyOne(repo, ctx) {
   const cwd = repo.path
 
   try {
+    assertHostGitAllowed(cwd)
     const sessionBound = hasBoundSession(repo.path, activeSessionCwds)
 
     // Run the independent git probes concurrently.

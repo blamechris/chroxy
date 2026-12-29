@@ -44,8 +44,7 @@ describe('handlers pass the connection authority to the work they start', () => 
   it('file handlers: write, append, stage, unstage, commit, create PR', async () => {
     const f = flag()
     const grabbed = {}
-    // write_file and append_memory (#8337) and the Git mutations (#10141) also carry a trailing
-    // options bag; the authority is the function.
+    // File and git handlers carry a trailing options bag; the authority is the function.
     const grabFn = (name) => createSpy((...args) => { grabbed[name] = args.find((a) => typeof a === 'function') })
     const fileOps = {
       writeFile: grabFn('write'), appendMemory: grabFn('append'), gitStage: grabFn('stage'),
@@ -66,6 +65,54 @@ describe('handlers pass the connection authority to the work they start', () => 
     for (const name of Object.keys(grabbed)) assertFollows(grabbed[name], f, name)
     assert.equal(Object.keys(grabbed).length, 6)
   })
+
+  for (const isolated of [false, true]) {
+    it(`file handlers preserve worktree options and isolation (${isolated})`, () => {
+      class ContainerProvider { static capabilities = { containerized: true } }
+      const entry = {
+        cwd: '/work/session/sub',
+        worktreePath: '/work/session',
+        isolation: 'worktree',
+        ...(isolated ? { session: new ContainerProvider() } : {}),
+      }
+      const f = flag()
+      const calls = []
+      const operations = [
+        ['get_diff', 'getDiff'], ['git_status', 'gitStatus'], ['git_branches', 'gitBranches'],
+        ['git_stage', 'gitStage'], ['git_unstage', 'gitUnstage'],
+        ['git_commit', 'gitCommit'], ['git_create_pr', 'gitCreatePR'],
+      ]
+      const fileOps = Object.fromEntries(operations.map(([, name]) => [name,
+        (...args) => calls.push({ name, args }),
+      ]))
+      const ctx = nsCtx({
+        isConnectionAuthorized: () => f.ok,
+        fileOps,
+        sessionManager: { getSession: () => entry },
+      })
+      for (const [type] of operations) {
+        fileHandlers[type]({}, client, {
+          sessionId: 's1', files: ['file.txt'], message: 'change', title: 'change',
+          worktreeRoot: '/client/other', isolated: !isolated,
+        }, ctx)
+      }
+      assert.equal(calls.length, operations.length)
+      for (const { name, args } of calls) {
+        assert.deepEqual(args.at(-1), {
+          confineToCwd: false, isolated, worktreeRoot: entry.worktreePath,
+        }, name)
+        if (!['getDiff', 'gitStatus', 'gitBranches'].includes(name)) {
+          assertFollows(args.at(-2), f, name)
+        }
+      }
+      for (const type of ['get_diff', 'git_status', 'git_branches']) {
+        fileHandlers[type]({}, { ...client, boundSessionId: 's1' }, { sessionId: 's1' }, ctx)
+        assert.deepEqual(calls.at(-1).args.at(-1), {
+          confineToCwd: true, isolated, worktreeRoot: entry.worktreePath,
+        }, type)
+      }
+    })
+  }
 
   it('checkpoint handlers: create and restore', async () => {
     const f = flag()

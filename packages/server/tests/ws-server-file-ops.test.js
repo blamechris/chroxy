@@ -1,3 +1,4 @@
+import { assertSessionGitPrefix } from './test-helpers.js'
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -1971,7 +1972,7 @@ describe('get_diff handler', () => {
     const sent = []
     const execImpl = async (file, args, opts) => {
       calls.push({ file, args: [...args], opts })
-      return route(file, args, opts)
+      return route(file, assertSessionGitPrefix(args), opts)
     }
     const send = (_ws, msg) => sent.push(msg)
     const boundResolve = (cwd) => resolveSessionCwd(cwd, new Map(), 60_000)
@@ -1997,24 +1998,24 @@ describe('get_diff handler', () => {
     assert.equal(sent[0].type, 'diff_result')
     assert.equal(sent[0].error, null, 'the seam must not change getDiff behaviour when it just delegates')
 
-    const shapes = calls.map(c => c.args.slice(0, 2).join(' '))
+    const shapes = calls.map(c => assertSessionGitPrefix(c.args).slice(0, 2).join(' '))
     assert.ok(shapes.includes('rev-parse --git-dir'), 'preflight must route through the seam')
     assert.ok(
-      calls.filter(c => c.args[0] === 'rev-parse' && c.args[1] === '--verify').length >= 1,
+      calls.filter(c => assertSessionGitPrefix(c.args)[0] === 'rev-parse' && assertSessionGitPrefix(c.args)[1] === '--verify').length >= 1,
       'resolveCommit (rev-parse --verify) must route through the seam'
     )
     // A real repo with a commit resolves headOid, so this is `git diff <oid>`
     // (never the bare `['diff']` form, which only fires in an empty repo).
     // The exact argv, output pinning included (see DIFF_PIN_CONFIG / DIFF_HEADER_ARGS in reader.js).
     const headOid = execFileSync(GIT, ['rev-parse', 'HEAD'], { cwd: tempDir, encoding: 'utf-8' }).trim()
-    const pinnedOptions = ['--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-color']
-    const diffArgv = calls.filter(c => c.args.includes('diff')).map(c => c.args)
+    const pinnedOptions = ['--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-textconv', '--no-color']
+    const diffArgv = calls.filter(c => c.args.includes('diff')).map(c => assertSessionGitPrefix(c.args))
     assert.deepEqual(diffArgv, [
       ['-c', 'diff.relative=false', 'diff', ...pinnedOptions, headOid],
       ['-c', 'diff.relative=false', 'diff', ...pinnedOptions, '--cached', 'HEAD'],
     ], 'both `git diff` calls route through the seam with exactly this argv')
     assert.ok(shapes.includes('rev-parse --show-toplevel'), 'the repository-root lookup (a modified file is in the diff) must route through the seam')
-    assert.ok(calls.some(c => c.args[0] === 'ls-files'), 'the untracked-files scan must route through the seam')
+    assert.ok(calls.some(c => assertSessionGitPrefix(c.args)[0] === 'ls-files'), 'the untracked-files scan must route through the seam')
   })
 
   it('#7871: the preflight failure branch is reachable via the seam for a non-128 failure (ENOENT)', async () => {
@@ -2022,6 +2023,7 @@ describe('get_diff handler', () => {
     // there was no way to make execFileAsync fail with anything but a real
     // host condition. #7862's review noted exactly this (issue body).
     const { reader, sent, calls } = makeSeamReader((file, args) => {
+      if (args[0] === 'config') return { stdout: '' }
       if (args[0] === 'rev-parse' && args[1] === '--git-dir') {
         const err = new Error(`spawn ${GIT} ENOENT`)
         err.code = 'ENOENT'
@@ -2039,7 +2041,9 @@ describe('get_diff handler', () => {
     // #7298 must hold on this branch too: no raw message (which would carry
     // the resolved git binary path) reaches the client.
     assert.ok(!JSON.stringify(sent[0]).includes(GIT), 'the git binary path must never reach the client')
-    assert.equal(calls.length, 1, 'must fail fast at the preflight — no further git calls')
+    assert.deepEqual(calls.map(c => assertSessionGitPrefix(c.args)[0]), ['config', 'config', 'config', 'config', 'rev-parse'], 'config succeeds, then preflight fails with no further git calls')
+    assert.ok(calls[0].args.includes('--includes'))
+    assert.ok(calls[2].args.includes('--no-includes'))
   })
 
   // ── #7877: exit-128 classification ──────────────────────────────────────
@@ -2053,6 +2057,7 @@ describe('get_diff handler', () => {
   it('#7877: a non-"not a git repository" exit-128 (dubious ownership) is logged server-side; the client still gets a fixed string', async () => {
     const DUBIOUS = "fatal: detected dubious ownership in repository at '/some/mounted/path'"
     const { reader, sent } = makeSeamReader((file, args) => {
+      if (args[0] === 'config') return { stdout: '' }
       if (args[0] === 'rev-parse' && args[1] === '--git-dir') {
         const err = new Error(DUBIOUS)
         err.code = 128
@@ -2088,6 +2093,7 @@ describe('get_diff handler', () => {
   it('#7877: the genuine not-a-git-repo classification stays quiet (no log at any level)', async () => {
     const NOTREPO = 'fatal: not a git repository (or any of the parent directories): .git'
     const { reader, sent } = makeSeamReader((file, args) => {
+      if (args[0] === 'config') return { stdout: '' }
       if (args[0] === 'rev-parse' && args[1] === '--git-dir') {
         const err = new Error(NOTREPO)
         err.code = 128
@@ -2113,6 +2119,7 @@ describe('get_diff handler', () => {
   it('#7877: the preflight forces LC_ALL=C/LANG=C so the classification is locale-independent', async () => {
     let capturedEnv = null
     const { reader, sent } = makeSeamReader((file, args, opts) => {
+      if (args[0] === 'config') return { stdout: '' }
       if (args[0] === 'rev-parse' && args[1] === '--git-dir') {
         capturedEnv = opts?.env
         const err = new Error('fatal: not a git repository (or any of the parent directories): .git')

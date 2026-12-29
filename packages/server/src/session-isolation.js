@@ -1,0 +1,301 @@
+import { realpathSync, readFileSync, statSync, lstatSync, fstatSync, constants, mkdirSync, openSync, writeFileSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync } from 'node:fs'
+import { resolve, dirname, basename, join, isAbsolute } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { configPath, configDir, canonicalPath } from './config-dir.js'
+import { createLogger } from './logger.js'
+import { isPathWithin } from './utils/path-containment.js'
+
+const log = createLogger('git-isolation')
+const refusalNotices = new Set()
+
+export const ISOLATED_GIT_ERROR = 'Git actions from the dashboard are unavailable for isolated sessions'
+
+const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`
+
+export function isolatedGitError(cwd) {
+  return `${ISOLATED_GIT_ERROR}. To release registrations, run: chroxy isolation release ${typeof cwd === 'string' && cwd ? shellQuote(cwd) : '<path>'}`
+}
+
+/** Worktree placement does not change the provider's execution boundary. */
+export function sessionRunsIsolated(entry) {
+  const capabilities = entry?.session?.constructor?.capabilities
+  let nativeSandbox = false
+  if (capabilities?.nativeSandbox) {
+    try {
+      nativeSandbox = (entry.session.getCodexSandbox?.() ?? entry.codexSandbox) !== 'danger-full-access'
+    } catch { nativeSandbox = true }
+  }
+  return Boolean(entry && (
+    capabilities?.containerized || nativeSandbox ||
+    (entry.codexSandbox && entry.codexSandbox !== 'danger-full-access') ||
+    entry.sandbox || entry.isolation === 'sandbox' || entry.isolation === 'container' ||
+    entry.environmentId
+  ))
+}
+
+function canonical(path) {
+  const absolute = resolve(path)
+  try { return realpathSync.native(absolute) } catch (err) {
+    if (err.code === 'ENOENT') {
+      const parent = dirname(absolute)
+      return parent === absolute ? absolute : join(canonical(parent), basename(absolute))
+    }
+    throw err
+  }
+}
+
+/** Read metadata only from regular files, including after opening the descriptor. */
+function readRegularFile(path) {
+  if (!lstatSync(path).isFile()) throw new Error('Git metadata must be a regular file')
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error('Git metadata must be a regular file')
+    return readFileSync(fd, 'utf8')
+  } finally { closeSync(fd) }
+}
+
+/** Resolve the containing repository and common directory without invoking git. */
+export function gitRepositoryLayout(cwd) {
+  let path = canonical(cwd)
+  for (;;) {
+    const dotGit = join(path, '.git')
+    let gitDir
+    try {
+      const target = canonical(dotGit)
+      const stat = lstatSync(target)
+      if (stat.isDirectory()) gitDir = target
+      else if (stat.isFile()) {
+        const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readRegularFile(target))
+        if (!match) throw new Error('Cannot resolve repository directory')
+        gitDir = resolve(path, match[1])
+      } else throw new Error('Git metadata must be a regular file or directory')
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err
+    }
+    // A bare common directory has no .git child.
+    if (!gitDir) {
+      try {
+        if (statSync(join(path, 'HEAD')).isFile() && statSync(join(path, 'objects')).isDirectory() && statSync(join(path, 'refs')).isDirectory()) gitDir = path
+      } catch (err) { if (err.code !== 'ENOENT') throw err }
+    }
+    if (gitDir) {
+      let commonDir = gitDir
+      try {
+        const value = readRegularFile(join(gitDir, 'commondir')).trim()
+        if (!value || /[\r\n]/.test(value)) throw new Error('Cannot resolve repository common directory')
+        commonDir = resolve(gitDir, value)
+      } catch (err) { if (err.code !== 'ENOENT') throw err }
+      return { root: path, gitDir: canonical(gitDir), commonDir: canonical(commonDir), linked: canonical(gitDir) !== canonical(commonDir) }
+    }
+    const parent = dirname(path)
+    if (parent === path) return null
+    path = parent
+  }
+}
+
+// Every read refreshes the file so the supervisor sees roots registered by the
+// daemon since it started. Registrations persist until explicitly released.
+// Folders used before registration are not discovered retrospectively.
+function readRoots() {
+  let state
+  try { state = JSON.parse(readRegularFile(configPath('isolated-git-roots.json'))) } catch (err) {
+    if (err.code === 'ENOENT') return []
+    throw new Error('Isolated git roots could not be loaded; host git is unavailable')
+  }
+  if (state?.version !== 1 || !Array.isArray(state.roots) || state.roots.some(root =>
+    typeof root?.path !== 'string' || !isAbsolute(root.path) ||
+    (root.commonDir !== null && (typeof root.commonDir !== 'string' || !isAbsolute(root.commonDir))) ||
+    (root.gitDir != null && (typeof root.gitDir !== 'string' || !isAbsolute(root.gitDir))) ||
+    (root.dev != null && !/^\d+$/.test(String(root.dev))) ||
+    (root.ino != null && !/^\d+$/.test(String(root.ino))) ||
+    (root.birthtimeNs != null && !/^\d+$/.test(String(root.birthtimeNs))))) {
+    throw new Error('Isolated git roots are invalid; host git is unavailable')
+  }
+  return state.roots
+}
+
+function compactRoots(roots) {
+  // A descendant can carry a distinct repository boundary or directory identity.
+  // Keep its complete registration; only identical records are redundant.
+  return [...new Map(roots.map(root => [JSON.stringify(root), root])).values()]
+}
+
+export function listIsolatedRoots() {
+  return compactRoots(readRoots())
+}
+
+function registryLockTimeout(lock) {
+  let holder, timestamp
+  try {
+    timestamp = lstatSync(lock).mtimeMs
+    holder = JSON.parse(readRegularFile(lock))
+    if (Number.isFinite(holder?.timestamp) && holder.timestamp > 0) timestamp = holder.timestamp
+  } catch { /* Metadata is diagnostic; an unreadable lock still blocks updates. */ }
+  const pid = Number.isSafeInteger(holder?.pid) && holder.pid > 0 ? holder.pid : 'unknown'
+  const age = Number.isFinite(timestamp) ? `${Math.max(0, Math.floor(Date.now() - timestamp))}ms` : 'unknown'
+  return new Error(`Isolation registry lock timed out at ${shellQuote(lock)} (holder pid: ${pid}, age: ${age}; the pid may belong to the daemon or a chroxy isolation CLI process); retry later; if no chroxy process is running, remove ${shellQuote(lock)}`)
+}
+
+function withRegistryLock(fn) {
+  const lock = configPath('isolated-git-roots.json.lock')
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + 1000
+  const wait = new Int32Array(new SharedArrayBuffer(4))
+  let fd
+  for (;;) {
+    try { fd = openSync(lock, 'wx', 0o600); break } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+      if (Date.now() >= deadline) throw registryLockTimeout(lock)
+      Atomics.wait(wait, 0, 0, 10)
+    }
+  }
+  try {
+    const metadata = Buffer.from(JSON.stringify({ pid: process.pid, timestamp: Date.now() }))
+    let offset = 0
+    while (offset < metadata.length) offset += writeSync(fd, metadata, offset, metadata.length - offset)
+    return fn()
+  } finally {
+    try {
+      const owned = fstatSync(fd)
+      const current = lstatSync(lock)
+      if (owned.dev === current.dev && owned.ino === current.ino) unlinkSync(lock)
+    } catch (err) {
+      if (err.code !== 'ENOENT') log.warn(`Isolation registry lock cleanup failed at ${shellQuote(lock)}: ${err.message}`)
+    } finally {
+      try { closeSync(fd) } catch (err) { log.warn(`Isolation registry lock close failed: ${err.message}`) }
+    }
+  }
+}
+
+function writeRoots(roots) {
+  const file = configPath('isolated-git-roots.json')
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const temp = `${file}.${randomUUID()}.tmp`
+  let fd
+  try {
+    writeFileSync(temp, JSON.stringify({ version: 1, roots }), { flag: 'wx', mode: 0o600 })
+    fd = openSync(temp, 'r')
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    renameSync(temp, file)
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+    try { unlinkSync(temp) } catch (err) { if (err.code !== 'ENOENT') throw err }
+  }
+}
+
+export function rememberSessionGitBoundary(entry, { environmentCwd } = {}) {
+  if (!sessionRunsIsolated(entry)) return
+  return withRegistryLock(() => {
+    const roots = readRoots()
+    for (const path of [entry.cwd, entry.worktreePath, environmentCwd, entry.environmentCwd]) {
+      if (typeof path !== 'string' || !path) continue
+      const absolute = resolve(path)
+      let real = absolute
+      try { real = canonical(path) } catch { /* Keep the path even when it cannot be resolved. */ }
+      for (const value of new Set([absolute, real])) {
+        let stat, layout
+        try { stat = statSync(value, { bigint: true }) } catch { /* Identity is optional. */ }
+        try { layout = gitRepositoryLayout(value) } catch { /* Registration does not require readable git metadata. */ }
+        roots.push({ path: value, commonDir: layout?.commonDir || null, gitDir: layout?.gitDir || null,
+          dev: stat ? String(stat.dev) : null, ino: stat ? String(stat.ino) : null,
+          birthtimeNs: birthtime(stat) })
+      }
+    }
+    writeRoots(compactRoots(roots))
+  })
+}
+
+function birthtime(stat) {
+  return stat?.birthtimeNs > 0n ? String(stat.birthtimeNs) : null
+}
+
+function rootMissing(root) {
+  try { lstatSync(root.path); return false } catch (err) { return err.code === 'ENOENT' || err.code === 'ENOTDIR' }
+}
+
+function matchesIdentity(root, stat) {
+  return root.dev != null && root.ino != null && root.dev === String(stat.dev) && root.ino === String(stat.ino) &&
+    (!birthtime(stat) || root.birthtimeNs === birthtime(stat))
+}
+
+/** Folder trust releases an exact canonical root; the CLI can release descendants. */
+export function releaseIsolatedRoot(cwd, { descendants = false } = {}) {
+  return withRegistryLock(() => {
+    const paths = [resolve(cwd)]
+    try { paths.push(canonical(cwd)) } catch { /* The recorded spelling is still releasable. */ }
+    let identity
+    try { identity = statSync(cwd, { bigint: true }) } catch { /* Missing folders can still be released. */ }
+    const roots = readRoots()
+    const remaining = roots.filter(root => {
+      const recorded = canonicalPath(root.path)
+      return !paths.some(path => descendants ? isPathWithin(recorded, path) : recorded === path) &&
+        !(descendants && identity && rootMissing(root) && matchesIdentity(root, identity))
+    })
+    writeRoots(compactRoots(remaining))
+    for (const root of roots) {
+      if (!remaining.includes(root)) refusalNotices.delete(`${configPath('isolated-git-roots.json')}:${root.path}`)
+    }
+    const ancestor = remaining.find(root => paths.some(path => isPathWithin(path, canonicalPath(root.path))))
+    return { removed: roots.length - remaining.length, ancestorCovered: Boolean(ancestor), ancestorPath: ancestor?.path ?? null }
+  })
+}
+
+function directoryIdentities(paths) {
+  const identities = []
+  const seen = new Set()
+  for (let path of paths) {
+    for (;;) {
+      if (seen.has(path)) break
+      seen.add(path)
+      try {
+        const stat = statSync(path, { bigint: true })
+        if (stat.isDirectory()) identities.push(stat)
+      } catch { /* Missing or unreadable ancestors have no observable identity. */ }
+      const parent = dirname(path)
+      if (parent === path) break
+      path = parent
+    }
+  }
+  return identities
+}
+
+function refuseRegisteredRoot(root) {
+  const notice = `${configPath('isolated-git-roots.json')}:${root.path}`
+  if (!refusalNotices.has(notice)) {
+    refusalNotices.add(notice)
+    log.warn(`Daemon git refused for registered root ${JSON.stringify(root.path)}. To trust it again, run: chroxy isolation release ${shellQuote(root.path)}`)
+  }
+  throw new Error(isolatedGitError(root.path))
+}
+
+export function assertHostGitAllowed(cwd) {
+  if (typeof cwd !== 'string' || !cwd) throw new Error('Git requires a working directory')
+  const paths = [resolve(cwd), canonical(cwd)]
+  const roots = readRoots()
+  const privateRoot = canonicalPath(configDir())
+  if (roots.some(root => isPathWithin(privateRoot, canonicalPath(root.path)))) {
+    throw new Error('The config directory is inside an isolated root; move the config directory outside isolated roots before using host git')
+  }
+  // A registered path remains unavailable even when its git metadata cannot be read.
+  for (const root of roots) {
+    if (paths.some(path => isPathWithin(path, root.path) || isPathWithin(root.path, path))) refuseRegisteredRoot(root)
+  }
+  const repository = gitRepositoryLayout(cwd)
+  const identities = directoryIdentities([...paths, ...(repository ? [repository.gitDir, repository.commonDir] : [])])
+  for (const root of roots) {
+    let blocked = false
+    try {
+      const rootPaths = [root.path]
+      try { rootPaths.push(canonical(root.path)) } catch { /* Retain the recorded boundary. */ }
+      blocked = (rootMissing(root) && identities.some(stat => matchesIdentity(root, stat))) ||
+        paths.some(path => rootPaths.some(value => isPathWithin(path, value) || isPathWithin(value, path))) ||
+        (repository && (rootPaths.some(value => isPathWithin(value, repository.root) ||
+          isPathWithin(repository.gitDir, value) || isPathWithin(repository.commonDir, value)) ||
+          [root.commonDir, root.gitDir].some(value => value &&
+            (repository.commonDir === value || repository.gitDir === value))))
+    } catch { /* A root's unavailable metadata must not interrupt unrelated checks. */ }
+    if (blocked) refuseRegisteredRoot(root)
+  }
+}

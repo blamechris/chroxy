@@ -1409,3 +1409,19 @@ Run `npx chroxy init` to create the config file, or specify a custom path:
 ```bash
 npx chroxy start --config /path/to/config.json
 ```
+
+## Daemon Git operations
+
+Daemon Git operations allow HTTPS, SSH and Git transports. Partial clones can
+fetch missing objects through those transports using trusted user transport
+settings. Repository-local SSH commands, proxies and credential helpers are
+reset for daemon operations. Local `file://` and filesystem-path remotes remain
+disabled, including for promisor fetches; use an HTTPS or SSH remote for a
+partial clone that the dashboard needs to inspect.
+
+Isolated repository registrations persist after sessions end. List them with
+`chroxy isolation list`. After reviewing a folder, run
+`chroxy isolation release <path>` to release registrations at or beneath it.
+Approving that folder through Chroxy's folder-trust review also releases those
+registrations. The empty hooks directory and operation temporary files live in
+private 0700 directories beneath the active configuration directory.
