@@ -213,19 +213,80 @@ describe('frame queue (#9925)', () => {
 });
 
 describe('frame queue drain (#9925: a closed socket\'s frames are applied before its teardown)', () => {
-  it('processes the owner\'s waiting frames at once, in order, in one batch, with no time budget', () => {
-    const h = harness(2);
+  it('applies a backlog that fits one slice at once, in order, in one batch, and settles inside the call', () => {
+    const h = harness(3);
     const owner = h.queue.createOwner(h.processor('a'));
-    for (let i = 1; i <= 8; i++) h.queue.enqueue(owner, i);
-    expect(h.queue.pending).toBe(6);
+    for (let i = 1; i <= 6; i++) h.queue.enqueue(owner, i);
+    expect(h.queue.pending).toBe(3);
     h.batches.length = 0;
-    h.queue.drain(owner);
-    expect(h.seen.map((s) => Number(s.slice(2)))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(h.batches).toEqual([['3', '4', '5', '6', '7', '8']]);
+    const settled: boolean[] = [];
+    h.queue.drain(owner, (c) => settled.push(c));
+    expect(h.seen.map((s) => Number(s.slice(2)))).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(h.batches).toEqual([['4', '5', '6']]);
+    expect(settled).toEqual([true]);
     expect(h.queue.pending).toBe(0);
     // The continuation that was armed finds nothing to do.
     h.runAll();
-    expect(h.seen).toHaveLength(8);
+    expect(h.seen).toHaveLength(6);
+  });
+
+  it('applies a backlog larger than the slice budget in yielding slices, in order, and settles after the last frame', () => {
+    const h = harness(3);
+    const owner = h.queue.createOwner(h.processor('a'));
+    for (let i = 1; i <= 20; i++) h.queue.enqueue(owner, i);
+    const before = h.seen.length;
+    h.batches.length = 0;
+    const settled: boolean[] = [];
+    h.queue.drain(owner, (c) => settled.push(c));
+    // One slice ran inside the call; the rest waits for a macrotask, and the
+    // caller's teardown has not run.
+    expect(h.seen.length - before).toBeLessThanOrEqual(3);
+    expect(settled).toEqual([]);
+    expect(h.tasks.length).toBeGreaterThan(0);
+    h.runAll();
+    expect(h.seen.map((s) => Number(s.slice(2)))).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    expect(settled).toEqual([true]);
+    expect(h.batches.length).toBeGreaterThan(2);
+    for (const b of h.batches) expect(b.length).toBeLessThanOrEqual(3);
+  });
+
+  it('a second drain of the same owner between slices waits for the same last frame', () => {
+    const h = harness(2);
+    const owner = h.queue.createOwner(h.processor('a'));
+    for (let i = 1; i <= 12; i++) h.queue.enqueue(owner, i);
+    const order: string[] = [];
+    h.queue.drain(owner, () => order.push('error'));
+    h.queue.drain(owner, () => order.push('close'));
+    expect(order).toEqual([]);
+    h.runAll();
+    expect(h.seen).toHaveLength(12);
+    expect(order).toEqual(['error', 'close']);
+  });
+
+  it('retire() between slices drops the rest and settles with completed false', () => {
+    const h = harness(2);
+    const owner = h.queue.createOwner(h.processor('a'));
+    for (let i = 1; i <= 12; i++) h.queue.enqueue(owner, i);
+    const settled: boolean[] = [];
+    h.queue.drain(owner, (c) => settled.push(c));
+    const done = h.seen.length;
+    owner.retire();
+    expect(settled).toEqual([false]);
+    h.runAll();
+    expect(h.seen).toHaveLength(done);
+  });
+
+  it('reset() between slices drops the rest and settles with completed false', () => {
+    const h = harness(2);
+    const owner = h.queue.createOwner(h.processor('a'));
+    for (let i = 1; i <= 12; i++) h.queue.enqueue(owner, i);
+    const settled: boolean[] = [];
+    h.queue.drain(owner, (c) => settled.push(c));
+    const done = h.seen.length;
+    h.queue.reset();
+    expect(settled).toEqual([false]);
+    h.runAll();
+    expect(h.seen).toHaveLength(done);
   });
 
   it('leaves other owners\' frames queued in order, and ignores the drained owner\'s later frames', () => {
@@ -260,6 +321,7 @@ describe('frame queue drain (#9925: a closed socket\'s frames are applied before
       for (let i = 1; i <= 5; i++) h.queue.enqueue(owner, i);
       expect(seen).toEqual([1]);
       expect(() => h.queue.drain(owner)).not.toThrow();
+      h.runAll();
       expect(seen).toEqual([1, 2, 4, 5]);
       expect(err).toHaveBeenCalledTimes(1);
     } finally {
@@ -279,6 +341,7 @@ describe('frame queue drain (#9925: a closed socket\'s frames are applied before
     for (let i = 1; i <= 6; i++) h.queue.enqueue(owner, i);
     const dropped = h.queue.stats.framesDropped;
     h.queue.drain(owner);
+    h.runAll();
     expect(seen).toEqual([1, 2, 3]);
     expect(h.queue.stats.framesDropped - dropped).toBe(3);
     expect(h.queue.pending).toBe(0);
@@ -294,6 +357,7 @@ describe('frame queue drain (#9925: a closed socket\'s frames are applied before
     });
     for (let i = 1; i <= 5; i++) h.queue.enqueue(owner, i);
     h.queue.drain(owner);
+    h.runAll();
     expect(seen).toEqual([1, 2]);
     expect(h.queue.pending).toBe(0);
   });
@@ -310,6 +374,7 @@ describe('frame queue drain (#9925: a closed socket\'s frames are applied before
     });
     for (let i = 1; i <= 5; i++) h.queue.enqueue(owner, i);
     h.queue.drain(owner);
+    h.runAll();
     expect(seen).toEqual([1, 2]);
     expect(h.queue.pending).toBe(0);
     h.runAll();

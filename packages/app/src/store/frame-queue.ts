@@ -33,10 +33,16 @@
  *   backlog is never applied, in particular not to the connection that
  *   replaced it.
  * - Drain: `drain()` is the other way an owner ends. It processes that owner's
- *   waiting frames at once, in order, in one batch and with no time budget, and
- *   then ignores any it enqueues later. The socket's close/error handlers use it
- *   so a frame the socket delivered before it closed is applied before the
- *   close teardown, as it was when frames were processed inline.
+ *   waiting frames in order, then ignores any it enqueues later. The socket's
+ *   close/error handlers use it so a frame the socket delivered before it closed
+ *   is applied before the close teardown, as it was when frames were processed
+ *   inline. A small backlog is applied at once, in one batch. A backlog that
+ *   outlasts the slice budget is applied in slices that yield exactly like the
+ *   live path (one notification batch per slice), so a close in the middle of a
+ *   burst cannot hold the JS thread for the whole backlog; the caller's teardown
+ *   is its `onSettled` callback, which runs after the last frame (never before
+ *   one), or with `completed: false` when the owner was retired or the queue
+ *   reset first (the socket was abandoned, so no teardown is owed).
  * - Progress: a slice always processes at least one frame, so a frame slower
  *   than the budget cannot stall the queue.
  */
@@ -63,6 +69,12 @@ interface OwnerImpl extends FrameOwner {
   draining: boolean;
   /** Set to stop an in-progress drain: the owner was retired, reset, or drained again. */
   drainAborted: boolean;
+  /** True while a drain slice is executing (as opposed to waiting for its continuation). */
+  drainExecuting: boolean;
+  /** Set while a sliced drain waits for its continuation: ends it early. */
+  endSlicedDrain: (() => void) | null;
+  /** Callers waiting for the drain to settle. */
+  settleCallbacks: Array<(completed: boolean) => void>;
 }
 
 interface QueuedFrame {
@@ -83,8 +95,15 @@ export interface FrameQueue {
    * on with the next one. Retiring the owner or `reset()` from inside a drained
    * frame stops the drain (the rest are dropped), and so does a nested
    * `drain()` of the same owner, which itself processes nothing.
+   *
+   * `onSettled`, if given, runs exactly once: synchronously inside this call when
+   * the backlog fits one slice (or the owner has nothing waiting / was already
+   * drained), otherwise after the final slice. `completed` is false when the
+   * drain was cut short between slices by `retire()` / `reset()`. A second `drain()` of an owner
+   * whose sliced drain is between slices adds its callback to that drain instead
+   * of starting another.
    */
-  drain(owner: FrameOwner): void;
+  drain(owner: FrameOwner, onSettled?: (completed: boolean) => void): void;
   /** Drop every waiting frame and cancel the continuation (user disconnect). */
   reset(): void;
   /** Frames waiting (including retired ones not yet compacted). */
@@ -194,9 +213,14 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
         process,
         draining: false,
         drainAborted: false,
+        drainExecuting: false,
+        endSlicedDrain: null,
+        settleCallbacks: [],
         retire() {
           // Retired from inside its own drain: drop the frames not yet run.
           if (owner.draining) owner.drainAborted = true;
+          // Retired while its sliced drain waits for a continuation: end it now.
+          if (owner.endSlicedDrain) owner.endSlicedDrain();
           if (!owner.live) return;
           owner.live = false;
           // Free the backlog now unless a slice is iterating the array (it
@@ -226,16 +250,26 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
       if (sliceExhausted(t)) return;
       run();
     },
-    drain(owner) {
+    drain(owner, onSettled) {
       const o = owner as OwnerImpl;
       // A drained frame closed the socket again and its close handler drained
       // re-entrantly: that handler's teardown runs next, so the outer drain must
       // not apply anything after it. Stop the outer drain; process nothing here.
       if (o.draining) {
-        o.drainAborted = true;
+        if (o.drainExecuting) {
+          o.drainAborted = true;
+          onSettled?.(true);
+        } else if (onSettled) {
+          // Sliced drain waiting for its continuation (the error that precedes a
+          // close, then the close): the teardown waits for the last frame too.
+          o.settleCallbacks.push(onSettled);
+        }
         return;
       }
-      if (!o.live) return;
+      if (!o.live) {
+        onSettled?.(true);
+        return;
+      }
       o.live = false;
       // Take this owner's waiting frames out of the queue, in arrival order.
       const taken: unknown[] = [];
@@ -251,39 +285,98 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
         items = items.slice(head).filter((f) => !f.taken);
         head = 0;
       }
-      if (taken.length === 0) return;
+      if (taken.length === 0) {
+        onSettled?.(true);
+        return;
+      }
       o.draining = true;
       o.drainAborted = false;
       drainingOwners.add(o);
-      try {
-        opts.batch(() => {
-          for (let i = 0; i < taken.length; i++) {
-            if (o.drainAborted) {
-              stats.framesDropped += taken.length - i;
-              break;
-            }
-            stats.framesProcessed++;
-            try {
-              o.process(taken[i]);
-            } catch (err) {
-              // A throwing frame must not cost the frames behind it, nor the
-              // teardown the caller runs after the drain.
-              console.error('[ws] Frame handler threw while draining a closed socket:', err);
-            }
-          }
-        });
-      } catch (err) {
-        // The batch's end flushes the store's listeners; one that throws must
-        // not escape into the close handler and skip its teardown.
-        console.error('[ws] A store listener threw while flushing a closed socket\'s frames:', err);
-      } finally {
+      if (onSettled) o.settleCallbacks.push(onSettled);
+      const t = opts.timing();
+      let next = 0;
+      let cancelSlice: (() => void) | null = null;
+
+      const settle = (completed: boolean): void => {
         o.draining = false;
+        o.drainExecuting = false;
+        o.endSlicedDrain = null;
         drainingOwners.delete(o);
-      }
+        const cbs = o.settleCallbacks;
+        o.settleCallbacks = [];
+        for (const cb of cbs) {
+          try {
+            cb(completed);
+          } catch (err) {
+            console.error('[ws] A closed socket\'s teardown threw:', err);
+          }
+        }
+      };
+
+      // One slice: frames until the budget is spent (always at least one).
+      const slice = (): void => {
+        cancelSlice = null;
+        o.endSlicedDrain = null;
+        o.drainExecuting = true;
+        const start = t.now();
+        stats.slices++;
+        try {
+          opts.batch(() => {
+            let done = 0;
+            while (next < taken.length) {
+              if (o.drainAborted) {
+                stats.framesDropped += taken.length - next;
+                next = taken.length;
+                break;
+              }
+              if (done > 0 && t.now() - start >= t.budgetMs) {
+                stats.yields++;
+                break;
+              }
+              const data = taken[next];
+              taken[next] = undefined;
+              next++;
+              done++;
+              stats.framesProcessed++;
+              try {
+                o.process(data);
+              } catch (err) {
+                // A throwing frame must not cost the frames behind it, nor the
+                // teardown the caller runs after the drain.
+                console.error('[ws] Frame handler threw while draining a closed socket:', err);
+              }
+            }
+          });
+        } catch (err) {
+          // The batch's end flushes the store's listeners; one that throws must
+          // not escape into the close handler and skip its teardown.
+          console.error('[ws] A store listener threw while flushing a closed socket\'s frames:', err);
+        }
+        o.drainExecuting = false;
+        if (next < taken.length && !o.drainAborted) {
+          // Yield to whatever the platform queued (touches included), then go on.
+          o.endSlicedDrain = () => {
+            if (cancelSlice) { cancelSlice(); cancelSlice = null; }
+            stats.framesDropped += taken.length - next;
+            next = taken.length;
+            settle(false);
+          };
+          cancelSlice = t.schedule(slice);
+          return;
+        }
+        // Aborted from inside a frame (a drained frame retired the owner): the
+        // caller's teardown still runs, as it did when the drain was one block.
+        settle(true);
+      };
+      slice();
     },
     reset() {
       // A drain in progress (a drained frame disconnected) stops too.
-      drainingOwners.forEach((o) => { o.drainAborted = true; });
+      drainingOwners.forEach((o) => {
+        o.drainAborted = true;
+        // Between slices there is no frame to notice the flag: end it here.
+        if (o.endSlicedDrain) o.endSlicedDrain();
+      });
       const dropped = waiting();
       stats.framesDropped += dropped;
       items = [];

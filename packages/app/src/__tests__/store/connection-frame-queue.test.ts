@@ -201,6 +201,8 @@ describe('incoming frame queue on the socket path (#9925)', () => {
     mt.runNext();
     expect(__frameQueueForTests.pending).toBeGreaterThan(0);
     s.onerror?.({ message: 'reset' });
+    // The backlog is applied in slices; the teardown follows the last one.
+    mt.runAll();
     expect(__frameQueueForTests.pending).toBe(0);
     for (let i = 0; i < 3; i++) {
       expect(useConnectionStore.getState().sessionStates[sessionId(i)]!.messages.length).toBeGreaterThan(10);
@@ -471,6 +473,81 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     expect(getEncryptionState()?.recvNonce).toBe(7);
     expect(useConnectionLifecycleStore.getState().connectionPhase).toBe(phase);
     expect(__frameQueueForTests.pending).toBe(0);
+  });
+
+  describe('a close in the middle of a burst does not apply the backlog as one block (#9925)', () => {
+    const N = 40;
+    const errs = (): Frame[] => Array.from({ length: N }, (_, i) => ({ type: 'server_error', message: `e${i}` }));
+    // `serverErrors` is capped, so count the frames the queue processed.
+    let base = 0;
+    const applied = () => __frameQueueForTests.stats.framesProcessed - base;
+
+    it('applies the backlog in slices, then runs the teardown after the last frame', async () => {
+      const s = await authed();
+      deliver(s, [...filler(), ...errs()]);
+      base = __frameQueueForTests.stats.framesProcessed;
+      expect(__frameQueueForTests.pending).toBe(N);
+      const dialed = ws.instances.length;
+
+      closed(s).onclose?.({ code: 1006 });
+      // One slice's worth ran inside the close, not all 40 frames.
+      expect(applied()).toBeGreaterThan(0);
+      expect(applied()).toBeLessThanOrEqual(BUDGET);
+      expect(mt.tasks.length).toBeGreaterThan(0);
+      // The teardown waits for the last frame: still connected, no retry armed.
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('connected');
+      expect(useConnectionStore.getState().socket).not.toBeNull();
+
+      // A tap between slices is handled at once, ahead of the remaining backlog.
+      s.send.mockClear();
+      useConnectionStore.getState().switchSession(sessionId(1));
+      expect(applied()).toBeLessThan(N);
+
+      mt.runAll();
+      expect(applied()).toBe(N);
+      // In arrival order: the (capped) list ends with the last frames sent.
+      const msgs = useConnectionStore.getState().serverErrors.map((e) => e.message);
+      expect(msgs[msgs.length - 1]).toBe(`e${N - 1}`);
+      expect(msgs).toEqual([...msgs].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))));
+      expect(useConnectionStore.getState().socket).toBeNull();
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('reconnecting');
+      await jest.advanceTimersByTimeAsync(120_000);
+      await flushPromises();
+      expect(ws.instances.length).toBeGreaterThan(dialed);
+    });
+
+    it('an error followed by its close waits for the backlog once and arms one retry', async () => {
+      const s = await authed();
+      deliver(s, [...filler(), ...errs()]);
+      base = __frameQueueForTests.stats.framesProcessed;
+      const dialed = ws.instances.length;
+      closed(s).onerror?.({ message: 'closed' });
+      closed(s).onclose?.({ code: 1006 });
+      expect(applied()).toBeLessThan(N);
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('connected');
+      mt.runAll();
+      expect(applied()).toBe(N);
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('reconnecting');
+      await jest.advanceTimersByTimeAsync(120_000);
+      await flushPromises();
+      expect(ws.instances.length).toBe(dialed + 1);
+    });
+
+    it('Disconnect between slices drops the rest and the teardown never runs', async () => {
+      const s = await authed();
+      deliver(s, [...filler(), ...errs()]);
+      base = __frameQueueForTests.stats.framesProcessed;
+      closed(s).onclose?.({ code: 1006 });
+      const done = applied();
+      expect(done).toBeLessThan(N);
+      useConnectionStore.getState().disconnect();
+      expect(mt.tasks).toHaveLength(0);
+      mt.runAll();
+      expect(applied()).toBe(done);
+      expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('disconnected');
+      await jest.advanceTimersByTimeAsync(120_000);
+      expect(ws.instances).toHaveLength(1);
+    });
   });
 
   describe('fail-closed crypto paths drop the rest of the socket\'s queue', () => {
