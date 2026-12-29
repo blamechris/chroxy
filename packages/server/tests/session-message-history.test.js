@@ -10,6 +10,34 @@ describe('SessionMessageHistory', () => {
     history = new SessionMessageHistory({ maxHistory: 10 })
   })
 
+  describe('markRestoredFollowUpNotSent (#10145)', () => {
+    const serverId = 'srv-0123456789abcdef0123456789abcdef'
+
+    it('does not re-add a missing server-assigned message', () => {
+      assert.equal(history.markRestoredFollowUpNotSent('s1', serverId, 'internal wake', 'daemon_restarted'), false)
+      assert.deepEqual(history.getHistory('s1'), [])
+    })
+
+    // Pins the general rule; wakes do not record user_input today.
+    it('still marks an existing server-assigned message', () => {
+      history.recordUserInput('s1', 'existing message', undefined, serverId)
+      assert.equal(history.markRestoredFollowUpNotSent('s1', serverId, 'internal wake', 'daemon_restarted'), true)
+      const entries = history.getHistory('s1')
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].content, 'existing message')
+      assert.equal(entries[0].notSentReason, 'daemon_restarted')
+    })
+
+    it('still re-adds a missing client message from persisted text', () => {
+      assert.equal(history.markRestoredFollowUpNotSent('s1', 'client-1', 'typed follow-up', 'daemon_restarted'), true)
+      const entries = history.getHistory('s1')
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].messageId, 'client-1')
+      assert.equal(entries[0].content, 'typed follow-up')
+      assert.equal(entries[0].notSentReason, 'daemon_restarted')
+    })
+  })
+
   describe('constructor', () => {
     it('defaults maxMessages to 1000', () => {
       const h = new SessionMessageHistory()

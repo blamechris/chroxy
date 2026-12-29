@@ -6,6 +6,7 @@
  *          notification_prefs_set (#4541)
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { isServerAssignedMessageId } from '../server-assigned-message-id.js'
 import { authorizedFor, stillAuthorized } from '../connection-authority.js'
 import { InputContextEnvelopeSchema } from '@chroxy/protocol/schemas'
 import { validateAttachments, resolveFileRefAttachments, resolveSession, sendError, sendSessionError, buildSessionTokenMismatchPayload, isSessionViewer, isUserShellSession } from '../handler-utils.js'
@@ -136,7 +137,7 @@ function resolveUserInputId(candidate) {
   if (typeof candidate !== 'string') return generateUserInputId()
   if (candidate.length === 0 || candidate.length > MAX_CLIENT_MESSAGE_ID_LEN) return generateUserInputId()
   if (!USER_INPUT_ID_RE.test(candidate)) return generateUserInputId()
-  if (RESERVED_USER_INPUT_IDS.has(candidate)) return generateUserInputId()
+  if (RESERVED_USER_INPUT_IDS.has(candidate) || isServerAssignedMessageId(candidate)) return generateUserInputId()
   return candidate
 }
 
@@ -145,7 +146,8 @@ function isWellFormedClientMessageId(candidate) {
     candidate.length > 0 &&
     candidate.length <= MAX_CLIENT_MESSAGE_ID_LEN &&
     USER_INPUT_ID_RE.test(candidate) &&
-    !RESERVED_USER_INPUT_IDS.has(candidate)
+    !RESERVED_USER_INPUT_IDS.has(candidate) &&
+    !isServerAssignedMessageId(candidate)
 }
 
 function updateCanonicalHash(hash, value) {
@@ -311,17 +313,8 @@ function buildInputConflictError(sessionId, clientMessageId, message = INPUT_CON
     message,
     sessionId,
   }
-  // Echo only a well-formed id. Mirror resolveUserInputId's guards (incl. the
-  // reserved-id exclusion) so we never reflect a value the history path itself
-  // would have regenerated — keeps the echoed id consistent with the recorded
-  // one and avoids reflecting a reserved placeholder like 'thinking'.
-  if (
-    typeof clientMessageId === 'string' &&
-    clientMessageId.length > 0 &&
-    clientMessageId.length <= MAX_CLIENT_MESSAGE_ID_LEN &&
-    USER_INPUT_ID_RE.test(clientMessageId) &&
-    !RESERVED_USER_INPUT_IDS.has(clientMessageId)
-  ) {
+  // Reflect only ids the history path would preserve.
+  if (isWellFormedClientMessageId(clientMessageId)) {
     err.clientMessageId = clientMessageId
   }
   return err

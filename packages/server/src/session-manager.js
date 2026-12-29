@@ -1,3 +1,4 @@
+import { isServerAssignedMessageId } from './server-assigned-message-id.js'
 import { EventEmitter } from 'events'
 import { normalizeSessionLimit, formatSessionCount } from './session-limit.js'
 import { assertAuthorized } from './connection-authority.js'
@@ -176,6 +177,8 @@ function withPendingFollowUpsMarked(saved, reason = NOT_SENT_DAEMON_RESTARTED) {
   const history = Array.isArray(saved.history) ? saved.history.map((e) => (e && typeof e === 'object' ? { ...e } : e)) : []
   for (const { id, text } of pending) {
     if (SessionMessageHistory.markHeldFollowUp(history, id, reason) !== 'missing') continue
+    // Server-assigned queue entries without history were internal wakes, not user input.
+    if (isServerAssignedMessageId(id)) continue
     // #10063: no text to show (a prompt with no text): nothing to re-add, never a blank bubble.
     if (text.length === 0) continue
     history.push({ type: 'message', messageType: 'user_input', content: text, timestamp: Date.now(), messageId: id, notSentReason: reason })

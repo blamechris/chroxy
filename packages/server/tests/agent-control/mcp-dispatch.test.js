@@ -56,6 +56,7 @@ describe('MCP dispatch gate (in-memory transport, no real daemon)', () => {
         ['chroxy_set_permission_mode', { sessionId: 's', mode: 'auto' }],
         ['chroxy_create_session', { skipPermissions: true }],
         ['chroxy_send_input', { sessionId: 's', data: 'hello', clientMessageId: 'Thinking' }],
+        ['chroxy_send_input', { sessionId: 's', data: 'hello', clientMessageId: 'srv-external' }],
         ['chroxy_send_input', { sessionId: 's', data: 'hello', clientMessageId: 'has spaces' }],
         ['chroxy_respond_permission', { sessionId: 's', requestId: 'r', decision: 'allowAlways' }],
         ['chroxy_set_thinking_level', { sessionId: 's', level: '../x' }],

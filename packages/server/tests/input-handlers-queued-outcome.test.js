@@ -57,6 +57,22 @@ describe('queued input final outcome (#10088)', () => {
   const send = (data, clientMessageId) => handleSessionMessage(WS, client, { type: 'input', data, clientMessageId }, ctx)
   const acks = (id) => sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === id)
 
+  it('re-mints server-assigned ids without dedup or ack correlation and preserves client ids', async () => {
+    session.sendMessage = (text, attachments, opts) => {
+      optsById.set(opts.clientMessageId, opts)
+      reportInputAdmission(opts, QUEUED)
+    }
+    await send('external input', 'srv-external')
+    const [id] = optsById.keys()
+    assert.ok(/^uin-/.test(id), 'external server id is replaced before provider dispatch')
+    assert.equal(acks('srv-external').length, 0, 'reserved ids are not well-formed for ack correlation')
+    await send('external input', 'srv-external')
+    assert.equal(optsById.size, 2, 'reserved ids are not well-formed for dedup reservation')
+    await send('normal input', 'client-normal')
+    assert.ok(optsById.has('client-normal'))
+    assert.equal(acks('client-normal').at(-1).status, 'queued')
+  })
+
   for (const retrySafe of [true, false]) {
     it(`broadcasts one session-scoped not-sent verdict before the post-flush rejection (retrySafe=${retrySafe})`, async () => {
       class QueuingSession extends BaseSession {

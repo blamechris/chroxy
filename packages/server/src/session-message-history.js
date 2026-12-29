@@ -6,6 +6,7 @@ import { MAX_SANE_DURATION_MS } from '@chroxy/protocol'
 import { boundedNonNegInt, boundedThinkingPrecedes, buildMessageWire, buildErrorWire } from './message-wire.js'
 import { turnOutcomeField } from './turn-outcome.js'
 import { clipReplySplits } from './history-page.js'
+import { isServerAssignedMessageId } from './server-assigned-message-id.js'
 
 /**
  * #8259: how far past the seq being issued a persisted reservation reaches. See
@@ -913,7 +914,8 @@ export class SessionMessageHistory extends EventEmitter {
    * An entry that already carries a mark is left alone (it left the queue some other way
    * and was reported then). When the history no longer holds the entry (trimmed from the
    * ring buffer), it is written back from the persisted `text` so the person still sees
-   * what was not sent.
+   * what was not sent. A missing entry with a server-assigned id is not re-added: that
+   * id belongs to an item nobody typed, so there is no user message to restore.
    *
    * @param {string} sessionId
    * @param {string} messageId - the follow-up's id (its `clientMessageId`)
@@ -927,6 +929,7 @@ export class SessionMessageHistory extends EventEmitter {
     const outcome = SessionMessageHistory.markHeldFollowUp(this._messageHistory.get(sessionId), messageId, reason)
     if (outcome === 'marked') return true
     if (outcome === 'already') return false
+    if (isServerAssignedMessageId(messageId)) return false
     // #10063: a follow-up with no text (a prompt that was not a string) has nothing to show,
     // so a trimmed entry is not re-added: a blank "Not sent" bubble would say nothing.
     if (typeof text !== 'string' || text.length === 0) return false
