@@ -17,7 +17,7 @@
  * survives a row scrolling out of and back into the window.
  */
 import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, type ReactNode, type CSSProperties } from 'react'
-import { daemonQueuedMessages, type QueuedSessionMessage, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
+import { daemonQueuedMessages, queuedMessagePositions, type QueuedSessionMessage, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
 import { WorkingIndicator } from './WorkingIndicator'
 import { MarkdownBody } from './MarkdownBody'
 import { CopyButton } from './CopyButton'
@@ -744,26 +744,10 @@ function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreamin
   // #6392 — 1-based send position for each queued follow-up, derived from the
   // authoritative queue (queuedIds is an unordered Set). Only built when 2+ are
   // queued, so a single queued message stays a plain "Queued" (no "#1").
-  const queuePositions = useMemo(() => {
-    const positions = new Map<string, number>()
-    let n = 0
-    if (queuedMessages?.length) {
-      const rendered = new Map(messages.map((m) => [m.id, m]))
-      for (const entry of queuedMessages) {
-        const row = entry.clientMessageId ? rendered.get(entry.clientMessageId) : undefined
-        if (row && !(row.type === 'user_input' && row.notSent !== undefined)) positions.set(row.id, ++n)
-      }
-      return n > 1 ? positions : null
-    }
-    if (!queuedIds || queuedIds.size < 2) return null
-    for (const m of messages) {
-      // #9795: a follow-up marked "Not sent" is never counted as waiting in the queue.
-      if (queuedIds.has(m.id) && !(m.type === 'user_input' && m.notSent !== undefined)) positions.set(m.id, ++n)
-    }
-    // A single waiting follow-up stays a plain "Queued" (no "#1").
-    if (n < 2) return null
-    return positions
-  }, [messages, queuedIds, queuedMessages])
+  const queuePositions = useMemo(
+    () => queuedMessagePositions(messages, queuedMessages, queuedIds),
+    [messages, queuedIds, queuedMessages],
+  )
 
   const [userScrolledUp, setUserScrolledUpState] = useState(false)
   const programmaticScrollRef = useRef(false)

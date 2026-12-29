@@ -118,7 +118,7 @@ export interface QueuedMessagesBuilder {
    * `applyTo` and the transcript AFTER the marks above, returns the queue with an entry
    * restored for every listed follow-up the page holds a bubble for but no entry (a
    * rebuilt transcript replays the bubble; nothing replays the queue). Returns the same
-   * array when nothing is restored.
+   * array when neither restoration nor ordering changes it.
    */
   restoreQueued?: (queue: QueuedSessionMessage[], messages: readonly ChatMessage[]) => QueuedSessionMessage[]
   /**
@@ -927,9 +927,11 @@ export function handleMessageQueued(
         // there even after the `findIndex` check.
         const existing = idx === -1 ? undefined : current[idx]
         if (existing) {
+          // Server positions address confirmed entries only, even in a mixed queue.
+          const confirmedIndex = current.filter((m) => m.status === 'confirmed').indexOf(existing)
           // No-op (referential equality) when already confirmed with identical
           // text — a duplicate message_queued must not churn the array.
-          if (existing.status === 'confirmed' && existing.text === text && (origin === undefined || existing.origin === origin) && !(atFront && idx > 0) && (serverIndex === undefined || serverIndex === idx)) {
+          if (existing.status === 'confirmed' && existing.text === text && (origin === undefined || existing.origin === origin) && !(atFront && confirmedIndex > 0) && (serverIndex === undefined || serverIndex === confirmedIndex)) {
             return { queuedMessages: reconcileQueueLength(current, queueLength, atFront ? existing : undefined) }
           }
           const entry: QueuedSessionMessage = { ...existing, text, ...(origin ? { origin } : {}), status: 'confirmed' }
@@ -1087,6 +1089,45 @@ function parseDroppedNotSent(value: unknown): Map<string, string> {
     out.set(clientMessageId, reason)
   }
   return out
+}
+
+/**
+ * Order confirmed entries by the snapshot, keeping each unlisted entry ahead of
+ * the next held listed entry it originally preceded. Restored entries have no
+ * anchors; trailing unlisted entries and then pending sends follow in their order.
+ */
+function orderSnapshotQueue(
+  current: QueuedSessionMessage[],
+  listed: readonly string[],
+  restored?: ReadonlyMap<string, QueuedSessionMessage>,
+): QueuedSessionMessage[] {
+  const listedIds = new Set(listed)
+  const anchored = new Map<string, QueuedSessionMessage[]>()
+  const pending: QueuedSessionMessage[] = []
+  let unlisted: QueuedSessionMessage[] = []
+  for (const entry of current) {
+    if (entry.status !== 'confirmed') {
+      pending.push(entry)
+    } else if (entry.clientMessageId !== undefined && listedIds.has(entry.clientMessageId)) {
+      const block = anchored.get(entry.clientMessageId) ?? []
+      block.push(...unlisted, entry)
+      anchored.set(entry.clientMessageId, block)
+      unlisted = []
+    } else {
+      unlisted.push(entry)
+    }
+  }
+  const ordered: QueuedSessionMessage[] = []
+  for (const id of listedIds) {
+    const block = anchored.get(id)
+    if (block) ordered.push(...block)
+    else {
+      const entry = restored?.get(id)
+      if (entry) ordered.push(entry)
+    }
+  }
+  ordered.push(...unlisted, ...pending)
+  return ordered.length === current.length && ordered.every((entry, index) => entry === current[index]) ? current : ordered
 }
 
 /**
@@ -1250,33 +1291,7 @@ export function handleOutgoingQueueSnapshot(
                 restored.set(id, { clientMessageId: id, text: bubble.content, queuedAt: bubble.timestamp, status: 'confirmed', ...(originOf(id) ? { origin: originOf(id) } : {}) })
               }
             }
-            if (restored.size === 0) {
-              // #10105: the daemon's order is the queue's order even when nothing was restored (it may
-              // have put items back at the FRONT while this page was offline). The confirmed entries the
-              // snapshot lists swap among the slots they already hold, in the snapshot's order; idless,
-              // pending and unlisted entries keep their positions. Referentially unchanged when in order.
-              const slots: number[] = []
-              queue.forEach((m, i) => { if (m.status === 'confirmed' && hasId(m) && held.get(m.clientMessageId) === m && queuedIds.has(m.clientMessageId)) slots.push(i) })
-              const sorted = slots.map((i) => queue[i] as QueuedSessionMessage).sort(
-                (a, b) => listed.indexOf(a.clientMessageId as string) - listed.indexOf(b.clientMessageId as string),
-              )
-              if (sorted.every((m, k) => m === queue[slots[k] as number])) return queue
-              const out = queue.slice()
-              slots.forEach((i, k) => { out[i] = sorted[k] as QueuedSessionMessage })
-              return out
-            }
-            // The snapshot lists the ids in queue order: the daemon's order is the queue's order.
-            const ordered: QueuedSessionMessage[] = []
-            const placed = new Set<QueuedSessionMessage>()
-            for (const id of listed) {
-              const entry = held.get(id) ?? restored.get(id)
-              if (entry && !placed.has(entry)) {
-                ordered.push(entry)
-                placed.add(entry)
-              }
-            }
-            for (const m of queue) if (!placed.has(m)) ordered.push(m)
-            return ordered
+            return orderSnapshotQueue(queue, listed, restored)
           },
         }
       : {}),
@@ -1287,7 +1302,6 @@ export function handleOutgoingQueueSnapshot(
         const origin = originOf(m.clientMessageId, m.origin)
         return m.status === 'pending' || (origin !== undefined && m.origin !== origin)
       })
-      if (gone.length === 0 && !needsUpdate) return { queuedMessages: current }
       let next = current
       for (const m of gone) next = dequeueFor(m).applyTo(next).queuedMessages
       if (needsUpdate) {
@@ -1297,7 +1311,7 @@ export function handleOutgoingQueueSnapshot(
           return { ...m, status: 'confirmed' as const, ...(origin ? { origin } : {}) }
         })
       }
-      return { queuedMessages: next }
+      return { queuedMessages: orderSnapshotQueue(next, listed) }
     },
     discardNotice: (state, now) => {
       let patch: DiscardNoticePatch | null = null

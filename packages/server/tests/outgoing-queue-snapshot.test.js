@@ -78,6 +78,27 @@ function busyWithQueue(...ids) {
 }
 
 describe('outgoing_queue_snapshot (#9734)', () => {
+  it('reserves the durable id budget before capping live origin metadata (#10149)', () => {
+    const session = new FakeSession()
+    const live = Array.from({ length: 400 }, (_, i) => `srv-live-${i}`)
+    const reasons = ['interrupted', 'cancelled', 'start_failed']
+    const history = reasons.flatMap((reason) => Array.from({ length: 101 }, (_, i) => ({
+      type: 'message', messageType: 'user_input', messageId: i === 100 ? `named-${reason}` : `srv-${reason}-${i}`, notSentReason: reason,
+    })))
+    session.getOutgoingQueueSnapshot = () => ({
+      queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [],
+      daemonClientMessageIds: [...live, ...reasons.map((reason) => `named-${reason}`)],
+    })
+    const frames = []
+    sendOutgoingQueueSnapshotFor({ sessionManager: managerFor({ s: session }, history), send: (_ws, msg) => frames.push(msg) }, fakeWs(), 's')
+    const [frame] = frames
+    const durable = reasons.flatMap((reason) => history.filter((e) => e.notSentReason === reason).slice(-100).map((e) => e.messageId))
+    assert.deepEqual(frame.daemonClientMessageIds, [...live.slice(0, 60), ...durable], 'live ids leave room for every durable daemon id')
+    assert.equal(frame.daemonClientMessageIds.length, 360)
+    assert.deepEqual(frame.droppedNotSent.at(-1), { clientMessageId: 'named-start_failed', reason: 'start_failed', origin: 'daemon' })
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
+  })
+
   it('replays daemon origin metadata and keeps daemon cancellation available (#10147)', async () => {
     const session = busyWithQueue('uin-user')
     session.enqueueOutgoingMessage({ prompt: 'mailbox nudge' })
@@ -467,7 +488,7 @@ it('caps combined daemon ids after merging durable history with live metadata (#
   sendOutgoingQueueSnapshotFor({ sessionManager: managerFor({ s: session }, history), send: (_ws, frame) => frames.push(frame) }, fakeWs(), 's')
   assert.equal(frames.length, 1)
   assert.equal(frames[0].daemonClientMessageIds.length, 360)
-  assert.ok(frames[0].daemonClientMessageIds.every((id, index) => id === ids[index]))
+  assert.ok(frames[0].daemonClientMessageIds.every((id, index) => id === (index < 359 ? ids[index] : 'srv-durable')), 'the bounded list retains the durable id after the live ids')
   assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frames[0]).success)
   assert.deepEqual(frames[0].droppedNotSent, [{ clientMessageId: 'srv-durable', reason: 'daemon_restarted', origin: 'daemon' }])
 })

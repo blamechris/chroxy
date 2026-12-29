@@ -1431,5 +1431,6 @@ export type { FolderTrustEntry, FolderTrustRequest, FolderTrustReadOnlyReason } 
 export { fuzzyScore, fuzzyRank } from './fuzzy-match'
 
 export { daemonQueuedMessages } from './daemon-queued-messages'
+export { queuedMessagePositions } from './queue-positions'
 
 export { isServerAssignedMessageId } from './server-assigned-message-id'

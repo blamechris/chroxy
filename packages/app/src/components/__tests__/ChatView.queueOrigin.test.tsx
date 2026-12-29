@@ -22,7 +22,7 @@ afterEach(() => jest.useRealTimers());
 
 const noop = () => {};
 
-function renderFeed(messages: ChatMessage[], restorable: string[], queue?: QueuedSessionMessage[]) {
+function renderFeed(messages: ChatMessage[], restorable: string[], queue?: QueuedSessionMessage[], overrides: Partial<React.ComponentProps<typeof ChatView>> = {}) {
   const ref = React.createRef<FlatList>();
   const onCancelQueued = jest.fn();
   let tree!: renderer.ReactTestRenderer;
@@ -52,6 +52,7 @@ function renderFeed(messages: ChatMessage[], restorable: string[], queue?: Queue
         ]}
         onCancelQueued={onCancelQueued}
         onEditQueued={noop}
+        {...overrides}
       />,
     );
   });
@@ -111,4 +112,32 @@ it('numbers daemon A then user B after the live enqueue race', () => {
   const bubbles = tree.root.findAllByType(require('../chat/MessageBubble').MessageBubble);
   expect(bubbles.map((bubble) => bubble.props.message.id)).toEqual(['srv-a', 'b']);
   expect(bubbles.map((bubble) => bubble.props.queuePosition)).toEqual([1, 2]);
+});
+
+it('counts activity-group entries as well as single rows when numbering the confirmed queue', () => {
+  let queue: QueuedSessionMessage[] = [];
+  for (const id of ['tool', 'b']) queue = handleMessageQueued({ clientMessageId: id, text: id }, 's')!.applyTo(queue).queuedMessages;
+  const { tree } = renderFeed([
+    { id: 'tool', type: 'tool_use', tool: 'Read', content: '', timestamp: 1 },
+    { id: 'b', type: 'user_input', content: 'b', timestamp: 2 },
+  ], [], queue);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-b' })[0]?.props.children).toEqual(['#', 2]);
+});
+
+it('falls back to transcript order only when no authoritative queue is supplied', () => {
+  const { tree } = renderFeed([
+    { id: 'a', type: 'user_input', content: 'a', timestamp: 1 },
+    { id: 'b', type: 'user_input', content: 'b', timestamp: 2 },
+  ], [], [], { queuedMessages: undefined, queuedIds: new Set(['b', 'a']) });
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-a' })[0]?.props.children).toEqual(['#', 1]);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-b' })[0]?.props.children).toEqual(['#', 2]);
+});
+
+it('keeps a lone visible authoritative entry unnumbered despite a larger queuedIds set', () => {
+  const { tree } = renderFeed([
+    { id: 'a', type: 'user_input', content: 'a', timestamp: 1 },
+    { id: 'b', type: 'user_input', content: 'b', timestamp: 2 },
+  ], [], [{ clientMessageId: 'b', text: 'b', queuedAt: 2, status: 'confirmed' }], { queuedIds: new Set(['a', 'b']) });
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-a' })).toHaveLength(0);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-b' })).toHaveLength(0);
 });
