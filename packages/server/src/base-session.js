@@ -9,6 +9,7 @@
 import { EventEmitter } from 'events'
 import { stillAuthorized } from './connection-authority.js'
 import { randomBytes } from 'crypto'
+import { SERVER_ASSIGNED_ID_PREFIX } from './server-assigned-message-id.js'
 import { resolveModelId } from './models.js'
 import { modelCommandMismatch, modelSwitchUnsupportedMessage } from './model-command.js'
 import {
@@ -1514,7 +1515,7 @@ export class BaseSession extends EventEmitter {
    */
   _outgoingQueueOptions(sendOptions) {
     if (typeof sendOptions?.clientMessageId === 'string' && sendOptions.clientMessageId.length > 0) return sendOptions
-    return { ...sendOptions, clientMessageId: `srv-${randomBytes(16).toString('hex')}` }
+    return { ...sendOptions, clientMessageId: `${SERVER_ASSIGNED_ID_PREFIX}${randomBytes(16).toString('hex')}` }
   }
 
   /**

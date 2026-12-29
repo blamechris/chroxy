@@ -142,6 +142,23 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     assert.equal(after.session.turnActive, false)
   })
 
+  it('does not add a user bubble for a queued daemon wake after restore (#10145)', () => {
+    const ctx = boot()
+    send(ctx, 'A', 'm-A')
+    const wake = 'You have 1 message(s) - run receive_next to read them'
+    ctx.session.sendMessage(wake)
+    ctx.mgr._flushPersist()
+    const [pending] = saved(ctx).pendingFollowUps
+    assert.ok(/^srv-[0-9a-f]{32}$/.test(pending.id), 'the idless wake received a server id')
+    assert.equal(pending.text, wake)
+    assert.equal(userEntry(ctx, pending.id), undefined, 'the wake was never recorded as user input')
+
+    const after = restore(ctx)
+    assert.equal(userEntry(after, pending.id), undefined)
+    assert.deepEqual(after.mgr.getHistory(after.sid).filter((e) => e.messageType === 'user_input').map((e) => e.content), ['A'])
+    assert.equal(after.session.outgoingQueueLength, 0)
+  })
+
   it('reports it once: a second reconnect and a second restore add nothing', () => {
     const first = restart(busyWithB())
     const count = () => first.mgr.getHistory(first.sid).filter((e) => e.messageId === 'm-B').length
