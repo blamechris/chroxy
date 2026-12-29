@@ -7777,6 +7777,11 @@ export class SessionManager extends EventEmitter {
         if (event === 'ready' && info?.startupConfirmed !== false && owner?.session === session) {
           owner._bootRestoring = false
         }
+        // A native TUI model observation can arrive after its turn's result or
+        // on a raw terminal turn. Persist before broadcasting the new model.
+        if (event === 'ready' && info?.modelChanged === true && owner?.session === session) {
+          this._flushPersistOrWarn(sessionId)
+        }
         // The SDK tags the result with the original query ID even after an
         // await. Once a newer query starts, neither its baseline nor its
         // credential can be used to price the previous query.

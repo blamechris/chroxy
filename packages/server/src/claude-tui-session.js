@@ -37,7 +37,7 @@ import { stderrIndicatesUnknownResume, stderrIndicatesUnknownResumeCompacted } f
 import { discoverConfiguredMcpServers } from './byok-mcp-config.js'
 import { CLAUDE_TUI_CUSTOMIZATION } from './provider-customization.js'
 import { ALLOWED_MODEL_IDS } from './models.js'
-import { buildModelEvidence, MODEL_MISMATCH_CODE } from './claude-model-request.js'
+import { buildModelEvidence, claudeModelMatchesRequest, MODEL_MISMATCH_CODE } from './claude-model-request.js'
 import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata, resolveClaudeCliModelId } from './claude-model-catalog.js'
 import { RespawnRateLimiter } from './utils/respawn-rate-limiter.js'
 import { classifyUsageLimit } from './claude-tui/usage-limit.js'
@@ -452,6 +452,12 @@ export class ClaudeTuiSession extends BaseSession {
 
   constructor(opts = {}) {
     super(buildBaseSessionOpts(opts, { provider: opts.provider || 'claude-tui' }))
+    // Keep the create request as evidence even as the active model follows the
+    // native journal. A boot on a different model must still be reported (#7855).
+    this._requestedModel = this.model
+    this._followedModel = null
+    this._observedModelPollTimer = null
+    this.on('ready', () => this._startObservedModelPoll())
     // ClaudeTuiSession-local opts (not BaseSession opts — see buildBaseSessionOpts).
     const { port, firstOutputTimeoutMs, skipPermissions, resumeSessionId, conversationPersisted, monotonicNow } = opts
     this._connectionChildEnv = opts.connectionChildEnv && typeof opts.connectionChildEnv === 'object'
@@ -1988,7 +1994,7 @@ export class ClaudeTuiSession extends BaseSession {
    */
   get modelEvidence() {
     return buildModelEvidence({
-      requested: this.model,
+      requested: this._requestedModel,
       observed: this._observedModelAt ? this.bootedModel : null,
       observedAt: this._observedModelAt || null,
     })
@@ -2012,48 +2018,57 @@ export class ClaudeTuiSession extends BaseSession {
     this.emit('error', { code: MODEL_MISMATCH_CODE, message })
   }
 
+  // SessionManager attributes priced results through currentModel. Native TUI
+  // results still carry null cost/usage; observing a model invents neither.
+  get currentModel() {
+    return this.model || this.bootedModel
+  }
+
   /**
-   * #7327 — turn-end readiness edge: re-scan the transcript via
-   * `_scanTranscript()` (the SAME incremental TranscriptTaskScanner
-   * `getBackgroundTaskSnapshot()` drives — this is not a second journal
-   * reader, and per review C1 it deliberately bypasses
-   * `getBackgroundTaskSnapshot()`'s poll bookkeeping) and, only when the
-   * observation actually moved `bootedModel`, re-emit `ready`. That is the
-   * exact path CliSession/SdkSession use to report their own booted model
-   * (event-normalizer's `ready` handler computes `model_changed` from
-   * `data.model || entry.session.model || entry.session.bootedModel`), so
-   * clients pick up the change the same way they pick up a CLI/SDK boot.
-   *
-   * Called from `_clearTurnEndState()` — i.e. OUTSIDE the `ready` handler's
-   * own call stack — so the re-emit here cannot recurse into itself the way
-   * emitting from inside `getBackgroundTaskSnapshot()` would.
-   *
-   * Review C2: `bootedModel` is still adopted even when the PTY has died —
-   * the per-PID session file a crash leaves behind is a legitimate late
-   * observation — but the `ready` EMIT is skipped whenever `_ptyExited`,
-   * `!_processReady` or `_destroying`, because `ready` on a dead/tearing-
-   * down PTY is not a live, respondable session (the #5316/#8043
-   * contract). Nothing is lost: the next boot/respawn's own plain
-   * per-session-start `ready` emit (see the class's other two `emit('ready',
-   * ...)` call sites) recomputes `model_changed` from the already-adopted
-   * `bootedModel`.
-   *
-   * A no-op (no emit) when nothing changed — the common case once a model
-   * has been observed, since most turns don't change it — or when the
-   * transcript / PTY pid isn't resolvable yet (degrades silently, matching
-   * `_scanTranscript()`'s own contract). Never throws.
+   * #10007: terminal_input turns never enter sendMessage's turn-end funnel.
+   * Poll the existing incremental transcript scanner while the PTY is live,
+   * also catching journal writes flushed after Stop. Busy managed turns use
+   * _clearTurnEndState instead so BaseSession.setModel's busy guard still holds.
+   */
+  _startObservedModelPoll() {
+    if (this._observedModelPollTimer || !this._processReady || this._ptyExited || this._destroying) return
+    this._observedModelPollTimer = setInterval(() => {
+      if (!this._isBusy && this._processReady && !this._ptyExited && !this._destroying) this._refreshObservedModel()
+    }, 1000)
+    this._observedModelPollTimer.unref?.()
+  }
+
+  _stopObservedModelPoll() {
+    if (this._observedModelPollTimer) clearInterval(this._observedModelPollTimer)
+    this._observedModelPollTimer = null
+  }
+
+  /**
+   * Read message.model through the shared scanner, bypassing background-task
+   * poll bookkeeping. Track the last followed value separately from bootedModel:
+   * a ready/result consumer may already have adopted that field re-entrantly.
+   * Apply changes through setModel (whose TUI hook never writes to the PTY),
+   * then use the existing ready -> model_changed path. Equivalent aliases,
+   * date pins and context suffixes use the existing Claude comparison.
+   * Dead PTYs can supply evidence but must never be announced ready.
    */
   _refreshObservedModel() {
-    const before = this.bootedModel
+    let observedModel
     try {
       const snapshot = this._scanTranscript()
-      if (snapshot) this._adoptObservedModel(snapshot.observedModel)
+      observedModel = snapshot?.observedModel
+      this._adoptObservedModel(observedModel)
     } catch (err) {
       ;(this._log || log).debug?.(`_refreshObservedModel scan failed: ${err.message}`)
       return
     }
-    this._reportModelMismatch()
-    if (this.bootedModel === before) return
+    if (!observedModel) return
+    if (!this._followedModel) this._reportModelMismatch()
+    const before = this._followedModel || this.model
+    const changed = !claudeModelMatchesRequest(before, observedModel) && !claudeModelMatchesRequest(observedModel, before)
+    if (changed && !this.setModel(observedModel)) return
+    this._followedModel = observedModel
+    if (!changed) return
     if (this._ptyExited || !this._processReady || this._destroying) {
       ;(this._log || log).debug?.(
         `Observed model ${this.bootedModel} from transcript, but the PTY is not live — ` +
@@ -2062,7 +2077,7 @@ export class ClaudeTuiSession extends BaseSession {
       return
     }
     ;(this._log || log).info(`Observed model from transcript: ${this.bootedModel}`)
-    this.emit('ready', { sessionId: this._sessionId, model: this.model, tools: [] })
+    this.emit('ready', { sessionId: this._sessionId, model: this.model, tools: [] }, { modelChanged: true })
   }
 
   /**
@@ -2950,6 +2965,7 @@ export class ClaudeTuiSession extends BaseSession {
     if (this._ptyExited) return
     this._ptyExited = true
     this._processReady = false
+    this._stopObservedModelPoll()
     // #5317 (WP-2.3) — the process is confirmed gone (onExit/close/error fired),
     // so cancel any pending SIGKILL escalation destroy() armed. Doing this here
     // (rather than via a timer-only check) is what closes the pid-reuse window:
@@ -7322,6 +7338,7 @@ export class ClaudeTuiSession extends BaseSession {
     // #5431: stop the background-task transcript re-scan so a late tick
     // can't emit background_tasks_changed into a torn-down listener set.
     this._stopBackgroundTaskPoll()
+    this._stopObservedModelPoll()
     // #9432 — test-only seam, inert unless a test harness registers a function
     // under this global symbol (tests/_setup.mjs does; production never does).
     // The Symbol.for key is reserved for tests.
