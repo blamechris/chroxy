@@ -927,9 +927,11 @@ export function handleMessageQueued(
         // there even after the `findIndex` check.
         const existing = idx === -1 ? undefined : current[idx]
         if (existing) {
+          // Server positions address confirmed entries only, even in a mixed queue.
+          const confirmedIndex = current.filter((m) => m.status === 'confirmed').indexOf(existing)
           // No-op (referential equality) when already confirmed with identical
           // text — a duplicate message_queued must not churn the array.
-          if (existing.status === 'confirmed' && existing.text === text && (origin === undefined || existing.origin === origin) && !(atFront && idx > 0) && (serverIndex === undefined || serverIndex === idx)) {
+          if (existing.status === 'confirmed' && existing.text === text && (origin === undefined || existing.origin === origin) && !(atFront && confirmedIndex > 0) && (serverIndex === undefined || serverIndex === confirmedIndex)) {
             return { queuedMessages: reconcileQueueLength(current, queueLength, atFront ? existing : undefined) }
           }
           const entry: QueuedSessionMessage = { ...existing, text, ...(origin ? { origin } : {}), status: 'confirmed' }
@@ -1287,7 +1289,6 @@ export function handleOutgoingQueueSnapshot(
         const origin = originOf(m.clientMessageId, m.origin)
         return m.status === 'pending' || (origin !== undefined && m.origin !== origin)
       })
-      if (gone.length === 0 && !needsUpdate) return { queuedMessages: current }
       let next = current
       for (const m of gone) next = dequeueFor(m).applyTo(next).queuedMessages
       if (needsUpdate) {
@@ -1297,7 +1298,15 @@ export function handleOutgoingQueueSnapshot(
           return { ...m, status: 'confirmed' as const, ...(origin ? { origin } : {}) }
         })
       }
-      return { queuedMessages: next }
+      // A snapshot can confirm an optimistic send in the middle of a race. Confirmed
+      // entries lead in snapshot order; unacknowledged sends retain their relative order.
+      // Idless confirmed entries cannot be ranked by the snapshot and follow listed ones.
+      const order = new Map(listed.map((id, index) => [id, index]))
+      const confirmed = next.filter((m) => m.status === 'confirmed').sort(
+        (a, b) => (order.get(a.clientMessageId ?? '') ?? listed.length) - (order.get(b.clientMessageId ?? '') ?? listed.length),
+      )
+      const ordered = [...confirmed, ...next.filter((m) => m.status !== 'confirmed')]
+      return { queuedMessages: ordered.every((m, index) => m === next[index]) ? next : ordered }
     },
     discardNotice: (state, now) => {
       let patch: DiscardNoticePatch | null = null

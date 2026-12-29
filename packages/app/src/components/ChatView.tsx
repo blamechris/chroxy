@@ -27,7 +27,7 @@ import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
 import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
-import { daemonQueuedMessages, type QueuedSessionMessage, buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
+import { daemonQueuedMessages, queuedMessagePositions, type QueuedSessionMessage, buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
 import { usePermissionAnnouncer } from '../hooks/usePermissionAnnouncer';
 import type { PermissionEditedInput } from '@chroxy/store-core';
@@ -495,16 +495,14 @@ function ChatViewForSession({
     [baseDisplayGroups, storeMsgMap, queuedMessages],
   );
 
-  const queuePositions = useMemo(() => {
-    const positions = new Map<string, number>();
-    const rendered = new Map(displayGroups.flatMap((group) => group.type === 'single' ? [[group.message.id, group.message] as const] : []));
-    let n = 0;
-    for (const entry of queuedMessages ?? []) {
-      const row = entry.clientMessageId ? rendered.get(entry.clientMessageId) : undefined;
-      if (row && !(row.type === 'user_input' && row.notSent !== undefined)) positions.set(row.id, ++n);
-    }
-    return n > 1 ? positions : new Map<string, number>();
-  }, [queuedMessages, displayGroups]);
+  const queuePositions = useMemo(
+    () => queuedMessagePositions(
+      displayGroups.flatMap((group) => group.type === 'single' ? [group.message] : group.messages),
+      queuedMessages,
+      queuedIds,
+    ),
+    [queuedMessages, queuedIds, displayGroups],
+  );
 
   // #5517: map every message id (and each id inside an activity group) to its
   // FlatList row index so search-match scroll can target a row by index. Kept

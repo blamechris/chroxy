@@ -2270,6 +2270,26 @@ describe('daemon queue rows', () => {
 
 
 describe('visible queue numbering (#10147)', () => {
+  it('keeps a lone visible authoritative entry unnumbered despite a larger queuedIds set', () => {
+    render(<ChatView messages={[
+      { id: 'a', type: 'user_input', content: 'a', timestamp: 1 },
+      { id: 'b', type: 'user_input', content: 'b', timestamp: 2 },
+    ]} isStreaming={false} queuedIds={new Set(['a', 'b'])} queuedMessages={[
+      { clientMessageId: 'b', text: 'b', queuedAt: 2, status: 'confirmed' },
+    ]} />)
+    expect(screen.queryByTestId('msg-queued-position-a')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('msg-queued-position-b')).not.toBeInTheDocument()
+  })
+
+  it('falls back to transcript order only without an authoritative queue', () => {
+    render(<ChatView messages={[
+      { id: 'a', type: 'user_input', content: 'a', timestamp: 1 },
+      { id: 'b', type: 'user_input', content: 'b', timestamp: 2 },
+    ]} isStreaming={false} queuedIds={new Set(['b', 'a'])} />)
+    expect(screen.getByTestId('msg-queued-position-a')).toHaveTextContent('#1')
+    expect(screen.getByTestId('msg-queued-position-b')).toHaveTextContent('#2')
+  })
+
   it('starts at one after missing and not-sent user rows', () => {
     render(<ChatView messages={[
       { id: 'dropped', type: 'user_input', content: 'not sent', timestamp: 1, notSent: 'daemon_restarted' },

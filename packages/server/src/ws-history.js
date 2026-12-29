@@ -2389,12 +2389,18 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   const cancelled = cancelledClientMessageIds(history)
   const dropped = droppedClientMessageIds(history)
   const droppedNotSent = droppedNotSentEntries(history)
-  const originOf = (id) => isServerAssignedMessageId(id) ? 'daemon' : 'user'
+  const declaredDaemonIds = new Set(snapshot.daemonClientMessageIds || [])
+  const originOf = (id) => declaredDaemonIds.has(id) || isServerAssignedMessageId(id) ? 'daemon' : 'user'
+  // Each durable list is already capped at 100. Reserve their combined budget before
+  // capping live metadata, so named daemon ids survive as well as prefix-based ids.
+  const durableDaemonIds = [...new Set([...notSent, ...cancelled, ...dropped])].filter((id) => originOf(id) === 'daemon')
+  const durableSet = new Set(durableDaemonIds)
+  const liveDaemonIds = [...declaredDaemonIds].filter((id) => !durableSet.has(id)).slice(0, 360 - durableDaemonIds.length)
   send(ws, {
     type: 'outgoing_queue_snapshot',
     ...snapshot,
     // One additive set describes daemon ids in every snapshot id list.
-    daemonClientMessageIds: [...new Set([...(snapshot.daemonClientMessageIds || []), ...notSent, ...cancelled, ...dropped])].filter((id) => originOf(id) === 'daemon').slice(0, 360),
+    daemonClientMessageIds: [...liveDaemonIds, ...durableDaemonIds],
     ...(notSent.length > 0 ? { notSentClientMessageIds: notSent } : {}),
     ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
     ...(dropped.length > 0 ? { droppedClientMessageIds: dropped } : {}),

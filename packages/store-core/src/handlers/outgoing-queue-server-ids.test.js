@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import { BaseSession } from '../../../server/src/base-session.js'
 import { handleMessageQueued, handleMessageDequeued, handleOutgoingQueueSnapshot } from './outgoing-queue'
+import { sendOutgoingQueueSnapshot } from '../../../server/src/ws-history.js'
+import { ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
 
 const tick = () => new Promise((resolve) => process.nextTick(resolve))
 
@@ -75,5 +77,33 @@ describe('real server queue frames through store-core (#10138)', () => {
     expect(queue[0]).toMatchObject({ clientMessageId: frame.clientMessageId, status: 'confirmed' })
     expect(queue[0].awaitingTurnStart).toBeUndefined()
     expect(queue[0].busyReasonSetToTurn).toBeUndefined()
+  })
+})
+
+describe('bounded origin metadata through real snapshot handlers (#10149)', () => {
+  it('retains all durable origins after capping live ids, including named daemon ids', () => {
+    const live = Array.from({ length: 400 }, (_, i) => `srv-live-${i}`)
+    const reasons = ['interrupted', 'cancelled', 'start_failed']
+    const history = reasons.flatMap((reason) => Array.from({ length: 100 }, (_, i) => ({
+      type: 'message', messageType: 'user_input', messageId: i === 99 ? `named-${reason}` : `srv-${reason}-${i}`, notSentReason: reason,
+    })))
+    const named = reasons.map((reason) => `named-${reason}`)
+    const session = { getOutgoingQueueSnapshot: () => ({
+      queuedClientMessageIds: live.slice(0, 10), queueLength: 10, recentlyDequeued: [], daemonClientMessageIds: [...live, ...named],
+    }) }
+    let frame
+    sendOutgoingQueueSnapshot({
+      sessionManager: { getSession: () => ({ session }), getHistory: () => history },
+      send: (_ws, msg) => { frame = msg },
+    }, {}, 's1')
+    expect(JSON.stringify(frame.daemonClientMessageIds) === JSON.stringify([...live.slice(0, 60), ...history.map((e) => e.messageId)])).toBe(true)
+    expect(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success).toBe(true)
+    const builder = handleOutgoingQueueSnapshot(frame, 's1')
+    const messages = named.map((id) => ({ id, type: 'user_input', content: 'legacy wake', timestamp: 1 }))
+    const queue = named.map((id) => ({ clientMessageId: id, text: 'internal', queuedAt: 1, status: 'confirmed' }))
+    expect(builder.reconcileMessages(messages)).toBe(messages)
+    expect(builder.discardNotice({ queuedMessages: queue, interruptedQueued: [], messages }, 2)).toBeNull()
+    expect(builder.applyTo(queue).queuedMessages).toEqual([])
+    expect(builder.restoreQueued([], [])).toHaveLength(10)
   })
 })
