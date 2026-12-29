@@ -164,7 +164,7 @@ export const TURN_QUIET_EVENTS = Object.freeze([
   'tool_input_recorded', 'models_updated',
   // permission and queue bookkeeping (a prompt still open at Stop counts through
   // getPendingPermissionCount, and `permission_request` itself is output)
-  'permission_resolved', 'permission_expired', 'message_queued', 'message_dequeued',
+  'permission_resolved', 'permission_expired', 'message_queued', 'message_dequeued', 'follow_up_settled',
   // derived or recomputed state
   'activity_delta', 'activity_snapshot', 'background_work_changed', 'background_tasks_changed',
   // configuration, environment and daemon housekeeping
