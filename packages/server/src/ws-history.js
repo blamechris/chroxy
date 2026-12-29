@@ -2395,6 +2395,7 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   // capping live metadata, so named daemon ids survive as well as prefix-based ids.
   const durableDaemonIds = [...new Set([...notSent, ...cancelled, ...dropped])].filter((id) => originOf(id) === 'daemon')
   const durableSet = new Set(durableDaemonIds)
+  // Live daemon ids beyond the live budget keep their origin only through the `srv-` prefix.
   const liveDaemonIds = [...declaredDaemonIds].filter((id) => !durableSet.has(id)).slice(0, 360 - durableDaemonIds.length)
   send(ws, {
     type: 'outgoing_queue_snapshot',

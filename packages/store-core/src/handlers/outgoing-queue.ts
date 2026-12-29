@@ -1299,12 +1299,18 @@ export function handleOutgoingQueueSnapshot(
         })
       }
       // A snapshot can confirm an optimistic send in the middle of a race. Confirmed
-      // entries lead in snapshot order; unacknowledged sends retain their relative order.
-      // Idless confirmed entries cannot be ranked by the snapshot and follow listed ones.
+      // entries lead; only listed entries swap slots within that confirmed block.
+      // Idless and unlisted entries keep their slots; unacknowledged sends keep their order.
       const order = new Map(listed.map((id, index) => [id, index]))
-      const confirmed = next.filter((m) => m.status === 'confirmed').sort(
-        (a, b) => (order.get(a.clientMessageId ?? '') ?? listed.length) - (order.get(b.clientMessageId ?? '') ?? listed.length),
+      const confirmed = next.filter((m) => m.status === 'confirmed')
+      const slots: number[] = []
+      confirmed.forEach((m, index) => {
+        if (hasId(m) && order.has(m.clientMessageId)) slots.push(index)
+      })
+      const sorted = slots.map((index) => confirmed[index] as QueuedSessionMessage).sort(
+        (a, b) => (order.get(a.clientMessageId as string) as number) - (order.get(b.clientMessageId as string) as number),
       )
+      slots.forEach((index, k) => { confirmed[index] = sorted[k] as QueuedSessionMessage })
       const ordered = [...confirmed, ...next.filter((m) => m.status !== 'confirmed')]
       return { queuedMessages: ordered.every((m, index) => m === next[index]) ? next : ordered }
     },

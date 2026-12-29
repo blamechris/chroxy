@@ -115,7 +115,7 @@ describe('front re-queue, round 2 (#10105)', () => {
   it('a snapshot in the order the page already has leaves the array untouched', () => {
     const start = [entry('b'), entry('c')]
     const b = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 2 }, 's1')!
-    expect(b.restoreQueued!(start, [])).toBe(start)
+    expect(b.restoreQueued!(b.applyTo(start).queuedMessages, [])).toBe(start)
   })
 
   it('a snapshot reorder keeps a pending entry and an idless entry in place', () => {
@@ -123,8 +123,52 @@ describe('front re-queue, round 2 (#10105)', () => {
     const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
     const start = [entry('b'), idless, entry('c'), pending]
     const b = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['c', 'b'], queueLength: 2 }, 's1')!
-    const out = b.restoreQueued!(start, [])
+    const out = b.restoreQueued!(b.applyTo(start).queuedMessages, [])
     expect(out.map((m) => m.clientMessageId ?? 'X')).toEqual(['c', 'X', 'b', 'p'])
+  })
+
+  it('a snapshot keeps an idless confirmed head in FIFO order without replacing the array', () => {
+    const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
+    const start = [idless, entry('b'), entry('c')]
+    const snapshot = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 3 }, 's1')!
+    const queue = snapshot.restoreQueued!(snapshot.applyTo(start).queuedMessages, [])
+    expect(queue.map((m) => m.text)).toEqual(['X', 'B', 'C'])
+    expect(queue).toBe(start)
+  })
+
+  it('a snapshot reorders listed entries around an idless confirmed head', () => {
+    const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
+    const start = [idless, entry('c'), entry('b')]
+    const snapshot = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 3 }, 's1')!
+    const queue = snapshot.restoreQueued!(snapshot.applyTo(start).queuedMessages, [])
+    expect(queue).toEqual([idless, start[2], start[1]])
+    expect(snapshot.restoreQueued!(snapshot.applyTo(queue).queuedMessages, [])).toBe(queue)
+  })
+
+  it('after a snapshot, a count trim removes an idless orphan whose flush frame was missed', () => {
+    const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
+    const b = entry('b')
+    const c = entry('c')
+    const snapshot = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 3 }, 's1')!
+    const reconciled = snapshot.restoreQueued!(snapshot.applyTo([idless, b, c]).queuedMessages, [])
+    // X flushes while disconnected; only D's subsequent enqueue reaches this page.
+    const queue = replay([{ type: 'message_queued', clientMessageId: 'd', text: 'D', queueLength: 3 }], reconciled)
+    expect(queue.map((m) => m.text)).toEqual(['B', 'C', 'D'])
+    expect(queue.slice(0, 2)).toEqual([b, c])
+    expect(queue[0]).toBe(b)
+    expect(queue[1]).toBe(c)
+    expect(queue.every((m) => m.status === 'confirmed')).toBe(true)
+  })
+
+  it('a snapshot keeps idless slots within the confirmed block and pending sends in relative order', () => {
+    const p = entry('p', { status: 'pending' })
+    const q = entry('q', { status: 'pending' })
+    const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
+    const start = [p, entry('c'), q, idless, entry('b')]
+    const snapshot = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 3 }, 's1')!
+    const queue = snapshot.restoreQueued!(snapshot.applyTo(start).queuedMessages, [])
+    expect(queue).toEqual([start[4], idless, start[1], p, q])
+    expect(snapshot.restoreQueued!(snapshot.applyTo(queue).queuedMessages, [])).toBe(queue)
   })
 
   it('a count trim does not drop the item just put back at the front', () => {

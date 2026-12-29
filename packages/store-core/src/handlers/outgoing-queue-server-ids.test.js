@@ -96,7 +96,7 @@ describe('bounded origin metadata through real snapshot handlers (#10149)', () =
       sessionManager: { getSession: () => ({ session }), getHistory: () => history },
       send: (_ws, msg) => { frame = msg },
     }, {}, 's1')
-    expect(JSON.stringify(frame.daemonClientMessageIds) === JSON.stringify([...live.slice(0, 60), ...history.map((e) => e.messageId)])).toBe(true)
+    expect(frame.daemonClientMessageIds).toEqual([...live.slice(0, 60), ...history.map((e) => e.messageId)])
     expect(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success).toBe(true)
     const builder = handleOutgoingQueueSnapshot(frame, 's1')
     const messages = named.map((id) => ({ id, type: 'user_input', content: 'legacy wake', timestamp: 1 }))

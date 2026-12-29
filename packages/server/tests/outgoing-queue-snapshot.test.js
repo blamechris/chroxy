@@ -93,7 +93,7 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     sendOutgoingQueueSnapshotFor({ sessionManager: managerFor({ s: session }, history), send: (_ws, msg) => frames.push(msg) }, fakeWs(), 's')
     const [frame] = frames
     const durable = reasons.flatMap((reason) => history.filter((e) => e.notSentReason === reason).slice(-100).map((e) => e.messageId))
-    assert.ok(JSON.stringify(frame.daemonClientMessageIds) === JSON.stringify([...live.slice(0, 60), ...durable]), 'live ids leave room for every durable daemon id')
+    assert.deepEqual(frame.daemonClientMessageIds, [...live.slice(0, 60), ...durable], 'live ids leave room for every durable daemon id')
     assert.equal(frame.daemonClientMessageIds.length, 360)
     assert.deepEqual(frame.droppedNotSent.at(-1), { clientMessageId: 'named-start_failed', reason: 'start_failed', origin: 'daemon' })
     assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
