@@ -543,6 +543,13 @@ describe('post-flush refusal broadcasts (#10092)', () => {
     assert.deepEqual(session.getQueuedFollowUps(), [])
   })
 
+  it('full provider teardown drops unsettled in-flight recovery (#10160)', async () => {
+    const { session } = await setup()
+    session._destroying = true
+    session.removeAllListeners()
+    assert.deepEqual(session.getQueuedFollowUps(), [])
+  })
+
   for (const outcome of [
     { status: 'accepted', delivery: 'dispatch_started' },
     { status: 'uncertain', delivery: 'unknown' },
@@ -763,5 +770,7 @@ describe('continuation seed rides the item that is written, not the one queued (
     assert.equal(deferred.length, 1)
     assert.throws(() => deferred[0](), /write failed/)
     assert.deepEqual(log, ['release', 'attach', 'release-flush'])
+    assert.deepEqual(s.getQueuedFollowUps(), [], 'a throwing dispatch must retire its recovery entry (#10160)')
+    assert.equal(s.getOutgoingQueueSnapshot().recentlyDequeued.at(-1).reason, 'cancelled')
   })
 })

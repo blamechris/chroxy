@@ -133,6 +133,48 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     assert.equal('pendingFollowUps' in saved(ctx), false)
   })
 
+  for (const rejects of [false, true]) {
+    it(`settles a provider send that ${rejects ? 'rejects' : 'resolves'} without admission (#10160)`, async () => {
+      const ctx = busyWithB()
+      const admissions = []
+      ctx.session._outgoingQueue[0].sendOptions.onInputAdmission = (admission) => admissions.push(admission)
+      const end = Promise.withResolvers()
+      // Observe the original promise too: the regression must fail on recovery,
+      // rather than on an unrelated unhandled-rejection warning.
+      end.promise.catch(() => {})
+      ctx.session.sendMessage = () => end.promise
+      ctx.session.completeTurn()
+      await tick()
+      if (rejects) end.reject(new Error('preflight failed'))
+      else end.resolve()
+      await new Promise((resolve) => setImmediate(resolve))
+      await ctx.mgr._persistence.whenIdle()
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [])
+      assert.equal('pendingFollowUps' in saved(ctx), false)
+      assert.equal(userEntry(ctx, 'm-B').notSentReason, 'refused')
+      assert.equal(admissions.length, 1)
+      assert.equal(admissions[0].status, 'rejected')
+      assert.equal(admissions[0].delivery, 'not_dispatched')
+    })
+  }
+
+  it('lists recovery in queue order after a front requeue, with in-flight sends first (#10160)', async () => {
+    const ctx = busyWithB()
+    const end = Promise.withResolvers()
+    ctx.session.sendMessage = () => end.promise
+    ctx.session.completeTurn()
+    await tick()
+    ctx.session.enqueueOutgoingMessage({ prompt: 'C', sendOptions: { clientMessageId: 'm-C' } })
+    ctx.session._requeueDequeuedFirst({ prompt: 'D', sendOptions: { clientMessageId: 'm-D' } })
+    try {
+      assert.deepEqual(ctx.session.getQueuedFollowUps().map(({ id }) => id), ['m-B', 'm-D', 'm-C'])
+    } finally {
+      ctx.session.clearOutgoingQueue()
+      end.resolve()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  })
+
   it('removes it from the written state when it is cancelled', async () => {
     const ctx = busyWithB()
     ctx.session.cancelQueuedMessage('m-B')

@@ -1712,7 +1712,11 @@ export class BaseSession extends EventEmitter {
    * @returns {Array<{ id: string, text: string }>}
    */
   getQueuedFollowUps() {
-    return Array.from(this._queuedFollowUpText, ([id, text]) => ({ id, text }))
+    const queued = new Set(this._queuedClientMessageIds)
+    const inFlight = [...this._queuedFollowUpText.keys()].filter((id) => !queued.has(id))
+    return [...inFlight, ...queued]
+      .filter((id) => this._queuedFollowUpText.has(id))
+      .map((id) => ({ id, text: this._queuedFollowUpText.get(id) }))
   }
 
   /**
@@ -1884,26 +1888,48 @@ export class BaseSession extends EventEmitter {
             reportInputAdmission(item.sendOptions, admission)
           },
         }
+        const settleUnreported = () => {
+          if (outcomeReported) return
+          // A provider can put the item back at the front without reporting another
+          // queued admission (CLI child loss). Its next dispatch owns recovery now.
+          if (this._queuedClientMessageIds.includes(clientMessageId)) {
+            outcomeReported = true
+            return
+          }
+          if (this._destroying || stoppedSinceShift()) {
+            outcomeReported = true
+            // Stop during preparation deliberately sent nothing. Retire recovery
+            // without a not-sent dequeue that would offer the stopped input again.
+            if (this._queuedFollowUpText.delete(clientMessageId)) this.emit('follow_up_settled')
+            return
+          }
+          // A call ending before admission has no provider-owned outcome. Use the
+          // same rejection/dequeue path as an explicit pre-dispatch refusal.
+          reportInputAdmission(dispatchOptions, NOT_ADMITTED_ADMISSION)
+        }
         let sent
         try {
           sent = this.sendMessage(prompt, item.attachments, dispatchOptions)
         } catch (err) {
           // Only a provider whose sendMessage is synchronous throws here (every queueing
           // provider's is async and rejects instead; see below): return the claim.
-          releaseSeedClaim?.()
+          try { settleUnreported() } finally { releaseSeedClaim?.() }
           throw err
         } finally {
           this._dispatchingDequeued = false
         }
-        // #10103: the provider reports this send's outcome while its call runs, and that
-        // settles the claim the flush took. A call that ends without one (a Stop during
-        // claude-sdk's folder check, a destroy) did not write it: the claim is returned.
-        // A no-op once an outcome settled it. `finally` keeps a rejection unhandled, as
-        // it was before.
-        if (releaseSeedClaim) {
-          if (sent && typeof sent.finally === 'function') sent.finally(releaseSeedClaim)
-          else releaseSeedClaim()
+        // #10103 / #10160: every async exit settles recovery and returns any unused
+        // seed claim, even if preparation ended without an admission callback.
+        // Observe rejection too: this deferred send has no caller to catch it.
+        const settle = () => {
+          try { settleUnreported() } finally { releaseSeedClaim?.() }
         }
+        if (sent && typeof sent.then === 'function') {
+          sent.then(settle, (err) => {
+            settle()
+            ;(this._log || log).warn(`Queued follow-up send failed: ${err?.message || err}`)
+          })
+        } else releaseSeedClaim?.()
       } finally {
         release()
       }
@@ -2037,11 +2063,13 @@ export class BaseSession extends EventEmitter {
    */
   clearOutgoingQueue({ emit = true, reason = 'interrupted' } = {}) {
     if (emit && reason === 'interrupted') this._queueStopGen++
+    // Teardown also owns flushed entries still awaiting provider preparation,
+    // including when there is no live queue left to clear.
+    if (!emit) this._queuedFollowUpText.clear()
     if (this._outgoingQueue.length === 0) return 0
     const cleared = this._outgoingQueue.splice(0)
     if (!emit) {
       this._queuedClientMessageIds.length = 0
-      this._queuedFollowUpText.clear()
     } else {
       // #10104: drop only the cleared entries from the id index, before any event, so a listener
       // reads a consistent index; a shifted item's id leaves it with its own event.
@@ -2164,6 +2192,7 @@ export class BaseSession extends EventEmitter {
     // `undefined` and removes nothing. So branch on arity and forward each
     // shape with the right argument count.
     if (eventName === undefined) {
+      if (this._destroying) this._queuedFollowUpText.clear()
       this._activity.clear()
       // #6832: clear the cached mcp_servers snapshot on full teardown too —
       // a destroyed session must not replay a stale server list to a client

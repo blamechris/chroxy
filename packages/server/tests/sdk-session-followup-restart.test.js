@@ -112,3 +112,60 @@ for (const started of [false, true]) {
     }
   })
 }
+
+async function heldFollowUp(session, manager, sid, id) {
+  verification = Promise.withResolvers()
+  manager.recordUserInput(sid, id, id)
+  session._isBusy = true
+  await session.sendMessage(id, [], { clientMessageId: id })
+  session._isBusy = false
+  session.dequeueNextOutgoing()
+  await new Promise((resolve) => process.nextTick(resolve))
+  assert.equal(session._pendingDecisions.size, 1, 'folder verification is held')
+}
+
+for (const count of [1, 21]) {
+  it(`${count} stopped SDK preflights retire recovery without crowding out later follow-ups (#10160)`, async () => {
+    const stateFilePath = join(dir, `stopped-${count}.json`)
+    const manager = managerAt(stateFilePath)
+    const sid = manager.createSession({ cwd: dir, provider: 'sdk-followup-restart-10160' })
+    const session = manager._sessions.get(sid).session
+    session._callQuery = () => assert.fail('a stopped preflight must not start a query')
+    for (let i = 0; i < count; i++) {
+      await heldFollowUp(session, manager, sid, `stopped-${i}`)
+      await session.interrupt()
+      verification.resolve(true)
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(session._pendingDecisions.size, 0)
+    }
+    if (count === 21) {
+      session._isBusy = true
+      manager.recordUserInput(sid, 'still queued', 'later')
+      await session.sendMessage('still queued', [], { clientMessageId: 'later' })
+    }
+    await manager._persistence.whenIdle()
+    const saved = JSON.parse(readFileSync(stateFilePath, 'utf8')).sessions[0]
+    assert.deepEqual(saved.pendingFollowUps, count === 1 ? undefined : [{ id: 'later', text: 'still queued' }])
+    assert.deepEqual(session.getQueuedFollowUps(), count === 1 ? [] : [{ id: 'later', text: 'still queued' }])
+    const crashPath = join(dir, `stopped-crash-${count}.json`)
+    copyFileSync(stateFilePath, crashPath)
+    const restarted = managerAt(crashPath)
+    assert.equal(restarted.restoreState(), sid)
+    assert.equal(restarted.getHistory(sid).filter((row) => row.notSentReason === 'daemon_restarted').length, count === 1 ? 0 : 1)
+    if (count === 21) assert.equal(restarted.getHistory(sid).find((row) => row.messageId === 'later').notSentReason, 'daemon_restarted')
+  })
+}
+
+it('destroy drops a flushed SDK recovery entry even while verification is held (#10160)', async () => {
+  const manager = managerAt(join(dir, 'destroyed.json'))
+  const sid = manager.createSession({ cwd: dir, provider: 'sdk-followup-restart-10160' })
+  const session = manager._sessions.get(sid).session
+  await heldFollowUp(session, manager, sid, 'destroyed')
+  try {
+    session.destroy()
+    assert.deepEqual(session.getQueuedFollowUps(), [])
+  } finally {
+    verification.resolve(true)
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+})

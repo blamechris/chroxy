@@ -1440,6 +1440,18 @@ export class CodexAppServerSession extends BaseSession {
 
     ;(this._log || log).info(`codex app-server turn start (msg=${messageId} thread=${this._threadId} inputItems=${input.length})`)
     const dispatchedTurn = this._activeTurn
+    // Native notifications may finish this turn before turn/start's RPC reply.
+    // Keep admission on this turn so that reply cannot report twice or admit the
+    // next turn after this one completed.
+    let admissionReported = false
+    const reportAdmissionOnce = (admission) => {
+      if (admissionReported) return
+      admissionReported = true
+      dispatchedTurn.reportAdmission = null
+      if (admission.status === 'accepted') this._skillsPrepended = true
+      reportInputAdmission(sendOptions, admission)
+    }
+    dispatchedTurn.reportAdmission = reportAdmissionOnce
     const turnParams = this._buildTurnParams(input)
     const previouslyUnverified = this._nativeSettingsUnverified
     // Freeze the choices actually sent, before notifications can complete this
@@ -1447,10 +1459,12 @@ export class CodexAppServerSession extends BaseSession {
     this._nativeSettingsUnverified = previouslyUnverified || !!((turnParams.model && turnParams.model !== this.bootedModel) || (turnParams.effort && turnParams.effort !== this._bootedReasoningEffort))
     try {
       const res = await this._client.request('turn/start', turnParams)
-      this._skillsPrepended = true
-      reportInputAdmission(sendOptions, { status: 'accepted', delivery: 'dispatch_started' })
+      reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
       if (this._activeTurn === dispatchedTurn && !dispatchedTurn.turnId) dispatchedTurn.turnId = res?.turn?.id || null
     } catch (err) {
+      // Native evidence already proved this dispatch started, possibly completed.
+      // A late RPC failure cannot reject it or fail a newer active turn.
+      if (admissionReported) return
       const refused = typeof err?.jsonRpcCode === 'number'
       if (refused && this._activeTurn === dispatchedTurn) this._nativeSettingsUnverified = previouslyUnverified
       const admission = refused ? {
@@ -1460,7 +1474,7 @@ export class CodexAppServerSession extends BaseSession {
         status: 'uncertain', delivery: 'unknown', retrySafe: false,
         reason: 'turn_start_uncertain', message: 'The native turn acknowledgement was lost; it may have started. Check the original session before explicitly resending.',
       }
-      reportInputAdmission(sendOptions, admission)
+      reportAdmissionOnce(admission)
       // Only an explicit native refusal proves this turn did not start.
       // A transport loss must keep its uncertainty visible to every caller.
       this._failTurn(
@@ -1643,6 +1657,15 @@ export class CodexAppServerSession extends BaseSession {
       // error is surfaced, and codex still reporting work opens a turn for it.
       if (!this._onUntrackedTurnNotification(method, params, turnId)) return
     }
+    const t = this._activeTurn
+    // A start, item output or completion for this turn proves dispatch before
+    // the acknowledgement arrives. Other threads and ended turns were excluded
+    // above; a known turn id must also match this dispatch.
+    if ((!t.turnId || turnId === t.turnId) &&
+        (method === 'turn/started' || method === 'turn/completed' || method.startsWith('item/'))) {
+      if (!t.turnId && turnId) t.turnId = turnId
+      t.reportAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
+    }
     this._resetResultTimeout()
     // #6629/#6856 — any notification that is NOT another `error` tick is genuine
     // forward progress: codex's response stream is live again, so disarm BOTH the
@@ -1652,7 +1675,6 @@ export class CodexAppServerSession extends BaseSession {
     // `error` re-arms the watchdog but leaves the deadline untouched.)
     if (method !== 'error') { this._clearReconnectWatchdog(); this._clearReconnectDeadline() }
     if (sessionHandler) { sessionHandler(this, params); return }
-    const t = this._activeTurn
     switch (method) {
       case 'turn/started':
         if (!t.turnId) t.turnId = params?.turn?.id || params?.turnId || null
