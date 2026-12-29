@@ -656,6 +656,7 @@ describe('input_ack correlation edge cases', () => {
     await client.connect()
     await assert.rejects(() => client.sendInput('probe-a', 'x', { clientMessageId: 'has spaces!' }))
     await assert.rejects(() => client.sendInput('probe-a', 'x', { clientMessageId: 'thinking' }), /reserved/i)
+    await assert.rejects(() => client.sendInput('probe-a', 'x', { clientMessageId: 'srv-external' }), /reserved/i)
   })
 })
 

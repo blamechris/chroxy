@@ -24,6 +24,7 @@
  * the client's `log` option (defaults to stderr) or `logToStderr` below.
  * Nothing in this file or in client.js ever calls console.log / process.stdout.write.
  */
+import { isServerAssignedMessageId } from '../server-assigned-message-id.js'
 import { z } from 'zod'
 import { parseArgs } from 'node:util'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -74,7 +75,7 @@ function errorResult(message, extra = {}) {
 const SessionId = z.string().min(1).max(256)
 const ClientMessageId = z.string()
   .regex(CLIENT_MESSAGE_ID_PATTERN)
-  .refine((v) => !RESERVED_CLIENT_MESSAGE_IDS.has(v.toLowerCase()), { message: 'reserved clientMessageId value' })
+  .refine((v) => !RESERVED_CLIENT_MESSAGE_IDS.has(v.toLowerCase()) && !isServerAssignedMessageId(v), { message: 'reserved clientMessageId value' })
 // Matches ALLOWED_PERMISSION_MODE_IDS minus 'auto' (see handler-utils.js
 // MODE_IDS) — 'auto' is rejected by client.js regardless; enumerating the
 // permitted set here gives the MCP host real validation instead of a

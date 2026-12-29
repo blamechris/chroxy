@@ -48,6 +48,7 @@
  *   - Never let this process crash on a transport error — an internal
  *     default listener backstops every EventEmitter-special 'error' emission.
  */
+import { isServerAssignedMessageId } from '../server-assigned-message-id.js'
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import WebSocket from 'ws'
@@ -892,7 +893,7 @@ export class AgentControlClient extends EventEmitter {
 
     let clientMessageId
     if (opts.clientMessageId !== undefined) {
-      if (typeof opts.clientMessageId !== 'string' || !CLIENT_MESSAGE_ID_PATTERN.test(opts.clientMessageId) || RESERVED_CLIENT_MESSAGE_IDS.has(opts.clientMessageId.toLowerCase())) {
+      if (typeof opts.clientMessageId !== 'string' || !CLIENT_MESSAGE_ID_PATTERN.test(opts.clientMessageId) || RESERVED_CLIENT_MESSAGE_IDS.has(opts.clientMessageId.toLowerCase()) || isServerAssignedMessageId(opts.clientMessageId)) {
         throw new Error(`sendInput: opts.clientMessageId must match ${CLIENT_MESSAGE_ID_PATTERN} and not be a reserved value`)
       }
       clientMessageId = opts.clientMessageId

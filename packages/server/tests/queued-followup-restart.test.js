@@ -157,6 +157,9 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     assert.equal(userEntry(after, pending.id), undefined)
     assert.deepEqual(after.mgr.getHistory(after.sid).filter((e) => e.messageType === 'user_input').map((e) => e.content), ['A'])
     assert.equal(after.session.outgoingQueueLength, 0)
+    const frame = snapshotFrame(after)
+    assert.equal((frame.notSentClientMessageIds ?? []).includes(pending.id), false)
+    assert.equal((frame.droppedNotSent ?? []).some((d) => d.clientMessageId === pending.id), false)
   })
 
   it('reports it once: a second reconnect and a second restore add nothing', () => {
@@ -513,6 +516,19 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const mgr = parked()
       assert.ok(b(mgr)?.notSentReason)
       assert.deepEqual(mgr._failedRestores.get('parked-1').saved.pendingFollowUps, [{ id: 'm-B', text: QUEUED }])
+    })
+
+    it('re-adds missing client input but not a missing daemon wake in failed-restore history', () => {
+      const mgr = parked({ trimEntry: true })
+      const payload = mgr._failedRestores.get('parked-1').saved
+      payload.pendingFollowUps.push({ id: 'srv-wake', text: 'internal wake' })
+      payload.pendingFollowUps.push({ id: 'srv-existing', text: 'existing input' })
+      payload.history.push({ type: 'message', messageType: 'user_input', messageId: 'srv-existing', content: 'existing input' })
+      const entries = mgr.getFailedRestoreHistory('parked-1').entries
+      assert.equal(entries.some((e) => e.messageId === 'srv-wake'), false)
+      assert.equal(entries.find((e) => e.messageId === 'm-B')?.content, QUEUED)
+      assert.equal(entries.find((e) => e.messageId === 'm-B')?.notSentReason, 'daemon_restarted')
+      assert.equal(entries.find((e) => e.messageId === 'srv-existing')?.notSentReason, 'daemon_restarted')
     })
 
     it('shows a trimmed one from the persisted text', () => {

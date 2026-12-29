@@ -18,6 +18,7 @@ describe('SessionMessageHistory', () => {
       assert.deepEqual(history.getHistory('s1'), [])
     })
 
+    // Pins the general rule; wakes do not record user_input today.
     it('still marks an existing server-assigned message', () => {
       history.recordUserInput('s1', 'existing message', undefined, serverId)
       assert.equal(history.markRestoredFollowUpNotSent('s1', serverId, 'internal wake', 'daemon_restarted'), true)
