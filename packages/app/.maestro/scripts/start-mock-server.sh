@@ -27,8 +27,14 @@ if [ -f "$PID_FILE" ]; then
   rm -f "$PID_FILE"
 fi
 
+# MOCK_BURST=12x1000 replays 12 sessions of 1000 entries after auth (#9925).
+BURST_ARGS=()
+if [ -n "${MOCK_BURST:-}" ]; then
+  BURST_ARGS=(--burst "$MOCK_BURST")
+fi
+
 echo "[mock] Starting mock server on port $PORT..."
-node "$MOCK_SERVER" --port "$PORT" &
+node "$MOCK_SERVER" --port "$PORT" ${BURST_ARGS[@]+"${BURST_ARGS[@]}"} &
 echo $! > "$PID_FILE"
 
 # Poll until healthy

@@ -489,11 +489,22 @@ const frameQueue = createFrameQueue({
  * #9925 — apply a closing socket's queued frames. Never throws: the close
  * teardown that follows (heartbeat, replay window, reconnect) must always run.
  */
-function drainClosingSocket(owner: FrameOwner): void {
+function drainClosingSocket(owner: FrameOwner, teardown: () => void): void {
+  // `teardown` runs once the last frame is applied: inside this call for a small
+  // backlog, after the final slice for a large one (so a close in the middle of a
+  // burst yields to touches like the burst did). It does not run when the socket
+  // was abandoned meanwhile (retired, or user Disconnect), which tears down itself.
+  let tornDown = false;
+  const run = (completed: boolean): void => {
+    if (!completed || tornDown) return;
+    tornDown = true;
+    teardown();
+  };
   try {
-    frameQueue.drain(owner);
+    frameQueue.drain(owner, run);
   } catch (err) {
     console.error('[ws] Draining a closing socket threw:', err);
+    run(true); // the drain never settled; the teardown still must run
   }
 }
 /** Test-only: the incoming-frame queue (pending count and stats). */
@@ -1878,165 +1889,167 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // rather than closed: replaced by a new connect (`retireSocket`), a
       // handshake timeout, user Disconnect or Forget, and the fail-closed
       // crypto paths in `processFrame`.
-      drainClosingSocket(frameOwner);
-      stopHeartbeat();
+      drainClosingSocket(frameOwner, () => {
+        stopHeartbeat();
 
-      // Stale socket from a previous connection attempt — ignore. EXCEPT the one a
-      // `credential_invalidated` notice just ended: it advanced the attempt id to cancel
-      // any armed retry, but its teardown below must still run.
-      if (myAttemptId !== connectionAttemptId && !socketCtx.credentialNoticeReceived) return;
+        // Stale socket from a previous connection attempt — ignore. EXCEPT the one a
+        // `credential_invalidated` notice just ended: it advanced the attempt id to cancel
+        // any armed retry, but its teardown below must still run.
+        if (myAttemptId !== connectionAttemptId && !socketCtx.credentialNoticeReceived) return;
 
-      // #5962 (#5721 parity) — this attempt's socket closed; no handshake left to
-      // time. Clear AFTER the stale guard so a late stale-socket close can't
-      // cancel the CURRENT attempt's timer. Idempotent if already cleared.
-      clearHandshakeTimer();
+        // #5962 (#5721 parity) — this attempt's socket closed; no handshake left to
+        // time. Clear AFTER the stale guard so a late stale-socket close can't
+        // cancel the CURRENT attempt's timer. Idempotent if already cleared.
+        clearHandshakeTimer();
 
-      const wasConnected = !useConnectionLifecycleStore.getState().userDisconnected && (useConnectionLifecycleStore.getState().connectionPhase === 'connected' || socketCtx.authReceived === true);
-      resetDirectoryListingRequests(); // #9951 replies on a closed transport never arrive
-      set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
+        const wasConnected = !useConnectionLifecycleStore.getState().userDisconnected && (useConnectionLifecycleStore.getState().connectionPhase === 'connected' || socketCtx.authReceived === true);
+        resetDirectoryListingRequests(); // #9951 replies on a closed transport never arrive
+        set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
 
-      // #7456 — the replay window and its live-arrival ledger are
-      // per-CONNECTION state, like the rebuild baseline: release them on the
-      // transport drop rather than waiting for the next `auth_ok`, which on a
-      // backgrounded app may never arrive. Load-bearing since #7455 made the
-      // window a refcount — a `history_replay_start` with no matching `_end`
-      // would otherwise strand a +1 and the window would never close again for
-      // that session. Cursors are deliberately KEPT (they are what makes the
-      // reconnect a delta replay, #5555.3).
-      resetReplayReconcile();
+        // #7456 — the replay window and its live-arrival ledger are
+        // per-CONNECTION state, like the rebuild baseline: release them on the
+        // transport drop rather than waiting for the next `auth_ok`, which on a
+        // backgrounded app may never arrive. Load-bearing since #7455 made the
+        // window a refcount — a `history_replay_start` with no matching `_end`
+        // would otherwise strand a +1 and the window would never close again for
+        // that session. Cursors are deliberately KEPT (they are what makes the
+        // reconnect a delta replay, #5555.3).
+        resetReplayReconcile();
 
-      // #7411: clear transient streaming/plan state so stale UI doesn't
-      // persist — swept across ALL sessions (not just the active one) so a
-      // background session mid-stream doesn't keep a phantom "thinking"
-      // bubble or a stale pending plan across the reconnect. Mirrors the
-      // dashboard's #5731 T4 fix.
-      clearPermissionSplits();
-      clearStreamingAndPlanStateAcrossSessions(get);
-      // #3899: server does NOT replay `inactivity_warning` on reconnect,
-      // so a chip left over from before the drop would point at stale
-      // state. Sweep ALL sessions (not just the active one) because a
-      // background session could carry a stale warning too. If the
-      // agent is still quiet post-reconnect, the next soft-timeout
-      // firing server-side will re-emit.
-      clearInactivityWarningsAcrossSessions(set, get);
-      // #5623: clear the presence role across ALL sessions so a stale
-      // "Observing"/driver badge doesn't survive the reconnect gap.
-      clearSessionRolesAcrossSessions(set, get);
-      // A trust change in flight can never be answered on the dropped socket.
-      clearFolderTrustPendingAcrossSessions(set, get);
+        // #7411: clear transient streaming/plan state so stale UI doesn't
+        // persist — swept across ALL sessions (not just the active one) so a
+        // background session mid-stream doesn't keep a phantom "thinking"
+        // bubble or a stale pending plan across the reconnect. Mirrors the
+        // dashboard's #5731 T4 fix.
+        clearPermissionSplits();
+        clearStreamingAndPlanStateAcrossSessions(get);
+        // #3899: server does NOT replay `inactivity_warning` on reconnect,
+        // so a chip left over from before the drop would point at stale
+        // state. Sweep ALL sessions (not just the active one) because a
+        // background session could carry a stale warning too. If the
+        // agent is still quiet post-reconnect, the next soft-timeout
+        // firing server-side will re-emit.
+        clearInactivityWarningsAcrossSessions(set, get);
+        // #5623: clear the presence role across ALL sessions so a stale
+        // "Observing"/driver badge doesn't survive the reconnect gap.
+        clearSessionRolesAcrossSessions(set, get);
+        // A trust change in flight can never be answered on the dropped socket.
+        clearFolderTrustPendingAcrossSessions(set, get);
 
-      // #5725 (#5698) — terminal: the reconnect ladder already gave up
-      // (server_down). The PAIRED event of this same transport drop (RN fires
-      // error → close, or close → error) must NOT clobber server_down back to
-      // reconnecting/disconnected. Since #6286 the FSM itself rejects those
-      // illegal exits, so this early-return is belt-and-suspenders — it also
-      // skips the scheduleReconnect()/error writes below that the bare phase
-      // guard wouldn't.
-      if (useConnectionLifecycleStore.getState().connectionPhase === 'server_down') {
-        return;
-      }
-      // The server closed an AUTHENTICATED connection with the credential-invalid
-      // code. A close code is not authenticated evidence (on a plain ws:// LAN link
-      // an intermediary can inject one), so it only stops auto-reconnect and shows
-      // the disconnected / pair-again state; the credential is kept so the user can
-      // retry. The server's authenticated `credential_invalidated` notice (or a
-      // later `auth_fail` invalid_token for this token) is what forgets it.
-      // Advancing the attempt id also kills a retry that `onerror` armed first.
-      if (socketCtx.credentialNoticeReceived) {
-        // The notice already stopped reconnecting and set the phase and message.
-        useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
-        return;
-      }
-      if (isCredentialInvalidClose(event.code) && wasConnected && disconnectedAttemptId !== myAttemptId) {
-        bumpConnectionAttemptId();
-        setDisconnectedAttemptId(connectionAttemptId);
-        markCredentialSuspect(credentialKey(socketCtx), socketCtx.token);
-        useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
-        useConnectionLifecycleStore.getState().setConnectionError(getWsCloseMessage(event.code) ?? '', 0);
-        return;
-      }
-      // Auto-reconnect if the connection dropped unexpectedly (not user-initiated)
-      if (wasConnected && disconnectedAttemptId !== myAttemptId) {
-        const closeMsg = getWsCloseMessage(event.code);
-        console.log(`[ws] Connection closed (code ${event.code}), auto-reconnecting...`);
-        useConnectionLifecycleStore.getState().setConnectionPhase('reconnecting');
-        // Only set an error when the close code indicates a real problem (null = normal close)
-        if (closeMsg !== null) {
-          useConnectionLifecycleStore.getState().setConnectionError(closeMsg, 0);
+        // #5725 (#5698) — terminal: the reconnect ladder already gave up
+        // (server_down). The PAIRED event of this same transport drop (RN fires
+        // error → close, or close → error) must NOT clobber server_down back to
+        // reconnecting/disconnected. Since #6286 the FSM itself rejects those
+        // illegal exits, so this early-return is belt-and-suspenders — it also
+        // skips the scheduleReconnect()/error writes below that the bare phase
+        // guard wouldn't.
+        if (useConnectionLifecycleStore.getState().connectionPhase === 'server_down') {
+          return;
         }
-        // #3624 — dedup via the per-socket guard so a paired error → close
-        // sequence arms exactly one retry. #5555.5 — delay comes from the
-        // CONNECT_RETRY_DELAYS ladder, not a fixed constant.
-        scheduleReconnect();
-      } else {
-        // Connection dropped before it ever reached "connected" state. Previously
-        // we silently marked as disconnected, swallowing the real close reason
-        // (auth_fail, 1008 policy violation, etc.) when the UI was waiting on a
-        // banner. Surface the close code error if one is available (#2772).
-        if (disconnectedAttemptId !== myAttemptId) {
+        // The server closed an AUTHENTICATED connection with the credential-invalid
+        // code. A close code is not authenticated evidence (on a plain ws:// LAN link
+        // an intermediary can inject one), so it only stops auto-reconnect and shows
+        // the disconnected / pair-again state; the credential is kept so the user can
+        // retry. The server's authenticated `credential_invalidated` notice (or a
+        // later `auth_fail` invalid_token for this token) is what forgets it.
+        // Advancing the attempt id also kills a retry that `onerror` armed first.
+        if (socketCtx.credentialNoticeReceived) {
+          // The notice already stopped reconnecting and set the phase and message.
+          useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
+          return;
+        }
+        if (isCredentialInvalidClose(event.code) && wasConnected && disconnectedAttemptId !== myAttemptId) {
+          bumpConnectionAttemptId();
+          setDisconnectedAttemptId(connectionAttemptId);
+          markCredentialSuspect(credentialKey(socketCtx), socketCtx.token);
+          useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
+          useConnectionLifecycleStore.getState().setConnectionError(getWsCloseMessage(event.code) ?? '', 0);
+          return;
+        }
+        // Auto-reconnect if the connection dropped unexpectedly (not user-initiated)
+        if (wasConnected && disconnectedAttemptId !== myAttemptId) {
           const closeMsg = getWsCloseMessage(event.code);
+          console.log(`[ws] Connection closed (code ${event.code}), auto-reconnecting...`);
+          useConnectionLifecycleStore.getState().setConnectionPhase('reconnecting');
+          // Only set an error when the close code indicates a real problem (null = normal close)
           if (closeMsg !== null) {
             useConnectionLifecycleStore.getState().setConnectionError(closeMsg, 0);
           }
+          // #3624 — dedup via the per-socket guard so a paired error → close
+          // sequence arms exactly one retry. #5555.5 — delay comes from the
+          // CONNECT_RETRY_DELAYS ladder, not a fixed constant.
+          scheduleReconnect();
+        } else {
+          // Connection dropped before it ever reached "connected" state. Previously
+          // we silently marked as disconnected, swallowing the real close reason
+          // (auth_fail, 1008 policy violation, etc.) when the UI was waiting on a
+          // banner. Surface the close code error if one is available (#2772).
+          if (disconnectedAttemptId !== myAttemptId) {
+            const closeMsg = getWsCloseMessage(event.code);
+            if (closeMsg !== null) {
+              useConnectionLifecycleStore.getState().setConnectionError(closeMsg, 0);
+            }
+          }
+          useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
         }
-        useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
-      }
+      });
     };
 
     socket.onerror = (event: Event) => {
       // #9925 — same as onclose: the errored socket's queued frames are applied
       // before its teardown (the close that pairs with this error finds none).
-      drainClosingSocket(frameOwner);
-      // Stale socket from a previous connection attempt — ignore
-      if (myAttemptId !== connectionAttemptId) return;
+      drainClosingSocket(frameOwner, () => {
+        // Stale socket from a previous connection attempt — ignore
+        if (myAttemptId !== connectionAttemptId) return;
 
-      // #5962 (#5721 parity) — clear the handshake timer after the stale guard
-      // (this attempt errored; the reconnect ladder takes over).
-      clearHandshakeTimer();
+        // #5962 (#5721 parity) — clear the handshake timer after the stale guard
+        // (this attempt errored; the reconnect ladder takes over).
+        clearHandshakeTimer();
 
-      resetDirectoryListingRequests(); // #9951
-      set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
+        resetDirectoryListingRequests(); // #9951
+        set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
 
-      // #7456 — the replay window and its live-arrival ledger are
-      // per-CONNECTION state, like the rebuild baseline: release them on the
-      // transport drop rather than waiting for the next `auth_ok`, which on a
-      // backgrounded app may never arrive. Load-bearing since #7455 made the
-      // window a refcount — a `history_replay_start` with no matching `_end`
-      // would otherwise strand a +1 and the window would never close again for
-      // that session. Cursors are deliberately KEPT (they are what makes the
-      // reconnect a delta replay, #5555.3).
-      resetReplayReconcile();
+        // #7456 — the replay window and its live-arrival ledger are
+        // per-CONNECTION state, like the rebuild baseline: release them on the
+        // transport drop rather than waiting for the next `auth_ok`, which on a
+        // backgrounded app may never arrive. Load-bearing since #7455 made the
+        // window a refcount — a `history_replay_start` with no matching `_end`
+        // would otherwise strand a +1 and the window would never close again for
+        // that session. Cursors are deliberately KEPT (they are what makes the
+        // reconnect a delta replay, #5555.3).
+        resetReplayReconcile();
 
-      // UX landmine #8: extract whatever detail we can from the error
-      // event. React Native's WebSocket implementation exposes a
-      // `message` property on the error event in most cases.
-      const detail = (event as unknown as { message?: string })?.message;
-      const errorMsg = detail
-        ? `Connection error: ${detail}`
-        : 'Connection error — server may be unreachable';
+        // UX landmine #8: extract whatever detail we can from the error
+        // event. React Native's WebSocket implementation exposes a
+        // `message` property on the error event in most cases.
+        const detail = (event as unknown as { message?: string })?.message;
+        const errorMsg = detail
+          ? `Connection error: ${detail}`
+          : 'Connection error — server may be unreachable';
 
-      // #5725 (#5698) — terminal server_down is sticky against the paired event
-      // of this drop (mirrors the onclose guard above): once the ladder gave up,
-      // a close→error (or error after a give-up) must not clobber it back. Since
-      // #6286 the FSM rejects the illegal exit too; this early-return remains as
-      // belt-and-suspenders (it also skips the scheduleReconnect()/error writes).
-      if (useConnectionLifecycleStore.getState().connectionPhase === 'server_down') {
-        return;
-      }
-      // Auto-reconnect on unexpected WS error
-      if (disconnectedAttemptId !== myAttemptId) {
-        // #3624 — if onclose already armed the retry for this same transport
-        // drop (error → close, or close → error), `scheduleReconnect` no-ops and
-        // we skip the phase/error writes too. That preserves first-write-wins on
-        // connectionError so a close-code-specific banner isn't clobbered by the
-        // generic error copy.
-        if (!reconnectScheduler.scheduled) {
-          console.log(`[ws] WebSocket error (${detail || 'no detail'}), reconnecting...`);
-          useConnectionLifecycleStore.getState().setConnectionPhase('reconnecting');
-          useConnectionLifecycleStore.getState().setConnectionError(errorMsg, 0);
+        // #5725 (#5698) — terminal server_down is sticky against the paired event
+        // of this drop (mirrors the onclose guard above): once the ladder gave up,
+        // a close→error (or error after a give-up) must not clobber it back. Since
+        // #6286 the FSM rejects the illegal exit too; this early-return remains as
+        // belt-and-suspenders (it also skips the scheduleReconnect()/error writes).
+        if (useConnectionLifecycleStore.getState().connectionPhase === 'server_down') {
+          return;
         }
-        scheduleReconnect();
-      }
+        // Auto-reconnect on unexpected WS error
+        if (disconnectedAttemptId !== myAttemptId) {
+          // #3624 — if onclose already armed the retry for this same transport
+          // drop (error → close, or close → error), `scheduleReconnect` no-ops and
+          // we skip the phase/error writes too. That preserves first-write-wins on
+          // connectionError so a close-code-specific banner isn't clobbered by the
+          // generic error copy.
+          if (!reconnectScheduler.scheduled) {
+            console.log(`[ws] WebSocket error (${detail || 'no detail'}), reconnecting...`);
+            useConnectionLifecycleStore.getState().setConnectionPhase('reconnecting');
+            useConnectionLifecycleStore.getState().setConnectionError(errorMsg, 0);
+          }
+          scheduleReconnect();
+        }
+      });
     };
     } // end _connectWebSocket
   },

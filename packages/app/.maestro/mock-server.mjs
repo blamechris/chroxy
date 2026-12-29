@@ -2,7 +2,12 @@
  * Lightweight mock WebSocket server for Maestro E2E tests.
  * Speaks enough of the Chroxy protocol to land on SessionScreen.
  *
- * Usage: node mock-server.mjs [--port 9876]
+ * Usage: node mock-server.mjs [--port 9876] [--burst 12x1000]
+ *
+ * --burst SxE (#9925): after the usual post-auth burst, also replay E history
+ * entries for each of S sessions (session 1 is the usual mock-sess-1), sent
+ * back to back like the daemon's replay loops, so a phone sees the connect
+ * burst of a daemon with many long sessions. Default is off.
  */
 
 import { createServer } from 'http'
@@ -15,6 +20,15 @@ const { encodeBase64, decodeBase64 } = naclUtil
 
 const PORT = parseInt(process.argv.find((_, i, a) => a[i - 1] === '--port') || '9876', 10)
 const API_TOKEN = 'test-token-maestro'
+// #9925: `--burst SxE` (sessions x entries each); null when absent or malformed.
+const BURST = parseBurst(process.argv.find((_, i, a) => a[i - 1] === '--burst'))
+function parseBurst(spec) {
+  const m = /^(\d+)x(\d+)$/.exec(spec || '')
+  if (!m) return null
+  const sessions = Number(m[1])
+  const entries = Number(m[2])
+  return sessions > 0 && entries > 0 ? { sessions, entries } : null
+}
 // #6019: opt-in token that steers a connection onto the encrypted handshake.
 const ENCRYPTED_TOKEN = 'test-token-maestro-encrypted'
 let seqCounter = 0
@@ -1800,6 +1814,64 @@ function sendPostAuthBurst(ws, sendFn) {
   sendFn(ws, { type: 'claude_ready', sessionId: 'mock-sess-1' })
   sendFn(ws, { type: 'model_changed', model: 'sonnet', sessionId: 'mock-sess-1' })
   sendFn(ws, { type: 'permission_mode_changed', mode: 'approve', sessionId: 'mock-sess-1' })
+  if (BURST) sendConnectBurst(ws, sendFn)
+}
+
+/** Session ids of the --burst sessions: the usual mock-sess-1, then burst-2 .. burst-S. */
+function burstSessionIds() {
+  return Array.from({ length: BURST.sessions }, (_, i) => (i === 0 ? 'mock-sess-1' : `burst-${i + 1}`))
+}
+
+/**
+ * #9925: the --burst replay. Per session: history_replay_start, `entries` text
+ * entries (a question then an answer, alternating), history_replay_end. The
+ * sessions' entries are interleaved in chunks of 50, as the daemon's per-session
+ * replay loops are. Synthetic text only.
+ */
+function sendConnectBurst(ws, sendFn) {
+  const ids = burstSessionIds()
+  const { entries } = BURST
+  sendFn(ws, {
+    type: 'session_list',
+    sessions: ids.map((sessionId, i) => ({
+      sessionId,
+      name: i === 0 ? 'Mock Session' : `Burst session ${i + 1}`,
+      cwd: '/tmp/mock-project',
+      type: 'cli',
+      hasTerminal: true,
+      model: 'sonnet',
+      permissionMode: 'approve',
+      isBusy: false,
+      createdAt: Date.now(),
+      conversationId: null,
+      provider: 'claude-sdk',
+      capabilities: {},
+    })),
+  })
+  for (const sessionId of ids) {
+    sendFn(ws, { type: 'history_replay_start', sessionId, fullHistory: true, truncated: false, latestSeq: entries })
+  }
+  const CHUNK = 50
+  for (let from = 0; from < entries; from += CHUNK) {
+    for (const sessionId of ids) {
+      for (let n = from; n < Math.min(entries, from + CHUNK); n++) {
+        const seq = n + 1
+        const question = n % 2 === 0
+        sendFn(ws, {
+          type: 'message',
+          messageType: question ? 'user_input' : 'response',
+          content: `${question ? 'question' : 'answer'} ${seq} of ${sessionId}: synthetic text for the connect burst`,
+          messageId: `${sessionId}-h${seq}`,
+          sessionId,
+          historySeq: seq,
+          timestamp: 1_700_000_000_000 + seq,
+        })
+      }
+    }
+  }
+  for (const sessionId of ids) {
+    sendFn(ws, { type: 'history_replay_end', sessionId, latestSeq: entries })
+  }
 }
 
 // ---------------------------------------------------------------------------
