@@ -7,28 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.16] - 2026-12-29
+
+### Added
+
+- Session tabs: Home and End move to the first and last tab, and the Keyboard Shortcuts overlay lists them (#10049).
+- Session name and folder inputs in the dashboard and the phone app stop at the server's limits (200 characters for a name, 4,096 for a folder path) (#10050).
+
 ### Changed
 
 - A connection that has not logged in may send only small, infrequent frames; an over-size frame or too many frames closes it before the frame is read.
 - When the server closes a connection that has not logged in, the connection is dropped if the close has not finished within one second, or as soon as it sends anything more.
 - Chroxy no longer limits how many sessions can be open by default (it used to stop at 5). To keep a cap, set `maxSessions` in your config or `CHROXY_MAX_SESSIONS`; leave it unset or set it to `0` for no limit. With no limit, every saved session is restored at startup.
 - When the tunnel's `cloudflared` process exits unexpectedly, the server log now includes the last lines of its own output (up to 20 lines or 4 KB). Removed from it: secrets (tokens, credential headers, secret query parameters), credentials-file and certificate values, tunnel and account IDs, the tunnel's own hostname and your home directory; an overlong line is cut and the rest of it dropped. Other text is left as is. The "Last output" in a tunnel start failure gets the same treatment, and the recovery message says how long recovery took (#9970).
+- Git commands the server runs in a session's folder no longer start programs named by that repository's own git settings: hooks, fsmonitor, pagers, diff and filter commands, signing programs and repository-local transport programs (ssh commands, credential helpers, proxies) are turned off or refused (#10161).
+- The server records the folders of isolated (container) sessions and runs no git of its own in them, their linked worktrees included, across restarts, until they are released. `chroxy isolation list` shows them and `chroxy isolation release <path>` releases a folder (#10161).
+- Git proxies set for the server are used only for the hosts they name (#10161).
+- A model switched inside a claude-tui session (through the `/model` picker in the terminal pane or any other route) now updates the session's model, so the model shown, the cost and the context figures follow the model actually in use. A resumed session on `default` or `best` keeps that name instead of pinning to a model left in its history (#10157, #10159).
+- On a claude-tui session, a typed `/model <id>` is refused with a message that the provider does not support model switching, instead of being written to the terminal. Typing the session's own model id still goes through (#10013).
+- Connect replays are paced so the reply to a tap waits behind at most about 64 KB of queued replay; fast connections keep their full speed (#10010).
+- Passwords in URLs (for example `postgres://alice:secret@host/app`) are masked in server logs and error reports; the scheme and user name are kept (#10045).
+- Server logs record the length of a message and its attachment count instead of the first characters of the prompt or terminal text (#10035).
 
 ### Fixed
 
-- The phone no longer buzzes a "success" for a turn you stopped, a turn the server recovered from a stall, or a result replayed from history on reconnect; only a live completion buzzes (#10078)
-
+- The phone no longer buzzes a "success" for a turn you stopped, a turn the server recovered from a stall, or a result replayed from history on reconnect; only a live completion buzzes (#10078).
 - On a background session, a Stop you pressed that ended the turn after output with no result of its own (for example a claude-sdk abort, or an ACP cancel) now raises one "Task stopped" notification on the phone. The server answers that Stop with a result with no "Stopped" chip, so the phone's usual one-notice-per-turn path raises it; a scheduler or watchdog interrupt, or a turn the provider ended some other way, raises nothing new (#10076).
 - The background "task finished" notification on the phone now says how the turn ended: "Task completed", "Task stopped" (a Stop you asked for), "Task interrupted" (a turn the stream-stall recovery ended), "Request refused" or "Response cut off", instead of always saying "Task completed". A turn stopped before any reply still raises nothing, and a newer outcome an older app does not know still reads "Task completed" (#10061).
 - A follow-up that was still waiting when the daemon restarted now reads "Not sent — the daemon restarted before N queued messages could be sent" in the app and the dashboard, instead of saying the session could not send it. Older saved sessions that already say a message could not be sent keep their wording, and an older app or dashboard still shows the message as "Not sent". A follow-up with no text is no longer brought back as an empty "Not sent" bubble, a follow-up cut at 4,000 characters now ends with a visible "[... message truncated]" marker (#10063).
 - A claude-sdk turn that ended while the next turn was still checking its folder no longer starts a queued follow-up beside that turn or clears that turn's Stop request. The newer turn now claims the session as soon as it starts, so a message queued behind it waits for it, and one queued behind a turn that is refused or stopped during the check still runs. An older turn's Stop no longer carries into the next turn, where it turned a provider error into a quiet stop (#10069).
 - A claude-sdk turn that stalled no longer ends a second time if the provider's own result arrives after the stall message. The turn keeps the single "stream stalled" ending, and the cost the provider billed for it is still added to the session's cost and usage totals (#10059).
 - `chroxy status` Uptime is now the server process's uptime. It used to be the time since the tunnel last reconnected, so it showed seconds on a server that had been up for days. A separate `Tunnel up` line (and `tunnelUptimeSeconds` in `--json`) shows the time since the last tunnel reconnect (#9970).
-
-### Fixed
-
 - A message the daemon refused and that is not safe to retry now reads "Not sent" on its bubble in the app and the dashboard, so scrolling back no longer shows it as delivered. A message dispatched normally shows no mark. The dashboard's "Stop was not sent" notice is removed when the connection comes back, as the app's already is (#9844).
 - When an agent exits during a turn, or fails to start while messages were queued, the app and the dashboard now leave a "Not sent" notice in the transcript naming each message that was not sent ("the session could not send N queued messages"), instead of only marking the bubbles. A queued message you cancelled yourself still just disappears. Older apps and daemons behave as before.
+- A message you queued behind a running turn and that the provider then turned away before running is offered back for resend and shows "Not sent", on every connected device. A queued follow-up stays recoverable until the provider starts it, so a daemon restart in that window shows it as "Not sent" with resend (#10091, #10099, #10139, #10162).
+- The "Not sent" mark and the queue are more consistent: marks keep their place when history is rebuilt, a resent message follows its newest attempt, the daemon's own wake-up messages show as system items without Edit instead of as your unsent message, queued messages keep their order and count across snapshots and a Stop, and a refused message is reported with its reason (#10038, #10039, #10047, #10106, #10137, #10144, #10146, #10148, #10150, #10151, #10153).
+- Messages sent while a session is busy, or just before its CLI crashes or restarts, now run in the order you sent them, and a continued session delivers its earlier transcript with the first message you send (#10096, #10102, #10107, #10109, #10112, #10115, #10117).
+- A turn that was stopped, timed out or replaced no longer lets its late result, error or output land in the next turn, and overlapping folder checks no longer read each other as stopped (#10081, #10084, #10085, #10087).
+- The working indicator stays up while a revived CLI starts, for a message sent while a Stop settles, and when a Stop settles on its safety timer, in the app and the dashboard (#10120, #10122, #10125).
+- After a session's sequence numbering was raised, clients return to delta replays on the next reconnect instead of asking for full replays until restart (#10155).
+- A reply being streamed when a replay starts is included in that replay (#9983).
+- On the phone, a background session that finishes a turn raises a "Task completed" notification, and the dashboard's background notice survives the end of the stream and names how the turn ended (#10057, #10080).
+- On the phone, every control that is disabled says why in visible text (for example "Reconnecting - your draft is kept"), and a disabled Create button on the New Session sheet looks disabled (#10052, #10064).
+- Unsent composer text, attachments and pasted chips are kept with their own session on the phone when you switch sessions, and no longer carry over to the other session (#9991).
+- The phone no longer shows another server's cached sessions and transcript while connecting to a different server (#10026).
+- The Session overview shows a waiting permission prompt the same way the session's tab does (#10001).
+- The folder picker ignores a late listing for a folder you already left, and on an older Windows daemon shows a clear message at once for paths it cannot match instead of waiting for "Request timed out" (#9989, #10000).
+- Voice input no longer starts a new attempt while the previous one is still ending (#9997).
+- Approve and Deny on a notification go through the same permission path as the in-app buttons (#10036).
+- Closing the tray QR popup in the desktop app no longer quits the app, and the QR it shows encodes the full pairing URL (#9987).
+- An app on an unsupported protocol version is refused before its pairing code is used, so the same QR code still works after you update the app (#10032).
+- A conversation title no longer picks up an injected skills listing or a stray paste tag (#9990).
+- The dashboard treats `127.0.0.1` and `[::1]` on the same port as different servers (#9992).
+- Dashboard banners span the whole sidebar grid, the page no longer scrolls behind an open overlay in a short, narrow window, the Skills panel closes when focus leaves it, and an interrupted New Session create no longer leaves the dashboard waiting after the connection drops (#9984, #10011, #10014, #10015).
+- When an ACP agent exits after a Stop with nothing queued, you are told once that the agent exited, with its exit code or signal (#10034).
 
 ## [0.11.15] - 2026-12-25
 
