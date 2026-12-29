@@ -203,7 +203,7 @@ import {
   mergePermissionModesByProvider,
   type PermissionModesByProvider,
 } from './permission-modes-by-provider'
-import { applyInputAcknowledgement, cancelInputDelivery, isRetrySafeNotDispatched, isRefusedNotSent, type InputDeliveryMap } from './input-delivery'
+import { applyInputAcknowledgement, cancelInputDelivery, isRetrySafeNotDispatched, isRefusedNotSent, isPositiveInputAcknowledgement, type InputDeliveryMap } from './input-delivery'
 import type { ProviderRuntimeInfo } from '@chroxy/protocol'
 import { parseDevPreviewStatus } from './handlers/dev-preview'
 import { markFollowUpNotSent, NOT_SENT_REFUSED } from './handlers/outgoing-queue'
@@ -2991,6 +2991,15 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
       adapter.updateSession(msg.sessionId, (session) => {
         const inputDeliveries = applyInputAcknowledgement(session.inputDeliveries ?? {}, msg)
         const delivery = inputDeliveries[msg.clientMessageId]
+        // The same id can be admitted after a retry-safe refusal released it. Its latest
+        // positive ack clears only the obsolete refusal, leaving other daemon marks intact.
+        const messages = isPositiveInputAcknowledgement(delivery)
+          ? session.messages.map(message => {
+            if (message.type !== 'user_input' || message.id !== msg.clientMessageId || message.notSent !== NOT_SENT_REFUSED) return message
+            const { notSent: _refused, ...rest } = message
+            return rest
+          })
+          : session.messages
         // The busyReason the daemon reports for this session with no turn running.
         const busyReasonWithoutTurn = (session.backgroundShellCount ?? 0) > 0 ? 'background-shells' as const : null
         // #9912: the dashboard's queued path (taken while a background shell holds an
@@ -3022,7 +3031,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
         ) {
           return {
             inputDeliveries,
-            messages: session.messages.filter(message => message.id !== 'thinking'),
+            messages: messages.filter(message => message.id !== 'thinking'),
             streamingMessageId: null,
             pendingClientMessageId: null,
             // The sender wrote busyReason 'turn' for the turn it expected (dashboard,
@@ -3042,8 +3051,8 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // nor for an id the daemon had already admitted (accepted, queued or a duplicate of one).
           const refused = isRefusedNotSent(delivery)
           const markedMessages = refused
-            ? markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
-            : session.messages
+            ? markFollowUpNotSent(messages, msg.clientMessageId, NOT_SENT_REFUSED)
+            : messages
           const refusedPatch = markedMessages === session.messages ? {} : { messages: markedMessages }
           // #9800: an acknowledgement that says the daemon DISPATCHED the input (the session was
           // idle, so there was nothing to queue behind) or REFUSED it names a message the daemon

@@ -232,7 +232,6 @@ describe('post-queue refusals reach every live view (#10092)', () => {
   });
 });
 
-
 describe('refused carry-over ordering and replay authority (#10004)', () => {
   it.each([
     { name: 'middle bubble', before: ['u1', 'bad', 'r1'], history: ['u1', 'r1'], expected: ['u1', 'bad', 'r1'] },
@@ -274,4 +273,64 @@ describe('refused carry-over ordering and replay authority (#10004)', () => {
       expect(rows('bad')[0]!.notSent).toBe(notSentReason);
     }
   });
+});
+
+describe('positive acknowledgement supersedes a client refusal (#10004)', () => {
+  const ack = (status = 'accepted', delivery = 'dispatch_started') => send({
+    type: 'input_ack', sessionId: SID, clientMessageId: 'bad', status, delivery,
+    retrySafe: false, dedupScope: 'process',
+  });
+  const queuedThenRefused = () => {
+    ack('queued', 'queued');
+    refuse('bad', { afterQueued: true, retrySafe: true });
+    expect(rows('bad')[0]!.notSent).toBe('refused');
+    expect(canRestoreNotSent(state().inputDeliveries?.bad)).toBe(true);
+  };
+
+  it.each([true, false])('an accepted resend stays unmarked after replay (fullHistory=%s)', (fullHistory) => {
+    seed();
+    queuedThenRefused();
+    // The retry-safe rejection released the id, so this resend can be admitted.
+    ack();
+    expect(state().inputDeliveries?.bad).toMatchObject({ status: 'accepted', delivery: 'dispatch_started' });
+    replay([...accepted(), entry('user_input', 'bad', 'the refused one', 3)], fullHistory);
+    expect(rows('bad')).toHaveLength(1);
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+    expect(state().inputDeliveries?.bad).toMatchObject({ status: 'accepted', delivery: 'dispatch_started' });
+  });
+
+  it.each([
+    ['accepted', 'not_dispatched'], ['queued', 'unknown'], ['duplicate', 'unknown'],
+    ['rejected', 'dispatch_started'], ['rejected', 'queued'],
+  ])('clears the live refusal for positive status or delivery (%s / %s)', (status, delivery) => {
+    seed();
+    queuedThenRefused();
+    ack(status, delivery);
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+    expect(state().inputDeliveries?.bad).toMatchObject({ status, delivery, retrySafe: false });
+    expect(state().inputDeliveries?.bad?.rejectedAfterQueued).toBeUndefined();
+    expect(state().inputDeliveries?.bad?.reason).toBeUndefined();
+    expect(canRestoreNotSent(state().inputDeliveries?.bad)).toBe(false);
+  });
+
+  it.each([true, false])('a new refusal after a positive ack wins again (fullHistory=%s)', (fullHistory) => {
+    seed();
+    queuedThenRefused();
+    ack();
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+    refuse('bad', { afterQueued: true, retrySafe: true });
+    replay([...accepted(), entry('user_input', 'bad', 'the refused one', 3)], fullHistory);
+    expect(rows('bad')[0]!.notSent).toBe('refused');
+    expect(state().inputDeliveries?.bad?.status).toBe('rejected');
+    expect(canRestoreNotSent(state().inputDeliveries?.bad)).toBe(true);
+  });
+
+  it.each(['interrupted', 'cancelled', 'start_failed', 'daemon_restarted', 'future_drop_reason'])(
+    'a later ack preserves explicit daemon state %s', (notSentReason) => {
+      seed();
+      replay([...accepted(), { ...entry('user_input', 'bad', 'the refused one', 3), notSentReason }], true);
+      ack();
+      expect(rows('bad')[0]!.notSent).toBe(notSentReason);
+    },
+  );
 });
