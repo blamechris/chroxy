@@ -4,13 +4,19 @@ import * as cp from 'node:child_process'
 import * as fs from 'node:fs'
 import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, statSync, lstatSync, readdirSync, rmSync, renameSync, symlinkSync, chmodSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { join, dirname, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { EventEmitter } from 'node:events'
 import { runCli } from './cli/__helpers/spawn-cli.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
 
 const execAsync = promisify(cp.execFile)
+const WIN = process.platform === 'win32'
+// Windows reports synthetic POSIX mode bits and has no uid, FIFOs, or unprivileged file symlinks.
+const skipOnWin = reason => ({ skip: WIN ? reason : false })
+const dirLinkType = WIN ? 'junction' : 'dir'
+const posixMode = (stat, expected) => { if (!WIN) assert.equal(stat.mode & 0o777, expected) }
+const posixOwner = stat => { if (!WIN) assert.equal(stat.uid, process.getuid()) }
 let foreignDir
 mock.module('node:fs', { namedExports: { ...fs, lstatSync: (path, ...args) => {
   const stat = fs.lstatSync(path, ...args)
@@ -63,7 +69,7 @@ describe('daemon git private directories and registration lifecycle', () => {
   const remember = (cwd = repo) => isolation.rememberSessionGitBoundary({ cwd, sandbox: true })
   const hooks = async () => {
     const path = (await hardening.sessionGitConfigArgs(repo, { env })).args.find(a => a.startsWith('core.hooksPath=')).slice('core.hooksPath='.length)
-    if (!path.startsWith(root + '/')) legacyHooks.add(path)
+    if (!path.startsWith(root + sep)) legacyHooks.add(path)
     return path
   }
   beforeEach(() => {
@@ -97,14 +103,15 @@ describe('daemon git private directories and registration lifecycle', () => {
   it('keeps empty hooks under the live config root', async () => {
     const path = await hooks()
     assert.equal(dirname(path), process.env.CHROXY_CONFIG_DIR)
-    assert.equal(lstatSync(path).mode & 0o777, 0o700)
-    assert.equal(lstatSync(path).uid, process.getuid())
+    posixMode(lstatSync(path), 0o700)
+    posixOwner(lstatSync(path))
     assert.deepEqual(readdirSync(path), [])
     process.env.CHROXY_CONFIG_DIR = join(root, 'second-config')
     assert.equal(dirname(await hooks()), process.env.CHROXY_CONFIG_DIR)
   })
+  const skipOnWin2 = alteration => skipOnWin(alteration === 'mode' ? 'directory mode bits cannot be changed on Windows' : false)
   for (const alteration of ['content', 'mode', 'symlink']) {
-    it(`recreates empty hooks after changed ${alteration}`, async () => {
+    it(`recreates empty hooks after changed ${alteration}`, skipOnWin2(alteration), async () => {
       const path = await hooks()
       if (alteration === 'content') writeFileSync(join(path, 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o700 })
       if (alteration === 'mode') chmodSync(path, 0o755)
@@ -113,16 +120,16 @@ describe('daemon git private directories and registration lifecycle', () => {
         const target = join(root, 'other-hooks')
         mkdirSync(target)
         writeFileSync(join(target, 'keep'), 'keep')
-        symlinkSync(target, path, 'dir')
+        symlinkSync(target, path, dirLinkType)
       }
       assert.equal(await hooks(), path)
       assert.ok(lstatSync(path).isDirectory() && !lstatSync(path).isSymbolicLink())
-      assert.equal(lstatSync(path).mode & 0o777, 0o700)
+      posixMode(lstatSync(path), 0o700)
       assert.deepEqual(readdirSync(path), [])
       if (alteration === 'symlink') assert.equal(readFileSync(join(root, 'other-hooks', 'keep'), 'utf8'), 'keep')
     })
   }
-  it('recreates an empty hooks directory whose owner differs', async () => {
+  it('recreates an empty hooks directory whose owner differs', skipOnWin('Windows has no POSIX owner ids'), async () => {
     const path = await hooks()
     const before = lstatSync(path)
     const backup = join(root, 'old-hooks')
@@ -146,7 +153,7 @@ describe('daemon git private directories and registration lifecycle', () => {
     assert.equal(git('log', '-1', '--format=%s').trim(), 'next')
     assert.deepEqual(readdirSync(path), [])
   })
-  it('refuses git if the private hooks directory cannot be recreated', async () => {
+  it('refuses git if the private hooks directory cannot be recreated', skipOnWin('read-only directory mode bits do not block creation on Windows'), async () => {
     const path = await hooks()
     writeFileSync(join(path, 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o700 })
     mkdirSync(process.env.CHROXY_CONFIG_DIR, { recursive: true, mode: 0o700 })
@@ -162,8 +169,8 @@ describe('daemon git private directories and registration lifecycle', () => {
     assert.ok(indexes.length >= 3)
     for (const item of indexes) {
       assert.equal(dirname(dirname(item.path)), process.env.CHROXY_CONFIG_DIR)
-      assert.equal(item.stat.mode & 0o777, 0o700)
-      assert.equal(item.stat.uid, process.getuid())
+      posixMode(item.stat, 0o700)
+      posixOwner(item.stat)
       assert.equal(existsSync(dirname(item.path)), false)
     }
   })
@@ -174,8 +181,8 @@ describe('daemon git private directories and registration lifecycle', () => {
       if (file === 'gh') {
         bodyFile = args[args.indexOf('--body-file') + 1]
         assert.equal(dirname(dirname(bodyFile)), process.env.CHROXY_CONFIG_DIR)
-        assert.equal(lstatSync(dirname(bodyFile)).mode & 0o777, 0o700)
-        assert.equal(lstatSync(bodyFile).mode & 0o777, 0o600)
+        posixMode(lstatSync(dirname(bodyFile)), 0o700)
+        posixMode(lstatSync(bodyFile), 0o600)
         assert.equal(readFileSync(bodyFile, 'utf8'), 'description')
         return { stdout: 'https://github.com/example/example/pull/1' }
       }
@@ -188,7 +195,8 @@ describe('daemon git private directories and registration lifecycle', () => {
     assert.equal(existsSync(dirname(bodyFile)), false)
   })
   for (const metadata of ['fifo', 'loop', 'malformed']) {
-    it(`registers path and identity with null layout for ${metadata} .git`, () => {
+    const reason = metadata === 'fifo' ? 'FIFOs do not exist on Windows' : metadata === 'loop' ? 'file symlinks need a privilege on Windows' : false
+    it(`registers path and identity with null layout for ${metadata} .git`, skipOnWin(reason), () => {
       rmSync(join(repo, '.git'), { recursive: true })
       if (metadata === 'fifo') cp.execFileSync('mkfifo', [join(repo, '.git')])
       if (metadata === 'loop') symlinkSync('.git', join(repo, '.git'))
@@ -201,7 +209,7 @@ describe('daemon git private directories and registration lifecycle', () => {
       assert.throws(() => isolation.assertHostGitAllowed(repo), /isolated sessions/)
     })
   }
-  it('boots restoreState with a FIFO .git and registers the saved path', () => {
+  it('boots restoreState with a FIFO .git and registers the saved path', skipOnWin('FIFOs do not exist on Windows'), () => {
     const stateFilePath = join(root, 'sessions.json')
     const manager = new SessionManager({ skipPreflight: true, stateFilePath, defaultCwd: repo, providerType: 'test-round5-restore' })
     try {
@@ -315,7 +323,7 @@ describe('daemon git private directories and registration lifecycle', () => {
   it('follows a symlinked .git and uses its canonical target for containment', () => {
     const target = join(root, 'metadata')
     renameSync(join(repo, '.git'), target)
-    symlinkSync(target, join(repo, '.git'), 'dir')
+    symlinkSync(target, join(repo, '.git'), dirLinkType)
     const layout = isolation.gitRepositoryLayout(repo)
     assert.equal(layout.gitDir, target)
     assert.equal(layout.commonDir, target)
@@ -362,7 +370,7 @@ describe('daemon git private directories and registration lifecycle', () => {
     await assert.rejects(hardening.execFileWithGitConfig(GIT, ['status'], { cwd: repo, env }), /disabled/)
   })
 
-  it('lazily fetches missing blobs through trusted SSH without a local proxy', async () => {
+  it('lazily fetches missing blobs through trusted SSH without a local proxy', skipOnWin('the SSH fixture is a /bin/sh script'), async () => {
     git('config', 'uploadpack.allowFilter', 'true')
     for (let i = 1; i <= 3; i++) {
       writeFileSync(join(repo, 'file.txt'), `version ${i}\n`)

@@ -137,7 +137,8 @@ process.exit(r.status ?? 1)
       assert.throws(() => isolation.assertHostGitAllowed(child), err => err.message.endsWith(command))
       assert.ok(messages.some(message => message.endsWith(command)))
       const argument = command.slice('chroxy isolation release '.length)
-      assert.equal(execFileSync('/bin/sh', ['-c', `printf '%s' ${argument}`], { env, encoding: 'utf8' }), parent)
+      // The release command is quoted for a POSIX shell.
+      if (process.platform !== 'win32') assert.equal(execFileSync('/bin/sh', ['-c', `printf '%s' ${argument}`], { env, encoding: 'utf8' }), parent)
       assert.equal(isolation.isolatedGitError(parent).endsWith(command), true)
       assert.ok(isolation.releaseIsolatedRoot(parent).removed > 0)
       assert.doesNotThrow(() => isolation.assertHostGitAllowed(child))
@@ -169,7 +170,7 @@ process.exit(r.status ?? 1)
       assert.ok(/age: 6\d{4}ms/.test(err.message), err.message)
       const suffix = `if no chroxy process is running, remove ${quote(lockPath())}`
       assert.ok(err.message.endsWith(suffix), err.message)
-      assert.equal(execFileSync('/bin/sh', ['-c', `printf '%s' ${quote(lockPath())}`], { env, encoding: 'utf8' }), lockPath())
+      if (process.platform !== 'win32') assert.equal(execFileSync('/bin/sh', ['-c', `printf '%s' ${quote(lockPath())}`], { env, encoding: 'utf8' }), lockPath())
       return true
     })
     assert.equal(readFileSync(lockPath(), 'utf8'), body)

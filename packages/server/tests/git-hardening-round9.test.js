@@ -65,7 +65,10 @@ describe('registry failures during session teardown and folder trust', () => {
 
   function trackHostCommands(t) {
     const calls = []
+    const real = childProcess.execFileSync
     t.mock.method(childProcess, 'execFileSync', (...args) => {
+      // Owner-only ACL stamping on Windows looks up the user SID; it is not a git command.
+      if (process.platform === 'win32' && /(?:^|[\\/])(?:whoami|icacls)(?:\.exe)?$/i.test(String(args[0]))) return real(...args)
       calls.push(args)
       throw new Error('Unexpected host command')
     })

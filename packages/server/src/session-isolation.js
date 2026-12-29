@@ -174,7 +174,8 @@ function writeRoots(roots) {
   let fd
   try {
     writeFileSync(temp, JSON.stringify({ version: 1, roots }), { flag: 'wx', mode: 0o600 })
-    fd = openSync(temp, 'r')
+    // A read-only handle cannot be flushed on Windows (EPERM).
+    fd = openSync(temp, 'r+')
     fsyncSync(fd)
     closeSync(fd)
     fd = undefined

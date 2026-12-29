@@ -118,7 +118,8 @@ describe('session git config', () => {
     assert.ok(cp.gitRef, 'snapshot was created')
     put('file.txt', 'later\n')
     await manager.restoreCheckpoint('test', cp.id)
-    assert.equal(readFileSync(join(repo, 'file.txt'), 'utf8'), 'snapshot\n')
+    // core.autocrlf (on by default in Git for Windows) may restore CRLF endings.
+    assert.equal(readFileSync(join(repo, 'file.txt'), 'utf8').replace(/\r\n/g, '\n'), 'snapshot\n')
     absent()
   })
 
@@ -146,7 +147,8 @@ describe('session git config', () => {
     writeFileSync(included, '[diff "MiXeD"]\n textconv = marker\n')
     git('config', 'include.path', included)
     const global = join(root, 'global')
-    const trustedHooks = join(root, 'trusted-hooks')
+    // Forward slashes keep the quoted config value free of backslash escapes on Windows.
+    const trustedHooks = join(root, 'trusted-hooks').replaceAll('\\', '/')
     writeFileSync(global, `[core]\n hooksPath = "${trustedHooks}"\n editor = trusted-editor\n`)
     const execImpl = (file, args, opts) => execAsync(file, args, { ...opts, env: { ...process.env, GIT_CONFIG_GLOBAL: global } })
     const config = await sessionGitConfigArgs(repo, { execImpl })
@@ -196,7 +198,8 @@ describe('session git config', () => {
 
   it('always pins trusted fsmonitor, hooks and automatic maintenance', async () => {
     const global = join(root, 'global')
-    const trustedHooks = join(root, 'trusted-hooks')
+    // Forward slashes keep the quoted config value free of backslash escapes on Windows.
+    const trustedHooks = join(root, 'trusted-hooks').replaceAll('\\', '/')
     writeFileSync(global, `[core]\n fsmonitor = trusted-monitor\n hooksPath = "${trustedHooks}"\n`)
     git('config', 'core.fsmonitor', command())
     const execImpl = (file, args, opts) => execAsync(file, args, { ...opts, env: { ...process.env, GIT_CONFIG_GLOBAL: global } })

@@ -125,8 +125,9 @@ describe('durable host git boundary and host config delta', () => {
   it('loads a restricted registry after reload and before supervisor rollback probes', async () => {
     remember()
     const file = join(process.env.CHROXY_CONFIG_DIR, 'isolated-git-roots.json')
-    assert.equal(statSync(file).mode & 0o777, 0o600)
-    assert.ok(readFileSync(file, 'utf8').includes(repo))
+    // Windows reports synthetic POSIX mode bits.
+    if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600)
+    assert.ok(readFileSync(file, 'utf8').includes(JSON.stringify(repo).slice(1, -1)))
     const reloaded = await import(`../src/session-isolation.js?restart=${Date.now()}`)
     assert.throws(() => reloaded.assertHostGitAllowed(repo), /isolated sessions/)
     const ref = join(root, 'known-good-ref')

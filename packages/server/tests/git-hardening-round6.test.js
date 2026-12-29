@@ -143,7 +143,8 @@ describe('git transport and persistent boundary behavior', () => {
   })
 
   for (const source of ['default', 'GIT_SSH', 'global', 'inherited']) {
-    it(`supports SSH push and lazy fetch with ${source} SSH selection and ignores local sshCommand`, async () => {
+    const posixOnly = process.platform === 'win32' && (source === 'default' || source === 'global')
+    it(`supports SSH push and lazy fetch with ${source} SSH selection and ignores local sshCommand`, { skip: posixOnly ? 'the fixture ssh is a POSIX shell script found through a colon-separated PATH or an unquoted sshCommand path' : false }, async () => {
       const remote = join(root, 'remote.git')
       gitAt(root, 'init', '-q', '--bare', remote)
       git('config', 'uploadpack.allowFilter', 'true')
@@ -308,7 +309,7 @@ describe('git transport and persistent boundary behavior', () => {
     try {
       const result = await trustFolder(repo, scanFolderSettings(repo).digest)
       assert.equal(result.ok, true)
-      assert.ok(readFileSync(join(process.env.CHROXY_CONFIG_DIR, 'folder-trust.json'), 'utf8').includes(repo))
+      assert.ok(readFileSync(join(process.env.CHROXY_CONFIG_DIR, 'folder-trust.json'), 'utf8').includes(JSON.stringify(repo).slice(1, -1)))
       assert.ok(messages.some(message => /isolation.*release|release.*isolation/i.test(message)))
     } finally { removeLogListener(listener) }
   })

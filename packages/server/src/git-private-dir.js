@@ -6,7 +6,9 @@ export function verifyPrivateGitDir(path, { empty = false } = {}) {
   const stat = lstatSync(path)
   if (!stat.isDirectory() || stat.isSymbolicLink() ||
       (typeof process.getuid === 'function' && stat.uid !== process.getuid()) ||
-      (stat.mode & 0o7777) !== 0o700 || (empty && readdirSync(path).length !== 0)) {
+      // Windows reports synthetic POSIX mode bits; access there comes from the
+      // directory's inherited ACL under the user's profile.
+      (process.platform !== 'win32' && (stat.mode & 0o7777) !== 0o700) || (empty && readdirSync(path).length !== 0)) {
     throw new Error('Git private directory is unavailable')
   }
   return path
