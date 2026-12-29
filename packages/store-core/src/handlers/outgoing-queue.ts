@@ -27,7 +27,7 @@ import type { ChatMessage, QueuedSessionMessage } from '../types'
 import { isServerAssignedMessageId } from '../server-assigned-message-id'
 import { resolveSessionId } from './_shared'
 import { getReplayWindowDepth } from '../replay-reconcile'
-import { isRefusedNotSent, isPositiveInputAcknowledgement, type InputDeliveryMap, type InputDeliveryStatus } from '../input-delivery'
+import { isRefusedNotSent, type InputDeliveryMap, type InputDeliveryStatus } from '../input-delivery'
 
 /**
  * Subset of session-state the queue handlers read to reconcile a faked-fresh
@@ -388,10 +388,7 @@ export function restoreRefusedNotSent(
   deliveries: InputDeliveryMap | undefined,
 ): ChatMessage[] {
   const refused = new Set<string>()
-  for (const m of previous) {
-    if (m.type === 'user_input' && m.notSent === NOT_SENT_REFUSED
-      && !isPositiveInputAcknowledgement(deliveries?.[m.id])) refused.add(m.id)
-  }
+  for (const m of previous) if (m.type === 'user_input' && m.notSent === NOT_SENT_REFUSED) refused.add(m.id)
   for (const [id, record] of Object.entries(deliveries ?? {})) if (isRefusedNotSent(record)) refused.add(id)
   if (refused.size === 0) return messages
   let changed = false
@@ -399,8 +396,7 @@ export function restoreRefusedNotSent(
     if (m.type !== 'user_input' || !refused.has(m.id)) return m
     // Explicit daemon state wins. Otherwise retain the client's refusal: input-handlers.js
     // records queued input before it can be refused on dequeue, so history presence alone
-    // does not prove dispatch. A newer positive acknowledgement overrides the old client
-    // refusal; without one, an existing persisted refusal supplies the same evidence.
+    // does not prove dispatch. An existing persisted refusal supplies the same evidence.
     if (m.notSent !== undefined) return m
     changed = true
     return { ...m, notSent: NOT_SENT_REFUSED }

@@ -397,8 +397,7 @@ export function handleMessage(
     const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
     if (held) {
       // #10004: explicit daemon history wins over a local refusal or a snapshot's
-      // provisional reason, including on a delta replay that keeps the held row. An unmarked
-      // history row alone cannot clear a client refusal: a newer positive input_ack can.
+      // provisional reason, including on a delta replay that keeps the held row.
       if (held.notSent === notSent && held.notSentUnattributed !== true) return empty
       return {
         shouldDispatch: false,

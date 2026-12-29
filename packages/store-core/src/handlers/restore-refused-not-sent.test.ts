@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'vitest'
 import { restoreRefusedNotSent, NOT_SENT_REFUSED } from './outgoing-queue'
 import type { ChatMessage } from '../types'
-import { applyInputAcknowledgement, type InputDeliveryMap } from '../input-delivery'
+import type { InputDeliveryMap } from '../input-delivery'
 import { reconcileReplayStart, reconcileReplayEnd } from '../replay-reconcile'
 
 const user = (id: string, extra: Partial<ChatMessage> = {}): ChatMessage =>
@@ -53,6 +53,7 @@ describe('restoreRefusedNotSent (#9972)', () => {
     expect(restoreRefusedNotSent(msgs, msgs, { bad: record() })).toBe(msgs)
   })
 })
+
 
 describe('refused carry-over ordering and replay authority (#10004)', () => {
   const refused = (id: string) => user(id, { notSent: NOT_SENT_REFUSED })
@@ -111,6 +112,7 @@ describe('refused carry-over ordering and replay authority (#10004)', () => {
   )
 })
 
+
 it('supplies only the pre-rebuild prefix for anchoring, excluding newly replayed rows (#10004)', () => {
   const previous = [user('gone'), user('bad', { notSent: NOT_SENT_REFUSED })]
   const rebuilt = [user('new')]
@@ -118,34 +120,4 @@ it('supplies only the pre-rebuild prefix for anchoring, excluding newly replayed
   const result = reconcileReplayEnd('carry-over-prefix', [...previous, ...rebuilt])
   expect(result).toHaveProperty('previousMessages', previous)
   expect(result.swappedMessages).toEqual(rebuilt)
-})
-
-describe('newest client evidence overrides a stale refusal (#10004)', () => {
-  it.each([
-    ['accepted', 'dispatch_started'], ['queued', 'queued'], ['duplicate', 'unknown'],
-    ['rejected', 'dispatch_started'], ['rejected', 'queued'],
-  ])('ignores an old bubble mark after %s / %s, without carrying a missing bubble', (status, delivery) => {
-    const previous = [user('bad', { notSent: NOT_SENT_REFUSED })]
-    const deliveries = { bad: record({ status, delivery, admitted: true, wasQueued: true }) }
-    const rebuilt = [user('bad')]
-    expect(restoreRefusedNotSent(rebuilt, previous, deliveries)).toBe(rebuilt)
-    const empty: ChatMessage[] = []
-    expect(restoreRefusedNotSent(empty, previous, deliveries)).toBe(empty)
-    expect(previous[0]!.notSent).toBe(NOT_SENT_REFUSED)
-  })
-
-  it('refusal, then positive ack, then refusal again uses the last record', () => {
-    const previous = [user('bad', { notSent: NOT_SENT_REFUSED })]
-    const ack = (status: string, delivery: string, extra = {}) => ({
-      type: 'input_ack', sessionId: 's1', clientMessageId: 'bad', status, delivery,
-      retrySafe: false, dedupScope: 'process', ...extra,
-    })
-    let deliveries = applyInputAcknowledgement({}, ack('queued', 'queued'))
-    deliveries = applyInputAcknowledgement(deliveries, ack('rejected', 'not_dispatched', { afterQueued: true, retrySafe: true }))
-    expect(restoreRefusedNotSent([user('bad')], previous, deliveries)[0]!.notSent).toBe(NOT_SENT_REFUSED)
-    deliveries = applyInputAcknowledgement(deliveries, ack('accepted', 'dispatch_started'))
-    expect(restoreRefusedNotSent([user('bad')], previous, deliveries)[0]!.notSent).toBeUndefined()
-    deliveries = applyInputAcknowledgement(deliveries, ack('rejected', 'not_dispatched', { afterQueued: true, retrySafe: true }))
-    expect(restoreRefusedNotSent([user('bad')], previous, deliveries)[0]!.notSent).toBe(NOT_SENT_REFUSED)
-  })
 })

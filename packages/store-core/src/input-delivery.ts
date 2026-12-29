@@ -50,12 +50,6 @@ export type InputDeliveryMap = Record<string, InputDeliveryRecord>
 
 export const MAX_INPUT_DELIVERY_RECORDS = 128
 
-/** A newer positive acknowledgement supersedes this id's earlier client refusal. */
-export function isPositiveInputAcknowledgement(record: InputDeliveryRecord | undefined): boolean {
-  return record?.status === 'accepted' || record?.status === 'queued' || record?.status === 'duplicate'
-    || record?.delivery === 'dispatch_started' || record?.delivery === 'queued'
-}
-
 /** Only this acknowledgement proves that the provider did not start the input. */
 export function isRetrySafeNotDispatched(record: InputDeliveryRecord | undefined): boolean {
   return record?.status === 'rejected'
