@@ -960,4 +960,28 @@ describe('stampWindowsAclStrict grants', () => {
     const args = grantsFor({ inherit: true })
     assert.deepEqual(args.filter(a => a.startsWith('*')), ['*S-1-5-21-1-2-3-1001:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F'])
   })
+  it('starts whoami and icacls without the Chroxy secret names in their environment', () => {
+    const saved = { API_TOKEN: process.env.API_TOKEN, CHROXY_INGEST_SECRET: process.env.CHROXY_INGEST_SECRET }
+    process.env.API_TOKEN = 'test-token-value'
+    process.env.CHROXY_INGEST_SECRET = 'test-secret-value'
+    try {
+      const envs = []
+      const _exec = (cmd, args, opts) => {
+        envs.push({ cmd, env: opts?.env })
+        return cmd.endsWith('whoami.exe') ? '"host\\user","S-1-5-21-1-2-3-1001"' : ''
+      }
+      stampWindowsAclStrict('C:\\folder', { _exec, _onWindows: true })
+      assert.equal(envs.length, 2)
+      for (const { cmd, env } of envs) {
+        assert.ok(env, `${cmd} gets an explicit environment`)
+        assert.equal(env.API_TOKEN, undefined, cmd)
+        assert.equal(env.CHROXY_INGEST_SECRET, undefined, cmd)
+      }
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  })
 })

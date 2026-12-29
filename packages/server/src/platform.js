@@ -2,6 +2,7 @@ import { writeFileSync, chmodSync, renameSync, unlinkSync, openSync, closeSync, 
 import { dirname } from 'path'
 import { ChildProcess, execFileSync } from 'child_process'
 import { createLogger } from './logger.js'
+import { removeChroxySecretsFromEnv } from './utils/chroxy-secret-names.js'
 
 const log = createLogger('platform')
 
@@ -41,6 +42,7 @@ function lookupUserSid(exec) {
     encoding: 'utf-8',
     windowsHide: true,
     timeout: 5000,
+    env: removeChroxySecretsFromEnv({ ...process.env }),
   })
   const m = String(out ?? '').match(/S-1-[0-9-]+/)
   if (!m) throw new Error('no SID in whoami output')
@@ -56,7 +58,7 @@ function applyOwnerOnlyAcl(exec, filePath, sid, { inherit = false } = {}) {
     '/inheritance:r',
     '/grant:r', `*${sid}:${access}`,
     '/grant:r', `*${SID_SYSTEM}:${access}`,
-  ], { stdio: 'ignore', windowsHide: true, timeout: 5000 })
+  ], { stdio: 'ignore', windowsHide: true, timeout: 5000, env: removeChroxySecretsFromEnv({ ...process.env }) })
 }
 
 /**
