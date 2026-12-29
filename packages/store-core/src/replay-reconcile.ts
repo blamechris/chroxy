@@ -17,6 +17,10 @@
  *    correct and append-only. The `history_replay_start`/`_end` frames also
  *    carry `latestSeq` so an empty (already-current) delta replay still advances
  *    the cursor with no entry to read a seq off.
+ *    A completed non-tail replay also certifies `resumeCursor`, the canonical
+ *    reconnect position even when historySeq uses a separate ordering band.
+ *    A full rebuild withholds the reconnect cursor until it completes, so a
+ *    disconnect during a band change or server reset cannot leave a history gap.
  *
  * 2. **No-blank-flash reconcile (#5555.4).** Historically a full replay wiped
  *    the session's `messages` to `[]` at `history_replay_start`, then rebuilt
@@ -127,8 +131,9 @@ const _rebuildBaseline = new Map<string, RebuildBaseline>()
 /**
  * Per-session highest applied `historySeq`. Sent back as `historyCursors` in
  * the next `auth`. Survives across reconnects in module memory (the same module
- * instance lives for the app/dashboard session), and is the single source the
- * connect path reads when building the auth payload.
+ * instance lives for the app/dashboard session). `getHistoryCursors` chooses
+ * the certified canonical position when available for the auth payload, while
+ * this ordering cursor remains monotonic within the client's retained history.
  *
  * Iteration order is LRU-by-update: `recordHistorySeq` re-inserts the touched
  * key so it moves to the tail (newest), and the cap below evicts from the head
@@ -138,6 +143,12 @@ const _rebuildBaseline = new Map<string, RebuildBaseline>()
  * session they're actually viewing (#5555.3 review thread).
  */
 const _historyCursors = new Map<string, number>()
+
+// The server can certify a canonical reconnect cursor independently of the
+// sequence band used to ORDER frames on this socket. null withholds a cursor
+// while a full rebuild is incomplete; it survives transport teardown so a
+// reconnect cannot delta from stale state after a restart or interrupted swap.
+const _resumeCursors = new Map<string, number | null>()
 
 /**
  * Per-session replay-window REFCOUNT — how many replays are in flight for that
@@ -864,7 +875,12 @@ export function resetReplayReconcile(opts: { clearCursors?: boolean } = {}): voi
   clearPendingCreateFailures()
   if (opts.clearCursors) {
     _historyCursors.clear()
+    _resumeCursors.clear()
     _openStreams.clear()
+  }
+  // A session with no applied entry already has no cursor to withhold.
+  for (const sid of _resumeCursors.keys()) {
+    if (!_historyCursors.has(sid)) _resumeCursors.delete(sid)
   }
   if (hadOpenWindow) notifyReplayWindowChange()
 }
@@ -889,6 +905,7 @@ export function recordHistorySeq(sessionId: string | null | undefined, seq: unkn
     const oldest = _historyCursors.keys().next().value
     if (oldest === undefined) break
     _historyCursors.delete(oldest)
+    _resumeCursors.delete(oldest)
   }
 }
 
@@ -899,7 +916,10 @@ export function recordHistorySeq(sessionId: string | null | undefined, seq: unkn
  */
 export function getHistoryCursors(): Record<string, number> {
   const out: Record<string, number> = {}
-  for (const [sid, seq] of _historyCursors) out[sid] = seq
+  for (const [sid, seq] of _historyCursors) {
+    const resume = _resumeCursors.get(sid)
+    if (resume !== null) out[sid] = resume ?? seq
+  }
   return out
 }
 
@@ -967,6 +987,7 @@ export function reconcileReplayStart(
     if (_sweepableLedger?.sessionId === sessionId) _sweepableLedger = null
   }
   if (fullHistory) {
+    _resumeCursors.set(sessionId, null)
     // #7477 — set only when ABSENT. The OUTERMOST full rebuild owns the
     // baseline: overwriting it from a nested start makes end#1 slice at the
     // inner baseline and drop everything appended between the two starts.
@@ -1316,6 +1337,9 @@ export function reconcileReplayEnd(
   messages: readonly unknown[],
   latestSeq?: unknown,
   live: ReplayEndLiveState = {},
+  // Canonical sequence certified by a completed, non-tail server replay.
+  // Kept separate from latestSeq: the latter still orders this socket's frames.
+  resumeCursor?: unknown,
 ): {
   swappedMessages: unknown[] | null
   /** Pre-rebuild rows only, for restoring local bubbles by their original neighbours. */
@@ -1323,6 +1347,21 @@ export function reconcileReplayEnd(
 } {
   if (sessionId && typeof latestSeq === 'number' && Number.isFinite(latestSeq)) {
     recordHistorySeq(sessionId, latestSeq)
+    if (_replayWindowOpen.get(sessionId)?.depth === 1) {
+      if (typeof resumeCursor === 'number' && Number.isSafeInteger(resumeCursor)
+        && resumeCursor >= 0 && resumeCursor <= latestSeq) {
+        _resumeCursors.set(sessionId, resumeCursor)
+        // A lower wire band cannot advance the monotonic ordering cursor, but
+        // this session was just used and must remain recent in the capped map.
+        const wireCursor = _historyCursors.get(sessionId)!
+        _historyCursors.delete(sessionId)
+        _historyCursors.set(sessionId, wireCursor)
+      } else {
+        // Legacy server or a bounded tail: keep using the wire cursor. A tail's
+        // raised sequence deliberately forces the next reconnect to replay fully.
+        _resumeCursors.delete(sessionId)
+      }
+    }
   }
   // #7420 — close the window BEFORE the delta-replay early return below, so a
   // delta replay's window closes too. The live-arrival ids themselves stay
@@ -1754,6 +1793,7 @@ export function dropReplaySessionState(sessionId: string | null | undefined): vo
   const hadWindow = _replayWindowOpen.delete(sessionId)
   _liveDuringReplay.delete(sessionId)
   _historyCursors.delete(sessionId)
+  _resumeCursors.delete(sessionId)
   _openStreams.delete(sessionId)
   if (_sweepableLedger?.sessionId === sessionId) _sweepableLedger = null
   // #6808 — a parked checkpoint-restore notice is per-session state too.

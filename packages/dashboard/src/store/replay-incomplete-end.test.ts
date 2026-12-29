@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import {
   getHistoryCursor,
+  getHistoryCursors,
   getReplayWindowDepth,
   recordHistorySeq,
   resetReplayReconcile,
@@ -37,6 +38,23 @@ function boot() {
 describe('incomplete history replay end (#9021) -- dashboard', () => {
   let send: ReturnType<typeof boot>
   beforeEach(() => { send = boot() })
+
+  it('uses the canonical reconnect cursor after a full replay in the tail band (#9924)', () => {
+    const latestSeq = 2 ** 52 + 60
+    recordHistorySeq(SID, latestSeq)
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: true, latestSeq })
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq, resumeCursor: 60 })
+    resetReplayReconcile()
+    expect(getHistoryCursors()).toEqual({ [SID]: 60 })
+  })
+
+  it('ignores a canonical cursor on an incomplete full replay (#9924)', () => {
+    recordHistorySeq(SID, 2 ** 52 + 40)
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: true, latestSeq: 2 ** 52 + 60 })
+    send({ type: 'history_replay_end', sessionId: SID, incomplete: true, latestSeq: 2 ** 52 + 60, resumeCursor: 60 })
+    resetReplayReconcile()
+    expect(getHistoryCursors()).toEqual({})
+  })
 
   it('leaves the replaying state and keeps the previous cursor', () => {
     recordHistorySeq(SID, 4)

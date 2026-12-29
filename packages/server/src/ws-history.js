@@ -2923,7 +2923,10 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
         // `latestSeq` an older client advances nothing either. Pairs with
         // `handleHistoryReplayEnd` in store-core.
         // ONE producer site: `pending-question-resend.test.js` pins the count.
-        send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? incompleteInfo : { latestSeq: wireSeq(endSeq) }) })
+        // A tail cannot certify the older entries it omitted. Every other
+        // completed replay certifies the canonical seq independently of the wire
+        // band, so an updated client can return to deltas on the next socket.
+        send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? incompleteInfo : { latestSeq: wireSeq(endSeq), ...(!tail ? { resumeCursor: endSeq } : {}) }) })
         reseedActiveAgents(ctx, ws, sessionId)
       } finally {
         try {

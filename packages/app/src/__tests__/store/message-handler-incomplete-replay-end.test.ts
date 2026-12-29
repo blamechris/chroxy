@@ -10,7 +10,7 @@ import {
   resetAllHandlerState,
 } from '../../store/message-handler';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
-import { resetReplayReconcile, getHistoryCursor, recordHistorySeq, getReplayWindowDepth } from '@chroxy/store-core';
+import { resetReplayReconcile, getHistoryCursor, getHistoryCursors, recordHistorySeq, getReplayWindowDepth } from '@chroxy/store-core';
 import { createEmptySessionState } from '../../store/utils';
 import type { ConnectionState } from '../../store/types';
 
@@ -61,6 +61,23 @@ afterEach(() => {
 });
 
 describe('incomplete history replay end (#9021) -- app', () => {
+  it('uses the canonical reconnect cursor after a full replay in the tail band (#9924)', () => {
+    const latestSeq = 2 ** 52 + 60;
+    recordHistorySeq(SID, latestSeq);
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: true, latestSeq });
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq, resumeCursor: 60 });
+    resetReplayReconcile();
+    expect(getHistoryCursors()).toEqual({ [SID]: 60 });
+  });
+
+  it('ignores a canonical cursor on an incomplete full replay (#9924)', () => {
+    recordHistorySeq(SID, 2 ** 52 + 40);
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: true, latestSeq: 2 ** 52 + 60 });
+    send({ type: 'history_replay_end', sessionId: SID, incomplete: true, latestSeq: 2 ** 52 + 60, resumeCursor: 60 });
+    resetReplayReconcile();
+    expect(getHistoryCursors()).toEqual({});
+  });
+
   it('leaves the replaying state and keeps the previous cursor', () => {
     recordHistorySeq(SID, 4);
     send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 9 });

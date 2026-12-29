@@ -165,6 +165,8 @@ export interface HistoryReplayEndPayload {
    * the missing entry.
    */
   cursorSeq: number | undefined
+  /** Canonical reconnect cursor, independent of the replay's ordering band. */
+  resumeCursor?: number
 }
 
 /**
@@ -188,5 +190,12 @@ export function handleHistoryReplayEnd(msg: Record<string, unknown> = {}): Histo
     !incomplete && typeof msg.latestSeq === 'number' && Number.isFinite(msg.latestSeq)
       ? msg.latestSeq
       : undefined
-  return { receivingHistoryReplay: false, incomplete, cursorSeq }
+  const resumeCursor = cursorSeq !== undefined
+    && typeof msg.resumeCursor === 'number' && Number.isSafeInteger(msg.resumeCursor)
+    && msg.resumeCursor >= 0 && msg.resumeCursor <= cursorSeq
+    ? msg.resumeCursor : undefined
+  return {
+    receivingHistoryReplay: false, incomplete, cursorSeq,
+    ...(resumeCursor !== undefined ? { resumeCursor } : {}),
+  }
 }
