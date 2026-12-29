@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Session tabs: Home and End move to the first and last tab, and the Keyboard Shortcuts overlay lists them (#10049).
-- Session name and folder inputs in the dashboard and the phone app stop at the server's limits (200 characters for a name, 4,096 for a folder path) (#10050).
+- Session name inputs in the dashboard and the phone app stop at the server's 200-character limit, and the phone's folder input stops at 4,096 characters. The dashboard's folder input keeps a longer pasted path, shows an inline error and disables Create (#10050).
 
 ### Changed
 
@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Git proxies set for the server are used only for the hosts they name (#10161).
 - A model switched inside a claude-tui session (through the `/model` picker in the terminal pane or any other route) now updates the session's model, so the model shown, the cost and the context figures follow the model actually in use. A resumed session on `default` or `best` keeps that name instead of pinning to a model left in its history (#10157, #10159).
 - On a claude-tui session, a typed `/model <id>` is refused with a message that the provider does not support model switching, instead of being written to the terminal. Typing the session's own model id still goes through (#10013).
-- Connect replays are paced so the reply to a tap waits behind at most about 64 KB of queued replay; fast connections keep their full speed (#10010).
+- Connect replays are paced to the measured speed of the connection, so the reply to a tap waits behind only a small amount of queued replay; fast connections keep their full speed (#10010).
 - Passwords in URLs (for example `postgres://alice:secret@host/app`) are masked in server logs and error reports; the scheme and user name are kept (#10045).
 - Server logs record the length of a message and its attachment count instead of the first characters of the prompt or terminal text (#10035).
 
