@@ -549,6 +549,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
       const c0 = stop.mock.calls.length;
       const s = await open(SAVED.url);
       const baseline = stop.mock.calls.length - c0;
+      expect(baseline).toBe(0);
       s.onopen?.();
       await flushPromises();
       deliver(s, [AUTH]);

@@ -289,33 +289,65 @@ describe('frame queue drain (#9925: a closed socket\'s frames are applied before
     expect(h.seen).toHaveLength(done);
   });
 
-  it('a scheduler that throws while the first slice yields settles the drain as not completed and rethrows', () => {
-    let clock = 0;
-    let broken = false;
-    const q = createFrameQueue({
-      timing: () => ({
-        now: () => clock,
-        budgetMs: 2,
-        schedule() {
-          if (broken) throw new Error('no scheduler');
-          return () => undefined;
-        },
-      }),
-      batch: (fn) => fn(),
+  describe('a scheduler that throws while a drain yields (#10132)', () => {
+    function broken(total: number) {
+      let clock = 0;
+      let fail = false;
+      const tasks: Array<() => void> = [];
+      const q = createFrameQueue({
+        timing: () => ({
+          now: () => clock,
+          budgetMs: 2,
+          schedule(cb) {
+            if (fail) throw new Error('no scheduler');
+            tasks.push(cb);
+            return () => undefined;
+          },
+        }),
+        batch: (fn) => fn(),
+      });
+      const seen: unknown[] = [];
+      const owner = q.createOwner((d) => { seen.push(d); clock += 1; });
+      // Two frames run live and spend the slice; the rest wait.
+      for (let i = 1; i <= total; i++) q.enqueue(owner, i);
+      return { q, owner, seen, tasks, fail: () => { fail = true; } };
+    }
+    let errSpy: jest.SpyInstance;
+    beforeEach(() => { errSpy = jest.spyOn(console, 'error').mockImplementation(() => {}); });
+    afterEach(() => { errSpy.mockRestore(); });
+
+    it('in the first slice: drops the rest and settles as completed, so the teardown runs once', () => {
+      const h = broken(6);
+      expect(h.q.pending).toBe(4);
+      h.fail();
+      const settled: boolean[] = [];
+      h.q.drain(h.owner, (c) => settled.push(c));
+      expect(settled).toEqual([true]);
+      expect(h.q.stats.framesDropped).toBe(2);
+      expect(h.q.pending).toBe(0);
+      const again: boolean[] = [];
+      h.q.drain(h.owner, (c) => again.push(c));
+      expect(again).toEqual([true]);
     });
-    const seen: unknown[] = [];
-    const owner = q.createOwner((d) => { seen.push(d); clock += 1; });
-    // Two frames run live and spend the slice; the other four wait.
-    for (let i = 1; i <= 6; i++) q.enqueue(owner, i);
-    expect(q.pending).toBe(4);
-    broken = true;
-    const settled: boolean[] = [];
-    expect(() => q.drain(owner, (c) => settled.push(c))).toThrow('no scheduler');
-    // The drain is over (not stuck mid-way) and the caller's catch owns the teardown.
-    expect(settled).toEqual([false]);
-    const again: boolean[] = [];
-    q.drain(owner, (c) => again.push(c));
-    expect(again).toEqual([true]);
+
+    it('in a later slice: the stranded frames are dropped and the teardown still runs once', () => {
+      const h = broken(10);
+      const settled: boolean[] = [];
+      h.q.drain(h.owner, (c) => settled.push(c));
+      expect(settled).toEqual([]);
+      // [the live path's continuation, the drain's next slice]
+      expect(h.tasks).toHaveLength(2);
+      h.fail();
+      h.tasks.pop()!(); // the second drain slice: applies two frames, then cannot schedule
+      expect(h.seen).toHaveLength(6);
+      expect(settled).toEqual([true]);
+      expect(h.q.stats.framesDropped).toBe(4);
+      expect(h.q.pending).toBe(0);
+      const again: boolean[] = [];
+      h.q.drain(h.owner, (c) => again.push(c));
+      expect(again).toEqual([true]);
+      expect(settled).toEqual([true]);
+    });
   });
 
   it('leaves other owners\' frames queued in order, and ignores the drained owner\'s later frames', () => {
