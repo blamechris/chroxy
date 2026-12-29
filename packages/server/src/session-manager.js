@@ -12,6 +12,7 @@ import { join, resolve, dirname, basename, isAbsolute } from 'path'
 import { execFileSync } from 'child_process'
 import { USER_SHELL_PROVIDER, permissionOutcomeForReason } from '@chroxy/protocol'
 import { getProvider, getProviderAuthInfo, DEFAULT_PROVIDER, transcriptProviderOf } from './providers.js'
+import { OUTGOING_QUEUE_MAX } from './base-session.js'
 import { isClaudeProvider, CLAUDE_NEW_SESSION_DEFAULT_MODEL } from './models.js'
 import { classifyClaudeModelRequest } from './claude-model-request.js'
 import { billingClassForProvider, BILLING_CLASSES } from './billing-class.js'
@@ -118,8 +119,8 @@ function parseWholeToolInput(partialJson) {
  */
 export const PROXIED_SESSION_EVENTS = Object.freeze(['ready', 'stream_start', 'stream_delta', 'stream_end', 'message', 'tool_start', 'tool_result', 'result', 'error', 'user_question', 'background_tasks_changed'])
 
-/** #9802: bounds on the queued follow-ups written with a session (the queue holds at most 10; an id at most 128). */
-const PENDING_FOLLOW_UPS_MAX = 10
+/** #9802 / #10160: recovery covers a dispatch batch still in preflight plus a full outgoing queue. */
+const PENDING_FOLLOW_UPS_MAX = OUTGOING_QUEUE_MAX * 2
 const PENDING_FOLLOW_UP_ID_MAX = 128
 const PENDING_FOLLOW_UP_TEXT_MAX = 4000
 // #10063: a text over the cap is cut and ends with this marker (the whole result stays within
@@ -131,7 +132,7 @@ const PENDING_FOLLOW_UP_TRUNCATION_MARKER = '\n[... message truncated]'
  * #9802: the `{ id, text }` follow-ups of a session's outgoing queue, bounded for the state
  * file. Applied on write and again on read (the file is untrusted): anything that is not an
  * array of objects with a 1 to 128 character string id and a string text is dropped, an id
- * is kept once, the text is cut to a length with a visible marker, the first 10 are kept. An empty
+ * is kept once, the text is cut to a length with a visible marker, and the list is capped. An empty
  * text is kept (a prompt with no text, such as an attachment only): the entry is still marked
  * not sent, but it is never re-added as a blank bubble (see {@link SessionMessageHistory#markRestoredFollowUpNotSent}).
  * @param {unknown} raw
@@ -4545,7 +4546,7 @@ export class SessionManager extends EventEmitter {
         // #8259: a turn was dispatched to the provider and has not ended. Written only
         // when true (absent otherwise), so ordinary state files are unchanged.
         ...(entry.turnInFlight === true ? { turnInFlight: true } : {}),
-        // #9802: follow-ups still waiting in the outgoing queue ({ id, text }). Only the ids
+        // #9802 / #10160: follow-ups still waiting for provider dispatch ({ id, text }). Only the ids
         // and the text a notice needs: the queue is NOT replayed, a restore reports them as
         // not sent. Written when the queue changes (see `_persistQueueChange`); absent when
         // none is waiting, so an ordinary state file is unchanged and an older build ignores it.
@@ -5021,7 +5022,7 @@ export class SessionManager extends EventEmitter {
       if (typeof saved.lastActivityAt === 'number' && Number.isFinite(saved.lastActivityAt) && saved.lastActivityAt > 0) {
         this._sessionLastActivityAt.set(sessionId, saved.lastActivityAt)
       }
-      // #9802: follow-ups the previous process still held in its outgoing queue were never
+      // #9802 / #10160: follow-ups the previous process still held for provider dispatch were never
       // dispatched. Report each as not sent (the history mark every replay and the queue
       // snapshot carry), once: the live session has no queue, so the next write omits the
       // record and a second restart reports nothing. A state file without the field, or
@@ -7733,6 +7734,10 @@ export class SessionManager extends EventEmitter {
       // #8857: both edges of a turn (start and end) check the worktree is still there.
       this._checkWorktreeStillExists(sessionId, session)
     })
+    // #10160: a flush may still be awaiting provider preflight. Its existing admission
+    // callback retires recovery text only when dispatch starts (or becomes uncertain).
+    // Internal persistence signal only: the live dequeue already went to clients.
+    session.on('follow_up_settled', () => this._persistQueueChange())
     // #10059: a stream stall ended the turn with a cost-less synthetic result,
     // then the provider's own result arrived. The turn does not end again, but
     // the provider billed it: fold its cost and usage in exactly as a `result`
@@ -7989,8 +7994,8 @@ export class SessionManager extends EventEmitter {
         // goes out, so every replay (and a daemon restart) carries the outcome.
         // #9824: so is one that left the queue without reaching the provider for another
         // reason (cancelled by hand, its start failed, its admission refused): the
-        // session names the reason in `notSentReason`. A flushed message was sent and
-        // carries none, so it is never marked.
+        // session names the reason in `notSentReason`. A flush carries none: provider
+        // preflight may still be pending, so restart recovery retains it until admission.
         if (event === 'message_dequeued') {
           const notSentReason = data?.reason === 'interrupted' ? 'interrupted' : data?.notSentReason
           if (typeof notSentReason === 'string') this._history.markUserInputNotSent(sessionId, data.clientMessageId, notSentReason, data.attempt)

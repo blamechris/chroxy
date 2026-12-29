@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, copyFileSync } from '
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { SessionManager } from '../src/session-manager.js'
-import { BaseSession } from '../src/base-session.js'
+import { BaseSession, OUTGOING_QUEUE_MAX, reportInputAdmission } from '../src/base-session.js'
 import { registerProvider } from '../src/providers.js'
 import { sendOutgoingQueueSnapshot } from '../src/ws-history.js'
 import { ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
@@ -37,6 +37,7 @@ class FakeQueueSession extends BaseSession {
       return
     }
     this._isBusy = true
+    reportInputAdmission(sendOptions, { status: 'accepted', delivery: 'dispatch_started' })
   }
 
   completeTurn() {
@@ -47,6 +48,18 @@ class FakeQueueSession extends BaseSession {
 }
 declareUnknownCustomization(FakeQueueSession)
 registerProvider('fake-queue-9802', FakeQueueSession)
+
+class HeldPreflightSession extends FakeQueueSession {
+  async sendMessage(prompt, attachments, sendOptions) {
+    if (!this._isBusy && this.preflight) {
+      this.verifying = true
+      await this.preflight.promise
+    }
+    return super.sendMessage(prompt, attachments, sendOptions)
+  }
+}
+declareUnknownCustomization(HeldPreflightSession)
+registerProvider('held-preflight-10160', HeldPreflightSession)
 
 const dir = mkdtempSync(join(tmpdir(), 'chroxy-9802-'))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -68,10 +81,10 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     managers.push(mgr)
     return mgr
   }
-  function boot() {
+  function boot(provider = 'fake-queue-9802') {
     const stateFilePath = join(dir, `state-${++n}.json`)
     const mgr = start(stateFilePath)
-    const sid = mgr.createSession({ cwd: '/tmp', provider: 'fake-queue-9802' })
+    const sid = mgr.createSession({ cwd: '/tmp', provider })
     return { mgr, sid, stateFilePath, session: mgr._sessions.get(sid).session }
   }
   /** What the person types: the daemon records the message, then the provider queues it. */
@@ -118,6 +131,104 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     await tick()
     await ctx.mgr._persistence.whenIdle()
     assert.equal('pendingFollowUps' in saved(ctx), false)
+  })
+
+  for (const rejects of [false, true]) {
+    it(`settles a provider send that ${rejects ? 'rejects' : 'resolves'} without admission (#10160)`, async () => {
+      const ctx = busyWithB()
+      const admissions = []
+      ctx.session._outgoingQueue[0].sendOptions.onInputAdmission = (admission) => admissions.push(admission)
+      const end = Promise.withResolvers()
+      // Observe the original promise too: the regression must fail on recovery,
+      // rather than on an unrelated unhandled-rejection warning.
+      end.promise.catch(() => {})
+      ctx.session.sendMessage = () => end.promise
+      ctx.session.completeTurn()
+      await tick()
+      if (rejects) end.reject(new Error('preflight failed'))
+      else end.resolve()
+      await new Promise((resolve) => setImmediate(resolve))
+      await ctx.mgr._persistence.whenIdle()
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [])
+      assert.equal('pendingFollowUps' in saved(ctx), false)
+      assert.equal(userEntry(ctx, 'm-B').notSentReason, 'refused')
+      assert.equal(admissions.length, 1)
+      assert.equal(admissions[0].status, 'rejected')
+      assert.equal(admissions[0].delivery, 'not_dispatched')
+    })
+  }
+
+  it('dispatch-written retirement is idempotent and independent of admission (#10160)', async () => {
+    const ctx = busyWithB()
+    const end = Promise.withResolvers()
+    const admissions = []
+    const settled = []
+    let options
+    ctx.session._outgoingQueue[0].sendOptions.onInputAdmission = (value) => admissions.push(value)
+    ctx.session.on('follow_up_settled', () => settled.push(ctx.session.getQueuedFollowUps()))
+    ctx.session.sendMessage = (_prompt, _attachments, sendOptions) => {
+      options = sendOptions
+      return end.promise
+    }
+    ctx.session.completeTurn()
+    await tick()
+    try {
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [{ id: 'm-B', text: 'B' }])
+      options.onDispatchWritten?.()
+      options.onDispatchWritten?.()
+      assert.deepEqual(ctx.session.getQueuedFollowUps(), [], 'writing dispatch retires restart recovery')
+      assert.deepEqual(settled, [[]], 'retirement is persisted once')
+      assert.deepEqual(admissions, [], 'retirement is not admission')
+      reportInputAdmission(options, { status: 'accepted', delivery: 'dispatch_started' })
+      assert.equal(admissions.length, 1)
+      assert.equal(settled.length, 1)
+    } finally {
+      end.resolve()
+      await tick()
+    }
+  })
+
+  it('dispatch-written retirement cannot remove a requeued follow-up (#10160)', async () => {
+    const ctx = busyWithB()
+    const end = Promise.withResolvers()
+    let options
+    ctx.session.sendMessage = (_prompt, _attachments, sendOptions) => {
+      options = sendOptions
+      return end.promise
+    }
+    ctx.session.completeTurn()
+    await tick()
+    ctx.session._requeueDequeuedFirst({ prompt: 'B', sendOptions: options })
+    options.onDispatchWritten?.()
+    end.resolve()
+    await tick()
+    assert.deepEqual(ctx.session.getQueuedFollowUps(), [{ id: 'm-B', text: 'B' }], 'the next flush owns recovery')
+    const settled = []
+    ctx.session.on('follow_up_settled', () => settled.push(true))
+    ctx.session.sendMessage = (_prompt, _attachments, sendOptions) => { options = sendOptions }
+    ctx.session.dequeueNextOutgoing()
+    await tick()
+    options.onDispatchWritten?.()
+    options.onDispatchWritten?.()
+    assert.deepEqual(ctx.session.getQueuedFollowUps(), [], 'the next dispatch retires its own recovery')
+    assert.equal(settled.length, 1)
+  })
+
+  it('lists recovery in queue order after a front requeue, with in-flight sends first (#10160)', async () => {
+    const ctx = busyWithB()
+    const end = Promise.withResolvers()
+    ctx.session.sendMessage = () => end.promise
+    ctx.session.completeTurn()
+    await tick()
+    ctx.session.enqueueOutgoingMessage({ prompt: 'C', sendOptions: { clientMessageId: 'm-C' } })
+    ctx.session._requeueDequeuedFirst({ prompt: 'D', sendOptions: { clientMessageId: 'm-D' } })
+    try {
+      assert.deepEqual(ctx.session.getQueuedFollowUps().map(({ id }) => id), ['m-B', 'm-D', 'm-C'])
+    } finally {
+      ctx.session.clearOutgoingQueue()
+      end.resolve()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
   })
 
   it('removes it from the written state when it is cancelled', async () => {
@@ -229,6 +340,78 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     await ctx.mgr._persistence.whenIdle()
     const after = restore(ctx)
     assert.equal(userEntry(after, 'm-B').notSentReason, undefined)
+  })
+
+  for (const started of [false, true]) {
+    it(`crash after the flush write with preflight ${started ? 'released' : 'held'} (#10160)`, async () => {
+      const ctx = boot('held-preflight-10160')
+      send(ctx, 'A', 'm-A')
+      send(ctx, 'B', 'm-B')
+      ctx.session.preflight = Promise.withResolvers()
+      try {
+        ctx.session.completeTurn()
+        await tick()
+        assert.equal(ctx.session.verifying, true, 'the provider is waiting before dispatch')
+        if (started) {
+          ctx.session.preflight.resolve()
+          await tick()
+        }
+        await ctx.mgr._persistence.whenIdle()
+        // Restore only the completed state write, without a shutdown flush.
+        const snapshot = { ...ctx, stateFilePath: join(dir, `preflight-${++n}.json`) }
+        copyFileSync(ctx.stateFilePath, snapshot.stateFilePath)
+        const after = restore(snapshot)
+        assert.equal(userEntry(after, 'm-B').notSentReason, started ? undefined : 'daemon_restarted')
+        assert.deepEqual(snapshotFrame(after).droppedClientMessageIds, started ? undefined : ['m-B'])
+        assert.equal(after.session.outgoingQueueLength, 0, 'restore never automatically resends')
+      } finally {
+        ctx.session.preflight.resolve()
+        await tick()
+      }
+    })
+  }
+
+  it('recovers a held dispatch and every follow-up in a full queue (#10160)', async () => {
+    const ctx = boot('held-preflight-10160')
+    send(ctx, 'A', 'm-A')
+    send(ctx, 'B', 'm-B')
+    ctx.session.preflight = Promise.withResolvers()
+    try {
+      ctx.session.completeTurn()
+      await tick()
+      assert.equal(ctx.session.verifying, true)
+      // The SDK claims busy while it verifies, so a full queue can form behind it.
+      ctx.session._isBusy = true
+      const ids = ['m-B']
+      for (let i = 0; i < OUTGOING_QUEUE_MAX; i++) {
+        const id = `queued-${i}`
+        ids.push(id)
+        send(ctx, `follow-up ${i}`, id)
+      }
+      await ctx.mgr._persistence.whenIdle()
+      const snapshot = { ...ctx, stateFilePath: join(dir, `full-queue-${++n}.json`) }
+      copyFileSync(ctx.stateFilePath, snapshot.stateFilePath)
+      const after = restore(snapshot)
+      for (const id of ids) assert.equal(userEntry(after, id).notSentReason, 'daemon_restarted', id)
+      assert.deepEqual(snapshotFrame(after).droppedClientMessageIds, ids)
+    } finally {
+      ctx.session.preflight.resolve()
+      await tick()
+    }
+  })
+
+  it('bounds restored recovery to a full dispatch batch plus a full queue (#10160)', () => {
+    const ctx = boot()
+    const pending = Array.from({ length: OUTGOING_QUEUE_MAX * 2 + 1 }, (_, i) => ({ id: `pending-${i}`, text: `follow-up ${i}` }))
+    for (const { id, text } of pending) ctx.mgr.recordUserInput(ctx.sid, text, id)
+    ctx.mgr._flushPersist()
+    const snapshot = { ...ctx, stateFilePath: join(dir, `bounded-${++n}.json`) }
+    const file = JSON.parse(readFileSync(ctx.stateFilePath, 'utf8'))
+    file.sessions[0].pendingFollowUps = pending
+    writeFileSync(snapshot.stateFilePath, JSON.stringify(file))
+    const after = restore(snapshot)
+    for (const { id } of pending.slice(0, -1)) assert.equal(userEntry(after, id).notSentReason, 'daemon_restarted', id)
+    assert.equal(userEntry(after, pending.at(-1).id).notSentReason, undefined, 'excess untrusted records are ignored')
   })
 
   it('keeps the text when the history entry is gone', () => {

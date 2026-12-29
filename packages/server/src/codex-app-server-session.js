@@ -1440,17 +1440,31 @@ export class CodexAppServerSession extends BaseSession {
 
     ;(this._log || log).info(`codex app-server turn start (msg=${messageId} thread=${this._threadId} inputItems=${input.length})`)
     const dispatchedTurn = this._activeTurn
+    // Only this RPC reply can report admission. Notifications may finish the
+    // turn first; keep its outcome local so a late reply cannot report twice.
+    let admissionReported = false
+    const reportAdmissionOnce = (admission) => {
+      if (admissionReported) return
+      admissionReported = true
+      if (admission.status === 'accepted') this._skillsPrepended = true
+      reportInputAdmission(sendOptions, admission)
+    }
     const turnParams = this._buildTurnParams(input)
     const previouslyUnverified = this._nativeSettingsUnverified
     // Freeze the choices actually sent, before notifications can complete this
     // turn or setters select a different choice for the next one.
     this._nativeSettingsUnverified = previouslyUnverified || !!((turnParams.model && turnParams.model !== this.bootedModel) || (turnParams.effort && turnParams.effort !== this._bootedReasoningEffort))
     try {
+      // Retire restart recovery before writing, without admitting the input.
+      // A crash between this write and a refusal forfeits restart resend rather
+      // than offering a duplicate of a turn that may have run. Live refusals still offer resend.
+      sendOptions.onDispatchWritten?.()
       const res = await this._client.request('turn/start', turnParams)
-      this._skillsPrepended = true
-      reportInputAdmission(sendOptions, { status: 'accepted', delivery: 'dispatch_started' })
+      reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
       if (this._activeTurn === dispatchedTurn && !dispatchedTurn.turnId) dispatchedTurn.turnId = res?.turn?.id || null
     } catch (err) {
+      // An admission callback throwing after a reply must not report twice.
+      if (admissionReported) return
       const refused = typeof err?.jsonRpcCode === 'number'
       if (refused && this._activeTurn === dispatchedTurn) this._nativeSettingsUnverified = previouslyUnverified
       const admission = refused ? {
@@ -1460,7 +1474,10 @@ export class CodexAppServerSession extends BaseSession {
         status: 'uncertain', delivery: 'unknown', retrySafe: false,
         reason: 'turn_start_uncertain', message: 'The native turn acknowledgement was lost; it may have started. Check the original session before explicitly resending.',
       }
-      reportInputAdmission(sendOptions, admission)
+      reportAdmissionOnce(admission)
+      // A timeout or completion may already have drained the next queued turn.
+      // Report this RPC outcome, but never fail that newer turn.
+      if (this._activeTurn !== dispatchedTurn) return
       // Only an explicit native refusal proves this turn did not start.
       // A transport loss must keep its uncertainty visible to every caller.
       this._failTurn(

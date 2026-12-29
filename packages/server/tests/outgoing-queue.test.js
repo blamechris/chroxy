@@ -531,6 +531,40 @@ describe('post-flush refusal broadcasts (#10092)', () => {
     return { session, events }
   }
 
+  it('retains recovery text through provider preflight without keeping the live queue bubble (#10160)', async () => {
+    const { session } = await setup()
+    assert.deepEqual(session.getOutgoingQueueSnapshot().queuedClientMessageIds, [])
+    assert.equal(session.outgoingQueueLength, 0)
+    assert.deepEqual(session.getQueuedFollowUps(), [{ id: 'q1', text: 'text' }])
+    session.enqueueOutgoingMessage({ prompt: 'next', sendOptions: { clientMessageId: 'q2' } })
+    session.clearOutgoingQueue()
+    assert.deepEqual(session.getQueuedFollowUps(), [{ id: 'q1', text: 'text' }], 'clearing later items does not erase the pending send')
+    reportInputAdmission(session.options, { status: 'accepted', delivery: 'dispatch_started' })
+    assert.deepEqual(session.getQueuedFollowUps(), [])
+  })
+
+  it('full provider teardown drops unsettled in-flight recovery (#10160)', async () => {
+    const { session } = await setup()
+    session._destroying = true
+    session.removeAllListeners()
+    assert.deepEqual(session.getQueuedFollowUps(), [])
+  })
+
+  for (const outcome of [
+    { status: 'accepted', delivery: 'dispatch_started' },
+    { status: 'uncertain', delivery: 'unknown' },
+    NOT_ADMITTED_ADMISSION,
+  ]) {
+    it(`settles recovery once on ${outcome.status}, keeping the next follow-up (#10160)`, async () => {
+      const { session } = await setup()
+      session.enqueueOutgoingMessage({ prompt: 'next', sendOptions: { clientMessageId: 'q2' } })
+      assert.deepEqual(session.getQueuedFollowUps(), [{ id: 'q1', text: 'text' }, { id: 'q2', text: 'next' }])
+      reportInputAdmission(session.options, outcome)
+      reportInputAdmission(session.options, outcome)
+      assert.deepEqual(session.getQueuedFollowUps(), [{ id: 'q2', text: 'next' }])
+    })
+  }
+
   it('emits without a sender admission callback, counting other items still waiting', async () => {
     const { session, events } = await setup()
     session.enqueueOutgoingMessage({ prompt: 'next', sendOptions: { clientMessageId: 'q2' } })
@@ -736,5 +770,7 @@ describe('continuation seed rides the item that is written, not the one queued (
     assert.equal(deferred.length, 1)
     assert.throws(() => deferred[0](), /write failed/)
     assert.deepEqual(log, ['release', 'attach', 'release-flush'])
+    assert.deepEqual(s.getQueuedFollowUps(), [], 'a throwing dispatch must retire its recovery entry (#10160)')
+    assert.equal(s.getOutgoingQueueSnapshot().recentlyDequeued.at(-1).reason, 'cancelled')
   })
 })
