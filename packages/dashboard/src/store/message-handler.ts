@@ -6701,7 +6701,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // don't both keep showing the question after one has responded.
       updateSession(userInput.sessionId, (ss) => {
         const patch: Partial<SessionState> = {
-          messages: [...ss.messages, userInput.chatMessage],
+          messages: userInput.replaceId
+            ? ss.messages.map((m) => m.id === userInput.replaceId ? userInput.chatMessage : m)
+            : [...ss.messages, userInput.chatMessage],
         };
         // A daemon turn answers nothing: the server still holds the clarify
         // question, so the card must stay until a person responds to it.

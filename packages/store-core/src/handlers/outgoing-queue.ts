@@ -23,6 +23,7 @@
  * Re-exported from ./index (the barrel) so the public surface is unchanged.
  */
 
+import { inputAttempt, applyAttemptState } from '../input-attempt'
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 import { isServerAssignedMessageId } from '../server-assigned-message-id'
 import { resolveSessionId } from './_shared'
@@ -367,10 +368,16 @@ export function markFollowUpNotSent(
   messages: ChatMessage[],
   id: string | undefined,
   reason: string = NOT_SENT_INTERRUPTED,
+  attempt?: number,
 ): ChatMessage[] {
   if (id === undefined) return messages
   const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id)
-  if (at === -1 || messages[at]!.notSent !== undefined) return messages
+  if (at === -1) return messages
+  if (attempt !== undefined) {
+    const updated = applyAttemptState(messages[at]!, attempt, reason)
+    return updated === messages[at] ? messages : messages.map((m, i) => i === at ? updated : m)
+  }
+  if (messages[at]!.notSent !== undefined) return messages
   return messages.map((m, i) => (i === at ? { ...m, notSent: reason } : m))
 }
 
@@ -387,9 +394,37 @@ export function restoreRefusedNotSent(
   previous: readonly ChatMessage[],
   deliveries: InputDeliveryMap | undefined,
 ): ChatMessage[] {
-  const refused = new Set<string>()
-  for (const m of previous) if (m.type === 'user_input' && m.notSent === NOT_SENT_REFUSED) refused.add(m.id)
-  for (const [id, record] of Object.entries(deliveries ?? {})) if (isRefusedNotSent(record)) refused.add(id)
+  const evidence = new Map<string, ChatMessage>()
+  for (const m of previous) if (m.type === 'user_input' && m.attempt !== undefined) evidence.set(m.id, m)
+  for (const [id, record] of Object.entries(deliveries ?? {})) {
+    if (record.attempt === undefined) continue
+    const held = evidence.get(id)
+    const base = held ?? { id, type: 'user_input' as const, content: '', timestamp: 0 }
+    evidence.set(id, applyAttemptState(base, record.attempt, isRefusedNotSent(record) ? NOT_SENT_REFUSED : undefined))
+  }
+  let attemptChanged = false
+  const reconciled = messages.map((m) => {
+    if (m.type !== 'user_input') return m
+    const known = evidence.get(m.id)
+    if (!known || known.attempt === undefined) return m
+    // Keep explicit legacy history and fence delayed positive acks at the known attempt.
+    if (m.attempt === undefined && m.notSent !== undefined) {
+      attemptChanged = true
+      return { ...m, attempt: known.attempt }
+    }
+    const updated = applyAttemptState(m, known.attempt, known.notSent)
+    if (updated !== m) attemptChanged = true
+    return updated
+  })
+  if (attemptChanged) messages = reconciled
+  const refusalAttempts = new Map<string, number>()
+  for (const m of previous) {
+    if (m.type === 'user_input' && m.notSent === NOT_SENT_REFUSED) refusalAttempts.set(m.id, m.attempt ?? 0)
+  }
+  for (const [id, record] of Object.entries(deliveries ?? {})) {
+    if (isRefusedNotSent(record)) refusalAttempts.set(id, Math.max(refusalAttempts.get(id) ?? 0, record.attempt ?? 0))
+  }
+  const refused = new Set(refusalAttempts.keys())
   if (refused.size === 0) return messages
   let changed = false
   const marked = messages.map((m) => {
@@ -398,6 +433,9 @@ export function restoreRefusedNotSent(
     // records queued input before it can be refused on dequeue, so history presence alone
     // does not prove dispatch. An existing persisted refusal supplies the same evidence.
     if (m.notSent !== undefined) return m
+    // Known admission evidence supersedes only strictly older refusals.
+    const refusalAttempt = refusalAttempts.get(m.id) ?? 0
+    if (m.attempt !== undefined && m.attempt > refusalAttempt) return m
     changed = true
     return { ...m, notSent: NOT_SENT_REFUSED }
   })
@@ -557,8 +595,10 @@ export function stashClearedQueue(
  * last extension was at most COALESCE_MS ago (the window slides, so one Stop's
  * slow burst stays one notice).
  */
-function buildDiscardNotice(clientMessageId: string | undefined, cause: string = NOT_SENT_INTERRUPTED, origin?: 'daemon' | 'user') {
+function buildDiscardNotice(clientMessageId: string | undefined, cause: string = NOT_SENT_INTERRUPTED, origin?: 'daemon' | 'user', attempt?: number) {
   return (state: DiscardNoticeState, now: number): DiscardNoticePatch | null => {
+    const known = state.messages.find((m) => m.id === clientMessageId && m.type === 'user_input')?.attempt
+    if (attempt !== undefined && known !== undefined && attempt < known) return null
     // A dequeue with no id (FIFO head) is only meaningful against the live
     // queue; the stash is keyed by id and must never be consumed positionally.
     const live =
@@ -576,7 +616,7 @@ function buildDiscardNotice(clientMessageId: string | undefined, cause: string =
     // (the replay arrives before the queue snapshot that reports the same Stop). It is
     // never named twice; only the entry's leftovers are cleared.
     if (clientMessageId !== undefined && hasDiscardNoticeFor(state.messages, clientMessageId)) {
-      const messages = markFollowUpNotSent(state.messages, clientMessageId, cause)
+      const messages = markFollowUpNotSent(state.messages, clientMessageId, cause, attempt)
       return messages === state.messages && stash === state.interruptedQueued ? null : { messages, interruptedQueued: stash }
     }
     // #9793: a page that holds the bubble but not the queue entry (a rebuilt transcript)
@@ -626,7 +666,7 @@ function buildDiscardNotice(clientMessageId: string | undefined, cause: string =
       : [...state.messages, notice]
     // #9795: the sender's own bubble keeps the whole text and is marked "Not sent", the
     // same as the bubble a rebuild of the transcript brings back.
-    return { messages: markFollowUpNotSent(placed, clientMessageId, cause), interruptedQueued: stash }
+    return { messages: markFollowUpNotSent(placed, clientMessageId, cause, attempt), interruptedQueued: stash }
   }
 }
 
@@ -1014,11 +1054,11 @@ export function handleMessageDequeued(
         }
       : {}),
     // #9069 — only an interrupt (Stop) means "discarded, not sent".
-    ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_INTERRUPTED, origin) } : {}),
+    ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_INTERRUPTED, origin, inputAttempt(msg.attempt)) } : {}),
     // #9793 — a `cancelled` frame the daemon sent because the agent exited or failed to start
     // names the follow-up in a notice too (a person's own cancel carries no reason: no notice).
     ...(msg.reason === 'cancelled' && droppedReasonOf(msg.notSentReason) === NOT_SENT_START_FAILED
-      ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_START_FAILED, origin) }
+      ? { discardNotice: buildDiscardNotice(clientMessageId, NOT_SENT_START_FAILED, origin, inputAttempt(msg.attempt)) }
       : {}),
     // #9795 — a discarded follow-up must never be re-sent by a delivery retry.
     ...(msg.reason === 'interrupted' && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
@@ -1033,7 +1073,7 @@ export function handleMessageDequeued(
             if (origin === 'daemon' || queue.some((m) => m.clientMessageId === clientMessageId && m.origin === 'daemon')) return messages
             const dropped = droppedReasonOf(msg.notSentReason)
             return dropped !== null
-              ? markFollowUpNotSent(messages, clientMessageId, dropped)
+              ? markFollowUpNotSent(messages, clientMessageId, dropped, inputAttempt(msg.attempt))
               : removeFollowUpBubble(messages, clientMessageId)
           },
         }
@@ -1254,6 +1294,7 @@ export function handleOutgoingQueueSnapshot(
       {
         sessionId,
         clientMessageId: m.clientMessageId,
+        attempt: (msg.attempts as Record<string, unknown> | undefined)?.[m.clientMessageId as string],
         origin: originOf(m.clientMessageId as string, m.origin),
         reason: reasons.get(m.clientMessageId as string) ?? 'flush',
       },
@@ -1261,17 +1302,28 @@ export function handleOutgoingQueueSnapshot(
     )
   return {
     sessionId,
-    ...(notSentIds.length > 0 || removeIds.length > 0 || droppedIds.length > 0
+    ...(listed.length > 0 || notSentIds.length > 0 || removeIds.length > 0 || droppedIds.length > 0
       ? {
           reconcileMessages: (messages: ChatMessage[], queue: readonly QueuedSessionMessage[] = []) => {
             const isDaemon = (id: string) => originOf(id, queue.find((m) => m.clientMessageId === id)?.origin) === 'daemon'
-            let marked = messages
-            for (const id of removeIds) if (!isDaemon(id)) marked = removeFollowUpBubble(marked, id)
+            const snapshotAttempt = (id: string) => inputAttempt((msg.attempts as Record<string, unknown> | undefined)?.[id])
+            const isOlder = (id: string) => {
+              const held = messages.find((m) => m.id === id && m.type === 'user_input')?.attempt
+              const incoming = snapshotAttempt(id)
+              return held !== undefined && incoming !== undefined && incoming < held
+            }
+            let marked = messages.map((m) => {
+              if (m.type !== 'user_input' || !queuedIds.has(m.id)) return m
+              const attempt = snapshotAttempt(m.id)
+              return attempt === undefined ? m : applyAttemptState(m, attempt)
+            })
+            if (marked.every((m, i) => m === messages[i])) marked = messages
+            for (const id of removeIds) if (!isDaemon(id) && !isOlder(id)) marked = removeFollowUpBubble(marked, id)
             for (const id of droppedIds) {
-              if (isDaemon(id)) continue
+              if (isDaemon(id) || isOlder(id)) continue
               const before = marked
               const known = droppedReasons.get(id)
-              marked = markFollowUpNotSent(marked, id, known ?? NOT_SENT_START_FAILED)
+              marked = markFollowUpNotSent(marked, id, known ?? NOT_SENT_START_FAILED, snapshotAttempt(id))
               // A mark an older daemon's legacy list left (unattributed) is upgraded once the named reason
               // arrives; an attributed mark is never overridden, and a legacy-only snapshot never downgrades one.
               if (known !== undefined) {
@@ -1285,7 +1337,7 @@ export function handleOutgoingQueueSnapshot(
               // (an older daemon): a named reason is attributed, so start_failed gets its notice.
               if (known === undefined && marked !== before) marked = marked.map((m) => (m.id === id && m.type === 'user_input' ? { ...m, notSentUnattributed: true } : m))
             }
-            for (const id of notSentIds) if (!isDaemon(id)) marked = markFollowUpNotSent(marked, id)
+            for (const id of notSentIds) if (!isDaemon(id) && !isOlder(id)) marked = markFollowUpNotSent(marked, id, NOT_SENT_INTERRUPTED, snapshotAttempt(id))
             return settleReplayedDiscardNotices(marked) ?? marked
           },
         }

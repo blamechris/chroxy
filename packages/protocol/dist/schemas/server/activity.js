@@ -274,6 +274,7 @@ export const ServerCancelActivityAckSchema = z.object({
  */
 export const ServerMessageQueuedSchema = z.object({
     type: z.literal('message_queued'),
+    attempt: z.number().int().positive().safe().optional(),
     sessionId: z.string(),
     // Echoed when the sender supplied a well-formed clientMessageId so the
     // originating client can match this queued entry to its optimistic copy.
@@ -297,6 +298,7 @@ export const ServerMessageQueuedSchema = z.object({
  */
 export const ServerMessageDequeuedSchema = z.object({
     type: z.literal('message_dequeued'),
+    attempt: z.number().int().positive().safe().optional(),
     sessionId: z.string(),
     clientMessageId: z.string().optional(),
     // Absent from older daemons; clients treat legacy entries as user sends.
@@ -325,6 +327,7 @@ export const ServerMessageDequeuedSchema = z.object({
  */
 export const ServerOutgoingQueueSnapshotSchema = z.object({
     type: z.literal('outgoing_queue_snapshot'),
+    attempts: z.record(z.string().min(1).max(128), z.number().int().positive().safe()).refine((v) => Object.keys(v).length <= 360).optional(),
     sessionId: z.string(),
     queuedClientMessageIds: z.array(z.string().min(1).max(128)).max(10),
     // Daemon ids across all snapshot lists; existing id arrays keep their shape.
@@ -334,6 +337,7 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
         clientMessageId: z.string().min(1).max(128),
         origin: z.enum(['user', 'daemon']).optional(),
         reason: z.enum(['flush', 'interrupted', 'cancelled']),
+        attempt: z.number().int().positive().safe().optional(),
     })).max(50),
     // #9795 — ids of the follow-ups the daemon's HISTORY holds marked "not sent" (a Stop
     // discarded them). Unlike `recentlyDequeued` this survives the record's 50-entry

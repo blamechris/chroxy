@@ -280,6 +280,7 @@ export declare const ServerCancelActivityAckSchema: z.ZodObject<{
  */
 export declare const ServerMessageQueuedSchema: z.ZodObject<{
     type: z.ZodLiteral<"message_queued">;
+    attempt: z.ZodOptional<z.ZodNumber>;
     sessionId: z.ZodString;
     clientMessageId: z.ZodOptional<z.ZodString>;
     origin: z.ZodOptional<z.ZodEnum<{
@@ -301,6 +302,7 @@ export declare const ServerMessageQueuedSchema: z.ZodObject<{
  */
 export declare const ServerMessageDequeuedSchema: z.ZodObject<{
     type: z.ZodLiteral<"message_dequeued">;
+    attempt: z.ZodOptional<z.ZodNumber>;
     sessionId: z.ZodString;
     clientMessageId: z.ZodOptional<z.ZodString>;
     origin: z.ZodOptional<z.ZodEnum<{
@@ -331,6 +333,7 @@ export declare const ServerMessageDequeuedSchema: z.ZodObject<{
  */
 export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
     type: z.ZodLiteral<"outgoing_queue_snapshot">;
+    attempts: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodNumber>>;
     sessionId: z.ZodString;
     queuedClientMessageIds: z.ZodArray<z.ZodString>;
     daemonClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
@@ -346,6 +349,7 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
             flush: "flush";
             cancelled: "cancelled";
         }>;
+        attempt: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strip>>;
     notSentClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
     cancelledClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;

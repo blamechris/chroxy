@@ -6937,9 +6937,9 @@ export class SessionManager extends EventEmitter {
    *   as a session's first message it must not become the session's name, nor
    *   spend the once-per-session label the real first prompt is owed.
    */
-  recordUserInput(sessionId, text, messageId, { autoLabel = true } = {}) {
+  recordUserInput(sessionId, text, messageId, { autoLabel = true, attempt } = {}) {
     const entry = autoLabel ? this._sessions.get(sessionId) : undefined
-    this._history.recordUserInput(sessionId, text, entry || undefined, messageId)
+    this._history.recordUserInput(sessionId, text, entry || undefined, messageId, undefined, attempt)
   }
 
   /**
@@ -6951,8 +6951,8 @@ export class SessionManager extends EventEmitter {
    * @param {string} reason - one of NOT_SENT_REASONS
    * @returns {boolean} true when an entry was newly marked
    */
-  markUserInputNotSent(sessionId, messageId, reason) {
-    const marked = this._history.markUserInputNotSent(sessionId, messageId, reason)
+  markUserInputNotSent(sessionId, messageId, reason, attempt) {
+    const marked = this._history.markUserInputNotSent(sessionId, messageId, reason, attempt)
     if (marked) this._schedulePersist()
     return marked
   }
@@ -7973,7 +7973,7 @@ export class SessionManager extends EventEmitter {
         // carries none, so it is never marked.
         if (event === 'message_dequeued') {
           const notSentReason = data?.reason === 'interrupted' ? 'interrupted' : data?.notSentReason
-          if (typeof notSentReason === 'string') this._history.markUserInputNotSent(sessionId, data.clientMessageId, notSentReason)
+          if (typeof notSentReason === 'string') this._history.markUserInputNotSent(sessionId, data.clientMessageId, notSentReason, data.attempt)
         }
         // #9802: the queue changed, so what is written with the state must change with it: a
         // follow-up that ran is never reported after a restart, one still waiting is. Rare

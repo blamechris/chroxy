@@ -210,3 +210,14 @@ describe('canRestoreNotSent (#10088)', () => {
     expect([...restorableNotSentIds(m)]).toEqual(['q'])
   })
 })
+
+describe('attempt-scoped acknowledgements (#10152)', () => {
+  it('preserves unacknowledged context when the first attempt identity arrives', () => {
+    const pending = beginInputDelivery({}, 'retry', context, 1, 's1')
+    const records = applyInputAcknowledgement(pending, {
+      type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 1,
+      status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process',
+    })
+    expect(records.retry!.pendingContextItemIds).toEqual(['ocr-1'])
+  })
+})

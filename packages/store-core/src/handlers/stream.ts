@@ -10,6 +10,7 @@
  * ActiveTool entries. See ./index.ts for the stateless-handler contract.
  */
 
+import { inputAttempt, applyAttemptState } from '../input-attempt'
 import type { ActiveTool, ChatMessage, ContextOccupancy, ContextUsage, ToolResultImage } from '../types'
 import { isServerAssignedMessageId } from '../server-assigned-message-id'
 import { nextMessageId } from '../utils'
@@ -393,6 +394,18 @@ export function handleMessage(
     && stableMessageId !== undefined && stableMessageId.length > 0
     ? msg.notSentReason
     : undefined
+  const attempt = msgType === 'user_input' ? inputAttempt(msg.attempt) : undefined
+  if (msgType === 'user_input' && inputAttempt(msg.supersededByAttempt) !== undefined) return empty
+  if (attempt !== undefined) {
+    const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
+    if (held) {
+      const updated = applyAttemptState(held, attempt, notSent)
+      return updated === held ? empty : {
+        shouldDispatch: false,
+        reconcile: { target: held, patch: { attempt: updated.attempt, notSent: updated.notSent, notSentUnattributed: updated.notSentUnattributed } },
+      }
+    }
+  }
   if (notSent !== undefined) {
     const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
     if (held) {
@@ -444,6 +457,7 @@ export function handleMessage(
 
   const chatMessage: ChatMessage = {
     id: resolvedMessageId,
+    ...(attempt !== undefined ? { attempt } : {}),
     ...(notSent !== undefined ? { notSent } : {}),
     type: msgType as ChatMessage['type'],
     content: isReplayedThinking

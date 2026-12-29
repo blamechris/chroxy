@@ -1,0 +1,360 @@
+{
+  "queued": {
+    "live": [
+      {
+        "type": "input_ack",
+        "sessionId": "s1",
+        "clientMessageId": "a1",
+        "attempt": 1,
+        "status": "accepted",
+        "delivery": "dispatch_started",
+        "retrySafe": false,
+        "acceptedAt": 1,
+        "retentionExpiresAt": 1,
+        "dedupScope": "process"
+      },
+      {
+        "type": "message_queued",
+        "sessionId": "s1",
+        "origin": "user",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "text": "second",
+        "queueLength": 1
+      },
+      {
+        "type": "input_ack",
+        "sessionId": "s1",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "status": "queued",
+        "delivery": "queued",
+        "retrySafe": false,
+        "acceptedAt": 1,
+        "retentionExpiresAt": 1,
+        "dedupScope": "process"
+      }
+    ],
+    "peer": [
+      {
+        "type": "user_input",
+        "sessionId": "s1",
+        "clientId": "c1",
+        "text": "first",
+        "messageId": "a1",
+        "attempt": 1,
+        "timestamp": 1
+      },
+      {
+        "type": "message_queued",
+        "sessionId": "s1",
+        "origin": "user",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "text": "second",
+        "queueLength": 1
+      },
+      {
+        "type": "user_input",
+        "sessionId": "s1",
+        "clientId": "c1",
+        "text": "second",
+        "messageId": "b1",
+        "attempt": 1,
+        "timestamp": 1
+      }
+    ],
+    "history": [
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "first",
+        "timestamp": 1,
+        "messageId": "a1",
+        "attempt": 1,
+        "sessionId": "s1",
+        "historySeq": 1
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 1,
+        "sessionId": "s1",
+        "historySeq": 2
+      }
+    ],
+    "seqLessHistory": [
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "first",
+        "timestamp": 1,
+        "messageId": "a1",
+        "attempt": 1,
+        "sessionId": "s1"
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 1,
+        "sessionId": "s1"
+      }
+    ],
+    "snapshot": {
+      "type": "outgoing_queue_snapshot",
+      "attempts": {
+        "b1": 1
+      },
+      "queuedClientMessageIds": [
+        "b1"
+      ],
+      "daemonClientMessageIds": [],
+      "queueLength": 1,
+      "recentlyDequeued": [],
+      "sessionId": "s1"
+    }
+  },
+  "refused": {
+    "live": [
+      {
+        "type": "message_dequeued",
+        "sessionId": "s1",
+        "origin": "user",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "queueLength": 0,
+        "reason": "flush"
+      },
+      {
+        "type": "message_dequeued",
+        "sessionId": "s1",
+        "origin": "user",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "queueLength": 0,
+        "reason": "cancelled",
+        "notSentReason": "refused"
+      },
+      {
+        "type": "input_ack",
+        "sessionId": "s1",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "status": "rejected",
+        "delivery": "not_dispatched",
+        "retrySafe": true,
+        "acceptedAt": 1,
+        "retentionExpiresAt": 1,
+        "dedupScope": "process",
+        "afterQueued": true,
+        "reason": "not_admitted",
+        "message": "The input was no longer admitted after preparation; it was not dispatched."
+      }
+    ],
+    "peer": [
+      {
+        "type": "message_dequeued",
+        "sessionId": "s1",
+        "origin": "user",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "queueLength": 0,
+        "reason": "flush"
+      },
+      {
+        "type": "message_dequeued",
+        "sessionId": "s1",
+        "origin": "user",
+        "clientMessageId": "b1",
+        "attempt": 1,
+        "queueLength": 0,
+        "reason": "cancelled",
+        "notSentReason": "refused"
+      }
+    ],
+    "history": [
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "first",
+        "timestamp": 1,
+        "messageId": "a1",
+        "attempt": 1,
+        "sessionId": "s1",
+        "historySeq": 1
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 1,
+        "notSentReason": "refused",
+        "sessionId": "s1",
+        "historySeq": 2
+      }
+    ],
+    "seqLessHistory": [
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "first",
+        "timestamp": 1,
+        "messageId": "a1",
+        "attempt": 1,
+        "sessionId": "s1"
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 1,
+        "notSentReason": "refused",
+        "sessionId": "s1"
+      }
+    ],
+    "snapshot": {
+      "type": "outgoing_queue_snapshot",
+      "attempts": {
+        "b1": 1
+      },
+      "queuedClientMessageIds": [],
+      "daemonClientMessageIds": [],
+      "queueLength": 0,
+      "recentlyDequeued": [
+        {
+          "clientMessageId": "b1",
+          "reason": "flush",
+          "origin": "user",
+          "attempt": 1
+        },
+        {
+          "clientMessageId": "b1",
+          "reason": "cancelled",
+          "origin": "user",
+          "attempt": 1
+        }
+      ],
+      "droppedClientMessageIds": [
+        "b1"
+      ],
+      "droppedNotSent": [
+        {
+          "clientMessageId": "b1",
+          "reason": "refused",
+          "origin": "user"
+        }
+      ],
+      "sessionId": "s1"
+    }
+  },
+  "resent": {
+    "live": [
+      {
+        "type": "input_ack",
+        "sessionId": "s1",
+        "clientMessageId": "b1",
+        "attempt": 2,
+        "status": "accepted",
+        "delivery": "dispatch_started",
+        "retrySafe": false,
+        "acceptedAt": 1,
+        "retentionExpiresAt": 1,
+        "dedupScope": "process"
+      }
+    ],
+    "peer": [
+      {
+        "type": "user_input",
+        "sessionId": "s1",
+        "clientId": "c1",
+        "text": "second",
+        "messageId": "b1",
+        "attempt": 2,
+        "timestamp": 1
+      }
+    ],
+    "history": [
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "first",
+        "timestamp": 1,
+        "messageId": "a1",
+        "attempt": 1,
+        "sessionId": "s1",
+        "historySeq": 1
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 1,
+        "notSentReason": "refused",
+        "supersededByAttempt": 2,
+        "sessionId": "s1",
+        "historySeq": 2
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 2,
+        "sessionId": "s1",
+        "historySeq": 3
+      }
+    ],
+    "seqLessHistory": [
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "first",
+        "timestamp": 1,
+        "messageId": "a1",
+        "attempt": 1,
+        "sessionId": "s1"
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 1,
+        "notSentReason": "refused",
+        "supersededByAttempt": 2,
+        "sessionId": "s1"
+      },
+      {
+        "type": "message",
+        "messageType": "user_input",
+        "content": "second",
+        "timestamp": 1,
+        "messageId": "b1",
+        "attempt": 2,
+        "sessionId": "s1"
+      }
+    ],
+    "snapshot": {
+      "type": "outgoing_queue_snapshot",
+      "queuedClientMessageIds": [],
+      "daemonClientMessageIds": [],
+      "queueLength": 0,
+      "recentlyDequeued": [],
+      "sessionId": "s1"
+    }
+  }
+}

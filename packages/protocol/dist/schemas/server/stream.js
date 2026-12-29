@@ -296,6 +296,8 @@ export const ServerMessageSchema = z.object({
     // be added for a message that reached the provider. An older client ignores the
     // field and shows the message as it always did.
     notSentReason: z.string().max(32).optional(),
+    attempt: z.number().int().positive().safe().optional(),
+    supersededByAttempt: z.number().int().positive().safe().optional(),
 });
 export const ServerToolStartSchema = z.object({
     type: z.literal('tool_start'),

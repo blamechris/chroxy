@@ -599,6 +599,7 @@ export class SessionMessageHistory extends EventEmitter {
    *   frame carry). Without one, the newest question not yet marked answered:
    *   only clients that send no id reach that, and they have one question in
    *   flight.
+   * @param {number} [attempt] - when present, mark only this admission attempt.
    * @returns {boolean} true when an entry was newly marked (the caller persists)
    */
   markQuestionAnswered(sessionId, toolUseId) {
@@ -853,8 +854,9 @@ export class SessionMessageHistory extends EventEmitter {
    *   before calling in, so replayed entries always carry an id in practice.
    *   See issue #2902.
    * @param {'daemon'} [source] - #8301: marks a daemon-authored turn (the CI wake).
+   * @param {number} [attempt] - daemon admission identity for this user id.
    */
-  recordUserInput(sessionId, text, sessionEntry, messageId, source) {
+  recordUserInput(sessionId, text, sessionEntry, messageId, source, attempt) {
     if (sessionEntry) {
       this._autoLabelSession(sessionId, text, sessionEntry)
     }
@@ -865,6 +867,15 @@ export class SessionMessageHistory extends EventEmitter {
     }
     if (typeof messageId === 'string' && messageId.length > 0) {
       entry.messageId = messageId
+    }
+    if (Number.isSafeInteger(attempt) && attempt > 0) {
+      entry.attempt = attempt
+      for (const previous of this._messageHistory.get(sessionId) ?? []) {
+        if (previous.type === 'message' && previous.messageType === 'user_input'
+          && previous.messageId === messageId && (previous.attempt ?? 0) < attempt) {
+          previous.supersededByAttempt = attempt
+        }
+      }
     }
     // #8301: `source: 'daemon'` marks a turn the daemon wrote (the CI wake), so a
     // replaying client can tell it from something a person typed. Absent for
@@ -890,7 +901,7 @@ export class SessionMessageHistory extends EventEmitter {
    * @param {string} reason - one of {@link NOT_SENT_REASONS}; anything else is refused
    * @returns {boolean} true when an entry was newly marked (the caller persists)
    */
-  markUserInputNotSent(sessionId, messageId, reason) {
+  markUserInputNotSent(sessionId, messageId, reason, attempt) {
     if (typeof messageId !== 'string' || messageId.length === 0) return false
     if (!NOT_SENT_REASONS.includes(reason)) return false
     const history = this._messageHistory.get(sessionId)
@@ -898,6 +909,7 @@ export class SessionMessageHistory extends EventEmitter {
     for (let i = history.length - 1; i >= 0; i--) {
       const entry = history[i]
       if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input' || entry.messageId !== messageId) continue
+      if (attempt !== undefined && entry.attempt !== attempt) continue
       if (entry.notSentReason === reason) return false
       entry.notSentReason = reason
       return true
@@ -1100,6 +1112,7 @@ export class SessionMessageHistory extends EventEmitter {
           // clients can dedup rehydrated prompts against their own
           // optimistic/live-echo copies (issue #2902).
           ...(data.messageId ? { messageId: data.messageId } : {}),
+          ...(Number.isSafeInteger(data.attempt) && data.attempt > 0 ? { attempt: data.attempt } : {}),
           ...(data.source === 'daemon' ? { source: 'daemon' } : {}),
         }, sessionId)
         persistNeeded = true

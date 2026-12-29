@@ -225,6 +225,7 @@ function sendInputAck(ws, ctx, record, overrides = {}) {
     type: 'input_ack',
     sessionId: record.sessionId,
     clientMessageId: record.clientMessageId,
+    ...(record.attempt ? { attempt: record.attempt } : {}),
     status,
     delivery,
     retrySafe: false,
@@ -811,14 +812,28 @@ async function handleInput(ws, client, msg, ctx) {
   // Rejection paths return without calling recordHistoryEntry().
   // touchActivity moves with it so a rejected message doesn't bump the
   // session's activity timestamp.
+  // Identity is local to the session and survives dedup expiry and history trimming.
+  // A candidate is carried through the provider queue; only admission commits it.
+  const attempts = entry.session._inputAttempts ??= new Map()
+  let highestAttempt = attempts.get(messageId) ?? 0
+  for (const row of ctx.sessions.sessionManager.getHistory?.(targetSessionId) ?? []) {
+    if (row.messageId === messageId && Number.isSafeInteger(row.attempt)) highestAttempt = Math.max(highestAttempt, row.attempt)
+  }
+  const attempt = highestAttempt + 1
+  const commitAttempt = () => {
+    attempts.set(messageId, Math.max(attempts.get(messageId) ?? 0, attempt))
+    if (inputRecord) inputRecord.attempt = attempt
+  }
   let _historyRecorded = false
   function recordHistoryEntry(text) {
     if (_historyRecorded) return
     _historyRecorded = true
+    commitAttempt()
     ctx.sessions.sessionManager.recordUserInput(
       targetSessionId,
       buildHistoryText(text, directAttachmentCount, contextCount),
       messageId,
+      { attempt },
     )
     ctx.sessions.sessionManager.touchActivity(targetSessionId)
   }
@@ -999,7 +1014,7 @@ async function handleInput(ws, client, msg, ctx) {
         // both have stale "you're primary" views during a clarify cycle.
         ctx.transport.updatePrimary(targetSessionId, client.id)
         ctx.transport.broadcast(
-          { type: 'user_input', sessionId: targetSessionId, clientId: client.id, text: trimmed, messageId, timestamp: Date.now() },
+          { type: 'user_input', sessionId: targetSessionId, clientId: client.id, text: trimmed, messageId, attempt, timestamp: Date.now() },
           (c) => c.id !== client.id,
         )
         if (inputRecord) {
@@ -1094,7 +1109,7 @@ async function handleInput(ws, client, msg, ctx) {
     recordHistoryEntry(textToSend)
     ctx.transport.updatePrimary(targetSessionId, client.id)
     ctx.transport.broadcast(
-      { type: 'user_input', sessionId: targetSessionId, clientId: client.id, text: trimmed, messageId, timestamp: Date.now() },
+      { type: 'user_input', sessionId: targetSessionId, clientId: client.id, text: trimmed, messageId, attempt, timestamp: Date.now() },
       (c) => c.id !== client.id
     )
   }
@@ -1126,9 +1141,10 @@ async function handleInput(ws, client, msg, ctx) {
     if (rejected && afterQueued) {
       // Its user message was recorded and shown to every other device when it was queued.
       // It will not run: mark it not sent so a replay agrees and the resend is not a duplicate.
-      sm.markUserInputNotSent?.(targetSessionId, messageId, 'refused')
+      sm.markUserInputNotSent?.(targetSessionId, messageId, 'refused', attempt)
     }
     if (accepted) {
+      commitAttempt()
       inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
       if (afterQueued && !queuedOutcomeAcks) return
       sendInputAck(ws, ctx, inputRecord, afterQueued ? { afterQueued: true } : {})
@@ -1174,6 +1190,7 @@ async function handleInput(ws, client, msg, ctx) {
       sendOptions: {
         isVoice: !!msg.isVoice,
         clientMessageId: messageId,
+        attempt,
         ...(inputRecord ? { onInputAdmission } : {}),
         ...(preparedContext?.context ? { context: preparedContext.context } : {}),
         isAuthorized: authorizedFor(ctx, client),

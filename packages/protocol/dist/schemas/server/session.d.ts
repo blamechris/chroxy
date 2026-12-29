@@ -1681,6 +1681,7 @@ export declare const ServerSessionErrorSchema: z.ZodObject<{
 }, z.core.$loose>;
 export declare const ServerInputAckSchema: z.ZodObject<{
     type: z.ZodLiteral<"input_ack">;
+    attempt: z.ZodOptional<z.ZodNumber>;
     sessionId: z.ZodString;
     clientMessageId: z.ZodString;
     status: z.ZodEnum<{

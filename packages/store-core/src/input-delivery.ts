@@ -14,6 +14,7 @@ export type InputDeliveryStatus =
 
 export interface InputDeliveryRecord {
   clientMessageId: string
+  attempt?: number
   sessionId: string | null
   status: InputDeliveryStatus
   delivery: 'dispatch_started' | 'queued' | 'evaluation_held' | 'not_dispatched' | 'unknown'
@@ -129,7 +130,11 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
   const parsed = ServerInputAckSchema.safeParse(value)
   if (!parsed.success) return records
   const ack = parsed.data
-  const previous = records[ack.clientMessageId]
+  const held = records[ack.clientMessageId]
+  if (held?.attempt !== undefined && (ack.attempt === undefined || ack.attempt < held.attempt)) return records
+  if (ack.attempt !== undefined && ack.attempt === held?.attempt
+    && isRefusedNotSent(held) && ack.status !== 'rejected') return records
+  const previous = ack.attempt !== undefined && ack.attempt !== held?.attempt ? undefined : held
   const provesContextAdmission = ack.delivery === 'dispatch_started' || ack.delivery === 'queued'
   const acceptedIds = provesContextAdmission &&
     (ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate')
@@ -144,11 +149,12 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
     ...records,
     [ack.clientMessageId]: {
       clientMessageId: ack.clientMessageId,
+      ...(ack.attempt !== undefined ? { attempt: ack.attempt } : {}),
       sessionId: ack.sessionId,
       status: ack.status,
       delivery: ack.delivery,
       retrySafe: ack.retrySafe,
-      pendingContextItemIds: (previous?.pendingContextItemIds ?? []).filter((id) => !acceptedIds.has(id)),
+      pendingContextItemIds: (held?.pendingContextItemIds ?? []).filter((id) => !acceptedIds.has(id)),
       ...(ack.acceptedAt === undefined ? {} : { acceptedAt: ack.acceptedAt }),
       ...(ack.retentionExpiresAt === undefined ? {} : { retentionExpiresAt: ack.retentionExpiresAt }),
       ...(ack.reason === undefined ? {} : { reason: ack.reason }),
