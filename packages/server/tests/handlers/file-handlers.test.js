@@ -180,6 +180,32 @@ describe('file-handlers', () => {
   })
 
   describe('git operations', () => {
+    for (const [handler, method, optionsIndex] of [
+      ['git_status', 'gitStatus', 2],
+      ['git_branches', 'gitBranches', 2],
+      ['git_stage', 'gitStage', 4],
+      ['git_unstage', 'gitUnstage', 4],
+      ['git_commit', 'gitCommit', 4],
+      ['git_create_pr', 'gitCreatePR', 4],
+    ]) {
+      for (const worktreePath of ['/worktrees/s1', null]) {
+        it(`${handler} forwards only the server-recorded worktree root (${worktreePath})`, () => {
+          const sessions = new Map([['s1', { session: createMockSession(), cwd: '/repo', worktreePath }]])
+          const ctx = makeCtx(sessions)
+          const client = makeClient({ activeSessionId: 's1' })
+          fileHandlers[handler](makeWs(), client, {
+            files: ['a.js'], message: 'test', title: 'test',
+            cwd: '/client-cwd', worktreePath: '/client-worktree', worktreeRoot: '/client-root',
+          }, ctx)
+          const call = ctx.services.fileOps[method].lastCall
+          assert.equal(call[optionsIndex]?.worktreeRoot, worktreePath || undefined)
+          assert.equal(call[handler === 'git_status' || handler === 'git_branches' ? 1 : 2], '/repo')
+          if (optionsIndex === 2) assert.equal(call[2].confineToCwd, false)
+          else assert.equal(typeof call[3], 'function', 'keep the connection authority callback')
+        })
+      }
+    }
+
     it('git_status passes session cwd', () => {
       const sessions = new Map()
       sessions.set('s1', { session: createMockSession(), name: 'S', cwd: '/repo' })

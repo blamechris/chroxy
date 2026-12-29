@@ -47,7 +47,7 @@ import { normalize, resolve, join, relative, sep, isAbsolute } from 'path'
 import { stillAuthorized } from '../connection-authority.js'
 import { execFile as execFileCb } from 'child_process'
 import { promisify } from 'util'
-import { writeFile, unlink } from 'fs/promises'
+import { writeFile, unlink, realpath } from 'fs/promises'
 import { tmpdir } from 'os'
 import { randomBytes } from 'crypto'
 import { GIT } from '../git.js'
@@ -57,6 +57,7 @@ import { truncateForLog } from './reader.js'
 import { redactAbsolutePaths } from '../session-pr-status.js'
 import { isPathWithin } from '../utils/path-containment.js'
 import { createLogger } from '../logger.js'
+import { configPath } from '../config-dir.js'
 
 const log = createLogger('ws')
 
@@ -383,21 +384,33 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     ? config
     : config?.getConfig || (() => config)
 
-  async function authorizeGitCwd(cwd, policy) {
+  async function authorizeGitCwd(cwd, policy, worktreeRoot) {
     if (!legacyRoot && validateCwdAllowed(cwd, policy) === null) return
-    // Blank-cwd sessions inherit the daemon's default even when creation policy
-    // excludes it. Preserve that existing root check without adding a deny-list.
+    // Worktree roots come only from the session entry validated by SessionManager.
+    // Resolve them afresh: the shared cwd cache must not authorize a stale target.
+    if (typeof worktreeRoot === 'string' && isAbsolute(worktreeRoot)) {
+      try {
+        const [cwdReal, worktreeReal, worktreesReal] = await Promise.all([
+          realpath(cwd), realpath(worktreeRoot), realpath(configPath('worktrees')),
+        ])
+        if (worktreeReal !== worktreesReal && isPathWithin(worktreeReal, worktreesReal) && isPathWithin(cwdReal, worktreeReal)) return
+      } catch {
+        // Missing or unreadable worktree roots grant no additional authority.
+      }
+    }
+    // Sessions within the daemon's default cwd remain allowed even when the
+    // creation policy excludes them, including sessions that inherited that cwd.
     if (defaultRoot) return validateGitPath(cwd, defaultRoot)
     throw clientSafeError('Access denied: session directory is not allowed by workspace policy', { code: 'EACCES' })
   }
 
-  async function resolveGitCwd(sessionCwd) {
+  async function resolveGitCwd(sessionCwd, worktreeRoot) {
     const policy = getConfig()
-    await authorizeGitCwd(sessionCwd, policy)
+    await authorizeGitCwd(sessionCwd, policy, worktreeRoot)
     const cwdReal = await resolveSessionCwd(sessionCwd)
     // The shared resolver caches realpaths. Authorize the actual execution cwd
     // too, in case a symlink or the workspace settings changed since caching.
-    if (cwdReal !== sessionCwd) await authorizeGitCwd(cwdReal, policy)
+    if (cwdReal !== sessionCwd) await authorizeGitCwd(cwdReal, policy, worktreeRoot)
     return cwdReal
   }
 
@@ -460,7 +473,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
    * or beneath the session's own directory; without it paths outside are
    * reported relative to the session directory (`../x`).
    */
-  async function gitStatus(ws, sessionCwd, { confineToCwd = false } = {}) {
+  async function gitStatus(ws, sessionCwd, { confineToCwd = false, worktreeRoot } = {}) {
     if (!sessionCwd) {
       sendFn(ws, {
         type: 'git_status_result',
@@ -474,7 +487,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     }
 
     try {
-      const cwdReal = await resolveGitCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
 
       // Get current branch
       let branch = null
@@ -665,7 +678,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
    * session's own checkout is on: the rest of the list describes the repository
    * and the other worktrees and sessions that use it.
    */
-  async function gitBranches(ws, sessionCwd, { confineToCwd = false } = {}) {
+  async function gitBranches(ws, sessionCwd, { confineToCwd = false, worktreeRoot } = {}) {
     if (!sessionCwd) {
       sendFn(ws, {
         type: 'git_branches_result',
@@ -677,7 +690,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     }
 
     try {
-      const cwdReal = await resolveGitCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
 
       // Get all branches
       const { stdout } = await execFileAsync(GIT, ['branch', '-a', '--no-color'], {
@@ -729,7 +742,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
   }
 
   /** Stage specified files via git add */
-  async function gitStage(ws, files, sessionCwd, isAuthorized) {
+  async function gitStage(ws, files, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
     if (!sessionCwd) {
       sendFn(ws, { type: 'git_stage_result', error: 'Git staging is not available in this mode' })
       return
@@ -741,7 +754,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     }
 
     try {
-      const cwdReal = await resolveGitCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
       // Validate each file path is within session CWD (prevents path traversal)
       const validatedFiles = []
       for (const file of files) {
@@ -785,7 +798,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
   }
 
   /** Unstage specified files via git reset HEAD */
-  async function gitUnstage(ws, files, sessionCwd, isAuthorized) {
+  async function gitUnstage(ws, files, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
     if (!sessionCwd) {
       sendFn(ws, { type: 'git_unstage_result', error: 'Git unstaging is not available in this mode' })
       return
@@ -797,7 +810,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     }
 
     try {
-      const cwdReal = await resolveGitCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
       // Validate each file path is within session CWD (prevents path traversal)
       const validatedFiles = []
       for (const file of files) {
@@ -841,7 +854,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
   }
 
   /** Create a git commit with the given message */
-  async function gitCommit(ws, message, sessionCwd, isAuthorized) {
+  async function gitCommit(ws, message, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
     if (!sessionCwd) {
       sendFn(ws, { type: 'git_commit_result', hash: null, message: null, error: 'Git commit is not available in this mode' })
       return
@@ -853,7 +866,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     }
 
     try {
-      const cwdReal = await resolveGitCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
       if (!stillAuthorized(isAuthorized)) return
       const { stdout } = await execFileAsync(GIT, ['commit', '-m', message.trim()], {
         cwd: cwdReal,
@@ -893,7 +906,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
    * @param {{ title?: string, body?: string, base?: string, draft?: boolean }} opts
    * @param {string|null} sessionCwd
    */
-  async function gitCreatePR(ws, opts, sessionCwd, isAuthorized) {
+  async function gitCreatePR(ws, opts, sessionCwd, isAuthorized, { worktreeRoot } = {}) {
     const title = typeof opts?.title === 'string' ? opts.title.trim() : ''
     const body = typeof opts?.body === 'string' ? opts.body : ''
     const requestedBase = typeof opts?.base === 'string' ? opts.base.trim() : ''
@@ -909,7 +922,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, c
     }
 
     try {
-      const cwdReal = await resolveGitCwd(sessionCwd)
+      const cwdReal = await resolveGitCwd(sessionCwd, worktreeRoot)
 
       // 1. Current branch (reject detached HEAD / not-a-repo).
       let branch = null
