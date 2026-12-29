@@ -239,6 +239,8 @@ export interface ChatViewProps {
   scrollToBottomSignal?: number
   /** An explicit jump to a pending permission, including one outside the rendered window. */
   revealMessage?: { id: string }
+  /** Entries in authoritative queue order, including daemon wakes. */
+  queuedMessages?: readonly QueuedSessionMessage[]
   /**
    * #5939 (epic #5935 ④): ids of `user_input` messages currently held in the
    * server's outgoing queue (send-while-busy). A row whose id is in this set
@@ -247,7 +249,6 @@ export interface ChatViewProps {
    * interrupt). A `Set` of scalars keeps the per-row prop a stable boolean so
    * the row memo still skips unaffected rows.
    */
-  queuedMessages?: readonly QueuedSessionMessage[]
   queuedIds?: ReadonlySet<string>
   /** #5939: cancel a single queued follow-up by its message id (cancel_queued). */
   onCancelQueued?: (id: string) => void
@@ -747,10 +748,12 @@ function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreamin
     const positions = new Map<string, number>()
     let n = 0
     if (queuedMessages?.length) {
-      queuedMessages.forEach((entry, index) => {
-        if (entry.clientMessageId) positions.set(entry.clientMessageId, index + 1)
-      })
-      return queuedMessages.length > 1 ? positions : null
+      const rendered = new Map(messages.map((m) => [m.id, m]))
+      for (const entry of queuedMessages) {
+        const row = entry.clientMessageId ? rendered.get(entry.clientMessageId) : undefined
+        if (row && !(row.type === 'user_input' && row.notSent !== undefined)) positions.set(row.id, ++n)
+      }
+      return n > 1 ? positions : null
     }
     if (!queuedIds || queuedIds.size < 2) return null
     for (const m of messages) {

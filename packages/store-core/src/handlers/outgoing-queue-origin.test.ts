@@ -46,7 +46,7 @@ describe('daemon departures', () => {
   it('ignores daemon ids in snapshot not-sent and dropped lists', () => {
     const builder = handleOutgoingQueueSnapshot({ queuedClientMessageIds: [], daemonClientMessageIds: ['named'], notSentClientMessageIds: ['srv-stop', 'named'], droppedNotSent: [{ clientMessageId: 'srv-failed', reason: 'start_failed' }, { clientMessageId: 'srv-refused', reason: 'refused' }] }, 's')!
     const messages = ['srv-stop', 'named', 'srv-failed', 'srv-refused'].map((id) => ({ id, type: 'user_input' as const, content: id, timestamp: 1 }))
-    expect(builder.reconcileMessages?.(messages) ?? messages).toEqual(messages)
+    expect(builder.reconcileMessages?.(messages) ?? messages).toEqual(messages.filter((m) => m.id === 'named'))
   })
   it('preserves srv origin with a truncated daemon list and snapshot/live replay dedupes', () => {
     const snapshot = handleOutgoingQueueSnapshot({ queuedClientMessageIds: ['srv-wake'], daemonClientMessageIds: [], queueLength: 1 }, 's')!
@@ -77,5 +77,34 @@ describe('daemon origin fallbacks', () => {
     const builder = handleOutgoingQueueSnapshot({ queuedClientMessageIds: [], daemonClientMessageIds: [], droppedNotSent: [{ clientMessageId: 'named', reason: 'start_failed', origin: 'daemon' }] }, 's')!
     const messages = [{ id: 'named', type: 'user_input' as const, content: 'legacy', timestamp: 1 }]
     expect(builder.reconcileMessages!(messages)).toBe(messages)
+  })
+})
+
+
+describe('live server confirmation order', () => {
+  it('places daemon A before optimistic B even when A arrives after the local send', () => {
+    const pending = [{ clientMessageId: 'b', text: 'B', queuedAt: 1, status: 'pending' as const }]
+    const a = handleMessageQueued({ clientMessageId: 'srv-a', text: 'A', queueLength: 1 }, 's')!.applyTo(pending).queuedMessages
+    expect(a.map((entry) => entry.clientMessageId)).toEqual(['srv-a', 'b'])
+    const b = handleMessageQueued({ clientMessageId: 'b', text: 'B', queueLength: 2 }, 's')!.applyTo(a).queuedMessages
+    expect(b.map((entry) => entry.clientMessageId)).toEqual(['srv-a', 'b'])
+  })
+
+  it('moves a pending confirmation after the confirmed block and before remaining pending sends', () => {
+    const queue = [
+      { clientMessageId: 'b', text: 'B', queuedAt: 1, status: 'pending' as const },
+      { clientMessageId: 'srv-a', text: 'A', queuedAt: 2, status: 'confirmed' as const },
+      { clientMessageId: 'c', text: 'C', queuedAt: 3, status: 'pending' as const },
+    ]
+    const confirmed = handleMessageQueued({ clientMessageId: 'b', text: 'B', queueLength: 2 }, 's')!.applyTo(queue).queuedMessages
+    expect(confirmed.map((entry) => entry.clientMessageId)).toEqual(['srv-a', 'b', 'c'])
+    const front = handleMessageQueued({ clientMessageId: 'b', text: 'B', position: 'front', queueLength: 2 }, 's')!.applyTo(confirmed).queuedMessages
+    expect(front.map((entry) => entry.clientMessageId)).toEqual(['b', 'srv-a', 'c'])
+  })
+
+  it('prefers an explicit server index over confirmation arrival order', () => {
+    const a = handleMessageQueued({ clientMessageId: 'a', text: 'A' }, 's')!.applyTo([]).queuedMessages
+    const b = handleMessageQueued({ clientMessageId: 'b', text: 'B', index: 0 }, 's')!.applyTo(a).queuedMessages
+    expect(b.map((entry) => entry.clientMessageId)).toEqual(['b', 'a'])
   })
 })

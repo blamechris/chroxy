@@ -9,6 +9,7 @@ jest.mock('../../store/connection', () => ({
 }));
 
 import { ChatView } from '../ChatView';
+import { handleMessageQueued, type QueuedSessionMessage } from '@chroxy/store-core';
 import type { ChatMessage } from '../../store/types';
 
 beforeAll(() => {
@@ -21,7 +22,7 @@ afterEach(() => jest.useRealTimers());
 
 const noop = () => {};
 
-function renderFeed(messages: ChatMessage[], restorable: string[]) {
+function renderFeed(messages: ChatMessage[], restorable: string[], queue?: QueuedSessionMessage[]) {
   const ref = React.createRef<FlatList>();
   const onCancelQueued = jest.fn();
   let tree!: renderer.ReactTestRenderer;
@@ -44,8 +45,8 @@ function renderFeed(messages: ChatMessage[], restorable: string[]) {
         onFocusInput={noop}
         onRestoreNotSent={noop}
         restorableNotSentIds={new Set(restorable)}
-        queuedIds={new Set(['srv-wake', 'uin-1'])}
-        queuedMessages={[
+        queuedIds={new Set(queue ? queue.map((entry) => entry.clientMessageId!) : ['srv-wake', 'uin-1'])}
+        queuedMessages={queue ?? [
           { clientMessageId: 'srv-wake', text: 'internal nudge', queuedAt: 2, status: 'confirmed', origin: 'daemon' },
           { clientMessageId: 'uin-1', text: 'mine', queuedAt: 1, status: 'confirmed', origin: 'user' },
         ]}
@@ -86,4 +87,28 @@ it('numbers and renders a mixed queue in authoritative order, including front re
   expect(bubbles().map((bubble) => bubble.props.message.id)).toEqual(['uin-1', 'srv-wake']);
   expect(tree.root.findAllByProps({ testID: 'msg-queued-position-srv-wake' })[0]!.props.children).toEqual(['#', 2]);
   expect(bubbles().map((bubble) => bubble.props.queuePosition)).toEqual([1, 2]);
+});
+
+
+it('numbers only rendered queue rows without a not-sent mark', () => {
+  const queue = ['missing', 'dropped', 'a', 'b'].map((id) => ({ clientMessageId: id, text: id, queuedAt: 1, status: 'confirmed' as const }));
+  const { tree } = renderFeed([
+    { id: 'dropped', type: 'user_input', content: 'not sent', timestamp: 1, notSent: 'daemon_restarted' },
+    { id: 'a', type: 'user_input', content: 'A', timestamp: 2 },
+    { id: 'b', type: 'user_input', content: 'B', timestamp: 3 },
+  ], [], queue);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-a' })[0]!.props.children).toEqual(['#', 1]);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-b' })[0]!.props.children).toEqual(['#', 2]);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-position-dropped' })).toHaveLength(0);
+});
+
+it('numbers daemon A then user B after the live enqueue race', () => {
+  let queue: QueuedSessionMessage[] = [{ clientMessageId: 'b', text: 'B', queuedAt: 1, status: 'pending' }];
+  for (const [clientMessageId, text, queueLength] of [['srv-a', 'A', 1], ['b', 'B', 2]] as const) {
+    queue = handleMessageQueued({ clientMessageId, text, queueLength }, 's')!.applyTo(queue).queuedMessages;
+  }
+  const { tree } = renderFeed([{ id: 'b', type: 'user_input', content: 'B', timestamp: 1 }], [], queue);
+  const bubbles = tree.root.findAllByType(require('../chat/MessageBubble').MessageBubble);
+  expect(bubbles.map((bubble) => bubble.props.message.id)).toEqual(['srv-a', 'b']);
+  expect(bubbles.map((bubble) => bubble.props.queuePosition)).toEqual([1, 2]);
 });

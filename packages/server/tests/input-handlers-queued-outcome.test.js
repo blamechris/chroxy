@@ -104,7 +104,7 @@ describe('queued input final outcome (#10088)', () => {
       session.finishAdmission(rejection)
       const verdicts = sent.filter((m) => m.type === 'message_dequeued' && m.notSentReason)
       assert.deepEqual(verdicts, [{
-        type: 'message_dequeued', sessionId: 's1', clientMessageId: 'b1',
+        type: 'message_dequeued', sessionId: 's1', clientMessageId: 'b1', origin: 'user',
         queueLength: 0, reason: 'cancelled', notSentReason: 'refused',
       }])
       assert.deepEqual(sent.filter((m) => ['message_queued', 'message_dequeued', 'input_ack'].includes(m.type))

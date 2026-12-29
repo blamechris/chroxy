@@ -2394,7 +2394,7 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
     type: 'outgoing_queue_snapshot',
     ...snapshot,
     // One additive set describes daemon ids in every snapshot id list.
-    daemonClientMessageIds: [...new Set([...(snapshot.daemonClientMessageIds || []), ...notSent, ...cancelled, ...dropped])].filter((id) => originOf(id) === 'daemon'),
+    daemonClientMessageIds: [...new Set([...(snapshot.daemonClientMessageIds || []), ...notSent, ...cancelled, ...dropped])].filter((id) => originOf(id) === 'daemon').slice(0, 360),
     ...(notSent.length > 0 ? { notSentClientMessageIds: notSent } : {}),
     ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
     ...(dropped.length > 0 ? { droppedClientMessageIds: dropped } : {}),

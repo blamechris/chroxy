@@ -455,3 +455,19 @@ describe('cancel_queued for an id the daemon does not hold (#9883)', () => {
     assert.equal(snapshotsOf(sent).length, 0)
   })
 })
+
+
+it('caps combined daemon ids after merging durable history with live metadata (#10147)', () => {
+  const session = new FakeSession()
+  const snapshot = session.getOutgoingQueueSnapshot()
+  const ids = Array.from({ length: 360 }, (_, i) => `srv-live-${i}`)
+  session.getOutgoingQueueSnapshot = () => ({ ...snapshot, daemonClientMessageIds: ids })
+  const history = [{ type: 'message', messageType: 'user_input', messageId: 'srv-durable', content: 'wake', notSentReason: 'daemon_restarted' }]
+  const frames = []
+  sendOutgoingQueueSnapshotFor({ sessionManager: managerFor({ s: session }, history), send: (_ws, frame) => frames.push(frame) }, fakeWs(), 's')
+  assert.equal(frames.length, 1)
+  assert.equal(frames[0].daemonClientMessageIds.length, 360)
+  assert.ok(frames[0].daemonClientMessageIds.every((id, index) => id === ids[index]))
+  assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frames[0]).success)
+  assert.deepEqual(frames[0].droppedNotSent, [{ clientMessageId: 'srv-durable', reason: 'daemon_restarted', origin: 'daemon' }])
+})

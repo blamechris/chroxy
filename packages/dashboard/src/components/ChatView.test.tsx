@@ -2267,3 +2267,32 @@ describe('daemon queue rows', () => {
   })
 
 })
+
+
+describe('visible queue numbering (#10147)', () => {
+  it('starts at one after missing and not-sent user rows', () => {
+    render(<ChatView messages={[
+      { id: 'dropped', type: 'user_input', content: 'not sent', timestamp: 1, notSent: 'daemon_restarted' },
+      { id: 'a', type: 'user_input', content: 'A', timestamp: 2 },
+      { id: 'b', type: 'user_input', content: 'B', timestamp: 3 },
+    ]} isStreaming={false} queuedIds={new Set(['missing', 'dropped', 'a', 'b'])} queuedMessages={
+      ['missing', 'dropped', 'a', 'b'].map((id) => ({ clientMessageId: id, text: id, queuedAt: 1, status: 'confirmed' as const }))
+    } />)
+    expect(screen.getByTestId('msg-queued-position-a')).toHaveTextContent('#1')
+    expect(screen.getByTestId('msg-queued-position-b')).toHaveTextContent('#2')
+    expect(screen.queryByTestId('msg-queued-position-dropped')).not.toBeInTheDocument()
+  })
+
+  it('numbers daemon A then user B after the live enqueue race', async () => {
+    const { handleMessageQueued } = await import('@chroxy/store-core')
+    let queue = [{ clientMessageId: 'b', text: 'B', queuedAt: 1, status: 'pending' as const }] as import('@chroxy/store-core').QueuedSessionMessage[]
+    for (const [clientMessageId, text, queueLength] of [['srv-a', 'A', 1], ['b', 'B', 2]] as const) {
+      queue = handleMessageQueued({ clientMessageId, text, queueLength }, 's')!.applyTo(queue).queuedMessages
+    }
+    const { container } = render(<ChatView messages={[{ id: 'b', type: 'user_input', content: 'B', timestamp: 1 }]} isStreaming={false}
+      queuedIds={new Set(['srv-a', 'b'])} queuedMessages={queue} />)
+    expect([...container.querySelectorAll('[data-testid="msg-srv-a"], [data-testid="msg-b"]')].map((node) => node.getAttribute('data-testid'))).toEqual(['msg-srv-a', 'msg-b'])
+    expect(screen.getByTestId('msg-queued-position-srv-a')).toHaveTextContent('#1')
+    expect(screen.getByTestId('msg-queued-position-b')).toHaveTextContent('#2')
+  })
+})

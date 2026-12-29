@@ -42,6 +42,7 @@
  * This function is intentionally pure (no hooks, no refs, no I/O) — React
  * memoisation lives in the calling hook / component.
  */
+import { isServerAssignedMessageId } from './server-assigned-message-id'
 import {
   groupMessages,
   applyStreamingOverlay,
@@ -316,6 +317,7 @@ export function buildChatViewMessages(
   // compact filter is on, also drop tool_use + thinking session-wide (before
   // grouping, so no `tool_group` collapse row forms for a run of hidden tools).
   const chatFilteredMessages = visibleMessages.filter(m => {
+    if (m.type === 'user_input' && isServerAssignedMessageId(m.id)) return false
     // #7326: a turn-outcome marker is the one `system` row that belongs in the
     // chat flow -- "this reply was cut off" means nothing on a separate tab,
     // away from the turn it describes.

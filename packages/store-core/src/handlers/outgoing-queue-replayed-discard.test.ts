@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { handleMessage } from './stream'
-import { handleMessageDequeued, handleOutgoingQueueSnapshot, settleReplayedDiscardNotices, markFollowUpNotSent, lastSentUserInput } from './outgoing-queue'
+import { handleMessageDequeued, handleOutgoingQueueSnapshot, settleReplayedDiscardNotices, markFollowUpNotSent, lastSentUserInput, settleReplayedDiscardNoticesAtReplayEnd } from './outgoing-queue'
+import { reconcileReplayStart, reconcileReplayEnd } from '../replay-reconcile'
 import type { ChatMessage } from '../types'
 
 /**
@@ -273,5 +274,41 @@ describe('lastSentUserInput skips a discarded follow-up (#9795)', () => {
   it('is undefined when every user message was discarded, or there is none', () => {
     expect(lastSentUserInput([u('a', 'interrupted')])).toBeUndefined()
     expect(lastSentUserInput([])).toBeUndefined()
+  })
+})
+
+
+describe('legacy daemon history stays out of the transcript (#10147)', () => {
+  for (const notSentReason of ['daemon_restarted', undefined]) {
+    it(`replay → settlement → snapshot hides srv-existing with reason ${notSentReason}`, () => {
+      let messages: ChatMessage[] = []
+      reconcileReplayStart('legacy-history', false, messages)
+      for (const id of ['srv-existing', 'client-existing']) {
+        const result = handleMessage(marked(id, id, { notSentReason }), 's', true, messages)
+        if (result.shouldDispatch) messages.push(result.chatMessage)
+      }
+      expect(messages.map((m) => m.id)).toEqual(['client-existing'])
+      expect(settleReplayedDiscardNoticesAtReplayEnd('legacy-history', messages)).toBeNull()
+      const end = reconcileReplayEnd('legacy-history', messages)
+      messages = (end.swappedMessages as ChatMessage[] | null) ?? messages
+      messages = settleReplayedDiscardNoticesAtReplayEnd('legacy-history', messages) ?? messages
+      expect(messages.some((m) => m.id === 'srv-existing' || m.discardedFollowUps?.some((d) => d.id === 'srv-existing'))).toBe(false)
+      if (notSentReason) {
+        expect(messages.find((m) => m.id === 'client-existing')?.notSent).toBe(notSentReason)
+        expect(messages.flatMap((m) => m.discardedFollowUps?.map((d) => d.id) ?? [])).toEqual(['client-existing'])
+      }
+      const snapshot = handleOutgoingQueueSnapshot({ queuedClientMessageIds: [], droppedNotSent: [
+        { clientMessageId: 'srv-existing', reason: 'daemon_restarted' },
+        { clientMessageId: 'client-existing', reason: 'daemon_restarted' },
+      ] }, 's')!
+      messages = snapshot.reconcileMessages!(messages)
+      expect(messages.filter((m) => m.type === 'user_input').map((m) => m.id)).toEqual(['client-existing'])
+      expect(messages.filter((m) => m.notSent).map((m) => m.id)).toEqual(['client-existing'])
+      expect(messages.flatMap((m) => m.discardedFollowUps?.map((d) => d.id) ?? [])).toEqual(['client-existing'])
+    })
+  }
+  it('settles a previously held marked daemon bubble without a notice', () => {
+    const held: ChatMessage[] = [{ id: 'srv-existing', type: 'user_input', content: 'wake', timestamp: 1, notSent: 'daemon_restarted' }]
+    expect(settleReplayedDiscardNoticesAtReplayEnd('s', held)).toEqual([])
   })
 })

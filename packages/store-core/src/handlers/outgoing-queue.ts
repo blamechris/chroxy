@@ -450,6 +450,11 @@ export function lastSentUserInput<T extends { type: string; notSent?: string }>(
  * group's last bubble. Returns null when nothing changes.
  */
 export function settleReplayedDiscardNotices(messages: readonly ChatMessage[]): ChatMessage[] | null {
+  // Old history could persist daemon wakes as user messages. Retire those held copies
+  // before grouping notices, including copies loaded before this client updated.
+  const visible = messages.filter((m) => !(m.type === 'user_input' && isServerAssignedMessageId(m.id)))
+  const removedDaemon = visible.length !== messages.length
+  messages = visible
   // #9793: a follow-up the daemon dropped because its turn failed to start gets a notice of
   // its own, kept apart from a Stop's, over the same unmarked-message boundaries.
   type Group = { cause: string; bubbles: ChatMessage[] }
@@ -478,7 +483,7 @@ export function settleReplayedDiscardNotices(messages: readonly ChatMessage[]): 
     }
     group.bubbles.push(m)
   }
-  if (groups.length === 0) return null
+  if (groups.length === 0) return removedDaemon ? visible : null
   const after = new Map<ChatMessage, ChatMessage[]>()
   for (const { cause, bubbles: g } of groups) {
     const items = g.map((m) => ({ id: m.id, preview: previewQueuedText(m.content) }))
@@ -833,10 +838,11 @@ export function removeQueuedMessage(
  * `applyTo` semantics:
  *   - an existing entry with the same `clientMessageId` (the optimistic local
  *     copy) flips to `'confirmed'`, adopting the server's `text` (so a rewrite
- *     or normalization is reflected); position is preserved.
- *   - otherwise the message is APPENDED as `'confirmed'` (a queued send that
+ *     or normalization is reflected); it joins the end of the confirmed block.
+ *   - otherwise the message joins the confirmed block ahead of pending entries (a send that
  *     never had a local optimistic entry — e.g. another of the owner's devices,
- *     or a client that didn't optimistically enqueue).
+ *     or a client that didn't optimistically enqueue). An explicit server index or
+ *     front position takes precedence; duplicate confirmations retain their order.
  *
  * Returns null when the payload is malformed (`text` missing/non-string) — the
  * caller leaves state untouched rather than inserting a blank bubble.
@@ -859,6 +865,14 @@ export function handleMessageQueued(
   // removes the first idless entry; none is lost or duplicated). The cost is display order only:
   // an idless re-queued item still shows at the back, as it did before this change.
   const atFront = msg.position === 'front' && clientMessageId !== undefined
+  const explicitIndex = optionalNumber(msg, 'index') ?? optionalNumber(msg, 'position')
+  const serverIndex = explicitIndex !== undefined && Number.isInteger(explicitIndex) && explicitIndex >= 0 ? explicitIndex : undefined
+  const insertConfirmed = (current: QueuedSessionMessage[], entry: QueuedSessionMessage) => {
+    const confirmed = current.filter((m) => m.status === 'confirmed')
+    const pending = current.filter((m) => m.status !== 'confirmed')
+    confirmed.splice(atFront ? 0 : serverIndex ?? confirmed.length, 0, entry)
+    return [...confirmed, ...pending]
+  }
 
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
@@ -915,13 +929,15 @@ export function handleMessageQueued(
         if (existing) {
           // No-op (referential equality) when already confirmed with identical
           // text — a duplicate message_queued must not churn the array.
-          if (existing.status === 'confirmed' && existing.text === text && (origin === undefined || existing.origin === origin) && !(atFront && idx > 0)) {
+          if (existing.status === 'confirmed' && existing.text === text && (origin === undefined || existing.origin === origin) && !(atFront && idx > 0) && (serverIndex === undefined || serverIndex === idx)) {
             return { queuedMessages: reconcileQueueLength(current, queueLength, atFront ? existing : undefined) }
           }
-          const next = current.slice()
-          next[idx] = { ...existing, text, ...(origin ? { origin } : {}), status: 'confirmed' }
-          if (atFront && idx > 0) next.splice(0, 0, ...next.splice(idx, 1))
-          return { queuedMessages: reconcileQueueLength(next, queueLength, atFront ? next[0] : undefined) }
+          const entry: QueuedSessionMessage = { ...existing, text, ...(origin ? { origin } : {}), status: 'confirmed' }
+          const remaining = current.filter((_, at) => at !== idx)
+          const next = existing.status === 'pending' || atFront || serverIndex !== undefined
+            ? insertConfirmed(remaining, entry)
+            : current.map((m, at) => at === idx ? entry : m)
+          return { queuedMessages: reconcileQueueLength(next, queueLength, atFront ? entry : undefined) }
         }
       }
       const entry: QueuedSessionMessage = {
@@ -932,7 +948,7 @@ export function handleMessageQueued(
         status: 'confirmed',
       }
       return {
-        queuedMessages: reconcileQueueLength(atFront ? [entry, ...current] : [...current, entry], queueLength, atFront ? entry : undefined),
+        queuedMessages: reconcileQueueLength(insertConfirmed(current, entry), queueLength, atFront ? entry : undefined),
       }
     },
   }
@@ -1266,18 +1282,20 @@ export function handleOutgoingQueueSnapshot(
       : {}),
     applyTo: (current) => {
       const gone = departed(current)
-      const needsUpdate = current.some(
-        (m) => hasId(m) && queuedIds.has(m.clientMessageId) && (m.status === 'pending' || (originOf(m.clientMessageId, m.origin) !== undefined && m.origin !== originOf(m.clientMessageId, m.origin))),
-      )
+      const needsUpdate = current.some((m) => {
+        if (!hasId(m) || !queuedIds.has(m.clientMessageId)) return false
+        const origin = originOf(m.clientMessageId, m.origin)
+        return m.status === 'pending' || (origin !== undefined && m.origin !== origin)
+      })
       if (gone.length === 0 && !needsUpdate) return { queuedMessages: current }
       let next = current
       for (const m of gone) next = dequeueFor(m).applyTo(next).queuedMessages
       if (needsUpdate) {
-        next = next.map((m) =>
-          hasId(m) && queuedIds.has(m.clientMessageId)
-            ? { ...m, status: 'confirmed' as const, ...(originOf(m.clientMessageId, m.origin) ? { origin: originOf(m.clientMessageId, m.origin) } : {}) }
-            : m,
-        )
+        next = next.map((m) => {
+          if (!hasId(m) || !queuedIds.has(m.clientMessageId)) return m
+          const origin = originOf(m.clientMessageId, m.origin)
+          return { ...m, status: 'confirmed' as const, ...(origin ? { origin } : {}) }
+        })
       }
       return { queuedMessages: next }
     },

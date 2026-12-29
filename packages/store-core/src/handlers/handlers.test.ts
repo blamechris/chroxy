@@ -7577,7 +7577,7 @@ describe('handleMessage', () => {
     const out2 = handleMessage(
       {
         messageType: 'user_input',
-        messageId: 'srv-input-1',
+        messageId: 'client-input-1',
         content: 'hi',
         timestamp: 2,
       },
@@ -7586,7 +7586,7 @@ describe('handleMessage', () => {
       [],
     )
     if (!out2.shouldDispatch) throw new Error('expected dispatch')
-    expect(out2.chatMessage.id).toBe('srv-input-1')
+    expect(out2.chatMessage.id).toBe('client-input-1')
 
     const out3 = handleMessage(
       {

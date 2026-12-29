@@ -83,6 +83,8 @@ export interface ChatViewProps {
   isSelectingRef: React.MutableRefObject<boolean>;
   onToggleSelection: (id: string) => void;
   streamingMessageId: string | null;
+  /** Entries in authoritative queue order, including daemon wakes. */
+  queuedMessages?: readonly QueuedSessionMessage[];
   /**
    * #5938 — clientMessageIds of the active session's user bubbles that are
    * currently queued (sent mid-turn, awaiting flush). A matching `user_input`
@@ -90,7 +92,6 @@ export interface ChatViewProps {
    * SessionScreen from the store's `queuedMessages` so it survives the
    * session-switch re-render without leaking across sessions.
    */
-  queuedMessages?: readonly QueuedSessionMessage[];
   queuedIds?: Set<string>;
   /** #5938 — cancel a still-queued follow-up by its clientMessageId. */
   onCancelQueued?: (id: string) => void;
@@ -496,11 +497,14 @@ function ChatViewForSession({
 
   const queuePositions = useMemo(() => {
     const positions = new Map<string, number>();
-    if (queuedMessages && queuedMessages.length > 1) queuedMessages.forEach((entry, index) => {
-      if (entry.clientMessageId) positions.set(entry.clientMessageId, index + 1);
-    });
-    return positions;
-  }, [queuedMessages]);
+    const rendered = new Map(displayGroups.flatMap((group) => group.type === 'single' ? [[group.message.id, group.message] as const] : []));
+    let n = 0;
+    for (const entry of queuedMessages ?? []) {
+      const row = entry.clientMessageId ? rendered.get(entry.clientMessageId) : undefined;
+      if (row && !(row.type === 'user_input' && row.notSent !== undefined)) positions.set(row.id, ++n);
+    }
+    return n > 1 ? positions : new Map<string, number>();
+  }, [queuedMessages, displayGroups]);
 
   // #5517: map every message id (and each id inside an activity group) to its
   // FlatList row index so search-match scroll can target a row by index. Kept
