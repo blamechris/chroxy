@@ -961,10 +961,10 @@ export class WsServer {
       })
     }
     const broadcastFn = (msg, filter) => self._broadcast(msg, filter)
-    // Pass explicit workspace root so file ops resolve paths against the
-    // session manager's default cwd instead of falling back to homedir.
-    const workspaceRoot = sessionManager?.defaultCwd || process.cwd()
-    this._fileOps = createFileOps(sendFn, workspaceRoot)
+    // Allow vetted session directories while preserving Git access for sessions
+    // that inherit the default cwd, even when creation policy excludes it.
+    const defaultRoot = sessionManager?.defaultCwd || process.cwd()
+    this._fileOps = createFileOps(sendFn, { getConfig: () => self.config, defaultRoot })
     this._permissions = createPermissionHandler({
       sendFn,
       broadcastFn,
