@@ -495,6 +495,121 @@ describe('#6865 SchedulerEngine', () => {
       const after = store.get(task.id)
       assert.equal(after.lastRun.status, 'skipped')
       assert.equal(after.nextRun, null, 'the skip retires the one-time task rather than re-skipping forever')
+      assert.equal(skips[0].cause, undefined, 'no seed hold: no cause (#10128)')
+      assert.doesNotMatch(after.lastRun.error, /continuation_seed_pending/)
+    })
+
+    describe('seed-pending hold cause (#10128)', () => {
+      const seedHeld = () => mockRunner(() => ({ status: 'skipped', busy: true, reason: 'continuation_seed_pending', error: 'seed claim open' }))
+
+      it('names the held seed claim when a held one-shot is retired by the overdue grace', async () => {
+        const task = addTask({ prompt: 'held', cadence: { kind: 'once', at: 2000 } })
+        const runTask = seedHeld()
+        const engine = newEngine({ runTask: runTask.fn, overdueGraceMs: 60 * MINUTE, busyRetryMs: 1000 })
+        const skips = []
+        engine.on('run-skip', (e) => skips.push(e))
+        engine.start()
+        clock = 2000
+        await timers.tick()
+        clock = 2000 + 2000
+        await timers.tick()
+        assert.equal(runTask.calls.length, 2, 'held and retried')
+        assert.equal(store.get(task.id).lastRun, null, 'a hold records nothing')
+
+        clock = 2000 + 61 * MINUTE
+        await timers.tick()
+        const after = store.get(task.id)
+        assert.equal(after.lastRun.status, 'skipped')
+        assert.equal(after.nextRun, null)
+        assert.match(after.lastRun.error, /overdue by/)
+        assert.match(after.lastRun.error, /held 2x by a pending continuation seed claim \(continuation_seed_pending\)/)
+        assert.equal(skips[0].cause, 'continuation_seed_pending')
+      })
+
+      it('clears the tracked cause when the task later runs, so it cannot leak into a later skip', async () => {
+        const task = addTask({ prompt: 'held then runs', cadence: { kind: 'once', at: 2000 } })
+        let n = 0
+        const runTask = mockRunner(() => (++n === 1
+          ? { status: 'skipped', busy: true, reason: 'continuation_seed_pending', error: 'seed claim open' }
+          : { status: 'success' }))
+        const engine = newEngine({ runTask: runTask.fn, overdueGraceMs: 60 * MINUTE, busyRetryMs: 1000 })
+        engine.start()
+        clock = 2000
+        await timers.tick()
+        assert.equal(engine._seedPendingHolds.get(task.id)?.n, 1)
+        clock = 4000
+        await timers.tick()
+        assert.equal(store.get(task.id).lastRun.status, 'success')
+        assert.equal(engine._seedPendingHolds.has(task.id), false)
+      })
+
+      it('clears the tracked cause when the next attempt is refused, so a later skip does not claim it', async () => {
+        const task = addTask({ prompt: 'held then refused', cadence: { kind: 'once', at: 2000 } })
+        const runTask = seedHeld()
+        const engine = newEngine({ runTask: runTask.fn, overdueGraceMs: 60 * MINUTE, busyRetryMs: 1000 })
+        engine.start()
+        clock = 2000
+        await timers.tick()
+        assert.equal(engine._seedPendingHolds.has(task.id), true)
+        engine._recordRefusal(store.get(task.id), clock, 'refused')
+        assert.equal(engine._seedPendingHolds.has(task.id), false)
+      })
+
+      it('clears the tracked cause on quarantine', async () => {
+        const task = addTask({ prompt: 'held then quarantined', cadence: { kind: 'once', at: 2000 } })
+        const engine = newEngine({ runTask: seedHeld().fn, overdueGraceMs: 60 * MINUTE, busyRetryMs: 1000 })
+        engine.start()
+        clock = 2000
+        await timers.tick()
+        engine._quarantine(store.get(task.id), clock, 'x')
+        assert.equal(engine._seedPendingHolds.has(task.id), false)
+      })
+
+      it('discards the count when the task is rescheduled before it retires', async () => {
+        const task = addTask({ prompt: 'held then edited', cadence: { kind: 'once', at: 2000 } })
+        const engine = newEngine({ runTask: seedHeld().fn, overdueGraceMs: 60 * MINUTE, busyRetryMs: 1000 })
+        engine.start()
+        clock = 2000
+        await timers.tick()
+        assert.equal(engine._seedPendingHolds.get(task.id).n, 1)
+        store.update(task.id, { cadence: { kind: 'once', at: 3000 } })
+        clock = 3000 + 61 * MINUTE
+        await timers.tick()
+        const after = store.get(task.id)
+        assert.match(after.lastRun.error, /overdue by/)
+        assert.doesNotMatch(after.lastRun.error, /continuation_seed_pending/)
+      })
+
+      it('resets the count on a non-seed busy hold, so the message names only an unbroken seed-hold run', async () => {
+        const task = addTask({ prompt: 'seed then busy', cadence: { kind: 'once', at: 2000 } })
+        let n = 0
+        const runTask = mockRunner(() => (++n === 2
+          ? { status: 'skipped', busy: true, error: 'session busy' }
+          : { status: 'skipped', busy: true, reason: 'continuation_seed_pending', error: 'seed claim open' }))
+        const engine = newEngine({ runTask: runTask.fn, overdueGraceMs: 60 * MINUTE, busyRetryMs: 1000 })
+        engine.start()
+        clock = 2000
+        await timers.tick()
+        clock = 4000
+        await timers.tick()
+        assert.equal(engine._seedPendingHolds.has(task.id), false)
+        clock = 6000
+        await timers.tick()
+        assert.equal(engine._seedPendingHolds.get(task.id).n, 1, 'a fresh run starts at 1')
+      })
+
+      it('drops the tracked cause when the task is removed', async () => {
+        const task = addTask({ prompt: 'held then removed', cadence: { kind: 'once', at: 2000 } })
+        const runTask = seedHeld()
+        const engine = newEngine({ runTask: runTask.fn, overdueGraceMs: 60 * MINUTE, busyRetryMs: 1000 })
+        engine.start()
+        clock = 2000
+        await timers.tick()
+        assert.equal(engine._seedPendingHolds.has(task.id), true)
+        store.remove(task.id)
+        engine._releaseSessions()
+        assert.equal(engine._seedPendingHolds.has(task.id), false)
+      })
     })
   })
 

@@ -124,6 +124,8 @@ const log = createLogger('scheduler')
 // a task that has silently not run for 3 cadences. It counts SLOTS, not elapsed time: a
 // task on a long cadence is declared stuck only after 3 of its own slots (accepted).
 export const BUSY_SKIP_LIMIT = 3
+/** TurnDriver refusal reason for an open continuation-seed claim (#10119, #10128). */
+const SEED_PENDING_REASON = 'continuation_seed_pending'
 // A one-shot task skipped for a busy session is NOT retired; it is retried after this.
 const DEFAULT_BUSY_RETRY_MS = 60_000
 
@@ -352,7 +354,8 @@ export function resolveScheduledPermissionMode(requested) {
  * one on top of these events):
  *   - 'run-start' { taskId, at, sessionId? }
  *   - 'run-end'   { taskId, at, status, sessionId?, error? }
- *   - 'run-skip'  { taskId, at, reason }
+ *   - 'run-skip'  { taskId, at, reason, cause? } (cause: 'continuation_seed_pending' when a
+ *     one-shot retired by the overdue grace had been held by a pending seed claim, #10128)
  *   - 'task-quarantined' { taskId, at, reason }
  *
  * A REFUSED task (unsupported provider / disallowed cwd) emits `run-end` with
@@ -430,6 +433,15 @@ export class SchedulerEngine extends EventEmitter {
     this._busySkips = new Map()
     /** @type {Map<string,number>} taskId -> epoch ms before which a busy-skipped one-shot is not retried. */
     this._retryAt = new Map()
+    /**
+     * @type {Map<string,{n:number,sig:string}>} taskId -> consecutive seed-pending holds of
+     * a one-shot (#10128) and the schedule signature they were counted against (an edited
+     * or rescheduled task no longer matches, so its count is discarded). Cleared when any
+     * outcome is recorded, on a non-seed busy hold, removal and destroy. In memory only: it
+     * is diagnostic context for the overdue retirement, which persists the cause in the
+     * run's `error` text.
+     */
+    this._seedPendingHolds = new Map()
 
     this._timer = null
     this._started = false
@@ -539,6 +551,7 @@ export class SchedulerEngine extends EventEmitter {
     this._ownedRuns.clear()
     this._sessionByTask.clear()
     this._quarantined.clear()
+    this._seedPendingHolds.clear()
     this.removeAllListeners()
   }
 
@@ -618,7 +631,7 @@ export class SchedulerEngine extends EventEmitter {
       this._taskNames.delete(taskId)
       this._destroyTaskSession(taskId, sessionId, taskName)
     }
-    for (const map of [this._busySkips, this._retryAt]) {
+    for (const map of [this._busySkips, this._retryAt, this._seedPendingHolds]) {
       for (const id of [...map.keys()]) if (!this._store.get(id)) map.delete(id)
     }
   }
@@ -747,7 +760,15 @@ export class SchedulerEngine extends EventEmitter {
         if (this._isTooOverdue(task, now)) {
           // Persist a `skipped` result so the schedule ADVANCES (and a one-time
           // task retires) instead of re-evaluating as overdue forever.
-          this._recordSkip(task, now, `overdue by ${now - task.nextRun}ms (grace ${this._overdueGraceMs}ms)`, { persist: true })
+          // #10128: if the task was held by a pending seed claim, say so — otherwise the
+          // retirement looks like a plain missed slot.
+          const held = this._seedPendingHolds.get(task.id)
+          const holds = held && held.sig === this._scheduleSig(task) ? held.n : 0
+          this._seedPendingHolds.delete(task.id)
+          const overdue = `overdue by ${now - task.nextRun}ms (grace ${this._overdueGraceMs}ms)`
+          this._recordSkip(task, now,
+            holds ? `${overdue}; held ${holds}x by a pending continuation seed claim (${SEED_PENDING_REASON}) and never ran` : overdue,
+            { persist: true, ...(holds ? { cause: SEED_PENDING_REASON } : {}) })
           continue
         }
         if (this._running.size >= this._maxConcurrentRuns) {
@@ -788,11 +809,16 @@ export class SchedulerEngine extends EventEmitter {
     return now - task.nextRun > this._overdueGraceMs
   }
 
+  /** @private — identity of a task's schedule; changes when it is edited or rescheduled. */
+  _scheduleSig(task) {
+    return `${JSON.stringify(task.cadence)}|${task.nextRun}`
+  }
+
   /** @private — record a non-run (shed / too-overdue). */
-  _recordSkip(task, at, reason, { persist = false } = {}) {
+  _recordSkip(task, at, reason, { persist = false, cause } = {}) {
     this._log.warn(`Scheduled task ${task.id} not fired: ${reason}`)
     if (persist) this._recordRun(task, { at, status: 'skipped', error: reason })
-    this.emit('run-skip', { taskId: task.id, at, reason })
+    this.emit('run-skip', { taskId: task.id, at, reason, ...(cause ? { cause } : {}) })
   }
 
   /**
@@ -838,6 +864,13 @@ export class SchedulerEngine extends EventEmitter {
     // recording the skip would retire it. Leave it unrecorded (still due) and retry
     // after a delay so it cannot spin; the overdue grace bounds how long it keeps trying.
     if (outcome?.busy === true && status === 'skipped' && task.cadence?.kind === 'once') {
+      if (outcome.reason === SEED_PENDING_REASON) {
+        const sig = this._scheduleSig(task)
+        const prev = this._seedPendingHolds.get(task.id)
+        this._seedPendingHolds.set(task.id, { n: (prev && prev.sig === sig ? prev.n : 0) + 1, sig })
+      } else {
+        this._seedPendingHolds.delete(task.id) // a different busy cause breaks the seed-hold run
+      }
       const delay = outcome.retryNow === true ? 0 : this._busyRetryMs
       this._retryAt.set(task.id, this._now() + delay)
       this._log.warn(`Scheduled one-shot task ${task.id} not run: ${outcome.error} — retrying in ${delay}ms`)
@@ -853,6 +886,7 @@ export class SchedulerEngine extends EventEmitter {
     }
     this._recordRun(task, result)
     this._retryAt.delete(task.id) // an outcome is recorded: any busy-retry hold is over
+    this._seedPendingHolds.delete(task.id)
     this.emit('run-end', { taskId: task.id, ...result })
     if (result.status === 'success') {
       this._log.info(`Scheduled task ${task.id} completed`)
@@ -946,6 +980,7 @@ export class SchedulerEngine extends EventEmitter {
    * one to its next slot with no backfill of missed slots.
    */
   _recordRun(task, result) {
+    this._seedPendingHolds.delete(task.id) // any recorded outcome ends a seed-hold run (#10128)
     try {
       this._store.update(task.id, { lastRun: result })
     } catch (err) {
@@ -973,6 +1008,7 @@ export class SchedulerEngine extends EventEmitter {
   _quarantine(task, at, reason) {
     const firstTime = !this._quarantined.has(task.id)
     this._quarantined.add(task.id)
+    this._seedPendingHolds.delete(task.id)
     this._log.error(`Scheduled task ${task.id} QUARANTINED until daemon restart — it will not fire again: ${reason}`)
     try {
       this._store.update(task.id, {
@@ -1100,8 +1136,8 @@ export class SchedulerEngine extends EventEmitter {
       // a recurring task records `skipped`. The other seed refusals
       // (`continuation_seed_unpersisted`, `continuation_seed_unavailable`) are real faults
       // and stay a visible `error`.
-      if (err instanceof TurnError && err.code === 'SEND_FAILED' && err.reason === 'continuation_seed_pending') {
-        return { status: 'skipped', busy: true, sessionId, error: err.message }
+      if (err instanceof TurnError && err.code === 'SEND_FAILED' && err.reason === SEED_PENDING_REASON) {
+        return { status: 'skipped', busy: true, reason: SEED_PENDING_REASON, sessionId, error: err.message }
       }
       if (err instanceof TurnError && err.code === 'TURN_TIMEOUT') {
         return { status: 'timeout', sessionId, error: `run exceeded ${ctx.runTimeoutMs}ms` }
