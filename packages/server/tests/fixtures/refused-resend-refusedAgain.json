@@ -1,0 +1,85 @@
+{
+  "history": [
+    {
+      "type": "message",
+      "messageType": "user_input",
+      "content": "first",
+      "timestamp": 1000,
+      "messageId": "a1",
+      "sessionId": "s1",
+      "historySeq": 1
+    },
+    {
+      "type": "message",
+      "messageType": "user_input",
+      "content": "second",
+      "timestamp": 1000,
+      "messageId": "bad",
+      "notSentReason": "refused",
+      "sessionId": "s1",
+      "historySeq": 2
+    },
+    {
+      "type": "message",
+      "messageType": "user_input",
+      "content": "second",
+      "timestamp": 1000,
+      "messageId": "bad",
+      "notSentReason": "refused",
+      "sessionId": "s1",
+      "historySeq": 3
+    }
+  ],
+  "acknowledgements": [
+    {
+      "type": "input_ack",
+      "sessionId": "s1",
+      "clientMessageId": "bad",
+      "status": "queued",
+      "delivery": "queued",
+      "retrySafe": false,
+      "acceptedAt": 1000,
+      "retentionExpiresAt": 601000,
+      "dedupScope": "process"
+    },
+    {
+      "type": "input_ack",
+      "sessionId": "s1",
+      "clientMessageId": "bad",
+      "status": "rejected",
+      "delivery": "not_dispatched",
+      "retrySafe": true,
+      "acceptedAt": 1000,
+      "retentionExpiresAt": 601000,
+      "dedupScope": "process",
+      "afterQueued": true,
+      "reason": "not_admitted",
+      "message": "The input was no longer admitted after preparation; it was not dispatched."
+    },
+    {
+      "type": "input_ack",
+      "sessionId": "s1",
+      "clientMessageId": "bad",
+      "status": "queued",
+      "delivery": "queued",
+      "retrySafe": false,
+      "acceptedAt": 1000,
+      "retentionExpiresAt": 601000,
+      "dedupScope": "process"
+    },
+    {
+      "type": "input_ack",
+      "sessionId": "s1",
+      "clientMessageId": "bad",
+      "status": "rejected",
+      "delivery": "not_dispatched",
+      "retrySafe": true,
+      "acceptedAt": 1000,
+      "retentionExpiresAt": 601000,
+      "dedupScope": "process",
+      "afterQueued": true,
+      "reason": "not_admitted",
+      "message": "The input was no longer admitted after preparation; it was not dispatched."
+    }
+  ]
+}

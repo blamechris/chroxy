@@ -7,12 +7,13 @@
  */
 import { describe, it, mock, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { handleSessionMessage } from '../src/ws-message-handlers.js'
 import { SessionManager } from '../src/session-manager.js'
 import { BaseSession, NOT_ADMITTED_ADMISSION, reportInputAdmission } from '../src/base-session.js'
+import { sendHistoryEntry } from '../src/ws-history.js'
 import { nsCtx } from './test-helpers.js'
 
 const tmp = mkdtempSync(join(tmpdir(), 'input-queued-int-'))
@@ -84,17 +85,21 @@ describe('a queued send turned away at flush, through a real BaseSession (#10095
     })
     client = { id: 'c1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1', 'queued_outcome_v1']) }
   })
-  afterEach(() => { mgr.destroyAll() })
+  afterEach(async () => {
+    await mgr._persistence.whenIdle()
+    mgr.destroyAll()
+    await mgr._persistence.whenIdle()
+  })
 
   const send = (data, clientMessageId) => handleSessionMessage({}, client, { type: 'input', data, clientMessageId }, ctx)
   const acks = (id) => sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === id)
   const entry = (id) => mgr._history.getHistory('s1').find((e) => e.messageType === 'user_input' && e.messageId === id)
 
-  async function queueThenRefuse() {
+  async function queueThenRefuse(id = 'b1') {
     await send('first', 'a1') // runs: the session is now busy
-    await send('second', 'b1') // queued behind it
+    await send('second', id) // queued behind it
     assert.equal(session._outgoingQueue.length, 1)
-    assert.deepEqual(acks('b1').map((a) => a.status), ['queued'])
+    assert.deepEqual(acks(id).map((a) => a.status), ['queued'])
     session.refuseAfterPreparation = true
     session.endTurn() // dequeueNextOutgoing -> sendMessage -> NOT_ADMITTED
     await nextTick()
@@ -126,4 +131,43 @@ describe('a queued send turned away at flush, through a real BaseSession (#10095
     await send('second', 'b1')
     assert.notEqual(acks('b1').at(-1).status, 'duplicate')
   })
+
+  // Captured by input-handlers + ws-history, consumed by both clients' real handlers.
+  // UPDATE_REFUSED_RESEND_HISTORY=1 regenerates the fixtures with this sandboxed test.
+  for (const outcome of ['accepted', 'refusedAgain']) {
+    it(`captures real replay history for a refused id resent as ${outcome}`, async () => {
+      const clock = mock.method(Date, 'now', () => 1000)
+      try {
+        await queueThenRefuse('bad')
+        if (outcome === 'accepted') {
+          session.refuseAfterPreparation = false
+          await send('second', 'bad')
+        } else {
+          session._isBusy = true
+          await send('second', 'bad')
+          session.endTurn()
+          await nextTick()
+        }
+        const history = []
+        for (const row of mgr._history.getHistory('s1')) {
+          sendHistoryEntry((ws, frame) => history.push(frame), {}, 's1', row, client)
+        }
+        const bad = history.filter((row) => row.messageId === 'bad')
+        assert.equal(bad.length, 2, 'both attempts stay in daemon history')
+        assert.deepEqual(bad.map((row) => row.notSentReason), ['refused', outcome === 'accepted' ? undefined : 'refused'])
+        assert.ok(bad[1].historySeq > bad[0].historySeq)
+        const acknowledgements = acks('bad')
+        assert.equal(acknowledgements[1].retrySafe, true)
+        assert.equal(acknowledgements[1].afterQueued, true)
+        assert.equal(acknowledgements.at(-1).status, outcome === 'accepted' ? 'accepted' : 'rejected')
+        assert.equal(acknowledgements.at(-1).delivery, outcome === 'accepted' ? 'dispatch_started' : 'not_dispatched')
+        const captured = JSON.parse(JSON.stringify({ history, acknowledgements }))
+        const fixturePath = new URL(`./fixtures/refused-resend-${outcome}.json`, import.meta.url)
+        if (process.env.UPDATE_REFUSED_RESEND_HISTORY === '1') writeFileSync(fixturePath, JSON.stringify(captured, null, 2) + '\n')
+        assert.deepEqual(captured, JSON.parse(readFileSync(fixturePath, 'utf8')))
+      } finally {
+        clock.mock.restore()
+      }
+    })
+  }
 })

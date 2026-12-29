@@ -1,3 +1,5 @@
+import resendAccepted from '../../../server/tests/fixtures/refused-resend-accepted.json'
+import resendRefused from '../../../server/tests/fixtures/refused-resend-refusedAgain.json'
 /**
  * #9972 -- a message the daemon refused (input_ack rejected / not_dispatched, not retry-safe) reads
  * "Not sent" (#9844). A reconnect's history replay, or a full rebuild of the transcript, must not
@@ -6,7 +8,7 @@
  */
 import { describe, it, expect, afterEach } from 'vitest'
 import { useConnectionStore, createEmptySessionState } from './connection'
-import { handleMessage } from './message-handler'
+import { handleMessage, beginTranscriptFetch, resetTranscriptFetchTracking } from './message-handler'
 import type { SessionState } from './types'
 import { canRestoreNotSent } from '@chroxy/store-core'
 
@@ -315,4 +317,79 @@ describe('positive acknowledgement supersedes a client refusal (#10004)', () => 
       expect(rows('bad')[0]!.notSent).toBe(notSentReason);
     },
   );
+});
+
+
+describe('real daemon history: newest attempt for an id wins (#10004)', () => {
+  it.each([true, false])('accepted resend stays unmarked with its retained refusal (fullHistory=%s)', (fullHistory) => {
+    seed();
+    for (const frame of resendAccepted.acknowledgements) send(frame);
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+    replay(resendAccepted.history, fullHistory);
+    expect(rows('bad')).toHaveLength(1);
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+  });
+
+  it.each([true, false])('daemon history alone clears an older local refusal (fullHistory=%s)', (fullHistory) => {
+    seed();
+    // The original rejection is the last client evidence; the accepted resend's ack was lost.
+    for (const frame of resendAccepted.acknowledgements.slice(0, -1)) send(frame);
+    expect(rows('bad')[0]!.notSent).toBe('refused');
+    replay(resendAccepted.history, fullHistory);
+    expect(rows('bad')).toHaveLength(1);
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+    replay(resendAccepted.history, fullHistory);
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+  });
+
+  it.each([true, false])('daemon history alone admits the resend without any client ack (fullHistory=%s)', (fullHistory) => {
+    seed();
+    replay(resendAccepted.history, fullHistory);
+    expect(rows('bad')).toHaveLength(1);
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+  });
+
+  it.each([true, false])('a resend refused again stays refused (fullHistory=%s)', (fullHistory) => {
+    seed();
+    for (const frame of resendRefused.acknowledgements) send(frame);
+    replay(resendRefused.history, fullHistory);
+    expect(rows('bad')).toHaveLength(1);
+    expect(rows('bad')[0]!.notSent).toBe('refused');
+  });
+});
+
+
+it.each([
+  [resendAccepted, undefined], [resendRefused, 'refused'],
+])('the transcript viewer applies newest-row state (%s)', (fixture, expected) => {
+  const id = 'conv-resend';
+  beginTranscriptFetch(id);
+  useConnectionStore.setState({ transcriptViewer: { conversationId: id, status: 'loading', messages: [], error: null } } as never);
+  send({ type: 'history_replay_start', sessionId: id });
+  for (const frame of fixture.history) send({ ...frame, sessionId: id });
+  send({ type: 'history_replay_end', sessionId: id });
+  const messages = useConnectionStore.getState().transcriptViewer.messages.filter((m) => m.id === 'bad');
+  expect(messages).toHaveLength(1);
+  expect(messages[0]!.notSent).toBe(expected);
+  resetTranscriptFetchTracking();
+});
+
+
+it('the flat dashboard replay fallback applies newest-row state', () => {
+  useConnectionStore.setState({ sessionStates: {}, activeSessionId: SID, messages: [] } as never);
+  replay(resendAccepted.history, false);
+  const messages = useConnectionStore.getState().messages.filter((m) => m.id === 'bad');
+  expect(messages).toHaveLength(1);
+  expect(messages[0]!.notSent).toBeUndefined();
+});
+
+
+it.each([true, false])('a new live refusal after a completed resend replay wins over that old history (fullHistory=%s)', (fullHistory) => {
+  seed();
+  for (const frame of resendAccepted.acknowledgements) send(frame);
+  replay(resendAccepted.history, fullHistory);
+  refuse('bad', { afterQueued: true, retrySafe: true });
+  expect(rows('bad')[0]!.notSent).toBe('refused');
+  replay(resendAccepted.history, fullHistory);
+  expect(rows('bad')[0]!.notSent).toBe('refused');
 });

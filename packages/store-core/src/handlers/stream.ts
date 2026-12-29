@@ -393,18 +393,51 @@ export function handleMessage(
     && stableMessageId !== undefined && stableMessageId.length > 0
     ? msg.notSentReason
     : undefined
-  if (notSent !== undefined) {
+  let userInputReplay: ChatMessage['userInputReplay']
+  if (receivingHistoryReplay && msgType === 'user_input' && stableMessageId) {
     const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
+    const seq = typeof msg.historySeq === 'number' ? msg.historySeq : undefined
+    const prior = held?.userInputReplay
+    // The newest history row for an id wins, including an unmarked admitted resend.
+    // Overlapping replay windows may deliver an older row after the newest one.
+    if (seq !== undefined && prior?.seq !== undefined && seq < prior.seq) {
+      // The latest unmarked row may have arrived first. Seeing an older attempt
+      // still proves it was a resend, without letting the older row set the reason.
+      if (held && prior.notSent === undefined && !prior.supersedesRefusal && prior.refusedAfterSeq === undefined) {
+        return { shouldDispatch: false, reconcile: { target: held, patch: {
+          notSent: undefined,
+          ...(held.notSentUnattributed === true ? { notSentUnattributed: false } : {}),
+          userInputReplay: { ...prior, supersedesRefusal: true },
+        } } }
+      }
+      return empty
+    }
+    const newerAttempt = prior !== undefined
+      && (seq === undefined || prior.seq === undefined || seq > prior.seq)
+    const refusedAfterSeq = prior?.refusedAfterSeq
+    const newerClientRefusal = refusedAfterSeq !== undefined && seq !== undefined && seq <= refusedAfterSeq
+    userInputReplay = {
+      ...(newerClientRefusal ? { refusedAfterSeq } : {}),
+      ...(seq !== undefined ? { seq } : {}),
+      ...(notSent !== undefined ? { notSent } : {}),
+      supersedesRefusal: notSent === undefined && !newerClientRefusal && (newerAttempt || prior?.supersedesRefusal === true),
+    }
     if (held) {
-      // #10004: explicit daemon history wins over a local refusal or a snapshot's
-      // provisional reason, including on a delta replay that keeps the held row. An unmarked
-      // history row alone cannot clear a client refusal: a newer positive input_ack can.
-      if (held.notSent === notSent && held.notSentUnattributed !== true) return empty
+      // A single unmarked queued row is not proof of dispatch. Settlement restores
+      // client refusal evidence unless a distinct newer history row superseded it.
+      const reason = notSent ?? (userInputReplay.supersedesRefusal ? undefined : held.notSent)
+      const clearUnattributed = held.notSentUnattributed === true
+        && (notSent !== undefined || userInputReplay.supersedesRefusal)
+      if (held.notSent === reason && !clearUnattributed
+        && prior?.seq === seq && prior?.notSent === userInputReplay.notSent
+        && prior?.refusedAfterSeq === userInputReplay.refusedAfterSeq
+        && prior?.supersedesRefusal === userInputReplay.supersedesRefusal) return empty
       return {
         shouldDispatch: false,
         reconcile: {
           target: held,
-          patch: { notSent, ...(held.notSentUnattributed === true ? { notSentUnattributed: false } : {}) },
+          patch: { notSent: reason, userInputReplay,
+            ...(clearUnattributed ? { notSentUnattributed: false } : {}) },
         },
       }
     }
@@ -446,6 +479,7 @@ export function handleMessage(
   const chatMessage: ChatMessage = {
     id: resolvedMessageId,
     ...(notSent !== undefined ? { notSent } : {}),
+    ...(userInputReplay ? { userInputReplay } : {}),
     type: msgType as ChatMessage['type'],
     content: isReplayedThinking
       ? msg.content.slice(0, MAX_THINKING_CONTENT_LEN)

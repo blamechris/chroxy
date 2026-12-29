@@ -371,7 +371,14 @@ export function markFollowUpNotSent(
   if (id === undefined) return messages
   const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id)
   if (at === -1 || messages[at]!.notSent !== undefined) return messages
-  return messages.map((m, i) => (i === at ? { ...m, notSent: reason } : m))
+  return messages.map((m, i) => (i === at ? {
+    ...m, notSent: reason,
+    // New live refusal evidence belongs after the last replayed attempt.
+    ...(m.userInputReplay ? { userInputReplay: {
+      ...m.userInputReplay, supersedesRefusal: false,
+      ...(m.userInputReplay.seq !== undefined ? { refusedAfterSeq: m.userInputReplay.seq } : {}),
+    } } : {}),
+  } : m))
 }
 
 /**
@@ -388,22 +395,38 @@ export function restoreRefusedNotSent(
   deliveries: InputDeliveryMap | undefined,
 ): ChatMessage[] {
   const refused = new Set<string>()
+  const refusedAfterSeq = new Map<string, number>()
   for (const m of previous) {
+    if (m.type === 'user_input' && m.userInputReplay?.refusedAfterSeq !== undefined) {
+      refusedAfterSeq.set(m.id, m.userInputReplay.refusedAfterSeq)
+    }
     if (m.type === 'user_input' && m.notSent === NOT_SENT_REFUSED
       && !isPositiveInputAcknowledgement(deliveries?.[m.id])) refused.add(m.id)
   }
   for (const [id, record] of Object.entries(deliveries ?? {})) if (isRefusedNotSent(record)) refused.add(id)
-  if (refused.size === 0) return messages
   let changed = false
   const marked = messages.map((m) => {
-    if (m.type !== 'user_input' || !refused.has(m.id)) return m
-    // Explicit daemon state wins. Otherwise retain the client's refusal: input-handlers.js
-    // records queued input before it can be refused on dequeue, so history presence alone
-    // does not prove dispatch. A newer positive acknowledgement overrides the old client
-    // refusal; without one, an existing persisted refusal supplies the same evidence.
-    if (m.notSent !== undefined) return m
+    if (m.type !== 'user_input') return m
+    // The newest client delivery record supersedes an obsolete refused mark, including
+    // one replay reapplied. Other explicit daemon reasons keep their own authority.
+    if (m.notSent === NOT_SENT_REFUSED && isPositiveInputAcknowledgement(deliveries?.[m.id])) {
+      changed = true
+      const { notSent: _refused, ...rest } = m
+      return rest
+    }
+    // The newest history row for an id wins too: two distinct attempts, with the
+    // newer one unmarked, prove admission even if its ack never reached this client.
+    // A lone queued history row still does not disprove client refusal evidence.
+    const fence = refusedAfterSeq.get(m.id)
+    const historySupersedes = m.userInputReplay?.supersedesRefusal
+      && (fence === undefined || (m.userInputReplay.seq !== undefined && m.userInputReplay.seq > fence))
+    if (!refused.has(m.id) || m.notSent !== undefined || historySupersedes) return m
     changed = true
-    return { ...m, notSent: NOT_SENT_REFUSED }
+    return { ...m, notSent: NOT_SENT_REFUSED,
+      ...(fence !== undefined && m.userInputReplay ? { userInputReplay: {
+        ...m.userInputReplay, supersedesRefusal: false, refusedAfterSeq: fence,
+      } } : {}),
+    }
   })
   const positions = new Map(marked.map((m, i) => [m.id, i]))
   const present = new Set(positions.keys())

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { handleMessage } from './stream'
+import { handleMessage, applyMessageReconcile } from './stream'
 import { handleMessageDequeued, handleOutgoingQueueSnapshot, settleReplayedDiscardNotices, markFollowUpNotSent, lastSentUserInput, settleReplayedDiscardNoticesAtReplayEnd } from './outgoing-queue'
 import { reconcileReplayStart, reconcileReplayEnd } from '../replay-reconcile'
 import type { ChatMessage } from '../types'
@@ -58,7 +58,7 @@ describe('handleMessage: a replayed follow-up marked not sent (#9795)', () => {
     const held: ChatMessage = { id: 'q1', type: 'user_input', content: 'x', timestamp: 1 }
     const r = handleMessage(marked('q1', 'x', { notSentReason: 'something-new' }), 's1', true, [held])
     expect(r.shouldDispatch).toBe(false)
-    expect(r.shouldDispatch === false && r.reconcile?.patch).toEqual({ notSent: 'something-new' })
+    expect(r.shouldDispatch === false && r.reconcile?.patch).toEqual({ notSent: 'something-new', userInputReplay: { seq: 5, notSent: 'something-new', supersedesRefusal: false } })
   })
 
   it('a bubble the client already holds under that id is marked in place; a marked one is left alone', () => {
@@ -66,8 +66,9 @@ describe('handleMessage: a replayed follow-up marked not sent (#9795)', () => {
     const r = handleMessage(marked('q1', 'hi'), 's1', true, [held])
     expect(r.shouldDispatch).toBe(false)
     expect(!r.shouldDispatch && r.reconcile?.target === held).toBe(true)
-    expect(!r.shouldDispatch && r.reconcile?.patch).toEqual({ notSent: 'interrupted' })
-    const done = handleMessage(marked('q1', 'hi'), 's1', true, [{ ...held, notSent: 'interrupted' }])
+    expect(!r.shouldDispatch && r.reconcile?.patch).toEqual({ notSent: 'interrupted', userInputReplay: { seq: 5, notSent: 'interrupted', supersedesRefusal: false } })
+    if (r.shouldDispatch || !r.reconcile) throw new Error('expected held-message reconciliation')
+    const done = handleMessage(marked('q1', 'hi'), 's1', true, applyMessageReconcile([held], r.reconcile))
     expect(done.shouldDispatch).toBe(false)
     expect(!done.shouldDispatch && done.reconcile).toBeUndefined()
   })

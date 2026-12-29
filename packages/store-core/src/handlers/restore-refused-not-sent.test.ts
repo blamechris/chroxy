@@ -149,3 +149,15 @@ describe('newest client evidence overrides a stale refusal (#10004)', () => {
     expect(restoreRefusedNotSent([user('bad')], previous, deliveries)[0]!.notSent).toBe(NOT_SENT_REFUSED)
   })
 })
+
+
+it.each([
+  ['accepted', 'dispatch_started'], ['queued', 'queued'], ['duplicate', 'unknown'],
+  ['rejected', 'dispatch_started'], ['rejected', 'queued'],
+])('clears an already replay-marked refusal with newer positive evidence %s / %s', (status, delivery) => {
+  const messages = [user('bad', { notSent: NOT_SENT_REFUSED })]
+  const deliveries = { bad: record({ status, delivery, updatedAt: 2 }) }
+  const out = restoreRefusedNotSent(messages, messages, deliveries)
+  expect(out[0]!.notSent).toBeUndefined()
+  expect(messages[0]!.notSent).toBe(NOT_SENT_REFUSED)
+})
