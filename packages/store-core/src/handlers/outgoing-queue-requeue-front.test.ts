@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { handleMessageQueued, handleMessageDequeued } from './outgoing-queue'
+import { handleMessageQueued, handleMessageDequeued, handleOutgoingQueueSnapshot } from './outgoing-queue'
 import type { QueuedSessionMessage } from '../types'
 
 /**
@@ -67,5 +67,59 @@ describe('re-queue at the front (#10105)', () => {
     const f = (extra: object) => handleMessageQueued({ clientMessageId: 'b', text: 'B', queueLength: 1, ...extra }, 's1')!
     const state = { streamingMessageId: 'pending', pendingClientMessageId: 'b', messages: [{ id: 'thinking', type: 'thinking', content: '', timestamp: 0 }] } as never
     expect(f({ position: 'front' }).reconcileFakedFreshTurn?.(state)).toEqual(f({}).reconcileFakedFreshTurn?.(state))
+  })
+})
+
+describe('front re-queue, round 2 (#10105)', () => {
+  it('idless C between id-bearing B and D: B dequeue + front, C dequeue + front gives [C, B, D]', () => {
+    const queue = replay([
+      { type: 'message_dequeued', clientMessageId: 'b', queueLength: 2, reason: 'flush' },
+      { type: 'message_queued', clientMessageId: 'b', text: 'B', queueLength: 3, position: 'front' },
+      { type: 'message_dequeued', queueLength: 2, reason: 'flush' },
+      { type: 'message_queued', text: 'C', queueLength: 3, position: 'front' },
+    ], [entry('b'), { text: 'C', queuedAt: 0, status: 'confirmed' }, entry('d')])
+    expect(queue.map((m) => m.clientMessageId ?? 'C')).toEqual(['C', 'b', 'd'])
+  })
+
+  it('an idless dequeue with no idless entry still removes the head', () => {
+    const queue = replay([{ type: 'message_dequeued', queueLength: 1, reason: 'flush' }], [entry('b'), entry('c')])
+    expect(ids(queue)).toEqual(['c'])
+  })
+
+  it('a snapshot reorders entries the page already holds (offline while B then C were put back)', () => {
+    const start = [entry('b'), entry('c'), entry('d')]
+    const b = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['c', 'b', 'd'], queueLength: 3 }, 's1')!
+    expect(ids(b.restoreQueued!(b.applyTo(start).queuedMessages, []))).toEqual(['c', 'b', 'd'])
+  })
+
+  it('a snapshot in the order the page already has leaves the array untouched', () => {
+    const start = [entry('b'), entry('c')]
+    const b = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['b', 'c'], queueLength: 2 }, 's1')!
+    expect(b.restoreQueued!(start, [])).toBe(start)
+  })
+
+  it('a snapshot reorder keeps a pending entry and an idless entry in place', () => {
+    const pending = entry('p', { status: 'pending' })
+    const idless: QueuedSessionMessage = { text: 'X', queuedAt: 0, status: 'confirmed' }
+    const start = [entry('b'), idless, entry('c'), pending]
+    const b = handleOutgoingQueueSnapshot({ sessionId: 's1', queuedClientMessageIds: ['c', 'b'], queueLength: 2 }, 's1')!
+    const out = b.restoreQueued!(start, [])
+    expect(out.map((m) => m.clientMessageId ?? 'X')).toEqual(['c', 'X', 'b', 'p'])
+  })
+
+  it('a count trim does not drop the item just put back at the front', () => {
+    // [x, c] holds a stale orphan x; B comes back at the front and the server holds 2.
+    const queue = replay([{ type: 'message_queued', clientMessageId: 'b', text: 'B', queueLength: 2, position: 'front' }], [entry('x'), entry('c')])
+    expect(ids(queue)).toEqual(['b', 'c'])
+  })
+
+  it('indicator unchanged in the real order: the dequeue removes b before the front frame creates a fresh entry', () => {
+    const marked = [entry('b', { awaitingTurnStart: true }), entry('c')]
+    const afterDequeue = handleMessageDequeued({ clientMessageId: 'b', queueLength: 1, reason: 'flush' }, 's1').applyTo(marked).queuedMessages
+    const front = handleMessageQueued({ clientMessageId: 'b', text: 'B', queueLength: 2, position: 'front' }, 's1')!.applyTo(afterDequeue).queuedMessages
+    const back = handleMessageQueued({ clientMessageId: 'b', text: 'B', queueLength: 2 }, 's1')!.applyTo(afterDequeue).queuedMessages
+    const strip = (q: QueuedSessionMessage[]) => q.find((m) => m.clientMessageId === 'b')
+    expect({ ...strip(front), queuedAt: 0 }).toEqual({ ...strip(back), queuedAt: 0 })
+    expect(ids(front)).toEqual(['b', 'c'])
   })
 })
