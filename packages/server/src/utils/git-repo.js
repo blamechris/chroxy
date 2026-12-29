@@ -1,8 +1,5 @@
-import { execFileSync, execFile } from 'child_process'
-import { promisify } from 'util'
 import { GIT } from '../git.js'
-
-const execFileAsync = promisify(execFile)
+import { sessionGitConfigArgs, sessionGitConfigArgsSync, assertSessionGitConfig, execFileWithGitConfigSync as execFileSync, execFileWithGitConfig as execFileAsync } from '../git-hardening.js'
 
 /**
  * The one "is this directory inside a git repository?" probe. Both the
@@ -21,7 +18,9 @@ const execFileAsync = promisify(execFile)
 /** Synchronous probe. Never throws: any failure reads as "not a repo". */
 export function isGitRepoSync(dir) {
   try {
-    execFileSync(GIT, ['-C', dir, 'rev-parse', '--git-dir'], {
+    const gitConfig = sessionGitConfigArgsSync(dir)
+    assertSessionGitConfig(gitConfig)
+    execFileSync(GIT, [...gitConfig.args, '-C', dir, 'rev-parse', '--git-dir'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       encoding: 'utf-8',
     })
@@ -34,7 +33,9 @@ export function isGitRepoSync(dir) {
 /** Async probe for request handlers (does not block the event loop). */
 export async function isGitRepo(dir) {
   try {
-    await execFileAsync(GIT, ['-C', dir, 'rev-parse', '--git-dir'], { encoding: 'utf-8', timeout: 5000 })
+    const gitConfig = await sessionGitConfigArgs(dir)
+    assertSessionGitConfig(gitConfig)
+    await execFileAsync(GIT, [...gitConfig.args, '-C', dir, 'rev-parse', '--git-dir'], { encoding: 'utf-8', timeout: 5000 })
     return true
   } catch {
     return false

@@ -237,7 +237,7 @@ export async function handleSessionPrStatusRequest(ws, client, msg, ctx) {
 
   markInFlight(client, targetSessionId)
   try {
-    const snapshot = await surveyFn({ sessionId: targetSessionId, cwd: entry.cwd })
+    const snapshot = await surveyFn({ sessionId: targetSessionId, cwd: entry.cwd, entry })
     // #7469: only a reading worth replaying is cached. `reason` is the whole
     // test here — deliberately NOT a check on `pr`, because an `indeterminate`
     // fork bail-out (#7435) carries `reason: null` and is byte-identical on the

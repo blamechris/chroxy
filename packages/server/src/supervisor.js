@@ -1,4 +1,5 @@
-import { fork, execFileSync } from 'child_process'
+import { execFileWithGitConfigSync } from './git-hardening.js'
+import { fork } from 'child_process'
 import { isWindows, forceKill } from './platform.js'
 import { createServer } from 'http'
 import { dirname, resolve, join } from 'path'
@@ -904,7 +905,7 @@ export class Supervisor extends EventEmitter {
         return false
       }
 
-      const repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim()
+      const repoRoot = execFileWithGitConfigSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim()
       if (!repoRoot) {
         this._log.error('Failed to determine git repository root, cannot rollback')
         return false
@@ -916,7 +917,7 @@ export class Supervisor extends EventEmitter {
       // immediately before/after writing the ref file.
       let refFullSha
       try {
-        refFullSha = execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+        refFullSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
       } catch {
         this._log.error(`Known-good ref "${ref}" does not resolve to a git commit; refusing rollback`)
         return false
@@ -924,13 +925,13 @@ export class Supervisor extends EventEmitter {
 
       let knownGoodTags = ''
       try {
-        knownGoodTags = execFileSync('git', ['tag', '--list', 'known-good-*'], { encoding: 'utf-8', cwd: repoRoot }).trim()
+        knownGoodTags = execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*'], { encoding: 'utf-8', cwd: repoRoot }).trim()
       } catch {}
       const tags = knownGoodTags ? knownGoodTags.split('\n').filter(Boolean) : []
       let matched = false
       for (const tag of tags) {
         try {
-          const tagSha = execFileSync('git', ['rev-parse', '--verify', `${tag}^{commit}`], { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+          const tagSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${tag}^{commit}`], { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
           if (tagSha === refFullSha) {
             matched = true
             break
@@ -946,11 +947,11 @@ export class Supervisor extends EventEmitter {
 
       let originalBranch = 'unknown'
       try {
-        originalBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf-8', cwd: repoRoot }).trim()
+        originalBranch = execFileWithGitConfigSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf-8', cwd: repoRoot }).trim()
       } catch {}
 
       this._log.info(`Rolling back to known-good commit: ${ref.slice(0, 8)}`)
-      execFileSync('git', ['checkout', ref], { stdio: 'pipe', cwd: repoRoot })
+      execFileWithGitConfigSync('git', ['checkout', ref], { stdio: 'pipe', cwd: repoRoot })
       const recoverHint = originalBranch && originalBranch !== 'HEAD'
         ? `git checkout ${originalBranch}`
         : 'git reflog  # find your previous HEAD and git checkout <ref>'

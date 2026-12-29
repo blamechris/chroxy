@@ -20,7 +20,8 @@
  *
  * Every `spawn` / `spawnSync` / `execFile` / `execFileSync` call site in
  * `packages/server/src` (`node:child_process` / `child_process`, static or
- * dynamic `import`, named or namespace-imported), PLUS every function whose
+ * dynamic `import`, named or namespace-imported), hardened git runner imports,
+ * PLUS every function whose
  * name is `_buildArgs` or matches `/^build\w*Args$/` — the documented argv-
  * building contract point (`JsonlSubprocessSession._buildArgs`: "argv passed
  * to spawn()"). The second half matters because argv construction and the
@@ -207,6 +208,11 @@ const PTY_MODULE_SOURCES = new Set(['node-pty'])
 // content-dependent — a future dynamic-args fork() call would have shipped
 // ungated and unnoticed.
 const SPAWN_APIS = new Set(['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork'])
+const GIT_RUNNER_APIS = new Map([
+  ['execFileWithGitConfig', 'execFile'],
+  ['execFileWithGitConfigSync', 'execFileSync'],
+  ['spawnWithGitConfigSync', 'spawnSync'],
+])
 const GUARD_MODULE_SUFFIX = 'utils/argv-safety.js'
 // `isGitShaRef` is a THIRD, stricter guard exported by argv-safety.js (hex-SHA
 // only — a subset of what isSafeArgvValue accepts). supervisor.js validates
@@ -380,6 +386,10 @@ function collectImports(sourceFile) {
         const imported = (spec.propertyName ?? spec.name).text
         const local = spec.name.text
         if (fromSpawnSource(moduleText) && SPAWN_APIS.has(imported)) spawnApiLocals.set(local, imported)
+        // Hardened git runners preserve the caller's argv contract.
+        if (moduleText.replace(/\\/g, '/').endsWith('/git-hardening.js') && GIT_RUNNER_APIS.has(imported)) {
+          spawnApiLocals.set(local, GIT_RUNNER_APIS.get(imported))
+        }
         if (fromArgvSafety(moduleText) && GUARD_NAMES.has(imported)) guardLocals.add(local)
       }
     }

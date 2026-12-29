@@ -9,6 +9,7 @@ import './version-check.js'
 import { Command } from 'commander'
 import { createRequire } from 'module'
 
+import { registerIsolationCommand } from './cli/isolation-cmd.js'
 import { registerInitCommand } from './cli/init-cmd.js'
 import { registerServerCommands } from './cli/server-cmd.js'
 import { registerConfigCommand } from './cli/config-cmd.js'
@@ -45,6 +46,7 @@ program
   .description('Remote terminal for Claude Code from your phone')
   .version(version)
 
+registerIsolationCommand(program)
 registerInitCommand(program)
 registerServerCommands(program)
 registerConfigCommand(program)

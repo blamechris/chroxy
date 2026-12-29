@@ -1,5 +1,7 @@
 import { inputAttemptSequence, allocateInputAttempt } from './input-attempt-sequence.js'
 import { isServerAssignedMessageId } from './server-assigned-message-id.js'
+import { sessionRunsIsolated, rememberSessionGitBoundary, assertHostGitAllowed } from './session-isolation.js'
+import { sessionGitConfigArgsSync, assertSessionGitConfig, execFileWithGitConfigSync as execFileSync } from './git-hardening.js'
 import { EventEmitter } from 'events'
 import { normalizeSessionLimit, formatSessionCount } from './session-limit.js'
 import { assertAuthorized } from './connection-authority.js'
@@ -9,7 +11,6 @@ import { randomBytes } from 'crypto'
 import { statSync, mkdirSync, rmSync, realpathSync } from 'fs'
 import { stat as statAsync } from 'fs/promises'
 import { join, resolve, dirname, basename, isAbsolute } from 'path'
-import { execFileSync } from 'child_process'
 import { USER_SHELL_PROVIDER, permissionOutcomeForReason } from '@chroxy/protocol'
 import { getProvider, getProviderAuthInfo, DEFAULT_PROVIDER, transcriptProviderOf } from './providers.js'
 import { OUTGOING_QUEUE_MAX } from './base-session.js'
@@ -2797,6 +2798,9 @@ export class SessionManager extends EventEmitter {
       // restore wrongly resolved to the worktree dir / null).
       worktreeRepoDir,
       isolation: resolvedIsolation,
+      sandbox: Boolean(resolvedSandbox),
+      sandboxSettings: resolvedSandbox || null,
+      environmentCwd: environmentId ? this._environmentManager?.getHostMountCwd?.(environmentId) || null : null,
       // #5316 (WP-2.2) — marks a session created by restoreState(). When a
       // provider's start() rejects ASYNCHRONOUSLY (claude-tui spawns its PTY in
       // an async start()), the .catch() below must preserve the restored history
@@ -2862,6 +2866,7 @@ export class SessionManager extends EventEmitter {
       }
     }
 
+    this._rememberGitBoundary(entry)
     this._sessions.set(sessionId, entry)
     // The session exists: tie its reserved project number to it. Best effort — a failure
     // never fails the create (the number is simply left unbound).
@@ -2991,7 +2996,7 @@ export class SessionManager extends EventEmitter {
       // branch should roll back its own creation. Use worktreeRepoDir (the
       // original repo) for the remove, consistent with the destroy paths.
       if (worktreePath && !restoreWorktreePath) {
-        this._removeWorktree(worktreePath, worktreeRepoDir, sessionId)
+        this._removeWorktree(worktreePath, worktreeRepoDir, sessionId, { entry })
       }
       throw err
     }
@@ -3113,6 +3118,12 @@ export class SessionManager extends EventEmitter {
     this._flushPersist()
   }
 
+  _lifecycleGitArgs(repoDir) {
+    const config = sessionGitConfigArgsSync(repoDir)
+    assertSessionGitConfig(config)
+    return config.args
+  }
+
   /**
    * Create a detached git worktree of `repoDir` at `worktreeDir`.
    * Shared by worktree session creation and #8856's restore-time recreation.
@@ -3126,6 +3137,8 @@ export class SessionManager extends EventEmitter {
    * @throws {WorktreeError} when repoDir is not a git repository or the add fails
    */
   _addDetachedWorktree(repoDir, worktreeDir, { force = false, commit = 'HEAD', noHooks = false } = {}) {
+    assertHostGitAllowed(repoDir)
+    assertHostGitAllowed(worktreeDir)
     assertSafeArgvValue(commit, 'worktree commit')
     if (!isGitRepoSync(repoDir)) {
       throw new WorktreeError(`Not a git repository: ${repoDir}`)
@@ -3133,7 +3146,7 @@ export class SessionManager extends EventEmitter {
 
     mkdirSync(dirname(worktreeDir), { recursive: true })
 
-    const addArgs = []
+    const addArgs = this._lifecycleGitArgs(repoDir)
     if (noHooks) addArgs.push('-c', 'core.hooksPath=/dev/null')
     addArgs.push('-C', repoDir, 'worktree', 'add')
     if (force) addArgs.push('--force')
@@ -3179,9 +3192,7 @@ export class SessionManager extends EventEmitter {
    * the repository's hooks are not run. Writing that file already takes the
    * daemon user's own access, and the restored `cwd` it carries is where the
    * agent then runs, so this adds no authority beyond that. Disabling hooks
-   * is the cheap part of the containment, not all of it: commands the
-   * repository's own config defines (checkout filters, `core.fsmonitor`)
-   * still run, as they do for any git operation in that repository.
+   * is combined with the shared config overrides for worktree lifecycle git.
    *
    * @param {string} worktreeDir - The session's expected worktree dir (missing)
    * @param {string|undefined} repoDir - The persisted worktreeRepoDir
@@ -3228,7 +3239,7 @@ export class SessionManager extends EventEmitter {
         if (!commit) throw missing(plainErr?.message || String(plainErr))
       }
       assertSafeArgvValue(commit, 'worktree commit')
-      const pinArgs = ['-c', 'core.hooksPath=/dev/null', '-C', repoDir, 'update-ref', recoveryRef, commit]
+      const pinArgs = [...this._lifecycleGitArgs(repoDir), '-c', 'core.hooksPath=/dev/null', '-C', repoDir, 'update-ref', recoveryRef, commit]
       try {
         execFileSync(GIT, pinArgs, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8' })
       } catch (err) {
@@ -3240,7 +3251,7 @@ export class SessionManager extends EventEmitter {
     } catch (err) {
       throw missing(`${err?.message || err}; its last HEAD stays pinned at ${recoveryRef}`)
     }
-    const unpinArgs = ['-c', 'core.hooksPath=/dev/null', '-C', repoDir, 'update-ref', '-d', recoveryRef]
+    const unpinArgs = [...this._lifecycleGitArgs(repoDir), '-c', 'core.hooksPath=/dev/null', '-C', repoDir, 'update-ref', '-d', recoveryRef]
     try {
       execFileSync(GIT, unpinArgs, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8' })
     } catch (err) {
@@ -3260,7 +3271,7 @@ export class SessionManager extends EventEmitter {
     const commitRef = `${ref}^{commit}`
     assertSafeArgvValue(commitRef, 'git ref')
     try {
-      const out = execFileSync(GIT, ['-C', repoDir, 'rev-parse', '--verify', '--quiet', commitRef], {
+      const out = execFileSync(GIT, [...this._lifecycleGitArgs(repoDir), '-C', repoDir, 'rev-parse', '--verify', '--quiet', commitRef], {
         stdio: ['pipe', 'pipe', 'pipe'],
         encoding: 'utf-8',
       }).trim()
@@ -3306,7 +3317,7 @@ export class SessionManager extends EventEmitter {
     }
     let out
     try {
-      out = execFileSync(GIT, ['-C', repoDir, 'worktree', 'list', '--porcelain', '-z'], {
+      out = execFileSync(GIT, [...this._lifecycleGitArgs(repoDir), '-C', repoDir, 'worktree', 'list', '--porcelain', '-z'], {
         stdio: ['pipe', 'pipe', 'pipe'],
         encoding: 'utf-8',
       })
@@ -3336,9 +3347,36 @@ export class SessionManager extends EventEmitter {
    * @param {string} sessionId - Used for log messages only
    * @param {{ force?: boolean }} [options] - Keep the worktree if Git refuses a guarded removal.
    */
-  _removeWorktree(worktreePath, repoDir, sessionId, { force = true } = {}) {
+  _removeWorktree(worktreePath, repoDir, sessionId, { force = true, entry } = {}) {
+    // Provider teardown may finish asynchronously; keep its files until then.
+    if (sessionRunsIsolated(entry)) {
+      try { rememberSessionGitBoundary({ ...entry, worktreePath }) } catch (err) {
+        log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+      }
+      log.info(`Kept worktree for isolated session ${sessionId}; host git cleanup is unavailable`)
+      return
+    }
     try {
-      const args = ['-C', repoDir, 'worktree', 'remove']
+      assertHostGitAllowed(worktreePath)
+      assertHostGitAllowed(repoDir)
+    } catch (err) {
+      log.warn(`Kept worktree for session ${sessionId}: ${err.message}`)
+      return
+    }
+    // With the original repository gone, only the owned directory remains.
+    try { statSync(repoDir) } catch (err) {
+      if (err.code === 'ENOENT' && force) {
+        try { rmSync(worktreePath, { recursive: true, force: true }) } catch {}
+        return
+      }
+    }
+    let gitArgs
+    try { gitArgs = this._lifecycleGitArgs(repoDir) } catch (err) {
+      log.warn(`Kept worktree for session ${sessionId}: ${err.message}`)
+      return
+    }
+    try {
+      const args = [...gitArgs, '-C', repoDir, 'worktree', 'remove']
       if (force) args.push('--force')
       args.push(worktreePath)
       execFileSync(GIT, args, {
@@ -3631,6 +3669,7 @@ export class SessionManager extends EventEmitter {
   unsavedWorktreeWork(sessionId) {
     const entry = this._sessions.get(sessionId)
     if (!entry?.worktreePath) return null
+    if (sessionRunsIsolated(entry)) return { has: true, kinds: ['unreadable'], samples: {} }
     return worktreeUnsavedWorkReport(entry.worktreePath)
   }
 
@@ -3856,7 +3895,7 @@ export class SessionManager extends EventEmitter {
       : this._sessions.values().next().value
     if (!entry) return null
     const id = sessionId || this._sessions.keys().next().value
-    const ctx = await readSessionContext(entry.cwd)
+    const ctx = await readSessionContext(entry.cwd, entry)
     return { sessionId: id, ...ctx }
   }
 
@@ -4139,7 +4178,7 @@ export class SessionManager extends EventEmitter {
       throw err
     }
     if (entry.worktreePath) {
-      this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { force: !requireCleanWorktree })
+      this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { force: !requireCleanWorktree, entry })
     }
     log.info(`Destroyed session ${sessionId} "${entry.name}" ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
     // #5985 audit — close the user-shell trail opened at create. Exit code is
@@ -4439,6 +4478,9 @@ export class SessionManager extends EventEmitter {
         sdkSessionId: (typeof entry.session.resumeSessionId !== 'undefined' ? entry.session.resumeSessionId : null),
         conversationId: entry.session.resumeSessionId || null,
         nativeResume: entry.session.nativeResumeState || null,
+        sandbox: entry.sandbox === true,
+        sandboxSettings: entry.sandboxSettings || null,
+        environmentCwd: entry.environmentCwd || null,
         ...(typeof entry.session.getCodexSandbox === 'function' ? { codexSandbox: entry.session.getCodexSandbox() } : {}),
         // #8418: has the provider's conversation ever been SAVED (claude-tui: a
         // turn completed, or the transcript was seen on disk)? `sdkSessionId`
@@ -4790,6 +4832,7 @@ export class SessionManager extends EventEmitter {
    * @returns {string} The new session id.
    */
   _attemptRestoreOne(saved, seedHistory, { bootRestore = false, allowAuto = true } = {}) {
+    this._rememberGitBoundary(saved)
     // #7561: resolve (and re-validate) the container binding FIRST, so a
     // session whose environment is gone / stopped / disabled throws into the
     // failed-restore catch below instead of being created host-side or into
@@ -4820,6 +4863,10 @@ export class SessionManager extends EventEmitter {
       resumeSessionId: saved.sdkSessionId,
       nativeResume: saved.nativeResume || null,
       codexSandbox: saved.codexSandbox || undefined,
+      sandbox: saved.sandbox === true
+        ? (saved.sandboxSettings && typeof saved.sandboxSettings === 'object' && !Array.isArray(saved.sandboxSettings)
+            ? saved.sandboxSettings : { enabled: true })
+        : undefined,
       // #8418: only a literal `true` counts; a hand-edited or older file restores
       // as "unknown", exactly as before this field existed.
       conversationPersisted: saved.conversationPersisted === true ? true : undefined,
@@ -5098,6 +5145,14 @@ export class SessionManager extends EventEmitter {
 
     const state = this._persistence.restoreState()
     if (!state) return null
+    // Register the entire snapshot before any one restore may inspect git.
+    const registrationErrors = new Map()
+    for (const saved of [...(state.sessions || []), ...(state.staleSessions || [])]) {
+      try { this._rememberGitBoundary(saved) } catch (err) {
+        registrationErrors.set(saved, err)
+        log.warn(`Could not register restored session directory: ${getErrorMessage(err, 'unknown error')}`)
+      }
+    }
 
     const hasVersion = typeof state.version === 'number'
 
@@ -5110,6 +5165,7 @@ export class SessionManager extends EventEmitter {
     try {
     for (const saved of state.sessions) {
       try {
+        if (registrationErrors.has(saved)) throw registrationErrors.get(saved)
         const sessionId = this._attemptRestoreOne(saved, hasVersion, { bootRestore: true })
         if (saved.id) oldToNew.set(saved.id, sessionId)
         if (!firstId) firstId = sessionId
@@ -5349,7 +5405,23 @@ export class SessionManager extends EventEmitter {
     return { code: m.code, message: m.message.slice(0, FAILED_RESTORE_MARKER_MAX_MESSAGE) }
   }
 
+  _rememberGitBoundary(entry) {
+    let session = entry.session
+    if (!session) {
+      try {
+        const Provider = getProvider(entry.provider || this._providerType)
+        session = { constructor: Provider, getCodexSandbox: () => entry.codexSandbox }
+      } catch { /* Saved flags still apply when a provider is unavailable. */ }
+    }
+    rememberSessionGitBoundary({ ...entry, session }, {
+      environmentCwd: entry.environmentId ? this._environmentManager?.getHostMountCwd?.(entry.environmentId) : null,
+    })
+  }
+
   _registerFailedRestore(saved, err, { replay = false } = {}) {
+    try { this._rememberGitBoundary(saved) } catch (registrationError) {
+      log.warn(`Could not register failed restore directory: ${getErrorMessage(registrationError, 'unknown error')}`)
+    }
     // Reuse the saved id when present so the client-visible identity is
     // stable across restart attempts; fall back to a random id otherwise.
     const sessionId = saved.id || randomBytes(16).toString('hex')

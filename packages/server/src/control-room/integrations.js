@@ -1,3 +1,5 @@
+import { execFileWithGitConfig } from '../git-hardening.js'
+import { assertHostGitAllowed } from '../session-isolation.js'
 /**
  * Control Room — Integrations survey (#5499, epic #5498).
  *
@@ -48,9 +50,7 @@
  *   - `_now()` — returns a `Date` (defaults to `new Date()`).
  */
 
-import { execFile } from 'child_process'
 import { assertAuthorized } from '../connection-authority.js'
-import { promisify } from 'util'
 import { readFile, stat } from 'fs/promises'
 import { join } from 'path'
 import { parseGithubOwnerRepo } from './survey.js'
@@ -58,7 +58,7 @@ import { DEFAULT_CONCURRENCY, EXEC_TIMEOUT_MS } from './constants.js'
 import { isoFromEpochMs } from '../utils/iso-datetime.js'
 import { execFailureReason } from '../utils/exec-failure-reason.js'
 
-const execFileAsync = promisify(execFile)
+const execFileAsync = execFileWithGitConfig
 
 /** Output cap for the report subprocess (report JSON is small). */
 const EXEC_MAX_BUFFER = 8 * 1024 * 1024
@@ -385,6 +385,7 @@ export async function runRepoRelayRerun(repoPath, runId, opts = {}) {
   // Server-side owner/repo derivation — same source as the survey (#5501).
   let target = null
   try {
+    assertHostGitAllowed(repoPath)
     const { stdout } = await _execFile('git', ['remote', 'get-url', 'origin'], { ...EXEC_OPTS, cwd: repoPath })
     target = parseGithubOwnerRepo(typeof stdout === 'string' ? stdout : '')
   } catch {
@@ -672,6 +673,7 @@ async function surveyRepoRelay(ctx, repo) {
   // survey uses for its PR rollup (survey.js parseGithubOwnerRepo).
   let target = null
   try {
+    assertHostGitAllowed(repo.path)
     const { stdout } = await execFn('git', ['remote', 'get-url', 'origin'], { ...EXEC_OPTS, cwd: repo.path })
     target = parseGithubOwnerRepo(typeof stdout === 'string' ? stdout : '')
   } catch {

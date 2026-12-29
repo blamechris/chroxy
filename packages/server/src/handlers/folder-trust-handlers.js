@@ -73,6 +73,7 @@ function makeHandler(op, apply, logVerb) {
         sessionId,
         ok: true,
         status: result.status,
+        ...(result.warning ? { warning: result.warning } : {}),
         ...(requestId ? { requestId } : {}),
       })
     } else {

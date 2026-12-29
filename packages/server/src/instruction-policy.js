@@ -1,8 +1,8 @@
+import { execFileWithGitConfig } from './git-hardening.js'
+import { assertHostGitAllowed } from './session-isolation.js'
 import { constants as fsConstants } from 'fs'
 import { homedir } from 'os'
 import { join, relative, resolve, sep } from 'path'
-import { execFile } from 'child_process'
-import { promisify } from 'util'
 import { realpath } from 'fs/promises'
 import { openNoFollow } from './ws-file-ops/open-nofollow.js'
 import { isPathWithin } from './utils/path-containment.js'
@@ -29,7 +29,7 @@ export {
   REQUIRED_RULE_END,
 } from './instruction-policy-compiler.js'
 
-const execFileAsync = promisify(execFile)
+const execFileAsync = execFileWithGitConfig
 const MAX_SOURCE_BYTES = 256 * 1024
 
 function fail(message) {
@@ -165,6 +165,7 @@ export function buildInstructionGitEnv(parentEnv = process.env) {
 }
 
 async function defaultRepoRoot(cwd) {
+  try { assertHostGitAllowed(cwd) } catch { return null }
   try {
     const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
       cwd, encoding: 'utf8', timeout: 5000, env: buildInstructionGitEnv(),

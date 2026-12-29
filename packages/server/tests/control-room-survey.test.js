@@ -649,7 +649,7 @@ describe('survey probes — exec robustness (#5240/#5241)', () => {
   it('#5240: gh pr list is invoked with an explicit --limit (not the silent 30 default)', async () => {
     const repo = '/r'
     const { fn, calls } = capturingExec({ [repo]: cleanRepo() })
-    await surveyRepos([repo], { _execFile: fn, _now: now, _readFile: async () => { throw new Error() } })
+    await surveyRepos([{ path: repo, name: 'test' }], { _execFile: fn, _now: now, _readFile: async () => { throw new Error() } })
     const ghCall = calls.find((c) => c.file === 'gh' && c.args[0] === 'pr' && c.args[1] === 'list')
     assert.ok(ghCall, 'gh pr list was invoked')
     const li = ghCall.args.indexOf('--limit')
@@ -660,7 +660,7 @@ describe('survey probes — exec robustness (#5240/#5241)', () => {
   it('#5241: every git/gh probe passes a maxBuffer well above Node\'s 1MB default', async () => {
     const repo = '/r'
     const { fn, calls } = capturingExec({ [repo]: cleanRepo() })
-    await surveyRepos([repo], { _execFile: fn, _now: now, _readFile: async () => { throw new Error() } })
+    await surveyRepos([{ path: repo, name: 'test' }], { _execFile: fn, _now: now, _readFile: async () => { throw new Error() } })
     const probeCalls = calls.filter((c) => c.file === 'git' || c.file === 'gh')
     assert.ok(probeCalls.length > 0, 'at least one probe ran')
     for (const c of probeCalls) {
@@ -674,7 +674,7 @@ describe('survey probes — exec robustness (#5240/#5241)', () => {
   it('#5259: every git/gh probe passes a bounded timeout so a stuck subprocess rejects', async () => {
     const repo = '/r'
     const { fn, calls } = capturingExec({ [repo]: cleanRepo() })
-    await surveyRepos([repo], { _execFile: fn, _now: now, _readFile: async () => { throw new Error() } })
+    await surveyRepos([{ path: repo, name: 'test' }], { _execFile: fn, _now: now, _readFile: async () => { throw new Error() } })
     const probeCalls = calls.filter((c) => c.file === 'git' || c.file === 'gh')
     assert.ok(probeCalls.length > 0, 'at least one probe ran')
     for (const c of probeCalls) {

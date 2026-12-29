@@ -48,8 +48,8 @@
  *   - `_survey(opts)` — the PR resolution, defaults to `surveySessionPrStatus`.
  */
 
-import { execFile } from 'child_process'
-import { promisify } from 'util'
+import { execFileWithGitConfig as execFileAsync } from './git-hardening.js'
+import { assertHostGitAllowed, sessionRunsIsolated, isolatedGitError } from './session-isolation.js'
 import {
   surveySessionPrStatus,
   probeGh,
@@ -60,7 +60,6 @@ import {
 import { execFailureReason } from './utils/exec-failure-reason.js'
 import { isSafeArgvValue } from './utils/argv-safety.js'
 
-const execFileAsync = promisify(execFile)
 
 /**
  * How many review threads one page reads.
@@ -187,6 +186,7 @@ function baseSnapshot(sessionId, countedAt) {
 export async function surveySessionPrThreads({
   sessionId,
   cwd,
+  entry,
   _execFile = execFileAsync,
   _now = () => new Date(),
   _survey = surveySessionPrStatus,
@@ -197,7 +197,14 @@ export async function surveySessionPrThreads({
   // neither message has.
   const snapshot = baseSnapshot(sessionId ?? null, _now().toISOString())
 
-  const status = await _survey({ sessionId, cwd, _execFile, _now })
+  if (cwd) {
+    try {
+      if (sessionRunsIsolated(entry)) throw new Error(isolatedGitError(cwd))
+      assertHostGitAllowed(cwd)
+    } catch (err) { snapshot.reason = err.message; return snapshot }
+  }
+
+  const status = await _survey({ sessionId, cwd, entry, _execFile, _now })
 
   // Resolution failed and already said why, in the vocabulary the status chip
   // uses. Repeating it in different words here would make the same condition

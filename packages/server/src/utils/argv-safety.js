@@ -540,8 +540,13 @@ export const AUDITED_SINKS = [
     file: 'platform.js',
     // #8112: matched by whole-expression equality — the template's own
     // backticks are part of the matched text now.
-    match: '`*${sid}:F`',
-    reason: "sid is the Windows account SID from currentUserSid(), regex-matched to /S-1-[0-9-]+/ against `whoami /user` output; the argv element also carries a literal '*' prefix.",
+    match: '`*${sid}:${access}`',
+    reason: "sid is the Windows account SID from currentUserSid(), regex-matched to /S-1-[0-9-]+/ against `whoami /user` output; the argv element also carries a literal '*' prefix, and access is one of two literal grants chosen locally.",
+  },
+  {
+    file: 'platform.js',
+    match: '`*${SID_SYSTEM}:${access}`',
+    reason: "SID_SYSTEM is the constant well-known SYSTEM SID; the argv element carries a literal '*' prefix, and access is one of two literal grants chosen locally.",
   },
   {
     file: 'platform.js',
@@ -635,31 +640,11 @@ export const AUDITED_SINKS = [
   // ── session-context.js ──
   {
     file: 'session-context.js',
-    match: "execFile(GIT, args, { cwd, timeout: TIMEOUT_MS }, (err, stdout) => { if (err) return reject(err) resolve(stdout.trim()) })",
-    reason: "gitCommand(cwd, args)'s only 3 call sites in this file pass fully literal arrays (['rev-parse','--abbrev-ref','HEAD'], ['status','--porcelain'], ['rev-list','--count','@{upstream}..HEAD']) — args is unresolved only at this local helper's own scope.",
+    match: "execFileWithGitConfig(GIT, args, { cwd, timeout: TIMEOUT_MS })",
+    reason: "gitCommand(cwd, args)'s only 3 call sites prefix validated -c config pairs to fixed command arrays (['rev-parse','--abbrev-ref','HEAD'], ['status','--porcelain'], ['rev-list','--count','@{upstream}..HEAD']) — args is unresolved only at this local helper's own scope.",
   },
 
   // ── session-manager.js ──
-  {
-    file: 'session-manager.js',
-    match: 'worktreeDir',
-    reason: 'join(this._worktreeBase || defaultWorktreeBase(), sessionId) — a server-config-rooted absolute path with a hex sessionId (randomBytes or restore-validated /^[a-f0-9]{32}$/), or on a #8856 restore-time recreation the same deterministic path exact-matched before use; no WS field controls it directly.',
-  },
-  {
-    file: 'session-manager.js',
-    match: 'repoDir',
-    reason: "repoDir is always the required argument to git's -C flag, consumed unconditionally regardless of content (argv-safety.js case 3's two-token form), so it cannot be read as an option whatever it holds. It is the create-time cwd (gated by validateCwdAllowed() at create), or on a #8856 restore the persisted worktreeRepoDir, which is restore-time input not re-validated against the cwd allowlist; _recreateMissingWorktree holds it to a non-empty absolute path and disables its hooks (config-defined commands such as checkout filters still run, as for any git call in that repository).",
-  },
-  {
-    file: 'utils/git-repo.js',
-    match: 'dir',
-    reason: "dir is always the required argument to git's -C flag, consumed unconditionally regardless of content (argv-safety.js case 3's two-token form), so it cannot be read as an option whatever it holds. Callers: _addDetachedWorktree's repoDir (see the session-manager.js entry above) and the check_git_repo query, which passes a home-contained, realpath-resolved existing directory (#8972).",
-  },
-  {
-    file: 'session-manager.js',
-    match: 'worktreePath',
-    reason: 'set at creation to the server-computed worktreeDir (see above) or, on restore, to a saved path that is exact-matched against the deterministic expected worktreeBase/sessionId path before being accepted — never wired to a live WS field.',
-  },
 
   // ── supervisor.js ──
   {
@@ -725,7 +710,7 @@ export const AUDITED_SINKS = [
     // all 3 call sites (planRepoGc, sweepOrphanChroxyWorktrees, applyPlan)
     // because each builds the IDENTICAL default-injection expression,
     // verbatim, not merely an overlapping one.
-    match: "execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' })",
+    match: "execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' })",
     reason: 'cwd is always an absolute repo/worktree path from server config or resolveRepoSet discovery; the only variable positionals pushed through args are absolute paths reported by `git worktree list --porcelain` itself, or a --reason-bound lockReason value — never remote/WS-supplied text.',
   },
   {
@@ -734,8 +719,161 @@ export const AUDITED_SINKS = [
     // as the entry above with a bigger buffer and a timeout; its only callers pass
     // fully literal argv arrays (status / rev-list / ls-files) and the cwd of a
     // session's own worktree path.
-    match: "execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 })",
+    match: "execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 })",
     reason: "strictGit's callers (worktreeHasUnsavedWork/isClean) pass literal argv arrays only; cwd is a session worktree path under the daemon's worktree base, never remote text.",
+  },
+  // Shared git config runners and lifecycle operations.
+  {
+    file: "git-hardening.js",
+    match: "execFileSync(getGitBinary(), CONFIG_ARGS, options)",
+    reason: "CONFIG_ARGS is a fixed array containing only config --list --null --show-scope --includes; cwd is an exec option, never an argv element.",
+  },
+  {
+    file: "git-hardening.js",
+    match: "execFileSync(getGitBinary(), [...CONFIG_ARGS, '--name-only'], options)",
+    reason: "The same fixed config-read array with the literal --name-only option; no variable argv values.",
+  },
+  {
+    file: "git-hardening.js",
+    match: "execFileSync(file, [...config.args, ...args], { ...options, env: gitConfigEnv(config.args, options.env) })",
+    reason: "The shared runner prefixes only -c key=value pairs from sessionGitConfigArgsSync after assertSessionGitConfig. Caller argv remains scanned through the runner import; each caller owns validation of its variable positionals.",
+  },
+  {
+    file: "git-hardening.js",
+    match: "spawnSync(file, [...config.args, ...args], { ...options, env: gitConfigEnv(config.args, options.env) })",
+    reason: "The daemon identity runner prefixes validated -c key=value pairs. Its only caller passes literal rev-parse --show-toplevel HEAD; cwd is in exec options.",
+  },
+  {
+    file: "orchestration/git-ops.js",
+    match: "execFileAsync(gitBin(), args, { timeout, maxBuffer })",
+    reason: "run is this module's internal runner. Each call uses a literal command array; branch/ref inputs pass assertSafeRef, worktree paths are absolute server-owned paths, and cwd follows the required -C option. The hardened runner adds only config pairs.",
+  },
+  {
+    file: "session-manager.js",
+    match: "execFileSync(GIT, addArgs, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
+    reason: "addArgs starts with validated lifecycle -c config pairs, then -C repoDir worktree add, optional --force, and --detach worktreeDir commit. worktreeDir is the deterministic absolute worktree-base/session-id path; commit passes assertSafeArgvValue; repoDir is consumed by -C.",
+  },
+  {
+    file: "session-manager.js",
+    match: "execFileSync(GIT, pinArgs, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8' })",
+    reason: "pinArgs contains validated config pairs, -C repoDir update-ref recoveryRef commit. Both refs pass assertSafeArgvValue and commit is a verified full hex object id; repoDir is consumed by -C.",
+  },
+  {
+    file: "session-manager.js",
+    match: "execFileSync(GIT, unpinArgs, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8' })",
+    reason: "unpinArgs contains validated config pairs and -C repoDir update-ref -d recoveryRef. recoveryRef has the fixed refs/chroxy/worktree-recovery/ prefix and passes assertSafeArgvValue; repoDir follows -C.",
+  },
+  {
+    file: "session-manager.js",
+    match: "execFileSync(GIT, [...this._lifecycleGitArgs(repoDir), '-C', repoDir, 'rev-parse', '--verify', '--quiet', commitRef], { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
+    reason: "Lifecycle config supplies only validated -c pairs; repoDir is the required -C argument and commitRef passes assertSafeArgvValue before this call.",
+  },
+  {
+    file: "session-manager.js",
+    match: "execFileSync(GIT, [...this._lifecycleGitArgs(repoDir), '-C', repoDir, 'worktree', 'list', '--porcelain', '-z'], { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
+    reason: "Lifecycle config supplies only validated -c pairs; the only remaining variable is repoDir consumed by -C, followed by literal worktree-list options.",
+  },
+  {
+    file: "session-manager.js",
+    match: "execFileSync(GIT, args, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
+    reason: "The removal args contain validated -c pairs, -C repoDir worktree remove, optional --force, and a deterministic absolute worktreePath accepted at creation or exact-matched on restore. repoDir is consumed by -C.",
+  },
+  {
+    file: "utils/git-repo.js",
+    match: "execFileSync(GIT, [...gitConfig.args, '-C', dir, 'rev-parse', '--git-dir'], { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
+    reason: "gitConfig.args contains validated -c pairs; dir is always the required argument of -C, followed by literal rev-parse --git-dir. The browser checks its directory policy; creation uses the validated session cwd.",
+  },
+
+  // Shared-runner callers retain an explicit audit of their config-prefixed argv.
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'rev-parse', '--is-inside-work-tree'], { cwd })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync( GIT, [...gitArgs, 'status', '--porcelain', '--', '.'], { cwd } )",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'tag', tagName, 'HEAD'], { cwd })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'read-tree', 'HEAD'], { cwd, env })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'add', '-A', '--', '.'], { cwd, env })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync( GIT, [...gitArgs, 'write-tree'], { cwd, env } )",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync( GIT, [...gitArgs, 'commit-tree', snapshotTree.trim(), '-p', 'HEAD', '-m', `chroxy-snapshot/${checkpointId}`], { cwd } )",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'tag', tagName, snapshotSha.trim()], { cwd })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync( GIT, [...gitArgs, 'status', '--porcelain'], { cwd } )",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'stash', 'push', '-u', '-m', 'chroxy: auto-stash before rewind'], { cwd })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync( GIT, [...gitArgs, 'rev-parse', gitRef], { cwd } )",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync( GIT, [...gitArgs, 'rev-parse', 'HEAD'], { cwd } )",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'checkout', resolvedSha, '--', '.'], { cwd })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'stash', 'pop'], { cwd })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "checkpoint-manager.js",
+    match: "execFileAsync(GIT, [...gitArgs, 'tag', '-d', gitRef], { cwd })",
+    reason: "The prefix is validated -c config pairs. Commands and options are literal; checkpointId is a server-generated UUID, gitRef is its stored chroxy-checkpoint tag, and object IDs come directly from git. File operations end with -- and the literal cwd pathspec. The shared runner rechecks the directory boundary before executing.",
+  },
+  {
+    file: "utils/git-repo.js",
+    match: "execFileAsync(GIT, [...gitConfig.args, '-C', dir, 'rev-parse', '--git-dir'], { encoding: 'utf-8', timeout: 5000 })",
+    reason: "The prefix is validated -c config pairs, dir is consumed by -C, and rev-parse --git-dir is literal. The shared runner rechecks the directory boundary.",
+  },
+  {
+    file: "git-hardening.js",
+    match: "execFileSync(getGitBinary(), DIRECT_CONFIG_ARGS, options)",
+    reason: "DIRECT_CONFIG_ARGS is the fixed config --list --null --show-scope read without includes, optionally followed by literal --name-only. It has no variable argv values.",
+  },
+  {
+    file: "git-hardening.js",
+    match: "execFileSync(getGitBinary(), [...DIRECT_CONFIG_ARGS, '--name-only'], options)",
+    reason: "DIRECT_CONFIG_ARGS is the fixed config --list --null --show-scope read without includes, optionally followed by literal --name-only. It has no variable argv values.",
   },
 ]
 

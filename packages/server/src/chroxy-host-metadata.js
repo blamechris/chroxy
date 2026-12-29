@@ -1,3 +1,4 @@
+import { execFileWithGitConfigSync } from './git-hardening.js'
 /**
  * chroxy-host-metadata — the identity of the Chroxy host that launched an agent
  * session (#6633).
@@ -14,7 +15,6 @@
  * identity via `git`), never passed through from the operator's shell — so they
  * are authoritative and can't be spoofed by a stray `CHROXY_HOST_*` export.
  */
-import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -52,7 +52,7 @@ function readPackageVersion() {
  * @param {string} [moduleDir] - injectable module directory (for tests)
  * @returns {{ sha?: string, branch?: string }}
  */
-export function readGitIdentity(exec = execFileSync, moduleDir = dirname(fileURLToPath(import.meta.url))) {
+export function readGitIdentity(exec = execFileWithGitConfigSync, moduleDir = dirname(fileURLToPath(import.meta.url))) {
   // Installed-as-a-dependency → never inspect the surrounding repo's git.
   if (moduleDir.split(/[/\\]/).includes('node_modules')) return {}
   const cwd = moduleDir

@@ -76,11 +76,6 @@ const GETTERS = [
 // kind of site (a real `join(tmpdir(), 'chroxy-byok-')`), is reported.
 const ex = (reason, site, count = 1) => ({ reason, site, count })
 const EXEMPT_LITERALS = new Map([
-  // `chroxy-pr-body-<random>.md` — a per-call random FILE written and read back
-  // inside one request; not a base a daemon validates or sweeps.
-  ['ws-file-ops/git.js|chroxy-pr-body-', ex('per-call random temp file, not a daemon base', 'TemplateElement>TemplateLiteral[1]>call:join@1>decl:bodyFile>VariableDeclaration')],
-  ['checkpoint-manager.js|chroxy-checkpoint/', ex('git tag name, not a path', 'TemplateElement>TemplateLiteral[1]>decl:tagName>VariableDeclaration')],
-  ['checkpoint-manager.js|chroxy-snapshot/', ex('git commit message, not a path', 'TemplateElement>TemplateLiteral[1]>ArrayExpression>call:execFileAsync@1>AwaitExpression>decl:ObjectPattern>VariableDeclaration')],
   ['docker-byok-session.js|/tmp/.chroxy-post-create-', ex('path inside the container, not the host tmpdir', 'Literal>decl:POST_CREATE_MARKER_PREFIX>VariableDeclaration')],
   ['docker-byok-session.js|chroxy-byok-snap:', ex('docker image tag', 'TemplateElement>TemplateLiteral[2]>return')],
   ['docker-byok-session.js|chroxy-byok-build:', ex('docker image tag', 'TemplateElement>TemplateLiteral[1]>return')],

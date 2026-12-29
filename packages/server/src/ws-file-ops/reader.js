@@ -1,12 +1,12 @@
+import { ISOLATED_GIT_ERROR, isolatedGitError } from '../session-isolation.js'
 import { stat, mkdir, realpath } from 'fs/promises'
 import { stillAuthorized } from '../connection-authority.js'
 import { constants as fsConstants } from 'fs'
 import { resolve, normalize, extname } from 'path'
-import { execFile as execFileCb } from 'child_process'
-import { promisify } from 'util'
 import { GET_DIFF_BASE_MAX_LENGTH } from '@chroxy/protocol'
 import { parseDiff, diffFileHeaderPaths } from '../diff-parser.js'
 import { GIT } from '../git.js'
+import { sessionGitConfigArgs, assertSessionGitConfig, execFileWithGitConfig as execFileAsync } from '../git-hardening.js'
 import { openNoFollow } from './open-nofollow.js'
 import { createLogger } from '../logger.js'
 import { isSafeArgvValue } from '../utils/argv-safety.js'
@@ -29,7 +29,6 @@ async function refuseNonRegular(fh) {
   }
 }
 
-const execFileAsync = promisify(execFileCb)
 
 // #8012 — the message read_file sends when the first `realpath()` failed with
 // one of these codes for a path INSIDE the project. Any other code, or any
@@ -68,7 +67,7 @@ const log = createLogger('ws')
 // is accepted by every git (an unknown key is ignored). `-c` must come BEFORE the
 // subcommand, so it is a separate piece of argv from the options after it.
 const DIFF_PIN_CONFIG = ['-c', 'diff.relative=false']
-const DIFF_HEADER_ARGS = ['--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-color']
+const DIFF_HEADER_ARGS = ['--src-prefix=a/', '--dst-prefix=b/', '--no-ext-diff', '--no-textconv', '--no-color']
 // Limits a diff to the directory git runs in (the session cwd). A fixed literal,
 // never client input.
 const DIFF_CWD_PATHSPEC = ['--', '.']
@@ -856,18 +855,26 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
    * repository, and several sessions can share one repository, so without it the
    * diff would include files belonging to a sibling's directory.
    */
-  async function getDiff(ws, base, sessionCwd, { confineToCwd = false } = {}) {
-    if (!sessionCwd) {
+  async function getDiff(ws, base, sessionCwd, { confineToCwd = false, isolated = false } = {}) {
+    if (!sessionCwd || isolated) {
       sendFn(ws, {
         type: 'diff_result',
         files: [],
-        error: 'Diff is not available in this mode',
+        error: isolated ? isolatedGitError(sessionCwd) : 'Diff is not available in this mode',
       })
       return
     }
 
     try {
       const cwdReal = await resolveSessionCwd(sessionCwd)
+      const gitConfig = await sessionGitConfigArgs(cwdReal, { execImpl })
+      try {
+        assertSessionGitConfig(gitConfig)
+      } catch (err) {
+        sendFn(ws, { type: 'diff_result', files: [], error: err.message })
+        return
+      }
+      const gitArgs = gitConfig.args
 
       // Check if the directory is a git repository before running git commands
       try {
@@ -879,7 +886,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
         // review downgrade was trying to avoid. Forcing C here makes the
         // classification locale-independent without touching any other git
         // invocation in this function (none of the others string-match stderr).
-        await execImpl(GIT, ['rev-parse', '--git-dir'], {
+        await execImpl(GIT, [...gitArgs, 'rev-parse', '--git-dir'], {
           cwd: cwdReal,
           timeout: 5000,
           env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
@@ -991,7 +998,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       const resolveCommit = async (rev) => {
         try {
           const { stdout } = await execImpl(
-            GIT, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`],
+            GIT, [...gitArgs, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`],
             { cwd: cwdReal, timeout: 5000 }
           )
           return stdout.trim() || null
@@ -1012,7 +1019,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
 
       let diffOutput = ''
       try {
-        const { stdout } = await execImpl(GIT, [...DIFF_PIN_CONFIG, 'diff', ...DIFF_HEADER_ARGS, ...(baseOid ? [baseOid] : []), ...(confineToCwd ? DIFF_CWD_PATHSPEC : [])], {
+        const { stdout } = await execImpl(GIT, [...gitArgs, ...DIFF_PIN_CONFIG, 'diff', ...DIFF_HEADER_ARGS, ...(baseOid ? [baseOid] : []), ...(confineToCwd ? DIFF_CWD_PATHSPEC : [])], {
           cwd: cwdReal,
           maxBuffer: 2 * 1024 * 1024,
           timeout: 10000,
@@ -1037,7 +1044,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       // Also get staged changes if the effective base is HEAD
       if (baseIsHead) {
         try {
-          const { stdout: stagedOutput } = await execImpl(GIT, [...DIFF_PIN_CONFIG, 'diff', ...DIFF_HEADER_ARGS, '--cached', 'HEAD', ...(confineToCwd ? DIFF_CWD_PATHSPEC : [])], {
+          const { stdout: stagedOutput } = await execImpl(GIT, [...gitArgs, ...DIFF_PIN_CONFIG, 'diff', ...DIFF_HEADER_ARGS, '--cached', 'HEAD', ...(confineToCwd ? DIFF_CWD_PATHSPEC : [])], {
             cwd: cwdReal,
             maxBuffer: 2 * 1024 * 1024,
             timeout: 10000,
@@ -1060,7 +1067,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       // An entry with no placeable path is left out too: "could not check" must
       // never read as "not in the config directory".
       if (files.length > 0) {
-        const { stdout: topOut } = await execImpl(GIT, ['rev-parse', '--show-toplevel'], {
+        const { stdout: topOut } = await execImpl(GIT, [...gitArgs, 'rev-parse', '--show-toplevel'], {
           cwd: cwdReal,
           timeout: 5000,
         })
@@ -1100,7 +1107,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       // Discover untracked files (new files not yet staged)
       try {
         const { stdout: untrackedOutput } = await execImpl(
-          GIT, ['ls-files', '--others', '--exclude-standard'],
+          GIT, [...gitArgs, 'ls-files', '--others', '--exclude-standard'],
           { cwd: cwdReal, maxBuffer: 512 * 1024, timeout: 5000 }
         )
         if (untrackedOutput.trim()) {
@@ -1191,7 +1198,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       sendFn(ws, {
         type: 'diff_result',
         files: [],
-        error: 'Failed to run git diff',
+        error: err.message?.startsWith(ISOLATED_GIT_ERROR) ? err.message : 'Failed to run git diff',
       })
     }
   }

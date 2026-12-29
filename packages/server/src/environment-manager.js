@@ -162,6 +162,7 @@ export class EnvironmentManager extends EventEmitter {
   async create({ name, cwd, image, memoryLimit, cpuLimit, resources, containerUser, compose, primaryService, devcontainer, workspacePVC } = {}) {
     if (!name?.trim()) throw new Error('Environment name is required')
     if (!cwd?.trim()) throw new Error('Environment cwd is required')
+    cwd = cwd.trim()
 
     // Merge devcontainer.json when requested (explicit opts win).
     // Parsing/validation logic lives in `devcontainer-config.js` so the
@@ -667,6 +668,11 @@ export class EnvironmentManager extends EventEmitter {
    */
   get(envId) {
     return this._environments.get(envId) || null
+  }
+
+  /** Host directory supplied to the backend as the workspace mount root. */
+  getHostMountCwd(envId) {
+    return this._environments.get(envId)?.cwd || null
   }
 
   /**

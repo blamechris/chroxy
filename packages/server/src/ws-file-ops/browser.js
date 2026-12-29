@@ -1,3 +1,4 @@
+import { isolatedGitError, assertHostGitAllowed } from '../session-isolation.js'
 import { readdir, stat, lstat, realpath } from 'fs/promises'
 import { readContainedTextFile, readContainedBytes } from '../utils/regular-file.js'
 import { homedir } from 'os'
@@ -948,6 +949,7 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
       const [realAbs, homeReal] = await Promise.all([gitProbeRealpath(kernelForm(trimmed, home)), gitProbeRealpath(home)])
       if (!isBrowsable(realAbs, homeReal, opts)) return null
       if (!(await stat(realAbs)).isDirectory()) return null
+      assertHostGitAllowed(realAbs)
       return await isGitRepo(realAbs)
     } catch {
       return null
@@ -977,6 +979,10 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
   }
 
   async function checkGitRepo(ws, requestedPath, requestId, opts = {}) {
+    if (opts.isolated) {
+      sendFn(ws, { type: 'git_repo_check_result', path: requestedPath, requestId, isGitRepo: null, error: isolatedGitError() })
+      return
+    }
     const trimmed = typeof requestedPath === 'string' ? requestedPath.trim() : ''
     if (!trimmed) return replyGitRepoCheck(ws, requestedPath, requestId, null)
     let pending = ws && typeof ws === 'object' ? inFlightChecks.get(ws) : undefined

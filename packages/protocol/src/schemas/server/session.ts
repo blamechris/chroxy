@@ -186,6 +186,8 @@ export const ServerFolderTrustResultSchema = z.object({
   ok: z.boolean(),
   status: z.enum(['trusted', 'untrusted']),
   error: z.string().optional(),
+  /** Set when the folder was trusted but a related follow-up step failed; trust itself was saved. */
+  warning: z.string().optional(),
   requestId: z.string().optional(),
 })
 

@@ -1,3 +1,4 @@
+import { assertSessionGitPrefix } from './test-helpers.js'
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs'
@@ -338,6 +339,7 @@ describe('pull request creation', () => {
   function execStub(onBranch) {
     const calls = []
     const fn = async (cmd, args) => {
+      if (cmd !== 'gh') args = assertSessionGitPrefix(args)
       calls.push(`${cmd} ${args.join(' ')}`)
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref' && args[2] === 'HEAD') { onBranch?.(); return { stdout: 'feature\n' } }
       if (args[0] === 'rev-parse') return { stdout: 'main\n' }

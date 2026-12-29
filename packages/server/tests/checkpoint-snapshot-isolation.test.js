@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, readdirSync } from
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { sessionGitConfigArgsSync } from '../src/git-hardening.js'
 import { CheckpointManager } from '../src/checkpoint-manager.js'
 import { GIT, disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
 
@@ -55,6 +56,8 @@ describe('git snapshot for a checkpoint', () => {
     root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-snapshot-')))
     privateTmp = join(root, 'tmp')
     mkdirSync(privateTmp, { recursive: true })
+    // Allocate the process-lifetime hooks directory before isolating per-snapshot temp files.
+    sessionGitConfigArgsSync(root)
     savedTemp = pointTempDirAt(privateTmp)
     repo = join(root, 'repo')
     mkdirSync(repo, { recursive: true })

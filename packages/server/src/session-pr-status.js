@@ -1,3 +1,5 @@
+import { execFileWithGitConfig } from './git-hardening.js'
+import { assertHostGitAllowed, sessionRunsIsolated, isolatedGitError } from './session-isolation.js'
 /**
  * Session → pull-request / CI status survey (#7344, display slice).
  *
@@ -72,14 +74,12 @@
  */
 
 import { SESSION_PR_NOT_A_REPO_REASON as NOT_A_REPO_REASON } from '@chroxy/protocol'
-import { execFile } from 'child_process'
-import { promisify } from 'util'
 import { parseGithubOwnerRepo } from './control-room/survey.js'
 import { EXEC_TIMEOUT_MS } from './control-room/constants.js'
 import { execFailureReason } from './utils/exec-failure-reason.js'
 import { isSafeArgvValue } from './utils/argv-safety.js'
 
-const execFileAsync = promisify(execFile)
+const execFileAsync = execFileWithGitConfig
 
 /** Output cap: one PR's JSON, rollup included, is small. */
 const EXEC_MAX_BUFFER = 8 * 1024 * 1024
@@ -517,11 +517,19 @@ export async function probeGh(execFn) {
  * @returns {Promise<object>} the snapshot (minus the wire `type`/`requestId`,
  *   which the handler adds).
  */
-export async function surveySessionPrStatus({ sessionId, cwd, _execFile = execFileAsync, _now = () => new Date() } = {}) {
+export async function surveySessionPrStatus({ sessionId, cwd, entry, _execFile = execFileAsync, _now = () => new Date() } = {}) {
   const snapshot = baseSnapshot(sessionId ?? null, _now().toISOString())
 
   if (typeof cwd !== 'string' || cwd.length === 0) {
     snapshot.reason = NO_CWD_REASON
+    return snapshot
+  }
+
+  try {
+    if (sessionRunsIsolated(entry)) throw new Error(isolatedGitError(cwd))
+    assertHostGitAllowed(cwd)
+  } catch (err) {
+    snapshot.reason = err.message
     return snapshot
   }
 

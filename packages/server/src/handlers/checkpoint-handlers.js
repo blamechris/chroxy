@@ -51,6 +51,7 @@ async function handleCreateCheckpoint(ws, client, msg, ctx) {
       sessionId: sid,
       resumeSessionId: entry.session.resumeSessionId,
       cwd: entry.cwd,
+      entry,
       name: typeof msg.name === 'string' ? msg.name.slice(0, 100) : undefined,
       description: typeof msg.description === 'string' ? msg.description.slice(0, 500) : undefined,
       messageCount: ctx.sessions.sessionManager.getHistoryCount(sid),
@@ -219,7 +220,7 @@ async function handleRestoreCheckpoint(ws, client, msg, ctx) {
       // still authorized: a refused or unauthorized restore must not cost the task its
       // session. The restore re-asserts the same authority itself (isAuthorized below).
       if (stillAuthorized(authorizedFor(ctx, client))) ctx.sessions.sessionManager?.releaseScheduledTaskLink?.(sid)
-      checkpoint = await ctx.services.checkpointManager.restoreCheckpoint(sid, msg.checkpointId, { isAuthorized: authorizedFor(ctx, client) })
+      checkpoint = await ctx.services.checkpointManager.restoreCheckpoint(sid, msg.checkpointId, { entry: currentEntry, isAuthorized: authorizedFor(ctx, client) })
     } else {
       checkpoint = ctx.services.checkpointManager.getCheckpoint(sid, msg.checkpointId)
       if (!checkpoint) throw new Error(`Checkpoint not found: ${msg.checkpointId}`)

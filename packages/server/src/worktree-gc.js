@@ -1,3 +1,5 @@
+import { execFileWithGitConfigSync } from './git-hardening.js'
+import { assertHostGitAllowed } from './session-isolation.js'
 // Worktree garbage-collector core (#5158).
 //
 // Reclaims git worktrees that were created + locked by an agent/orchestrator
@@ -24,7 +26,6 @@
 // This module is pure + dependency-injected (git exec, process.kill, fs) so it
 // is fully testable against real temp repos without poking the real home dir.
 
-import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { isAbsolute, join as joinPath, resolve as resolvePath } from 'node:path'
 import { chroxyWorktreeRepoPath } from '@chroxy/protocol/project'
@@ -53,11 +54,11 @@ const DEFAULT_MAX_LOCK_AGE_MS = 0
 // read as "keep" (the throw lands in isClean's / the caller's catch), not stall the
 // scheduler. Worktree GC keeps defaultGit (1 MB default buffer, no timeout).
 function strictGit(cwd, args) {
-  return execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 })
+  return execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 })
 }
 
 function defaultGit(cwd, args) {
-  return execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' })
+  return execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' })
 }
 
 /**
@@ -168,7 +169,7 @@ export function readLockReasonFromAdmin(worktreePath, deps = {}) {
  */
 export function planRepoGc(repoPath, deps = {}) {
   const {
-    git = (cwd, args) => execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' }),
+    git = (cwd, args) => execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' }),
     kill = process.kill,
     exists = existsSync,
     readLockReason = (wtPath) => readLockReasonFromAdmin(wtPath),
@@ -184,6 +185,7 @@ export function planRepoGc(repoPath, deps = {}) {
 
   let porcelain
   try {
+    assertHostGitAllowed(repoPath)
     porcelain = git(repoPath, ['worktree', 'list', '--porcelain'])
   } catch (err) {
     return { repo: repoPath, error: (err && err.message) || String(err), items: [] }
@@ -194,6 +196,10 @@ export function planRepoGc(repoPath, deps = {}) {
 
   entries.forEach((e, i) => {
     if (i === 0) return // main worktree — never GC the primary checkout
+    try { assertHostGitAllowed(e.path) } catch (err) {
+      items.push({ path: e.path, action: 'skip', skipReason: err.message })
+      return
+    }
     const dirGone = e.prunable || !exists(e.path)
 
     if (e.locked) {
@@ -251,7 +257,7 @@ export function planRepoGc(repoPath, deps = {}) {
 // `--ignored=matching` lists an ignored DIRECTORY once (a populated node_modules
 // is one line, not thousands) while `--untracked-files=all` still enumerates
 // every untracked file; any ignored entry at all still reads as not clean.
-const STRICT_STATUS_ARGS = ['-c', 'status.showUntrackedFiles=all', '-c', 'diff.ignoreSubmodules=none', 'status', '--porcelain', '--ignored=matching', '--untracked-files=all', '--ignore-submodules=none']
+const STRICT_STATUS_ARGS = ['-c', 'status.showUntrackedFiles=all', 'status', '--porcelain', '--ignored=matching', '--untracked-files=all']
 
 /**
  * `git -C <worktree> status --porcelain --ignored` → clean? null when it can't
@@ -264,10 +270,11 @@ const STRICT_STATUS_ARGS = ['-c', 'status.showUntrackedFiles=all', '-c', 'diff.i
  */
 function isClean(git, worktreePath, { strict = false } = {}) {
   try {
+    assertHostGitAllowed(worktreePath)
     // #9242 (strict): the removal guard must not depend on the user's or repo's git
     // configuration. `status.showUntrackedFiles=no` hides untracked AND ignored
-    // entries, and `diff.ignoreSubmodules` hides a dirty submodule; each would read
-    // a worktree holding real work as clean. The GC callers keep their historical
+    // entries. Populated submodules are kept by the filesystem check below.
+    // The GC callers keep their historical
     // command (strict=false) unchanged.
     const args = strict ? STRICT_STATUS_ARGS : ['status', '--porcelain', '--ignored']
     return git(worktreePath, args).trim().length === 0
@@ -331,6 +338,7 @@ function scanUnsavedWork(worktreePath, deps, firstOnly) {
     if (list.length < UNSAVED_SAMPLE_PER_KIND) list.push(path)
   }
   const done = () => ({ has: kinds.length > 0, kinds, samples })
+  try { assertHostGitAllowed(worktreePath) } catch { found('unreadable'); return done() }
   // A directory that is already gone (ENOENT, and only ENOENT) holds nothing that
   // removal could lose. Any other stat error (EACCES, EIO, an unmounted volume) is
   // "cannot tell", which is "keep".
@@ -523,12 +531,19 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
  * changes. A single `git worktree prune` reclaims all dir-gone admin refs.
  */
 export function applyPlan(repoPath, plan, deps = {}) {
-  const { git = (cwd, args) => execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' }) } = deps
+  const { git = (cwd, args) => execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' }) } = deps
   const results = []
   const pruneItems = []
   const unlockErrors = new Map() // item.path -> error message when its pre-prune unlock failed
 
   for (const item of plan.items) {
+    try {
+      assertHostGitAllowed(repoPath)
+      assertHostGitAllowed(item.path)
+    } catch (err) {
+      results.push({ path: item.path, action: item.action, ok: false, error: err.message })
+      continue
+    }
     if (item.action === 'remove') {
       let unlocked = false
       try {

@@ -1,20 +1,19 @@
+import { sessionRunsIsolated, isolatedGitError, assertHostGitAllowed } from './session-isolation.js'
 import { EventEmitter } from 'events'
 import { assertAuthorized } from './connection-authority.js'
 import { randomUUID } from 'crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync } from 'fs'
 import { join } from 'path'
-import { tmpdir } from 'os'
+import { createPrivateGitTempDir, verifyPrivateGitDir } from './git-private-dir.js'
 import { stripInheritedChroxySecrets } from './utils/spawn-env.js'
-import { execFile as execFileCb } from 'child_process'
-import { promisify } from 'util'
 import { writeFileRestricted } from './platform.js'
 import { GIT } from './git.js'
+import { sessionGitConfigArgs, assertSessionGitConfig, execFileWithGitConfig as execFileAsync } from './git-hardening.js'
 import { createLogger } from './logger.js'
 import { configPath } from './config-dir.js'
 
 const log = createLogger('checkpoint')
 
-const execFileAsync = promisify(execFileCb)
 
 // Resolve at call time, not module-load time, so tests that set
 // CHROXY_CONFIG_DIR in beforeEach are respected. Mirrors models.js and
@@ -124,7 +123,9 @@ export class CheckpointManager extends EventEmitter {
    *   this message; absent → the restore is files-only for this checkpoint.
    * @returns {Promise<object>} The created checkpoint
    */
-  async createCheckpoint({ sessionId, resumeSessionId, cwd, name, description, messageCount, boundaryMessageId, isAuthorized }) {
+  async createCheckpoint({ sessionId, resumeSessionId, cwd, name, description, messageCount, boundaryMessageId, isAuthorized, entry }) {
+    if (sessionRunsIsolated(entry)) throw new Error(isolatedGitError(cwd))
+    assertHostGitAllowed(cwd)
     const checkpoints = this._getCheckpoints(sessionId)
 
     const checkpoint = {
@@ -144,12 +145,14 @@ export class CheckpointManager extends EventEmitter {
     }
 
     // Capture git state if in a git repo
-    const isGit = await this._isGitRepo(cwd)
+    const gitConfig = await sessionGitConfigArgs(cwd)
+    assertSessionGitConfig(gitConfig)
+    const isGit = await this._isGitRepo(cwd, gitConfig)
     if (isGit) {
       const release = await acquireCwdLock(cwd)
       try {
         assertAuthorized(isAuthorized)
-        checkpoint.gitRef = await this._createGitSnapshot(cwd, checkpoint.id)
+        checkpoint.gitRef = await this._createGitSnapshot(cwd, checkpoint.id, gitConfig)
       } finally {
         release()
       }
@@ -245,11 +248,14 @@ export class CheckpointManager extends EventEmitter {
    * @returns {Promise<object>} The checkpoint data (including resumeSessionId
    *   and boundaryMessageId)
    */
-  async restoreCheckpoint(sessionId, checkpointId, { isAuthorized } = {}) {
+  async restoreCheckpoint(sessionId, checkpointId, { isAuthorized, entry } = {}) {
+    if (sessionRunsIsolated(entry)) throw new Error(isolatedGitError(entry.cwd))
     const checkpoint = this.getCheckpoint(sessionId, checkpointId)
     if (!checkpoint) {
       throw new Error(`Checkpoint not found: ${checkpointId}`)
     }
+
+    assertHostGitAllowed(checkpoint.cwd)
 
     // Restore git state if snapshot exists
     if (checkpoint.gitRef) {
@@ -313,9 +319,12 @@ export class CheckpointManager extends EventEmitter {
 
   // -- Git operations --
 
-  async _isGitRepo(cwd) {
+  async _isGitRepo(cwd, gitConfig = null) {
+    gitConfig ||= await sessionGitConfigArgs(cwd)
+    assertSessionGitConfig(gitConfig)
+    const gitArgs = gitConfig.args
     try {
-      await execFileAsync(GIT, ['rev-parse', '--is-inside-work-tree'], { cwd })
+      await execFileAsync(GIT, [...gitArgs, 'rev-parse', '--is-inside-work-tree'], { cwd })
       return true
     } catch {
       return false
@@ -339,47 +348,53 @@ export class CheckpointManager extends EventEmitter {
    * content is not captured. It never modifies refs/stash. The per-cwd mutex in
    * the caller serialises snapshots of one directory.
    */
-  async _createGitSnapshot(cwd, checkpointId) {
+  async _createGitSnapshot(cwd, checkpointId, gitConfig = null) {
+    gitConfig ||= await sessionGitConfigArgs(cwd)
+    assertSessionGitConfig(gitConfig)
+    const gitArgs = gitConfig.args
     const tagName = `chroxy-checkpoint/${checkpointId}`
     // A private directory (mode 0700) holds the temporary index, so no other user
     // can read the staged content or swap the file.
-    const indexDir = mkdtempSync(join(tmpdir(), 'ckpt-snapshot-'))
+    const indexDir = createPrivateGitTempDir()
     const indexFile = join(indexDir, 'index')
 
     try {
       const { stdout: status } = await execFileAsync(
-        GIT, ['status', '--porcelain', '--', '.'],
+        GIT, [...gitArgs, 'status', '--porcelain', '--', '.'],
         { cwd }
       )
 
       if (!status.trim()) {
         // Nothing under cwd has changed — tag HEAD directly
-        await execFileAsync(GIT, ['tag', tagName, 'HEAD'], { cwd })
+        await execFileAsync(GIT, [...gitArgs, 'tag', tagName, 'HEAD'], { cwd })
         return tagName
       }
 
       // git-only child: the per-session names are removed from the copy.
       const env = stripInheritedChroxySecrets({ ...process.env })
       env.GIT_INDEX_FILE = indexFile
+      verifyPrivateGitDir(indexDir)
 
       // Seed the private index from HEAD, then stage everything under cwd.
-      await execFileAsync(GIT, ['read-tree', 'HEAD'], { cwd, env })
-      await execFileAsync(GIT, ['add', '-A', '--', '.'], { cwd, env })
+      await execFileAsync(GIT, [...gitArgs, 'read-tree', 'HEAD'], { cwd, env })
+      verifyPrivateGitDir(indexDir)
+      await execFileAsync(GIT, [...gitArgs, 'add', '-A', '--', '.'], { cwd, env })
 
+      verifyPrivateGitDir(indexDir)
       // Write the resulting tree as an object
       const { stdout: snapshotTree } = await execFileAsync(
-        GIT, ['write-tree'],
+        GIT, [...gitArgs, 'write-tree'],
         { cwd, env }
       )
 
       // Create a dangling commit from the snapshot tree
       const { stdout: snapshotSha } = await execFileAsync(
-        GIT, ['commit-tree', snapshotTree.trim(), '-p', 'HEAD', '-m', `chroxy-snapshot/${checkpointId}`],
+        GIT, [...gitArgs, 'commit-tree', snapshotTree.trim(), '-p', 'HEAD', '-m', `chroxy-snapshot/${checkpointId}`],
         { cwd }
       )
 
       // Tag the snapshot commit for stable retrieval
-      await execFileAsync(GIT, ['tag', tagName, snapshotSha.trim()], { cwd })
+      await execFileAsync(GIT, [...gitArgs, 'tag', tagName, snapshotSha.trim()], { cwd })
 
       return tagName
     } catch (err) {
@@ -405,6 +420,9 @@ export class CheckpointManager extends EventEmitter {
    *      to overwrite all files in the working tree with the snapshot state.
    */
   async _restoreGitSnapshot(cwd, gitRef) {
+    const gitConfig = await sessionGitConfigArgs(cwd)
+    assertSessionGitConfig(gitConfig)
+    const gitArgs = gitConfig.args
     // #5335: we auto-stash the user's pending changes BEFORE resolving the tag.
     // If anything after the stash fails (e.g. a corrupt/missing ref), the work
     // would be silently orphaned in a stash. Track whether we stashed so the
@@ -413,22 +431,22 @@ export class CheckpointManager extends EventEmitter {
     try {
       // Stash any pending changes before restoring
       const { stdout: status } = await execFileAsync(
-        GIT, ['status', '--porcelain'],
+        GIT, [...gitArgs, 'status', '--porcelain'],
         { cwd }
       )
 
       if (status.trim()) {
-        await execFileAsync(GIT, ['stash', 'push', '-u', '-m', 'chroxy: auto-stash before rewind'], { cwd })
+        await execFileAsync(GIT, [...gitArgs, 'stash', 'push', '-u', '-m', 'chroxy: auto-stash before rewind'], { cwd })
         stashed = true
       }
 
       // Resolve the tag to the snapshot commit SHA
       const { stdout: snapshotSha } = await execFileAsync(
-        GIT, ['rev-parse', gitRef],
+        GIT, [...gitArgs, 'rev-parse', gitRef],
         { cwd }
       )
       const { stdout: headCommit } = await execFileAsync(
-        GIT, ['rev-parse', 'HEAD'],
+        GIT, [...gitArgs, 'rev-parse', 'HEAD'],
         { cwd }
       )
 
@@ -445,7 +463,7 @@ export class CheckpointManager extends EventEmitter {
       // Checkout all files from the snapshot commit tree into the working tree.
       // This handles both tracked modifications and files that were untracked
       // at checkpoint time (they were staged and committed into the snapshot).
-      await execFileAsync(GIT, ['checkout', resolvedSha, '--', '.'], { cwd })
+      await execFileAsync(GIT, [...gitArgs, 'checkout', resolvedSha, '--', '.'], { cwd })
     } catch (err) {
       log.warn(`Failed to restore git snapshot: ${err.message}`)
       // #5335: don't strand the auto-stashed changes. The common failure mode
@@ -453,7 +471,7 @@ export class CheckpointManager extends EventEmitter {
       // ran — so the tree is clean and the stash pops back cleanly.
       if (stashed) {
         try {
-          await execFileAsync(GIT, ['stash', 'pop'], { cwd })
+          await execFileAsync(GIT, [...gitArgs, 'stash', 'pop'], { cwd })
         } catch (popErr) {
           // Pop failed (rare: a conflicting checkout ran before the failure).
           // Point the user at the stash so the work isn't lost.
@@ -473,7 +491,10 @@ export class CheckpointManager extends EventEmitter {
   // (e.g. a transient lock) so the caller can record it for retry.
   async _deleteGitRef(cwd, gitRef) {
     try {
-      await execFileAsync(GIT, ['tag', '-d', gitRef], { cwd })
+      const gitConfig = await sessionGitConfigArgs(cwd)
+      assertSessionGitConfig(gitConfig)
+      const gitArgs = gitConfig.args
+      await execFileAsync(GIT, [...gitArgs, 'tag', '-d', gitRef], { cwd })
       return true
     } catch (err) {
       // "tag '...' not found" → already gone; treat as success.

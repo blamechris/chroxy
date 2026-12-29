@@ -34,6 +34,7 @@ import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { claudeConfigDir } from './utils/claude-config-dir.js'
 import { readTrustedProjectSettings } from './folder-trust.js'
+import { assertHostGitAllowed } from './session-isolation.js'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { createLogger } from './logger.js'
@@ -468,6 +469,9 @@ export class StatusLineManager extends EventEmitter {
    * @returns {Promise<{active:boolean, text:string, result:object|null}>}
    */
   async run(ctx) {
+    try { assertHostGitAllowed(ctx?.cwd) } catch {
+      return { active: false, text: '', result: null, fromProject: false }
+    }
     const { config, fromProject } = await this._resolve(ctx?.cwd)
     if (!config) return { active: false, text: '', result: null, fromProject: false }
 
@@ -479,6 +483,10 @@ export class StatusLineManager extends EventEmitter {
       env = undefined
     }
 
+    // Settings resolution can yield while a session registers its folder.
+    try { assertHostGitAllowed(ctx?.cwd) } catch {
+      return { active: false, text: '', result: null, fromProject: false }
+    }
     const result = await runStatusLineCommand({
       command: config.command,
       cwd: ctx.cwd,

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
 import { rmSync } from 'node:fs'
@@ -8,6 +9,15 @@ import { GIT as _GIT } from '../src/git.js'
 
 // Re-export GIT from the source module so test files can import it from here
 export { GIT } from '../src/git.js'
+
+// Retain exact subcommand assertions while also verifying the session config prefix.
+export function assertSessionGitPrefix(args) {
+  if (args[0] === 'config') return args
+  assert.deepEqual(args.slice(0, 4), ['-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never'])
+  let offset = 4
+  while (args[offset] === '-c' && args[offset + 1] !== 'diff.relative=false') offset += 2
+  return args.slice(offset)
+}
 
 // #6075: many server tests create a throwaway git repo and rm it in teardown.
 // git spawns a DETACHED background `gc --auto` / `maintenance run --auto` after

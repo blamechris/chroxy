@@ -1,3 +1,4 @@
+import { sessionRunsIsolated } from '../session-isolation.js'
 /**
  * File operations and git command handlers.
  *
@@ -80,6 +81,7 @@ function handleCheckGitRepo(ws, client, msg, ctx) {
   ctx.services.fileOps.checkGitRepo(ws, msg.path, msg.requestId, {
     config: ctx.services.config,
     bound: false,
+    isolated: sessionRunsIsolated(resolveSession(ctx, msg, client)),
   })
 }
 
@@ -133,41 +135,45 @@ function handleMemoryRead(ws, client, msg, ctx) {
   ctx.services.fileOps.readMemory(ws, entry?.cwd || null, msg.requestId, { confineToProject: isBoundClient(client) })
 }
 
+function gitWorktreeOptions(entry, client) {
+  return {
+    confineToCwd: isBoundClient(client),
+    isolated: sessionRunsIsolated(entry),
+    ...(entry?.worktreePath ? { worktreeRoot: entry.worktreePath } : {}),
+  }
+}
+
 function handleGetDiff(ws, client, msg, ctx) {
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.getDiff(ws, msg.base, entry?.cwd || null, { confineToCwd: isBoundClient(client) })
+  ctx.services.fileOps.getDiff(ws, msg.base, entry?.cwd || null, gitWorktreeOptions(entry, client))
 }
 
 function handleGitStatus(ws, client, msg, ctx) {
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitStatus(ws, entry?.cwd || null, { confineToCwd: isBoundClient(client), ...gitWorktreeOptions(entry) })
+  ctx.services.fileOps.gitStatus(ws, entry?.cwd || null, gitWorktreeOptions(entry, client))
 }
 
 function handleGitBranches(ws, client, msg, ctx) {
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitBranches(ws, entry?.cwd || null, { confineToCwd: isBoundClient(client), ...gitWorktreeOptions(entry) })
-}
-
-function gitWorktreeOptions(entry) {
-  return entry?.worktreePath ? { worktreeRoot: entry.worktreePath } : {}
+  ctx.services.fileOps.gitBranches(ws, entry?.cwd || null, gitWorktreeOptions(entry, client))
 }
 
 function handleGitStage(ws, client, msg, ctx) {
   if (rejectMutationIfBound(ws, client, msg, ctx, 'git_stage')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitStage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry))
+  ctx.services.fileOps.gitStage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry, client))
 }
 
 function handleGitUnstage(ws, client, msg, ctx) {
   if (rejectMutationIfBound(ws, client, msg, ctx, 'git_unstage')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitUnstage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry))
+  ctx.services.fileOps.gitUnstage(ws, msg.files, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry, client))
 }
 
 function handleGitCommit(ws, client, msg, ctx) {
   if (rejectMutationIfBound(ws, client, msg, ctx, 'git_commit')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.gitCommit(ws, msg.message, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry))
+  ctx.services.fileOps.gitCommit(ws, msg.message, entry?.cwd || null, authorizedFor(ctx, client), gitWorktreeOptions(entry, client))
 }
 
 function handleGitCreatePr(ws, client, msg, ctx) {
@@ -181,7 +187,7 @@ function handleGitCreatePr(ws, client, msg, ctx) {
     { title: msg.title, body: msg.body, base: msg.base, draft: msg.draft },
     entry?.cwd || null,
     authorizedFor(ctx, client),
-    gitWorktreeOptions(entry),
+    gitWorktreeOptions(entry, client),
   )
 }
 

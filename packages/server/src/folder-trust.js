@@ -51,6 +51,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { Worker, SHARE_ENV } from 'node:worker_threads'
 import { configPath } from './config-dir.js'
+import { releaseIsolatedRoot } from './session-isolation.js'
 import { claudeConfigDir } from './utils/claude-config-dir.js'
 import { canonicalJson, sha256Hex, withTrustStoreLock, writeFileAtomic0600 } from './byok-mcp-trust.js'
 import { redactMcpUrl } from './byok-mcp-config.js'
@@ -1532,12 +1533,17 @@ export async function trustFolder(cwd, expectedDigest) {
       files: scan.files,
       trustedAt: new Date().toISOString(),
     })
+    let warning
     try {
       saveFolderTrustRecords(records)
+      try { releaseIsolatedRoot(scan.realPath) } catch (err) {
+        warning = `Folder trust saved, but isolation release failed: ${err.message}`
+        log.warn(warning)
+      }
     } finally {
       invalidateFolderTrustCache()
     }
-    return { ok: true, status: 'trusted', ...base }
+    return { ok: true, status: 'trusted', ...base, ...(warning ? { warning } : {}) }
   })
 }
 
