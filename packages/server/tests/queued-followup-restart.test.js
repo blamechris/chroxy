@@ -56,7 +56,12 @@ const tick = () => new Promise((resolve) => process.nextTick(resolve))
 
 describe('a follow-up still queued across a daemon restart (#9802)', () => {
   const managers = []
-  afterEach(() => { for (const m of managers.splice(0)) m.destroyAll() })
+  afterEach(async () => {
+    for (const m of managers.splice(0)) {
+      m.destroyAll()
+      await m._persistence.whenIdle()
+    }
+  })
 
   function start(stateFilePath) {
     const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: '/tmp', stateFilePath })
@@ -170,7 +175,7 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
     const after = restart(ctx)
     const frame = snapshotFrame(after)
     assert.deepEqual(frame.daemonClientMessageIds, ['srv-existing'])
-    assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'srv-existing', reason: 'daemon_restarted', origin: 'daemon' }])
+    assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'srv-existing', reason: 'daemon_restarted', origin: 'daemon', attempt: 2 }])
     assert.equal(after.session.outgoingQueueLength, 0)
   })
 
@@ -265,7 +270,7 @@ describe('a follow-up still queued across a daemon restart (#9802)', () => {
       const after = restart(busyWithB())
       assert.equal(userEntry(after, 'm-B').notSentReason, 'daemon_restarted')
       const frame = snapshotFrame(after)
-      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'daemon_restarted', origin: 'user' }])
+      assert.deepEqual(frame.droppedNotSent, [{ clientMessageId: 'm-B', reason: 'daemon_restarted', origin: 'user', attempt: 2 }])
       assert.deepEqual(frame.droppedClientMessageIds, ['m-B'], 'the id list still names it, for a client that does not know the reason')
       assert.equal(frame.notSentClientMessageIds, undefined, 'it is not a Stop discard')
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, true)

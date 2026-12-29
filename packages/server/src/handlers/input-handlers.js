@@ -6,6 +6,7 @@
  *          notification_prefs_set (#4541)
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { allocateInputAttempt } from '../input-attempt-sequence.js'
 import { isServerAssignedMessageId } from '../server-assigned-message-id.js'
 import { authorizedFor, stillAuthorized } from '../connection-authority.js'
 import { InputContextEnvelopeSchema } from '@chroxy/protocol/schemas'
@@ -237,11 +238,12 @@ function sendInputAck(ws, ctx, record, overrides = {}) {
   })
 }
 
-function sendInputRejectionAck(ws, ctx, sessionId, msg, reason, message) {
+function sendInputRejectionAck(ws, ctx, sessionId, msg, reason, message, attempt) {
   if (!isWellFormedClientMessageId(msg.clientMessageId)) return
   const parsedContext = msg.context ? InputContextEnvelopeSchema.safeParse(msg.context) : null
   sendInputAck(ws, ctx, {
     sessionId,
+    attempt,
     clientMessageId: msg.clientMessageId,
     contextItemIds: parsedContext?.success ? parsedContext.data.items.map((item) => item.id) : null,
     status: 'rejected',
@@ -423,11 +425,11 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
   // `/model` would otherwise become the session's title and use up its label).
   const messageId = resolveUserInputId(msg.clientMessageId)
   const sm = ctx.sessions.sessionManager
-  sm.recordUserInput(sessionId, text, messageId, { autoLabel: false })
+  sm.recordUserInput(sessionId, text, messageId, { autoLabel: false, attempt: inputRecord?.attempt })
   sm.touchActivity(sessionId)
   ctx.transport.updatePrimary(sessionId, client.id)
   ctx.transport.broadcast(
-    { type: 'user_input', sessionId, clientId: client.id, text, messageId, timestamp: Date.now() },
+    { type: 'user_input', sessionId, clientId: client.id, text, messageId, ...(inputRecord?.attempt ? { attempt: inputRecord.attempt } : {}), timestamp: Date.now() },
     (c) => c.id !== client.id,
   )
   const notice = changed
@@ -514,12 +516,19 @@ async function handleInput(ws, client, msg, ctx) {
   const supportsInputAck = !!msg.context
     || client.clientCapabilities?.has?.('input_context_v1') === true
 
+  // Allocate before any acknowledgement path, including pre-admission refusals.
+  // Persist before exposing the number so history eviction and a restart cannot reuse it.
+  const attempt = allocateInputAttempt(entry.session, ctx.sessions.sessionManager.getHistory?.(targetSessionId) ?? [])
+  if (ctx.sessions.sessionManager._flushPersistOrWarn?.(targetSessionId) === false) {
+    throw new Error('Could not persist input admission sequence')
+  }
+
   if (attachments?.length) {
     const err = validateAttachments(attachments)
     if (err) {
       sendSessionError(ws, ctx, `Invalid attachment: ${err}`)
       if (supportsInputAck) {
-        sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'invalid_attachment', `Invalid attachment: ${err}`)
+        sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'invalid_attachment', `Invalid attachment: ${err}`, attempt)
       }
       return
     }
@@ -538,6 +547,7 @@ async function handleInput(ws, client, msg, ctx) {
       const record = isWellFormedClientMessageId(msg.clientMessageId)
         ? {
             sessionId: targetSessionId,
+            attempt,
             clientMessageId: msg.clientMessageId,
             contextItemIds: null,
             status: 'rejected',
@@ -555,6 +565,7 @@ async function handleInput(ws, client, msg, ctx) {
       if (isWellFormedClientMessageId(msg.clientMessageId)) {
         sendInputAck(ws, ctx, {
           sessionId: targetSessionId,
+          attempt,
           clientMessageId: msg.clientMessageId,
           contextItemIds: null,
           status: 'rejected',
@@ -568,6 +579,7 @@ async function handleInput(ws, client, msg, ctx) {
       if (isWellFormedClientMessageId(msg.clientMessageId)) {
         sendInputAck(ws, ctx, {
           sessionId: targetSessionId,
+          attempt,
           clientMessageId: msg.clientMessageId,
           contextItemIds: null,
           status: 'rejected',
@@ -647,7 +659,7 @@ async function handleInput(ws, client, msg, ctx) {
     ctx.sessions.sessionManager?.recordUserIntent?.(targetSessionId)
     sendSessionError(ws, ctx, 'Session is paused — cost budget exceeded. Use "Resume Budget" to continue.')
     if (supportsInputAck) {
-      sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'budget_paused', 'The input was not dispatched because the session budget is paused.')
+      sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'budget_paused', 'The input was not dispatched because the session budget is paused.', attempt)
     }
     return
   }
@@ -658,7 +670,7 @@ async function handleInput(ws, client, msg, ctx) {
     if (primaryClientId && primaryClientId !== client.id) {
       ctx.transport.send(ws, buildInputConflictError(targetSessionId, msg.clientMessageId))
       if (supportsInputAck) {
-        sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'input_conflict', INPUT_CONFLICT_CROSS_DEVICE_MESSAGE)
+        sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'input_conflict', INPUT_CONFLICT_CROSS_DEVICE_MESSAGE, attempt)
       }
       return
     }
@@ -710,6 +722,7 @@ async function handleInput(ws, client, msg, ctx) {
   if (reservation.capacity) {
     sendInputAck(ws, ctx, {
       sessionId: targetSessionId,
+      attempt,
       clientMessageId: msg.clientMessageId,
       contextItemIds: null,
       status: 'rejected',
@@ -721,6 +734,7 @@ async function handleInput(ws, client, msg, ctx) {
     return
   }
   const inputRecord = reservation.record
+  if (inputRecord) inputRecord.attempt = attempt
 
   // #8301 / #8329: a person just typed into this session. Record the INTENT here,
   // once the input is a NEW one (the empty-input return and the duplicate /
@@ -812,23 +826,10 @@ async function handleInput(ws, client, msg, ctx) {
   // Rejection paths return without calling recordHistoryEntry().
   // touchActivity moves with it so a rejected message doesn't bump the
   // session's activity timestamp.
-  // Identity is local to the session and survives dedup expiry and history trimming.
-  // A candidate is carried through the provider queue; only admission commits it.
-  const attempts = entry.session._inputAttempts ??= new Map()
-  let highestAttempt = attempts.get(messageId) ?? 0
-  for (const row of ctx.sessions.sessionManager.getHistory?.(targetSessionId) ?? []) {
-    if (row.messageId === messageId && Number.isSafeInteger(row.attempt)) highestAttempt = Math.max(highestAttempt, row.attempt)
-  }
-  const attempt = highestAttempt + 1
-  const commitAttempt = () => {
-    attempts.set(messageId, Math.max(attempts.get(messageId) ?? 0, attempt))
-    if (inputRecord) inputRecord.attempt = attempt
-  }
   let _historyRecorded = false
   function recordHistoryEntry(text) {
     if (_historyRecorded) return
     _historyRecorded = true
-    commitAttempt()
     ctx.sessions.sessionManager.recordUserInput(
       targetSessionId,
       buildHistoryText(text, directAttachmentCount, contextCount),
@@ -1144,7 +1145,6 @@ async function handleInput(ws, client, msg, ctx) {
       sm.markUserInputNotSent?.(targetSessionId, messageId, 'refused', attempt)
     }
     if (accepted) {
-      commitAttempt()
       inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
       if (afterQueued && !queuedOutcomeAcks) return
       sendInputAck(ws, ctx, inputRecord, afterQueued ? { afterQueued: true } : {})

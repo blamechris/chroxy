@@ -373,6 +373,7 @@ export function markFollowUpNotSent(
   if (id === undefined) return messages
   const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id)
   if (at === -1) return messages
+  if (messages[at]!.attempt === undefined && messages[at]!.notSent !== undefined) return messages
   if (attempt !== undefined) {
     const updated = applyAttemptState(messages[at]!, attempt, reason)
     return updated === messages[at] ? messages : messages.map((m, i) => i === at ? updated : m)
@@ -598,7 +599,7 @@ export function stashClearedQueue(
 function buildDiscardNotice(clientMessageId: string | undefined, cause: string = NOT_SENT_INTERRUPTED, origin?: 'daemon' | 'user', attempt?: number) {
   return (state: DiscardNoticeState, now: number): DiscardNoticePatch | null => {
     const known = state.messages.find((m) => m.id === clientMessageId && m.type === 'user_input')?.attempt
-    if (attempt !== undefined && known !== undefined && attempt < known) return null
+    if (known !== undefined && (attempt === undefined || attempt < known)) return null
     // A dequeue with no id (FIFO head) is only meaningful against the live
     // queue; the stash is keyed by id and must never be consumed positionally.
     const live =
@@ -1071,6 +1072,9 @@ export function handleMessageDequeued(
       ? {
           reconcileMessages: (messages: ChatMessage[], queue: readonly QueuedSessionMessage[] = []) => {
             if (origin === 'daemon' || queue.some((m) => m.clientMessageId === clientMessageId && m.origin === 'daemon')) return messages
+            const heldAttempt = messages.find((m) => m.type === 'user_input' && m.id === clientMessageId)?.attempt
+            const incomingAttempt = inputAttempt(msg.attempt)
+            if (heldAttempt !== undefined && (incomingAttempt === undefined || incomingAttempt < heldAttempt)) return messages
             const dropped = droppedReasonOf(msg.notSentReason)
             return dropped !== null
               ? markFollowUpNotSent(messages, clientMessageId, dropped, inputAttempt(msg.attempt))
@@ -1251,6 +1255,7 @@ export function handleOutgoingQueueSnapshot(
     daemonIds.has(id) || isServerAssignedMessageId(id) || origins.get(id) === 'daemon' || stored === 'daemon'
       ? 'daemon' as const : origins.get(id) ?? stored ?? (Array.isArray(msg.daemonClientMessageIds) ? 'user' as const : undefined)
   const reasons = new Map<string, DequeueReason>()
+  const dequeueAttempts = new Map<string, number | undefined>()
   if (Array.isArray(msg.recentlyDequeued)) {
     for (const r of msg.recentlyDequeued as unknown[]) {
       if (!r || typeof r !== 'object') continue
@@ -1259,6 +1264,7 @@ export function handleOutgoingQueueSnapshot(
       if (!(DEQUEUE_REASONS as readonly unknown[]).includes(reason)) continue
       // Newest last: a later record of the same id wins.
       reasons.set(clientMessageId, reason as DequeueReason)
+      dequeueAttempts.set(clientMessageId, inputAttempt((r as Record<string, unknown>).attempt))
     }
   }
   // #9795 — the daemon's durable list of follow-ups its history marks "not sent". A held
@@ -1275,6 +1281,14 @@ export function handleOutgoingQueueSnapshot(
   // #9981 — the per-id reason an up-to-date daemon names. An older daemon sends none: those ids
   // keep today's reason-less behaviour.
   const droppedReasons = parseDroppedNotSent(msg.droppedNotSent)
+  const droppedAttempts = new Map<string, number | undefined>()
+  if (Array.isArray(msg.droppedNotSent)) {
+    for (const entry of msg.droppedNotSent) {
+      if (entry && typeof entry === 'object' && typeof entry.clientMessageId === 'string') {
+        droppedAttempts.set(entry.clientMessageId, inputAttempt(entry.attempt))
+      }
+    }
+  }
   for (const id of droppedReasons.keys()) if (!droppedIds.includes(id)) droppedIds.push(id)
   for (const id of droppedIds) if (!reasons.has(id)) reasons.set(id, 'cancelled')
   const droppedSet = new Set(droppedIds)
@@ -1289,12 +1303,15 @@ export function handleOutgoingQueueSnapshot(
         !queuedIds.has(m.clientMessageId) &&
         (m.status === 'confirmed' || m.cancelRequested === true || reasons.has(m.clientMessageId)),
     )
+  const listedAttempt = (id: string) => inputAttempt((msg.attempts as Record<string, unknown> | undefined)?.[id])
+  const droppedAttempt = (id: string) => droppedAttempts.has(id) ? droppedAttempts.get(id) : listedAttempt(id)
+  const departureAttempt = (id: string) => dequeueAttempts.has(id) ? dequeueAttempts.get(id) : listedAttempt(id)
   const dequeueFor = (m: QueuedSessionMessage) =>
     handleMessageDequeued(
       {
         sessionId,
         clientMessageId: m.clientMessageId,
-        attempt: (msg.attempts as Record<string, unknown> | undefined)?.[m.clientMessageId as string],
+        attempt: departureAttempt(m.clientMessageId as string),
         origin: originOf(m.clientMessageId as string, m.origin),
         reason: reasons.get(m.clientMessageId as string) ?? 'flush',
       },
@@ -1306,11 +1323,10 @@ export function handleOutgoingQueueSnapshot(
       ? {
           reconcileMessages: (messages: ChatMessage[], queue: readonly QueuedSessionMessage[] = []) => {
             const isDaemon = (id: string) => originOf(id, queue.find((m) => m.clientMessageId === id)?.origin) === 'daemon'
-            const snapshotAttempt = (id: string) => inputAttempt((msg.attempts as Record<string, unknown> | undefined)?.[id])
-            const isOlder = (id: string) => {
+            const snapshotAttempt = (id: string) => listedAttempt(id)
+            const isOlder = (id: string, incoming: number | undefined) => {
               const held = messages.find((m) => m.id === id && m.type === 'user_input')?.attempt
-              const incoming = snapshotAttempt(id)
-              return held !== undefined && incoming !== undefined && incoming < held
+              return held !== undefined && (incoming === undefined || incoming < held)
             }
             let marked = messages.map((m) => {
               if (m.type !== 'user_input' || !queuedIds.has(m.id)) return m
@@ -1318,12 +1334,12 @@ export function handleOutgoingQueueSnapshot(
               return attempt === undefined ? m : applyAttemptState(m, attempt)
             })
             if (marked.every((m, i) => m === messages[i])) marked = messages
-            for (const id of removeIds) if (!isDaemon(id) && !isOlder(id)) marked = removeFollowUpBubble(marked, id)
+            for (const id of removeIds) if (!isDaemon(id) && !isOlder(id, departureAttempt(id))) marked = removeFollowUpBubble(marked, id)
             for (const id of droppedIds) {
-              if (isDaemon(id) || isOlder(id)) continue
+              if (isDaemon(id) || isOlder(id, droppedAttempt(id))) continue
               const before = marked
               const known = droppedReasons.get(id)
-              marked = markFollowUpNotSent(marked, id, known ?? NOT_SENT_START_FAILED, snapshotAttempt(id))
+              marked = markFollowUpNotSent(marked, id, known ?? NOT_SENT_START_FAILED, droppedAttempt(id))
               // A mark an older daemon's legacy list left (unattributed) is upgraded once the named reason
               // arrives; an attributed mark is never overridden, and a legacy-only snapshot never downgrades one.
               if (known !== undefined) {
@@ -1337,7 +1353,7 @@ export function handleOutgoingQueueSnapshot(
               // (an older daemon): a named reason is attributed, so start_failed gets its notice.
               if (known === undefined && marked !== before) marked = marked.map((m) => (m.id === id && m.type === 'user_input' ? { ...m, notSentUnattributed: true } : m))
             }
-            for (const id of notSentIds) if (!isDaemon(id) && !isOlder(id)) marked = markFollowUpNotSent(marked, id, NOT_SENT_INTERRUPTED, snapshotAttempt(id))
+            for (const id of notSentIds) if (!isDaemon(id) && !isOlder(id, snapshotAttempt(id))) marked = markFollowUpNotSent(marked, id, NOT_SENT_INTERRUPTED, snapshotAttempt(id))
             return settleReplayedDiscardNotices(marked) ?? marked
           },
         }

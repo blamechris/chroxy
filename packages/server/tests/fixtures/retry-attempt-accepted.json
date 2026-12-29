@@ -18,7 +18,7 @@
         "sessionId": "s1",
         "origin": "user",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "text": "second",
         "queueLength": 1
       },
@@ -26,7 +26,7 @@
         "type": "input_ack",
         "sessionId": "s1",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "status": "queued",
         "delivery": "queued",
         "retrySafe": false,
@@ -50,7 +50,7 @@
         "sessionId": "s1",
         "origin": "user",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "text": "second",
         "queueLength": 1
       },
@@ -60,7 +60,7 @@
         "clientId": "c1",
         "text": "second",
         "messageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "timestamp": 1
       }
     ],
@@ -81,7 +81,7 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "sessionId": "s1",
         "historySeq": 2
       }
@@ -102,14 +102,14 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "sessionId": "s1"
       }
     ],
     "snapshot": {
       "type": "outgoing_queue_snapshot",
       "attempts": {
-        "b1": 1
+        "b1": 2
       },
       "queuedClientMessageIds": [
         "b1"
@@ -127,7 +127,7 @@
         "sessionId": "s1",
         "origin": "user",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "queueLength": 0,
         "reason": "flush"
       },
@@ -136,7 +136,7 @@
         "sessionId": "s1",
         "origin": "user",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "queueLength": 0,
         "reason": "cancelled",
         "notSentReason": "refused"
@@ -145,7 +145,7 @@
         "type": "input_ack",
         "sessionId": "s1",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "status": "rejected",
         "delivery": "not_dispatched",
         "retrySafe": true,
@@ -163,7 +163,7 @@
         "sessionId": "s1",
         "origin": "user",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "queueLength": 0,
         "reason": "flush"
       },
@@ -172,7 +172,7 @@
         "sessionId": "s1",
         "origin": "user",
         "clientMessageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "queueLength": 0,
         "reason": "cancelled",
         "notSentReason": "refused"
@@ -195,7 +195,7 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "notSentReason": "refused",
         "sessionId": "s1",
         "historySeq": 2
@@ -217,7 +217,7 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "notSentReason": "refused",
         "sessionId": "s1"
       }
@@ -225,7 +225,7 @@
     "snapshot": {
       "type": "outgoing_queue_snapshot",
       "attempts": {
-        "b1": 1
+        "b1": 2
       },
       "queuedClientMessageIds": [],
       "daemonClientMessageIds": [],
@@ -235,13 +235,13 @@
           "clientMessageId": "b1",
           "reason": "flush",
           "origin": "user",
-          "attempt": 1
+          "attempt": 2
         },
         {
           "clientMessageId": "b1",
           "reason": "cancelled",
           "origin": "user",
-          "attempt": 1
+          "attempt": 2
         }
       ],
       "droppedClientMessageIds": [
@@ -251,7 +251,8 @@
         {
           "clientMessageId": "b1",
           "reason": "refused",
-          "origin": "user"
+          "origin": "user",
+          "attempt": 2
         }
       ],
       "sessionId": "s1"
@@ -263,7 +264,7 @@
         "type": "input_ack",
         "sessionId": "s1",
         "clientMessageId": "b1",
-        "attempt": 2,
+        "attempt": 3,
         "status": "accepted",
         "delivery": "dispatch_started",
         "retrySafe": false,
@@ -279,7 +280,7 @@
         "clientId": "c1",
         "text": "second",
         "messageId": "b1",
-        "attempt": 2,
+        "attempt": 3,
         "timestamp": 1
       }
     ],
@@ -300,9 +301,9 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "notSentReason": "refused",
-        "supersededByAttempt": 2,
+        "supersededByAttempt": 3,
         "sessionId": "s1",
         "historySeq": 2
       },
@@ -312,7 +313,7 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 2,
+        "attempt": 3,
         "sessionId": "s1",
         "historySeq": 3
       }
@@ -333,9 +334,9 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 1,
+        "attempt": 2,
         "notSentReason": "refused",
-        "supersededByAttempt": 2,
+        "supersededByAttempt": 3,
         "sessionId": "s1"
       },
       {
@@ -344,7 +345,7 @@
         "content": "second",
         "timestamp": 1,
         "messageId": "b1",
-        "attempt": 2,
+        "attempt": 3,
         "sessionId": "s1"
       }
     ],

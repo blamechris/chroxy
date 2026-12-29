@@ -3003,7 +3003,12 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
       if (!adapter.hasSession(msg.sessionId)) return
       adapter.updateSession(msg.sessionId, (session) => {
         const inputDeliveries = applyInputAcknowledgement(session.inputDeliveries ?? {}, msg)
-        if (session.inputDeliveries && inputDeliveries === session.inputDeliveries) return {} as Partial<S>
+        const priorDelivery = session.inputDeliveries?.[msg.clientMessageId]
+        // A refused same-attempt outcome can ignore a delayed positive ack for
+        // delivery state while still retiring the send's optimistic badge and busyReason.
+        const sameRefusedAttempt = priorDelivery?.attempt !== undefined
+          && msg.attempt === priorDelivery.attempt && isRefusedNotSent(priorDelivery)
+        if (session.inputDeliveries && inputDeliveries === session.inputDeliveries && !sameRefusedAttempt) return {} as Partial<S>
         const delivery = inputDeliveries[msg.clientMessageId]
         const originalMessages = session.messages
         const attempt = inputAttempt(msg.attempt)

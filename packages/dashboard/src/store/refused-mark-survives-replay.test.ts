@@ -260,6 +260,7 @@ describe('refused carry-over ordering and replay authority (#10004)', () => {
 
 import acceptedRetryFrames from '../../../server/tests/fixtures/retry-attempt-accepted.json';
 import refusedRetryFrames from '../../../server/tests/fixtures/retry-attempt-refused.json';
+import restartedRetryFrames from '../../../server/tests/fixtures/retry-attempt-restarted.json';
 
 
 describe('retry attempts from server-produced frames (#10152)', () => {
@@ -278,6 +279,14 @@ describe('retry attempts from server-produced frames (#10152)', () => {
     return rest;
   };
 
+  it('a resend after restart and history eviction clears Not sent from the actual server ack', () => {
+    start();
+    live(restartedRetryFrames.refused);
+    expect(mark()).toBe('refused');
+    live(restartedRetryFrames.accepted);
+    expect(mark()).toBeUndefined();
+    expect(rows('b1')).toHaveLength(1);
+  });
   it('a peer learns the admitted resend from the live echo without a sender ack', () => {
     start();
     live(acceptedRetryFrames.queued.peer);

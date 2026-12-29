@@ -365,5 +365,6 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
             start_failed: "start_failed";
             daemon_restarted: "daemon_restarted";
         }>;
+        attempt: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strip>>>;
 }, z.core.$loose>;

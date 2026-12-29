@@ -1,3 +1,4 @@
+import { inputAttemptSequence, allocateInputAttempt } from './input-attempt-sequence.js'
 import { isServerAssignedMessageId } from './server-assigned-message-id.js'
 import { EventEmitter } from 'events'
 import { normalizeSessionLimit, formatSessionCount } from './session-limit.js'
@@ -175,16 +176,18 @@ function withPendingFollowUpsMarked(saved, reason = NOT_SENT_DAEMON_RESTARTED) {
   const pending = boundedPendingFollowUps(saved?.pendingFollowUps)
   if (pending.length === 0) return saved
   const history = Array.isArray(saved.history) ? saved.history.map((e) => (e && typeof e === 'object' ? { ...e } : e)) : []
+  const counter = { _inputAttemptSeq: inputAttemptSequence(saved.inputAttemptSeq, history) }
   for (const { id, text } of pending) {
-    if (SessionMessageHistory.markHeldFollowUp(history, id, reason) !== 'missing') continue
+    const attempt = allocateInputAttempt(counter)
+    if (SessionMessageHistory.markHeldFollowUp(history, id, reason, attempt) !== 'missing') continue
     // Server-assigned queue entries without history were internal wakes, not user input.
     if (isServerAssignedMessageId(id)) continue
     // #10063: no text to show (a prompt with no text): nothing to re-add, never a blank bubble.
     if (text.length === 0) continue
-    history.push({ type: 'message', messageType: 'user_input', content: text, timestamp: Date.now(), messageId: id, notSentReason: reason })
+    history.push({ type: 'message', messageType: 'user_input', content: text, timestamp: Date.now(), messageId: id, notSentReason: reason, attempt })
   }
   const { pendingFollowUps: _consumed, ...rest } = saved
-  return { ...rest, history }
+  return { ...rest, history, inputAttemptSeq: counter._inputAttemptSeq }
 }
 
 /**
@@ -4519,6 +4522,8 @@ export class SessionManager extends EventEmitter {
         agentCommId: entry.agentCommId || null,
         lastActivityAt: this._sessionLastActivityAt.get(id) || entry.createdAt,
         history,
+        // Last issued admission identity survives eviction of every row for an id.
+        inputAttemptSeq: inputAttemptSequence(entry.session._inputAttemptSeq, history),
         // #8866: a session continued as a NEW thread from the archive that has not
         // had its first message yet still owes the model its transcript seed; it
         // must survive a daemon restart in that window. Absent otherwise.
@@ -4933,6 +4938,7 @@ export class SessionManager extends EventEmitter {
       // or corrupt file can carry a fractional / past-2^53 / negative counter straight
       // into the live snapshot. Same coercion as the accumulate path above.
       if (restoredEntry) {
+        restoredEntry.session._inputAttemptSeq = inputAttemptSequence(saved.inputAttemptSeq, saved.history ?? [])
         const baseline = savedCostBaseline(saved, restoredEntry.provider)
         if (baseline) {
           restoredEntry.lastReportedCost = baseline.cost
@@ -5017,7 +5023,8 @@ export class SessionManager extends EventEmitter {
       // with a malformed one, reports nothing and restores as before.
       let reportedUnsent = false
       for (const { id, text } of boundedPendingFollowUps(saved.pendingFollowUps)) {
-        if (this._history.markRestoredFollowUpNotSent(sessionId, id, text, NOT_SENT_DAEMON_RESTARTED)) reportedUnsent = true
+        const attempt = allocateInputAttempt(restoredEntry.session)
+        if (this._history.markRestoredFollowUpNotSent(sessionId, id, text, NOT_SENT_DAEMON_RESTARTED, attempt)) reportedUnsent = true
       }
       if (reportedUnsent) this._schedulePersist()
       // #8866: an unconsumed new-thread seed (state file: untrusted, re-bounded).

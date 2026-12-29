@@ -364,5 +364,6 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
         clientMessageId: z.string().min(1).max(128),
         origin: z.enum(['user', 'daemon']).optional(),
         reason: z.enum(['start_failed', 'refused', 'daemon_restarted']),
+        attempt: z.number().int().positive().safe().optional(),
     })).max(100).optional(),
 }).passthrough();

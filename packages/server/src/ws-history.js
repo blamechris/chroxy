@@ -2405,7 +2405,7 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   const durableSet = new Set(durableDaemonIds)
   // Live daemon ids beyond the live budget keep their origin only through the `srv-` prefix.
   const liveDaemonIds = [...declaredDaemonIds].filter((id) => !durableSet.has(id)).slice(0, 360 - durableDaemonIds.length)
-  const ids = new Set([...snapshot.queuedClientMessageIds, ...snapshot.recentlyDequeued.map((r) => r.clientMessageId), ...notSent, ...cancelled, ...dropped])
+  const ids = new Set([...snapshot.queuedClientMessageIds, ...notSent, ...cancelled, ...dropped])
   const attempts = Object.fromEntries([...ids].filter((id) => latestAttempts.has(id)).map((id) => [id, latestAttempts.get(id)]))
   send(ws, {
     type: 'outgoing_queue_snapshot',
@@ -2417,7 +2417,7 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
     ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
     ...(dropped.length > 0 ? { droppedClientMessageIds: dropped } : {}),
     // #9981: the same ids with each one's reason, additive: an older client ignores it.
-    ...(droppedNotSent.length > 0 ? { droppedNotSent: droppedNotSent.map((entry) => ({ ...entry, origin: originOf(entry.clientMessageId) })) } : {}),
+    ...(droppedNotSent.length > 0 ? { droppedNotSent: droppedNotSent.map((entry) => ({ ...entry, origin: originOf(entry.clientMessageId), ...(latestAttempts.has(entry.clientMessageId) ? { attempt: latestAttempts.get(entry.clientMessageId) } : {}) })) } : {}),
     sessionId,
   })
 }

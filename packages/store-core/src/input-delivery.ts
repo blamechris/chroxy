@@ -131,10 +131,14 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
   if (!parsed.success) return records
   const ack = parsed.data
   const held = records[ack.clientMessageId]
-  if (held?.attempt !== undefined && (ack.attempt === undefined || ack.attempt < held.attempt)) return records
+  const positive = ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate'
+  if (held?.attempt !== undefined && ((ack.attempt === undefined && positive)
+    || (ack.attempt !== undefined && ack.attempt < held.attempt))) return records
   if (ack.attempt !== undefined && ack.attempt === held?.attempt
     && isRefusedNotSent(held) && ack.status !== 'rejected') return records
-  const previous = ack.attempt !== undefined && ack.attempt !== held?.attempt ? undefined : held
+  // A downgraded daemon's attempt-less non-positive ack still replaces the old
+  // refusal: uncertainty must remove the offer to resend a possibly delivered input.
+  const previous = ack.attempt !== held?.attempt ? undefined : held
   const provesContextAdmission = ack.delivery === 'dispatch_started' || ack.delivery === 'queued'
   const acceptedIds = provesContextAdmission &&
     (ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate')

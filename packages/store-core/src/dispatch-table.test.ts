@@ -4417,3 +4417,34 @@ describe('daemon queue departures through shared dispatch (#10147)', () => {
     }
   }
 })
+
+
+it('an ignored same-attempt positive ack still retires the pending badge and busyReason', () => {
+  const env = makeAdapter({ sessions: { s1: {
+    sessionId: 's1', messages: [{ id: 'retry', type: 'user_input', content: 'hello', timestamp: 1, attempt: 1, notSent: 'refused' }],
+    busyReason: 'turn', backgroundShellCount: 0,
+    queuedMessages: [{ clientMessageId: 'retry', text: 'hello', queuedAt: 1, status: 'pending', busyReasonSetToTurn: true }],
+    inputDeliveries: { retry: { clientMessageId: 'retry', sessionId: 's1', attempt: 1, status: 'rejected', delivery: 'not_dispatched',
+      retrySafe: false, pendingContextItemIds: [], updatedAt: 1 } },
+  } } })
+  dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 1,
+    status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process' })
+  expect(env.sessions.s1.queuedMessages).toEqual([])
+  expect(env.sessions.s1.busyReason).toBe(null)
+  expect(env.sessions.s1.messages[0].notSent).toBe('refused')
+})
+
+it('an invalid ack cannot change a refused bubble or consume its pending badge', () => {
+  const env = makeAdapter({ sessions: { s1: {
+    sessionId: 's1', messages: [{ id: 'retry', type: 'user_input', content: 'hello', timestamp: 1, attempt: 1, notSent: 'refused' }],
+    busyReason: 'turn', queuedMessages: [{ clientMessageId: 'retry', text: 'hello', queuedAt: 1, status: 'pending', busyReasonSetToTurn: true }],
+    inputDeliveries: { retry: { clientMessageId: 'retry', sessionId: 's1', attempt: 1, status: 'rejected', delivery: 'not_dispatched',
+      retrySafe: false, pendingContextItemIds: [], updatedAt: 1 } },
+  } } })
+  const before = env.sessions.s1
+  dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'retry', attempt: 2,
+    status: 'accepted', delivery: 'invalid', retrySafe: false, dedupScope: 'process' })
+  expect(env.sessions.s1.messages).toBe(before.messages)
+  expect(env.sessions.s1.queuedMessages).toBe(before.queuedMessages)
+  expect(env.sessions.s1.busyReason).toBe(before.busyReason)
+})

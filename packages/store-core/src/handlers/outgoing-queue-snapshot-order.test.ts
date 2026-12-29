@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { handleMessageQueued, handleOutgoingQueueSnapshot } from './outgoing-queue'
+import { handleMessageQueued, handleOutgoingQueueSnapshot, markFollowUpNotSent } from './outgoing-queue'
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 
 const entry = (text: string, status: 'confirmed' | 'pending' = 'confirmed'): QueuedSessionMessage => ({
@@ -102,4 +102,28 @@ describe('snapshot ordering anchors unlisted entries to the next held listed ent
     for (const held of start) expect(queue.find((m) => m.text === held.text)).toBe(held)
     expect(reconcile.restoreQueued!(queue, transcript)).toBe(queue)
   })
+})
+
+it.each([1, undefined])('an evicted dequeue at attempt %s cannot remove an accepted resend', (attempt) => {
+  const messages = [{ ...bubble('Retry'), attempt: 2 }]
+  const reconcile = handleOutgoingQueueSnapshot({
+    sessionId: 's1', queuedClientMessageIds: [], queueLength: 0,
+    recentlyDequeued: [{ clientMessageId: 'retry', reason: 'cancelled', attempt }],
+  }, 's1')!
+  expect(reconcile.reconcileMessages!(messages)).toEqual(messages)
+})
+
+it('a dequeue uses its own attempt even when the history map names a newer attempt', () => {
+  const messages = [{ ...bubble('Retry'), attempt: 2 }]
+  const reconcile = handleOutgoingQueueSnapshot({
+    sessionId: 's1', queuedClientMessageIds: [], queueLength: 0, attempts: { retry: 2 },
+    recentlyDequeued: [{ clientMessageId: 'retry', reason: 'cancelled', attempt: 1 }],
+  }, 's1')!
+  expect(reconcile.reconcileMessages!(messages)).toEqual(messages)
+})
+
+
+it('preserves an attributed not-sent mark on an attempt-less bubble', () => {
+  const messages = [{ ...bubble('Retry'), notSent: 'interrupted' }]
+  expect(markFollowUpNotSent(messages, 'retry', 'refused', 2)).toBe(messages)
 })

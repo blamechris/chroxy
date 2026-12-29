@@ -395,6 +395,7 @@ export function handleMessage(
     ? msg.notSentReason
     : undefined
   const attempt = msgType === 'user_input' ? inputAttempt(msg.attempt) : undefined
+  // A refused row superseded by a newer admission must not restore the old Not sent bubble on replay.
   if (msgType === 'user_input' && inputAttempt(msg.supersededByAttempt) !== undefined) return empty
   if (attempt !== undefined) {
     const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
