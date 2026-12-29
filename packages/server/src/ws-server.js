@@ -121,8 +121,13 @@ export const PRE_AUTH_MAX_BUFFERED_CHUNKS = 1024
 export const PRE_AUTH_CLOSE_GRACE_MS = 1000
 const AUTH_TIMEOUT_MS = 10_000
 
+// The installed ws version, read from its package.json. This read is optional:
+// if it fails the version stays unknown and the receiver is never rewound. The
+// image smoke test resolves ws through the static import above; it cannot load
+// a JSON subpath with import(), so the read goes through a named require.
+const requireFromServer = createRequire(import.meta.url)
 let wsVersion = 'unknown'
-try { wsVersion = createRequire(import.meta.url)('ws/package.json').version } catch { /* no package.json export */ }
+try { wsVersion = requireFromServer('ws/package.json').version } catch { /* no package.json export */ }
 
 // ws Receiver states (lib/receiver.js) that dropBeforeLogin relies on. They are
 // internal, so the receiver is only rewound on a ws release whose numbering has
