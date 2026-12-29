@@ -8,6 +8,7 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { useConnectionStore, createEmptySessionState } from './connection'
 import { handleMessage } from './message-handler'
 import type { SessionState } from './types'
+import { canRestoreNotSent } from '@chroxy/store-core'
 
 const ctx = { url: 'wss://t' } as never
 
@@ -142,6 +143,73 @@ describe('a refused message keeps its "Not sent" mark through a replay (#9972)',
     replay(accepted(), true);
     expect(rows('bad')).toHaveLength(1);
     expect(rows('bad')[0]!.content).toBe('the refused one');
+    expect(rows('bad')[0]!.notSent).toBe('refused');
+  });
+});
+
+describe('post-queue refusals reach every live view (#10092)', () => {
+  const queued = (id: string) => send({
+    type: 'message_queued', sessionId: SID, clientMessageId: id, text: 'the refused one', queueLength: 1,
+  });
+  const ackQueued = (id: string) => send({
+    type: 'input_ack', sessionId: SID, clientMessageId: id, status: 'queued', delivery: 'queued',
+    retrySafe: false, dedupScope: 'process',
+  });
+  const dequeue = (id: string, reason = 'flush', notSentReason?: string) => send({
+    type: 'message_dequeued', sessionId: SID, clientMessageId: id, queueLength: 0, reason,
+    ...(notSentReason ? { notSentReason } : {}),
+  });
+
+  it('peer P sees sender S\'s queued input marked not sent without an ack or replay', () => {
+    seed();
+    queued('peer');
+    send({ type: 'user_input', sessionId: SID, clientId: 'sender-S', messageId: 'peer', text: 'peer text', timestamp: 4 });
+    expect(rows('peer')).toHaveLength(1);
+    dequeue('peer');
+    expect(rows('peer')[0]!.notSent).toBeUndefined();
+    dequeue('peer', 'cancelled', 'refused');
+    expect(rows('peer')[0]).toMatchObject({ content: 'peer text', notSent: 'refused' });
+    expect(state().inputDeliveries?.peer).toBeUndefined();
+    expect(state().queuedMessages).toEqual([]);
+  });
+
+  it.each([true, false])('sender gets the live mark before a rejection ack (retrySafe=%s), preserving Edit eligibility', (retrySafe) => {
+    seed();
+    queued('bad'); // Real order: queue broadcast, then queued acknowledgement.
+    ackQueued('bad');
+    dequeue('bad');
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+    dequeue('bad', 'cancelled', 'refused');
+    expect(rows('bad')[0]!.notSent).toBe('refused'); // No ack or replay needed.
+    refuse('bad', { afterQueued: true, retrySafe, reason: retrySafe ? 'not_admitted' : 'connection_not_authorized' });
+    expect(rows('bad')).toHaveLength(1);
+    expect(rows('bad')[0]!.notSent).toBe('refused');
+    expect(canRestoreNotSent(state().inputDeliveries?.bad)).toBe(retrySafe);
+    dequeue('bad', 'cancelled', 'refused');
+    expect(rows('bad')).toHaveLength(1);
+  });
+
+  it('sender reconnected while queued gets the mark from the broadcast when its final ack goes to the dead socket', () => {
+    seed();
+    queued('bad');
+    ackQueued('bad');
+    // A new connection retains its transcript but has no delivery record from the old socket.
+    useConnectionStore.setState((st) => ({
+      sessionStates: { ...st.sessionStates, [SID]: { ...st.sessionStates[SID]!, inputDeliveries: {} } },
+    }) as never);
+    dequeue('bad');
+    expect(rows('bad')[0]!.notSent).toBeUndefined();
+    dequeue('bad', 'cancelled', 'refused');
+    expect(rows('bad')[0]).toMatchObject({ content: 'the refused one', notSent: 'refused' });
+    expect(state().queuedMessages).toEqual([]);
+    expect(state().inputDeliveries ?? {}).toEqual({});
+    expect(canRestoreNotSent(state().inputDeliveries?.bad)).toBe(false);
+  });
+
+  it('routes the not-sent broadcast to its session even when the user is viewing another session', () => {
+    seed();
+    useConnectionStore.setState({ activeSessionId: 'other' } as never);
+    dequeue('bad', 'cancelled', 'refused');
     expect(rows('bad')[0]!.notSent).toBe('refused');
   });
 });

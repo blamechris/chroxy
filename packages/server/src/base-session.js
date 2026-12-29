@@ -31,6 +31,9 @@ import { isTurnOutcome } from './turn-outcome.js'
 import { PROJECT_INSTRUCTION_BUDGET_BYTES } from './provider-customization.js'
 
 const log = createLogger('base-session')
+// A provider can put a flushed item back in the queue. Its next dispatch must
+// observe the original admission callback rather than nesting attempt observers.
+const DEQUEUED_SEND_OPTIONS = Symbol('dequeuedSendOptions')
 
 /**
  * #7397: how long a tracked background agent or shell must stay missing from
@@ -1625,8 +1628,8 @@ export class BaseSession extends EventEmitter {
    * written from the same values, so they cannot disagree. Entries without a
    * `clientMessageId` cannot be matched by a client and are not recorded.
    *
-   * `notSentReason` (#9824) is not part of the wire frame: it tells the session manager
-   * which reason to write on the follow-up's history entry when the message left the
+   * `notSentReason` (#9824) tells clients and the session manager
+   * which reason to mark on the follow-up when the message left the
    * queue WITHOUT reaching the provider and the wire `reason` alone does not say why.
    * Set it only for such a message; a follow-up that is flushed carries none.
    *
@@ -1712,6 +1715,7 @@ export class BaseSession extends EventEmitter {
   dequeueNextOutgoing() {
     if (this._destroying || this._outgoingQueue.length === 0) return null
     const item = this._outgoingQueue.shift()
+    item.sendOptions = item.sendOptions?.[DEQUEUED_SEND_OPTIONS] ?? item.sendOptions
     // #8281: the item is off the queue but not yet sent; see `hasDequeueInFlight`.
     this._dequeuesInFlight++
     // #10104: a Stop between here and the dispatch below changes this; see `_queueStopGen`.
@@ -1822,9 +1826,36 @@ export class BaseSession extends EventEmitter {
         release()
         this._seedRefusalNoticed = false
         this._dispatchingDequeued = true
+        // #10092: the provider can still refuse after the flush (for example after
+        // async preparation). Every live subscriber needs the same not-sent verdict
+        // as history, including a peer or a sender whose original socket is gone.
+        // Announce it BEFORE forwarding admission to the sender's ack callback (#10088).
+        // A re-queue transfers responsibility to its next flush; accepted/uncertain
+        // outcomes settle this attempt, so a stray later rejection cannot undo them.
+        let outcomeReported = false
+        const dispatchOptions = {
+          ...item.sendOptions,
+          [DEQUEUED_SEND_OPTIONS]: item.sendOptions,
+          onInputAdmission: (admission) => {
+            if (!outcomeReported) {
+              const rejected = admission?.status === 'rejected' && admission.delivery === 'not_dispatched'
+              const admitted = (admission?.status === 'accepted' && admission.delivery === 'dispatch_started') ||
+                (admission?.status === 'queued' && admission.delivery === 'queued')
+              const uncertain = admission?.status === 'uncertain' && admission.delivery === 'unknown'
+              if (rejected || admitted || uncertain) outcomeReported = true
+              if (rejected) this._emitMessageDequeued({
+                clientMessageId,
+                queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
+                reason: 'cancelled',
+                notSentReason: 'refused',
+              })
+            }
+            reportInputAdmission(item.sendOptions, admission)
+          },
+        }
         let sent
         try {
-          sent = this.sendMessage(prompt, item.attachments, item.sendOptions)
+          sent = this.sendMessage(prompt, item.attachments, dispatchOptions)
         } catch (err) {
           // Only a provider whose sendMessage is synchronous throws here (every queueing
           // provider's is async and rejects instead; see below): return the claim.

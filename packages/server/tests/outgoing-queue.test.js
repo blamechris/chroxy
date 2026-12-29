@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { BaseSession, OUTGOING_QUEUE_MAX } from '../src/base-session.js'
+import { BaseSession, OUTGOING_QUEUE_MAX, NOT_ADMITTED_ADMISSION, reportInputAdmission } from '../src/base-session.js'
 import { CliSession } from '../src/cli-session.js'
 import { SdkSession } from '../src/sdk-session.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
@@ -508,6 +508,60 @@ describe('a queued send refused at flush reports in the order a client needs (#1
 
   it('a refusal by the flush-time predicate reports no admission and still emits the dequeue', async () => {
     assert.deepEqual(await run({ admitAtFlush: () => false }, 'hello'), ['dequeued:cancelled:refused'])
+  })
+})
+
+describe('post-flush refusal broadcasts (#10092)', () => {
+  class DeferredSession extends BaseSession {
+    sendMessage(prompt, attachments, options) {
+      this._takeDequeueDispatch()
+      this.options = options
+    }
+  }
+  const setup = async (sendOptions = {}) => {
+    const session = new DeferredSession({ cwd: '/tmp' })
+    const events = []
+    session.on('message_dequeued', (e) => events.push(e))
+    session.enqueueOutgoingMessage({ prompt: 'text', sendOptions: { clientMessageId: 'q1', ...sendOptions } })
+    session.dequeueNextOutgoing()
+    await tick()
+    return { session, events }
+  }
+
+  it('emits without a sender admission callback, counting other items still waiting', async () => {
+    const { session, events } = await setup()
+    session.enqueueOutgoingMessage({ prompt: 'next', sendOptions: { clientMessageId: 'q2' } })
+    reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
+    reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
+    assert.deepEqual(events, [
+      { clientMessageId: 'q1', queueLength: 0, reason: 'flush' },
+      { clientMessageId: 'q1', queueLength: 1, reason: 'cancelled', notSentReason: 'refused' },
+    ])
+  })
+
+  for (const outcome of [
+    { status: 'accepted', delivery: 'dispatch_started' },
+    { status: 'uncertain', delivery: 'unknown' },
+  ]) {
+    it(`does not undo a terminal ${outcome.status} outcome with a stray rejection`, async () => {
+      const { session, events } = await setup()
+      reportInputAdmission(session.options, outcome)
+      reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
+      assert.deepEqual(events.map((e) => e.reason), ['flush'])
+    })
+  }
+
+  it('a requeued item gets one refusal at its next dispatch, without nesting observers', async () => {
+    const admissions = []
+    const { session, events } = await setup({ onInputAdmission: (a) => admissions.push(a) })
+    // CLI can put an item back without another queued admission when its child disappears.
+    session._requeueDequeuedFirst({ prompt: 'text', sendOptions: session.options })
+    session.dequeueNextOutgoing()
+    await tick()
+    reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
+    reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
+    assert.equal(events.filter((e) => e.notSentReason === 'refused').length, 1)
+    assert.equal(admissions.length, 2, 'the original callback still receives provider reports')
   })
 })
 
