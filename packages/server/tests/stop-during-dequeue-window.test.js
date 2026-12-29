@@ -111,13 +111,15 @@ describe('CliSession: a Stop inside the dequeue window cancels the shifted item 
     assert.equal(s.hasDequeueInFlight, false)
   })
 
-  it('an item with no clientMessageId is cancelled too (an anonymous interrupted dequeue, no write)', async (t) => {
+  it('an input without clientMessageId is cancelled with its assigned id and no write', async (t) => {
     const { s, writes, events } = await windowOpen(t, { b: {}, rest: [] })
+    const id = s.getOutgoingQueueSnapshot().queuedClientMessageIds[0]
+    assert.ok(/^srv-[a-f0-9]{32}$/.test(id))
     s._clearMessageState()
     s.interrupt()
     await settle()
     assert.deepEqual(writes, [])
-    assert.deepEqual(events, [['dequeued', undefined, 'interrupted', 0]])
+    assert.deepEqual(events, [['dequeued', id, 'interrupted', 0]])
   })
 
   it('control: a Stop after B\'s dispatch behaves as before: B was flushed and written, only C is cancelled', async (t) => {

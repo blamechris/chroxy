@@ -16,6 +16,26 @@ const send = (frame: Record<string, unknown>) => handleMessage({ sessionId: 's1'
 const session = () => useConnectionStore.getState().sessionStates.s1!
 const hasThinking = () => session().messages.some((m) => m.id === 'thinking')
 
+it('a server queue id stays a peer item, separate from the local send and its ack (#10138)', () => {
+  sendAfterStop('mine')
+  const id = `srv-${'a'.repeat(32)}`
+  const deliveries = session().inputDeliveries
+  send({ type: 'message_queued', clientMessageId: id, text: 'server follow-up', queueLength: 1 })
+  expect(session().queuedMessages).toEqual([expect.objectContaining({ clientMessageId: id, status: 'confirmed' })])
+  expect(session().queuedMessages[0]?.awaitingTurnStart).toBeUndefined()
+  expect(session().streamingMessageId).toBe('pending')
+  expect(session().pendingClientMessageId).toBe('mine')
+  expect(session().inputDeliveries).toBe(deliveries)
+  expect(session().messages.some((m) => m.id === id)).toBe(false) // No local user bubble or its Edit controls.
+  send({ type: 'input_ack', clientMessageId: 'mine', status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 })
+  expect(session().queuedMessages.map((m) => m.clientMessageId)).toEqual([id])
+  expect(useConnectionStore.getState().sendCancelQueued(id)).toBeTruthy()
+  send({ type: 'message_dequeued', clientMessageId: id, queueLength: 0, reason: 'cancelled' })
+  expect(session().queuedMessages).toEqual([])
+  expect(session().messages.some((m) => m.id === 'mine')).toBe(true)
+  expect(session().inputDeliveries?.mine?.status).toBe('accepted')
+})
+
 /** The page after a Stop: idle session, no turn. Then a send through the real action. */
 function sendAfterStop(id = 'mine') {
   const socket = { readyState: 1, send: vi.fn() }

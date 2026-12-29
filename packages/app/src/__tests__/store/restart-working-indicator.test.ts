@@ -28,6 +28,26 @@ const send = (frame: Record<string, unknown>) => _testMessageHandler.handle({ se
 const state = () => useConnectionStore.getState().sessionStates.s1;
 const hasThinking = () => state().messages.some((m) => m.id === 'thinking');
 
+it('a server queue id stays a peer item, separate from the local send and its ack (#10138)', () => {
+  sendAfterStop('mine');
+  const id = `srv-${'a'.repeat(32)}`;
+  const deliveries = state().inputDeliveries;
+  send({ type: 'message_queued', clientMessageId: id, text: 'server follow-up', queueLength: 1 });
+  expect(state().queuedMessages).toEqual([expect.objectContaining({ clientMessageId: id, status: 'confirmed' })]);
+  expect(state().queuedMessages[0]?.awaitingTurnStart).toBeUndefined();
+  expect(state().streamingMessageId).toBe('pending');
+  expect(state().pendingClientMessageId).toBe('mine');
+  expect(state().inputDeliveries).toBe(deliveries);
+  expect(state().messages.some((m) => m.id === id)).toBe(false); // No local user bubble or its Edit controls.
+  send({ type: 'input_ack', clientMessageId: 'mine', status: 'accepted', delivery: 'dispatch_started', retrySafe: false, dedupScope: 'process', acceptedAt: 5 });
+  expect(state().queuedMessages.map((m) => m.clientMessageId)).toEqual([id]);
+  expect(useConnectionStore.getState().sendCancelQueued(id)).toBeTruthy();
+  send({ type: 'message_dequeued', clientMessageId: id, queueLength: 0, reason: 'cancelled' });
+  expect(state().queuedMessages).toEqual([]);
+  expect(state().messages.some((m) => m.id === 'mine')).toBe(true);
+  expect(state().inputDeliveries?.mine?.status).toBe('accepted');
+});
+
 function sendAfterStop(id = 'mine') {
   const socket = { readyState: 1, send: jest.fn() };
   useConnectionStore.setState({

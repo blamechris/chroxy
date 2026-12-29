@@ -67,13 +67,14 @@ describe('outgoing-message queue (#5936)', () => {
       assert.deepEqual(queued[0], { clientMessageId: 'uin-7', text: 'follow-up', queueLength: 1 })
     })
 
-    it('omits clientMessageId from message_queued when none was supplied', () => {
+    it('assigns clientMessageId on message_queued when none was supplied', () => {
       const s = new FakeSession()
       s.sendMessage('first')
       const queued = []
       s.on('message_queued', (e) => queued.push(e))
       s.sendMessage('follow-up')
-      assert.equal(queued[0].clientMessageId, undefined)
+      assert.ok(/^srv-[a-f0-9]{32}$/.test(queued[0].clientMessageId))
+      assert.equal(s._outgoingQueue[0].sendOptions.clientMessageId, queued[0].clientMessageId)
       assert.equal(queued[0].text, 'follow-up')
     })
   })
@@ -539,17 +540,20 @@ describe('post-flush refusal broadcasts (#10092)', () => {
     ])
   })
 
-  it('an idless refused item sends no second dequeue that would consume the next queued item', async () => {
+  it('a previously idless refused item sends a correlated second dequeue without consuming the next item', async () => {
     const session = new DeferredSession({ cwd: '/tmp' })
     const events = []
     session.on('message_dequeued', (e) => events.push(e))
     session.enqueueOutgoingMessage({ prompt: 'anon', sendOptions: {} })
+    const id = session._outgoingQueue[0].sendOptions.clientMessageId
+    assert.ok(/^srv-[a-f0-9]{32}$/.test(id))
     session.enqueueOutgoingMessage({ prompt: 'next', sendOptions: { clientMessageId: 'q2' } })
     session.dequeueNextOutgoing()
     await tick()
     reportInputAdmission(session.options, NOT_ADMITTED_ADMISSION)
-    assert.deepEqual(events.map((e) => e.reason), ['flush'])
+    assert.deepEqual(events.map((e) => [e.clientMessageId, e.reason]), [[id, 'flush'], [id, 'cancelled']])
     assert.equal(session._outgoingQueue.length, 1, 'the id-bearing item is still queued')
+    assert.equal(session._outgoingQueue[0].sendOptions.clientMessageId, 'q2')
   })
 
   for (const outcome of [
