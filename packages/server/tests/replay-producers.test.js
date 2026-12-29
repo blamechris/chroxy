@@ -30,6 +30,10 @@ import { replayLaneDepth } from '../src/replay-lane.js'
 import { conversationHandlers } from '../src/handlers/conversation-handlers.js'
 import { createMockSessionManager, nsCtx } from './test-helpers.js'
 import { installVirtualClock } from './virtual-clock.js'
+import { tsImport } from 'tsx/esm/api'
+
+const cursors = await tsImport('../../store-core/src/replay-reconcile.ts', import.meta.url)
+const { handleHistoryReplayEnd } = await tsImport('../../store-core/src/handlers/conversation.ts', import.meta.url)
 
 function entries(count, sid, from = 1) {
   return Array.from({ length: count }, (_, i) => {
@@ -86,6 +90,58 @@ function settle(h, clock) {
     clock.advance(20)
   }
 }
+
+describe('#9924 — shared client cursors recover after a bounded tail', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock(); cursors.resetReplayReconcile({ clearCursors: true }) })
+  afterEach(() => { clock.uninstall(); cursors.resetReplayReconcile({ clearCursors: true }) })
+
+  function apply(frames) {
+    for (const f of frames) {
+      if (f.type === 'history_replay_start') cursors.reconcileReplayStart(f.sessionId, f.fullHistory, [], f.latestSeq)
+      else if (f.type === 'history_replay_end') {
+        const parsed = handleHistoryReplayEnd(f)
+        cursors.reconcileReplayEnd(f.sessionId, [], parsed.cursorSeq, {}, parsed.resumeCursor)
+      } else if (typeof f.historySeq === 'number') cursors.recordHistorySeq(f.sessionId, f.historySeq)
+    }
+  }
+
+  it('tail, full switch replay, reconnect: only the missed entry is sent', () => {
+    const h = harness()
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    settle(h, clock)
+    assert.equal(endOf(h.frames, 'B').resumeCursor, undefined, 'a tail cannot certify complete history')
+    apply(h.frames)
+    assert.ok(cursors.getHistoryCursors().B >= TAIL_HISTORY_SEQ_BASE)
+
+    h.frames.length = 0
+    replayHistory(h.hctx, h.ws, 'B', { forceFull: true })
+    settle(h, clock)
+    assert.equal(endOf(h.frames, 'B').resumeCursor, 100)
+    apply(h.frames)
+    cursors.resetReplayReconcile()
+
+    const reconnected = harness({ ids: ['B'], cursors: cursors.getHistoryCursors() })
+    reconnected.record('B')
+    replayHistory(reconnected.hctx, reconnected.ws, 'B', { connect: true })
+    settle(reconnected, clock)
+    assert.equal(startOf(reconnected.frames, 'B').fullHistory, false)
+    assert.deepEqual(seqsOf(reconnected.frames, 'B'), [101])
+    apply(reconnected.frames)
+    assert.deepEqual(cursors.getHistoryCursors(), { B: 101 })
+  })
+
+  it('certifies a full retained ring even when older history was trimmed', () => {
+    const h = harness({ ids: ['B'], cursors: { B: TAIL_HISTORY_SEQ_BASE + 100 } })
+    h.manager.isHistoryTruncated = () => true
+    replayHistory(h.hctx, h.ws, 'B', { connect: true })
+    settle(h, clock)
+    assert.equal(startOf(h.frames, 'B').truncated, true)
+    assert.equal(endOf(h.frames, 'B').resumeCursor, 100)
+    apply(h.frames)
+    assert.deepEqual(cursors.getHistoryCursors(), { B: 100 })
+  })
+})
 
 describe('#9924 R5 — a tail never leaves a cursor the server will delta from', () => {
   let clock

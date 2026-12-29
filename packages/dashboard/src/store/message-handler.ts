@@ -6602,6 +6602,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
                 .map((q) => q.clientMessageId)
                 .filter((id): id is string => typeof id === 'string'),
             },
+            replayEnd.resumeCursor,
           );
           // #10004: anchor carried refusals against the pre-rebuild prefix only. Newly
           // replayed rows were never neighbours of a missing bubble in the old list.
@@ -6614,7 +6615,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           }
         } else {
           // Session vanished mid-replay — still settle the cursor.
-          reconcileReplayEnd(endTargetId, [], endLatestSeq);
+          reconcileReplayEnd(endTargetId, [], endLatestSeq, {}, replayEnd.resumeCursor);
         }
         // #9024 — a replayed reply that recorded where tool calls interrupted its text
         // is laid out around those tool cards now the replay (and its swap) is over:

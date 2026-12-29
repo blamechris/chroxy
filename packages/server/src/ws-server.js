@@ -506,7 +506,7 @@ function _isSecureRequest(req) {
  *   { type: 'folder_trust_result', sessionId, ok, status, error?, requestId? } — reply to trust_folder / untrust_folder to the requester; status is the folder's state after the change. Handled by both clients.
  *   { type: 'session_error', message, category?, sessionId?, recoverable?, code?, reason?, requestId?, boundSessionId?, boundSessionName?, primaryClientId?, attemptedSessionId?, activityId? } — session operation error
  *   { type: 'history_replay_start', sessionId, fullHistory?, truncated?, conversationId?, latestSeq? } — beginning of history replay
- *   { type: 'history_replay_end', sessionId, latestSeq?, incomplete?, failedSeq? } — end of history replay; incomplete: true (no latestSeq) means an entry could not be sent, the client keeps its cursor
+ *   { type: 'history_replay_end', sessionId, latestSeq?, resumeCursor?, incomplete?, failedSeq? } — end of history replay; resumeCursor is the canonical reconnect cursor certified only by a completed non-tail replay (latestSeq may use a separate ordering band); incomplete: true carries neither cursor
  *   { type: 'tool_input_backfill', sessionId, messageId, toolUseId?, input } — delta replay only, capability history_tool_input_backfill_v1: the input of a held tool card that has none (no historySeq; reconcile-only)
  *   { type: 'conversation_id', sessionId, conversationId } — SDK conversation ID for session portability
  *   { type: 'user_question', toolUseId, questions, timestamp?, historySeq?, interrupted?, superseded?, awaitingPermission? }   — AskUserQuestion prompt from Claude; awaitingPermission: true (live only) means a permission_request for the same toolUseId is on its way, so clients hold the card until it is decided
