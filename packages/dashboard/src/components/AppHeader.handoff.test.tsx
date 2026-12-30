@@ -36,9 +36,9 @@ function renderHeader() {
 describe('AppHeader menu-to-modal hand-off (#8629)', () => {
   it('closes the menu, then opens the picker one tick later', () => {
     renderHeader()
-    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    fireEvent.click(screen.getByTestId('header-settings-trigger'))
     fireEvent.click(screen.getByTestId('menu-model'))
-    expect(screen.queryByTestId('header-overflow-menu')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('header-settings-popover')).not.toBeInTheDocument()
     expect(screen.getByTestId('picker-state').textContent).toBe('false')
     act(() => { vi.advanceTimersByTime(1) })
     expect(screen.getByTestId('picker-state').textContent).toBe('true')
@@ -46,7 +46,7 @@ describe('AppHeader menu-to-modal hand-off (#8629)', () => {
 
   it('clears the pending hand-off when the header unmounts', () => {
     const { unmount } = renderHeader()
-    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    fireEvent.click(screen.getByTestId('header-settings-trigger'))
     // Record only the timers the click itself starts (React and the menu keep timers of their own).
     const started: unknown[] = []
     const realSet = globalThis.setTimeout

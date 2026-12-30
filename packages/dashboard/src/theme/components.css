@@ -139,7 +139,7 @@
    was being pushed past overflow:hidden before). */
 .header-main {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(44px, 1fr) auto;
   align-items: center;
   gap: 16px;
 }
@@ -162,6 +162,25 @@
   /* As a grid item, this column is sized by `grid-template-columns: auto`
      on #header — it pins to content width automatically. No flex-shrink
      needed (would be a no-op anyway since this isn't a flex item). */
+}
+
+.header-settings {
+  position: relative;
+  min-width: 0;
+  min-height: 44px;
+}
+
+/* #10134: keep collapsed settings beside the visible settings group. The
+   wrapper stays measurable when no overflow is needed; it takes no row space.
+   The hook reserves this width only when controls actually collapse. */
+.header-settings-overflow {
+  position: absolute;
+  top: 0;
+  width: 44px;
+}
+.header-settings-overflow .header-overflow-trigger {
+  width: 44px;
+  height: 44px;
 }
 
 .header-center {
@@ -9423,8 +9442,14 @@ button.sidebar-token-view-session-row:hover {
 }
 
 /* ---- Responsive ---- */
+
 @media (max-width: 600px) {
   #header { padding: 8px 12px; gap: 8px; }
+  /* #10134: the logo, 44px settings slot and an unbreakable CI label
+     cannot always share a phone-width row. Give actions the full row rather
+     than squeezing their contents off-screen with wider fonts or a client
+     version badge. Settings stay beside the last visible control. */
+  .header-main { column-gap: 8px; grid-template-columns: auto minmax(44px, 1fr); }
   .logo { font-size: 16px; }
   .header-center select {
     font-size: var(--text-sm);
@@ -9458,7 +9483,7 @@ button.sidebar-token-view-session-row:hover {
     max-width: none;
   }
   .header-center { gap: 4px; }
-  .header-right { gap: 4px; }
+  .header-right { gap: 4px; grid-column: 1 / -1; }
   .status-bar { gap: 6px; padding: 4px 6px; }
   .session-bar { padding: 4px 10px; }
   /* #9422: the session tab strip on a phone. App.tsx gives the sidebar 240px at any

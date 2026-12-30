@@ -29,19 +29,22 @@ class FakeMutationObserver {
 }
 
 // `mystery` is a data-kind the menu has no rendering for (not in COLLAPSIBLE_HEADER_KINDS): the hook must leave it alone.
-const WIDTHS: Record<string, number> = { model: 100, permission: 100, thinking: 100, mystery: 500 }
+const WIDTHS: Record<string, number> = { model: 100, permission: 100, thinking: 100, mystery: 500, overflow: 44 }
 let columnWidth = 250
 
-function Probe({ onResult }: { onResult: (s: ReadonlySet<string>) => void }) {
+function Probe({ onResult, withOverflow = false }: { onResult: (s: ReadonlySet<string>) => void; withOverflow?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   onResult(useCollapsedHeaderControls(ref).collapsed)
   return (
+    <div>
     <div ref={ref} style={{ columnGap: '10px' }}>
       <span data-kind="model" />
       <span data-kind="permission" />
       <span data-kind="thinking" />
       <span data-kind="mystery" />
       <span />
+    </div>
+    {withOverflow && <span data-header-settings-overflow data-kind="overflow" />}
     </div>
   )
 }
@@ -62,6 +65,19 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 describe('useCollapsedHeaderControls (#8629)', () => {
+  it('reserves a settings trigger only when the whole row cannot fit (#10134)', () => {
+    let last: ReadonlySet<string> = new Set()
+    render(<Probe withOverflow onResult={s => { last = s }} />)
+    // 250 - 44 - 10 = 196: only the first 100px control fits beside the trigger.
+    expect([...last]).toEqual(['permission', 'thinking'])
+    columnWidth = 320
+    act(() => FakeResizeObserver.live()[0]!.cb())
+    expect([...last]).toEqual([])
+    columnWidth = 319
+    act(() => FakeResizeObserver.live()[0]!.cb())
+    expect([...last]).toEqual(['thinking'])
+  })
+
   it('collapses the controls that do not fit, measured from natural widths and the gap', () => {
     let last: ReadonlySet<string> = new Set()
     render(<Probe onResult={s => { last = s }} />)
