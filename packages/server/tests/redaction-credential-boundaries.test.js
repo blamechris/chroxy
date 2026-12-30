@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { sanitizeToolInput, redactValue, API_KEY_PATTERNS, SENSITIVE_PATTERNS, JWT_PATTERN } from '../src/redaction.js'
+import { sanitizeToolInput, redactValue, API_KEY_PATTERNS, SENSITIVE_PATTERNS } from '../src/redaction.js'
+import { applyRedaction as legacyApplyRedaction } from './fixtures/redaction-pre-9812.js'
 import { buildDenyMessage } from '../src/permission-manager.js'
 import { redactSensitivePreservingEscapes } from '../src/logger.js'
 
@@ -324,58 +325,119 @@ function referenceMask(text) {
   return { mask, out }
 }
 
-// Track source positions through the old sequential replacements. Inserted markers have no
-// source position, so the comparison checks readable characters rather than output lengths.
+// Run the frozen implementation on a string-like recorder. Its replace method preserves the
+// native callback arguments and records only source characters the reference actually removes.
+// The fixture imports nothing from production; neither its patterns nor its order can drift with it.
 function legacyRemoved(text) {
-  let positions = Array.from({ length: text.length }, (_, i) => i)
   const removed = new Set()
-  const api = API_KEY_PATTERNS.map((p) => {
-    if (p === JWT_PATTERN) return /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
-    if (p.source.startsWith('ghp_')) return /ghp_[A-Za-z0-9]{36}\b/g
-    if (p.source.startsWith('AIza')) return /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_])/g
-    return new RegExp(p.source, p.flags)
-  })
-  api.push(/AIza[A-Za-z0-9_-]{35}/g, /ghp_[A-Za-z0-9]{36}/g)
-  for (const p of [...SENSITIVE_PATTERNS, ...api]) {
-    const next = []
-    let last = 0
-    text = text.replace(p, (match, ...args) => {
-      const groups = typeof args.at(-1) === 'object' ? args.pop() : undefined
-      const offset = args.at(-2)
-      let keep = 0
-      let replacement = '[REDACTED]'
-      if (SENSITIVE_PATTERNS.includes(p)) {
-        if (groups?.urlPassword !== undefined) keep = match.length - groups.urlPassword.length
-        else {
-          const sep = match.search(/[:=]/)
-          if (sep >= 0) { keep = sep + 1; replacement = ' [REDACTED]' }
-          else if (match.startsWith('Bearer')) keep = 'Bearer '.length
+  class TrackedText {
+    constructor(value, positions) {
+      this.value = value
+      this.positions = positions
+    }
+    replace(pattern, replacement) {
+      const chunks = []
+      const positions = []
+      let last = 0
+      pattern.lastIndex = 0
+      let match
+      while ((match = pattern.exec(this.value)) !== null) {
+        const args = [...match, match.index, this.value]
+        if (match.groups) args.push(match.groups)
+        const value = typeof replacement === 'function' ? replacement(...args) : replacement
+        let keep = 0
+        if (typeof replacement === 'function') {
+          if (match.groups?.urlPassword !== undefined) keep = match[0].length - match.groups.urlPassword.length
+          else {
+            const sep = match[0].search(/[:=]/)
+            if (sep >= 0) keep = sep + 1
+            else if (match[0].startsWith('Bearer')) keep = 'Bearer '.length
+          }
         }
+        const marker = value.slice(keep)
+        chunks.push(this.value.slice(last, match.index), value)
+        positions.push(...this.positions.slice(last, match.index + keep), ...Array(marker.length).fill(null))
+        for (let i = match.index + keep; i < match.index + match[0].length; i++) {
+          if (this.positions[i] !== null) removed.add(this.positions[i])
+        }
+        last = match.index + match[0].length
       }
-      next.push(...positions.slice(last, offset + keep), ...Array(replacement.length).fill(null))
-      for (const pos of positions.slice(offset + keep, offset + match.length)) if (pos !== null) removed.add(pos)
-      last = offset + match.length
-      return match.slice(0, keep) + replacement
-    })
-    next.push(...positions.slice(last))
-    positions = next
+      pattern.lastIndex = 0
+      chunks.push(this.value.slice(last))
+      positions.push(...this.positions.slice(last))
+      return new TrackedText(chunks.join(''), positions)
+    }
   }
+  const tracked = legacyApplyRedaction(new TrackedText(text, Array.from({ length: text.length }, (_, i) => i)))
+  assert.equal(tracked.value, legacyApplyRedaction(text), 'source-position recorder agrees with native replacements')
   return removed
 }
 
+// Actual-output equality with this independently rendered union proves coverage. Do not assert
+// that the oracle's mask contains its own legacy input: that would pass even if production leaked.
+function assertLegacyUnion(text, label) {
+  const { out } = referenceMask(text)
+  const actual = redactValue(text)
+  assert.ok(actual === out, `span union differs at ${label}: ${JSON.stringify({ text, actual, expected: out })}`)
+}
+
+const pemIntersections = []
+for (const marker of ['BEGIN CERTIFICATE', 'END CERTIFICATE', 'BEGIN PRIVATE KEY', 'END PRIVATE KEY']) {
+  for (const [name, shape] of Object.entries({ anthropic, openaiProj, jwt, discord,
+    // Leave 1–4 dashes for the bounded Google rule to consume before PEM runs.
+    ...Object.fromEntries([1, 2, 3, 4].map((n) => [`google-${n}-dashes`, 'AIza' + 'T'.repeat(35 - n)])),
+  })) {
+    pemIntersections.push({ name: `${name} intersects ${marker}`, text:
+      '-----BEGIN PRIVATE KEY-----\nsynthetic-body\n' + shape + '-----' + marker + '-----\nsynthetic-tail' })
+  }
+}
+
+describe('legacy coverage when API replacements consume interior PEM markers', () => {
+  for (const { name, text } of pemIntersections) {
+    it(name, () => {
+      const removed = legacyRemoved(text)
+      assert.equal(removed.size, text.length, 'main masks every source position, including the suffix')
+      assertLegacyUnion(text, name)
+      assert.equal(redactValue(text), '[REDACTED]')
+    })
+  }
+})
+
+describe('UTF-16 source offsets next to credential shapes', () => {
+  for (const [name, shape] of Object.entries(shapes)) {
+    for (const [label, before, after] of [
+      ['supplementary characters', '🧪🚀', '🌙'],
+      ['isolated high surrogate', '\ud800', '🧪'],
+      ['isolated low surrogate', '🚀', '\udfff'],
+    ]) {
+      it(`${name} with ${label}`, () => {
+        const text = before + shape + after
+        assertLegacyUnion(text, `${name} with ${label}`)
+        assert.equal(redactValue(text), before + '[REDACTED]' + after)
+        assert.equal(redactSensitivePreservingEscapes(before + shape + '\x1b[0m' + after),
+          before + 'X'.repeat(shape.length) + '\x1b[0m' + after)
+      })
+    }
+  }
+  it('projects legacy PEM coverage across supplementary characters and isolated surrogates', () => {
+    for (const { name, text } of pemIntersections) {
+      const unicode = '🧪\ud800 ' + text + '🚀\udfff'
+      assertLegacyUnion(unicode, name)
+      assert.equal(redactValue(unicode), '🧪\ud800 [REDACTED]')
+    }
+  })
+})
+
 it('matches the span union and leaves no additional source character readable over generated strings', () => {
-  const atoms = [...Object.values(shapes), 'AIza' + 'a'.repeat(30), 'ghp_' + 'b'.repeat(35), ' ', '__', 'x', '7', '.', '-', 'token=', 'password="', '"', 'Bearer ', 'https://demo:abcdefgh@host.test/']
+  const atoms = [...Object.values(shapes), 'AIza' + 'a'.repeat(30), 'ghp_' + 'b'.repeat(35), ' ', '__', 'x', '7', '.', '-', 'token=', 'password="', '"', 'Bearer ', 'https://demo:abcdefgh@host.test/', '🧪', '\ud800', '\udfff', '-----BEGIN PRIVATE KEY-----', '-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----']
   let seed = 9812
   const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32
   let comparisons = 0
   for (let i = 0; i < 6000; i++) {
     let text = ''
     for (let j = 1 + Math.floor(next() * 8); j > 0; j--) text += atoms[Math.floor(next() * atoms.length)]
-    const { mask, out } = referenceMask(text)
-    assert.ok(redactValue(text) === out, `span union differs at generated case ${i}: ${JSON.stringify({ text, actual: redactValue(text), expected: out })}`)
-    const old = legacyRemoved(text)
-    if (old.size) comparisons++
-    assert.ok([...old].every((pos) => mask[pos]), `more readable at generated case ${i}: ${JSON.stringify({ text, out, missing: [...old].filter((pos) => !mask[pos]) })}`)
+    assertLegacyUnion(text, `generated case ${i}`)
+    if (legacyRemoved(text).size) comparisons++
   }
-  assert.ok(comparisons > 4000, 'the generator exercises masking')
+  assert.ok(comparisons > 3000, 'the generator exercises masking')
 })

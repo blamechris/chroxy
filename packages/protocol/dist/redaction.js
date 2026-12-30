@@ -156,9 +156,13 @@ function tokenRunEnd(s, i) {
  * @param {number} from
  * @returns {[number, number]|null}
  */
-function findJwtSpan(s, from) {
+function findJwtSpan(s, from, requireBoundary = false) {
     let p = s.indexOf('eyJ', from);
     while (p !== -1) {
+        if (requireBoundary && p > 0 && isWordChar(s.charCodeAt(p - 1))) {
+            p = s.indexOf('eyJ', p + 1);
+            continue;
+        }
         const e1 = tokenRunEnd(s, p + 3);
         if (e1 - (p + 3) >= JWT_SEGMENT_MIN && s.charCodeAt(e1) === 46) {
             const e2 = tokenRunEnd(s, e1 + 1);
@@ -178,36 +182,39 @@ function findJwtSpan(s, from) {
  * used: `string.replace(pattern, '[REDACTED]')` (the replacement is literal text)
  * and the `lastIndex` / `exec` loop in the logger's escape-aware pass.
  */
-const JWT_PATTERN = {
-    global: true,
-    lastIndex: 0,
-    exec(s) {
-        s = String(s);
-        const span = findJwtSpan(s, this.lastIndex);
-        if (!span) {
-            this.lastIndex = 0;
-            return null;
-        }
-        this.lastIndex = span[1];
-        const match = [s.slice(span[0], span[1])];
-        match.index = span[0];
-        match.input = s;
-        return match;
-    },
-    test(s) {
-        return findJwtSpan(String(s), 0) !== null;
-    },
-    [Symbol.replace](s, replacement) {
-        s = String(s);
-        let out = '';
-        let last = 0;
-        for (let span = findJwtSpan(s, 0); span; span = findJwtSpan(s, last)) {
-            out += s.slice(last, span[0]) + replacement;
-            last = span[1];
-        }
-        return last === 0 ? s : out + s.slice(last);
-    },
-};
+const JWT_PATTERN = makeJwtPattern();
+function makeJwtPattern(requireBoundary = false) {
+    return {
+        global: true,
+        lastIndex: 0,
+        exec(s) {
+            s = String(s);
+            const span = findJwtSpan(s, this.lastIndex, requireBoundary);
+            if (!span) {
+                this.lastIndex = 0;
+                return null;
+            }
+            this.lastIndex = span[1];
+            const match = [s.slice(span[0], span[1])];
+            match.index = span[0];
+            match.input = s;
+            return match;
+        },
+        test(s) {
+            return findJwtSpan(String(s), 0, requireBoundary) !== null;
+        },
+        [Symbol.replace](s, replacement) {
+            s = String(s);
+            let out = '';
+            let last = 0;
+            for (let span = findJwtSpan(s, 0, requireBoundary); span; span = findJwtSpan(s, last, requireBoundary)) {
+                out += s.slice(last, span[0]) + replacement;
+                last = span[1];
+            }
+            return last === 0 ? s : out + s.slice(last);
+        },
+    };
+}
 // Provider API key patterns (#2961). These run separately so we can emit a
 // bare "[REDACTED]" regardless of any surrounding key/value syntax — the raw
 // key often appears mid-sentence in stderr (e.g., "invalid api key sk-...").
@@ -251,6 +258,22 @@ const API_KEY_PATTERNS = [
     // OpenRouter: sk-or-v1-<64 hex> (#9579). The generic sk- rule above needs an
     // alphanumeric right after `sk-`, so it never matched these.
     /sk-or-(?:v\d+-)?[A-Za-z0-9_-]{32,}/g,
+];
+// Pre-#9812 sequential API rules, including the bounded entries and late fallback entries.
+// Their order and exact grammar matter: consuming an interior PEM marker can extend a later
+// PEM match. Keep this replay independent of the broadened original-text matchers.
+const LEGACY_API_KEY_PATTERNS = [
+    /sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{40,}/g,
+    /sk-proj-[A-Za-z0-9_-]{40,}/g,
+    /sk-(?!ant-|proj-)[A-Za-z0-9]{40,}/g,
+    /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_])/g,
+    makeJwtPattern(true),
+    /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]{20,}/g,
+    /ghp_[A-Za-z0-9]{36}\b/g,
+    new RegExp(PEM_PRIVATE_KEY_SOURCE, 'g'),
+    /sk-or-(?:v\d+-)?[A-Za-z0-9_-]{32,}/g,
+    /AIza[A-Za-z0-9_-]{35}/g,
+    /ghp_[A-Za-z0-9]{36}/g,
 ];
 /**
  * Walk matches on the original text, including credential overlaps (#9812).
@@ -379,22 +402,26 @@ function applyRedaction(msg) {
         if (spans.length)
             lists.push({ spans, index: 0 });
     }
-    // Preserve any additional masking the sequential key-name pass used to perform. Removing a URL
-    // password or Bearer value can expose another assignment (including an unterminated quoted
-    // value). Project those matches back to source offsets before taking the union; never rescan
-    // an already shortened API key. The number of sensitive passes is fixed, and each is linear.
+    // Replay ALL legacy passes, including API replacements before PEM, and project their
+    // coverage onto the original text. A replacement can consume an interior BEGIN/END marker
+    // and make a later PEM match extend to the next marker or EOF. Broader patterns alone cannot
+    // preserve that composition. The fixed number of passes and monotone offset maps keep this
+    // linear; markers map to the replaced source interval, so later matches cannot lose coverage.
     let text = msg;
     let offsets;
-    for (const pattern of SENSITIVE_PATTERNS) {
+    const legacyPatterns = [...SENSITIVE_PATTERNS, ...LEGACY_API_KEY_PATTERNS];
+    for (const pattern of legacyPatterns) {
         const edits = [];
-        for (const match of redactionMatches(pattern, text)) {
+        pattern.lastIndex = 0;
+        let match;
+        while ((match = pattern.exec(text)) !== null)
             edits.push(spanForMatch(pattern, match));
-        }
+        pattern.lastIndex = 0;
         if (!edits.length)
             continue;
         const projected = edits.map(({ start, end, space }) => ({ start: offsets ? offsets[start] : start, end: offsets ? offsets[end] : end, space }));
         lists.push({ spans: projected, index: 0 });
-        if (pattern === SENSITIVE_PATTERNS.at(-1))
+        if (pattern === legacyPatterns.at(-1))
             break;
         const chunks = [];
         let length = text.length;

@@ -232,6 +232,8 @@ describe('redaction time is linear in the length of the input', () => {
 
   it('glued shapes and repeated JWT candidates stay bounded', { timeout: 60_000 }, async () => {
     const cases = [
+      { label: 'PEM plus API consuming interior END', fragment: dashes('BEGIN PRIVATE KEY') + '\nbody\n' + 'sk-ant-api03-' + 'a'.repeat(44) + dashes('END CERTIFICATE') + '\nsynthetic-tail\n' },
+      { label: 'PEM plus API consuming interior BEGIN', fragment: dashes('BEGIN PRIVATE KEY') + '\nbody\n' + 'AIza' + 'a'.repeat(32) + dashes('BEGIN CERTIFICATE') + '\nsynthetic-tail\n' },
       { label: 'dash-joined', fragment: 'eyJ-' },
       { label: 'glued generic keys', fragment: 'sk-' + 'a'.repeat(40) },
       { label: 'glued Google keys', fragment: 'AIza' + 'b'.repeat(35) },
