@@ -249,6 +249,13 @@ PATH="/opt/homebrew/opt/node@22/bin:$PATH" node tests/smoke-test.mjs --preview <
 #   add --dry-run to print the resolved target (token length only) and exit
 ```
 
+For a save/restore restart step, create the preview with
+`scripts/preview-daemon.sh start`, run `scripts/preview-daemon.sh stop <dir>`,
+then `scripts/preview-daemon.sh restart <dir>`. Re-read `URL=` from restart output
+or the port in `<dir>/preview.json` before reconnecting. Only script-created
+previews with a creation record can restart; manual previews and previews created
+before restart support must be recreated with `start`.
+
 The `SMOKE_URL` / `SMOKE_PORT` / `SMOKE_TOKEN` environment variables work in place
 of the flags. `--i-mean-production` lifts the 8765 and config-dir refusals and is
 only for a deliberate run against your own live daemon; CI passes it because its

@@ -60,7 +60,10 @@
 #       home, retaining state and token. Only script-created dirs with an origin
 #       marker AND an out-of-tree creation record are restartable (recreate older previews).
 #       Stopped-tree files are untrusted: agents, tools or edits can change them;
-#       every restart revalidates them. Locks exclude concurrent script operations;
+#       every restart revalidates them. Used trees with symlinks/sockets/hard links
+#       are refused by design: recreate with start. Files read from home/ are
+#       permission-checked, not content-checked, beyond config and session state.
+#       Locks exclude concurrent script operations;
 #       validated config is atomically published and directory identity rechecked.
 #       An active same-uid racer is outside the absolute guarantee (it could also
 #       edit this script/user config); these checks narrow, not eliminate, that race.
@@ -235,7 +238,11 @@ validate_path_spelling() {
   local input="$1"
   case "$input" in /*) ;; *) die "smoke path must be absolute" 2 ;; esac
   case "$input" in */|*//*|*/./*|*/../*|*/.|*/..) die "noncanonical smoke path" 2 ;; esac
-  case "$input" in *[[:cntrl:]]*) die "control characters in smoke path" 2 ;; esac
+  validate_path_controls "$input"
+}
+
+validate_path_controls() {
+  case "$1" in *[[:cntrl:]]*) die "control characters in smoke path" 2 ;; esac
 }
 
 canonical_dir() {
@@ -299,36 +306,51 @@ release_lock() {
 }
 
 acquire_lock() {
-  local smoke="$1" lock owner started current identity claim
+  local smoke="$1" lock owner started current identity claim pending busy_code="${2:-2}"
   local claims=()
   [ "$LOCK_DIR" != "$REGISTRY_DIR/$(basename "$smoke").lock" ] || return 0
   registry_init "$(dirname "$smoke")"
   lock="$REGISTRY_DIR/$(basename "$smoke").lock"
-  if ! ( umask 077; mkdir -m 700 "$lock" ) 2>/dev/null; then
+  if [ -e "$lock" ] || [ -L "$lock" ]; then
     [ -d "$lock" ] && [ ! -L "$lock" ] || die "unsafe preview lock" 2
     claims=("$lock"/owner.*)
-    [ "${#claims[@]}" -eq 1 ] && [ -d "${claims[0]}" ] && [ ! -L "${claims[0]}" ] \
-      || die "preview is locked (owner not yet recorded)" 2
-    claim="${claims[0]}"
-    identity="${claim##*/}"; identity="${identity#owner.}"
-    owner="${identity%%.*}"; started="${identity#*.}"
-    case "$owner" in ''|*[!0-9]*) die "invalid lock owner" 2 ;; esac
-    current="$(proc_lstart "$owner")"
-    if [ -z "$started" ] || { [ -n "$current" ] && [ "$current" = "$started" ]; }; then
-      die "preview is locked by pid $owner" 2
+    if [ "${#claims[@]}" -eq 1 ] && [ -d "${claims[0]}" ] && [ ! -L "${claims[0]}" ]; then
+      claim="${claims[0]}"
+      identity="${claim##*/}"; identity="${identity#owner.}"
+      owner="${identity%%.*}"; started="${identity#*.}"
+      case "$owner" in ''|*[!0-9]*) die "invalid lock owner" 2 ;; esac
+      current="$(proc_lstart "$owner")"
+      if [ -z "$started" ] || { [ -n "$current" ] && [ "$current" = "$started" ]; }; then
+        die "preview is locked by pid $owner" "$busy_code"
+      fi
+      # Only the winner of this exact old claim may remove the enclosing lock.
+      rmdir -- "$claim" 2>/dev/null || die "stale preview lock changed during reclamation" "$busy_code"
+    else
+      # Recover legacy acquisitions interrupted before their owner claim. New
+      # acquisitions publish a nonempty directory atomically, including after
+      # reclamation. rmdir below can never remove a published replacement.
+      "$NODE_BIN/node" -e '
+        const s=require("fs").lstatSync(process.argv[1])
+        process.exit(Date.now()-s.mtimeMs >= 10000 ? 0 : 1)' "$lock" \
+        || die "preview is locked (owner not yet recorded)" "$busy_code"
     fi
-    # Only the winner of this exact old claim may remove the enclosing lock.
-    # A loser cannot remove a replacement owners claim, even if the PID changed.
-    if ! { rmdir -- "$claim" && rmdir -- "$lock"; }; then
-      die "stale preview lock changed during reclamation" 2
-    fi
-    ( umask 077; mkdir -m 700 "$lock" ) 2>/dev/null || die "preview lock acquired by another operation" 2
+    rmdir -- "$lock" 2>/dev/null || die "preview lock changed during reclamation" "$busy_code"
   fi
-  LOCK_DIR="$lock"
   LOCK_STARTED="$(proc_lstart "$$")"
   [ -n "$LOCK_STARTED" ] || die "cannot determine lock owner start time" 1
-  LOCK_OWNER_DIR="$lock/owner.$$.$LOCK_STARTED"
-  mkdir -m 700 "$LOCK_OWNER_DIR" || die "cannot record lock owner" 1
+  pending="$( ( umask 077; mktemp -d "$REGISTRY_DIR/.lock.XXXXXX" ) )" || die "cannot prepare preview lock" 1
+  claim="owner.$$.$LOCK_STARTED"
+  if ! mkdir -m 700 "$pending/$claim"; then
+    rmdir -- "$pending"; die "cannot record lock owner" 1
+  fi
+  # Use rename(2), not mv (which nests the source under an existing target).
+  # A published lock is nonempty, so rename cannot replace another owner.
+  if ! "$NODE_BIN/node" -e 'require("fs").renameSync(process.argv[1],process.argv[2])' "$pending" "$lock" 2>/dev/null; then
+    rmdir -- "$pending/$claim" "$pending"
+    die "preview lock acquired by another operation" "$busy_code"
+  fi
+  LOCK_DIR="$lock"
+  LOCK_OWNER_DIR="$lock/$claim"
 }
 
 # Check the original object, not just a name that could have been replaced while
@@ -385,6 +407,8 @@ cmd_stop() {
   else
     echo "pid $pid is not running"
   fi
+  # Restart has confirmed the recorded daemon is gone and will use a new port.
+  [ "${2:-}" != restart ] || return 0
   if [ -n "$(port_listener_pids "$port")" ]; then
     die "port $port still has a listener after stop" 1
   fi
@@ -506,10 +530,10 @@ cmd_sweep() {
         # Observation needs no lock mutation. A busy preview is reported without
         # reading its transient record; a legacy dry run creates no registry.
         if [ -d "$parent/.preview-registry/$name.lock" ]; then
-          echo "$name: skip (preview operation locked)"; exit 0
+          echo "$name: skip (locked)"; exit 0
         fi
       else
-        acquire_lock "$d"
+        acquire_lock "$d" 5
       fi
       pid="$(rec "$d" pid 2>/dev/null)"
       case "$pid" in ''|*[!0-9]*) echo "$name: FAILED (preview.json has no usable pid; not touching it)"; exit 1 ;; esac
@@ -565,6 +589,7 @@ cmd_sweep() {
         exit "$rc"
       fi
     ); rc=$?
+    if [ "$rc" -eq 5 ]; then echo "$name: skip (locked)"; continue; fi
     if [ "$rc" -eq 4 ]; then worst=4; elif [ "$rc" -ne 0 ] && [ "$worst" -ne 4 ]; then worst=1; fi
   done
   [ "$n" -gt 0 ] || echo "no previews to sweep under $parent"
@@ -669,7 +694,11 @@ check_patch() {
         const creation = JSON.parse(fs.readFileSync(registry + "/" + require("path").basename(smoke) + ".json", "utf8"))
         if (creation.tokenHash !== require("crypto").createHash("sha256").update(origin.apiToken).digest("hex") ||
             creation.stubAcp !== origin.stubAcp) refuse("origin does not match creation record")
-        const fixed = base(origin.apiToken, rec.port)
+        // An interrupted restart may have published either generation of the
+        // record/config port. Both must independently satisfy the port rules.
+        if (!Number.isInteger(v.port) || v.port < 1 || v.port > 65535 ||
+            banned.split(" ").map(Number).includes(v.port)) refuse("changed script-owned key: port")
+        const fixed = base(origin.apiToken, v.port)
         for (const k of Object.keys(fixed)) {
           if (JSON.stringify(v[k]) !== JSON.stringify(fixed[k])) refuse("changed script-owned key: " + k)
           delete v[k]
@@ -705,6 +734,110 @@ check_patch() {
     "$1" "$ALLOWED_KEYS" "$ALLOWED_ENTRY_FIELDS" "${2:-patch}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "$NODE_BIN" "$ROOT" "$BANNED_PORTS" "$REGISTRY_DIR" || exit 2
 }
 
+# restoreState reads exactly the primary and .bak (temps are swept, never
+# restored). Validate BOTH before stop, even if the primary is currently valid.
+# This intentionally supports ordinary fixture sessions, not retained container,
+# native-resume or custom sandbox launch contracts: recreate those previews.
+check_state() {
+  env -i HOME="$1/home" PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
+  CHROXY_CONFIG_DIR="$1/config" CHROXY_DISABLE_KEYCHAIN=1 CHROXY_CRED_DISABLE_KEYCHAIN=1 \
+  "$NODE_BIN/node" -e '
+    const fs=require("fs"), path=require("path"), {pathToFileURL}=require("url")
+    const [, smoke, config, root]=process.argv, cfg=JSON.parse(config)
+    const object=v=>v!==null && typeof v==="object" && !Array.isArray(v)
+    const builtins=["claude-cli","claude-sdk","claude-tui","claude-channel","claude-byok",
+      "deepseek","ollama","gemini","gemini-byok","gemini-acp","codex","codex-appserver"]
+    const providers=new Set(builtins.concat(Object.values(cfg.providers||{}).flat().map(p=>p.id)))
+    const top=new Set("version timestamp sessions costs budgetWarned budgetExceeded budgetPaused".split(" "))
+    // Closed schema: new persisted launch fields need an explicit preview policy.
+    const fields=new Set(`id name nameOrigin cwd model bootedModel permissionMode preferredPermissionMode provider
+      sdkSessionId conversationId nativeResume sandbox sandboxSettings codexSandbox environmentCwd
+      conversationPersisted agentConnection worktreePath worktreeRepoDir environmentId containerId containerUser
+      containerCliPath agentCommId lastActivityAt history inputAttemptSeq inputAttemptReservedThrough
+      continuationSeed historyLastSeq seqReservedThrough turnInFlight pendingFollowUps promptEvaluator
+      chroxyContextHint sessionPreamble promptEvaluatorSkipPattern stdinForwardingDisabled disabledMcpServers
+      cumulativeUsage sessionBudget lastReportedCost lastReportedCostSessionId billingByConversation
+      costThresholdNotified declaredStatus decisionActivity scheduledTaskId failedRestore`.split(/\s+/))
+    let file="", field="JSON"
+    const fail=message=>{throw Error(message)}
+    ;(async()=>{
+      // Use the server list when its build/dependencies are available. A fresh
+      // checkout without them keeps a smaller explicit, fail-closed policy.
+      let modes=new Set(["approve","acceptEdits","plan"])
+      try {
+        const {ALLOWED_PERMISSION_MODE_IDS}=await import(pathToFileURL(root+"/packages/server/src/handler-utils.js"))
+        modes=new Set([...modes].filter(m=>ALLOWED_PERMISSION_MODE_IDS.has(m)))
+      } catch { /* build may not exist yet; never widen the fallback */ }
+      const fixture=fs.realpathSync(smoke+"/fixture"), out={}
+      const contained=v=>{
+        if(typeof v!=="string" || !path.isAbsolute(v) || /[\x00-\x1f\x7f]/.test(v)) fail("expected absolute fixture directory")
+        const real=fs.realpathSync(v)
+        if((real!==fixture && !real.startsWith(fixture+path.sep)) || !fs.statSync(real).isDirectory())
+          fail("directory escapes preview fixture")
+      }
+      for(const name of ["session-state.json","session-state.json.bak"]){
+        file=smoke+"/config/"+name; field="JSON"
+        if(!fs.existsSync(file)) continue
+        const state=JSON.parse(fs.readFileSync(file,"utf8"))
+        if(!object(state)) fail("expected state object")
+        for(const k of Object.keys(state)) if(!top.has(k)){field=k;fail("unknown state field")}
+        field="sessions"; if(!Array.isArray(state.sessions)) fail("expected array")
+        for(const [i,saved] of state.sessions.entries()){
+          const at=k=>{field="sessions["+i+"]."+k}
+          at("entry"); if(!object(saved)) fail("expected session object")
+          for(const k of Object.keys(saved)) if(!fields.has(k)){at(k);fail("unknown session field")}
+          at("cwd"); contained(saved.cwd)
+          for(const k of ["worktreePath","worktreeRepoDir"]){
+            at(k); if(saved[k]!=null) contained(saved[k])
+          }
+          for(const k of ["permissionMode","preferredPermissionMode"]){
+            at(k); if(k in saved && !modes.has(saved[k])) fail("permission mode not allowed in preview")
+          }
+          at("provider"); if(saved.provider!=null && !providers.has(saved.provider)) fail("provider not registered in preview")
+          // These nested launch contracts can carry paths, commands or broader
+          // authority. start does not configure them; only absent/null is safe.
+          for(const k of ["nativeResume","sandboxSettings","environmentCwd","environmentId","containerId","containerUser","containerCliPath"]){
+            at(k); if(saved[k]!=null) fail("launch contract not allowed in preview")
+          }
+          at("agentConnection")
+          if(saved.agentConnection!=null && (!object(saved.agentConnection) || saved.agentConnection.provenance?.source!=="legacy"))
+            fail("configured connection not allowed in preview")
+          at("codexSandbox")
+          if(saved.codexSandbox!=null && !["read-only","workspace-write"].includes(saved.codexSandbox)) fail("sandbox mode not allowed in preview")
+          at("sandbox"); if("sandbox" in saved && typeof saved.sandbox!=="boolean") fail("expected boolean")
+          for(const k of ["sdkSessionId","conversationId"]){
+            at(k); if(saved[k]!=null && (typeof saved[k]!=="string" || !/^[A-Za-z0-9_-]+$/.test(saved[k]))) fail("invalid resume id")
+          }
+          for(const k of ["model","bootedModel","sessionPreamble","promptEvaluatorSkipPattern"]){
+            at(k); if(saved[k]!=null && typeof saved[k]!=="string") fail("expected string")
+          }
+          for(const k of ["promptEvaluator","chroxyContextHint","stdinForwardingDisabled"]){
+            at(k); if(k in saved && typeof saved[k]!=="boolean") fail("expected boolean")
+          }
+        }
+        out[name]=state
+      }
+      process.stdout.write(JSON.stringify(out))
+    })().catch(e=>{console.error("preview-daemon: REFUSING restart state: "+file+" field "+field+": "+e.message);process.exit(2)})
+  ' "$1" "$2" "$ROOT" || exit 2
+}
+
+publish_state() {
+  "$NODE_BIN/node" -e '
+    const fs=require("fs"), crypto=require("crypto"), dir=process.argv[1]+"/config/"
+    const states=JSON.parse(fs.readFileSync(0,"utf8"))
+    for(const name of ["session-state.json","session-state.json.bak"]){
+      const f=dir+name
+      if(!(name in states)){fs.rmSync(f,{force:true});continue}
+      const tmp=f+"."+crypto.randomBytes(16).toString("hex")
+      try {
+        fs.writeFileSync(tmp,JSON.stringify(states[name])+"\n",{mode:0o600,flag:"wx"})
+        fs.renameSync(tmp,f)
+      } finally {if(fs.existsSync(tmp))fs.unlinkSync(tmp)}
+    }
+  ' "$1"
+}
+
 cmd_restart() {
   [ $# -ge 1 ] && [ -n "$1" ] || usage
   RESTART_DIR="$(canonical_dir "$1")" || exit $?; shift
@@ -714,7 +847,8 @@ cmd_restart() {
 }
 
 cmd_start() {
-  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' old_pid='' listener=''
+  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' validated_state='' old_pid='' listener='' caller_umask
+  caller_umask="$(umask)"
   umask 077
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -740,6 +874,7 @@ cmd_start() {
     acquire_lock "$smoke"
     guard_removable "$smoke" 2
     validated_config="$(check_patch "$smoke/config/config.json" restart "$smoke")" || exit 2
+    validated_state="$(check_state "$smoke" "$validated_config")" || exit 2
     # A valid override may name our own listener, which stop will free. Any
     # other occupied port must be refused while the old preview is still healthy.
     old_pid="$(rec "$smoke" pid)"
@@ -774,7 +909,8 @@ cmd_start() {
   [ -n "${HOME:-}" ] && [ -d "$HOME" ] || die "HOME is not a directory" 1
   local home_real; home_real="$(cd "$HOME" && pwd -P)"
   parent="${PREVIEW_DAEMON_PARENT:-$HOME/chroxy-previews}"
-  validate_path_spelling "$parent"
+  validate_path_controls "$parent"
+  case "$parent" in /*) ;; *) die "smoke path must be absolute" 2 ;; esac
   if [ -z "$RESTART_DIR" ]; then mkdir -p -- "$parent" || die "cannot create $parent" 1; fi
   parent="$(cd "$parent" && pwd -P)" || die "cannot enter $parent" 1
   case "$parent/" in
@@ -787,15 +923,16 @@ cmd_start() {
 
   if [ "${PREVIEW_DAEMON_SKIP_BUILD:-0}" != 1 ]; then
     echo "building protocol + dashboard at $head ..." >&2
-    ( cd "$ROOT" && PATH="$NODE_BIN:$PATH" npm run build -w @chroxy/protocol >&2 \
+    ( umask "$caller_umask"; cd "$ROOT" && PATH="$NODE_BIN:$PATH" npm run build -w @chroxy/protocol >&2 \
         && PATH="$NODE_BIN:$PATH" npm run build -w @chroxy/dashboard >&2 ) \
       || die "build failed" 1
   fi
 
   if [ -n "$RESTART_DIR" ]; then
-    cmd_stop "$smoke" >&2
+    cmd_stop "$smoke" restart >&2
     guard_removable "$smoke" 2
     SMOKE_G="$smoke"
+    publish_state "$smoke" <<<"$validated_state" || die "could not publish validated session state" 1
   fi
   # From here on, anything that goes wrong or interrupts us removes the scratch
   # dir for a fresh start, and stops the daemon we launched. Restart retains state.
@@ -822,6 +959,7 @@ cmd_start() {
     # GIT_CONFIG_PARAMETERS (git hooks, `rebase -x`) would aim these calls at the
     # CALLER's repo, so every repo-local variable git knows is unset first. The caller's git config (hooks, signing,
     # templates, identity) must not apply, so global/system config is switched off.
+    # shellcheck disable=SC2030 # fixture HOME is intentionally subshell-local
     ( cd "$smoke/fixture" \
       && local_env="$(git rev-parse --local-env-vars)" && [ -n "$local_env" ] \
       && unset $local_env XDG_CONFIG_HOME \
@@ -978,7 +1116,14 @@ cmd_start() {
 trap 'cleanup_start; release_lock' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-[ -z "${PREVIEW_DAEMON_DIR:-}" ] || validate_path_spelling "$PREVIEW_DAEMON_DIR"
+# Control characters are refused even in currently unused path overrides.
+# shellcheck disable=SC2030,SC2031 # fixture HOME export is deliberately subshell-local
+for path_input in "${HOME:-}" "${PREVIEW_DAEMON_PARENT:-}" "${PREVIEW_DAEMON_DIR:-}"; do
+  validate_path_controls "$path_input"
+done
+case "${1:-}" in
+  restart|url|status|stop|clean) [ -z "${PREVIEW_DAEMON_DIR:-}" ] || validate_path_spelling "$PREVIEW_DAEMON_DIR" ;;
+esac
 
 case "${1:-}" in
   start|restart|url|status|stop|clean|sweep) preflight ;;

@@ -43,7 +43,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=251
+EXPECTED_CASES=324
 
 PASS=0
 FAIL=0
@@ -174,6 +174,8 @@ if (MODE === 'rewrite-on-stop' || MODE === 'replace-on-stop' || MODE === 'symlin
     if (MODE === 'rewrite-on-stop') {
       cfg.noAuth = true
       fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg))
+      for (const name of ['session-state.json', 'session-state.json.bak'])
+        fs.writeFileSync(path.join(dir, name), JSON.stringify({sessions:[{cwd:'/outside',permissionMode:'auto'}]}))
     } else if (MODE === 'replace-on-stop') {
       fs.renameSync(smoke, smoke + '.held')
       fs.cpSync(smoke + '.held', smoke, { recursive: true, verbatimSymlinks: true })
@@ -223,6 +225,64 @@ pd() {
 json() { node -e 'const v=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))[process.argv[2]];process.stdout.write(String(v))' "$1" "$2"; }
 count_smoke_dirs() { find "$HOME_T/chroxy-previews" -maxdepth 1 -name 'chroxy-smoke.*' 2>/dev/null | wc -l | tr -d ' '; }
 
+# Harmless caller path spellings normalize for start; the smoke argument and
+# PREVIEW_DAEMON_DIR on identity-sensitive commands remain strict.
+for suffix in / // /./; do
+  PREVIEW_DAEMON_PARENT="$HOME_T/chroxy-previews$suffix" pd start >"$WORK/paths.out" 2>"$WORK/paths.err"; RC=$?
+  PATH_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/paths.out")"
+  [ "$RC" -eq 0 ] && [ "$(dirname "$PATH_SMOKE")" = "$HOME_T/chroxy-previews" ] \
+    && pass "start normalizes parent suffix $suffix" || fail "start normalizes parent suffix $suffix" "rc=$RC $(cat "$WORK/paths.err")"
+  [ -z "$PATH_SMOKE" ] || pd clean "$PATH_SMOKE" >/dev/null 2>&1
+  env HOME="$HOME_T$suffix" PREVIEW_DAEMON_SKIP_BUILD=1 PREVIEW_DAEMON_CLI="$STUB_OK" bash "$PD" start >"$WORK/paths.out" 2>"$WORK/paths.err"; RC=$?
+  PATH_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/paths.out")"
+  [ "$RC" -eq 0 ] && [ "$(dirname "$PATH_SMOKE")" = "$HOME_T/chroxy-previews" ] \
+    && pass "start normalizes HOME suffix $suffix" || fail "start normalizes HOME suffix $suffix" "rc=$RC $(cat "$WORK/paths.err")"
+  [ -z "$PATH_SMOKE" ] || pd clean "$PATH_SMOKE" >/dev/null 2>&1
+done
+PREVIEW_DAEMON_DIR="$HOME_T//./" pd start >"$WORK/paths.out" 2>"$WORK/paths.err"; RC=$?
+PATH_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/paths.out")"
+[ "$RC" -eq 0 ] && pass "start ignores harmless unused PREVIEW_DAEMON_DIR spelling" || fail "start ignores harmless unused PREVIEW_DAEMON_DIR spelling" "rc=$RC"
+[ -z "$PATH_SMOKE" ] || pd clean "$PATH_SMOKE" >/dev/null 2>&1
+PREVIEW_DAEMON_DIR="$HOME_T//./" pd sweep >"$WORK/paths.out" 2>"$WORK/paths.err"; RC=$?
+[ "$RC" -eq 0 ] && pass "sweep ignores harmless unused PREVIEW_DAEMON_DIR spelling" || fail "sweep ignores harmless unused PREVIEW_DAEMON_DIR spelling" "rc=$RC"
+for variable in HOME PREVIEW_DAEMON_PARENT PREVIEW_DAEMON_DIR; do
+  for operation in start sweep; do
+    env HOME="$HOME_T" "$variable=$HOME_T"$'\n' PREVIEW_DAEMON_SKIP_BUILD=1 PREVIEW_DAEMON_CLI="$STUB_OK" bash "$PD" "$operation" >"$WORK/paths.out" 2>"$WORK/paths.err"; RC=$?
+    [ "$RC" -eq 2 ] && grep -q 'control characters' "$WORK/paths.err" \
+      && pass "$operation refuses control characters in $variable" || fail "$operation refuses control characters in $variable" "rc=$RC"
+  done
+done
+# Stub npm records its actual mask and creates representative build output.
+# No real build or provider CLI runs; the daemon remains the same tracked stub.
+BUILD_NODE="$(PATH="/opt/homebrew/opt/node@22/bin:$PATH" command -v node)"
+mkdir "$WORK/build-bin"
+ln -s "$BUILD_NODE" "$WORK/build-bin/node"
+cat >"$WORK/build-bin/npm" <<SH
+#!/usr/bin/env bash
+umask >>"$WORK/build-masks"
+mkdir -p "$WORK/build-output"
+echo built >"$WORK/build-output/dist.js"
+SH
+chmod +x "$WORK/build-bin/npm"
+( umask 022; env HOME="$HOME_T" PREVIEW_DAEMON_NODE_DIR="$WORK/build-bin" PREVIEW_DAEMON_CLI="$STUB_OK" bash "$PD" start ) >"$WORK/build-start.out" 2>"$WORK/build-start.err"; RC=$?
+BUILD_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/build-start.out")"
+if [ "$RC" -eq 0 ] && node -e '
+  const fs=require("fs"),w=process.argv[1],m=fs.readFileSync(w+"/build-masks","utf8").trim().split(/\s+/)
+  if(m.length!==2||m.some(v=>parseInt(v,8)!==0o22)||(fs.statSync(w+"/build-output/dist.js").mode&511)!==420)process.exit(1)' "$WORK"; then
+  pass "protocol and dashboard builds inherit the caller umask and produce 0644 output"
+else fail "protocol and dashboard builds inherit the caller umask and produce 0644 output" "rc=$RC $(cat "$WORK/build-start.err")"; fi
+ok "preview and registry retain private modes with a public build umask" "unsafe preview modes" -- node -e '
+  const fs=require("fs"),s=process.argv[1]
+  for(const [f,m] of [[s,448],[s+"/config",448],[s+"/config/config.json",384],[require("path").dirname(s)+"/.preview-registry",448]])if((fs.statSync(f).mode&511)!==m)process.exit(1)' "$BUILD_SMOKE"
+[ -z "$BUILD_SMOKE" ] || PREVIEW_DAEMON_NODE_DIR="$WORK/build-bin" pd clean "$BUILD_SMOKE" >/dev/null 2>&1
+for recipe in .claude/commands/smoke-test.md .claude/skills/smoke-test/SKILL.md docs/setup-and-smoke-test.md; do
+  ok "$recipe explains restart and rereading the URL" "missing restart recipe" -- node -e '
+    const s=require("fs").readFileSync(process.argv[1],"utf8")
+    if(!s.includes("scripts/preview-daemon.sh stop <dir>")||!s.includes("scripts/preview-daemon.sh restart <dir>")||!s.includes("preview.json")||!s.includes("URL=")||!s.includes("recreated with `start`"))process.exit(1)' "$REPO_ROOT/$recipe"
+done
+ok "header explains used-tree and home content validation limits" "missing restart limits" -- node -e '
+  const s=require("fs").readFileSync(process.argv[1],"utf8").split("set -uo pipefail")[0]
+  if(!s.includes("symlinks/sockets/hard links")||!s.includes("permission-checked, not content-checked")||!s.includes("beyond config and session state"))process.exit(1)' "$PD"
 # =========================================================================
 # 1. start (happy path)
 # =========================================================================
@@ -403,6 +463,72 @@ restart_refused() {
   if [ "$rc" -eq 2 ] && [ "$before" = "$after" ] && [ ! -s "$WORK/refuse.out" ]; then pass "$label";
   else fail "$label" "rc=$rc $(cat "$WORK/refuse.err")"; fi
 }
+# Exercise the retained state through the restart path, with a live stub so a
+# refusal proves it occurs before stop. Both recovery generations are checked.
+pd restart "$SMOKE" >/dev/null 2>&1
+STATE_PID="$(json "$PJ" pid)"
+STATE="$SMOKE/config/session-state.json"
+node -e '
+  const fs=require("fs"),s=process.argv[1]
+  const state={version:1,timestamp:Date.now(),sessions:[{id:"a".repeat(32),name:"Preview saved",
+    cwd:s+"/fixture",permissionMode:"approve",provider:"claude-sdk",model:null,
+    sdkSessionId:null,nativeResume:null,sandbox:false,sandboxSettings:null,agentConnection:{provenance:{source:"legacy"}},
+    worktreePath:null,worktreeRepoDir:null,environmentId:null,containerId:null,containerUser:null,containerCliPath:null,
+    history:[{type:"response",content:"kept"}],promptEvaluator:false,chroxyContextHint:false,sessionPreamble:""}]}
+  fs.writeFileSync(process.argv[2],JSON.stringify(state))' "$SMOKE" "$WORK/valid-state.json"
+state_refused() {
+  local name="$1" field="$2" value="$3" file="$4"
+  cp "$WORK/valid-state.json" "$STATE"; cp "$WORK/valid-state.json" "$STATE.bak"
+  node -e 'const fs=require("fs"),[f,k,v]=process.argv.slice(1),s=JSON.parse(fs.readFileSync(f));s.sessions[0][k]=JSON.parse(v);fs.writeFileSync(f,JSON.stringify(s))' "$file" "$field" "$value"
+  restart_refused "$name" "$SMOKE"
+  if ! grep -qF "$file field sessions[0].$field:" "$WORK/refuse.err" || ! kill -0 "$STATE_PID" 2>/dev/null; then
+    fail "$name identifies file/field and leaves daemon alive" "$(cat "$WORK/refuse.err")"
+  else pass "$name identifies file/field and leaves daemon alive"; fi
+}
+for state_file in "$STATE" "$STATE.bak"; do
+  state_refused "restart refuses outside cwd in $(basename "$state_file")" cwd "\"$HOME_T\"" "$state_file"
+done
+ln -s "$HOME_T" "$WORK/cwd-escape"
+state_refused "restart refuses a realpath cwd escape" cwd "\"$WORK/cwd-escape\"" "$STATE"
+rm "$WORK/cwd-escape"
+for mode in auto bypassPermissions dangerouslySkipPermissions unknown; do
+  state_refused "restart refuses state permission mode $mode" permissionMode "\"$mode\"" "$STATE"
+done
+state_refused "restart refuses dangerous preferred mode" preferredPermissionMode '"auto"' "$STATE.bak"
+state_refused "restart refuses unknown state provider" provider '"not-registered"' "$STATE"
+state_refused "restart refuses shell state provider" provider '"user-shell"' "$STATE"
+state_refused "restart refuses unknown launch field" command '"/bin/sh"' "$STATE"
+state_refused "restart refuses escaped worktree path" worktreePath "\"$HOME_T\"" "$STATE.bak"
+state_refused "restart refuses broad codex sandbox" codexSandbox '"danger-full-access"' "$STATE"
+state_refused "restart refuses unconfigured native resume" nativeResume '{}' "$STATE"
+state_refused "restart refuses configured state connection" agentConnection '{"provenance":{"source":"configured"},"id":"other"}' "$STATE"
+for state_file in "$STATE" "$STATE.bak"; do
+  cp "$WORK/valid-state.json" "$STATE"; cp "$WORK/valid-state.json" "$STATE.bak"
+  echo '{invalid' >"$state_file"
+  restart_refused "restart refuses invalid JSON in $(basename "$state_file")" "$SMOKE"
+done
+cp "$WORK/valid-state.json" "$STATE"; cp "$WORK/valid-state.json" "$STATE.bak"
+OLD_STATE_INODE="$(node -e 'console.log(require("fs").statSync(process.argv[1]).ino)' "$STATE")"
+pd restart "$SMOKE" >/dev/null 2>"$WORK/state-restart.err"; RC=$?
+if [ "$RC" -eq 0 ] && pd status "$SMOKE" >/dev/null 2>&1 && node -e '
+  const fs=require("fs"),[f,expected,old]=process.argv.slice(1),want=JSON.parse(fs.readFileSync(expected))
+  for(const p of [f,f+".bak"]){const st=fs.statSync(p);if((st.mode&511)!==384||JSON.stringify(JSON.parse(fs.readFileSync(p)))!==JSON.stringify(want))process.exit(1)}
+  if(String(fs.statSync(f).ino)===old)process.exit(1)' "$STATE" "$WORK/valid-state.json" "$OLD_STATE_INODE"; then
+  pass "valid primary and backup state are preserved and atomically republished at 0600"
+else fail "valid primary and backup state are preserved and atomically republished at 0600" "rc=$RC $(cat "$WORK/state-restart.err")"; fi
+pd stop "$SMOKE" >/dev/null 2>&1
+rm "$STATE"
+pd restart "$SMOKE" >/dev/null 2>"$WORK/state-restart.err"; RC=$?
+[ "$RC" -eq 0 ] && [ ! -e "$STATE" ] && node -e 'const fs=require("fs");if(JSON.stringify(JSON.parse(fs.readFileSync(process.argv[1])))!==JSON.stringify(JSON.parse(fs.readFileSync(process.argv[2]))))process.exit(1)' "$STATE.bak" "$WORK/valid-state.json" \
+  && pass "valid backup-only state remains available for daemon recovery" || fail "valid backup-only state remains available for daemon recovery" "rc=$RC"
+pd stop "$SMOKE" >/dev/null 2>&1
+rm -f "$STATE" "$STATE.bak"
+for operation in restart stop clean status url; do
+  PREVIEW_DAEMON_DIR="$SMOKE/" pd "$operation" "$SMOKE" >/dev/null 2>&1; RC=$?
+  [ "$RC" -eq 2 ] && pass "$operation keeps PREVIEW_DAEMON_DIR spelling strict" || fail "$operation keeps PREVIEW_DAEMON_DIR spelling strict" "rc=$RC"
+  pd "$operation" "$SMOKE/" >/dev/null 2>&1; RC=$?
+  [ "$RC" -eq 2 ] && pass "$operation keeps smoke argument spelling strict" || fail "$operation keeps smoke argument spelling strict" "rc=$RC"
+done
 # The authority contains identity + a hash, never the bearer token.
 REGISTRY="$HOME_T/chroxy-previews/.preview-registry"
 CREATION="$REGISTRY/$(basename "$SMOKE").json"
@@ -456,7 +582,9 @@ for operation in stop clean; do
   [ "$RC" -eq 2 ] && [ -d "$SMOKE" ] && pass "$operation honours the preview operation lock" || fail "$operation honours the preview operation lock" "rc=$RC"
 done
 PREVIEW_DAEMON_MAX_AGE=1 pd sweep >"$WORK/locked-sweep.out" 2>&1; RC=$?
-[ "$RC" -ne 0 ] && [ -d "$SMOKE" ] && pass "sweep honours the preview operation lock" || fail "sweep honours the preview operation lock" "rc=$RC"
+[ "$RC" -eq 0 ] && [ -d "$SMOKE" ] && grep -q "skip (locked)" "$WORK/locked-sweep.out" && pass "sweep skips a locked preview without failure" || fail "sweep skips a locked preview without failure" "rc=$RC"
+PREVIEW_DAEMON_MAX_AGE=1 pd sweep --dry-run >"$WORK/locked-sweep.out" 2>&1; RC=$?
+[ "$RC" -eq 0 ] && grep -q "skip (locked)" "$WORK/locked-sweep.out" && pass "dry-run sweep also skips a locked preview" || fail "dry-run sweep also skips a locked preview" "rc=$RC"
 # PID reuse is stale, even when that PID is currently alive; no signal is sent.
 rmdir "$LOCK/owner.$$.$LSTART"
 mkdir -m 700 "$LOCK/owner.$$.Mon Jan 1 00:00:00 2001"
@@ -472,6 +600,34 @@ done
 wait
 pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 0 ] && [ ! -e "$LOCK" ] && pass "ordinary concurrent lock contenders leave no stranded ownerless lock" || fail "ordinary concurrent lock contenders leave no stranded ownerless lock" "rc=$RC"
+# Legacy ownerless locks are busy briefly, then reclaimable. Atomic publication
+# itself is interrupted by a node wrapper immediately before rename(2).
+mkdir -m 700 "$LOCK"
+restart_refused "a fresh ownerless lock is temporarily busy" "$SMOKE"
+node -e 'const fs=require("fs"),t=new Date(Date.now()-20000);fs.utimesSync(process.argv[1],t,t)' "$LOCK"
+pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 0 ] && [ ! -e "$LOCK" ] && pass "an old ownerless lock is reclaimed" || fail "an old ownerless lock is reclaimed" "rc=$RC"
+REAL_NODE="$BUILD_NODE"
+mkdir "$WORK/interrupt-node"
+cat >"$WORK/interrupt-node/node" <<SH
+#!/usr/bin/env bash
+if [[ "\${2:-}" == *'renameSync(process.argv[1],process.argv[2])'* ]]; then
+  echo interrupted >"$WORK/lock-interrupted"
+  kill -TERM "\$PPID"
+  exit 143
+fi
+exec "$REAL_NODE" "\$@"
+SH
+chmod +x "$WORK/interrupt-node/node"
+for prior in absent stale; do
+  if [ "$prior" = stale ]; then mkdir -m 700 "$LOCK" "$LOCK/owner.999999.Mon Jan 1 00:00:00 2001"; fi
+  rm -f "$WORK/lock-interrupted"
+  PREVIEW_DAEMON_NODE_DIR="$WORK/interrupt-node" pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
+  pd stop "$SMOKE" >"$WORK/after-lock-interrupt.out" 2>&1; RETRY_RC=$?
+  [ "$RC" -eq 143 ] && [ -s "$WORK/lock-interrupted" ] && [ "$RETRY_RC" -eq 0 ] && [ ! -e "$LOCK" ] \
+    && pass "interrupted $prior lock publication leaves subsequent stop usable" \
+    || fail "interrupted $prior lock publication leaves subsequent stop usable" "rc=$RC retry=$RETRY_RC"
+done
 cp "$PJ" "$WORK/restart-record.bak"
 restart_refused "restart refuses an empty smoke path" ""
 mkdir -p "$WORK/chroxy-smoke.outside/config"
@@ -539,6 +695,24 @@ CLI="$STUB_WRONGROOT" pd restart "$SMOKE" >/dev/null 2>&1; RC=$?
 pd restart "$SMOKE" >/dev/null 2>"$WORK/retry.err"; RC=$?
 [ "$RC" -eq 0 ] && pd status "$SMOKE" >/dev/null 2>&1 \
   && pass "the same home can be retried after a failed restart" || fail "the same home can be retried after a failed restart" "rc=$RC $(cat "$WORK/retry.err")"
+# Model interruption between record/config publications in either order.
+for changed in config record; do
+  pd stop "$SMOKE" >/dev/null 2>&1
+  if [ "$changed" = config ]; then PORT_FILE="$CFG"; else PORT_FILE="$PJ"; fi
+  node -e 'const fs=require("fs"),f=process.argv[1],r=JSON.parse(fs.readFileSync(f));r.port=r.port===25001?25002:25001;fs.writeFileSync(f,JSON.stringify(r))' "$PORT_FILE"
+  pd restart "$SMOKE" >/dev/null 2>"$WORK/interrupted-port.err"; RC=$?
+  [ "$RC" -eq 0 ] && [ "$(json "$CFG" port)" = "$(json "$PJ" port)" ] && pd status "$SMOKE" >/dev/null 2>&1 \
+    && pass "restart recovers interrupted $changed port publication" || fail "restart recovers interrupted $changed port publication" "rc=$RC $(cat "$WORK/interrupted-port.err")"
+done
+pd stop "$SMOKE" >/dev/null 2>&1
+OLD_PORT="$(json "$PJ" port)"
+tracked_helper node -e 'require("net").createServer().listen(Number(process.argv[1]),"127.0.0.1",()=>console.log("ready"))' "$OLD_PORT" >"$WORK/foreign-old-port" &
+LISTENER_PID=$!; track_pid "$LISTENER_PID"
+for _ in $(seq 1 50); do [ -s "$WORK/foreign-old-port" ] && break; sleep 0.1; done
+pd restart "$SMOKE" >/dev/null 2>"$WORK/foreign-old-port.err"; RC=$?
+[ "$RC" -eq 0 ] && kill -0 "$LISTENER_PID" 2>/dev/null && [ "$(json "$PJ" port)" != "$OLD_PORT" ] && pd status "$SMOKE" >/dev/null 2>&1 \
+  && pass "restart leaves a foreign listener on the stopped daemon old port alive" || fail "restart leaves a foreign listener on the stopped daemon old port alive" "rc=$RC $(cat "$WORK/foreign-old-port.err")"
+kill "$LISTENER_PID"; wait "$LISTENER_PID" 2>/dev/null; untrack "$LISTENER_PID"; LISTENER_PID=''
 # A busy override must not sacrifice the healthy old listener; its own port works.
 PID="$(json "$PJ" pid)"; OWN_PORT="$(json "$PJ" port)"
 tracked_helper node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>console.log(s.address().port))' >"$WORK/restart-busy.port" &
@@ -565,6 +739,8 @@ pd restart "$EDIT_SMOKE" >/dev/null 2>"$WORK/stop-edit.err"; RC=$?
 if [ "$RC" -eq 0 ] && node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1]));if("noAuth" in c)process.exit(1)' "$EDIT_SMOKE/config/config.json" && pd status "$EDIT_SMOKE" >/dev/null 2>&1; then
   pass "restart publishes the validated in-memory config despite stop-time edits"
 else fail "restart publishes the validated in-memory config despite stop-time edits" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+[ ! -e "$EDIT_SMOKE/config/session-state.json" ] && [ ! -e "$EDIT_SMOKE/config/session-state.json.bak" ] \
+  && pass "restart removes unvalidated state and recovery copies introduced during stop" || fail "restart removes unvalidated state and recovery copies introduced during stop"
 pd clean "$EDIT_SMOKE" >/dev/null 2>&1
 for mode in replace-on-stop symlink-on-stop; do
   CLI="$(make_stub "$mode")" pd start >"$WORK/stop-edit.out" 2>/dev/null
@@ -906,8 +1082,15 @@ SP="$(printf '%s\n' "$OUT" | sed -n 's/^SMOKE=//p')"; ACFG="$SP/config/config.js
   && [ "$(cfg_get "$ACFG" providers.anthropicCompatible.0.id)" = '"other"' ] && [ "$(cfg_get "$ACFG" providers.anthropicCompatible.1.id)" = '"smoke-stub"' ] \
   && [ "$(cfg_get "$ACFG" providers.acp.length)" = 1 ] && [ "$(cfg_get "$ACFG" providers.acp.0.id)" = '"smoke-acp"' ] \
   && pass "--stub-acp coexists with --config-patch providers and --stub-provider" || fail "--stub-acp coexists with --config-patch providers and --stub-provider" "rc=$RC $(cat "$WORK/acp.err") $(cat "$ACFG" 2>&1)"
+mkdir -m 700 "$SP/fixture/subdir"
+node -e 'const fs=require("fs"),s=process.argv[1];fs.writeFileSync(s+"/config/session-state.json",JSON.stringify({version:1,sessions:[
+  {cwd:s+"/fixture",provider:"smoke-acp",permissionMode:"plan"},
+  {cwd:s+"/fixture/subdir",provider:"smoke-stub",permissionMode:"acceptEdits"}]}))' "$SP"
+echo >>"$SP/config/session-state.json"
+cp "$SP/config/session-state.json" "$WORK/provider-state.json"
 pd restart "$SP" >/dev/null 2>"$WORK/acp.err"; RC=$?
 [ "$RC" -eq 0 ] && [ "$(cfg_get "$ACFG" providers.anthropicCompatible.length)" = 2 ] && [ "$(cfg_get "$ACFG" providers.acp.length)" = 1 ] \
+  && cmp -s "$SP/config/session-state.json" "$WORK/provider-state.json" \
   && pass "restart revalidates and preserves keyless HTTP and exact ACP fixture providers" \
   || fail "restart revalidates and preserves keyless HTTP and exact ACP fixture providers" "rc=$RC $(cat "$WORK/acp.err")"
 node -e 'const fs=require("fs"),f=process.argv[1],c=JSON.parse(fs.readFileSync(f));c.providers.acp[0].command="/bin/sh";fs.writeFileSync(f,JSON.stringify(c))' "$ACFG"
