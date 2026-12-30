@@ -56,7 +56,7 @@ describe('isolation registry lock wait (#10171)', () => {
     const script = `
       import { existsSync, writeFileSync } from 'node:fs'
       import { rememberSessionGitBoundary } from ${JSON.stringify(module)}
-      const [cwd, ready, start] = process.argv.slice(1)
+      const { LOCK_TEST_CWD: cwd, LOCK_TEST_READY: ready, LOCK_TEST_START: start } = process.env
       writeFileSync(ready, '')
       const deadline = Date.now() + 20000
       const wait = new Int32Array(new SharedArrayBuffer(4))
@@ -79,8 +79,11 @@ describe('isolation registry lock wait (#10171)', () => {
       const home = mkdtempSync(join(root, 'home-'))
       let child
       const done = new Promise(resolve => {
-        child = execFile(process.execPath, ['--input-type=module', '-e', script, cwd, join(ready, String(i)), start], {
-          env: { ...process.env, HOME: home, USERPROFILE: home, CHROXY_CONFIG_DIR: config },
+        child = execFile(process.execPath, ['--input-type=module', '-e', script], {
+          env: {
+            ...process.env, HOME: home, USERPROFILE: home, CHROXY_CONFIG_DIR: config,
+            LOCK_TEST_CWD: cwd, LOCK_TEST_READY: join(ready, String(i)), LOCK_TEST_START: start,
+          },
           timeout: 25000,
           killSignal: 'SIGKILL',
         }, (error, stdout, stderr) => resolve({ error, stdout, stderr }))
