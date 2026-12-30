@@ -221,9 +221,8 @@ export class CodexAppServerSession extends BaseSession {
     return {
       ...(this.codexCapabilities || {}),
       nativeResume: this._nativeResumeCapability,
-      // This is the exact admission boundary used by sendMessage below. Busy is
-      // deliberately excluded: an established busy session accepts follow-ups
-      // through BaseSession's existing outgoing queue.
+      // Native turn readiness. Input received during start is held in the same
+      // queue as a busy session's follow-ups until this becomes true.
       inputReady: Boolean(this._processReady && this._client),
     }
   }
@@ -610,11 +609,19 @@ export class CodexAppServerSession extends BaseSession {
   // ------------------------------------------------------------------
 
   async start() {
+    this._starting = true
     try { return await this._startAppServer() }
     catch (err) {
+      this._starting = false
       this._processReady = false
       this._nativeResumeCapability = false
       this._nativeLocator = null // retain original recipe if restore was rejected
+      if (!this._destroying && this.clearOutgoingQueue({ reason: 'cancelled' }) > 0) {
+        this.emit('error', {
+          message: `Message not sent: the Codex app-server failed to start (${err?.message || err})`,
+          recoverable: false,
+        })
+      }
       try { this._client?.kill() } catch { /* already stopped */ }
       if (this._nativeRestore && !String(err?.code || '').startsWith('CODEX_NATIVE_')) {
         const failed = nativeRestoreError('REJECTED', 'the original native thread could not be resumed; retry it or explicitly create a new session')
@@ -721,6 +728,7 @@ export class CodexAppServerSession extends BaseSession {
     }
     this._log = loggerForSession('codex-app-server', this._threadId || 'no-thread')
     this._processReady = true
+    this._starting = false
     ;(this._log || log).info(`codex app-server ready (thread=${this._threadId} sandbox=${this.getCodexSandbox()})`)
     // #7726 — ask THIS binary for its own model roster, on the client that is
     // already up. Fire-and-forget on purpose: a wedged or old binary must not
@@ -734,6 +742,11 @@ export class CodexAppServerSession extends BaseSession {
     // the operator's explicit override and is null whenever codex was left to
     // pick; `bootedModel` is what it picked. Same precedence as
     // session-manager's session_info render, so the two cannot disagree.
+    // #9781: the session is registered before asynchronous start settles. Hold
+    // early input in BaseSession's queue. Reserve its deferred dispatch before
+    // ready listeners can send newer input; the dispatch runs after ready. The
+    // session manager's existing provider-start deadline bounds the wait.
+    this._maybeDequeue()
     this.emit('ready', { model: this._effectiveModelId() })
   }
 
@@ -1404,7 +1417,7 @@ export class CodexAppServerSession extends BaseSession {
   async sendMessage(prompt, attachments, sendOptions = {}) {
     // #10098: consumed first, so a send nested in this one is judged as ordinary input.
     const own = this._takeDequeueDispatch()
-    if (this._isBusy || this._mustWaitForDequeue(own)) {
+    if (this._isBusy || this._mustWaitForDequeue(own) || (this._starting && !this._destroying)) {
       const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       reportInputAdmission(sendOptions, queued
         ? { status: 'queued', delivery: 'queued' }
@@ -3086,6 +3099,7 @@ export class CodexAppServerSession extends BaseSession {
 
   async destroy() {
     this._destroying = true
+    this._starting = false
     this.clearOutgoingQueue({ emit: false })
     this._clearIntentionalStop()
     this._clearResultTimeout()
