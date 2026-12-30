@@ -1444,6 +1444,7 @@ export class ClaudeByokSession extends BaseSession {
     // #8559: text streamed by the round that is still in flight (not yet committed to
     // `_history`). A requested Stop mid-stream keeps it as a truncated assistant turn.
     let streamedText = ''
+    const streamedToolIds = new Set()
     // The summary round's instruction block (appended to the last tool_result turn)
     // while that round is in flight, so a requested Stop can take it back out.
     let pendingSummary = null
@@ -1558,6 +1559,7 @@ export class ClaudeByokSession extends BaseSession {
               // broadcast-side validator) but the schema is the
               // contract.
               const toolId = t.toolUseId || `${messageId}-tool`
+              streamedToolIds.add(toolId)
               this.emit('tool_start', {
                 messageId: toolId,
                 toolUseId: toolId,
@@ -1933,6 +1935,18 @@ export class ClaudeByokSession extends BaseSession {
       // abort (a destroy, a parent's cascade) and every provider error keeps the
       // rollback: nobody asked for those turns to count.
       const requestedStop = this._isRequestedStop(err)
+      // Client rows outlive model-history rollback. A cascade can cut off a
+      // child tool before finalMessage() commits its tool_use to history, so
+      // close every streamed row independently of whether this turn is kept.
+      if (this._isAbortError(err) && this._stopRequestedThisTurn) {
+        for (const toolUseId of streamedToolIds) {
+          if (!this._toolResultsEmitted.has(toolUseId)) {
+            this._interruptedToolResult({
+              messageId, toolUseId, content: 'Interrupted before this tool result was recorded',
+            })
+          }
+        }
+      }
       if (requestedStop) {
         this._commitStoppedStream({ streamedText, historyLengthBeforeSend, pendingSummary, messageId })
       } else if (this._history.length > historyLengthBeforeSend) {
@@ -2129,9 +2143,10 @@ export class ClaudeByokSession extends BaseSession {
     this._pendingPermissionToolUseIds.add(toolUseId)
     // #9744/#9762: an abort resolves a waiting prompt as a deny. Preserve
     // whether it was this session's Stop, a parent cancellation or teardown.
-    // Read when the gate returns so an earlier denial stays unchanged.
+    // The manager marks only decisions actually settled by abort. Signal state
+    // after the await also includes aborts that followed a completed denial.
     const endedDuringGate = (decision) => {
-      if (decision?.behavior === 'allow' || !signal?.aborted || !this._stopRequestedThisTurn) return decision
+      if (!decision?.cancelledByAbort || !this._stopRequestedThisTurn) return decision
       const terminatedReason = this._toolAbortReason()
       return {
         ...decision,
@@ -2154,6 +2169,7 @@ export class ClaudeByokSession extends BaseSession {
       return endedDuringGate({
         behavior: 'deny',
         message: `Permission gate error: ${err?.message || String(err)}`,
+        cancelledByAbort: ClaudeByokSession._isGenuineAbort(err),
       })
     } finally {
       this._pendingPermissionToolUseIds.delete(toolUseId)

@@ -5784,7 +5784,7 @@ describe('ClaudeByokSession', () => {
             cut()
             session._interruptedToolResult({ messageId: 'm', toolUseId: 'tu_cut', content: 'Interrupted' })
           } else if (path === 'pending permission') {
-            session._permissions.handlePermission = async () => { cut(); return { behavior: 'deny', message: 'Permission wait ended' } }
+            session._permissions.handlePermission = async () => { cut(); return { behavior: 'deny', message: 'Permission wait ended', cancelledByAbort: true } }
             session._dispatchBuiltinTool = async () => { throw new Error('tool must not run') }
             await session._executeToolBlock({
               block: { type: 'tool_use', id: 'tu_cut', name: 'Read', input: {} }, messageId: 'm',
@@ -5804,6 +5804,96 @@ describe('ClaudeByokSession', () => {
         })
       }
     }
+
+    for (const cause of ['cascade', 'destroy']) {
+      for (const denialFirst of [true, false]) {
+        it(`real permission ${denialFirst ? 'denial before' : 'cancellation before denial by'} ${cause} keeps its settlement (#10241)`, async (t) => {
+          const session = new ClaudeByokSession({ cwd: '/tmp' })
+          t.after(() => session.destroy())
+          session._isBusy = true
+          session._abortController = new AbortController()
+          const signal = session._abortController.signal
+          const events = []
+          const emit = session._emitToolResult.bind(session)
+          session._emitToolResult = (event) => { events.push(event); emit(event) }
+          const resolved = []
+          let requestId
+          session._permissions.on('permission_request', (event) => { requestId = event.requestId })
+          session._permissions.on('permission_resolved', (event) => resolved.push(event))
+          session._dispatchBuiltinTool = async () => { throw new Error('denied tool must not run') }
+          const processing = session._processToolBlocks({
+            toolBlocks: [{ type: 'tool_use', id: 'denied-read', name: 'Read', input: { file_path: '/tmp/read.txt' } }],
+            messageId: 'm',
+          })
+          assert.ok(requestId, 'the real manager raised a permission prompt')
+          const deny = () => session.respondToPermission(requestId, 'deny', undefined, 'Keep this denied')
+          let teardown
+          const cancel = () => {
+            if (cause === 'destroy') teardown = session.destroy()
+            else session.interrupt({ cascaded: true })
+          }
+          if (denialFirst) {
+            assert.equal(deny(), true)
+            assert.equal(signal.aborted, false, 'denial completed before cancellation')
+            assert.equal(session._permissions.hasPendingForToolUse('denied-read'), false)
+            cancel()
+          } else {
+            cancel()
+            assert.equal(deny(), false, 'cancellation already settled the prompt')
+          }
+          const history = await processing
+          await teardown
+          assert.equal(events.length, 1)
+          assert.equal(events[0].isError, true)
+          assert.equal(events[0].terminatedReason,
+            denialFirst ? undefined : cause === 'cascade' ? 'parent_stop' : 'session_teardown')
+          assert.equal(resolved.length, 1)
+          assert.equal(resolved[0].reason, denialFirst ? 'user' : 'aborted')
+          if (denialFirst) {
+            assert.equal(events[0].result, 'Keep this denied')
+            assert.equal(history[0].content, 'Keep this denied')
+          }
+        })
+      }
+    }
+
+    it('parent Stop closes a streamed child tool exactly once before rollback (#10241)', async (t) => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      t.after(() => session.destroy())
+      session.setPermissionMode('auto')
+      const events = captureEvents(session)
+      const nested = []
+      let childHistoryAfterAbort
+      session.on('agent_event', (event) => nested.push(event))
+      setupParentEmittingTaskOnce(session, {
+        taskInput: { prompt: 'delegate' },
+        childStreamImpl: () => ({
+          async *[Symbol.asyncIterator]() {
+            const child = [...session._subagentSessions.values()][0]
+            child.on('error', () => { childHistoryAfterAbort = [...child._history] })
+            yield {
+              type: 'content_block_start', index: 0,
+              content_block: { type: 'tool_use', id: 'streamed-child-read', name: 'Read', input: {} },
+            }
+            assert.equal(nested.filter((e) => e.type === 'tool_start').length, 1)
+            session.interrupt()
+            assert.equal(child._abortController.signal.aborted, true)
+            throw new APIUserAbortError()
+          },
+          finalMessage: async () => { throw new Error('aborted stream must not finish') },
+        }),
+      })
+      await session.start()
+      await session.sendMessage('go')
+      const results = nested.filter((e) => e.type === 'tool_result' && e.payload.toolUseId === 'streamed-child-read')
+      assert.equal(results.length, 1, 'the streamed child row closes exactly once')
+      assert.equal(results[0].payload.terminatedReason, 'parent_stop')
+      assert.equal(results[0].payload.isError, true)
+      assert.deepEqual(childHistoryAfterAbort, [], 'cascaded abort still rolls back child model history')
+      const tasks = events.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === 'tu_task_1')
+      assert.equal(tasks.length, 1)
+      assert.equal(tasks[0].payload.terminatedReason, 'user_stop')
+    })
 
     // #9762: exercise both Task abort checks, including the dispatch result
     // before _executeToolBlock turns it into the client event/history block.
@@ -5874,7 +5964,7 @@ describe('ClaudeByokSession', () => {
         child._permissions.handlePermission = async () => {
           if (++gates === 1) return { behavior: 'allow' }
           session.interrupt()
-          return { behavior: 'deny', message: 'Parent ended permission wait' }
+          return { behavior: 'deny', message: 'Parent ended permission wait', cancelledByAbort: true }
         }
         child._dispatchBuiltinTool = async () => { throw new Error('child tool must not run') }
         return register(id, child)
