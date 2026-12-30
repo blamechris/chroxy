@@ -28,9 +28,11 @@ function fixture(t) {
   sessionManager.getSession = () => ({ cwd: root })
   const sends = []
   const warnings = []
-  // A fixed start on a Gmail send-window boundary (10 min), so no test's first
-  // send lands seconds before the next window and gets an early retry (#10194).
-  let now = Date.parse('2026-12-29T12:00:00.000Z')
+  // A fixed start on a Gmail send-window boundary (10 min), so a rejected
+  // send's retry deadline never falls within a test's short ticks (#10194).
+  // It is after every note's MTIME, so urgent events stay newer than notes and
+  // the priority tests cannot pass on age order alone.
+  let now = Date.parse('2026-12-29T13:00:00.000Z')
   let relay
   let sender = async (id, signal) => { sends.push({ id, ...signal }); return { outcome: 'accepted' } }
   t.mock.timers.enable({ apis: ['setInterval'] })
