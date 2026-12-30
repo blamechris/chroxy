@@ -256,7 +256,7 @@ describe('modal focus trap and focus return (#9766)', () => {
           let bg = el
           while (getComputedStyle(bg).backgroundColor === 'rgba(0, 0, 0, 0)') bg = bg.parentElement
           const lum = css => {
-            const rgb = css.match(/[\d.]+/g).slice(0, 3).map(Number)
+            const rgb = Array.from(css.matchAll(/[\d.]+/g), m => Number(m[0])).slice(0, 3)
             const linear = rgb.map(c => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4 })
             return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722
           }
