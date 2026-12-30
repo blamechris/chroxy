@@ -308,7 +308,7 @@ run_test 'rerunning after a timeout resumes from the live prefix' test_resume_af
 echo
 echo "Results: $PASS passed, $FAIL failed"
 if [ "$((PASS + FAIL))" -ne "$EXPECTED_CASES" ]; then
-  echo "HARNESS BROKEN: expected $EXPECTED_CASES cases, ran $((PASS + FAIL))"
+  echo "HARNESS BROKEN: ran $((PASS + FAIL)) cases, expected $EXPECTED_CASES — a case stopped executing"
   exit 1
 fi
 if [ "$FAIL" -gt 0 ]; then
