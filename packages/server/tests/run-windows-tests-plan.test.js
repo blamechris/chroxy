@@ -34,6 +34,15 @@ describe('run-windows-tests: the derived plan (#7270)', () => {
     assert.ok(json.all > json.exempt, 'the manifest cannot exempt the entire suite')
   })
 
+  test('the Docker timeout escalation fixture stays in the Windows run set (#9887)', () => {
+    const { status, json, stderr } = plan()
+    assert.equal(status, 0, `--print-plan failed:\n${stderr}`)
+    assert.ok(
+      json.batchFiles.flat().includes('tests/environments/backends/docker.test.js'),
+      'Windows must run the Docker backend timeout escalation fixture',
+    )
+  })
+
   test('batching partitions the run set without losing or duplicating a file', () => {
     // Small enough to force many batches out of today's one.
     const { status, json, stderr } = plan(['--max-argv-bytes', '400'])

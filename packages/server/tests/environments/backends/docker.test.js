@@ -1733,9 +1733,13 @@ describe('DockerBackend.execInEnvironment()', () => {
       t.mock.timers.tick(1)
       assert.deepEqual(stubborn.signals, ['SIGTERM'], 'timeout must send SIGTERM first')
       assert.equal(stubborn.killed, true, 'signal delivery does not mean the child exited')
+      await Promise.resolve()
+      assert.equal(settled, false, 'SIGTERM must not settle the promise before close')
 
       t.mock.timers.tick(4_999)
       assert.deepEqual(stubborn.signals, ['SIGTERM'], 'SIGKILL must wait for the full grace')
+      await Promise.resolve()
+      assert.equal(settled, false, 'the promise must remain pending throughout the grace period')
       t.mock.timers.tick(1)
       assert.deepEqual(
         stubborn.signals,
