@@ -15,6 +15,29 @@ const mockCommands = [
 ]
 
 describe('SlashCommandPicker', () => {
+  it('shows MCP argument names and required flags, bounded like refusal text (#9770)', () => {
+    render(<SlashCommandPicker commands={[{
+      name: 'mcp__stub__review', description: 'Review code', source: 'mcp',
+      arguments: [
+        { name: 'file', required: true }, { name: 'focus', required: false },
+        { name: 'x'.repeat(60), required: true },
+        ...Array.from({ length: 7 }, (_, i) => ({ name: `arg${i}`, required: false })),
+      ],
+    }]} filter="" onSelect={vi.fn()} onClose={vi.fn()} />)
+    const row = screen.getByRole('option')
+    expect(row).toHaveTextContent(`Arguments: file (required), focus, ${'x'.repeat(40)}... (required), arg0, arg1, arg2, arg3, arg4, and 2 more`)
+    expect(row).not.toHaveTextContent('x'.repeat(41))
+    expect(row).not.toHaveTextContent('arg5')
+  })
+
+  it('keeps older and zero-argument MCP commands free of an argument hint', () => {
+    render(<SlashCommandPicker commands={[
+      { name: 'mcp__stub__old', description: '', source: 'mcp' },
+      { name: 'mcp__stub__empty', description: '', source: 'mcp', arguments: [] },
+    ]} filter="" onSelect={vi.fn()} onClose={vi.fn()} />)
+    expect(screen.queryByText(/Arguments:/)).not.toBeInTheDocument()
+  })
+
   it('renders list of commands', () => {
     render(
       <SlashCommandPicker

@@ -926,6 +926,7 @@ export const ServerAuthBootstrapSchema = z.object({
         name: z.string(),
         description: z.string().optional(),
         source: z.string().optional(),
+        arguments: z.array(z.object({ name: z.string(), required: z.boolean() })).optional(),
     })).default([]),
     agents: z.array(z.object({
         name: z.string(),

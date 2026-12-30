@@ -11,6 +11,7 @@ import type { Attachment } from '../utils/attachments';
 import { formatFileSize } from '../utils/attachments';
 import type { ActivityState } from '../store/session-activity';
 import { formatComposerLozenge } from '@chroxy/store-core';
+import { formatMcpPromptArguments } from '@chroxy/protocol';
 import { composerPlaceholder, isNarrowWidth } from '../utils/sessionChromeLayout';
 
 
@@ -405,6 +406,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             // Built-in / Project / User groups. project rows stay badgeless (the
             // implicit default, per #3856); builtin/user get a chip.
             const showHeader = i === 0 || filteredCommands[i - 1].source !== cmd.source;
+            const argumentHint = cmd.source === 'mcp' ? formatMcpPromptArguments(cmd.arguments) : '';
             return (
               <React.Fragment key={cmd.name}>
                 {showHeader && (
@@ -430,6 +432,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
                   {cmd.description ? (
                     <Text style={styles.dropdownItemDesc} numberOfLines={1}>{cmd.description}</Text>
                   ) : null}
+                  {argumentHint ? <Text style={styles.dropdownItemDesc}>{argumentHint}</Text> : null}
                 </TouchableOpacity>
               </React.Fragment>
             );

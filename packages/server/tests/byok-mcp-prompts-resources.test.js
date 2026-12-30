@@ -371,6 +371,25 @@ describe('MCPFleet prompts/resources (#6823)', () => {
 // ---------------------------------------------------------------------------
 
 describe('computeSlashCommands + listFiles MCP surfacing (#6823)', () => {
+  it('carries only declared argument names and required flags through the picker response (#9770)', async () => {
+    let sent
+    const ops = createBrowserOps((_ws, msg) => { sent = msg }, async (c) => c, async () => ({ valid: true }))
+    const session = new ClaudeByokSession({ cwd: '/tmp' })
+    session._mcpFleet = { prompts: [{
+      name: 'mcp__stub__review', description: 'Review',
+      arguments: [{ name: 'file', required: true, description: 'File to review' }, { name: 'focus' }],
+    }] }
+    const prompts = session.getMcpPromptCommands()
+    const expected = [{ name: 'file', required: true }, { name: 'focus', required: false }]
+    assert.deepEqual(prompts[0].arguments, expected)
+    await ops.listSlashCommands({}, null, 'session-1', 'claude-byok', prompts)
+    assert.deepEqual(sent.commands.find((c) => c.source === 'mcp').arguments, expected)
+    assert.equal(sent.sessionId, 'session-1')
+    // The builder also accepts raw declarations; never forward their descriptions.
+    const commands = await ops.computeSlashCommands(null, 'claude-byok', session._mcpFleet.prompts)
+    assert.deepEqual(commands.find((c) => c.source === 'mcp').arguments, expected)
+  })
+
   it('merges MCP prompts as source:"mcp" commands, sorted after user', async () => {
     const ops = createBrowserOps(() => {}, async (c) => c, async () => ({ valid: true }))
     const mcpPrompts = [

@@ -22,6 +22,8 @@
  * to the whole input.
  */
 
+import { clipMcpPromptName as clip, listMcpPromptArgumentNames as listNames, normalizeMcpPromptArguments } from '@chroxy/protocol'
+
 function isSpace(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v'
 }
@@ -91,39 +93,12 @@ function setOwn(obj, key, value) {
   Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
 }
 
-const MAX_ECHO = 40 // characters of any one echoed name or typed word
 const MAX_PROMPT_ECHO = 120 // characters of the prompt name in the expected form
-const MAX_LISTED = 8 // names listed in "declared:", the form and "required:"
-
-// Text echoed from the MCP server or the typed line is shown to a person: control,
-// zero-width and bidirectional-override characters become `?`. Compared by code,
-// not by a pattern: no existing helper replaces (they strip, and sit in a
-// worktree module).
-// Surrogates and the tag block are two UTF-16 units each and are left alone.
-function isHiding(code) {
-  return code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x00ad || code === 0x061c ||
-    code === 0x180e || (code >= 0x200b && code <= 0x200f) || (code >= 0x2028 && code <= 0x202e) ||
-    (code >= 0x2060 && code <= 0x2064) || (code >= 0x2066 && code <= 0x206f) ||
-    code === 0xfeff || (code >= 0xfff9 && code <= 0xfffb)
-}
 
 // A name that can be typed as `name=value`: no whitespace and no `=`.
 function typable(name) {
   for (let i = 0; i < name.length; i += 1) if (name[i] === '=' || isSpace(name[i])) return false
   return true
-}
-
-function clip(s, max = MAX_ECHO) {
-  const clipped = s.length > max
-  const head = clipped ? s.slice(0, max) : s
-  let out = ''
-  for (let i = 0; i < head.length; i += 1) out += isHiding(head.charCodeAt(i)) ? '?' : head[i]
-  return clipped ? `${out}...` : out
-}
-
-function listNames(names, sep, render = (n) => n) {
-  const shown = names.slice(0, MAX_LISTED).map((n) => render(clip(n))).join(sep)
-  return names.length > MAX_LISTED ? `${shown}${sep}and ${names.length - MAX_LISTED} more` : shown
 }
 
 // Upper bound on one error message: the problem sentence (<= ~600 characters:
@@ -145,22 +120,8 @@ function usageLine(prefixedName, declared) {
 export function parseMcpPromptArguments(text, declaredArgs, prefixedName) {
   const raw = Array.isArray(declaredArgs) ? declaredArgs : []
   const text_ = typeof text === 'string' ? text : ''
-  const declared = []
-  const seen = new Set()
-  const byName = new Map()
-  for (const a of raw) {
-    const name = validName(a)
-    if (name === null) continue
-    // A repeated name is required if ANY of its declarations is.
-    if (seen.has(name)) {
-      if (a.required === true) byName.get(name).required = true
-      continue
-    }
-    seen.add(name)
-    const entry = { name, required: a.required === true }
-    byName.set(name, entry)
-    declared.push(entry)
-  }
+  const declared = normalizeMcpPromptArguments(raw)
+  const seen = new Set(declared.map((a) => a.name))
 
   if (declared.length === 0 && text_.trim()) {
     return { ok: false, error: `This prompt takes no arguments. Run /${clip(String(prefixedName), MAX_PROMPT_ECHO)} without trailing text` }

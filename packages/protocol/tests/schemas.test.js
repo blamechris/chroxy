@@ -2,6 +2,19 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 describe('@chroxy/protocol schemas', () => {
+  it('preserves MCP picker argument metadata in auth_bootstrap (#9770)', async () => {
+    const { ServerAuthBootstrapSchema } = await import('../src/schemas/server/session.ts')
+    const command = { name: 'mcp__stub__review', source: 'mcp', arguments: [
+      { name: 'file', required: true }, { name: 'focus', required: false },
+    ] }
+    const parsed = ServerAuthBootstrapSchema.parse({ type: 'auth_bootstrap', slashCommands: [command] })
+    assert.deepEqual(parsed.slashCommands[0].arguments, command.arguments)
+    for (const bad of [{ name: 1, required: true }, { name: 'file', required: 'yes' }]) {
+      assert.equal(ServerAuthBootstrapSchema.safeParse({ type: 'auth_bootstrap', slashCommands: [{ ...command, arguments: [bad] }] }).success, false)
+    }
+    assert.ok(ServerAuthBootstrapSchema.safeParse({ type: 'auth_bootstrap', slashCommands: [{ name: 'clear' }] }).success)
+  })
+
   it('exports ClientMessageSchema from schemas entry point', async () => {
     const { ClientMessageSchema } = await import('../src/schemas/index.ts')
     assert.ok(ClientMessageSchema, 'ClientMessageSchema should be exported')

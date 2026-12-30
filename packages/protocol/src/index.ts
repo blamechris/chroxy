@@ -18,6 +18,9 @@
  */
 export const PROTOCOL_VERSION = 2
 
+export { normalizeMcpPromptArguments, clipMcpPromptName, listMcpPromptArgumentNames, formatMcpPromptArguments } from './mcp-prompt-arguments.js'
+export type { McpPromptArgument } from './mcp-prompt-arguments.js'
+
 /**
  * The prefix of a `directory_listing` refusal ("this path is outside what Browse
  * may list"). The server writes its refusal text from this and the dashboard

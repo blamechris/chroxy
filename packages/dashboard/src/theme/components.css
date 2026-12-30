@@ -6965,6 +6965,7 @@ button.sidebar-token-view-session-row:hover {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
+  min-height: 44px;
   cursor: pointer;
   transition: background 0.1s;
 }
@@ -6990,6 +6991,23 @@ button.sidebar-token-view-session-row:hover {
   font-weight: 600;
   color: var(--accent-blue);
   white-space: nowrap;
+}
+
+.slash-picker-item-with-args .slash-picker-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 45%;
+}
+
+.slash-picker-details {
+  flex: 1;
+  min-width: 0;
+}
+
+.slash-picker-args {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .slash-picker-desc {

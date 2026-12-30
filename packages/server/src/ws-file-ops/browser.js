@@ -12,7 +12,7 @@ import { realpathOfDeepestAncestor, unresolvablePathError, fileOpErrorMessage } 
 import { truncateForLog } from './reader.js'
 import { isGitRepo } from '../utils/git-repo.js'
 import { validateCwdAllowed } from '../handler-utils.js'
-import { DIRECTORY_LISTING_DENIED_PREFIX, AGENT_DETAIL_LIMITS } from '@chroxy/protocol'
+import { DIRECTORY_LISTING_DENIED_PREFIX, AGENT_DETAIL_LIMITS, normalizeMcpPromptArguments } from '@chroxy/protocol'
 import { descriptionFromHead, parseAgentFile } from './catalog-description.js'
 import { buildAgentDetailReply } from './agent-detail-reply.js'
 
@@ -691,7 +691,7 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
     // (`/mcp__<server>__<prompt>`). Added last so a same-named built-in / .md
     // skill still wins the collision (built-in > project > user > mcp), and the
     // namespaced `mcp__` names practically never collide anyway. Element shape
-    // matches the others (`{ name, description, source }`).
+    // adds declared argument names and required flags for picker hints.
     if (Array.isArray(mcpPrompts)) {
       for (const p of mcpPrompts) {
         if (!p || typeof p.name !== 'string' || !p.name) continue
@@ -701,6 +701,7 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
           name: p.name,
           description: typeof p.description === 'string' ? p.description : '',
           source: 'mcp',
+          arguments: normalizeMcpPromptArguments(p.arguments),
         })
       }
     }

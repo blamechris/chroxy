@@ -334,6 +334,23 @@ describe('InputBar activity hairline (chat redesign #6391)', () => {
 });
 
 describe('InputBar slash-command grouping (chat redesign #6391)', () => {
+  it('shows bounded MCP argument hints and leaves the draft ready for arguments (#9770)', () => {
+    const ref = React.createRef<InputBarHandle>();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(<InputBar {...baseProps} ref={ref} onChangeText={noop} inputText="/" slashCommands={[{
+        name: 'mcp__stub__review', source: 'mcp', description: 'Review code',
+        arguments: [{ name: 'file', required: true }, { name: 'x'.repeat(60), required: false },
+          ...Array.from({ length: 8 }, (_, i) => ({ name: `arg${i}`, required: false }))],
+      }]} />);
+    });
+    expect(textsInOrder(tree)).toContain(`Arguments: file (required), ${'x'.repeat(40)}..., arg0, arg1, arg2, arg3, arg4, arg5, and 2 more`);
+    const option = tree.root.findAll((n) => n.props.accessibilityLabel === 'Slash command mcp__stub__review' && typeof n.props.onPress === 'function')[0];
+    act(() => { option.props.onPress(); });
+    expect(ref.current!.getValue()).toBe('/mcp__stub__review ');
+    expect(textsInOrder(tree).some((t) => t.startsWith('Arguments:'))).toBe(false);
+  });
+
   // Intentionally out of source order to prove the picker sorts/groups them.
   const slashCommands = [
     { name: 'zeta-user', description: 'u', source: 'user' as const },
