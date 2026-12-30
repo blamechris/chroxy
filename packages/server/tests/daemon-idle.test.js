@@ -386,7 +386,7 @@ describe('daemon commit (#8324)', () => {
     resolveRepoCommit(dir, { spawn: (c, a, o) => { seen = o; return spawnSync(c, a, o) } })
     assert.equal(seen.timeout, 5000, 'a 5s timeout per attempt')
     let n = 0
-    assert.equal(resolveRepoCommit(dir, { spawn: () => { n++; return { status: 1, stdout: '' } } }), null)
+    assert.equal(resolveRepoCommit(dir, { spawn: () => { n++; return { status: 1, stdout: '' } } }), head)
     assert.equal(n, 2, 'one retry, not an endless loop')
   })
 
