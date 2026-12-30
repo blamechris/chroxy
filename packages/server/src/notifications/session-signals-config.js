@@ -1,6 +1,8 @@
 import { isAbsolute } from 'node:path'
 
 export const SIGNAL_LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,79}$/u
+export const MAILBOX_NOTE_ID = /^[a-z0-9][a-z0-9-]{0,63}-\d{13}$/i
+export const MAILBOX_NOTE_FILE = new RegExp(MAILBOX_NOTE_ID.source.slice(0, -1) + '\\.json$', 'i')
 const LOCAL_MAILBOX = /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*$/i
 const MAIL_DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
 
@@ -24,7 +26,7 @@ function isMailboxDirectory(path) {
 
 export function validateSessionSignalRelayConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'expected an object'
-  if (Object.keys(value).some(key => !['enabled', 'indyMailboxDir', 'agentMailboxDirs', 'shareSessionNames',
+  if (Object.keys(value).some(key => !['enabled', 'indyMailboxDir', 'agentMailboxDirs', 'watchedMailboxDirs', 'shareSessionNames',
     'shareProjectNames', 'claudeDelivery', 'claudeOnly', 'gmailSender', 'gmailRecipient'].includes(key))) {
     return 'unsupported session signal setting'
   }
@@ -35,6 +37,10 @@ export function validateSessionSignalRelayConfig(value) {
   if (value.agentMailboxDirs !== undefined && (!Array.isArray(value.agentMailboxDirs) ||
       value.agentMailboxDirs.length > 32 || !value.agentMailboxDirs.every(isMailboxDirectory))) {
     return 'agentMailboxDirs must contain up to 32 absolute local directories'
+  }
+  if (value.watchedMailboxDirs !== undefined && (!Array.isArray(value.watchedMailboxDirs) ||
+      value.watchedMailboxDirs.length > 8 || !value.watchedMailboxDirs.every(isMailboxDirectory))) {
+    return 'watchedMailboxDirs must contain up to 8 absolute local directories'
   }
   // Accept existing config files, but delivery is now selected per recipient.
   if (value.claudeOnly !== undefined && typeof value.claudeOnly !== 'boolean') return 'claudeOnly must be a boolean'
