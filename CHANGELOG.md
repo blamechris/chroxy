@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard's Git toolbar wraps with 44px controls in narrow panels, and keyboard-scrollable dialog regions use the shared focus ring inside their bounds (#9796, #9777).
 - Collapsed dashboard session settings now have a ⋯ beside the last visible setting, with space reserved for its button; Codex effort selection in New Session is tracked separately in #10186 (#10134).
 - The daemon reports the commit it runs even when host git is refused for its own checkout, by reading that checkout's git metadata as bounded text, so auto-deploy can certify a restart after a session in the checkout's parent folder is restored (#10191).
+- In dashboard windows 341 to 360 px wide and up to 640 px tall, the active view keeps at least 14rem while a turn runs (it shrank to almost nothing); the page scrolls and the composer stays reachable (#9832).
+- The daemon's MCP client stops reading a server response at 10 MiB, before parsing it. An oversized HTTP response fails only its own call; a stdio or legacy SSE connection closes and reports the limit, and in-flight requests are rejected at once (#9840).
+- Credential redaction masks a credential glued directly to another one, and a JWT directly after a letter or underscore. Everything masked before is still masked (#9812, #9813).
 - An isolated session opened in a folder that contains the Chroxy configuration directory is refused with a message to open the project folder instead. A saved session in such a folder is shown as a failed restore, and its folder is not registered (#10172).
 
 ## [0.11.17] - 2026-12-30
