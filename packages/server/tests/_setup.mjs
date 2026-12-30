@@ -116,6 +116,16 @@ import { installMockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { assertNoTestForceExit } from '../../../scripts/lib/no-test-force-exit.mjs'
 import { installAssertMatchPayloadGuard } from '../../../scripts/lib/assert-match-payload-guard.mjs'
 
+// Workers inherit --import and re-run this setup. With env: SHARE_ENV, any
+// env write would clobber a main-thread test's chosen values (#10167). Route
+// every env mutation through this helper; workers only read the inherited env
+// while still installing their own isolate-local guards below.
+function setTestEnv(key, value) {
+  if (!isMainThread) return
+  if (value === undefined) delete process.env[key]
+  else process.env[key] = value
+}
+
 // --- Refuse `--test-force-exit` (#7400) --------------------------------------
 // First thing in the body, before any temp dir exists: the flag makes this
 // runner report fewer tests than it ran (154-192 of 192 across five runs of
@@ -287,16 +297,12 @@ for (const key of [
   'XDG_STATE_HOME',
   'XDG_CACHE_HOME',
 ]) {
-  // A worker thread started with `env: SHARE_ENV` (folder-trust's scan worker)
-  // re-runs this file via the inherited `--import` while the main thread's test
-  // is mid-flight; its writes land in the SAME process.env and clobber whatever
-  // that test set. The main thread already isolated the env, so only it writes.
-  if (isMainThread) delete process.env[key]
+  setTestEnv(key, undefined)
 }
 // auth-probes.js asks the macOS keychain whether a Claude Code credential item
 // exists unless this says otherwise. Answer "absent", which is what every CI
 // host (no keychain) already observes; a test of the probe sets it itself.
-process.env.CHROXY_CLAUDE_KEYCHAIN = '0'
+setTestEnv('CHROXY_CLAUDE_KEYCHAIN', '0')
 
 // --- Redirect CHROXY_CONFIG_DIR to a per-process tmp dir ----------------------
 // Production helpers (models.js, connection-info.js, checkpoint-manager.js)
@@ -313,9 +319,11 @@ process.env.CHROXY_CLAUDE_KEYCHAIN = '0'
 // branch that assigns CHROXY_CONFIG_DIR, and a developer-supplied
 // CHROXY_CONFIG_DIR structurally can never reach the rmSync call below (the
 // `if` never runs, so `process.on('exit', ...)` never registers).
-if (!process.env.CHROXY_CONFIG_DIR) {
+// Workers consume the inherited config choice; only the main thread owns a
+// default config directory and its cleanup handler.
+if (isMainThread && !process.env.CHROXY_CONFIG_DIR) {
   const ownedConfigTmpDir = fs.mkdtempSync(join(tmpdir(), 'chroxy-test-cfg-'))
-  process.env.CHROXY_CONFIG_DIR = ownedConfigTmpDir
+  setTestEnv('CHROXY_CONFIG_DIR', ownedConfigTmpDir)
   process.on('exit', () => {
     try {
       fs.rmSync(ownedConfigTmpDir, { recursive: true, force: true })
@@ -382,14 +390,9 @@ if (!process.env.CHROXY_CONFIG_DIR) {
 // one.
 export const AMBIENT_HOME_ENV = Object.freeze({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE })
 export const TEST_HOME = HOMES.testHome
-// Main thread only: a SHARE_ENV worker re-running this file would otherwise reset
-// HOME to the home of whichever test is current when it finishes starting up.
-if (isMainThread) {
-  process.env.HOME = TEST_HOME
-  process.env.USERPROFILE = TEST_HOME
-}
-if (REAL_HOME === undefined) delete process.env.CHROXY_TEST_REAL_HOME
-else process.env.CHROXY_TEST_REAL_HOME = REAL_HOME
+setTestEnv('HOME', TEST_HOME)
+setTestEnv('USERPROFILE', TEST_HOME)
+setTestEnv('CHROXY_TEST_REAL_HOME', REAL_HOME)
 
 // The account (passwd) home is the other way to the real tree: claudeHomeDir()
 // falls back to `os.userInfo().homedir` for an env that carries no usable HOME
@@ -513,7 +516,7 @@ process.on('exit', (code) => {
 // before it imports keychain. credential-store reads this flag lazily at call
 // time. The encryption suite injects an in-memory keychain via
 // `_setCredentialKeychainForTests(...)`, which takes precedence over this flag.
-process.env.CHROXY_CRED_DISABLE_KEYCHAIN = '1'
+setTestEnv('CHROXY_CRED_DISABLE_KEYCHAIN', '1')
 
 // --- Default the api-token keychain (keychain.js) to "no keychain" ------------
 // Sibling of the credential-store flag above, for the OTHER keychain consumer:
@@ -529,7 +532,7 @@ process.env.CHROXY_CRED_DISABLE_KEYCHAIN = '1'
 // only under CHROXY_TEST_REAL_KEYCHAIN=1) and keychain-mock.test.js (mocked
 // child_process — never touches the real keychain). See
 // `server_suite_real_keychain_prompts.md`.
-process.env.CHROXY_DISABLE_KEYCHAIN = '1'
+setTestEnv('CHROXY_DISABLE_KEYCHAIN', '1')
 
 // --- Disable the background npm version check ---------------------------------
 // #7265: `WsServer` fires a non-blocking `checkLatestVersion()` fetch to
@@ -540,14 +543,14 @@ process.env.CHROXY_DISABLE_KEYCHAIN = '1'
 // request as a side effect. Sibling of the two keychain flags above: an
 // explicit, harness-set switch that changes exactly one behaviour, matching
 // `session-manager.js`'s fix for the identical pattern (#6952).
-process.env.CHROXY_DISABLE_UPDATE_CHECK = '1'
+setTestEnv('CHROXY_DISABLE_UPDATE_CHECK', '1')
 
 // --- Disable the session-less Claude model refresh ----------------------------
 // #8275: a connecting client / daemon boot triggers a prompt-less SDK query()
 // against the installed `claude`. No test may spawn the developer's real
 // binary, so the harness switches it off; the refresh module's own tests
 // inject a query stub, which is exempt.
-process.env.CHROXY_DISABLE_MODEL_REFRESH = '1'
+setTestEnv('CHROXY_DISABLE_MODEL_REFRESH', '1')
 
 // --- Scrub Discord webhook env -------------------------------------------------
 // #5413: PushManager always registers a DiscordWebhookSink that activates the
@@ -565,7 +568,7 @@ process.env.CHROXY_DISABLE_MODEL_REFRESH = '1'
 // rejects the sentinel shape, so the sink reads as unconfigured everywhere.
 // Tests that exercise the env path set the var themselves in beforeEach and
 // restore it after.
-process.env.CHROXY_DISCORD_WEBHOOK_URL = 'invalid://chroxy-test-scrub-not-a-webhook'
+setTestEnv('CHROXY_DISCORD_WEBHOOK_URL', 'invalid://chroxy-test-scrub-not-a-webhook')
 
 // --- Diagnostic ---------------------------------------------------------------
 // Quiet by default; set CHROXY_TEST_SANDBOX_DEBUG=1 to see the protected
