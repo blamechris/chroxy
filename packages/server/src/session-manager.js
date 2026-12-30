@@ -7974,7 +7974,9 @@ export class SessionManager extends EventEmitter {
         this.emit('session_event', { sessionId, event, data })
         if (LOGGED_EVENTS.has(event)) {
           const detail = event === 'error' ? `: ${data?.message || ''}` : ''
-          const logFn = event === 'error' ? sessionLog.error : sessionLog.info
+          const logFn = event === 'error'
+            ? (data?.code === 'mcp_prompt_invalid_arguments' ? sessionLog.warn : sessionLog.error)
+            : sessionLog.info
           logFn(`[${event}]${detail}`)
         }
 

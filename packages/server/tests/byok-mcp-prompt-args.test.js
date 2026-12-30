@@ -18,10 +18,15 @@ function err(text, declared) {
 }
 
 describe('parseMcpPromptArguments (#6976)', () => {
-  describe('zero and one declared argument keep today\'s behaviour', () => {
-    it('no declared arguments passes nothing', () => {
-      assert.equal(ok('anything a=b', []), undefined)
-      assert.equal(ok('anything', undefined), undefined)
+  describe('zero and one declared argument', () => {
+    it('no declared arguments refuses trailing text (#9771)', () => {
+      for (const declared of [[], undefined, [{ name: '' }], [{ name: '   ' }]]) {
+        assert.ok(err('anything a=b', declared).includes('takes no arguments'))
+      }
+    })
+    it('no declared arguments and no text still passes nothing', () => {
+      assert.equal(ok('', []), undefined)
+      assert.equal(ok('', undefined), undefined)
     })
     it('one argument takes the raw text, quotes and = untouched', () => {
       assert.deepEqual(ok('a=b "c d" \'e\'', [{ name: 'who', required: true }]), { who: 'a=b "c d" \'e\'' })
@@ -30,8 +35,8 @@ describe('parseMcpPromptArguments (#6976)', () => {
       assert.equal(ok('', [{ name: 'who', required: true }]), undefined)
     })
     it('a blank first name is treated as no declared argument', () => {
-      assert.equal(ok('text', [{ name: '' }]), undefined)
-      assert.equal(ok('text', [{ name: '   ' }]), undefined)
+      assert.equal(ok('', [{ name: '' }]), undefined)
+      assert.equal(ok('', [{ name: '   ' }]), undefined)
     })
   })
 

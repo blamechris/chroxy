@@ -520,9 +520,9 @@ describe('ClaudeByokSession MCP prompts/resources (#6823)', () => {
       },
     }
     // Empty-string name → treated as no declared args → no arguments passed.
-    await session._resolveMcpPromptToText(session._matchMcpPromptCommand('/mcp__stub__emptyname some text'))
+    await session._resolveMcpPromptToText(session._matchMcpPromptCommand('/mcp__stub__emptyname'))
     // Whitespace-only name → same.
-    await session._resolveMcpPromptToText(session._matchMcpPromptCommand('/mcp__stub__blankname some text'))
+    await session._resolveMcpPromptToText(session._matchMcpPromptCommand('/mcp__stub__blankname'))
     // Valid name still maps the trailing text.
     await session._resolveMcpPromptToText(session._matchMcpPromptCommand('/mcp__stub__valid Ada'))
     assert.equal(captured.length, 3)
@@ -537,6 +537,7 @@ describe('ClaudeByokSession MCP prompts/resources (#6823)', () => {
       const calls = []
       session._mcpFleet = {
         prompts,
+        anthropicTools: [],
         getPrompt: async (name, args) => {
           calls.push({ name, args })
           return { messages: [{ role: 'user', content: { type: 'text', text: 'ok' } }] }
@@ -546,6 +547,27 @@ describe('ClaudeByokSession MCP prompts/resources (#6823)', () => {
     }
     const TWO_ARGS = [{ name: 'mcp__stub__review', arguments: [{ name: 'file', required: true }, { name: 'focus' }] }]
     const resolve = (session, text) => session._resolveMcpPromptToText(session._matchMcpPromptCommand(text))
+
+    it('a no-argument command refuses text, then runs normally without it (#9771)', async () => {
+      const { session, calls } = sessionWith([{ name: 'mcp__stub__summary', arguments: [] }])
+      const streamed = []
+      session._processReady = true
+      session._client = captureStreamMock(streamed)
+      const errors = []
+      session.on('error', (e) => errors.push(e))
+      await session.sendMessage('/mcp__stub__summary some text')
+      assert.equal(errors.length, 1)
+      assert.ok(errors[0].message.includes('takes no arguments'))
+      assert.equal(calls.length, 0)
+      assert.equal(streamed.length, 0)
+      assert.equal(session.isRunning, false)
+
+      await session.sendMessage('/mcp__stub__summary  \t')
+      assert.deepEqual(calls, [{ name: 'mcp__stub__summary', args: undefined }])
+      assert.equal(streamed.length, 1)
+      assert.equal(streamed[0].content, 'ok')
+      assert.equal(errors.length, 1, 'corrected command adds no error')
+    })
 
     it('a two-argument prompt receives each named value', async () => {
       const { session, calls } = sessionWith(TWO_ARGS)
