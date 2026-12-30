@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodexAppServerSession } from '../src/codex-app-server-session.js'
 import { settingsHandlers } from '../src/handlers/settings-handlers.js'
+import { setupForwarding } from '../src/ws-forwarding.js'
+import { EventNormalizer } from '../src/event-normalizer.js'
 import { bindNativeOwnership, policyNoBroader, resumeParams, validateLocator, validateEcho, isNativeResumeVersionVerified, NATIVE_RESUME_VERIFIED_VERSIONS } from '../src/codex-native-resume.js'
 import '../src/providers.js'
 
@@ -344,6 +346,109 @@ async function createManaged(f, mgr) {
   mgr._history.getHistory(id).push({ type: 'user_input', content: 'completed old input', timestamp: Date.now(), _seq: 1 })
   return id
 }
+
+describe('native settings runtime-info updates (#10208)', () => {
+  for (const kind of ['model', 'effort']) it(`refreshes after a refused ${kind} change restores verified settings`, async () => {
+    const f = fixture(); let s
+    try {
+      s = f.session()
+      s.on('error', () => {})
+      await s.start()
+      const updates = []
+      s.on('provider_runtime_info_changed', () => updates.push(s.providerRuntimeCapabilities.nativeResume))
+      const client = f.clients.at(-1), request = client.request
+      client.request = async (method, params) => {
+        if (method === 'turn/start') {
+          const error = new Error('native turn refused')
+          error.jsonRpcCode = -32602
+          throw error
+        }
+        return request(method, params)
+      }
+      assert.equal(kind === 'model' ? s.setModel('gpt-changed') : s.setThinkingLevel('low'), true)
+      await s.sendMessage('refused settings')
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, true)
+      assert.deepEqual(updates, [false, true])
+      // Auto already makes native resume unavailable, so changing and then
+      // observing settings must not announce an unchanged false capability.
+      s.setPermissionMode('auto')
+      updates.length = 0
+      client.request = request
+      await s.sendMessage('unverified settings in Auto')
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false)
+      const observed = kind === 'model' ? { model: 'gpt-changed' } : { reasoningEffort: 'low' }
+      f.response({ ...f.echo, thread: { ...f.echo.thread, ...observed } })
+      client.emit('notification', { method: 'turn/completed', params: { turn: { id: 'turn-next', status: 'completed' } } })
+      await settle()
+      assert.equal(s.nativeResumeState.settingsVerified, true)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false)
+      assert.deepEqual(updates, [], 'no refresh while nativeResume remains false')
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  for (const kind of ['model', 'effort']) it(`broadcasts nativeResume changes when ${kind} is dispatched and later observed`, async () => {
+    const f = fixture(); let mgr, normalizer
+    try {
+      mgr = manager(f)
+      const sessionId = await createManaged(f, mgr), s = mgr.getSession(sessionId).session
+      const client = f.clients.at(-1), request = client.request
+      let turnNumber = 0
+      client.request = async (method, params) => method === 'turn/start'
+        ? { turn: { id: `turn-settings-${++turnNumber}` } }
+        : request(method, params)
+      const frames = []
+      normalizer = new EventNormalizer()
+      const devPreview = Object.assign(new EventEmitter(), { closeSession: () => {} })
+      setupForwarding({
+        sessionManager: mgr, normalizer, devPreview, checkpointManager: new EventEmitter(),
+        broadcastToSession: (targetSessionId, frame) => frames.push({ targetSessionId, frame }),
+        broadcast: () => {}, broadcastSessionList: () => {},
+        permissionSessionMap: new Map(), questionSessionMap: new Map(),
+      })
+      const runtime = () => frames.filter(({ frame }) => frame.type === 'provider_runtime_info')
+      const assertRuntime = expected => {
+        assert.equal(s.providerRuntimeCapabilities.nativeResume, expected)
+        assert.equal(runtime().length, 1, `one runtime refresh with nativeResume=${expected}`)
+        const { targetSessionId, frame } = runtime()[0]
+        assert.equal(targetSessionId, sessionId)
+        assert.equal(frame.sessionId, sessionId)
+        assert.deepEqual(frame.capabilities.find(cap => cap.name === 'nativeResume'), { name: 'nativeResume', state: expected })
+        frames.length = 0
+      }
+      const complete = async () => {
+        client.emit('notification', { method: 'turn/completed', params: { turn: { id: s._activeTurn.turnId, status: 'completed' } } })
+        await settle()
+      }
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, true)
+      // Sending the currently observed settings does not change the capability.
+      await s.sendMessage('unchanged settings')
+      await complete()
+      assert.equal(runtime().length, 0)
+      assert.equal(kind === 'model' ? s.setModel('gpt-changed') : s.setThinkingLevel('low'), true)
+      assert.equal(runtime().length, 0, 'a selection alone is not dispatched')
+      await s.sendMessage('change native settings')
+      assertRuntime(false)
+      // A read without settings cannot restore the capability or emit a refresh.
+      f.response({ ...f.echo, thread: { id: 'native-original' } })
+      await complete()
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+      assert.equal(runtime().length, 0)
+      await s.sendMessage('settings still unobserved')
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false)
+      assert.equal(runtime().length, 0, 'remaining unverified emits no duplicate')
+      const observed = kind === 'model' ? { model: 'gpt-changed' } : { reasoningEffort: 'low' }
+      f.response({ ...f.echo, thread: { ...f.echo.thread, ...observed } })
+      await complete()
+      assert.equal(s.nativeResumeState.settingsVerified, true)
+      assertRuntime(true)
+      assert.equal(f.calls.filter(([method]) => method === 'thread/read').length, 2, 'both settings observations used native reads')
+      await s.sendMessage('verified settings unchanged')
+      await complete()
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, true)
+      assert.equal(runtime().length, 0, 'verified settings emit no duplicate')
+    } finally { normalizer?.destroy(); await mgr?.destroyAll(); f.cleanup() }
+  })
+})
 
 describe('SessionManager native locator round trip', () => {
   it('remembers Auto after a verified native restore while resume capability is false (#9756)', async () => {

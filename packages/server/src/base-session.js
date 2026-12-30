@@ -138,7 +138,7 @@ export const NOT_PROVIDER_ACTIVITY_EVENTS = Object.freeze([
   // #8700: a session's thinking level changed or was reported — a model switch,
   // a setting, or Claude Code's report at the start of a turn the turn's own
   // stream already stamps
-  'thinking_level_changed',
+  'thinking_level_changed', 'provider_runtime_info_changed',
 ])
 
 // #9241: classifying a session event as "assistant output" for the stop-before-reply
@@ -170,7 +170,7 @@ export const TURN_QUIET_EVENTS = Object.freeze([
   // configuration, environment and daemon housekeeping
   'mcp_servers', 'skill_changed', 'skill_trust_request', 'skill_trust_granted',
   'inactivity_warning', 'stdin_dropped_totals', 'setup_log', 'respawn_exhausted',
-  'thinking_level_changed',
+  'thinking_level_changed', 'provider_runtime_info_changed',
   // claude-tui's raw PTY mirror (prompt echo, redraws, a resize) is the SCREEN, not the
   // reply: see ClaudeTuiSession's hook drain for the signal that is (#9241)
   'terminal_output', 'terminal_resize',
