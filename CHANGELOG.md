@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In a BYOK session, MCP server rows switch from connecting to connected (or failed) as soon as their start-up trust prompts are answered, instead of waiting for another change to re-send the list; several servers settling together give one update (#9661).
+- A Codex session's clients get its updated native-resume capability when a model or effort change makes it unverified, and again when the settings are confirmed, not only on permission-mode changes (#10208).
+- A full app Jest run exits successfully when every test passes; the keep-form modal tests unmount their renderers so the modal's provider timeout is cancelled before Jest teardown (#10209).
+- MCP prompt names clipped for the slash picker and wire metadata no longer split an emoji or other astral character at the cut (#10198).
+- The remove button on a dashboard composer image thumbnail is always visible, not only on hover, with a 44px target and an accessible name that includes the cleaned file name (#9697).
+- When a Codex app-server exits, every held or already-shifted follow-up that was not sent gets exactly one outcome, including when the session is destroyed at once; a Stop requested before the exit still reports those follow-ups as interrupted, and a start-up exit reports "failed to start" once (#10187).
+- An MCP add, or a remove that promotes a shadowed definition, no longer shows "No response from the daemon" when its trust prompt takes longer than 15 seconds to answer; after a promotion the remove strip never offers the scope that was just removed (#9663).
+- The Docker backend's SIGTERM-to-SIGKILL escalation test and the scheduler's start-up budget test drive their timers explicitly, so loaded Windows runners no longer fail them (#9887, #9890).
 - Isolated session registrations under heavy concurrency wait up to 5 seconds (was 1 second) before giving up on a busy registry lock (#10171).
 - BYOK MCP prompt commands that take no arguments refuse trailing text with an explanation; prompt failures log once, at WARN for bad arguments and ERROR for MCP server failures (#9771, #9769).
 - The dashboard's New Session dialog clears a refusal when the name or provider is edited, or a folder is typed or selected through the web browser or native picker. It closes when its create succeeds even after an error stopped the spinner (#9787).
