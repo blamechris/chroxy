@@ -65,7 +65,7 @@ import type { ConnectionState, SessionState } from './types'
 // ---------------------------------------------------------------------------
 
 function createMockStore(initial: Partial<ConnectionState>) {
-  let state = initial as ConnectionState
+  let state = { settleChatOpenError: () => false, ...initial } as ConnectionState
   return {
     getState: () => state,
     setState: (s: Partial<ConnectionState> | ((prev: ConnectionState) => Partial<ConnectionState>)) => {

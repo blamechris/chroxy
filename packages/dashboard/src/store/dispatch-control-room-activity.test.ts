@@ -52,7 +52,7 @@ const SESSION_ID = 'sess-cr-1'
 const OTHER_SESSION_ID = 'sess-cr-2'
 
 function createMockStore(initial: Partial<ConnectionState>) {
-  let state = initial as ConnectionState
+  let state = { settleChatOpenError: () => false, ...initial } as ConnectionState
   return {
     getState: () => state,
     setState: (s: Partial<ConnectionState> | ((prev: ConnectionState) => Partial<ConnectionState>)) => {

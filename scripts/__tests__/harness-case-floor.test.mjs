@@ -369,28 +369,20 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg) }
  * that was cut off. The outcome now carries `timedOut` and `signal`, and
  * assertGoesRed says which one it was.
  *
- * 120s is not "long enough that it never happens": it is the budget that fits
- * the job. The Scripts Tests job has timeout-minutes: 8 (480s; it was 5, see
- * #9461) and this step
- * starts 106-130s into it (measured on CI), so a genuinely wedged harness is
- * reported here, as a named timeout, at 130 + 120 + 2 (SIGKILL delay) + 5
- * (report grace) = 257s at the latest — 223s inside the job's 480s, before
- * GitHub cancels the job and
- * renders it as a failure with no diagnostic. 150s was the first value and it
- * put that figure at ~284s of what was then a 300s cap, with the arithmetic in this comment wrong
- * (2m07s + 150s is 4m37s, not the 4m17s it said). The relationship is now
- * ASSERTED against ci.yml by a case below rather than described, so a slower
- * setup or a raised budget cannot silently cross it. 120s is 2.2x the 54s
- * worst case measured alone and still clear of the 74s measured under 4-way
- * load.
+ * PR #10242 measured preview-daemon.test.sh at 112s alone; its neutered
+ * copy printed the expected floor but hit the old 120s budget before cleanup
+ * finished. Allow 180s for the harness and its cleanup under four-way load.
+ * The relationship to the Scripts Tests job's timeout is asserted below,
+ * including setup time, the SIGKILL delay and report grace, so increasing this
+ * budget cannot silently move the diagnostic past the job's own deadline.
  */
-const HARNESS_TIMEOUT_MS = 120_000
+const HARNESS_TIMEOUT_MS = 180_000
 /** Delay between SIGTERM and SIGKILL to the harness's process group. */
 const KILL_DELAY_MS = 2_000
 /** After a timeout, how long to wait for the pipes to close before reporting anyway. */
 const REPORT_GRACE_MS = 5_000
-/** Where in the job this step starts, worst case measured on CI (106-130s). The job's cap is read from ci.yml below. */
-const STEP_START_WORST_MS = 130_000
+/** Allow 360s before this step (337s on PR #10242). The job cap is read from ci.yml below. */
+const STEP_START_WORST_MS = 360_000
 
 /**
  * Run a child to completion or to its timeout and report HOW it ended.
