@@ -139,6 +139,8 @@ function formatDiagnosticsText(snap) {
   for (const sess of snap.sessions || []) {
     lines.push(`  - ${sess.id} [${sess.provider}] busy=${sess.isBusy} mode=${sess.permissionMode}`)
     lines.push(`    pause=${sess.resultTimeoutPaused} count=${sess.permissionPauseCount} cwd=${sess.cwd}`)
+    lines.push(`    createdAt: ${sess.createdAt != null ? new Date(sess.createdAt).toJSON() : 'unknown'}`)
+    lines.push(`    lastActivityAt: ${sess.lastActivityAt != null ? new Date(sess.lastActivityAt).toJSON() : 'No activity recorded'}`)
     if (sess.pendingPermissions?.length) {
       for (const p of sess.pendingPermissions) {
         const age = p.ageMs != null ? `${Math.round(p.ageMs / 1000)}s` : '?'

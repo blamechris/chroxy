@@ -2891,7 +2891,8 @@ export class SessionManager extends EventEmitter {
     // is in _sessions. Cleared on removal by _cleanupSessionMaps.
     if (agentCommId) this.registerAgentCommId(sessionId, agentCommId)
     metrics.inc('sessions.created')
-    this.touchActivity(sessionId)
+    // Start the idle timer without recording user/agent activity before any has occurred.
+    this._timeoutManager.touchActivity(sessionId)
     this._wireSessionEvents(sessionId, session)
 
     try {
@@ -3524,14 +3525,14 @@ export class SessionManager extends EventEmitter {
   /**
    * When this session last saw meaningful activity (what `listSessions()` reports as
    * `lastActivityAt`), read for one session without touching any other session or any provider
-   * getter. `null` when the session is not there (#9120).
+   * getter. `null` when no activity is recorded or the session is not there (#9120, #9724).
    * @param {string} sessionId
    * @returns {number|null}
    */
   getLastActivityAt(sessionId) {
     const entry = this._sessions.get(sessionId)
     if (!entry) return null
-    return this._sessionLastActivityAt.get(sessionId) || entry.createdAt || null
+    return this._sessionLastActivityAt.get(sessionId) ?? null
   }
 
   /**
@@ -3548,7 +3549,8 @@ export class SessionManager extends EventEmitter {
       const owned = isScheduledTaskIdShape(entry.metadata?.scheduledTaskId)
       const taskId = owned ? entry.metadata.scheduledTaskId : entry.restoredScheduledTaskId
       if (!isScheduledTaskIdShape(taskId)) continue
-      out.push({ sessionId, taskId, owned, lastActivityAt: this.getLastActivityAt(sessionId) || 0 })
+      // Scheduler adoption uses creation as an idle-age baseline, even before the first activity.
+      out.push({ sessionId, taskId, owned, lastActivityAt: this.getLastActivityAt(sessionId) ?? entry.createdAt ?? 0 })
     }
     return out
   }
@@ -3789,7 +3791,7 @@ export class SessionManager extends EventEmitter {
         // shells included), so it can be > 0 while pendingBackgroundShells is [].
         ...busyStateOf(entry.session),
         createdAt: entry.createdAt,
-        lastActivityAt: this._sessionLastActivityAt.get(sessionId) || entry.createdAt,
+        lastActivityAt: this.getLastActivityAt(sessionId) ?? undefined,
         conversationId: entry.session.resumeSessionId || null,
         provider: resolvedProvider,
         // #5630/#5629: era-aware billing class so the dashboard labels the
@@ -4570,7 +4572,7 @@ export class SessionManager extends EventEmitter {
         // via createSession on restore below). Null when the session never
         // registered one; older state files (no field) restore as null.
         agentCommId: entry.agentCommId || null,
-        lastActivityAt: this._sessionLastActivityAt.get(id) || entry.createdAt,
+        lastActivityAt: this.getLastActivityAt(id),
         history,
         // Last issued admission identity survives eviction of every row for an id.
         inputAttemptSeq: inputAttemptSequence(entry.session._inputAttemptSeq, history),

@@ -77,6 +77,7 @@ Rules:
       "name": "main",
       "provider": "claude",
       "cwd": "/Users/you/projects/foo",
+      "createdAt": 1714999700000,         // <-- session creation, separate from activity
       "isBusy": true,                    // <-- a turn is in flight
       "permissionMode": "default",
       "currentMessageId": "msg_018A...",
@@ -111,7 +112,8 @@ Rules:
 | `sessions[].permissionPauseCount` | How many outstanding pauses there are. **Should equal `pendingPermissions.length`.** If `permissionPauseCount > 0` but `pendingPermissions` is empty, the timer has leaked — capture this snapshot and file a bug. |
 | `sessions[].pendingPermissions[].ageMs` | How long the prompt has been waiting. A multi-minute age usually means the prompt never reached the app (see [§4](#4-permission-requests-not-reaching-the-app)) or the user backgrounded the app and the prompt is sitting unseen. |
 | `sessions[].pendingPermissions[].tool` / `.description` | What the session is asking permission for. Tool *inputs* are intentionally redacted from `/diagnostics` — the full input lives in `logs.lines` (and the on-disk log). |
-| `sessions[].lastActivityAt` | Wall-clock of the last persisted activity. Compared against `Date.now()` it tells you how stale the session is even when `isBusy` is true. |
+| `sessions[].createdAt` | Wall-clock of session creation, in milliseconds since the Unix epoch, separate from recorded activity. |
+| `sessions[].lastActivityAt` | Wall-clock of the last recorded user/agent activity, in milliseconds since the Unix epoch; `null` when none is recorded. Creation alone does not count as activity. A recorded timestamp can equal `createdAt` if activity happened at creation. Compared against `Date.now()` it tells you how stale the session is even when `isBusy` is true. The text report and Diagnostics tab say “No activity recorded” for the empty case; the text report prints recorded timestamps in UTC. |
 | `logs.lines` | Last ~8KB of `chroxy.log`. Look for `[ws]`, `[session-binding-*]`, or provider-error stack traces near the failure window. |
 | `logs.source: "disabled"` | File logging is off. Restart with `CHROXY_LOG_LEVEL=debug` (or set `logLevel`/`logDir` in config) to enable, then re-trigger the failure. |
 | `rateLimiters[].evictionCount` | Cumulative entries evicted from each limiter's per-IP map since process start (#3996). **Non-zero is the signal that the limiter is shedding entries** — usually source-IP rotation against an HTTP endpoint (`http-permission`, `diagnostics`, `permission`) or a DDoS pattern against `ws`. Pair with `rateLimiters[].mapSize == maxEntries` to confirm steady-state pressure. The throttled `[WARN] [rate-limit]` lines in `logs.lines` reference the same limiter `name`. |

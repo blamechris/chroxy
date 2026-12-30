@@ -1,12 +1,29 @@
-import { describe, it, afterEach, beforeEach } from 'node:test'
+import { describe, it, afterEach, beforeEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { WsServer as _WsServer } from '../src/ws-server.js'
 import { createMockSession } from './test-helpers.js'
 import { setLogListener, initFileLogging, closeFileLogging, createLogger } from '../src/logger.js'
 import { resolveDiagnosticsRateLimit } from '../src/ws-server.js'
+import { BaseSession } from '../src/base-session.js'
+import { SessionManager } from '../src/session-manager.js'
+import { registerProvider } from '../src/providers.js'
+import { collectSessionsSnapshot } from '../src/principal-sessions-snapshot.js'
+import { declareUnknownCustomization } from './helpers/provider-customization.js'
+
+class IdleDiagnosticsProvider extends BaseSession {
+  static get capabilities() { return {} }
+  start() {}
+  destroy() {}
+  sendMessage() {}
+  interrupt() {}
+  setModel() {}
+  setPermissionMode() {}
+}
+declareUnknownCustomization(IdleDiagnosticsProvider)
+registerProvider('test-idle-diagnostics', IdleDiagnosticsProvider)
 
 // Same wrapper pattern as ws-server-auth.test.js — disable encryption for
 // fast tests, mute the log listener WsServer.start() registers.
@@ -37,6 +54,82 @@ async function startServerAndGetPort(server) {
   })
   return server.httpServer.address().port
 }
+
+describe('GET /diagnostics — recorded activity (#9724)', () => {
+  let dir, manager, server, unusedId, usedId
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-diag-activity-'))
+    manager = new SessionManager({ skipPreflight: true, stateFilePath: join(dir, 'state.json') })
+    unusedId = manager.createSession({ name: 'Never used', cwd: dir, provider: 'test-idle-diagnostics' })
+    usedId = manager.createSession({ name: 'Active at creation', cwd: dir, provider: 'test-idle-diagnostics' })
+    const createdAt = manager.getSession(usedId).createdAt
+    const clock = mock.method(Date, 'now', () => createdAt)
+    try { manager.touchActivity(usedId) } finally { clock.mock.restore() }
+  })
+
+  afterEach(async () => {
+    server?.close()
+    server = null
+    manager.destroyAll()
+    await manager._persistence.whenIdle()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  async function readReport(accept) {
+    server = new WsServer({ port: 0, apiToken: 'tok-diag', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    const res = await fetch(`http://127.0.0.1:${port}/diagnostics`, {
+      headers: { Authorization: 'Bearer tok-diag', Accept: accept },
+    })
+    assert.equal(res.status, 200)
+    return res
+  }
+
+  it('distinguishes no activity from activity at creation across JSON, the session list and the principal snapshot', async () => {
+    const body = await (await readReport('application/json')).json()
+    const unused = body.sessions.find(s => s.id === unusedId)
+    const used = body.sessions.find(s => s.id === usedId)
+    assert.equal(unused.lastActivityAt, null)
+    assert.equal(unused.createdAt, manager.getSession(unusedId).createdAt)
+    assert.equal(used.lastActivityAt, manager.getSession(usedId).createdAt)
+    assert.equal(used.createdAt, used.lastActivityAt)
+    assert.equal(manager.getLastActivityAt('missing-session'), null)
+    assert.equal(manager.getLastActivityAt(unusedId), null)
+    assert.ok(manager._lastActivity.get(unusedId) > 0, 'creation still starts the idle timer')
+    const list = manager.listSessions()
+    // The session-list protocol already permits an omitted activity timestamp.
+    assert.equal(list.find(s => s.sessionId === unusedId).lastActivityAt, undefined)
+    assert.equal(list.find(s => s.sessionId === usedId).lastActivityAt, used.lastActivityAt)
+    const principal = collectSessionsSnapshot({
+      sessionIds: [unusedId, usedId], sessionManager: manager, evaluatorPending: () => false,
+    })
+    assert.deepEqual(principal.sessions.map(s => s.lastActivityAt), [null, used.lastActivityAt])
+  })
+
+  it('distinguishes the same two sessions in the plaintext report', async () => {
+    const body = await (await readReport('text/plain')).text()
+    const section = (id) => body.split(`  - ${id} `)[1]?.split('\n  - ')[0] ?? ''
+    assert.ok(section(unusedId).includes('lastActivityAt: No activity recorded'))
+    assert.ok(section(unusedId).includes(`createdAt: ${new Date(manager.getSession(unusedId).createdAt).toISOString()}`))
+    assert.ok(section(usedId).includes(`lastActivityAt: ${new Date(manager.getSession(usedId).createdAt).toISOString()}`))
+    assert.ok(!section(usedId).includes('No activity recorded'))
+  })
+
+  it('keeps no recorded activity separate from activity at creation after persistence and restore', async () => {
+    const state = manager.serializeState()
+    assert.equal(state.sessions.find(s => s.id === unusedId).lastActivityAt, null)
+    const usedAt = manager.getLastActivityAt(usedId)
+    manager.destroyAll()
+    await manager._persistence.whenIdle()
+    writeFileSync(join(dir, 'state.json'), JSON.stringify(state))
+    manager = new SessionManager({ skipPreflight: true, stateFilePath: join(dir, 'state.json') })
+    manager.restoreState()
+    const restored = await (await readReport('application/json')).json()
+    assert.equal(restored.sessions.find(s => s.id === unusedId).lastActivityAt, null)
+    assert.equal(restored.sessions.find(s => s.id === usedId).lastActivityAt, usedAt)
+  })
+})
 
 /**
  * Issue #3732 — /diagnostics endpoint integration tests.
