@@ -3055,6 +3055,9 @@ export class CodexAppServerSession extends BaseSession {
     const message = labeled || `Codex app-server exited (${detail})`
     if (this._activeTurn) this._failTurn(message)
     else this.emit('error', { message, recoverable: true })
+    // Readiness is terminal after exit: report the failed turn before cancelling
+    // follow-ups that the guarded drain can no longer dispatch.
+    this.clearOutgoingQueue({ reason: 'cancelled' })
   }
 
   // ------------------------------------------------------------------

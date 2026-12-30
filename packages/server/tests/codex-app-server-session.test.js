@@ -2572,28 +2572,73 @@ describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
     })
   }
 
-  it('#9781 destroy after the thread/start reply resolves cannot restore readiness', async () => {
-    let resolveThread
-    const thread = new Promise(resolve => { resolveThread = resolve })
-    const { s, cleanup, calls } = mkStartedSession({}, { 'thread/start': thread })
-    // destroy() removes listeners, so count emissions at the method boundary too.
-    const emit = mock.method(s, 'emit')
+  it('#9781 cancels held follow-ups after an unexpected client exit without later dispatch', async () => {
+    const { s, cleanup, client, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO })
+    const events = capture(s, ['error', 'message_dequeued'])
+    const dequeues = () => events.filter(([event]) => event === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.notSentReason, p.queueLength])
     try {
-      const starting = s.start()
+      await s.start()
+      assert.equal(s.providerRuntimeCapabilities.inputReady, true)
+      await s.sendMessage('busy turn')
+      assert.equal(s._isBusy, true)
+      await s.sendMessage('first held', [], { clientMessageId: 'a' })
+      await s.sendMessage('second held', [], { clientMessageId: 'b' })
+      assert.deepEqual(s._outgoingQueue.map(item => item.prompt), ['first held', 'second held'])
+
+      client.emit('exit', { code: 1, signal: null })
       await new Promise(resolve => setImmediate(resolve))
-      assert.ok(calls.some(([method]) => method === 'thread/start'))
-      await s.sendMessage('held', [], { clientMessageId: 'held' })
-      resolveThread(THREAD_START_ECHO)
-      await s.destroy()
-      await starting
-      await new Promise(resolve => setImmediate(resolve))
-      assert.equal(s._processReady, false)
-      assert.equal(s.providerRuntimeCapabilities.inputReady, false)
-      assert.equal(emit.mock.calls.some(call => call.arguments[0] === 'ready'), false)
-      assert.equal(calls.some(([method]) => method === 'turn/start'), false)
+      assert.deepEqual(events.map(([event]) => event), ['error', 'message_dequeued', 'message_dequeued'],
+        'the failed turn must be reported before cancelling its follow-ups')
+      assert.match(events[0][1].message, /Codex app-server exited/)
+      const cancelled = [
+        ['a', 'cancelled', 'start_failed', 1],
+        ['b', 'cancelled', 'start_failed', 0],
+      ]
+      assert.deepEqual(dequeues(), cancelled)
       assert.equal(s._outgoingQueue.length, 0)
-    } finally { emit.mock.restore(); await s.destroy(); cleanup() }
+      assert.equal(s.providerRuntimeCapabilities.inputReady, false)
+      assert.equal(s._isBusy, false)
+
+      for (const notification of [
+        { method: 'turn/completed', params: { turn: { id: 'late-busy', status: 'completed' } } },
+        { method: 'turn/started', params: { turn: { id: 'late-native' } } },
+        { method: 'turn/completed', params: { turn: { id: 'late-native', status: 'completed' } } },
+        { method: 'error', params: { error: { message: 'late failure' } } },
+      ]) {
+        client.emit('notification', notification)
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(dequeues(), cancelled, 'later events must not change or repeat the cancelled outcomes')
+        assert.equal(s._outgoingQueue.length, 0)
+      }
+      assert.deepEqual(calls.filter(([method]) => method === 'turn/start').map(([, params]) => params.input[0].text), ['busy turn'],
+        'held messages must never be dispatched')
+    } finally { await s.destroy(); cleanup() }
   })
+
+  for (const phase of ['initialize', 'thread/start']) {
+    it(`#9781 destroy after the ${phase} reply resolves cannot restore readiness`, async () => {
+      let resolveReply
+      const reply = new Promise(resolve => { resolveReply = resolve })
+      const { s, cleanup, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO, [phase]: reply })
+      // destroy() removes listeners, so count emissions at the method boundary too.
+      const emit = mock.method(s, 'emit')
+      try {
+        const starting = s.start()
+        await new Promise(resolve => setImmediate(resolve))
+        assert.ok(calls.some(([method]) => method === phase))
+        await s.sendMessage('held', [], { clientMessageId: 'held' })
+        resolveReply(phase === 'initialize' ? { userAgent: 'codex_cli_rs/0.154.0 (x) chroxy' } : THREAD_START_ECHO)
+        await s.destroy()
+        await starting
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(s._processReady, false)
+        assert.equal(s.providerRuntimeCapabilities.inputReady, false)
+        assert.equal(emit.mock.calls.some(call => call.arguments[0] === 'ready'), false)
+        assert.equal(calls.some(([method]) => method === 'turn/start'), false)
+        assert.equal(s._outgoingQueue.length, 0)
+      } finally { emit.mock.restore(); await s.destroy(); cleanup() }
+    })
+  }
 
   for (const phase of ['initialize', 'thread/start']) {
     it(`#9781 marks held messages not sent when ${phase} fails`, async () => {
