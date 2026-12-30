@@ -13,6 +13,9 @@ import { spawnWithGitConfigSync } from './git-hardening.js'
  * other project would otherwise report THAT project's HEAD. If git is refused
  * or fails, read only that root's git metadata as bounded text (#10191).
  * An unresolvable checkout is `null`; this never throws.
+ * A writer to this checkout's .git can choose the fallback's 40-hex SHA; the
+ * git probe trusts the same mutable metadata, and that writer could change the
+ * code anyway. Neither method attests to code integrity.
  */
 import { lstatSync, realpathSync } from 'node:fs'
 import path, { dirname, resolve } from 'node:path'
@@ -46,7 +49,7 @@ function readGitText(root, name, cap = METADATA_CAP) {
   for (;;) {
     try { real = realpathSync.native(existing); break } catch (err) {
       if (err.code !== 'ENOENT') throw err
-      // A dangling symlink is invalid metadata, not an absent ref.
+      // Walk missing ancestors to catch dangling symlinks before treating a ref as absent.
       try {
         if (lstatSync(existing).isSymbolicLink()) throw new Error('Dangling git metadata link')
       } catch (statError) { if (statError.code !== 'ENOENT') throw statError }
@@ -77,7 +80,9 @@ function validRef(ref) {
  * Resolve only this checkout root, without executing git or reading config.
  * A linked worktree must have both a reciprocal gitdir pointer and the standard
  * common-dir/worktrees/<id> layout before its shared refs can be read.
- * All metadata reads are bounded, regular files contained by realpath.
+ * Reads require bounded regular files; realpath checks containment at read time.
+ * O_NOFOLLOW covers the final component; an ancestor swap between check and open
+ * remains a race, but can yield only a validated SHA or null.
  * @returns {string|null} 40 lowercase hex characters, or null on any failure
  */
 export function resolveRepoCommitFromFiles(dir) {

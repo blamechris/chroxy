@@ -72,6 +72,28 @@ describe('daemon commit from text (#10191)', () => {
     assert.equal(resolve(), SHA)
   })
 
+  for (const file of ['HEAD', 'refs/heads/main']) {
+    it(`returns null promptly for a FIFO at ${file}`, { skip: process.platform === 'win32', timeout: 5000 }, () => {
+      if (file !== 'HEAD') {
+        put(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+        put(join(gitDir, 'packed-refs'), `${SHA} refs/heads/main\n`)
+      }
+      const target = join(gitDir, file)
+      mkdirSync(dirname(target), { recursive: true })
+      childProcess.execFileSync('mkfifo', [target], { timeout: 1000, killSignal: 'SIGKILL' })
+      // A subprocess timeout can interrupt a blocking synchronous FIFO open.
+      const output = childProcess.execFileSync(process.execPath, [
+        '--import', './tests/_setup.mjs', '--input-type=module', '-e',
+        `import { resolveRepoCommitFromFiles } from ${JSON.stringify(new URL('../src/daemon-commit.js', import.meta.url).href)}
+console.log(JSON.stringify(resolveRepoCommitFromFiles(process.argv[1])))`, repo,
+      ], {
+        env: { ...process.env, HOME: root, CHROXY_CONFIG_DIR: join(root, 'config') },
+        timeout: 2000, killSignal: 'SIGKILL', encoding: 'utf8',
+      })
+      assert.equal(output.trim(), 'null')
+    })
+  }
+
   it('reads a packed-only ref with comments and peeled tags', () => {
     put(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
     put(join(gitDir, 'packed-refs'), `# pack-refs with: peeled fully-peeled sorted\n${OTHER_SHA} refs/tags/v1\n^${SHA}\n${SHA} refs/heads/main\n`)
