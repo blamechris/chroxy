@@ -43,6 +43,8 @@ const GATE_OFF = params.get('gateOff') === '1'
 // ?provider=<id> picks the session's provider (default: codex). A provider label with parentheses
 // (`claude-tui`: "Claude Code (TUI)") gives an unsupported mode its widest, nested-parenthesis label (#8222).
 const PROVIDER = params.get('provider') ?? 'codex'
+const MODEL = params.get('model') ?? 'gpt-5.5'
+const MODEL_LABEL = params.get('modelLabel') ?? 'GPT-5.5'
 
 const noop = () => {}
 const LEVELS = LEVEL_IDS.map(id => ({ id, label: formatThinkingLevelLabel(id) }))
@@ -88,9 +90,9 @@ const props = {
   isConnected: true,
   tunnelReady: true,
   showModelPicker: !ACP,
-  availableModels: ACP ? [] : [{ id: 'gpt-5.5', label: 'GPT-5.5', fullId: 'gpt-5.5' }],
-  activeModel: 'gpt-5.5',
-  defaultModelId: 'gpt-5.5',
+  availableModels: ACP ? [] : [{ id: MODEL, label: MODEL_LABEL, fullId: MODEL }],
+  activeModel: MODEL,
+  defaultModelId: MODEL,
   onModelChange: noop,
   readOnlyModel: ACP ? 'Provider default' : null,
   availablePermissionModes: GATE_OFF ? GATE_OFF_MODES : MODES,

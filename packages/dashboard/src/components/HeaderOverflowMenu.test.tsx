@@ -424,6 +424,32 @@ describe('HeaderOverflowMenu controls section (#8629)', () => {
     expect(screen.getByText('moved')).toBeInTheDocument()
   })
 
+  it('opens settings as a dialog, focuses the first control and restores focus on Escape (#10134)', () => {
+    render(<HeaderOverflowMenu items={[]} hasControls testIdPrefix="header-settings" triggerLabel="More session settings" controls={() => <select aria-label="Thinking level"><option>High</option></select>} />)
+    const trigger = screen.getByRole('button', { name: 'More session settings' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    const dialog = screen.getByRole('dialog', { name: 'More header controls' })
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog')
+    expect(trigger).toHaveAttribute('aria-controls', dialog.id)
+    expect(document.activeElement).toBe(screen.getByRole('combobox', { name: 'Thinking level' }))
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it('closes settings when they fit inline again and does not reopen on the next collapse (#10134)', () => {
+    const props = { items: [], controls: () => <button type="button">moved</button> }
+    const { rerender } = render(<HeaderOverflowMenu {...props} hasControls />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    rerender(<HeaderOverflowMenu {...props} hasControls={false} />)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    rerender(<HeaderOverflowMenu {...props} hasControls />)
+    expect(screen.getByTestId('header-overflow-trigger')).toHaveAttribute('aria-expanded', 'false')
+  })
+
   it('still renders nothing with no actions and no controls', () => {
     const { container } = render(<HeaderOverflowMenu items={[{ id: 'x', label: 'X' }]} controls={() => <button type="button">moved</button>} />)
     expect(container.firstChild).toBeNull()

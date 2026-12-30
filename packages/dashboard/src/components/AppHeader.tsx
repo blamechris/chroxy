@@ -167,7 +167,7 @@ export function AppHeader(props: AppHeaderProps) {
   // own order (permission, model, sandbox, thinking, effective): the last in the
   // row leaves first.
   const centerRef = useRef<HTMLDivElement>(null)
-  const { collapsed: collapsedKinds, shedCaptions } = useCollapsedHeaderControls(centerRef)
+  const { collapsed: collapsedKinds, shedCaptions, overflowOffset } = useCollapsedHeaderControls(centerRef)
   // The model modal is owned by the inline ChatSettingsDropdown; the model
   // button may render in the overflow menu's instance, so the open state lives here.
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
@@ -294,6 +294,7 @@ export function AppHeader(props: AppHeaderProps) {
           )
         })()}
       </div>
+      <div className="header-settings">
       <div className="header-center" ref={centerRef} data-collapse="managed">
         <ChatSettingsDropdown
           {...settingsProps}
@@ -302,6 +303,32 @@ export function AppHeader(props: AppHeaderProps) {
           pickerOpen={modelPickerOpen}
           onPickerOpenChange={setModelPickerOpen}
         />
+      </div>
+      <div className="header-settings-overflow" data-header-settings-overflow style={{ left: overflowOffset }}>
+        <HeaderOverflowMenu
+          items={[]}
+          testIdPrefix="header-settings"
+          triggerLabel="More session settings"
+          align="start"
+          anchorOffset={overflowOffset}
+          hasControls={collapsedKinds.size > 0}
+          controls={({ close }) => (
+            <ChatSettingsDropdown
+              {...settingsProps}
+              placement="menu"
+              collapsedKinds={collapsedKinds}
+              pickerOpen={modelPickerOpen}
+              onPickerOpenChange={open => {
+                if (!open) return setModelPickerOpen(false)
+                // Restore the menu's focus before the model dialog takes it.
+                close()
+                if (pickerTimer.current !== null) clearTimeout(pickerTimer.current)
+                pickerTimer.current = setTimeout(() => { pickerTimer.current = null; setModelPickerOpen(true) }, 0)
+              }}
+            />
+          )}
+        />
+      </div>
       </div>
       <div className="header-right">
         {/* Approved previews show the target port and the close control. */}
@@ -428,25 +455,6 @@ export function AppHeader(props: AppHeaderProps) {
           return (
             <HeaderOverflowMenu
               items={overflowItems}
-              triggerLabel={collapsedKinds.has('permission') ? 'More actions and permission mode' : undefined}
-              hasControls={collapsedKinds.size > 0}
-              controls={({ close }) => (
-                <ChatSettingsDropdown
-                  {...settingsProps}
-                  placement="menu"
-                  collapsedKinds={collapsedKinds}
-                  pickerOpen={modelPickerOpen}
-                  onPickerOpenChange={open => {
-                    if (!open) return setModelPickerOpen(false)
-                    // Dismiss the menu first, then open the modal: the menu's
-                    // focus-restore on close would otherwise run after the
-                    // modal took focus and pull it back to the trigger.
-                    close()
-                    if (pickerTimer.current !== null) clearTimeout(pickerTimer.current)
-                    pickerTimer.current = setTimeout(() => { pickerTimer.current = null; setModelPickerOpen(true) }, 0)
-                  }}
-                />
-              )}
             />
           )
         })()}

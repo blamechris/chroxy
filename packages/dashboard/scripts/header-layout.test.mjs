@@ -52,7 +52,6 @@ async function measure(page, name) {
   return section.evaluate(section => {
     const center = section.querySelector('.header-center')
     if (!center) throw new Error('Fixture must render .header-center')
-    const centerRect = center.getBoundingClientRect()
     const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width } }
     const selects = [...center.querySelectorAll('select')].map(select => {
       const needs = [...select.options].filter(o => !o.disabled).map(option => {
@@ -290,6 +289,11 @@ async function openCollapsePage(width, query = '', height = 800) {
   return page
 }
 
+async function openHeaderSettings(page) {
+  const settings = page.getByTestId('header-settings-trigger')
+  await (await settings.count() ? settings : page.getByTestId('header-overflow-trigger')).click()
+}
+
 // What the inline row shows and what the overflow menu offers, with geometry.
 async function measureCollapse(page) {
   const inline = await page.evaluate(() => {
@@ -313,10 +317,10 @@ async function measureCollapse(page) {
       }),
     }
   })
-  await page.getByTestId('header-overflow-trigger').click()
+  await openHeaderSettings(page)
   const menu = await page.evaluate(() => {
     const vw = innerWidth
-    const group = document.querySelector('[data-testid="header-overflow-controls"]')
+    const group = document.querySelector('[data-testid="header-settings-controls"]')
     const items = group ? [...group.querySelectorAll('[data-control]')] : []
     return {
       grouped: !!group,
@@ -332,6 +336,49 @@ async function measureCollapse(page) {
 }
 
   describe('header controls collapse into the overflow menu (#8629)', () => {
+  test('1030px: Codex has a settings overflow beside the last visible control (#10134)', async () => {
+    const page = await openCollapsePage(1030, '&model=gpt-6.3-astra&modelLabel=GPT-6.3-Astra&gateOff=1&mode=approve')
+    try {
+      const m = await page.evaluate(() => {
+        const center = document.querySelector('.header-center')
+        const controls = [...center.children].filter(el => el.dataset.kind)
+        const visible = controls.filter(el => el.dataset.collapsed !== 'true')
+        const next = controls.find(el => el.dataset.collapsed === 'true')
+        const last = visible.at(-1)
+        const trigger = document.querySelector('[data-testid="header-settings-trigger"]')
+        const box = el => el ? { left: el.getBoundingClientRect().left, right: el.getBoundingClientRect().right, width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height } : null
+        return {
+          sidebar: box(document.querySelector('.sidebar')),
+          center: box(center), last: box(last), next: box(next), trigger: box(trigger),
+          gap: parseFloat(getComputedStyle(center).columnGap) || 0,
+          collapsed: controls.filter(el => el.dataset.collapsed === 'true').map(el => el.dataset.kind),
+        }
+      })
+      console.log(`# 1030px Codex layout: ${JSON.stringify(m)}`)
+      assert.equal(m.sidebar.width, 240, 'the sidebar is open at its production default width')
+      assert.ok(m.collapsed.includes('thinking'), 'the reported case really collapses effort')
+      assert.ok(m.trigger, 'collapsed settings have their own visible overflow trigger')
+      assert.ok(m.trigger.width >= 44 && m.trigger.height >= 44, 'the settings trigger has a 44px hit area')
+      assert.ok(Math.abs(m.trigger.left - ((m.last?.right ?? m.center.left) + (m.last ? m.gap : 0))) < 1,
+        'the settings trigger sits immediately after the last visible setting')
+      assert.ok(m.trigger.right <= m.center.right + 0.5, 'the settings trigger fits its column')
+      // The next whole control cannot share the remaining space with the overflow
+      // affordance and its gap. Empty room smaller than that is expected.
+      const free = m.center.right - (m.last?.right ?? m.center.left)
+      assert.ok(free + 0.5 < m.next.width + m.trigger.width + (m.last ? 2 : 1) * m.gap,
+        `a collapsed control (${m.next.width}px) and the overflow trigger could fit the ${free}px gap`)
+      await page.getByTestId('header-settings-trigger').click()
+      const thinking = page.getByTestId('header-settings-controls').getByRole('combobox', { name: 'Thinking level' })
+      assert.equal(await thinking.isEnabled(), true)
+      await thinking.selectOption('high')
+      await page.keyboard.press('Escape')
+      assert.equal(await page.getByTestId('header-settings-trigger').getAttribute('aria-expanded'), 'false')
+      assert.equal(await page.getByTestId('header-settings-trigger').evaluate(el => el === document.activeElement), true)
+    } finally {
+      await page.close()
+    }
+  })
+
   const CASES_COLLAPSE = [
     ...COLLAPSE_WIDTHS.map(width => ({ width, query: '', kinds: KINDS, label: '' })),
     ...ACP_WIDTHS.map(width => ({ width, query: ACP_QUERY, kinds: ['model-readonly'], label: 'acp ' })),
@@ -384,7 +431,7 @@ async function measureCollapse(page) {
       assert.ok(thinking, 'at 520px the thinking level has moved to the menu')
       assert.equal(thinking.tag, 'SELECT', 'as a real select')
       assert.equal(thinking.name, 'Thinking level', 'keeping its accessible name')
-      const select = page.locator('[data-testid="header-overflow-controls"] select[aria-label="Thinking level"]')
+      const select = page.locator('[data-testid="header-settings-controls"] select[aria-label="Thinking level"]')
       assert.equal(await select.isEnabled(), true)
       assert.equal(await page.evaluate(() => !!document.querySelector('[role="menu"] [role="group"], [role="menu"] select'))
         , false, 'an ARIA menu holds only menuitems: the controls sit beside the list, not in it')
@@ -393,8 +440,8 @@ async function measureCollapse(page) {
       // not covered; the fixture's handler is a no-op, so the controlled select
       // snaps back and its value is not the thing to assert.
       await select.selectOption('low', { timeout: 3000 })
-      // The menu items keep the keyboard pattern: focus starts on the first item.
-      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'header-overflow-item-new-session')
+      // Settings-only overflow focuses its first form control.
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Permission mode')
     } finally {
       await page.close()
     }
@@ -428,6 +475,7 @@ async function measureCollapse(page) {
       const c = center.getBoundingClientRect()
       return {
         column: { left: c.left, right: c.right, width: c.width },
+        overflowWidth: document.querySelector('[data-header-settings-overflow]').getBoundingClientRect().width,
         gap: parseFloat(getComputedStyle(center).columnGap) || 0,
         controls: [...center.children].filter(el => el.dataset.kind).map(el => {
           const r = el.getBoundingClientRect()
@@ -455,14 +503,14 @@ async function measureCollapse(page) {
   }
 
   // The rule, computed from the measured widths alone (not from the code under test).
-  function expectedState(h) {
+  function expectedState(h, available = h.column.width) {
     const full = c => (c.hasCaption ? c.bare + c.rootGap + c.captionWidth : c.bare)
     const collapsedWith = shed => {
       let used = 0
       let n = 0
       for (const c of h.controls) {
         const next = used + (n > 0 ? h.gap : 0) + (shed.has(c.kind) ? c.bare : full(c))
-        if (next > h.column.width + 0.5) break
+        if (next > available + 0.5) break
         used = next
         n += 1
       }
@@ -474,6 +522,9 @@ async function measureCollapse(page) {
       const shed = new Set(owners.slice(0, i))
       const collapsed = collapsedWith(shed)
       if (i < owners.length && !collapsed.every(k => bareCollapsed.has(k) || k === 'thinking-effective')) continue
+      if (available === h.column.width && collapsed.length > 0) {
+        return expectedState(h, Math.max(0, available - h.overflowWidth - h.gap))
+      }
       return { collapsed, shed: owners.slice(0, i).filter(k => !collapsed.includes(k)) }
     }
     throw new Error('unreachable')
@@ -810,10 +861,10 @@ async function measureCollapse(page) {
     assert.ok(width >= 300, 'both selects are in the menu somewhere between 700px and 300px')
     const page = await openShape(SHAPES[0].query, width)
     try {
-      await page.getByTestId('header-overflow-trigger').click()
+      await openHeaderSettings(page)
       const viewport = await page.evaluate(() => innerWidth)
       for (const kind of ['permission', 'thinking']) {
-        const row = page.locator(`[data-testid="header-overflow-controls"] [data-control="${kind}"]`)
+        const row = page.locator(`[data-testid="header-settings-controls"] [data-control="${kind}"]`)
         assert.equal(await row.count(), 1, `${kind} is offered by the menu`)
         const caption = row.locator('label')
         const select = row.locator('select')
@@ -877,7 +928,7 @@ async function measureCollapse(page) {
       assert.equal(inline.controls.find(c => c.kind === 'model-readonly')?.collapsed, true, 'it does not fit the column at 390px')
       const badge = menu.controls.find(c => c.kind === 'model-readonly')
       assert.ok(badge, 'and so it must be in the menu')
-      const text = await page.locator('[data-testid="header-overflow-controls"] [data-control="model-readonly"]').innerText()
+      const text = await page.locator('[data-testid="header-settings-controls"] [data-control="model-readonly"]').innerText()
       assert.ok(text.includes('Provider default'), `the menu shows the badge's text (${text})`)
     } finally {
       await page.close()
@@ -885,18 +936,18 @@ async function measureCollapse(page) {
   })
 
   test('a short window: the menu is bounded and every control in it can be scrolled into view', async () => {
-    const page = await openCollapsePage(390, '', 500)
+    const page = await openCollapsePage(390, '', 320)
     try {
-      await page.getByTestId('header-overflow-trigger').click()
-      const popover = page.getByTestId('header-overflow-popover')
+      await openHeaderSettings(page)
+      const popover = page.getByTestId('header-settings-popover')
       const m = await popover.evaluate(el => ({ scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, overflowY: getComputedStyle(el).overflowY, bottom: el.getBoundingClientRect().bottom, vh: innerHeight }))
       assert.ok(m.bottom <= m.vh + 0.5, `the menu ends at ${m.bottom.toFixed(1)} in a ${m.vh}px window`)
       assert.ok(m.scrollHeight > m.clientHeight, 'the fixture really has more menu than the window can show (the test is not vacuous)')
       assert.equal(m.overflowY, 'auto', 'and the menu scrolls')
-      const kinds = await page.locator('[data-testid="header-overflow-controls"] [data-control]').evaluateAll(els => els.map(el => el.dataset.control))
+      const kinds = await page.locator('[data-testid="header-settings-controls"] [data-control]').evaluateAll(els => els.map(el => el.dataset.control))
       assert.deepEqual(kinds, KINDS, 'all five controls are in the menu at 390px')
       for (const kind of kinds) {
-        const row = page.locator(`[data-testid="header-overflow-controls"] [data-control="${kind}"]`)
+        const row = page.locator(`[data-testid="header-settings-controls"] [data-control="${kind}"]`)
         await row.scrollIntoViewIfNeeded()
         const box = await row.boundingBox()
         const pop = await popover.boundingBox()
@@ -915,13 +966,13 @@ async function measureCollapse(page) {
     test(`${width}px with Auto gated and Plan unsupported: the permission note in the menu stays inside the menu, whole and tied to its select`, async () => {
       const page = await openCollapsePage(width, '&gateOff=1')
       try {
-        await page.getByTestId('header-overflow-trigger').click()
-        const row = page.locator('[data-testid="header-overflow-controls"] [data-control="permission"]')
+        await openHeaderSettings(page)
+        const row = page.locator('[data-testid="header-settings-controls"] [data-control="permission"]')
         assert.equal(await row.count(), 1, 'the permission select is offered by the menu at this width (the case is not vacuous)')
         await row.scrollIntoViewIfNeeded()
         const m = await page.evaluate(() => {
-          const popover = document.querySelector('[data-testid="header-overflow-popover"]')
-          const group = document.querySelector('[data-testid="header-overflow-controls"]')
+          const popover = document.querySelector('[data-testid="header-settings-popover"]')
+          const group = document.querySelector('[data-testid="header-settings-controls"]')
           const note = group.querySelector('[data-testid="permission-mode-note"]')
           const select = group.querySelector('select[data-kind="permission"]')
           const p = popover.getBoundingClientRect()
@@ -973,9 +1024,9 @@ async function measureCollapse(page) {
         })
         const where = root.collapsed ? 'menu' : 'row'
         places.add(where)
-        if (root.collapsed) await page.getByTestId('header-overflow-trigger').click()
+        if (root.collapsed) await openHeaderSettings(page)
         const m = await page.evaluate(({ inMenu }) => {
-          const scope = inMenu ? document.querySelector('[data-testid="header-overflow-controls"]') : document.querySelector('.header-center')
+          const scope = inMenu ? document.querySelector('[data-testid="header-settings-controls"]') : document.querySelector('.header-center')
           const select = scope.querySelector('select[data-kind="permission"]')
           const clone = select.cloneNode(false)
           const only = document.createElement('option')
@@ -991,7 +1042,7 @@ async function measureCollapse(page) {
           // the menu's own padding, border and air): read from the page, as the browser resolved it.
           const sizer = scope.querySelector('.header-overflow-control-sizer')
           const room = sizer ? parseFloat(getComputedStyle(sizer).maxWidth) : Infinity
-          const p = inMenu ? document.querySelector('[data-testid="header-overflow-popover"]').getBoundingClientRect() : null
+          const p = inMenu ? document.querySelector('[data-testid="header-settings-popover"]').getBoundingClientRect() : null
           return {
             selected: select.selectedOptions[0].textContent,
             width: s.width, left: s.left, right: s.right, needed, room,
@@ -1038,8 +1089,8 @@ async function measureCollapse(page) {
     test(`390x${height}: the open menu ends inside the window`, async () => {
       const page = await openCollapsePage(390, '', height)
       try {
-        await page.getByTestId('header-overflow-trigger').click()
-        const m = await page.getByTestId('header-overflow-popover').evaluate(el => ({ bottom: el.getBoundingClientRect().bottom, vh: innerHeight, scrolls: el.scrollHeight > el.clientHeight }))
+        await openHeaderSettings(page)
+        const m = await page.getByTestId('header-settings-popover').evaluate(el => ({ bottom: el.getBoundingClientRect().bottom, vh: innerHeight, scrolls: el.scrollHeight > el.clientHeight }))
         assert.ok(m.bottom <= m.vh + 0.5, `the menu ends at ${m.bottom.toFixed(1)} in a ${m.vh}px window`)
         assert.equal(m.scrolls, true, 'and it scrolls inside that bound (the case is not vacuous)')
       } finally {
@@ -1051,15 +1102,15 @@ async function measureCollapse(page) {
   test('the menu is re-fitted when its trigger moves with no window resize', async () => {
     const page = await openCollapsePage(640, '', 340)
     try {
-      await page.getByTestId('header-overflow-trigger').click()
-      const popover = page.getByTestId('header-overflow-popover')
+      await openHeaderSettings(page)
+      const popover = page.getByTestId('header-settings-popover')
       const before = await popover.evaluate(el => ({ bottom: el.getBoundingClientRect().bottom, scrolls: el.scrollHeight > el.clientHeight }))
       assert.equal(before.scrolls, true, 'the menu fills the room it was given (the case is not vacuous)')
       // Push the trigger down the way a longer CI chip does when the right group takes another row:
       // the header row grows and the trigger sits lower. The window did not resize.
       await page.addStyleTag({ content: '.header-right { padding-top: 60px; }' })
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-      const after = await popover.evaluate(el => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom, vh: innerHeight, trigger: document.querySelector('[data-testid="header-overflow-trigger"]').getBoundingClientRect().bottom }))
+      const after = await popover.evaluate(el => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom, vh: innerHeight, trigger: document.querySelector('[data-testid="header-settings-trigger"]').getBoundingClientRect().bottom }))
       assert.ok(after.trigger > 0 && Math.abs(after.top - (after.trigger + 6)) < 1, `the trigger moved and the menu followed it (trigger bottom ${after.trigger.toFixed(1)}, menu top ${after.top.toFixed(1)})`)
       assert.ok(after.bottom <= after.vh + 0.5, `the menu ends at ${after.bottom.toFixed(1)} in a ${after.vh}px window after the trigger moved (it ended at ${before.bottom.toFixed(1)} before)`)
     } finally {
@@ -1093,10 +1144,10 @@ async function measureCollapse(page) {
   test('390px: the model button in the menu closes the menu and opens the picker with focus inside it', async () => {
     const page = await openCollapsePage(390)
     try {
-      await page.getByTestId('header-overflow-trigger').click()
-      await page.locator('[data-testid="header-overflow-controls"] [data-testid="chat-settings-trigger"]').click()
+      await openHeaderSettings(page)
+      await page.locator('[data-testid="header-settings-controls"] [data-testid="chat-settings-trigger"]').click()
       await page.getByRole('dialog').waitFor({ state: 'visible', timeout: 3000 })
-      assert.equal(await page.getByTestId('header-overflow-menu').count(), 0, 'the menu closed')
+      assert.equal(await page.getByTestId('header-settings-popover').count(), 0, 'the menu closed')
       // The menu's focus restore runs as it closes; opening the dialog in the same tick would let it
       // pull focus back to the trigger, out of the dialog.
       await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)))

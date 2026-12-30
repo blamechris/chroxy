@@ -139,7 +139,7 @@
    was being pushed past overflow:hidden before). */
 .header-main {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(44px, 1fr) auto;
   align-items: center;
   gap: 16px;
 }
@@ -162,6 +162,25 @@
   /* As a grid item, this column is sized by `grid-template-columns: auto`
      on #header — it pins to content width automatically. No flex-shrink
      needed (would be a no-op anyway since this isn't a flex item). */
+}
+
+.header-settings {
+  position: relative;
+  min-width: 0;
+  min-height: 44px;
+}
+
+/* #10134: keep collapsed settings beside the visible settings group. The
+   wrapper stays measurable when no overflow is needed; it takes no row space.
+   The hook reserves this width only when controls actually collapse. */
+.header-settings-overflow {
+  position: absolute;
+  top: 0;
+  width: 44px;
+}
+.header-settings-overflow .header-overflow-trigger {
+  width: 44px;
+  height: 44px;
 }
 
 .header-center {
@@ -9424,6 +9443,7 @@ button.sidebar-token-view-session-row:hover {
 /* ---- Responsive ---- */
 @media (max-width: 600px) {
   #header { padding: 8px 12px; gap: 8px; }
+  .header-main { column-gap: 8px; }
   .logo { font-size: 16px; }
   .header-center select {
     font-size: var(--text-sm);

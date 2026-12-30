@@ -38,16 +38,21 @@ export interface CollapsedHeaderState {
   collapsed: ReadonlySet<string>
   /** `data-kind`s of inline controls whose caption is not shown. */
   shedCaptions: ReadonlySet<string>
+  /** Position of the settings overflow, immediately after the last inline control. */
+  overflowOffset: number
 }
 
 export function useCollapsedHeaderControls(centerRef: RefObject<HTMLElement | null>): CollapsedHeaderState {
-  const [state, setState] = useState<CollapsedHeaderState>({ collapsed: NONE, shedCaptions: NONE })
+  const [state, setState] = useState<CollapsedHeaderState>({ collapsed: NONE, shedCaptions: NONE, overflowOffset: 0 })
   // The latest state, so `measure` can compare without re-subscribing observers.
   const latest = useRef<CollapsedHeaderState>(state)
 
   useLayoutEffect(() => {
     const center = centerRef.current
     if (!center) return
+    // Always mounted at its natural width, even when no controls are collapsed.
+    // Measuring a conditional trigger would make the decision depend on itself.
+    const overflow = center.parentElement?.querySelector<HTMLElement>('[data-header-settings-overflow]')
     const controls = () => Array.from(center.children).filter(
       (el): el is HTMLElement => el instanceof HTMLElement && isCollapsibleHeaderKind(el.dataset.kind),
     )
@@ -64,18 +69,25 @@ export function useCollapsedHeaderControls(centerRef: RefObject<HTMLElement | nu
     const measure = () => {
       const kids = controls()
       const gap = parseFloat(getComputedStyle(center).columnGap) || 0
-      const decision = decideHeaderCaptions(
-        kids.map(el => ({ kind: el.dataset.kind as string, ...widths(el) })),
-        gap,
-        center.getBoundingClientRect().width,
-      )
-      const next = { collapsed: new Set(decision.collapsed), shedCaptions: new Set(decision.shedCaptions) }
+      const measured = kids.map(el => ({ kind: el.dataset.kind as string, ...widths(el) }))
+      const available = center.getBoundingClientRect().width
+      let decision = decideHeaderCaptions(measured, gap, available)
+      // Reserve room only when an overflow is needed. Try the whole row first so
+      // the affordance never causes a control to collapse when everything fits.
+      if (decision.collapsed.length > 0 && overflow) {
+        decision = decideHeaderCaptions(measured, gap, Math.max(0, available - overflow.getBoundingClientRect().width - gap))
+      }
+      const next = { collapsed: new Set(decision.collapsed), shedCaptions: new Set(decision.shedCaptions), overflowOffset: 0 }
+      const inline = measured.filter(c => !next.collapsed.has(c.kind))
+      next.overflowOffset = inline.reduce((used, c) => used + (next.shedCaptions.has(c.kind) ? c.bareWidth : c.width) + gap, 0)
       const same = sameKinds(latest.current.collapsed, next.collapsed) && sameKinds(latest.current.shedCaptions, next.shedCaptions)
+        && latest.current.overflowOffset === next.overflowOffset
       if (same) return
       // Keep the identity of a set whose members did not change.
       const merged = {
         collapsed: sameKinds(latest.current.collapsed, next.collapsed) ? latest.current.collapsed : next.collapsed,
         shedCaptions: sameKinds(latest.current.shedCaptions, next.shedCaptions) ? latest.current.shedCaptions : next.shedCaptions,
+        overflowOffset: next.overflowOffset,
       }
       latest.current = merged
       setState(merged)
@@ -89,6 +101,7 @@ export function useCollapsedHeaderControls(centerRef: RefObject<HTMLElement | nu
     const observe = () => {
       resize.disconnect()
       resize.observe(center)
+      if (overflow) resize.observe(overflow)
       for (const el of controls()) resize.observe(el)
     }
     observe()

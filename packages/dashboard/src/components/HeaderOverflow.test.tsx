@@ -23,11 +23,11 @@ describe('Header overflow prevention (#2297, #3705 follow-up)', () => {
     expect(block![0]).toMatch(/flex-direction:\s*column/)
   })
 
-  it('.header-main is the 3-column main bar grid (auto | 1fr | auto) so zones cannot overlap (#5200)', () => {
+  it('.header-main reserves a 44px settings slot in its middle grid column (#10134)', () => {
     const block = css.match(/\.header-main\s*\{[^}]*\}/s)
     expect(block).toBeTruthy()
     expect(block![0]).toMatch(/display:\s*grid/)
-    expect(block![0]).toMatch(/grid-template-columns:\s*auto\s+minmax\(0,\s*1fr\)\s+auto/)
+    expect(block![0]).toMatch(/grid-template-columns:\s*auto\s+minmax\(44px,\s*1fr\)\s+auto/)
   })
 
   it('.header-meta is the full-width second row; the status bar fills it and space-betweens its own groups (#5200/#5203)', () => {
