@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard browser suite's final health check now collects uncaught page exceptions and console errors from every page in its main and scripted-turn contexts, applies the existing allowlist to both, and names the first error in arrival order with its channel (#9815).
 - Stopped tool calls keep any output they produced below the stopped note when expanded in the dashboard and mobile app; calls cancelled before execution keep the note-only row (#9783).
 - Messages received while a new Codex app-server session is starting are held and sent in order once it is ready; if startup fails, they are reported as not sent (#9781).
+- The dashboard's Git toolbar wraps with 44px controls in narrow panels, and keyboard-scrollable dialog regions use the shared focus ring inside their bounds (#9796, #9777).
 - An isolated session opened in a folder that contains the Chroxy configuration directory is refused with a message to open the project folder instead. A saved session in such a folder is shown as a failed restore, and its folder is not registered (#10172).
 
 ## [0.11.17] - 2026-12-30
