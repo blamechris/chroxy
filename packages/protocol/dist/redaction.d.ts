@@ -1,4 +1,18 @@
 /**
+ * Walk matches on the original text, including credential overlaps (#9812).
+ * A global regex alone skips a next prefix partly consumed by its previous match (`sk-…sk-…`).
+ * For the regex API shapes, recheck the final 38 characters: the Google shape is fixed at 39,
+ * and every variable-length shape's prefix crossing its body delimiter is shorter than that.
+ * Starts earlier in a variable-length body either end at the same place (already covered) or,
+ * for PEM, begin beyond the marker that ended the body. Only a constant-size tail is reread.
+ * JWTs can overlap from anywhere in the payload or signature run, so restart at the payload;
+ * candidates in the header cannot extend the match. Each run is still scanned a bounded
+ * number of times. Key-name and URL-password matches retain their existing global walk.
+ * @param {RegExp|typeof JWT_PATTERN} pattern
+ * @param {string} text
+ */
+export function redactionMatches(pattern: RegExp | typeof JWT_PATTERN, text: string): Generator<any[], void, unknown>;
+/**
  * Say once per process that a redaction fell back to a full mask: a silent fallback would hide a
  * pattern that now throws on real input. Only the error's NAME goes out, never its message or any
  * part of the input, and the logger is not called (the logger redacts through here, so a log call
@@ -152,14 +166,6 @@ export const REDACT_SCAN_MARGIN: 2048;
  * prompt is bounded too), and again by the history layer as it records.
  */
 export const RECORD_DESCRIPTION_MAX: 500;
-export const SENSITIVE_PATTERNS: RegExp[];
-export const API_KEY_PATTERNS: (RegExp | {
-    global: boolean;
-    lastIndex: number;
-    exec(s: any): any[] | null;
-    test(s: any): boolean;
-    [Symbol.replace](s: any, replacement: any): any;
-})[];
 /**
  * The JWT matcher, shaped like a global RegExp for the two ways the patterns are
  * used: `string.replace(pattern, '[REDACTED]')` (the replacement is literal text)
@@ -172,6 +178,14 @@ export const JWT_PATTERN: {
     test(s: any): boolean;
     [Symbol.replace](s: any, replacement: any): any;
 };
+export const SENSITIVE_PATTERNS: RegExp[];
+export const API_KEY_PATTERNS: (RegExp | {
+    global: boolean;
+    lastIndex: number;
+    exec(s: any): any[] | null;
+    test(s: any): boolean;
+    [Symbol.replace](s: any, replacement: any): any;
+})[];
 /**
  * Key NAMES whose VALUE is always a secret (the broadcast sanitizer redacts
  * these wholesale regardless of value shape). Kept here so the broadcast path

@@ -47,7 +47,7 @@ const cpuMs = (fn) => {
 const dashes = (label) => ['-----', label, '-----'].join('')
 
 const GRAMMAR = [
-  [SENSITIVE_PATTERNS[0], [
+  [/(?:(?<![A-Za-z0-9+._-])[A-Za-z][A-Za-z0-9+.-]*:|(?<![^\s"'`([{=<]))\/\/[^\s/:?#"<>`\\]*:(?<urlPassword>[^\s/?#"<>`\\]+)(?=@)/dg.source, [
     'a', 'a-', 'a.b+', 'a://', 'a://user', 'a://user:', 'a://user:near-miss',
     'a://user:with:colons:', 'a://user:demo@host ', 'a://user:demo/path ',
     'a://user:demo?query ', 'a://user:demo#fragment ', 'a://user@host:1234 ',
@@ -59,8 +59,8 @@ const GRAMMAR = [
     '//user' + '@'.repeat(4096) + ':demo@host ', '//user:' + '@'.repeat(4096) + 'host ',
     '//'.repeat(4096) + 'user:demo@host ', '(//user:near-miss',
   ]],
-  [SENSITIVE_PATTERNS[1], ['Bearer ' + ' '.repeat(64), 'Bearer\t', 'Bearer ab', 'Bearer abcdefg ', 'Bearer Bearer ']],
-  [SENSITIVE_PATTERNS[2], [
+  [/Bearer\s+[A-Za-z0-9_\-./+=]{8,}/gi.source, ['Bearer ' + ' '.repeat(64), 'Bearer\t', 'Bearer ab', 'Bearer abcdefg ', 'Bearer Bearer ']],
+  [SENSITIVE_PATTERNS.find((p) => p.source.startsWith('(?:token|password|')).source, [
     'token' + ' '.repeat(64), 'token=' + ' '.repeat(64), 'secret:\t', 'token= ',
     'token="', "token='", 'token=\\"', 'token="' + 'x'.repeat(1100), "password='" + 'y'.repeat(1030),
     'token=\\"' + 'z'.repeat(1030), 'api_key": "a\\"', 'token=abcdefg', 'token=' + 'a'.repeat(7) + ' ',
@@ -95,34 +95,28 @@ const GRAMMAR = [
     'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'a-'.repeat(5000), 'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'a----- b ' + dashes('END ') + ' ',
     'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'a-b--c---d----e', 'token="a\\', "token='a b\\", "token=$'a b\\", 'token="a b \\"a b \\',
   ]],
-  [API_KEY_PATTERNS[0], ['sk-ant-' + 'a'.repeat(39) + ' ', 'sk-ant-api03-' + 'a'.repeat(39) + ' ', 'sk-ant-', ' sk-ant-' + 'a-'.repeat(19)]],
-  [API_KEY_PATTERNS[1], ['sk-proj-' + 'a'.repeat(39) + ' ', 'sk-proj-', ' sk-proj-' + 'a-'.repeat(19)]],
-  [API_KEY_PATTERNS[2], ['sk-' + 'a'.repeat(39) + ' ', 'sk-', 'sk-' + 'a'.repeat(39) + '-', ' sk-' + 'a'.repeat(39) + '_']],
-  [API_KEY_PATTERNS[3], ['AIza' + 'a'.repeat(34) + ' ', 'AIza' + 'a'.repeat(35) + 'a', 'AIza', 'AIza-AIza-']],
-  [API_KEY_PATTERNS[4], [
+  [/sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{40,}/g.source, ['sk-ant-' + 'a'.repeat(39) + ' ', 'sk-ant-api03-' + 'a'.repeat(39) + ' ', 'sk-ant-', ' sk-ant-' + 'a-'.repeat(19)]],
+  [/sk-proj-[A-Za-z0-9_-]{40,}/g.source, ['sk-proj-' + 'a'.repeat(39) + ' ', 'sk-proj-', ' sk-proj-' + 'a-'.repeat(19)]],
+  [/sk-(?!ant-|proj-)[A-Za-z0-9]{40,}/g.source, ['sk-' + 'a'.repeat(39) + ' ', 'sk-', 'sk-' + 'a'.repeat(39) + '-', ' sk-' + 'a'.repeat(39) + '_']],
+  [/AIza[A-Za-z0-9_-]{35}/g.source, ['AIza' + 'a'.repeat(34) + ' ', 'AIza' + 'a'.repeat(35) + 'a', 'AIza', 'AIza-AIza-']],
+  [JWT_PATTERN, [
     'eyJ-', 'eyJaaaaaaaa-', '-eyJaaaaaaaa', 'eyJaaaaaaaa.', 'eyJaaaaaaaa.bbbbbbbb-', 'eyJaaaaaaaa.bbbbbbbb.ccccccc-',
     'eyJaaaaaaaa.bbbbbbbb.', 'eyJaaaaaaa.', 'a.b.c.', '.eyJaaaaaaaa', 'eyJaaaaaaaa.eyJaaaaaaaa-',
   ]],
-  [API_KEY_PATTERNS[5], [
+  [/https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]{20,}/g.source, [
     'https://discord.com/api/webhooks/' + '1'.repeat(30), 'https://discord.com/api/webhooks/1/' + 'a'.repeat(19) + ' ',
     'https://discord.com/api/', 'https://discord.com/api/v1/', 'https://discord.com/api/webhooks/',
     'https://discordapp.com/api/v1/webhooks/12/abc ', 'https://ptb.discord.com/api/webhooks/', 'https://',
   ]],
-  [API_KEY_PATTERNS[6], [
+  [/ghp_[A-Za-z0-9]{36,}/g.source, [
     'ghp_', 'ghp_' + 'a'.repeat(35) + ' ', 'ghp_' + 'a'.repeat(37),
     'ghp_' + 'a'.repeat(36) + '_', 'xghp_' + 'a'.repeat(36),
     'ghp_' + 'a'.repeat(35) + '-', 'ghp_' + 'a'.repeat(36) + ' ',
   ]],
-  [API_KEY_PATTERNS[8], ['sk-or-v1-' + 'a'.repeat(31) + ' ', 'sk-or-', ' sk-or-v1-' + 'a-'.repeat(15), 'sk-or-v1-v1-v1-v1-', 'sk-or-v' + '9'.repeat(40)]],
-  // #9130: the unbounded twins of entries 3 and 6, appended after the OpenRouter entry.
-  [API_KEY_PATTERNS[9], ['AIza' + 'a'.repeat(34) + ' ', 'AIza' + 'a'.repeat(35) + 'a', 'AIza' + 'a'.repeat(35) + '_', 'AIza', 'AIza-AIza-']],
-  [API_KEY_PATTERNS[10], [
-    'ghp_', 'ghp_' + 'a'.repeat(35) + ' ', 'ghp_' + 'a'.repeat(37), 'ghp_' + 'a'.repeat(36) + '_',
-    'xghp_' + 'a'.repeat(36), 'ghp_' + 'a'.repeat(35) + '-', 'ghp_' + 'a'.repeat(36) + '7',
-  ]],
+  [/sk-or-(?:v\d+-)?[A-Za-z0-9_-]{32,}/g.source, ['sk-or-v1-' + 'a'.repeat(31) + ' ', 'sk-or-', ' sk-or-v1-' + 'a-'.repeat(15), 'sk-or-v1-v1-v1-v1-', 'sk-or-v' + '9'.repeat(40)]],
   // #9396: the PEM private-key block. Many BEGIN markers and no END, a label run at and past its
   // bound, a body that keeps going with single dashes, the newline-escaped form, a truncated END.
-  [API_KEY_PATTERNS[7], [
+  [API_KEY_PATTERNS.find((p) => p.source?.startsWith('-----BEGIN ')).source, [
     dashes('BEGIN PRIVATE KEY'), dashes('BEGIN PRIVATE KEY') + ' ' + '\n', dashes('BEGIN PRIVATE KEY') + ' ' + 'A'.repeat(64) + '\n',
     dashes('BEGIN PRIVATE KEY') + ' ' + '\\n' + 'A'.repeat(64) + '\\n', dashes('BEGIN PRIVATE KEY') + ' ' + 'a-b-c-', dashes('BEGIN PRIVATE KEY') + ' ' + '-',
     dashes('BEGIN PRIVATE KEY') + ' ' + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY') + '\n',
@@ -222,9 +216,9 @@ describe('redaction time is linear in the length of the input', () => {
   it('the grammar table covers every pattern, and only patterns that exist', () => {
     const covered = new Set(GRAMMAR.map(([pattern]) => pattern))
     for (const pattern of [...SENSITIVE_PATTERNS, ...API_KEY_PATTERNS]) {
-      assert.ok(covered.has(pattern), `no adversarial fragments for pattern ${String(pattern.source || pattern)}`)
+      assert.ok(covered.has(pattern.source ?? pattern), `no adversarial fragments for pattern ${String(pattern.source || pattern)}`)
     }
-    const known = new Set([...SENSITIVE_PATTERNS, ...API_KEY_PATTERNS])
+    const known = new Set([...SENSITIVE_PATTERNS, ...API_KEY_PATTERNS].map((p) => p.source ?? p))
     for (const pattern of covered) assert.ok(known.has(pattern), 'a table entry names a pattern that is not exported')
   })
 
@@ -236,8 +230,16 @@ describe('redaction time is linear in the length of the input', () => {
     assertAllTimed(cases, await timeCases(cases))
   })
 
-  it('a run of dash-joined headers is read once, however long it is', { timeout: 60_000 }, async () => {
-    const cases = [{ label: 'dash-joined', fragment: 'eyJ-' }]
+  it('glued shapes and repeated JWT candidates stay bounded', { timeout: 60_000 }, async () => {
+    const cases = [
+      { label: 'PEM plus API consuming interior END', fragment: dashes('BEGIN PRIVATE KEY') + '\nbody\n' + 'sk-ant-api03-' + 'a'.repeat(44) + dashes('END CERTIFICATE') + '\nsynthetic-tail\n' },
+      { label: 'PEM plus API consuming interior BEGIN', fragment: dashes('BEGIN PRIVATE KEY') + '\nbody\n' + 'AIza' + 'a'.repeat(32) + dashes('BEGIN CERTIFICATE') + '\nsynthetic-tail\n' },
+      { label: 'dash-joined', fragment: 'eyJ-' },
+      { label: 'glued generic keys', fragment: 'sk-' + 'a'.repeat(40) },
+      { label: 'glued Google keys', fragment: 'AIza' + 'b'.repeat(35) },
+      { label: 'glued JWTs', fragment: 'eyJ' + 'h'.repeat(8) + '.' + 'p'.repeat(8) + '.' + 's'.repeat(8) },
+      { label: 'JWT signature candidates', fragment: 'eyJ' + 'h'.repeat(8) + '.' + 'p'.repeat(8) + '.' + 'eyJ'.repeat(2000) },
+    ]
     assertAllTimed(cases, await timeCases(cases))
   })
 
@@ -265,12 +267,12 @@ describe('the escape-aware pass is linear too', () => {
     assertAllTimed(cases, await timeCases(cases))
   })
 
-  // The pass as it was before the escape search became sticky: same output, searches the rest of the text each time.
+  // Independent oracle: non-sticky escape stripping and exhaustive overlapping API starts on short inputs.
   const ESCAPE = new RegExp(
     ['\\x1b\\[[0-9;?]*[\\x40-\\x7E]', '\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)', '\\x1bO.', '\\x1b[=>cN]', '[\\x00-\\x08\\x0b-\\x1f\\x7f]'].join('|'),
     'g',
   )
-  function legacyPreservingEscapes(s, fill = 'X') {
+  function referencePreservingEscapes(s, fill = 'X') {
     let stripped = ''
     const map = []
     let i = 0
@@ -290,13 +292,14 @@ describe('the escape-aware pass is linear too', () => {
       while ((match = pattern.exec(stripped)) !== null) {
         for (let k = match.index; k < match.index + match[0].length; k++) chars[map[k]] = fill
         changed = true
-        if (match[0].length === 0) pattern.lastIndex++
+        if (API_KEY_PATTERNS.includes(pattern)) pattern.lastIndex = match.index + 1
+        else if (match[0].length === 0) pattern.lastIndex++
       }
     }
     return changed ? chars.join('') : s
   }
 
-  it('returns exactly what it returned before, on random text with escapes inside tokens', () => {
+  it('matches the overlap oracle on random text with escapes inside tokens', () => {
     const atoms = [
       'sk-ant-api03-', 'A'.repeat(20), 'A'.repeat(30), '\x1b[1m', '\x1b[0;31m', '\x1b]0;t\x07', '\x1b]x\x1b\\', '\x1bOA', '\x1b=', '\x01', '\x7f',
       ' ', '\n', '\t', 'token=', 'abcdefghij', 'eyJaaaaaaaa.bbbbbbbb.cccccccc', 'Bearer ', '\x1b', '\x1b[', '\x1b]', 'x', '"',
@@ -307,18 +310,18 @@ describe('the escape-aware pass is linear too', () => {
     for (let i = 0; i < 6000; i++) {
       let text = ''
       for (let j = 1 + Math.floor(next() * 12); j > 0; j--) text += atoms[Math.floor(next() * atoms.length)]
-      const expected = legacyPreservingEscapes(text)
+      const expected = referencePreservingEscapes(text)
       if (expected !== text) changedCount++
       assert.ok(redactSensitivePreservingEscapes(text) === expected, `differs for ${JSON.stringify(text)}`)
-      assert.ok(redactSensitivePreservingEscapes(text, '\uE000') === legacyPreservingEscapes(text, '\uE000'), `differs (fill) for ${JSON.stringify(text)}`)
+      assert.ok(redactSensitivePreservingEscapes(text, '\uE000') === referencePreservingEscapes(text, '\uE000'), `differs (fill) for ${JSON.stringify(text)}`)
     }
     assert.ok(changedCount > 500, 'the generator produces redactable text often enough to compare')
   })
 })
 
-describe('the JWT matcher reports the spans the regular expression did', () => {
-  const LEGACY = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
-  const JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dQw4w9WgXcQabcdefghij'
+describe('the JWT matcher reports the spans of the boundary-free regular expression', () => {
+  const LEGACY = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+  const JWT = 'eyJ' + 'h'.repeat(32) + '.' + 'p'.repeat(27) + '.' + 's'.repeat(20)
 
   it('redacts a token on its own, after a dash, and in the middle of a sentence', () => {
     assert.equal(redactValue(JWT), '[REDACTED]')
@@ -327,12 +330,11 @@ describe('the JWT matcher reports the spans the regular expression did', () => {
     assert.equal(redactValue(`${JWT} ${JWT}`), '[REDACTED] [REDACTED]')
   })
 
-  it('leaves alone what is too short, or does not start on a word boundary', () => {
+  it('leaves alone what has too few segments or characters', () => {
     for (const text of [
       'eyJaaaaaaa.bbbbbbbb.cccccccc', // header segment of 7
       'eyJaaaaaaaa.bbbbbbb.cccccccc', // payload of 7
       'eyJaaaaaaaa.bbbbbbbb.ccccccc', // signature of 7
-      'xeyJaaaaaaaa.bbbbbbbb.cccccccc', // no boundary before the header
       'eyJaaaaaaaa.bbbbbbbb', // two segments
       'eyJaaaaaaaa..bbbbbbbb.cccccccc', // empty segment
     ]) {
@@ -524,11 +526,11 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
       for (const value of [undefined, null, 42, {}]) assert.equal(redactValue(value), '[REDACTED]')
       await settle()
       assert.equal(seen.length, 0, 'a non-string is not a failure of the regex engine')
-      Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
+      Object.defineProperty(pattern, 'exec', { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
       try {
         assert.equal(redactValue('anything at all'), '[REDACTED]')
       } finally {
-        delete pattern[Symbol.replace]
+        delete pattern.exec
       }
       await settle()
       assert.equal(seen.length, 1, 'a real throw afterwards still warns')
@@ -540,11 +542,11 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
 
   it('redactValue masks everything when a pattern throws', () => {
     const pattern = SENSITIVE_PATTERNS[1]
-    Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
+    Object.defineProperty(pattern, 'exec', { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
     try {
       assert.equal(redactValue('anything at all'), '[REDACTED]')
     } finally {
-      delete pattern[Symbol.replace]
+      delete pattern.exec
     }
     assert.equal(redactValue('Bearer abcdefgh12345'), 'Bearer [REDACTED]', 'the pattern works again')
   })
@@ -554,11 +556,11 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
     const onWarning = (w) => warnings.push(w)
     const pattern = SENSITIVE_PATTERNS[1]
     const forceThrow = () => {
-      Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('secret-looking message abcdefgh12345') } })
+      Object.defineProperty(pattern, 'exec', { configurable: true, value() { throw new RangeError('secret-looking message abcdefgh12345') } })
       try {
         return redactValue('input holding secret=abcdefgh12345')
       } finally {
-        delete pattern[Symbol.replace]
+        delete pattern.exec
       }
     }
     const settle = () => new Promise((resolve) => setImmediate(() => setImmediate(resolve)))

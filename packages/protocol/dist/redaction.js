@@ -127,8 +127,10 @@ const SENSITIVE_PATTERNS = [
         String.raw `|(?:\\?["'])?[A-Za-z0-9_\-./+=]{8,}(?:\\?["'])?)`, 'gi'),
 ];
 // JWT shape: `eyJ` + base64url, a dot, base64url, a dot, base64url, each segment at
-// least 8 characters, the `eyJ` starting on a word boundary. This is matched by a scan
-// rather than by one regex (`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`),
+// least 8 characters after `eyJ` in the header, and no leading boundary (#9813).
+// The marker and length floors distinguish it from ordinary dotted identifiers, including
+// when it follows an identifier character. This is matched by a scan rather than by one regex
+// (`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`),
 // so that the time taken is linear in the length of the text: the segments are maximal
 // runs (the class holds no `.`), a candidate's outcome depends only on the runs that
 // follow it, and the scan reads each run a bounded number of times, skipping the other
@@ -154,25 +156,24 @@ function tokenRunEnd(s, i) {
  * @param {number} from
  * @returns {[number, number]|null}
  */
-function findJwtSpan(s, from) {
+function findJwtSpan(s, from, requireBoundary = false) {
     let p = s.indexOf('eyJ', from);
     while (p !== -1) {
-        if (p === 0 || !isWordChar(s.charCodeAt(p - 1))) {
-            const e1 = tokenRunEnd(s, p + 3);
-            if (e1 - (p + 3) >= JWT_SEGMENT_MIN && s.charCodeAt(e1) === 46) {
-                const e2 = tokenRunEnd(s, e1 + 1);
-                if (e2 - (e1 + 1) >= JWT_SEGMENT_MIN && s.charCodeAt(e2) === 46) {
-                    const e3 = tokenRunEnd(s, e2 + 1);
-                    if (e3 - (e2 + 1) >= JWT_SEGMENT_MIN)
-                        return [p, e3];
-                }
-            }
-            // Every later `eyJ` inside this first run sees the same runs after it.
-            p = s.indexOf('eyJ', Math.max(p + 1, e1));
-        }
-        else {
+        if (requireBoundary && p > 0 && isWordChar(s.charCodeAt(p - 1))) {
             p = s.indexOf('eyJ', p + 1);
+            continue;
         }
+        const e1 = tokenRunEnd(s, p + 3);
+        if (e1 - (p + 3) >= JWT_SEGMENT_MIN && s.charCodeAt(e1) === 46) {
+            const e2 = tokenRunEnd(s, e1 + 1);
+            if (e2 - (e1 + 1) >= JWT_SEGMENT_MIN && s.charCodeAt(e2) === 46) {
+                const e3 = tokenRunEnd(s, e2 + 1);
+                if (e3 - (e2 + 1) >= JWT_SEGMENT_MIN)
+                    return [p, e3];
+            }
+        }
+        // Every later `eyJ` inside this first run sees the same runs after it.
+        p = s.indexOf('eyJ', Math.max(p + 1, e1));
     }
     return null;
 }
@@ -181,49 +182,51 @@ function findJwtSpan(s, from) {
  * used: `string.replace(pattern, '[REDACTED]')` (the replacement is literal text)
  * and the `lastIndex` / `exec` loop in the logger's escape-aware pass.
  */
-const JWT_PATTERN = {
-    global: true,
-    lastIndex: 0,
-    exec(s) {
-        s = String(s);
-        const span = findJwtSpan(s, this.lastIndex);
-        if (!span) {
-            this.lastIndex = 0;
-            return null;
-        }
-        this.lastIndex = span[1];
-        const match = [s.slice(span[0], span[1])];
-        match.index = span[0];
-        match.input = s;
-        return match;
-    },
-    test(s) {
-        return findJwtSpan(String(s), 0) !== null;
-    },
-    [Symbol.replace](s, replacement) {
-        s = String(s);
-        let out = '';
-        let last = 0;
-        for (let span = findJwtSpan(s, 0); span; span = findJwtSpan(s, last)) {
-            out += s.slice(last, span[0]) + replacement;
-            last = span[1];
-        }
-        return last === 0 ? s : out + s.slice(last);
-    },
-};
+const JWT_PATTERN = makeJwtPattern();
+function makeJwtPattern(requireBoundary = false) {
+    return {
+        global: true,
+        lastIndex: 0,
+        exec(s) {
+            s = String(s);
+            const span = findJwtSpan(s, this.lastIndex, requireBoundary);
+            if (!span) {
+                this.lastIndex = 0;
+                return null;
+            }
+            this.lastIndex = span[1];
+            const match = [s.slice(span[0], span[1])];
+            match.index = span[0];
+            match.input = s;
+            return match;
+        },
+        test(s) {
+            return findJwtSpan(String(s), 0, requireBoundary) !== null;
+        },
+        [Symbol.replace](s, replacement) {
+            s = String(s);
+            let out = '';
+            let last = 0;
+            for (let span = findJwtSpan(s, 0, requireBoundary); span; span = findJwtSpan(s, last, requireBoundary)) {
+                out += s.slice(last, span[0]) + replacement;
+                last = span[1];
+            }
+            return last === 0 ? s : out + s.slice(last);
+        },
+    };
+}
 // Provider API key patterns (#2961). These run separately so we can emit a
 // bare "[REDACTED]" regardless of any surrounding key/value syntax — the raw
 // key often appears mid-sentence in stderr (e.g., "invalid api key sk-...").
 // Length floors are tuned to avoid false positives on short identifiers like
 // product SKUs or the literal word "AIzawa".
 const API_KEY_PATTERNS = [
-    // Anthropic: sk-ant-api03-... (checked before generic sk- so the longer
-    // prefix wins). Real keys are well over 40 trailing chars.
+    // Anthropic: sk-ant-api03-... Real keys are well over 40 trailing chars.
     /sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{40,}/g,
     // OpenAI project-scoped keys: sk-proj-... (typically 40+ chars after prefix)
     /sk-proj-[A-Za-z0-9_-]{40,}/g,
     // OpenAI legacy secret keys: sk- followed by 40+ chars. Must not match
-    // sk-ant- / sk-proj- (already handled above) — negative lookahead keeps
+    // sk-ant- / sk-proj- — negative lookahead keeps
     // them from being partially redacted.
     /sk-(?!ant-|proj-)[A-Za-z0-9]{40,}/g,
     // Recognised credential prefixes carry no leading \b (#8416): a token right after a
@@ -231,9 +234,8 @@ const API_KEY_PATTERNS = [
     // readable. A word ending in `sk-` (`task-`, `disk-`, `risk-`) followed by 40+ alphanumerics IS masked,
     // on purpose: conservative, and edited-input refuses an edit of such text (fail-closed).
     // Google API keys: AIza + exactly 35 chars of [A-Za-z0-9_-].
-    // The lookahead stops a match running into a longer alphanumeric run (e.g., AIzawa…).
-    // It replaces a trailing \b, which cannot hold after a key whose last char is `-`.
-    /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_])/g,
+    // No trailing check: also mask the fixed-length shape inside a longer identifier (#9130).
+    /AIza[A-Za-z0-9_-]{35}/g,
     // #5358: JWTs (incl. claude/OAuth bearer JWTs printed without a "Bearer"/key
     // marker). header.payload.signature, each base64url; the header always starts
     // `eyJ` (base64 of `{"`), which makes this specific enough to avoid matching
@@ -248,27 +250,65 @@ const API_KEY_PATTERNS = [
     // placeholders like .../webhooks/123/abc readable while catching any
     // plausible real token.
     /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]{20,}/g,
-    // #8416: classic GitHub personal access tokens: ghp_ + 36 alphanumeric
-    // characters. The trailing boundary rejects longer identifiers; there is no leading one, so a
-    // token after a word character or a literal backslash-n is still masked.
-    /ghp_[A-Za-z0-9]{36}\b/g,
+    // #8416, #9812: classic GitHub personal access tokens: ghp_ + at least 36 alphanumeric
+    // characters. Mask the whole run if the length grows; there is no boundary on either end.
+    /ghp_[A-Za-z0-9]{36,}/g,
     // #9396: a PEM private-key block with no key name in front of it (see PEM_PRIVATE_KEY_SOURCE).
     new RegExp(PEM_PRIVATE_KEY_SOURCE, 'g'),
     // OpenRouter: sk-or-v1-<64 hex> (#9579). The generic sk- rule above needs an
-    // alphanumeric right after `sk-`, so it never matched these. Appended (not
-    // inserted) so the bounded-time table's index-keyed rows stay aligned.
+    // alphanumeric right after `sk-`, so it never matched these.
     /sk-or-(?:v\d+-)?[A-Za-z0-9_-]{32,}/g,
-    // #9130: the Google and classic-token shapes again, with no check after the token, so one
-    // followed by `_`, a letter or a digit (a tool name such as `mcp__<token>__tool`) is masked too.
-    // They are separate from the bounded entries above, and last, so they never take the start of
-    // something an earlier entry masks: by now every credential those entries match is already the
-    // marker, whose brackets end any run of these characters. They can only add masking. In a longer
-    // run of such characters the token-length part is masked and the rest is left. Known limit: two
-    // shapes that only these two entries match, glued with no separator, can still leave the second
-    // one's body readable (it was readable before too).
+];
+// Pre-#9812 sequential API rules, including the bounded entries and late fallback entries.
+// Their order and exact grammar matter: consuming an interior PEM marker can extend a later
+// PEM match. Keep this replay independent of the broadened original-text matchers.
+const LEGACY_API_KEY_PATTERNS = [
+    /sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{40,}/g,
+    /sk-proj-[A-Za-z0-9_-]{40,}/g,
+    /sk-(?!ant-|proj-)[A-Za-z0-9]{40,}/g,
+    /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_])/g,
+    makeJwtPattern(true),
+    /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]{20,}/g,
+    /ghp_[A-Za-z0-9]{36}\b/g,
+    new RegExp(PEM_PRIVATE_KEY_SOURCE, 'g'),
+    /sk-or-(?:v\d+-)?[A-Za-z0-9_-]{32,}/g,
     /AIza[A-Za-z0-9_-]{35}/g,
     /ghp_[A-Za-z0-9]{36}/g,
 ];
+/**
+ * Walk matches on the original text, including credential overlaps (#9812).
+ * A global regex alone skips a next prefix partly consumed by its previous match (`sk-…sk-…`).
+ * For the regex API shapes, recheck the final 38 characters: the Google shape is fixed at 39,
+ * and every variable-length shape's prefix crossing its body delimiter is shorter than that.
+ * Starts earlier in a variable-length body either end at the same place (already covered) or,
+ * for PEM, begin beyond the marker that ended the body. Only a constant-size tail is reread.
+ * JWTs can overlap from anywhere in the payload or signature run, so restart at the payload;
+ * candidates in the header cannot extend the match. Each run is still scanned a bounded
+ * number of times. Key-name and URL-password matches retain their existing global walk.
+ * @param {RegExp|typeof JWT_PATTERN} pattern
+ * @param {string} text
+ */
+export function* redactionMatches(pattern, text) {
+    pattern.lastIndex = 0;
+    const api = API_KEY_PATTERNS.includes(pattern);
+    try {
+        let match;
+        while ((match = pattern.exec(text)) !== null) {
+            yield match;
+            if (api) {
+                const restart = pattern === JWT_PATTERN
+                    ? match.index + match[0].indexOf('.') + 1
+                    : match.index + match[0].length - 38;
+                pattern.lastIndex = Math.max(match.index + 1, restart);
+            }
+            else if (match[0].length === 0)
+                pattern.lastIndex++;
+        }
+    }
+    finally {
+        pattern.lastIndex = 0;
+    }
+}
 /**
  * Key NAMES whose VALUE is always a secret (the broadcast sanitizer redacts
  * these wholesale regardless of value shape). Kept here so the broadcast path
@@ -332,31 +372,119 @@ export function redactValue(msg) {
         return '[REDACTED]';
     }
 }
+function spanForMatch(pattern, match) {
+    let start = match.index;
+    const end = start + match[0].length;
+    let space = false;
+    if (SENSITIVE_PATTERNS.includes(pattern)) {
+        if (match.groups?.urlPassword !== undefined)
+            start = match.indices.groups.urlPassword[0];
+        else {
+            // Preserve the existing key-name and Bearer formatting.
+            const sep = match[0].search(/[:=]/);
+            if (sep >= 0) {
+                start += sep + 1;
+                space = true;
+            }
+            else if (match[0].startsWith('Bearer'))
+                start += 'Bearer '.length;
+        }
+    }
+    return { start, end, space };
+}
 function applyRedaction(msg) {
-    let result = msg;
-    for (const pattern of SENSITIVE_PATTERNS) {
-        result = result.replace(pattern, (match, ...captures) => {
-            const groups = captures.at(-1);
-            if (groups?.urlPassword !== undefined) {
-                return match.slice(0, match.length - groups.urlPassword.length) + '[REDACTED]';
-            }
-            // Keep the key name, redact the value
-            const colonIdx = match.indexOf(':');
-            const eqIdx = match.indexOf('=');
-            const sepIdx = colonIdx >= 0 ? (eqIdx >= 0 ? Math.min(colonIdx, eqIdx) : colonIdx) : eqIdx;
-            if (sepIdx >= 0) {
-                return match.slice(0, sepIdx + 1) + ' [REDACTED]';
-            }
-            // For Bearer tokens
-            if (match.startsWith('Bearer'))
-                return 'Bearer [REDACTED]';
-            return '[REDACTED]';
-        });
+    const lists = [];
+    for (const pattern of [...SENSITIVE_PATTERNS, ...API_KEY_PATTERNS]) {
+        const spans = [];
+        for (const match of redactionMatches(pattern, msg)) {
+            spans.push(spanForMatch(pattern, match));
+        }
+        if (spans.length)
+            lists.push({ spans, index: 0 });
     }
-    for (const pattern of API_KEY_PATTERNS) {
-        result = result.replace(pattern, '[REDACTED]');
+    // Replay ALL legacy passes, including API replacements before PEM, and project their
+    // coverage onto the original text. A replacement can consume an interior BEGIN/END marker
+    // and make a later PEM match extend to the next marker or EOF. Broader patterns alone cannot
+    // preserve that composition. The fixed number of passes and monotone offset maps keep this
+    // linear; markers map to the replaced source interval, so later matches cannot lose coverage.
+    let text = msg;
+    let offsets;
+    const legacyPatterns = [...SENSITIVE_PATTERNS, ...LEGACY_API_KEY_PATTERNS];
+    for (const pattern of legacyPatterns) {
+        const edits = [];
+        pattern.lastIndex = 0;
+        let match;
+        while ((match = pattern.exec(text)) !== null)
+            edits.push(spanForMatch(pattern, match));
+        pattern.lastIndex = 0;
+        if (!edits.length)
+            continue;
+        const projected = edits.map(({ start, end, space }) => ({ start: offsets ? offsets[start] : start, end: offsets ? offsets[end] : end, space }));
+        lists.push({ spans: projected, index: 0 });
+        if (pattern === legacyPatterns.at(-1))
+            break;
+        const chunks = [];
+        let length = text.length;
+        for (const edit of edits)
+            length += '[REDACTED]'.length + Number(edit.space) - (edit.end - edit.start);
+        const nextOffsets = new Uint32Array(length + 1);
+        let from = 0;
+        let to = 0;
+        const copy = (end) => {
+            if (offsets)
+                nextOffsets.set(offsets.subarray(from, end + 1), to);
+            else
+                for (let i = from; i <= end; i++)
+                    nextOffsets[to + i - from] = i;
+            to += end - from;
+        };
+        for (let i = 0; i < edits.length; i++) {
+            const edit = edits[i];
+            copy(edit.start);
+            const marker = edit.space ? ' [REDACTED]' : '[REDACTED]';
+            chunks.push(text.slice(from, edit.start), marker);
+            nextOffsets.fill(projected[i].start, to, to + marker.length);
+            to += marker.length;
+            nextOffsets[to] = projected[i].end;
+            from = edit.end;
+        }
+        copy(text.length);
+        chunks.push(text.slice(from));
+        text = chunks.join('');
+        offsets = nextOffsets;
     }
-    return result;
+    // Each list is ordered already. Merge the fixed number of lists in linear time, without
+    // sorting all matches, then emit each union once. Pattern order never changes what is masked.
+    const out = [];
+    let pending;
+    let last = 0;
+    const emit = () => {
+        out.push(msg.slice(last, pending.start), pending.space ? ' [REDACTED]' : '[REDACTED]');
+        last = pending.end;
+    };
+    while (true) {
+        let first;
+        for (const list of lists) {
+            const next = list.spans[list.index];
+            if (next && (!first || next.start < first.spans[first.index].start))
+                first = list;
+        }
+        if (!first)
+            break;
+        const span = first.spans[first.index++];
+        if (pending && span.start <= pending.end)
+            pending.end = Math.max(pending.end, span.end);
+        else {
+            if (pending)
+                emit();
+            pending = span;
+        }
+    }
+    if (!pending)
+        return msg;
+    emit();
+    out.push(msg.slice(last));
+    return out.join('');
 }
 // -- Broadcast safety (#6029) --
 // Relocated here (#6038) from ws-permissions.js so both broadcast paths — the
