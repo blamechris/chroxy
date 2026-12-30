@@ -101,7 +101,7 @@ printf '{"smoke":"%s","pid":%s,"port":%s,"configDir":"%s/config","fixture":"%s/f
 echo "$SMOKE/preview.json"
 ```
 
-Shell variables do not survive between Bash calls: the last line printed is the `preview.json` path; read `smoke`, `pid` and `port` back from it in every later call. Stop the daemon by that PID only (step 5), never with `pkill`, `killall` or a pattern kill. `scripts/preview-daemon.sh` (#8305) will replace this recipe with one tested script.
+Shell variables do not survive between Bash calls: the last line printed is the `preview.json` path; read `smoke`, `pid` and `port` back from it in every later call. Stop the daemon by that PID only (step 5), never with `pkill`, `killall` or a pattern kill. For a restart step, create the preview with `scripts/preview-daemon.sh start` instead of the manual recipe above, then run `scripts/preview-daemon.sh stop <dir>` followed by `scripts/preview-daemon.sh restart <dir>`. Re-read `URL=` from restart output or the port in `<dir>/preview.json` before reconnecting. Only script-created previews with a creation record can restart; manual previews and previews created before restart support must be recreated with `start`.
 
 ### 2. Run the Smoke Test
 

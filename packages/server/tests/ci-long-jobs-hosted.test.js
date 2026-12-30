@@ -198,11 +198,13 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     const installers = LONG_JOBS
       .map(id => ciJobs.find(j => j.id === id))
       .filter(job => job.steps.some(step => code(step).some(l => /(^|\s)npm ci(\s|$)/.test(l))))
-    assert.deepEqual(installers.map(j => j.id).sort(), ['dashboard-tests', 'server-tests'],
-      'positive control: expected server-tests and dashboard-tests to run npm ci')
+    assert.deepEqual(installers.map(j => j.id).sort(), ['dashboard-tests', 'scripts-tests', 'server-tests'],
+      'positive control: expected server-tests, dashboard-tests and scripts-tests to run npm ci')
     for (const job of installers) {
       const setupNode = job.steps.find(step => code(step).some(l => l.includes('actions/setup-node@')))
       assert.equal(setupNode && stepInput(setupNode, 'cache'), 'npm', `${job.id} must set 'cache: npm' on setup-node`)
+      assert.equal(stepInput(setupNode, 'cache-dependency-path'), '**/package-lock.json',
+        `${job.id} must use the monorepo lockfile key`)
     }
   })
 

@@ -106,7 +106,7 @@ on:
 # GitHub-hosted `runs-on` label outside its standard-label allowlist, across
 # every workflow — a larger-runner label cannot slip in unnoticed.
 #
-# CACHE: a hosted VM starts with an empty ~/.npm, so the two jobs that run
+# CACHE: a hosted VM starts with an empty ~/.npm, so the three jobs that run
 # `npm ci` hardcode `cache: npm` (named entries in ci-npm-cache-routing.test.js's
 # ALLOWED_HARDCODED_CACHE). The restored entry is the `Linux-x64` one the
 # hosted producers save (see the `resolve` step comment, #7386).
@@ -1786,16 +1786,17 @@ jobs:
   scripts-tests:
     name: Scripts Tests
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
-    # #9461 — green runs take 3:42-4:27; a post-step cleanup stall of 84 s (PR #9460) pushed
-    # one past the old 5-minute cap and cancelled a fully passing required check. 8 minutes
-    # covers the 4:27 worst case plus that stall with over 2 minutes to spare.
-    timeout-minutes: 8
+    # #9461 / #9758 — allow cold npm ci and ~25 more preview persistence cases
+    # on top of the former 8-minute budget (including post-step cleanup stalls).
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
 
       - name: Parse-check every tracked shell script
         # #7504 — nothing in .github/ had ever parsed these. Every tracked *.sh
@@ -1847,6 +1848,9 @@ jobs:
         # #9248 — the smoke script must fail an image lacking ps or lsof (the
         # orphan reaper's tools). Driven against a fake docker in a mktemp -d.
         run: bash scripts/__tests__/docker-image-smoke.test.sh
+
+      - name: Install dependencies for real preview session persistence tests
+        run: npm ci
 
       - name: Run preview-daemon.sh tests
         # #8305 — the one recipe for an isolated preview daemon (env -i
