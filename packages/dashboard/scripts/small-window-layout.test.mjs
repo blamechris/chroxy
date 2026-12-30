@@ -59,8 +59,8 @@ describe('small window layout (#9745)', () => {
     return u.hostname === new URL(appShellUrl).hostname && ports.has(u.port) && u.pathname === '/' && /^\?token=[A-Za-z0-9_-]+$/.test(u.search)
   }
 
-  async function openApp(width, height, query) {
-    const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' })
+  async function openApp(width, height, query, contextOptions = {}) {
+    const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block', ...contextOptions })
     const page = await context.newPage()
     page.setDefaultTimeout(10000)
     const errors = []
@@ -151,8 +151,8 @@ describe('small window layout (#9745)', () => {
   ]
   const SMALL = [320, 568]
 
-  async function run(width, height, query, body) {
-    const { context, page, errors, blocked } = await openApp(width, height, query)
+  async function run(width, height, query, body, contextOptions = {}) {
+    const { context, page, errors, blocked } = await openApp(width, height, query, contextOptions)
     try {
       await body(page)
       assert.deepEqual(errors, [], 'the page raised no error')
@@ -160,6 +160,50 @@ describe('small window layout (#9745)', () => {
     } finally {
       await context.close()
     }
+  }
+
+  for (const [width, hasTouch] of [[390, true], [390, false], [1280, false]]) {
+    test(`#9697: ${width}px ${hasTouch ? 'touch' : 'mouse'} image removal is visible without hover, sized and keyboard reachable`, () => run(width, 844, 'turn=0', async (page) => {
+      const image = {
+        mimeType: 'image/png',
+        buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=', 'base64'),
+      }
+      await page.getByTestId('attach-file-input').setInputFiles([
+        { ...image, name: 'shot\u202e.png' },
+        { ...image, name: 'keep.png' },
+      ])
+      const remove = page.getByRole('button', { name: 'Remove shot.png', exact: true })
+      // Locate by class first so the original hover/size regression is checked independently
+      // of the cleaned-name assertion. The pointer has never visited the thumbnail.
+      const first = page.locator('.thumbnail-remove').first()
+      await first.waitFor({ state: 'visible' })
+      const style = await first.evaluate(el => {
+        const css = getComputedStyle(el)
+        return { opacity: css.opacity, pointerEvents: css.pointerEvents, hovered: el.closest('.image-thumbnail').matches(':hover') }
+      })
+      assert.equal(style.hovered, false, 'no thumbnail hover is needed')
+      assert.equal(style.opacity, '1', 'remove is fully visible before hover or focus')
+      assert.notEqual(style.pointerEvents, 'none', 'remove accepts pointer input')
+      const box = await first.boundingBox()
+      assert.ok(box && box.width >= 44 && box.height >= 44, `remove target is ${box?.width}x${box?.height}, minimum 44x44`)
+      assertReachable(await revealed(page, '.thumbnail-remove', 'the image remove button'))
+      assert.equal(await remove.count(), 1, 'accessible name includes the cleaned filename')
+      await page.evaluate(() => document.activeElement?.blur())
+      let reached = false
+      for (let i = 0; i < 80 && !reached; i++) {
+        await page.keyboard.press('Tab')
+        reached = await remove.evaluate(el => el === document.activeElement)
+      }
+      assert.ok(reached, 'Tab reaches the image remove button')
+      assert.equal(await remove.evaluate(el => el.matches(':focus-visible')), true, 'keyboard focus is visible')
+      await page.keyboard.press('Enter')
+      assert.equal(await page.getByRole('img', { name: 'shot.png', exact: true }).count(), 0, 'keyboard activation removes the selected image')
+      const remaining = page.getByRole('button', { name: 'Remove keep.png', exact: true })
+      assert.equal(await remaining.count(), 1, 'the other image remains')
+      if (hasTouch) await remaining.tap()
+      else await remaining.click()
+      assert.equal(await page.getByTestId('image-thumbnail').count(), 0, 'pointer activation removes the remaining image')
+    }, { hasTouch }))
   }
 
   for (const sessions of [0, 1]) {

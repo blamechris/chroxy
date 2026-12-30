@@ -44,4 +44,13 @@ describe('ImageThumbnail', () => {
     render(<ImageThumbnail {...defaultProps} />)
     expect(screen.getByRole('button')).toHaveAttribute('aria-label', 'Remove screenshot.png')
   })
+
+  it('uses the cleaned filename for the remove button, preview and tooltip (#9697)', () => {
+    render(<ImageThumbnail {...defaultProps} name={' screenshot\u202e.png\n'} />)
+    const button = screen.getByRole('button', { name: 'Remove screenshot.png' })
+    expect(button).toHaveAttribute('type', 'button')
+    expect(button.tabIndex).toBe(0)
+    expect(screen.getByAltText('screenshot.png')).toBeInTheDocument()
+    expect(screen.getByTestId('image-thumbnail')).toHaveAttribute('title', 'screenshot.png')
+  })
 })

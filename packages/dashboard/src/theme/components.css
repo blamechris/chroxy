@@ -7444,9 +7444,7 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .image-thumbnail {
-  position: relative;
-  display: inline-block;
-  width: 48px;
+  display: inline-flex;
   height: 48px;
   border-radius: 6px;
   overflow: hidden;
@@ -7455,43 +7453,35 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .thumbnail-img {
-  width: 100%;
+  width: 48px;
   height: 100%;
+  flex-shrink: 0;
   object-fit: cover;
 }
 
 .thumbnail-remove {
-  position: absolute;
-  top: 0;
-  right: 0;
-  width: 18px;
-  height: 18px;
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
+  /* #9697: keep the remove target beside the preview, always visible like document chips. */
+  min-width: 44px;
+  min-height: 44px;
+  flex-shrink: 0;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
   border: none;
-  border-radius: 0 0 0 4px;
-  font-size: 12px;
+  font-size: 14px;
   line-height: 1;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.15s;
 }
 
-.image-thumbnail:hover .thumbnail-remove,
+.thumbnail-remove:hover {
+  color: var(--text-primary);
+}
+
 .thumbnail-remove:focus-visible {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-@media (hover: none) {
-  .thumbnail-remove {
-    opacity: 0.7;
-    pointer-events: auto;
-  }
+  /* Keep the global focus outline inside the thumbnail's clipped border. */
+  outline-offset: -3px;
 }
 
 .image-count {
