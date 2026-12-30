@@ -327,9 +327,11 @@ test('newly created watcher state reveals case aliases before scanning', async (
   await setImmediate()
   assert.equal(f.warnings.length, 1)
   assert.match(f.warnings[0], /watcher disabled.*overlaps relay state/)
-  // Windows reports the overlap before the receipt folder is created.
+  // Windows reports the overlap before the receipt folder is created; elsewhere
+  // creating that folder is what reveals the case alias, so it must exist.
   const receipts = join(f.directory, 'mailbox-notes')
-  assert.deepEqual(existsSync(receipts) ? readdirSync(receipts) : [], [])
+  if (process.platform === 'win32' && !existsSync(receipts)) return
+  assert.deepEqual(readdirSync(receipts), [])
 })
 
 test('watchedMailboxDirs validation accepts at most eight absolute paths and rejects invalid settings', (t) => {
