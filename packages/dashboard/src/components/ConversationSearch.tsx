@@ -1,8 +1,13 @@
 import { useState, useCallback, useRef, useEffect, useId } from 'react'
-import type { SearchResult } from '../store/types'
+import { conversationInUseLabel } from '@chroxy/store-core'
+import type { ConversationSummary, SearchResult } from '../store/types'
+import { findConversation } from '../utils/findConversation'
+import { outsideConversationAction } from '../utils/outsideConversationAction'
 
 export interface ConversationSearchProps {
   searchResults: SearchResult[]
+  /** Full listing, including hits outside the sidebar's capped recent rows. */
+  conversationHistory?: ConversationSummary[]
   searchLoading: boolean
   searchQuery: string
   searchConversations: (query: string) => void
@@ -12,8 +17,7 @@ export interface ConversationSearchProps {
    * #6863 (epic #6765) — open a read-only transcript viewer for this
    * conversation instead of resuming it. NEVER calls `createSession` /
    * spawns a provider — reading is the entire contract, unlike
-   * `onResumeSession`. Additive: the row's existing click/Enter → Resume
-   * behavior is unchanged; View is only reachable via its own button.
+   * `onResumeSession`. Held results also use this for their primary action.
    */
   onViewConversation: (conversationId: string, cwd: string) => void
 }
@@ -22,6 +26,7 @@ const DEBOUNCE_MS = 300
 
 export function ConversationSearch({
   searchResults,
+  conversationHistory = [],
   searchLoading,
   searchQuery,
   searchConversations,
@@ -34,6 +39,23 @@ export function ConversationSearch({
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLUListElement>(null)
   const listboxId = useId()
+
+  const actionFor = useCallback((result: SearchResult) => {
+    // Search is Claude-only. Do not borrow a same-id Codex thread's holder;
+    // retain support for legacy listings without a provider (#9651).
+    const conversation = findConversation(
+      conversationHistory.filter(c => !c.provider || c.provider === 'claude'),
+      result.conversationId,
+    )
+    return outsideConversationAction({
+      inUseLabel: conversation ? conversationInUseLabel(conversation) : null,
+    })
+  }, [conversationHistory])
+
+  const openResult = useCallback((result: SearchResult) => {
+    const open = actionFor(result) === 'view' ? onViewConversation : onResumeSession
+    open(result.conversationId, result.cwd ?? '')
+  }, [actionFor, onViewConversation, onResumeSession])
 
   const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value
@@ -97,11 +119,11 @@ export function ConversationSearch({
       case 'Enter':
       case ' ': {
         e.preventDefault()
-        onResumeSession(result.conversationId, result.cwd ?? '')
+        openResult(result)
         break
       }
     }
-  }, [onResumeSession])
+  }, [openResult])
 
   const hasQuery = searchQuery.length > 0
   const showNoResults = hasQuery && !searchLoading && searchResults.length === 0
@@ -140,7 +162,7 @@ export function ConversationSearch({
               role="option"
               tabIndex={-1}
               aria-selected={false}
-              onClick={() => onResumeSession(result.conversationId, result.cwd ?? '')}
+              onClick={() => openResult(result)}
               onKeyDown={e => handleOptionKeyDown(e, index, result)}
             >
               <div className="conversation-search-result-title">
@@ -152,8 +174,7 @@ export function ConversationSearch({
               <div className="conversation-search-result-meta">
                 {result.projectName} &middot; {result.matchCount} match{result.matchCount !== 1 ? 'es' : ''}
               </div>
-              {/* #6863 — View / Resume actions, additive alongside the row's
-                  existing click/Enter → Resume behavior above. stopPropagation
+              {/* View and the primary action share the row's routing. stopPropagation
                   on both so a button click doesn't ALSO fire the row's onClick
                   (which would double-dispatch a resume). */}
               <div className="conversation-search-result-actions">
@@ -174,10 +195,10 @@ export function ConversationSearch({
                   data-testid={`conversation-search-resume-${result.conversationId}`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onResumeSession(result.conversationId, result.cwd ?? '')
+                    openResult(result)
                   }}
                 >
-                  Resume
+                  {actionFor(result) === 'view' ? 'Open read-only' : 'Resume'}
                 </button>
               </div>
             </li>

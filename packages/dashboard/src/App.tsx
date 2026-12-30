@@ -3385,6 +3385,7 @@ export function App() {
           onWidthChange={(w: number) => { setSidebarWidth(w); persistSidebarWidth(w) }}
           onContextMenu={handleSidebarContextMenu}
           searchResults={searchResults}
+          conversationHistory={conversationHistory}
           searchLoading={searchLoading}
           searchQuery={searchQuery}
           searchConversations={searchConversations}
