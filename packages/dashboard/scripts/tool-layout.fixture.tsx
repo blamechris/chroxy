@@ -24,6 +24,9 @@ function ToolLayoutFixture() {
         <section data-case="running-input" style={column}>
           <ToolBubble toolName="Shell" toolUseId="running" inputPartial={`{"command":"${token}`} isTail />
         </section>
+        <section data-case="failed-result" style={column}>
+          <ToolBubble toolName={`mcp__browser__${'read_long_output_'.repeat(20)}`} toolUseId="failed" result={text} resultIsError isTail />
+        </section>
         <section data-case="grouped-control" style={column}>
           <ToolGroup isActive messages={[{ id: 'grouped', type: 'tool_use', content: '', timestamp: 0, tool: 'Shell', toolInput: token, toolResult: text }]} />
         </section>

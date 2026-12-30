@@ -9,7 +9,7 @@
  * on click, surfaces input summary + result text.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, cleanup, within } from '@testing-library/react'
 import { ChildAgentEventList, __reduceEventsForTest } from './ChildAgentEventList'
 import type { PermissionDecision } from '../store/types'
 
@@ -216,6 +216,54 @@ describe('reduceEvents (#5016)', () => {
 })
 
 describe('ChildAgentEventList render (#5016)', () => {
+  it.each([false, true])('marks a failed child tool collapsed and expanded (result first: %s) (#9763)', (resultFirst) => {
+    const start = { type: 'tool_start', payload: { toolUseId: 'failed', tool: 'Read' } }
+    const result = { type: 'tool_result', payload: { toolUseId: 'failed', result: '', isError: true } }
+    render(
+      <ChildAgentEventList
+        events={resultFirst ? [result, start] : [start, result, start]}
+        parentToolUseId="parent-failed"
+      />,
+    )
+    const row = screen.getByRole('button', { name: /tool failed\s+Read/ })
+    for (const expanded of [false, true]) {
+      expect(row).toHaveAttribute('aria-expanded', String(expanded))
+      expect(row).toHaveAttribute('data-error', 'true')
+      expect(row).toHaveClass('child-agent-tool--error')
+      const marker = within(row).getByTestId('child-agent-tool-error-failed')
+      expect(marker).toHaveTextContent('✕')
+      expect(marker).toHaveAttribute('aria-hidden', 'true')
+      expect(within(row).getByText('tool failed')).toHaveClass('sr-only')
+      expect(within(row).queryByTestId('child-agent-tool-pulse-failed')).toBeNull()
+      if (!expanded) fireEvent.click(row)
+    }
+    expect(screen.getByTestId('child-agent-tool-result-failed')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['successful', { result: 'done', isError: false }],
+    ['legacy', { result: 'done' }],
+    ['non-boolean flag', { result: 'done', isError: 'true' }],
+    ['stopped', { result: 'stopped', isError: true, terminatedReason: 'user_stop' }],
+    ['terminated', { result: 'interrupted', isError: true, terminatedReason: 'permission_mode_switch' }],
+    ['future termination', { result: 'interrupted', isError: true, terminatedReason: 'future_reason' }],
+  ])('does not mark a %s child tool failed (#9763)', (_name, payload) => {
+    render(
+      <ChildAgentEventList
+        events={[
+          { type: 'tool_start', payload: { toolUseId: 'ok', tool: 'Read' } },
+          { type: 'tool_result', payload: { toolUseId: 'ok', ...payload } },
+        ]}
+        parentToolUseId="parent-ok"
+      />,
+    )
+    const row = screen.getByTestId('child-agent-tool-ok')
+    expect(row).not.toHaveAttribute('data-error')
+    expect(row).not.toHaveClass('child-agent-tool--error')
+    expect(within(row).queryByText('tool failed')).toBeNull()
+    expect(within(row).queryByTestId('child-agent-tool-error-ok')).toBeNull()
+  })
+
   it('renders nothing when the events array is empty', () => {
     const { container } = render(
       <ChildAgentEventList events={[]} parentToolUseId="tu-parent-1" />,
