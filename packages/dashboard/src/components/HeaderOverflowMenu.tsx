@@ -241,6 +241,10 @@ export function HeaderOverflowMenu({
       const reflowTarget = reflowFocusTargetRef.current
       reflowFocusTargetRef.current = null
       if (reflowTarget === document.activeElement) return
+      // An outside control may have taken focus since opening (including when
+      // Safari never focused the trigger). Auto-close must leave it there.
+      const active = document.activeElement
+      if (active !== document.body && active !== triggerRef.current && !popoverRef.current?.contains(active)) return
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus()
       }
@@ -266,12 +270,19 @@ export function HeaderOverflowMenu({
     if (!open || !focused) return
     if (document.activeElement !== document.body && document.activeElement !== focused.element) return
     if (isVisible(focused.element)) return
+    const inlineRoot = inlineControlsRef?.current
+    const inlineControls = availableControls(inlineRoot ?? null)
     const target = visibleItems.length === 0 && !hasControls
-      ? availableControls(inlineControlsRef?.current ?? null).find(element => element.dataset.kind === focused.kind) ?? triggerRef.current
+      ? inlineControls.find(element => focused.kind !== undefined && element.dataset.kind === focused.kind)
+        ?? inlineControls[0] ?? (inlineRoot && isVisible(inlineRoot) ? inlineRoot : null)
       : itemRefs.current[focusedIndex] ?? availableControls(popoverRef.current)[0] ?? popoverRef.current
-    if (visibleItems.length === 0 && !hasControls) reflowFocusTargetRef.current = target
     focusedControlRef.current = null
-    target?.focus()
+    if (!target?.isConnected) return
+    // A read-only dialog has no corresponding control, and its trigger is gone
+    // on full reflow. Make the connected inline group a programmatic focus stop.
+    if (target === inlineRoot && !target.hasAttribute('tabindex')) target.tabIndex = -1
+    if (visibleItems.length === 0 && !hasControls) reflowFocusTargetRef.current = target
+    target.focus()
   })
 
   // #4980 (review feedback PR #4996) — clamp `focusedIndex` when the

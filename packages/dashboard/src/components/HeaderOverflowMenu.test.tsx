@@ -455,6 +455,7 @@ describe('HeaderOverflowMenu controls section (#8629)', () => {
     const setting = (kind: string) => <select key={kind} data-kind={kind} aria-label={kind}><option>Default</option></select>
     return <>
       <button type="button">Outside</button>
+      <button type="button">Outside B</button>
       <div ref={inlineRef}>
         {['permission', 'thinking'].map(kind => <div key={kind} hidden={collapsed.includes(kind)}>{setting(kind)}</div>)}
       </div>
@@ -485,13 +486,16 @@ describe('HeaderOverflowMenu controls section (#8629)', () => {
     expect(document.activeElement).toBe(screen.getByRole('combobox', { name: 'thinking' }))
   })
 
-  it('preserves focus on a surviving setting during partial reflow', () => {
+  it('focuses a surviving setting when the focused setting unmounts during partial reflow', () => {
     const { rerender } = render(<ReflowSettings collapsed={['permission', 'thinking']} />)
     fireEvent.click(screen.getByTestId('header-overflow-trigger'))
     const thinking = screen.getByRole('combobox', { name: 'thinking' })
     thinking.focus()
-    rerender(<ReflowSettings collapsed={['thinking']} />)
-    expect(document.activeElement).toBe(thinking)
+    rerender(<ReflowSettings collapsed={['permission']} />)
+    expect(thinking.isConnected).toBe(false)
+    const remaining = screen.getByRole('combobox', { name: 'permission' })
+    expect(screen.getByRole('dialog')).toContainElement(remaining)
+    expect(document.activeElement).toBe(remaining)
   })
 
   it('does not reclaim focus moved outside the dialog before reflow', () => {
@@ -501,6 +505,66 @@ describe('HeaderOverflowMenu controls section (#8629)', () => {
     outside.focus()
     rerender(<ReflowSettings collapsed={['thinking']} />)
     expect(document.activeElement).toBe(outside)
+  })
+
+  it('keeps the current outside focus through full reflow instead of restoring the opening snapshot', () => {
+    const { rerender } = render(<ReflowSettings collapsed={['permission', 'thinking']} />)
+    const openingOutside = screen.getByRole('button', { name: 'Outside' })
+    const currentOutside = screen.getByRole('button', { name: 'Outside B' })
+    openingOutside.focus()
+    // Safari can open the dialog without focusing the trigger.
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(document.activeElement).toBe(screen.getByRole('combobox', { name: 'permission' }))
+    currentOutside.focus()
+    rerender(<ReflowSettings collapsed={[]} />)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('header-overflow-trigger')).not.toBeInTheDocument()
+    expect(document.activeElement).toBe(currentOutside)
+  })
+
+  function ReadOnlyReflowSettings({ collapsed, interactive = false }: { collapsed: boolean; interactive?: boolean }) {
+    const inlineRef = useRef<HTMLDivElement>(null)
+    return <>
+      <div ref={inlineRef} data-testid="inline-settings" hidden={collapsed}>
+        <span>Provider model</span>
+        {interactive && <>
+          <button type="button" disabled>Disabled</button>
+          <button type="button" hidden>Hidden</button>
+          <button type="button" data-kind="permission">Permission</button>
+          <button type="button">Unkeyed setting</button>
+        </>}
+      </div>
+      <HeaderOverflowMenu items={[]} hasControls={collapsed} inlineControlsRef={inlineRef}
+        controls={() => <span>Provider model</span>} />
+    </>
+  }
+
+  it('focuses the connected inline settings container when a read-only dialog disappears on full reflow', () => {
+    const { rerender } = render(<ReadOnlyReflowSettings collapsed />)
+    const trigger = screen.getByTestId('header-overflow-trigger')
+    trigger.focus()
+    fireEvent.click(trigger)
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveAttribute('tabindex', '-1')
+    expect(document.activeElement).toBe(dialog)
+    rerender(<ReadOnlyReflowSettings collapsed={false} />)
+    expect(dialog.isConnected).toBe(false)
+    expect(trigger.isConnected).toBe(false)
+    const inlineSettings = screen.getByTestId('inline-settings')
+    expect(inlineSettings.isConnected).toBe(true)
+    expect(document.activeElement).not.toBe(document.body)
+    expect(document.activeElement).toBe(inlineSettings)
+  })
+
+  it('uses the first enabled inline control when the focused dialog has no setting kind', () => {
+    const { rerender } = render(<ReadOnlyReflowSettings collapsed interactive />)
+    screen.getByTestId('header-overflow-trigger').focus()
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(document.activeElement).toBe(screen.getByRole('dialog'))
+    rerender(<ReadOnlyReflowSettings collapsed={false} interactive />)
+    const permission = screen.getByRole('button', { name: 'Permission' })
+    expect(permission.isConnected).toBe(true)
+    expect(document.activeElement).toBe(permission)
   })
 
   it('focuses a read-only settings dialog with no interactive controls', () => {
