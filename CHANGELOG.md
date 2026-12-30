@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The agent Details dialog reads a tools list's quoted entries the way YAML does: each is unquoted once, escaped quotes stay part of the name, nested quotes are kept, and a stray quote no longer adds a blank or quote-wrapped entry. A wholly quoted entry such as `"Read, Write"` now shows as one entry (#9765).
 - A Codex session's native-resume capability follows its current permission mode and whether its model and effort settings are verified, and connected clients get the updated value when a mode change flips it. A restored session switched to Auto still has that mode remembered (#9756).
 - Thinking blocks no longer stay open after a turn is stopped, errors, exits or goes idle without a result. Reasoning text is kept, and reasoning that arrives late is added without reopening the block (#9822).
+- Conversations held open by another app open read-only from the dashboard's sidebar context menu and conversation search, instead of offering a Resume that is always refused (#9651).
+- After the server invalidates a saved credential, the dashboard names the actions that work (Have a code? to pair again, or Add server → Auth token) and keeps those controls reachable, with or without sessions, until recovery succeeds. The forgotten credential is no longer kept in memory or reused by a retry (#9715).
+- In BYOK sessions, overlapping removes, adds and disables of one MCP server name no longer leave a server running that no config defines. A removal that cannot be confirmed durable now shows a warning in the MCP panel and the server log (#9660, #9662).
 
 ## [0.11.17] - 2026-12-30
 
