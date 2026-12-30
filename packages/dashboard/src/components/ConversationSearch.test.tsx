@@ -65,7 +65,7 @@ describe('ConversationSearch (#1077)', () => {
         else fireEvent.keyDown(row, { key: entry })
         const called = inUse ? mockOnViewConversation : mockOnResumeSession
         const uncalled = inUse ? mockOnResumeSession : mockOnViewConversation
-        expect(called).toHaveBeenCalledExactlyOnceWith('conv-1', '/home/user/my-project')
+        expect(called).toHaveBeenCalledExactlyOnceWith('conv-1', '/home/user/my-project', ...(inUse ? ['claude'] : []))
         expect(uncalled).not.toHaveBeenCalled()
         expect(primary).toHaveTextContent(inUse ? 'Open read-only' : 'Resume')
       })
@@ -100,7 +100,7 @@ describe('ConversationSearch (#1077)', () => {
       expect(mockOnViewConversation).not.toHaveBeenCalled()
       rerender(<ConversationSearch {...props} conversationHistory={[codex, { ...history(true)[0]!, provider: null }]} />)
       fireEvent.click(screen.getByRole('option'))
-      expect(mockOnViewConversation).toHaveBeenCalledExactlyOnceWith('conv-1', '/home/user/my-project')
+      expect(mockOnViewConversation).toHaveBeenCalledExactlyOnceWith('conv-1', '/home/user/my-project', null)
       expect(mockOnResumeSession).toHaveBeenCalledTimes(1)
     })
   })
@@ -281,7 +281,7 @@ describe('ConversationSearch (#1077)', () => {
       )
 
       fireEvent.click(screen.getByTestId('conversation-search-view-conv-1'))
-      expect(mockOnViewConversation).toHaveBeenCalledWith('conv-1', '/home/user/my-project')
+      expect(mockOnViewConversation).toHaveBeenCalledWith('conv-1', '/home/user/my-project', null)
       expect(mockOnResumeSession).not.toHaveBeenCalled()
     })
 

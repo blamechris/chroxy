@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect, useId } from 'react'
+import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react'
 import { conversationInUseLabel } from '@chroxy/store-core'
 import type { ConversationSummary, SearchResult } from '../store/types'
 import { findConversation } from '../utils/findConversation'
@@ -19,14 +19,15 @@ export interface ConversationSearchProps {
    * spawns a provider — reading is the entire contract, unlike
    * `onResumeSession`. Held results also use this for their primary action.
    */
-  onViewConversation: (conversationId: string, cwd: string) => void
+  onViewConversation: (conversationId: string, cwd: string, provider?: string | null) => void
 }
 
 const DEBOUNCE_MS = 300
+const EMPTY_HISTORY: ConversationSummary[] = []
 
 export function ConversationSearch({
   searchResults,
-  conversationHistory = [],
+  conversationHistory = EMPTY_HISTORY,
   searchLoading,
   searchQuery,
   searchConversations,
@@ -40,22 +41,36 @@ export function ConversationSearch({
   const listRef = useRef<HTMLUListElement>(null)
   const listboxId = useId()
 
-  const actionFor = useCallback((result: SearchResult) => {
+  const claudeConversations = useMemo(() => {
     // Search is Claude-only. Do not borrow a same-id Codex thread's holder;
-    // retain support for legacy listings without a provider (#9651).
-    const conversation = findConversation(
-      conversationHistory.filter(c => !c.provider || c.provider === 'claude'),
-      result.conversationId,
-    )
+    // retain the shared lookup's legacy/ambiguity rules, once per listing.
+    const byId = new Map<string, ConversationSummary[]>()
+    for (const conversation of conversationHistory) {
+      if (conversation.provider && conversation.provider !== 'claude') continue
+      const id = conversation.conversationId.toLowerCase()
+      const rows = byId.get(id)
+      if (rows) rows.push(conversation)
+      else byId.set(id, [conversation])
+    }
+    return new Map(Array.from(byId, ([id, rows]) => [id, findConversation(rows, id)]))
+  }, [conversationHistory])
+
+  const actionFor = useCallback((result: SearchResult) => {
+    const conversation = claudeConversations.get(result.conversationId.toLowerCase())
     return outsideConversationAction({
       inUseLabel: conversation ? conversationInUseLabel(conversation) : null,
     })
-  }, [conversationHistory])
+  }, [claudeConversations])
+
+  const viewResult = useCallback((result: SearchResult) => {
+    const conversation = claudeConversations.get(result.conversationId.toLowerCase())
+    onViewConversation(result.conversationId, result.cwd ?? '', conversation?.provider ?? null)
+  }, [claudeConversations, onViewConversation])
 
   const openResult = useCallback((result: SearchResult) => {
-    const open = actionFor(result) === 'view' ? onViewConversation : onResumeSession
-    open(result.conversationId, result.cwd ?? '')
-  }, [actionFor, onViewConversation, onResumeSession])
+    if (actionFor(result) === 'view') viewResult(result)
+    else onResumeSession(result.conversationId, result.cwd ?? '')
+  }, [actionFor, viewResult, onResumeSession])
 
   const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value
@@ -184,7 +199,7 @@ export function ConversationSearch({
                   data-testid={`conversation-search-view-${result.conversationId}`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onViewConversation(result.conversationId, result.cwd ?? '')
+                    viewResult(result)
                   }}
                 >
                   View transcript

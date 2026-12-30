@@ -151,7 +151,7 @@ describe('ConversationSearch row keydown scoping (#7000 C2)', () => {
       pressActivationKey(view, key)
 
       expect(onView).toHaveBeenCalledTimes(1)
-      expect(onView).toHaveBeenCalledWith('conv-2', '/home/user/project-b')
+      expect(onView).toHaveBeenCalledWith('conv-2', '/home/user/project-b', null)
       // The whole point: no provider spawn.
       expect(onResume).not.toHaveBeenCalled()
     })

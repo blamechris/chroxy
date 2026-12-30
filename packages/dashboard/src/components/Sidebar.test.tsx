@@ -119,7 +119,7 @@ describe('Sidebar', () => {
       onResumeSession, onViewConversation,
     })
     fireEvent.click(screen.getByRole('option'))
-    expect(inUse ? onViewConversation : onResumeSession).toHaveBeenCalledExactlyOnceWith('search-only', '/old/project')
+    expect(inUse ? onViewConversation : onResumeSession).toHaveBeenCalledExactlyOnceWith('search-only', '/old/project', ...(inUse ? ['claude'] : []))
     expect(inUse ? onResumeSession : onViewConversation).not.toHaveBeenCalled()
   })
 
