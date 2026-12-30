@@ -2413,6 +2413,64 @@ describe('CodexAppServerSession — Codex question tool feature', () => {
 })
 
 describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
+  for (const kind of ['restore', 'takeover']) {
+    for (const phase of ['initialize', 'thread/resume']) {
+      it(`#9781 refuses input during ${phase} for a ${kind} and never replays it at ready`, async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'chroxy-cas-resume-'))
+        const opts = {
+          cwd: dir, codexSandbox: 'read-only',
+          nativeHostResolver: () => 'fixture-host', nativeOwnerResolver: () => 'fixture-owner',
+          nativeResumePersist: () => true,
+        }
+        const initialize = { userAgent: 'codex_cli_rs/0.154.0 (x) chroxy', codexHome: dir }
+        const echo = {
+          ...THREAD_START_ECHO, cwd: dir, approvalsReviewer: 'user',
+          thread: { ...THREAD_START_ECHO.thread, cwd: dir, ephemeral: false, modelProvider: 'openai' },
+          sandbox: { type: 'readOnly', networkAccess: false },
+        }
+        const fresh = mkStartedSession(opts, { initialize, 'thread/start': echo })
+        let resumed
+        try {
+          await fresh.s.start()
+          const locator = fresh.s.nativeResumeState
+          assert.ok(locator, 'the fixture must provide a verified native thread')
+          await fresh.s.destroy()
+          let release
+          const gate = new Promise(resolve => { release = resolve })
+          resumed = mkStartedSession({
+            ...opts,
+            ...(kind === 'restore' ? { nativeResume: locator, isRestore: true } : { takeoverThreadId: locator.threadId }),
+          }, { initialize, 'thread/resume': echo, [phase]: gate })
+          const { s, calls } = resumed
+          const events = capture(s, ['message_queued', 'message_dequeued', 'error'])
+          const admissions = []
+          const starting = s.start()
+          await new Promise(resolve => setImmediate(resolve))
+          assert.ok(calls.some(([method]) => method === phase), 'startup reached the controlled response')
+          assert.equal(s.providerRuntimeCapabilities.inputReady, false)
+          await s.sendMessage('too soon', [], { onInputAdmission: value => admissions.push(value) })
+          release(phase === 'initialize' ? initialize : echo)
+          await starting
+          await new Promise(resolve => setImmediate(resolve))
+          assert.deepEqual(admissions, [{
+            status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+            reason: 'not_runnable', message: 'The provider session is not started.',
+          }])
+          assert.equal(events.filter(([event]) => event === 'error').length, 1)
+          assert.equal(events.some(([event]) => event === 'message_queued' || event === 'message_dequeued'), false)
+          assert.equal(calls.some(([method]) => method === 'turn/start' || method === 'thread/start'), false)
+          assert.equal(s.providerRuntimeCapabilities.inputReady, true)
+          await s.sendMessage('new input once')
+          assert.deepEqual(calls.filter(([method]) => method === 'turn/start').map(([, params]) => params.input[0].text), ['new input once'])
+        } finally {
+          await fresh.s.destroy(); fresh.cleanup()
+          if (resumed) { await resumed.s.destroy(); resumed.cleanup() }
+          rmSync(dir, { recursive: true, force: true })
+        }
+      })
+    }
+  }
+
   it('#9781 holds input during initialize and delivers it once after ready', async () => {
     let resolveInitialize
     const { s, cleanup, client, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO })

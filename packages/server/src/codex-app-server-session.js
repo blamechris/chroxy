@@ -221,8 +221,8 @@ export class CodexAppServerSession extends BaseSession {
     return {
       ...(this.codexCapabilities || {}),
       nativeResume: this._nativeResumeCapability,
-      // Native turn readiness. Input received during start is held in the same
-      // queue as a busy session's follow-ups until this becomes true.
+      // Native turn readiness. Input during a fresh start is held until ready;
+      // input during a resume is refused. Busy sessions still queue follow-ups.
       inputReady: Boolean(this._processReady && this._client),
     }
   }
@@ -609,7 +609,9 @@ export class CodexAppServerSession extends BaseSession {
   // ------------------------------------------------------------------
 
   async start() {
-    this._starting = true
+    // #9781 only holds input for a fresh thread. Restores and takeovers resume
+    // existing context and must refuse early input rather than replay it.
+    this._starting = !this._nativeRestore && !this._takeoverThreadId
     try { return await this._startAppServer() }
     catch (err) {
       this._starting = false
@@ -742,7 +744,7 @@ export class CodexAppServerSession extends BaseSession {
     // the operator's explicit override and is null whenever codex was left to
     // pick; `bootedModel` is what it picked. Same precedence as
     // session-manager's session_info render, so the two cannot disagree.
-    // #9781: the session is registered before asynchronous start settles. Hold
+    // #9781: a new session is registered before asynchronous start settles. Hold
     // early input in BaseSession's queue. Reserve its deferred dispatch before
     // ready listeners can send newer input; the dispatch runs after ready. The
     // session manager's existing provider-start deadline bounds the wait.
