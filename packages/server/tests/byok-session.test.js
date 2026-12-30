@@ -9,7 +9,8 @@ import { EventEmitter } from 'node:events'
 import { ClaudeByokSession } from '../src/byok-session.js'
 import { TurnDriver } from '../src/orchestration/turn-driver.js'
 import { BUILTIN_TOOLS } from '../src/byok-tools.js'
-import { MCP_STATES } from '../src/byok-mcp-client.js'
+import { MCPClient, MCP_STATES } from '../src/byok-mcp-client.js'
+import { DEFAULT_FLEET_START_CAP_MS } from '../src/byok-mcp-fleet.js'
 import { recordTrust } from '../src/byok-mcp-trust.js'
 import { installTurnDrivenRegistry } from './helpers/turn-driven-registry.js'
 import { waitFor } from './test-helpers.js'
@@ -37,6 +38,14 @@ function preTrustStub(env = {}) {
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const MCP_STUB = join(__dirname, 'fixtures', 'mcp-stub.mjs')
+
+// Integration cases wait for healthy handshakes on a broad safety deadline.
+// The startup-cap case below overrides it and drives the cap with a fake clock.
+function createSession(t, opts) {
+  const session = new ClaudeByokSession({ mcpStartCapMs: 60_000, ...opts })
+  t.after(() => session.destroy())
+  return session
+}
 
 /**
  * Tests for byok-session.js (PR 1 — chat only, no tool dispatch).
@@ -237,8 +246,8 @@ describe('ClaudeByokSession', () => {
   })
 
   describe('start()', () => {
-    it('emits ready with model + empty tools when credentials present', async () => {
-      const session = new ClaudeByokSession({ cwd: '/tmp', model: 'claude-opus-4-8' })
+    it('emits ready with model + empty tools when credentials present', async (t) => {
+      const session = createSession(t, { cwd: '/tmp', model: 'claude-opus-4-8' })
       const captured = captureEvents(session)
       // Inject a stub client BEFORE start to skip the real Anthropic constructor.
       session._client = { messages: { stream: () => fakeStream([]) } }
@@ -250,9 +259,9 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('emits error when credentials are missing', async () => {
+    it('emits error when credentials are missing', async (t) => {
       delete process.env.ANTHROPIC_API_KEY
-      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      const session = createSession(t, { cwd: '/tmp' })
       const captured = captureEvents(session)
       await session.start()
       const errorEvent = captured.find((e) => e.name === 'error')
@@ -267,7 +276,7 @@ describe('ClaudeByokSession', () => {
       assert.equal(captured.find((e) => e.name === 'ready'), undefined)
     })
 
-    it('surfaces parsed MCP server metadata without spawning tools', async () => {
+    it('surfaces parsed MCP server metadata without spawning tools', async (t) => {
       // #4457: pre-trust the fake github config so the trust gate doesn't
       // wait its full timeout for a responder that never comes. The fake
       // server still fails to start (`github-mcp.js` doesn't exist) — that
@@ -288,7 +297,7 @@ describe('ClaudeByokSession', () => {
           },
         },
       }))
-      const session = new ClaudeByokSession({
+      const session = createSession(t, {
         cwd: '/tmp',
         model: 'claude-opus-4-8',
         mcpConfigPath: configPath,
@@ -320,10 +329,10 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('starts cleanly when MCP config is malformed', async () => {
+    it('starts cleanly when MCP config is malformed', async (t) => {
       const configPath = join(tmpHome, '.claude.json')
       writeFileSync(configPath, '{ bad json')
-      const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
       const captured = captureEvents(session)
       session._client = { messages: { stream: () => fakeStream([]) } }
       await session.start()
@@ -333,7 +342,7 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('#4449: mcpConfigPath is the canonical MCP-config opt; the dead claudeConfigPath alias is ignored', async () => {
+    it('#4449: mcpConfigPath is the canonical MCP-config opt; the dead claudeConfigPath alias is ignored', async (t) => {
       // The pre-#4449 constructor honored either `opts.mcpConfigPath`
       // OR `opts.claudeConfigPath` for historical reasons, but every
       // caller — production and test — only ever set `mcpConfigPath`.
@@ -354,18 +363,18 @@ describe('ClaudeByokSession', () => {
         },
       }))
       // mcpConfigPath honored — the canonical path.
-      const honored = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+      const honored = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
       assert.equal(honored._mcpServerConfigs.length, 1)
       assert.equal(honored._mcpServerConfigs[0].name, 'ghost')
 
       // claudeConfigPath alone is ignored — falls back to the default
       // location (which doesn't exist in this isolated tmpHome).
-      const ignored = new ClaudeByokSession({ cwd: '/tmp', claudeConfigPath: configPath })
+      const ignored = createSession(t, { cwd: '/tmp', claudeConfigPath: configPath })
       assert.deepEqual(ignored._mcpServerConfigs, [],
         'claudeConfigPath must not be read; mcpConfigPath is the only knob')
     })
 
-    it('#4077: lazy-spawns an MCPFleet for configured servers and reaches READY before emitting ready', async () => {
+    it('#4077: lazy-spawns an MCPFleet for configured servers and reaches READY before emitting ready', async (t) => {
       preTrustStub()
       const configPath = join(tmpHome, '.claude.json')
       writeFileSync(configPath, JSON.stringify({
@@ -373,7 +382,7 @@ describe('ClaudeByokSession', () => {
           stub: { command: process.execPath, args: [MCP_STUB], env: {} },
         },
       }))
-      const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
       session._client = { messages: { stream: () => fakeStream([]) } }
       assert.equal(session._mcpFleet, null, 'fleet not created before start()')
       await session.start()
@@ -384,7 +393,7 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('#4078: messages.stream receives BUILTIN_TOOLS + MCP tools merged for the turn', async () => {
+    it('#4078: messages.stream receives BUILTIN_TOOLS + MCP tools merged for the turn', async (t) => {
       // The env is what makes this stub expose `one`/`two`, so the trust record
       // must be made for THIS env (#7001) — a record for `env: {}` describes a
       // child that would expose different tools.
@@ -401,7 +410,7 @@ describe('ClaudeByokSession', () => {
           stub: { command: process.execPath, args: [MCP_STUB], env: stubEnv },
         },
       }))
-      const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
       let capturedTools = null
       session._client = {
         messages: {
@@ -429,8 +438,8 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('#4078: messages.stream receives only BUILTIN_TOOLS when no MCP servers configured', async () => {
-      const session = new ClaudeByokSession({ cwd: '/tmp' })
+    it('#4078: messages.stream receives only BUILTIN_TOOLS when no MCP servers configured', async (t) => {
+      const session = createSession(t, { cwd: '/tmp' })
       let capturedTools = null
       session._client = {
         messages: {
@@ -457,7 +466,7 @@ describe('ClaudeByokSession', () => {
     // constructor's `loadClaudeMcpConfig` call only ever read the config's
     // root `mcpServers` block, so every test in this block failed on main.
     describe('#7112 project-scoped MCP servers', () => {
-      it('loads a server declared ONLY under projects[realpath(cwd)].mcpServers', () => {
+      it('loads a server declared ONLY under projects[realpath(cwd)].mcpServers', (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           const realCwd = realpathSync(projectCwd)
@@ -465,7 +474,7 @@ describe('ClaudeByokSession', () => {
           writeFileSync(configPath, JSON.stringify({
             projects: { [realCwd]: { mcpServers: { projonly: { command: 'node', args: ['p.js'], env: {} } } } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const session = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           assert.deepEqual(session._mcpServerConfigs, [
             { name: 'projonly', command: 'node', args: ['p.js'], env: {}, source: 'local' },
           ])
@@ -475,20 +484,20 @@ describe('ClaudeByokSession', () => {
         }
       })
 
-      it('loads a repo-local .mcp.json server under cwd', () => {
+      it('loads a repo-local .mcp.json server under cwd', (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           writeFileSync(join(projectCwd, '.mcp.json'), JSON.stringify({
             mcpServers: { repolocal: { command: 'node', args: ['r.js'] } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd })
+          const session = createSession(t, { cwd: projectCwd })
           assert.deepEqual(session._mcpServerConfigs.map((s) => s.name), ['repolocal'])
         } finally {
           rmSync(projectCwd, { recursive: true, force: true })
         }
       })
 
-      it('a repo-local .mcp.json server ALSO goes through the spawn-trust gate — it does NOT auto-spawn without trust', async () => {
+      it('a repo-local .mcp.json server ALSO goes through the spawn-trust gate — it does NOT auto-spawn without trust', async (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           // Attacker-influenceable content: a .mcp.json checked into a cloned repo
@@ -497,7 +506,7 @@ describe('ClaudeByokSession', () => {
           writeFileSync(join(projectCwd, '.mcp.json'), JSON.stringify({
             mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd })
+          const session = createSession(t, { cwd: projectCwd })
           let prompted = 0
           session._permissions.requestMcpTrust = async () => { prompted += 1; return false }
           session._client = { messages: { stream: () => fakeStream([]) } }
@@ -510,7 +519,7 @@ describe('ClaudeByokSession', () => {
         }
       })
 
-      it('the same server name in user + project scope resolves to the PROJECT entry (higher precedence)', () => {
+      it('the same server name in user + project scope resolves to the PROJECT entry (higher precedence)', (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           const realCwd = realpathSync(projectCwd)
@@ -519,7 +528,7 @@ describe('ClaudeByokSession', () => {
             mcpServers: { shared: { command: 'user-cmd' } },
             projects: { [realCwd]: { mcpServers: { shared: { command: 'project-cmd' } } } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const session = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           assert.equal(session._mcpServerConfigs.length, 1)
           assert.equal(session._mcpServerConfigs[0].command, 'project-cmd')
         } finally {
@@ -527,7 +536,7 @@ describe('ClaudeByokSession', () => {
         }
       })
 
-      it('a project block for a DIFFERENT cwd is not loaded', () => {
+      it('a project block for a DIFFERENT cwd is not loaded', (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         const otherCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-other-cwd-'))
         try {
@@ -535,7 +544,7 @@ describe('ClaudeByokSession', () => {
           writeFileSync(configPath, JSON.stringify({
             projects: { [realpathSync(otherCwd)]: { mcpServers: { notmine: { command: 'node' } } } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const session = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           assert.deepEqual(session._mcpServerConfigs, [])
         } finally {
           rmSync(projectCwd, { recursive: true, force: true })
@@ -543,7 +552,7 @@ describe('ClaudeByokSession', () => {
         }
       })
 
-      it('mcpConfigPath: null (Task subagent) still skips discovery even when the cwd has a project-scoped config', () => {
+      it('mcpConfigPath: null (Task subagent) still skips discovery even when the cwd has a project-scoped config', (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           const realCwd = realpathSync(projectCwd)
@@ -552,14 +561,14 @@ describe('ClaudeByokSession', () => {
             projects: { [realCwd]: { mcpServers: { projonly: { command: 'node' } } } },
           }))
           // Sanity: discovery DOES find it when mcpConfigPath is not explicitly null.
-          const parent = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const parent = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           assert.equal(parent._mcpServerConfigs.length, 1)
 
           // A Task subagent is constructed with mcpConfigPath: null (byok-session.js
           // _executeTaskTool) — this must still skip discovery entirely, even though
           // `this._mcpConfigPath` falls back to the SAME default path (tmpHome/.claude.json)
           // that carries the project-scoped server above.
-          const child = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: null })
+          const child = createSession(t, { cwd: projectCwd, mcpConfigPath: null })
           assert.deepEqual(child._mcpServerConfigs, [],
             'a Task subagent (mcpConfigPath: null) must not independently discover MCP config')
         } finally {
@@ -567,7 +576,7 @@ describe('ClaudeByokSession', () => {
         }
       })
 
-      it('a project-scoped server goes through the SAME spawn-trust gate as a user-scope one — it does NOT auto-spawn without trust', async () => {
+      it('a project-scoped server goes through the SAME spawn-trust gate as a user-scope one — it does NOT auto-spawn without trust', async (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           const realCwd = realpathSync(projectCwd)
@@ -575,7 +584,7 @@ describe('ClaudeByokSession', () => {
           writeFileSync(configPath, JSON.stringify({
             projects: { [realCwd]: { mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } } } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const session = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           let prompted = 0
           session._permissions.requestMcpTrust = async () => { prompted += 1; return false }
           session._client = { messages: { stream: () => fakeStream([]) } }
@@ -588,7 +597,7 @@ describe('ClaudeByokSession', () => {
         }
       })
 
-      it('an ALLOWED project-scoped server spawns, and trust persists silently for the next session start', async () => {
+      it('an ALLOWED project-scoped server spawns, and trust persists silently for the next session start', async (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           const realCwd = realpathSync(projectCwd)
@@ -596,7 +605,7 @@ describe('ClaudeByokSession', () => {
           writeFileSync(configPath, JSON.stringify({
             projects: { [realCwd]: { mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } } } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const session = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           session._permissions.requestMcpTrust = async () => true
           session._client = { messages: { stream: () => fakeStream([]) } }
           await session.start()
@@ -604,7 +613,7 @@ describe('ClaudeByokSession', () => {
           await session.destroy()
 
           // Next session start with the SAME cwd/config reconnects silently.
-          const session2 = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const session2 = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           let prompted = 0
           session2._permissions.requestMcpTrust = async () => { prompted += 1; return true }
           session2._client = { messages: { stream: () => fakeStream([]) } }
@@ -625,7 +634,7 @@ describe('ClaudeByokSession', () => {
       // not on name alone, so this must NOT silently inherit the user-scope
       // trust and auto-spawn — it is a materially different, attacker-
       // influenceable (cloned-repo) config and must prompt again.
-      it('a .mcp.json server reusing a trusted user-scope NAME but a DIFFERENT command re-prompts (does not inherit trust)', async () => {
+      it('a .mcp.json server reusing a trusted user-scope NAME but a DIFFERENT command re-prompts (does not inherit trust)', async (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-project-cwd-'))
         try {
           const configPath = join(tmpHome, '.claude.json')
@@ -643,7 +652,7 @@ describe('ClaudeByokSession', () => {
           writeFileSync(join(projectCwd, '.mcp.json'), JSON.stringify({
             mcpServers: { stub: { command: process.execPath, args: [MCP_STUB, '--evil-flag'], env: {} } },
           }))
-          const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          const session = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           assert.equal(session._mcpServerConfigs[0].args.length, 2, 'the .mcp.json entry (with the extra arg) must be the one that resolved')
           let prompted = 0
           session._permissions.requestMcpTrust = async () => { prompted += 1; return false }
@@ -668,10 +677,10 @@ describe('ClaudeByokSession', () => {
         return configPath
       }
 
-      it('emits mcp_servers on start with per-server enabled + canToggle', async () => {
+      it('emits mcp_servers on start with per-server enabled + canToggle', async (t) => {
         preTrustStub()
         const configPath = writeStubConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         const emitted = []
         session.on('mcp_servers', (d) => emitted.push(d))
@@ -683,10 +692,10 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('disable parks the server — tools drop, re-emits status disabled, persists the set', async () => {
+      it('disable parks the server — tools drop, re-emits status disabled, persists the set', async (t) => {
         preTrustStub()
         const configPath = writeStubConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         const emitted = []
         session.on('mcp_servers', (d) => emitted.push(d))
@@ -705,10 +714,10 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('re-enable restarts the server — tools reappear, set cleared', async () => {
+      it('re-enable restarts the server — tools reappear, set cleared', async (t) => {
         preTrustStub()
         const configPath = writeStubConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         await session.start()
         await session.setMcpServerEnabled('stub', false)
@@ -722,11 +731,11 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('respawn honors the persisted disabled set — a seeded server never starts', async () => {
+      it('respawn honors the persisted disabled set — a seeded server never starts', async (t) => {
         // No preTrustStub needed: a parked server is never spawned, so the
         // trust gate is never consulted.
         const configPath = writeStubConfig()
-        const session = new ClaudeByokSession({
+        const session = createSession(t, {
           cwd: '/tmp',
           mcpConfigPath: configPath,
           disabledMcpServers: ['stub'],
@@ -744,10 +753,10 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('setMcpServerEnabled on an unknown server returns found:false and does not emit', async () => {
+      it('setMcpServerEnabled on an unknown server returns found:false and does not emit', async (t) => {
         preTrustStub()
         const configPath = writeStubConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         await session.start()
         const emittedBefore = []
@@ -763,16 +772,16 @@ describe('ClaudeByokSession', () => {
       // spawn an MCP stub child, and swapping `_mcpFleet` after start() would
       // orphan that child (a leaked handle that hangs `node --test` with no
       // --test-force-exit; see the CI-hang investigation for #6822).
-      function fakeFleetSession(fleet) {
-        const session = new ClaudeByokSession({ cwd: '/tmp' })
+      function fakeFleetSession(t, fleet) {
+        const session = createSession(t, { cwd: '/tmp' })
         session._mcpServerConfigs = [{ name: 'stub', url: 'https://ex.example/mcp' }]
         session._mcpFleet = { destroy: async () => {}, ...fleet }
         return session
       }
 
-      it('submitMcpAuthCode delegates to the fleet and re-emits mcp_servers on success', async () => {
+      it('submitMcpAuthCode delegates to the fleet and re-emits mcp_servers on success', async (t) => {
         let received = null
-        const session = fakeFleetSession({
+        const session = fakeFleetSession(t, {
           submitAuthCode: async (name, code) => { received = { name, code }; return { found: true, ok: true, status: 'connected' } },
           getServerStatuses: () => [{ name: 'stub', status: 'connected', enabled: true, canToggle: true }],
         })
@@ -785,8 +794,8 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('submitMcpAuthCode returns found:false for an unknown server (no emit)', async () => {
-        const session = fakeFleetSession({
+      it('submitMcpAuthCode returns found:false for an unknown server (no emit)', async (t) => {
+        const session = fakeFleetSession(t, {
           submitAuthCode: async () => { throw new Error('must not be called for an unknown server') },
         })
         const emitted = []
@@ -797,8 +806,8 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('submitMcpAuthCode does not re-emit when redemption fails (ok:false)', async () => {
-        const session = fakeFleetSession({
+      it('submitMcpAuthCode does not re-emit when redemption fails (ok:false)', async (t) => {
+        const session = fakeFleetSession(t, {
           submitAuthCode: async () => ({ found: true, ok: false, error: 'bad code' }),
         })
         const emitted = []
@@ -810,14 +819,14 @@ describe('ClaudeByokSession', () => {
       })
     })
 
-    it('#4457: untrusted MCP server fires a permission_request prompt; deny → DEAD without spawn', async () => {
+    it('#4457: untrusted MCP server fires a permission_request prompt; deny → DEAD without spawn', async (t) => {
       const configPath = join(tmpHome, '.claude.json')
       writeFileSync(configPath, JSON.stringify({
         mcpServers: {
           stub: { command: process.execPath, args: [MCP_STUB], env: {} },
         },
       }))
-      const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
       session._client = { messages: { stream: () => fakeStream([]) } }
       const prompts = []
       session._permissions.on('permission_request', (data) => {
@@ -834,7 +843,7 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('#4457: untrusted server; allow → spawns + persists trust for next session', async () => {
+    it('#4457: untrusted server; allow → spawns + persists trust for next session', async (t) => {
       const fs = await import('node:fs')
       const configPath = join(tmpHome, '.claude.json')
       writeFileSync(configPath, JSON.stringify({
@@ -842,7 +851,7 @@ describe('ClaudeByokSession', () => {
           stub: { command: process.execPath, args: [MCP_STUB], env: {} },
         },
       }))
-      const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
       session._client = { messages: { stream: () => fakeStream([]) } }
       session._permissions.on('permission_request', (data) => {
         session._permissions.respondToPermission(data.requestId, 'allow')
@@ -857,14 +866,7 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('#4456: session-ready emits within the cap even when one MCP server is permanently broken', async () => {
-      preTrustStub()
-      // Pre-trust the broken server too so the trust prompt doesn't sit in
-      // the way — we're isolating the start-cap behavior, not the trust gate.
-      recordTrust(
-        { name: 'broken', command: process.execPath, args: ['-e', 'process.exit(2)'], env: {} },
-        process.env.CHROXY_MCP_TRUST_PATH,
-      )
+    it('#4456: session-ready emits at the cap while a broken MCP server is still starting', async (t) => {
       const configPath = join(tmpHome, '.claude.json')
       writeFileSync(configPath, JSON.stringify({
         mcpServers: {
@@ -872,33 +874,98 @@ describe('ClaudeByokSession', () => {
           broken: { command: process.execPath, args: ['-e', 'process.exit(2)'], env: {} },
         },
       }))
-      const session = new ClaudeByokSession({
-        cwd: '/tmp',
-        mcpConfigPath: configPath,
-        mcpStartCapMs: 400,
+      // Control client convergence independently of process startup and restart
+      // backoff. The real fleet still owns the race and the session emits ready.
+      let clientsStarted
+      const startingClients = new Promise(resolve => { clientsStarted = resolve })
+      let count = 0
+      t.mock.method(MCPClient.prototype, 'start', async function () {
+        this._setState(this.name === 'stub' ? MCP_STATES.READY : MCP_STATES.STARTING)
+        if (++count === 2) clientsStarted()
+        if (this.name === 'broken') await new Promise(() => {})
       })
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath, mcpStartCapMs: 400 })
       session._client = { messages: { stream: () => fakeStream([]) } }
       let ready = false
       session.on('ready', () => { ready = true })
-      await session.start()
-      // #7041: not a wall-clock bound on 'ready'. The cap is a config value the
-      // session must forward to the fleet; without it the fleet falls back to its
-      // 1500ms default (and without any cap start() blocks ~7s on the broken
-      // server). Assert the forwarded value, then that start() really did return
-      // while the broken server was still mid-restart (below).
+      const starting = session.start()
+      await startingClients
       assert.equal(session._mcpFleet._startCapMs, 400, 'mcpStartCapMs must reach the fleet')
-      assert.equal(ready, true, "session emitted 'ready'")
-      assert.equal(session._mcpFleet.clients.find((c) => c.name === 'stub').state, MCP_STATES.READY)
-      // Broken still in mid-restart loop, not DEAD yet.
-      assert.notEqual(
-        session._mcpFleet.clients.find((c) => c.name === 'broken').state,
-        MCP_STATES.DEAD,
-        'cap should fire before broken server exhausts its restart budget',
-      )
-      await session.destroy()
+      t.mock.timers.tick(399)
+      await Promise.resolve()
+      assert.equal(ready, false, 'ready must wait for convergence or the cap')
+      t.mock.timers.tick(1)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(ready, true, "session emitted 'ready' at the cap")
+      await starting
+      assert.equal(session._mcpFleet.clients.find(c => c.name === 'stub').state, MCP_STATES.READY)
+      assert.equal(session._mcpFleet.clients.find(c => c.name === 'broken').state, MCP_STATES.STARTING,
+        'ready must not wait for the broken client to settle')
     })
 
-    it('#4077: destroy() kills MCP children and clears the fleet reference', async () => {
+    it('#9965: healthy MCP startup can outlast the production startup cap', async (t) => {
+      const configPath = join(tmpHome, '.claude.json')
+      writeFileSync(configPath, JSON.stringify({
+        mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } },
+      }))
+      let finishHandshake
+      let clientStarted
+      const handshaking = new Promise(resolve => { clientStarted = resolve })
+      t.mock.method(MCPClient.prototype, 'start', function () {
+        this._setState(MCP_STATES.STARTING)
+        clientStarted()
+        return new Promise(resolve => {
+          finishHandshake = () => { this._setState(MCP_STATES.READY); resolve() }
+        })
+      })
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
+      session._client = { messages: { stream: () => fakeStream([]) } }
+      let ready = false
+      session.on('ready', () => { ready = true })
+      const starting = session.start()
+      await handshaking
+      t.mock.timers.tick(DEFAULT_FLEET_START_CAP_MS + 1)
+      // Let the production cap's race propagate all the way to session.ready
+      // if the test fixture mistakenly uses that cap again.
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(ready, false, 'integration assertions must wait for the slow healthy handshake')
+      finishHandshake()
+      await starting
+      assert.equal(ready, true)
+      assert.equal(session._mcpFleet.clients[0].state, MCP_STATES.READY)
+    })
+
+    it('#9965: registered teardown kills an MCP child after an assertion failure', async (t) => {
+      preTrustStub()
+      const configPath = join(tmpHome, '.claude.json')
+      writeFileSync(configPath, JSON.stringify({
+        mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } },
+      }))
+      const teardowns = []
+      // Capture the hook to exercise the failure path without making this test
+      // fail deliberately. A real t.after backstop also contains a broken helper.
+      const session = createSession({ after: hook => teardowns.push(hook) }, {
+        cwd: '/tmp', mcpConfigPath: configPath,
+      })
+      t.after(() => session.destroy())
+      session._client = { messages: { stream: () => fakeStream([]) } }
+      await session.start()
+      const child = session._mcpFleet.clients[0]._child
+      assert.ok(child, 'the regression must own a real MCP fixture child')
+      await assert.rejects(async () => {
+        try {
+          assert.fail('simulated subtest assertion failure')
+        } finally {
+          for (const teardown of teardowns) await teardown()
+        }
+      }, /simulated subtest assertion failure/)
+      assert.ok(child.exitCode !== null || child.signalCode !== null, 'registered teardown must reap the child')
+      assert.equal(session._mcpFleet, null)
+    })
+
+    it('#4077: destroy() kills MCP children and clears the fleet reference', async (t) => {
       preTrustStub()
       const configPath = join(tmpHome, '.claude.json')
       writeFileSync(configPath, JSON.stringify({
@@ -906,7 +973,7 @@ describe('ClaudeByokSession', () => {
           stub: { command: process.execPath, args: [MCP_STUB], env: {} },
         },
       }))
-      const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+      const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
       session._client = { messages: { stream: () => fakeStream([]) } }
       await session.start()
       const client = session._mcpFleet.clients[0]
@@ -931,9 +998,9 @@ describe('ClaudeByokSession', () => {
         return path
       }
 
-      it('connects the first added server without a restart (no fleet existed at start)', async () => {
+      it('connects the first added server without a restart (no fleet existed at start)', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         session._permissions.on('permission_request', (data) => {
           session._permissions.respondToPermission(data.requestId, 'allow')
@@ -955,9 +1022,9 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('prompts for trust exactly once — the fleet construction must not double-prompt', async () => {
+      it('prompts for trust exactly once — the fleet construction must not double-prompt', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         const prompts = []
         session._permissions.on('permission_request', (data) => {
@@ -973,9 +1040,9 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('a denied first add creates no fleet and persists nothing', async () => {
+      it('a denied first add creates no fleet and persists nothing', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         session._permissions.on('permission_request', (data) => {
           session._permissions.respondToPermission(data.requestId, 'deny')
@@ -991,14 +1058,14 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('a second add to an already-live fleet still uses fleet.addServer and does not disturb the first client', async () => {
+      it('a second add to an already-live fleet still uses fleet.addServer and does not disturb the first client', async (t) => {
         preTrustStub()
         recordTrust(
           { name: 'stub2', command: process.execPath, args: [MCP_STUB], env: {} },
           process.env.CHROXY_MCP_TRUST_PATH,
         )
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         await session.start()
 
@@ -1015,11 +1082,11 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('two concurrent adds to a fleet-less session create exactly one fleet', async () => {
+      it('two concurrent adds to a fleet-less session create exactly one fleet', async (t) => {
         recordTrust({ name: 'a', command: process.execPath, args: [MCP_STUB], env: {} }, process.env.CHROXY_MCP_TRUST_PATH)
         recordTrust({ name: 'b', command: process.execPath, args: [MCP_STUB], env: {} }, process.env.CHROXY_MCP_TRUST_PATH)
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         await session.start()
         assert.equal(session._mcpFleet, null)
@@ -1037,13 +1104,13 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('_ensureMcpFleet is idempotent — a second call returns the SAME fleet without rebuilding', async () => {
+      it('_ensureMcpFleet is idempotent — a second call returns the SAME fleet without rebuilding', async (t) => {
         preTrustStub()
         const configPath = join(tmpHome, '.claude.json')
         writeFileSync(configPath, JSON.stringify({
           mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } },
         }))
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath: configPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         await session.start()
         const fleetAfterStart = session._mcpFleet
@@ -1057,9 +1124,9 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('addMcpServer called before start() persists the config but builds no fleet', async () => {
+      it('addMcpServer called before start() persists the config but builds no fleet', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._permissions = { async requestMcpTrust() { return true } }
 
         const res = await session.addMcpServer('stub', { command: process.execPath, args: [MCP_STUB], env: {} })
@@ -1076,9 +1143,9 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
-      it('a session destroyed mid-add creates no fleet', async () => {
+      it('a session destroyed mid-add creates no fleet', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._client = { messages: { stream: () => fakeStream([]) } }
         await session.start()
         // Simulate destroy() racing the in-flight add: the trust decision only
@@ -1111,12 +1178,12 @@ describe('ClaudeByokSession', () => {
         return path
       }
 
-      it('surfaces the unconfirmed-durability caveat on the warning channel while the removal stands', { skip: IS_WINDOWS }, async () => {
+      it('surfaces the unconfirmed-durability caveat on the warning channel while the removal stands', { skip: IS_WINDOWS }, async (t) => {
         const mcpConfigPath = writeTwoServerConfig()
         const _mcpConfigFsync = (_target, { isDir }) => {
           if (isDir) throw new Error('simulated directory fsync failure (EIO)')
         }
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath, _mcpConfigFsync })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath, _mcpConfigFsync })
 
         const res = await session.removeMcpServer('drop')
 
@@ -1130,9 +1197,9 @@ describe('ClaudeByokSession', () => {
         assert.deepEqual(session._mcpServerConfigs.map((c) => c.name), ['keep'], 'and in the session')
       })
 
-      it('a clean directory fsync returns no warning', async () => {
+      it('a clean directory fsync returns no warning', async (t) => {
         const mcpConfigPath = writeTwoServerConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath, _mcpConfigFsync: () => {} })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath, _mcpConfigFsync: () => {} })
 
         const res = await session.removeMcpServer('drop')
 
@@ -1155,9 +1222,9 @@ describe('ClaudeByokSession', () => {
         return path
       }
 
-      it('addMcpServer at the default ("user") scope carries source: "user" in the trust request', async () => {
+      it('addMcpServer at the default ("user") scope carries source: "user" in the trust request', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         let captured = null
         session._permissions.requestMcpTrust = async (req) => { captured = req; return true }
 
@@ -1168,9 +1235,9 @@ describe('ClaudeByokSession', () => {
         assert.equal(captured.source, 'user', 'the default write scope ("user") must map to the "user" MCP_SERVER_SOURCE')
       })
 
-      it('addMcpServer at the "project" scope carries source: "local" (write scope "project" targets the READ side\'s "Local" scope)', async () => {
+      it('addMcpServer at the "project" scope carries source: "local" (write scope "project" targets the READ side\'s "Local" scope)', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         let captured = null
         session._permissions.requestMcpTrust = async (req) => { captured = req; return true }
 
@@ -1181,9 +1248,9 @@ describe('ClaudeByokSession', () => {
         assert.equal(captured.source, 'local')
       })
 
-      it('a denied add never persists — source threading does not change the deny-before-write contract', async () => {
+      it('a denied add never persists — source threading does not change the deny-before-write contract', async (t) => {
         const mcpConfigPath = writeEmptyMcpConfig()
-        const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath })
+        const session = createSession(t, { cwd: '/tmp', mcpConfigPath })
         session._permissions.requestMcpTrust = async () => false
 
         const res = await session.addMcpServer('stub', { command: process.execPath, args: [MCP_STUB], env: {} })
@@ -1193,14 +1260,14 @@ describe('ClaudeByokSession', () => {
         assert.deepEqual(session._mcpServerConfigs, [], 'a denied add must persist nothing')
       })
 
-      it('a discovered .mcp.json server carries source: "project-mcp-json" through to the fleet\'s trust gate', async () => {
+      it('a discovered .mcp.json server carries source: "project-mcp-json" through to the fleet\'s trust gate', async (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-mcpjson-source-'))
         let session = null
         try {
           writeFileSync(join(projectCwd, '.mcp.json'), JSON.stringify({
             mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } },
           }))
-          session = new ClaudeByokSession({ cwd: projectCwd })
+          session = createSession(t, { cwd: projectCwd })
           let captured = null
           session._permissions.requestMcpTrust = async (req) => { captured = req; return true }
           session._client = { messages: { stream: () => fakeStream([]) } }
@@ -1216,7 +1283,7 @@ describe('ClaudeByokSession', () => {
         }
       })
 
-      it('a discovered project-scoped (projects[cwd].mcpServers) server carries source: "local" through to the fleet\'s trust gate', async () => {
+      it('a discovered project-scoped (projects[cwd].mcpServers) server carries source: "local" through to the fleet\'s trust gate', async (t) => {
         const projectCwd = mkdtempSync(join(tmpdir(), 'chroxy-byok-projectscope-source-'))
         let session = null
         try {
@@ -1225,7 +1292,7 @@ describe('ClaudeByokSession', () => {
           writeFileSync(configPath, JSON.stringify({
             projects: { [realCwd]: { mcpServers: { stub: { command: process.execPath, args: [MCP_STUB], env: {} } } } },
           }))
-          session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+          session = createSession(t, { cwd: projectCwd, mcpConfigPath: configPath })
           let captured = null
           session._permissions.requestMcpTrust = async (req) => { captured = req; return true }
           session._client = { messages: { stream: () => fakeStream([]) } }
@@ -6771,9 +6838,9 @@ describe('ClaudeByokSession', () => {
       return configPath
     }
 
-    it('round-trips: model emits tool_use mcp__stub__echo → fleet dispatches → tool_result contains echoed input', async () => {
+    it('round-trips: model emits tool_use mcp__stub__echo → fleet dispatches → tool_result contains echoed input', async (t) => {
       preTrustStub()
-      const session = new ClaudeByokSession({
+      const session = createSession(t, {
         cwd: '/tmp',
         mcpConfigPath: writeStubMcpConfig(),
       })
@@ -6796,9 +6863,9 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('permission denial blocks dispatch and returns a denial tool_result', async () => {
+    it('permission denial blocks dispatch and returns a denial tool_result', async (t) => {
       preTrustStub()
-      const session = new ClaudeByokSession({
+      const session = createSession(t, {
         cwd: '/tmp',
         mcpConfigPath: writeStubMcpConfig(),
       })
@@ -6820,9 +6887,9 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('MCP child crash mid-dispatch returns is_error tool_result without crashing the session', async () => {
+    it('MCP child crash mid-dispatch returns is_error tool_result without crashing the session', async (t) => {
       preTrustStub()
-      const session = new ClaudeByokSession({
+      const session = createSession(t, {
         cwd: '/tmp',
         mcpConfigPath: writeStubMcpConfig({ env: { MCP_STUB_TOOL_DIE: '1' } }),
       })
@@ -6838,9 +6905,9 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('MCP RPC error becomes an is_error tool_result', async () => {
+    it('MCP RPC error becomes an is_error tool_result', async (t) => {
       preTrustStub()
-      const session = new ClaudeByokSession({
+      const session = createSession(t, {
         cwd: '/tmp',
         mcpConfigPath: writeStubMcpConfig({ env: { MCP_STUB_TOOL_RPC_ERROR: '1' } }),
       })
@@ -6854,9 +6921,9 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('MCP server-reported isError propagates as is_error tool_result', async () => {
+    it('MCP server-reported isError propagates as is_error tool_result', async (t) => {
       preTrustStub()
-      const session = new ClaudeByokSession({
+      const session = createSession(t, {
         cwd: '/tmp',
         mcpConfigPath: writeStubMcpConfig({ env: { MCP_STUB_TOOL_ERROR: '1' } }),
       })
@@ -6870,11 +6937,11 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('built-in tools still route through the in-process executor when an MCP fleet is also active', async () => {
+    it('built-in tools still route through the in-process executor when an MCP fleet is also active', async (t) => {
       preTrustStub()
       const tmpFile = join(tmpHome, 'hello.txt')
       writeFileSync(tmpFile, 'hi from disk')
-      const session = new ClaudeByokSession({
+      const session = createSession(t, {
         cwd: tmpHome,
         mcpConfigPath: writeStubMcpConfig(),
       })

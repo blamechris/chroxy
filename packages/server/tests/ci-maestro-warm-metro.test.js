@@ -8,7 +8,9 @@ const script = resolve(import.meta.dirname, '../../../scripts/maestro-warm-metro
 
 async function withMetro(options, verify) {
   const requests = []
+  const responses = []
   const server = createServer((req, res) => {
+    responses.push(res)
     requests.push({ url: req.url, accept: req.headers.accept, platform: req.headers['expo-platform'] })
     if (req.url === '/' && options.manifestRedirect) {
       res.writeHead(302, { location: '/redirected-manifest' })
@@ -54,7 +56,7 @@ async function withMetro(options, verify) {
   })
   await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
   try {
-    await verify({ origin: `http://127.0.0.1:${server.address().port}`, requests })
+    await verify({ origin: `http://127.0.0.1:${server.address().port}`, requests, responses })
   } finally {
     server.closeAllConnections()
     await new Promise(resolveClose => server.close(resolveClose))
@@ -188,17 +190,21 @@ describe('Maestro iOS Metro warmup', () => {
     })
   })
 
-  it('exits promptly when rejected response bodies never finish', async () => {
+  it('exits without consuming rejected response bodies that never finish', async () => {
     for (const [options, expected] of [
       [{ manifestType: 'text/plain', manifestHang: true }, 'manifest returned HTTP 200'],
       [{ bundleType: 'text/plain', hang: true }, 'bundle returned HTTP 200'],
       [{ manifestRedirect: true, manifestRedirectHang: true }, 'manifest returned HTTP 302'],
       [{ bundleRedirect: true, bundleRedirectHang: true }, 'bundle returned HTTP 302']
     ]) {
-      await withMetro(options, async ({ origin }) => {
-        const result = await run(origin, 200)
+      await withMetro(options, async ({ origin, responses }) => {
+        // The body stays open for the entire child lifetime. The deadline is
+        // longer than the watchdog, so neither can masquerade as rejection.
+        // This broad safety ceiling includes child startup on a loaded host.
+        const result = await run(origin, 60_000, 30_000)
         assert.equal(result.code, 1, `rejected response must exit without watchdog kill: ${expected}`)
         assert.equal(result.signal, null)
+        assert.equal(responses.at(-1).writableEnded, false, 'the rejected body was never completed')
         assert.ok(result.stderr.includes(expected), result.stderr)
       })
     }
