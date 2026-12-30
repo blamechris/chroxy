@@ -5615,7 +5615,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       }
       set({
         connectionPhase: 'disconnected',
-        connectionError: getWsCloseMessage(WS_CLOSE_CREDENTIAL_INVALID),
+        // #9715: once the credential is forgotten, retrying cannot authenticate.
+        // Name the existing recovery entries ahead of the layouts' Reconnect.
+        credentialRecoveryRequired: action === 'forget',
+        connectionError: action === 'forget'
+          ? `${getWsCloseMessage(WS_CLOSE_CREDENTIAL_INVALID)}. In Servers, use “Have a code?” to pair again, or “Add server” to enter a new “Auth token”.`
+          : getWsCloseMessage(WS_CLOSE_CREDENTIAL_INVALID),
         reconnectRetryAt: null,
       });
       try { ctx.socket.close(); } catch { /* already closing */ }

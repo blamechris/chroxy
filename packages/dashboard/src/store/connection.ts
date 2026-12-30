@@ -1466,6 +1466,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // reconnects, tab refreshes, and process restarts.
   currentDeviceKey: getCurrentDeviceKey(),
   connectionError: null,
+  credentialRecoveryRequired: false,
   connectionRetryCount: 0,
   reconnectUncapped: false,
   reconnectRetryAt: null,
@@ -3383,7 +3384,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const errorPatch = _retryCount === 0 && !isReconnect ? { connectionError: null } : {};
     // #8331: a new handshake starts from a clean update banner (see EMPTY_DAEMON_UPDATE).
     clearDaemonUpdateWatchdog();
-    set({ socket: null, connectionPhase: phase, connectionRetryCount: _retryCount, reconnectUncapped: uncapped, reconnectRetryAt: null, userDisconnected: false, ...EMPTY_DAEMON_UPDATE, ...errorPatch });
+    set({ socket: null, connectionPhase: phase, connectionRetryCount: _retryCount, reconnectUncapped: uncapped, reconnectRetryAt: null, credentialRecoveryRequired: false, userDisconnected: false, ...EMPTY_DAEMON_UPDATE, ...errorPatch });
 
     if (_retryCount > 0) {
       console.log(`[ws] Connection attempt ${_retryCount + 1}/${uncapped ? 'unlimited' : CONNECT_MAX_RETRIES + 1}...`);
@@ -3988,6 +3989,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       myClientId: null,
       primaryClientId: null,
       connectionError: null,
+      credentialRecoveryRequired: false,
       connectionRetryCount: 0,
       latencyMs: null,
       connectionQuality: null,

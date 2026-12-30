@@ -1707,6 +1707,8 @@ export interface ConnectionState {
 
   // Connection error feedback
   connectionError: string | null;
+  /** #9715 — the credential was forgotten; keep existing pairing/token entry reachable. */
+  credentialRecoveryRequired: boolean;
   connectionRetryCount: number;
   /**
    * #8268 — the dashboard is talking to the daemon that served it (or, in the desktop

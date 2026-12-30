@@ -79,6 +79,23 @@ useConnectionStore.setState({
   connectionError: PHASE === 'disconnected' ? 'The connection was closed by the server before the handshake finished, and the dashboard could not tell why.' : null,
 } as never)
 
+// #9715: drive the authenticated notice through the real handler, with or without
+// a chat left on screen. All transport methods remain in-memory no-ops.
+if (params.get('invalidated') === '1') {
+  const url = 'wss://server.example.com/ws'
+  const entry = useConnectionStore.getState().addServer('Test server', url, 'old-token')
+  const socket = { close: noop, readyState: WebSocket.CLOSED } as unknown as WebSocket
+  useConnectionStore.setState({
+    activeServerId: entry.id, wsUrl: url, socket,
+    savedConnection: { url, token: 'old-token' },
+    ...(params.get('sessions') === '0' ? { sessions: [], sessionStates: {}, activeSessionId: null } : {}),
+  })
+  handleMessage({ type: 'credential_invalidated', reason: 'revoked' }, {
+    socket, url, token: 'old-token', serverId: entry.id,
+    authReceived: true, isReconnect: false, silent: false,
+  }, true)
+}
+
 if (RECOVERY) {
   ;(window as unknown as Record<string, unknown>).__rejectLast = () => {
     if (!lastSentId) throw new Error('no message was sent')
