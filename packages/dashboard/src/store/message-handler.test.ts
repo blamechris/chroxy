@@ -1727,6 +1727,61 @@ describe('dashboard message-handler dispatch', () => {
         description: 'Trust filesystem', remainingMs: 120_000, ...extra,
       })
 
+      afterEach(() => {
+        vi.restoreAllMocks()
+        vi.useRealTimers()
+      })
+
+      it('uses a bounded five-minute trust wait when remainingMs is omitted', () => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb)
+        const { remainingMs: _, ...withoutLifetime } = prompt()
+        handleMessage(withoutLifetime, ctx() as any)
+        vi.advanceTimersByTime(300_000 + MCP_SERVER_OP_TIMEOUT_MS - 1)
+        expect(cb).not.toHaveBeenCalled()
+        vi.advanceTimersByTime(1)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+      })
+
+      it.each([2_000_000_000, 2 ** 31 - 15_000, 2 ** 31, Number.MAX_VALUE])(
+        'bounds an oversized remainingMs of %s to 24 hours plus a safe reply window', (remainingMs) => {
+          vi.useFakeTimers()
+          const cb = vi.fn()
+          armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb)
+          const timeout = vi.spyOn(globalThis, 'setTimeout')
+          handleMessage(prompt({ remainingMs }), ctx() as any)
+          const delay = 24 * 60 * 60 * 1000 + MCP_SERVER_OP_TIMEOUT_MS
+          // Assert the actual native-timer argument as well as its behavior:
+          // fake timers need not reproduce native signed-32-bit overflow.
+          expect(timeout).toHaveBeenCalledWith(expect.any(Function), delay)
+          expect(timeout.mock.calls[0]?.[1]).toBeLessThan(2 ** 31 - 1)
+          vi.advanceTimersByTime(delay - 1)
+          expect(cb).not.toHaveBeenCalled()
+          vi.advanceTimersByTime(1)
+          expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+          timeout.mockRestore()
+        },
+      )
+
+      it.each([{ sessionId: 's1' }, {}])('re-arms the reply window on a matching permission_expired frame: %j', (session) => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('op', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage(prompt(), ctx() as any)
+        vi.advanceTimersByTime(25_000)
+        const expired = { type: 'permission_expired', requestId: 'trust-1', message: 'Permission request expired (the turn it belonged to ended)' }
+        handleMessage({ ...expired, sessionId: 's2' }, ctx() as any)
+        handleMessage({ ...expired, requestId: 'other', sessionId: 's1' }, ctx() as any)
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).not.toHaveBeenCalled()
+        handleMessage({ ...expired, ...session }, ctx() as any)
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS - 1)
+        expect(cb).not.toHaveBeenCalled()
+        vi.advanceTimersByTime(1)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+      })
+
       it.each(['add', 'remove'] as const)('accepts a %s acknowledgement after Allow at 25 seconds', (op) => {
         vi.useFakeTimers()
         const cb = vi.fn()
