@@ -130,6 +130,28 @@ describe('scheduler adopts its restored sessions after a restart (#8571)', () =>
     assert.deepEqual(ids(second), [original], 'no second session was created')
   })
 
+  it('restores legacy and invalid creation timestamps with the existing default and saved activity', (t) => {
+    const now = Date.now()
+    t.mock.method(Date, 'now', () => now)
+    const activityAt = now - 10_000
+    const values = [undefined, null, 0, -1, '123', {}, Infinity, NaN]
+    writeFileSync(stateFile, JSON.stringify({
+      version: 1,
+      timestamp: now,
+      sessions: values.map((createdAt, i) => ({
+        id: i.toString(16).repeat(32), name: `Legacy ${i}`, cwd: '/tmp',
+        provider: 'test-noop-8571', createdAt, lastActivityAt: activityAt,
+      })),
+    }))
+    const restored = newMgr()
+    assert.ok(restored.restoreState())
+    assert.equal(restored.listSessions().length, values.length)
+    for (const session of restored.listSessions()) {
+      assert.equal(session.createdAt, now, 'unusable creation time keeps the pre-existing default')
+      assert.equal(session.lastActivityAt, activityAt, 'legacy activity remains intact')
+    }
+  })
+
   it('deleting the task after a restart closes the restored session', async () => {
     const task = addTask()
     const first = newMgr()
@@ -240,6 +262,36 @@ describe('scheduler adopts its restored sessions after a restart (#8571)', () =>
   })
 
   describe('duplicates', () => {
+    it('adopts the used duplicate after restart instead of a never-used session', (t) => {
+      let now = Date.now() - 60_000
+      t.mock.method(Date, 'now', () => now)
+      const task = addTask()
+      const first = newMgr()
+      const unused = linked(first, task.id)
+      const unusedCreatedAt = now
+      now += 10_000
+      const used = linked(first, task.id)
+      const usedCreatedAt = now
+      now += 10_000
+      first.touchActivity(used)
+      const usedActivityAt = now
+      assert.equal(first.getLastActivityAt(unused), null)
+
+      now += 40_000
+      const second = restart(first)
+      const engine = newEngine(second)
+      engine.start()
+      assert.equal(engine.scheduledSessionIds.get(task.id), used,
+        'restart must not make an unused duplicate newer than genuine activity')
+      assert.equal(second.getSession(unused).createdAt, unusedCreatedAt)
+      assert.equal(second.getSession(used).createdAt, usedCreatedAt)
+      assert.equal(second.getLastActivityAt(unused), null, 'creation is still not activity')
+      assert.equal(second.getLastActivityAt(used), usedActivityAt)
+      const saved = second.serializeState().sessions
+      assert.equal(saved.find(s => s.id === unused).createdAt, unusedCreatedAt)
+      assert.equal(saved.find(s => s.id === unused).lastActivityAt, null)
+    })
+
     it('adopts the most recently active duplicate; the rest stay alive, inert and still linked', () => {
       const task = addTask()
       const first = newMgr()

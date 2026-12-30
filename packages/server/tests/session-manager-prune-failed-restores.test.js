@@ -85,6 +85,53 @@ describe('SessionManager._pruneStaleFailedRestores (swarm-audit leak fix)', () =
     sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
     assert.equal(sm._pruneStaleFailedRestores(Date.now()), 0)
   })
+
+  for (const failure of ['sync', 'async']) {
+    it(`prunes a never-used session after restart and ${failure} provider refusal`, async (t) => {
+      dir = mkdtempSync(join(tmpdir(), 'chroxy-unused-restore-'))
+      const stateFilePath = join(dir, 'state.json')
+      let now = Date.now()
+      t.mock.method(Date, 'now', () => now)
+      let refuseStart = false
+      class RefusingRestoreProvider extends Noop7627 {
+        start() {
+          if (!refuseStart) return
+          const error = new Error('restore startup refused (test)')
+          if (failure === 'async') return Promise.reject(error)
+          throw error
+        }
+      }
+      const provider = `test-unused-restore-${failure}`
+      registerProvider(provider, RefusingRestoreProvider)
+      const first = new SessionManager({ skipPreflight: true, stateFilePath })
+      let id, createdAt
+      try {
+        id = first.createSession({ cwd: SESSION_CWD, provider })
+        createdAt = first.getSession(id).createdAt
+        assert.equal(first.getLastActivityAt(id), null, 'no activity before restart')
+        first.serializeState()
+      } finally {
+        first.destroyAll()
+      }
+
+      refuseStart = true
+      now += 60 * 60 * 1000
+      sm = new SessionManager({ skipPreflight: true, stateFilePath })
+      sm.restoreState()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(sm.getSession(id), null, 'the provider refused restoration')
+      assert.equal(sm.getFailedRestores().length, 1, 'the unused session is parked')
+      const parked = sm.serializeState().sessions.find(s => s.id === id)
+      assert.equal(parked.lastActivityAt, null, 'a restore failure is not activity')
+      const DAY = 24 * 60 * 60 * 1000
+      assert.equal(sm._pruneStaleFailedRestores(createdAt + 40 * DAY), 1,
+        'the original creation time bounds the never-used failed restore')
+      assert.equal(parked.createdAt, createdAt, 'parking keeps the original creation time')
+      assert.equal(sm.getFailedRestores().length, 0)
+      sm.serializeState()
+      assert.equal(JSON.parse(readFileSync(stateFilePath, 'utf8')).sessions.length, 0)
+    })
+  }
 })
 
 /**
