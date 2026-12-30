@@ -100,6 +100,7 @@
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
+import { isMainThread } from 'node:worker_threads'
 
 import { installFsWriteSandbox, tmpDaemonBaseRoots } from '../../../scripts/lib/test-fs-sandbox.mjs'
 import {
@@ -286,7 +287,11 @@ for (const key of [
   'XDG_STATE_HOME',
   'XDG_CACHE_HOME',
 ]) {
-  delete process.env[key]
+  // A worker thread started with `env: SHARE_ENV` (folder-trust's scan worker)
+  // re-runs this file via the inherited `--import` while the main thread's test
+  // is mid-flight; its writes land in the SAME process.env and clobber whatever
+  // that test set. The main thread already isolated the env, so only it writes.
+  if (isMainThread) delete process.env[key]
 }
 // auth-probes.js asks the macOS keychain whether a Claude Code credential item
 // exists unless this says otherwise. Answer "absent", which is what every CI
@@ -377,8 +382,12 @@ if (!process.env.CHROXY_CONFIG_DIR) {
 // one.
 export const AMBIENT_HOME_ENV = Object.freeze({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE })
 export const TEST_HOME = HOMES.testHome
-process.env.HOME = TEST_HOME
-process.env.USERPROFILE = TEST_HOME
+// Main thread only: a SHARE_ENV worker re-running this file would otherwise reset
+// HOME to the home of whichever test is current when it finishes starting up.
+if (isMainThread) {
+  process.env.HOME = TEST_HOME
+  process.env.USERPROFILE = TEST_HOME
+}
 if (REAL_HOME === undefined) delete process.env.CHROXY_TEST_REAL_HOME
 else process.env.CHROXY_TEST_REAL_HOME = REAL_HOME
 
