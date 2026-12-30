@@ -9,7 +9,7 @@ export interface StartupErrorScreenProps {
   error: string
   credentialRecoveryRequired?: boolean
   logs: string[] | null
-  onRetry: () => void
+  onRetry?: () => void
   onStartServer?: () => void
 }
 
@@ -45,14 +45,16 @@ export function StartupErrorScreen({ error, logs, onRetry, onStartServer, creden
               Start Server
             </button>
           )}
-          <button
-            className="startup-error-retry-btn"
-            onClick={onRetry}
-            type="button"
-            aria-label="Retry"
-          >
-            Reconnect
-          </button>
+          {onRetry && (
+            <button
+              className="startup-error-retry-btn"
+              onClick={onRetry}
+              type="button"
+              aria-label="Retry"
+            >
+              Reconnect
+            </button>
+          )}
         </div>
       </div>
     </div>

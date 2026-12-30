@@ -100,23 +100,51 @@ describe('credential invalidation recovery guidance (#9715)', () => {
   }
 })
 
-it('keeps recovery guidance with a chat when forgetting removes a direct retry target', () => {
+it('keeps recovery controls after the saved server row is reselected and authentication fails', async () => {
+  const entry = useConnectionStore.getState().addServer('Test server', url, 'old-token')
+  const socket = { close: vi.fn(), readyState: WebSocket.CLOSED } as unknown as WebSocket
+  useConnectionStore.setState({
+    activeServerId: entry.id, wsUrl: url, socket, connectionPhase: 'connected',
+    savedConnection: { url, token: 'old-token' },
+    sessions: [], sessionStates: {}, activeSessionId: null,
+  })
+  handleMessage({ type: 'credential_invalidated', reason: 'revoked' }, {
+    socket, url, token: 'old-token', serverId: entry.id,
+    authReceived: true, isReconnect: false, silent: false,
+  }, true)
+  render(<App />)
+  // The real picker calls switchServer(), including its retarget teardown.
+  fireEvent.click(screen.getByTitle('Connect to Test server'))
+  await waitFor(() => expect(RetrySocket.instances).toHaveLength(1))
+  const retry = RetrySocket.instances[0]!
+  await act(async () => {
+    retry.onopen?.()
+    retry.onmessage?.({ data: JSON.stringify({ type: 'auth_fail', reason: 'invalid_token' }) })
+  })
+  expect(useConnectionStore.getState().connectionPhase).toBe('disconnected')
+  expect(useConnectionStore.getState().credentialRecoveryRequired).toBe(true)
+  expect(screen.getByRole('button', { name: 'Have a code?' })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Add server' }))
+  expect(screen.getByPlaceholderText('Auth token')).toBeInTheDocument()
+})
+
+it.each([false, true])('keeps recovery guidance and hides retry without a direct target, with sessions=%s', (withSessions) => {
   const socket = { close: vi.fn(), readyState: WebSocket.CLOSED } as unknown as WebSocket
   useConnectionStore.setState({
     activeServerId: null, wsUrl: url, socket, apiToken: 'old-token', connectionPhase: 'connected',
     savedConnection: { url, token: 'old-token' },
-    sessions: [{ sessionId: 's1', name: 'Test', cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null }],
-    activeSessionId: 's1', sessionStates: { s1: createEmptySessionState() },
+    sessions: withSessions ? [{ sessionId: 's1', name: 'Test', cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null }] : [],
+    activeSessionId: withSessions ? 's1' : null, sessionStates: withSessions ? { s1: createEmptySessionState() } : {},
   })
   handleMessage({ type: 'credential_invalidated', reason: 'revoked' }, {
     socket, url, token: 'old-token', serverId: null,
     authReceived: true, isReconnect: false, silent: false,
   }, true)
   render(<App />)
-  const recovery = screen.getByTestId('reconnect-banner')
+  const recovery = screen.getByTestId(withSessions ? 'reconnect-banner' : 'startup-error-screen')
   expect(recovery).toHaveTextContent('Have a code?')
   expect(recovery).toHaveTextContent('Auth token')
-  expect(within(recovery).queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument()
+  expect(within(recovery).queryByRole('button', { name: withSessions ? 'Reconnect' : 'Retry' })).not.toBeInTheDocument()
   expect(screen.queryByText('Disconnected — reconnect to send. Your draft is kept.')).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Have a code?' })).toBeInTheDocument()
 })

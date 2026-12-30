@@ -3454,7 +3454,7 @@ export function App() {
             error={connectionError}
             credentialRecoveryRequired={credentialRecoveryRequired}
             logs={serverStartupLogs}
-            onRetry={handleRetry}
+            onRetry={credentialRecoveryRequired && !retryTargetAvailable ? undefined : handleRetry}
             onStartServer={isTauri() ? handleStartServer : undefined}
           />
         )}

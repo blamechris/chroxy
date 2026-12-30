@@ -1110,6 +1110,7 @@ function retargetToServer(
   set: (partial: Partial<ConnectionState>) => void,
   get: () => ConnectionState,
   serverId: string | null,
+  keepCredentialRecovery = false,
 ): void {
   if (get().connectionPhase !== 'disconnected') {
     get().disconnect();
@@ -1117,7 +1118,7 @@ function retargetToServer(
   setServerScope(serverId);
   const persisted = loadPersistedState();
   get()._resetSessionMemory();
-  set({ activeServerId: serverId, userDisconnected: false, credentialRecoveryRequired: false });
+  set({ activeServerId: serverId, userDisconnected: false, credentialRecoveryRequired: keepCredentialRecovery });
   if (persisted.activeSessionId) {
     set({ activeSessionId: persisted.activeSessionId });
   }
@@ -1139,6 +1140,14 @@ function retargetToServer(
  */
 function isDifferentDaemonUrl(current: string | null, target: string): boolean {
   return current !== null && !isSameDaemonEndpoint(current, target);
+}
+
+// Evaluate before retargeting clears the current server/endpoint state.
+function shouldKeepCredentialRecovery(state: ConnectionState, serverId: string | null, url: string, token: string, pairingId: string | null): boolean {
+  return state.credentialRecoveryRequired
+    && serverId === state.activeServerId
+    && !token && !pairingId
+    && !isDifferentDaemonUrl(state.wsUrl, url);
 }
 
 /**
@@ -3276,10 +3285,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const ownedServerId = ownedEntry?.id ?? null;
     // A retry with the forgotten credential must keep recovery reachable until
     // a replacement credential is supplied or authentication succeeds.
-    const keepCredentialRecovery = get().credentialRecoveryRequired
-      && ownedServerId === get().activeServerId
-      && !token && !pairingId
-      && !isDifferentDaemonUrl(get().wsUrl, url);
+    const keepCredentialRecovery = shouldKeepCredentialRecovery(get(), ownedServerId, url, token, pairingId);
 
     const ownedSaved = ownedEntry ? { url: ownedEntry.wsUrl, token: ownedEntry.token, pinnedIdentityKey: ownedEntry.pinnedIdentityKey } : get().savedConnection;
     const identityTarget = options?._identityTarget ?? captureConnectionIdentity(url, ownedSaved, getPendingPairingIdentityKey());
@@ -6956,7 +6962,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (serverId === get().activeServerId && get().connectionPhase === 'connected') return;
     // Disconnect, switch persistence scope, reset in-memory state, restore the
     // new scope's persisted active session — the shared context-switch teardown.
-    retargetToServer(set, get, serverId);
+    retargetToServer(set, get, serverId, shouldKeepCredentialRecovery(get(), serverId, server.wsUrl, server.token, pendingPairingId));
     // Connect to the new server
     get().connect(server.wsUrl, server.token);
   },
