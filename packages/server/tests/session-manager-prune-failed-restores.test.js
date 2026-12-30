@@ -1,6 +1,6 @@
-import { describe, it, afterEach } from 'node:test'
+import { describe, it, after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -8,6 +8,11 @@ import { EventEmitter } from 'node:events'
 import { SessionManager } from '../src/session-manager.js'
 import { registerProvider } from '../src/providers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+
+// Isolated sessions may not open in a folder that contains the test config folder
+// (#10172), and on Linux CI '/tmp' contains it, so sessions here use their own folder.
+const SESSION_CWD = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-session-cwd-')))
+after(() => rmSync(SESSION_CWD, { recursive: true, force: true }))
 
 // #7627 — a provider cheap enough to assert an auto-generated NAME against,
 // so the counter test can check the real outcome instead of restating the
@@ -127,7 +132,7 @@ describe('#7627 a failed restore is governed by its OWN TTL, not the 24h session
       version: 1,
       timestamp: lastActivityAt,
       sessions: [{
-        id: 'a'.repeat(32), name: 'Important', cwd: '/tmp',
+        id: 'a'.repeat(32), name: 'Important', cwd: SESSION_CWD,
         environmentId: 'env-1', containerId: 'ctr-created',
         lastActivityAt,
         history: [{ role: 'user', content: 'hours of work' }],
@@ -186,7 +191,7 @@ describe('#7627 a failed restore is governed by its OWN TTL, not the 24h session
       version: 1,
       timestamp: stale,
       // No environmentId — it would have restored fine, so it is merely stale.
-      sessions: [{ id: DEAD, name: 'Session 1', cwd: '/tmp', lastActivityAt: stale, history: [{ role: 'user', content: 'x' }] }],
+      sessions: [{ id: DEAD, name: 'Session 1', cwd: SESSION_CWD, lastActivityAt: stale, history: [{ role: 'user', content: 'x' }] }],
       costs: { [DEAD]: 4.25 },
       budgetPaused: [DEAD],
     }))
@@ -211,7 +216,7 @@ describe('#7627 a failed restore is governed by its OWN TTL, not the 24h session
     // Assert the OUTCOME, not the counter. Deriving the expected name from
     // `_sessionCounter` would restate the line above it and could not fail on
     // its own; actually creating the session can.
-    const newId = sm.createSession({ cwd: '/tmp', provider: 'test-noop-7627' })
+    const newId = sm.createSession({ cwd: SESSION_CWD, provider: 'test-noop-7627' })
     assert.equal(
       sm.getSession(newId).name, 'Session 2',
       'the new session must not take the name still held by the needs-attention entry',
@@ -236,7 +241,7 @@ describe('#7627 a failed restore is governed by its OWN TTL, not the 24h session
       version: 1,
       timestamp: lastActivityAt,
       // No environmentId: this one would RESTORE fine, so the 24h policy applies.
-      sessions: [{ id: 'b'.repeat(32), name: 'Ordinary', cwd: '/tmp', lastActivityAt, history: [{ role: 'user', content: 'x' }] }],
+      sessions: [{ id: 'b'.repeat(32), name: 'Ordinary', cwd: SESSION_CWD, lastActivityAt, history: [{ role: 'user', content: 'x' }] }],
     }))
     sm = new SessionManager({ stateFilePath: statePath })
     let created = 0
@@ -285,7 +290,7 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     writeFileSync(statePath, JSON.stringify({
       version: 1, timestamp: lastActivityAt,
       sessions: [{
-        id: ID, name: 'Parked', cwd: '/tmp', environmentId: 'env-1', containerId: 'ctr-created',
+        id: ID, name: 'Parked', cwd: SESSION_CWD, environmentId: 'env-1', containerId: 'ctr-created',
         lastActivityAt, history: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }],
         ...extra,
       }],
@@ -409,7 +414,7 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     writeFileSync(statePath, JSON.stringify({
       version: 1, timestamp: lastActivityAt,
       sessions: [{
-        id: ID, name: 'Never parked', cwd: '/tmp', environmentId: 'env-1', containerId: 'ctr-created',
+        id: ID, name: 'Never parked', cwd: SESSION_CWD, environmentId: 'env-1', containerId: 'ctr-created',
         lastActivityAt, history: [{ role: 'user', content: 'a' }],
       }],
     }))
@@ -422,7 +427,7 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
   it('caps the persisted message at 500 chars, on write and on read', () => {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-8858w-'))
     sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
-    sm._failedRestores.set(ID, { saved: { id: ID, name: 'Long', cwd: '/tmp', history: [] }, error: new Error('x'.repeat(5000)) })
+    sm._failedRestores.set(ID, { saved: { id: ID, name: 'Long', cwd: SESSION_CWD, history: [] }, error: new Error('x'.repeat(5000)) })
     const written = sm.serializeState().sessions[0].failedRestore
     assert.equal(written.message.length, 500, 'write side is capped')
     assert.equal(sm._parkedMarker({ failedRestore: { code: 'C', message: 'y'.repeat(5000) } }).message.length, 500, 'read side is capped')
@@ -452,7 +457,7 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
       const lastActivityAt = Date.now() - 25 * HOUR
       writeFileSync(statePath, JSON.stringify({
         version: 1, timestamp: lastActivityAt,
-        sessions: [{ id: ID, name: 'Junk marker', cwd: '/tmp', lastActivityAt, history: [{ role: 'user', content: 'x' }], failedRestore }],
+        sessions: [{ id: ID, name: 'Junk marker', cwd: SESSION_CWD, lastActivityAt, history: [{ role: 'user', content: 'x' }], failedRestore }],
       }))
       const { events } = reboot(statePath)
       assert.deepEqual(events, [])

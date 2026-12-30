@@ -1,7 +1,7 @@
 import { describe, it, after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { SessionManager } from '../src/session-manager.js'
@@ -11,6 +11,11 @@ import { DockerSdkSession } from '../src/docker-sdk-session.js'
 import { DockerByokSession } from '../src/docker-byok-session.js'
 import { WsServer as _WsServer } from '../src/ws-server.js'
 import { setLogListener } from '../src/logger.js'
+
+// Isolated sessions may not open in a folder that contains the test config folder
+// (#10172), and on Linux CI '/tmp' contains it, so sessions here use their own folder.
+const SESSION_CWD = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-session-cwd-')))
+after(() => rmSync(SESSION_CWD, { recursive: true, force: true }))
 
 /**
  * #7602 — live reconnect / re-attach of an env-bound session to a returned
@@ -36,13 +41,13 @@ const silentLog = { info() {}, warn() {}, error() {}, debug() {} }
 // spawning a container via createSession.
 function putEntry(manager, sessionId, { session, environmentId = null, destroying = false } = {}) {
   manager._sessions.set(sessionId, {
-    session, name: sessionId, cwd: '/tmp', createdAt: Date.now(), environmentId, _destroying: destroying,
+    session, name: sessionId, cwd: SESSION_CWD, createdAt: Date.now(), environmentId, _destroying: destroying,
   })
 }
 
 /** A real DockerSdkSession bound to an EXTERNAL (environment-owned) container. */
 function envBoundSdkSession(containerId = 'ctr-env', extra = {}) {
-  const s = new DockerSdkSession({ containerId, cwd: '/tmp', ...extra })
+  const s = new DockerSdkSession({ containerId, cwd: SESSION_CWD, ...extra })
   s._fetchSupportedModels = () => {}
   s._log = silentLog
   return s
@@ -71,7 +76,7 @@ function envManagerStub({ info, throws } = {}) {
 }
 
 function managerWith(envManager) {
-  return new SessionManager({ stateFilePath: tmpStateFile(), cwd: '/tmp', environmentManager: envManager })
+  return new SessionManager({ stateFilePath: tmpStateFile(), cwd: SESSION_CWD, environmentManager: envManager })
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -211,7 +216,7 @@ describe('#7602 terminal classifications — silent, no reconnect attempted', ()
     assert.equal(typeof DockerSession.prototype.reattachContainer, 'undefined')
     const env = envManagerStub({ info: { containerId: 'ctr-env' } })
     const m = managerWith(env)
-    const s = new DockerSession({ cwd: '/tmp' })
+    const s = new DockerSession({ cwd: SESSION_CWD })
     s._log = silentLog
     s._containerId = 'ctr-env'
     const errors = captureErrors(s)
@@ -271,7 +276,7 @@ describe('#7602 DockerSdkSession.reattachContainer — the provider contract', (
   })
 
   it('refuses a SELF-OWNED container — a --rm container cannot come back', () => {
-    const s = new DockerSdkSession({ cwd: '/tmp' }) // no containerId ⇒ _containerOwned
+    const s = new DockerSdkSession({ cwd: SESSION_CWD }) // no containerId ⇒ _containerOwned
     s._fetchSupportedModels = () => {}
     s._log = silentLog
     assert.equal(s._containerOwned, true)
@@ -312,7 +317,7 @@ describe('#7602 DockerSdkSession.reattachContainer — the provider contract', (
 
     const options = {}
     s._augmentQueryOptions(options)
-    options.spawnClaudeCodeProcess({ command: 'node', args: [], cwd: '/tmp', env: {}, signal: undefined })
+    options.spawnClaudeCodeProcess({ command: 'node', args: [], cwd: SESSION_CWD, env: {}, signal: undefined })
 
     assert.deepEqual(seen, [{ containerId: 'ctr-env', containerCliPath: '/x/cli.js', containerUser: 'dev' }])
   })
@@ -322,10 +327,10 @@ describe('#7602 DockerSdkSession.reattachContainer — the provider contract', (
 describe('#7602 clearContainerVanished — the recovery edge', () => {
   const providers = [
     ['DockerSdkSession', () => envBoundSdkSession('ctr-env')],
-    ['DockerSession', () => { const s = new DockerSession({ cwd: '/tmp' }); s._log = silentLog; s._containerId = 'ctr-env'; return s }],
+    ['DockerSession', () => { const s = new DockerSession({ cwd: SESSION_CWD }); s._log = silentLog; s._containerId = 'ctr-env'; return s }],
     ['DockerByokSession', () => {
       const s = new DockerByokSession({
-        cwd: '/tmp',
+        cwd: SESSION_CWD,
         _execFile: (_cmd, _args, _opts, cb) => cb(null, '', ''),
         _dockerBackend: { async execInEnvironment() { return { stdout: '', stderr: '' } } },
       })
@@ -491,7 +496,7 @@ describe('#7602 end-to-end through the real poll + SessionManager + DockerSdkSes
     const env = envManagerStub({ info: envInfo, throws: envThrows })
     const m = new SessionManager({
       stateFilePath: tmpStateFile(),
-      cwd: '/tmp',
+      cwd: SESSION_CWD,
       environmentManager: env,
       containerInspect: async () => inspectStatus(),
       containerLivenessIntervalMs: 60_000,
@@ -667,7 +672,7 @@ describe('#7602 end-to-end through the real poll + SessionManager + DockerSdkSes
     // the assertion would pass for the wrong reason.
     m._persistence.restoreState = () => ({
       version: 1,
-      sessions: [{ id: 'a'.repeat(32), name: 'Session 1', cwd: '/tmp', environmentId: 'env-1', containerId: 'ctr-env' }],
+      sessions: [{ id: 'a'.repeat(32), name: 'Session 1', cwd: SESSION_CWD, environmentId: 'env-1', containerId: 'ctr-env' }],
     })
     m.createSession = () => 'b'.repeat(32) // don't spawn a provider for this assertion
 
@@ -898,7 +903,7 @@ describe('#7619 SessionManager._resolveRestoredContainerBinding — a REBUILT co
     m._persistence.restoreState = () => ({
       version: 1,
       sessions: [{
-        id: 'a'.repeat(32), name: 'Session 1', cwd: '/tmp',
+        id: 'a'.repeat(32), name: 'Session 1', cwd: SESSION_CWD,
         environmentId: 'env-1', containerId: savedContainerId,
         history: [{ role: 'user', content: 'hi' }],
       }],
@@ -983,7 +988,7 @@ describe('#7621 environment_restarted — the arm and clear halves read differen
 
   function scenario({ envRoster, entryEnvironmentId }) {
     const { mgr: envManager } = couplingEnv(envRoster)
-    const m = new SessionManager({ stateFilePath: tmpStateFile(), cwd: '/tmp', environmentManager: envManager })
+    const m = new SessionManager({ stateFilePath: tmpStateFile(), cwd: SESSION_CWD, environmentManager: envManager })
     const session = envBoundSdkSession('ctr-env')
     const errors = captureErrors(session)
     putEntry(m, 's1', { session, environmentId: entryEnvironmentId })
