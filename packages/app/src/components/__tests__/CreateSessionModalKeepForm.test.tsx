@@ -31,6 +31,18 @@ const mockUseLifecycle = useConnectionLifecycleStore as unknown as jest.Mock;
 const mockUseConnectionStore = useConnectionStore as unknown as jest.Mock;
 const mockFetchProviders = jest.fn();
 const mockCreateSession = jest.fn();
+const components: renderer.ReactTestRenderer[] = [];
+
+function cleanup() {
+  act(() => {
+    for (const component of components.splice(0)) {
+      component.unmount();
+    }
+  });
+}
+
+// onClose is only a mock: it does not unmount the modal or cancel its provider timer.
+afterEach(cleanup);
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -52,6 +64,7 @@ function render(onClose = jest.fn()) {
   act(() => {
     component = renderer.create(<CreateSessionModal visible onClose={onClose} />);
   });
+  components.push(component!);
   const rerender = (visible = true) =>
     act(() => {
       component!.update(<CreateSessionModal visible={visible} onClose={onClose} />);
@@ -77,6 +90,32 @@ const value = (root: renderer.ReactTestInstance, id: string) =>
   root.findAllByType(TextInput).find((n) => n.props.testID === id)!.props.value;
 
 describe('CreateSessionModal keeps the form (#9952)', () => {
+  it('test cleanup cancels every mounted modal\'s pending provider timeout (#10209)', () => {
+    jest.useFakeTimers();
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+    const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout');
+    try {
+      render();
+      render();
+      // React Native also schedules timers; isolate the modal's 5s provider requests.
+      const providerTimers = setTimeoutSpy.mock.calls.flatMap(([, delay], index) =>
+        delay === 5000 ? [setTimeoutSpy.mock.results[index].value] : [],
+      );
+      expect(providerTimers).toHaveLength(2);
+
+      cleanup();
+
+      for (const timer of providerTimers) {
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(timer);
+      }
+    } finally {
+      cleanup();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
   it('modal close request during Browse returns to the populated form, like picker Cancel', () => {
     const { root, onClose } = render();
     fill(root);
