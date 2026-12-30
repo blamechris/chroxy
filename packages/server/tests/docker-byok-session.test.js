@@ -371,6 +371,34 @@ describe('DockerByokSession start() — preflight + lifecycle', () => {
   })
 })
 
+describe('remapToContainerPath() on a Windows host', () => {
+  const win = { platform: 'win32' }
+  it('maps a backslash path under the cwd to /workspace/<suffix>', () => {
+    assert.equal(remapToContainerPath('C:\\proj\\src\\foo.js', 'C:\\proj', win), '/workspace/src/foo.js')
+  })
+  it('maps the cwd itself, with or without a trailing separator', () => {
+    assert.equal(remapToContainerPath('C:\\proj', 'C:\\proj\\', win), '/workspace')
+  })
+  it('treats the drive letter case-insensitively and keeps the suffix spelling', () => {
+    assert.equal(remapToContainerPath('c:\\proj\\Src\\Foo.js', 'C:\\proj', win), '/workspace/Src/Foo.js')
+    assert.equal(remapToContainerPath('C:/proj/src/foo.js', 'c:\\proj', win), '/workspace/src/foo.js')
+  })
+  it('refuses a sibling folder that shares the cwd prefix', () => {
+    assert.throws(() => remapToContainerPath('C:\\proj2\\foo.js', 'C:\\proj', win), /outside workspace/)
+  })
+  it('refuses a path that leaves the cwd through ..', () => {
+    assert.throws(() => remapToContainerPath('C:\\proj\\..\\other\\foo.js', 'C:\\proj', win), /outside workspace/)
+    assert.throws(() => remapToContainerPath('..\\..\\other\\foo.js', 'C:\\proj', win), /outside workspace/)
+  })
+  it('refuses another drive', () => {
+    assert.throws(() => remapToContainerPath('D:\\proj\\foo.js', 'C:\\proj', win), /outside workspace/)
+  })
+  it('maps a UNC path under a UNC cwd and refuses one under a drive cwd', () => {
+    assert.equal(remapToContainerPath('\\\\srv\\share\\proj\\a.txt', '\\\\srv\\share\\proj', win), '/workspace/a.txt')
+    assert.throws(() => remapToContainerPath('\\\\srv\\share\\proj\\a.txt', 'C:\\proj', win), /outside workspace/)
+  })
+})
+
 describe('remapToContainerPath()', () => {
   it('maps an absolute path under cwd to /workspace/<suffix>', () => {
     const result = remapToContainerPath('/host/cwd/src/foo.js', '/host/cwd')

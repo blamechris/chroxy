@@ -126,7 +126,7 @@ import { execFile } from 'child_process'
 import { mkdirSync, writeFileSync, rmSync, realpathSync } from 'fs'
 import { createHash, randomBytes } from 'crypto'
 import { tmpdir } from 'os'
-import { isAbsolute, join, posix, resolve, sep } from 'path'
+import { isAbsolute, join, posix, resolve, sep, win32 } from 'path'
 import { ClaudeByokSession } from './byok-session.js'
 import { BYOK_CUSTOMIZATION } from './provider-customization.js'
 import { sweepStaleOwnedDirs, ensureOwnedBaseDir, OWNER_PID_FILE } from './utils/stale-session-dirs.js'
@@ -312,8 +312,9 @@ function tailCapture(text, cap = POST_CREATE_OUTPUT_CAP_BYTES) {
  *
  * @param {string} filePath
  * @param {string} hostCwd
+ * @param {{ platform?: string }} [options] - the host platform (defaults to process.platform)
  */
-export function remapToContainerPath(filePath, hostCwd) {
+export function remapToContainerPath(filePath, hostCwd, { platform = process.platform } = {}) {
   if (typeof filePath !== 'string' || filePath.length === 0) {
     const err = new Error('file_path is required')
     err.code = 'EINVAL'
@@ -328,13 +329,16 @@ export function remapToContainerPath(filePath, hostCwd) {
   // root so prefix-matching works on Windows hosts too. Trailing
   // slashes get stripped so `cwd === '/Users/foo'` and the file
   // `/Users/foo` itself map to '/workspace' rather than '/workspace/'.
-  // Windows host paths use backslashes; compare them in POSIX form.
-  if (process.platform === 'win32') {
-    filePath = filePath.replaceAll('\\', '/')
-    hostCwd = hostCwd.replaceAll('\\', '/')
+  // Windows host paths use backslashes and a drive letter in either case;
+  // compare them in one POSIX form with an upper-case drive letter.
+  const onWindows = platform === 'win32'
+  if (onWindows) {
+    const toPosixForm = p => p.replaceAll('\\', '/').replace(/^([a-z]):/, (_, drive) => `${drive.toUpperCase()}:`)
+    filePath = toPosixForm(filePath)
+    hostCwd = toPosixForm(hostCwd)
   }
   const normHostCwd = hostCwd.replace(/\/+$/, '')
-  if (isAbsolute(filePath)) {
+  if ((onWindows ? win32.isAbsolute : isAbsolute)(filePath)) {
     if (filePath === normHostCwd) return CONTAINER_WORKSPACE
     if (filePath.startsWith(normHostCwd + '/')) {
       const suffix = filePath.slice(normHostCwd.length)
