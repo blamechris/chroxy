@@ -221,9 +221,8 @@ export class CodexAppServerSession extends BaseSession {
     return {
       ...(this.codexCapabilities || {}),
       nativeResume: this._nativeResumeCapability,
-      // This is the exact admission boundary used by sendMessage below. Busy is
-      // deliberately excluded: an established busy session accepts follow-ups
-      // through BaseSession's existing outgoing queue.
+      // Native turn readiness. Input during a fresh start is held until ready;
+      // input during a resume is refused. Busy sessions still queue follow-ups.
       inputReady: Boolean(this._processReady && this._client),
     }
   }
@@ -610,11 +609,21 @@ export class CodexAppServerSession extends BaseSession {
   // ------------------------------------------------------------------
 
   async start() {
+    // #9781 only holds input for a fresh thread. Restores and takeovers resume
+    // existing context and must refuse early input rather than replay it.
+    this._starting = !this._nativeRestore && !this._takeoverThreadId
     try { return await this._startAppServer() }
     catch (err) {
+      this._starting = false
       this._processReady = false
       this._nativeResumeCapability = false
       this._nativeLocator = null // retain original recipe if restore was rejected
+      if (!this._destroying && this.clearOutgoingQueue({ reason: 'cancelled' }) > 0) {
+        this.emit('error', {
+          message: `Message not sent: the Codex app-server failed to start (${err?.message || err})`,
+          recoverable: false,
+        })
+      }
       try { this._client?.kill() } catch { /* already stopped */ }
       if (this._nativeRestore && !String(err?.code || '').startsWith('CODEX_NATIVE_')) {
         const failed = nativeRestoreError('REJECTED', 'the original native thread could not be resumed; retry it or explicitly create a new session')
@@ -682,9 +691,11 @@ export class CodexAppServerSession extends BaseSession {
       if (labeled) throw new Error(labeled)
       throw err
     }
+    if (this._destroying) return
     this._captureHandshake(init)
     this._noteNewerBundledClient()
     const actualAuthRoute = await this._verifyConnectionAuthRoute()
+    if (this._destroying) return
     this._observedAuthRoute = actualAuthRoute || null
     // A takeover sends no fallback model (it would switch the thread's model).
     if (!this._nativeRestore && !this._takeoverThreadId) this._avoidRejectedDefaultModel()
@@ -695,6 +706,7 @@ export class CodexAppServerSession extends BaseSession {
         : this._takeoverThreadId ? this._buildTakeoverParams(sandbox)
           : this._buildThreadParams(sandbox),
     )
+    if (this._destroying) return
     if (this._nativeRestore) this._verifyNativeResume(started, init)
     if (this._takeoverThreadId) this._verifyTakeover(started, sandbox)
     if (typeof started?.thread?.id !== 'string' || !started.thread.id) throw nativeRestoreError('THREAD_INVALID', 'native thread identity was missing')
@@ -721,6 +733,7 @@ export class CodexAppServerSession extends BaseSession {
     }
     this._log = loggerForSession('codex-app-server', this._threadId || 'no-thread')
     this._processReady = true
+    this._starting = false
     ;(this._log || log).info(`codex app-server ready (thread=${this._threadId} sandbox=${this.getCodexSandbox()})`)
     // #7726 — ask THIS binary for its own model roster, on the client that is
     // already up. Fire-and-forget on purpose: a wedged or old binary must not
@@ -734,6 +747,11 @@ export class CodexAppServerSession extends BaseSession {
     // the operator's explicit override and is null whenever codex was left to
     // pick; `bootedModel` is what it picked. Same precedence as
     // session-manager's session_info render, so the two cannot disagree.
+    // #9781: a new session is registered before asynchronous start settles. Hold
+    // early input in BaseSession's queue. Reserve its deferred dispatch before
+    // ready listeners can send newer input; the dispatch runs after ready. The
+    // session manager's existing provider-start deadline bounds the wait.
+    this._maybeDequeue()
     this.emit('ready', { model: this._effectiveModelId() })
   }
 
@@ -1404,7 +1422,24 @@ export class CodexAppServerSession extends BaseSession {
   async sendMessage(prompt, attachments, sendOptions = {}) {
     // #10098: consumed first, so a send nested in this one is judged as ordinary input.
     const own = this._takeDequeueDispatch()
-    if (this._isBusy || this._mustWaitForDequeue(own)) {
+    // A native turn can become busy before thread/resume answers. Only fresh
+    // starts hold early input; restores and takeovers still refuse it here.
+    if ((!this._processReady || !this._client) && !(this._starting && !this._destroying)) {
+      this.emit('error', { message: 'Codex app-server session is not started' })
+      reportInputAdmission(sendOptions, {
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+        reason: 'not_runnable', message: 'The provider session is not started.',
+      })
+      return
+    }
+    // A native notification can open a turn after the drain shifts an item but
+    // before its deferred send. Return that older item to the front, not the tail.
+    if (own && this._isBusy) {
+      this._requeueDequeuedFirst({ prompt, attachments, sendOptions })
+      reportInputAdmission(sendOptions, { status: 'queued', delivery: 'queued' })
+      return
+    }
+    if (this._isBusy || this._mustWaitForDequeue(own) || (this._starting && !this._destroying)) {
       const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       reportInputAdmission(sendOptions, queued
         ? { status: 'queued', delivery: 'queued' }
@@ -1412,14 +1447,6 @@ export class CodexAppServerSession extends BaseSession {
             status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
             reason: 'queue_full', message: 'The provider input queue is full; retry after queued work advances.',
           })
-      return
-    }
-    if (!this._processReady || !this._client) {
-      this.emit('error', { message: 'Codex app-server session is not started' })
-      reportInputAdmission(sendOptions, {
-        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'not_runnable', message: 'The provider session is not started.',
-      })
       return
     }
     const messageId = this._openTurn()
@@ -2504,7 +2531,9 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   _maybeDequeue() {
-    if (this._outgoingQueue.length && !this._destroying) this.dequeueNextOutgoing()
+    if (this._processReady && !this._isBusy && !this.hasDequeueInFlight && !this._destroying && this._outgoingQueue.length) {
+      this.dequeueNextOutgoing()
+    }
   }
 
   // Basic result-timeout so a wedged turn can't hang busy forever. Reset on
@@ -3026,6 +3055,9 @@ export class CodexAppServerSession extends BaseSession {
     const message = labeled || `Codex app-server exited (${detail})`
     if (this._activeTurn) this._failTurn(message)
     else this.emit('error', { message, recoverable: true })
+    // Readiness is terminal after exit: report the failed turn before cancelling
+    // follow-ups that the guarded drain can no longer dispatch.
+    this.clearOutgoingQueue({ reason: 'cancelled' })
   }
 
   // ------------------------------------------------------------------
@@ -3086,6 +3118,7 @@ export class CodexAppServerSession extends BaseSession {
 
   async destroy() {
     this._destroying = true
+    this._starting = false
     this.clearOutgoingQueue({ emit: false })
     this._clearIntentionalStop()
     this._clearResultTimeout()
