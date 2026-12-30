@@ -379,6 +379,81 @@ async function measureCollapse(page) {
     }
   })
 
+  // #10134: reserving 44px for settings can leave the action column narrower
+  // than an unbreakable CI label at 320px. Wider font metrics (as on Linux CI)
+  // expose the overflow even when macOS's default font happens to fit.
+  const NARROW_HEADERS = [
+    ['Codex', ''],
+    ['Codex without CI', '&ci=none'],
+    ['Codex with Auto gated', '&gateOff=1'],
+    ['unsupported Plan on Claude TUI', '&gateOff=1&mode=plan&provider=claude-tui'],
+    ['read-only provider', ACP_QUERY],
+    ['version mismatch and wide CI reason', '&clientVersion=0.11.9&ciReason=word+word+word+word+word+word+word+word+word+word'],
+  ]
+  for (const [label, query] of NARROW_HEADERS) {
+    test(`320-600px ${label}: the settings and action groups stay on screen with native and wider text, menu closed and open`, async () => {
+      for (const { width, spaced } of [320, 375, 390, 600].flatMap(width => [false, true].map(spaced => ({ width, spaced })))) {
+        const page = await openCollapsePage(width, query)
+        try {
+          if (spaced) {
+            await page.addStyleTag({ content: ':root { letter-spacing: 0.6px; }' })
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+          }
+          const settings = page.getByTestId('header-settings-trigger')
+          for (const open of [false, true]) {
+            if (open) {
+              if (await settings.count() === 0) {
+                assert.equal(await page.locator('.header-center > [data-collapsed="true"]').count(), 0,
+                  'a header without a settings trigger has no collapsed controls')
+                break
+              }
+              await settings.click()
+            }
+            const m = await page.evaluate(() => {
+              const box = el => {
+                const r = el.getBoundingClientRect()
+                return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+              }
+              const center = document.querySelector('.header-center')
+              const inline = [...center.children].filter(el => el.dataset.kind && el.dataset.collapsed !== 'true')
+              const trigger = document.querySelector('[data-testid="header-settings-trigger"]')
+              const popover = document.querySelector('[data-testid="header-settings-popover"]')
+              return {
+                vw: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+                groups: ['.header-left', '.header-settings', '.header-right'].map(sel => ({ name: sel, ...box(document.querySelector(sel)) })),
+                actions: [...document.querySelector('.header-right').children].map(box),
+                center: box(center), last: inline.length ? box(inline.at(-1)) : null,
+                trigger: trigger ? box(trigger) : null, popover: popover ? box(popover) : null,
+                gap: parseFloat(getComputedStyle(center).columnGap) || 0,
+              }
+            })
+            const at = `${width}px ${label}, ${spaced ? 'wider' : 'native'} text, menu ${open ? 'open' : 'closed'}`
+            if (open) assert.ok(m.popover, `${at}: the settings popover is open`)
+            assert.ok(m.scrollWidth <= m.vw, `${at}: the header makes the page ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+            for (const b of [...m.groups, ...m.actions, ...(m.popover ? [m.popover] : [])]) {
+              assert.ok(b.left >= -0.5 && b.right <= m.vw + 0.5, `${at}: a group, action or menu leaves the viewport (${b.left}..${b.right})`)
+            }
+            for (let i = 0; i < m.groups.length; i++) {
+              for (const b of m.groups.slice(i + 1)) {
+                const a = m.groups[i]
+                assert.ok(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5,
+                  `${at}: ${a.name} overlaps ${b.name}`)
+              }
+            }
+            if (m.trigger) {
+              assert.ok(m.trigger.width >= 44 && m.trigger.height >= 44, `${at}: settings keeps its 44px hit area`)
+              assert.ok(Math.abs(m.trigger.left - (m.last ? m.last.right + m.gap : m.center.left)) < 1,
+                `${at}: settings stays beside the last visible control`)
+              assert.ok(m.trigger.right <= m.center.right + 0.5, `${at}: settings fits its column`)
+            }
+          }
+        } finally {
+          await page.close()
+        }
+      }
+    })
+  }
+
   const CASES_COLLAPSE = [
     ...COLLAPSE_WIDTHS.map(width => ({ width, query: '', kinds: KINDS, label: '' })),
     ...ACP_WIDTHS.map(width => ({ width, query: ACP_QUERY, kinds: ['model-readonly'], label: 'acp ' })),
@@ -424,11 +499,11 @@ async function measureCollapse(page) {
   })
 
   test('the controls offered in the menu are the real ones, named and enabled', async () => {
-    const page = await openCollapsePage(520)
+    const page = await openCollapsePage(320)
     try {
       const { menu } = await measureCollapse(page)
       const thinking = menu.controls.find(c => c.kind === 'thinking')
-      assert.ok(thinking, 'at 520px the thinking level has moved to the menu')
+      assert.ok(thinking, 'at 320px the thinking level has moved to the menu')
       assert.equal(thinking.tag, 'SELECT', 'as a real select')
       assert.equal(thinking.name, 'Thinking level', 'keeping its accessible name')
       const select = page.locator('[data-testid="header-settings-controls"] select[aria-label="Thinking level"]')
@@ -921,11 +996,11 @@ async function measureCollapse(page) {
     }
   }
 
-  test('acp 390px: the read-only model badge is offered from the menu, whole and readable', async () => {
-    const page = await openCollapsePage(390, ACP_QUERY)
+  test('acp 320px with a version badge: the read-only model badge is offered from the menu, whole and readable', async () => {
+    const page = await openCollapsePage(320, ACP_QUERY + '&clientVersion=0.11.9')
     try {
       const { inline, menu } = await measureCollapse(page)
-      assert.equal(inline.controls.find(c => c.kind === 'model-readonly')?.collapsed, true, 'it does not fit the column at 390px')
+      assert.equal(inline.controls.find(c => c.kind === 'model-readonly')?.collapsed, true, 'it does not fit beside the version badge at 320px')
       const badge = menu.controls.find(c => c.kind === 'model-readonly')
       assert.ok(badge, 'and so it must be in the menu')
       const text = await page.locator('[data-testid="header-settings-controls"] [data-control="model-readonly"]').innerText()
@@ -936,7 +1011,7 @@ async function measureCollapse(page) {
   })
 
   test('a short window: the menu is bounded and every control in it can be scrolled into view', async () => {
-    const page = await openCollapsePage(390, '', 320)
+    const page = await openCollapsePage(320, '', 320)
     try {
       await openHeaderSettings(page)
       const popover = page.getByTestId('header-settings-popover')
@@ -945,7 +1020,7 @@ async function measureCollapse(page) {
       assert.ok(m.scrollHeight > m.clientHeight, 'the fixture really has more menu than the window can show (the test is not vacuous)')
       assert.equal(m.overflowY, 'auto', 'and the menu scrolls')
       const kinds = await page.locator('[data-testid="header-settings-controls"] [data-control]').evaluateAll(els => els.map(el => el.dataset.control))
-      assert.deepEqual(kinds, KINDS, 'all five controls are in the menu at 390px')
+      assert.deepEqual(kinds, KINDS, 'all five controls are in the menu at 320px')
       for (const kind of kinds) {
         const row = page.locator(`[data-testid="header-settings-controls"] [data-control="${kind}"]`)
         await row.scrollIntoViewIfNeeded()
@@ -964,7 +1039,7 @@ async function measureCollapse(page) {
   // (`gateOff=1`) is the one that has both reasons.
   for (const width of [390, 320]) {
     test(`${width}px with Auto gated and Plan unsupported: the permission note in the menu stays inside the menu, whole and tied to its select`, async () => {
-      const page = await openCollapsePage(width, '&gateOff=1')
+      const page = await openCollapsePage(width, '&gateOff=1&clientVersion=0.11.9')
       try {
         await openHeaderSettings(page)
         const row = page.locator('[data-testid="header-settings-controls"] [data-control="permission"]')
@@ -1087,7 +1162,7 @@ async function measureCollapse(page) {
   // of the menu past the window edge (315 in a 280px window).
   for (const height of [320, 280]) {
     test(`390x${height}: the open menu ends inside the window`, async () => {
-      const page = await openCollapsePage(390, '', height)
+      const page = await openCollapsePage(390, '&clientVersion=0.11.9', height)
       try {
         await openHeaderSettings(page)
         const m = await page.getByTestId('header-settings-popover').evaluate(el => ({ bottom: el.getBoundingClientRect().bottom, vh: innerHeight, scrolls: el.scrollHeight > el.clientHeight }))
