@@ -4,7 +4,7 @@ import '../src/theme/global.css'
 import '../src/theme/components.css'
 import { App } from '../src/App'
 import { useConnectionStore, createEmptySessionState } from '../src/store/connection'
-import { handleMessage } from '../src/store/message-handler'
+import { handleMessage, setLastConnectedUrl } from '../src/store/message-handler'
 import type { SessionInfo, SessionState } from '../src/store/types'
 
 // #9707 / #9708: mount the REAL <App /> (the shell, the reconnect banner, the header, the chat
@@ -41,6 +41,7 @@ const CODEX = params.get('codex') === '1'
 const REFUSED = params.get('refused') === '1'
 const STOP_NOTICE = params.get('stopnotice') === '1'
 
+const productionConnection = useConnectionStore.getState()
 const noop = () => {}
 let lastSentId: string | null = null
 const sendInput = (_text: string, _files?: unknown, options?: { clientMessageId?: string }) => {
@@ -78,6 +79,57 @@ useConnectionStore.setState({
   connectionRetryCount: PHASE === 'reconnecting' ? 2 : 0,
   connectionError: PHASE === 'disconnected' ? 'The connection was closed by the server before the handshake finished, and the dashboard could not tell why.' : null,
 } as never)
+
+// #9715: drive the authenticated notice through the real handler, with or without
+// a chat left on screen. The retry uses an in-memory failing transport.
+if (params.get('invalidated') === '1') {
+  const url = 'wss://server.example.com/ws'
+  // Use the real retry/connect path with an in-memory transport that rejects auth.
+  // No health probe or WebSocket leaves the fixture.
+  const retryTokens: string[] = []
+  ;(window as unknown as Record<string, unknown>).__credentialRetryTokens = retryTokens
+  const originalFetch = window.fetch.bind(window)
+  window.fetch = (input, init) => String(input).startsWith('https://server.example.com/')
+    ? Promise.resolve(new Response(JSON.stringify({ status: 'ok' }), { status: 200 }))
+    : originalFetch(input, init)
+  class FailedRetrySocket {
+    static OPEN = 1
+    static CLOSED = 3
+    readyState = 1
+    onopen: (() => void) | null = null
+    onmessage: ((event: { data: string }) => void) | null = null
+    onclose = null
+    onerror = null
+    constructor() { queueMicrotask(() => this.onopen?.()) }
+    send(data: string) {
+      const frame = JSON.parse(data)
+      if (frame.type !== 'auth') return
+      retryTokens.push(frame.token)
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ type: 'auth_fail', reason: 'invalid_token' }) }))
+    }
+    close() { this.readyState = 3 }
+  }
+  window.WebSocket = FailedRetrySocket as unknown as typeof WebSocket
+  setLastConnectedUrl(url)
+  useConnectionStore.setState({
+    connect: productionConnection.connect,
+    retryConnection: () => {
+      useConnectionStore.setState({ connectToServer: productionConnection.connectToServer })
+      productionConnection.retryConnection()
+    },
+  })
+  const entry = useConnectionStore.getState().addServer('Test server', url, 'old-token')
+  const socket = { close: noop, readyState: WebSocket.CLOSED } as unknown as WebSocket
+  useConnectionStore.setState({
+    activeServerId: entry.id, wsUrl: url, socket,
+    savedConnection: { url, token: 'old-token' },
+    ...(params.get('sessions') === '0' ? { sessions: [], sessionStates: {}, activeSessionId: null } : {}),
+  })
+  handleMessage({ type: 'credential_invalidated', reason: 'revoked' }, {
+    socket, url, token: 'old-token', serverId: entry.id,
+    authReceived: true, isReconnect: false, silent: false,
+  }, true)
+}
 
 if (RECOVERY) {
   ;(window as unknown as Record<string, unknown>).__rejectLast = () => {

@@ -162,6 +162,31 @@ describe('small window layout (#9745)', () => {
     }
   }
 
+  for (const sessions of [0, 1]) {
+    test(`#9715: invalidated credential names pairing and token entry with ${sessions} sessions`, () => run(900, 640, `invalidated=1&turn=0&sessions=${sessions}`, async (page) => {
+      const recovery = page.getByTestId(sessions ? 'reconnect-banner' : 'startup-error-screen')
+      await recovery.waitFor({ state: 'visible' })
+      const text = await recovery.textContent()
+      assert.ok(text.includes('Have a code?'), 'guidance names the existing pairing entry')
+      assert.ok(text.includes('Add server'), 'guidance names the existing server entry')
+      assert.ok(text.includes('Auth token'), 'guidance names the token field')
+      assert.ok(text.indexOf('Auth token') < text.indexOf('Reconnect'), 'recovery guidance comes ahead of Reconnect')
+      await recovery.getByRole('button', { name: sessions ? 'Reconnect' : 'Retry' }).click()
+      await page.waitForFunction(() => window.__credentialRetryTokens?.length === 1)
+      await recovery.waitFor({ state: 'visible' })
+      const afterRetry = await recovery.textContent()
+      assert.ok(afterRetry.includes('Have a code?') && afterRetry.includes('Add server') && afterRetry.includes('Auth token'), 'failed retry retains recovery guidance')
+      assert.deepEqual(await page.evaluate(() => window.__credentialRetryTokens), [''], 'retry sends no forgotten token')
+      if (!sessions) {
+        await recovery.getByRole('heading', { name: 'Saved Credential No Longer Accepted' }).waitFor({ state: 'visible' })
+        assert.equal(await recovery.getByRole('status').getAttribute('aria-live'), 'polite')
+      }
+      await page.getByRole('button', { name: 'Have a code?' }).waitFor({ state: 'visible' })
+      await page.getByRole('button', { name: 'Add server' }).click()
+      await page.getByPlaceholder('Auth token').waitFor({ state: 'visible' })
+    }))
+  }
+
   // #9831: exercise real wheel input, including a control after closing the overlay:
   // a wheel that never reached the page must not be mistaken for a working lock.
   async function wheel(page, x, y, delta) {

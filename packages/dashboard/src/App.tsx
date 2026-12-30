@@ -330,6 +330,7 @@ export function App() {
   const createConfirmedIds = useConnectionStore(s => s.createConfirmedIds)
   const infoNotifications = useConnectionStore(s => s.infoNotifications ?? [])
   const connectionError = useConnectionStore(s => s.connectionError)
+  const credentialRecoveryRequired = useConnectionStore(s => s.credentialRecoveryRequired)
   const serverPhase = useConnectionStore(s => s.serverPhase)
   const tunnelProgress = useConnectionStore(s => s.tunnelProgress)
   // #5356: exposure snapshot from auth_ok + per-connection dismissal flag.
@@ -3047,8 +3048,11 @@ export function App() {
   // the composer's sentence, so the sentence cannot promise a button that is not there.
   // Subscribed (not read through getState): it follows the registry and the active server.
   const retryTargetAvailable = useConnectionStore(selectHasRetryTarget)
-  const showDisconnectedBanner = connectionPhase === 'disconnected' && sessions.length > 0 && retryTargetAvailable
+  const showDisconnectedBanner = connectionPhase === 'disconnected' && sessions.length > 0 && (retryTargetAvailable || credentialRecoveryRequired)
   const showWelcome = isConnected && sessions.length === 0
+  // #9715: even without a session/repo, the named pairing and token-entry
+  // controls must be reachable. Reuse the sidebar's existing ServerPicker.
+  const showSidebar = sidebarRepos.length > 0 || (connectionPhase === 'disconnected' && credentialRecoveryRequired)
 
   // Track whether a configured tunnel is fully ready (connection info
   // available). Extracted to `useTunnelReady` (#5560).
@@ -3160,7 +3164,7 @@ export function App() {
     serverPhase === 'tunnel_warming' || serverPhase === 'tunnel_verifying'
 
   return (
-    <div id="app" className={sidebarRepos.length > 0 ? 'with-sidebar' : ''}>
+    <div id="app" className={showSidebar ? 'with-sidebar' : ''}>
       {/* #6787 — desktop first-run setup wizard. Self-contained: resolves
           get_setup_state itself and renders null outside Tauri or once
           setup is complete, so it can sit unconditionally at the root. */}
@@ -3188,7 +3192,7 @@ export function App() {
         restartEtaMs={connectionPhase === 'server_restarting' ? restartEtaMs : null}
         restartingSince={connectionPhase === 'server_restarting' ? restartingSince : null}
         shutdownReason={connectionPhase === 'server_restarting' ? shutdownReason : null}
-        onRetry={handleRetry}
+        onRetry={showDisconnectedBanner && !retryTargetAvailable ? undefined : handleRetry}
         onStartServer={isTauri() ? handleStartServer : undefined}
       />
 
@@ -3361,7 +3365,7 @@ export function App() {
       />
 
       {/* Sidebar */}
-      {sidebarRepos.length > 0 && (
+      {showSidebar && (
         <Sidebar
           repos={sidebarRepos}
           activeSessionId={activeSessionId}
@@ -3405,7 +3409,7 @@ export function App() {
       )}
 
       {/* Main content wrapper (when sidebar present) */}
-      <div className={sidebarRepos.length > 0 ? 'main-wrapper' : undefined}>
+      <div className={showSidebar ? 'main-wrapper' : undefined}>
         {/* Session bar. #5204 — also rendered when the Control Room tab is
             open even if there are no sessions, so the pinned CR tab (and its
             close) is always reachable. */}
@@ -3449,8 +3453,9 @@ export function App() {
         {isStartupError && !controlRoomActive && (
           <StartupErrorScreen
             error={connectionError}
+            credentialRecoveryRequired={credentialRecoveryRequired}
             logs={serverStartupLogs}
-            onRetry={handleRetry}
+            onRetry={credentialRecoveryRequired && !retryTargetAvailable ? undefined : handleRetry}
             onStartServer={isTauri() ? handleStartServer : undefined}
           />
         )}
@@ -3916,7 +3921,7 @@ export function App() {
                     : mcpAttach.pending.length > 0
                       ? 'Fetching an MCP resource — Send is paused until it arrives. Cancel it to send without it.'
                       : undefined)
-                : deriveComposerDisabledReason(connectionPhase, { reconnectOffered: showDisconnectedBanner }) ?? undefined}
+                : deriveComposerDisabledReason(connectionPhase, { reconnectOffered: showDisconnectedBanner && retryTargetAvailable }) ?? undefined}
               // #9708: Stop cannot reach the server while not connected; its own sentence.
               interruptStatus={isConnected ? undefined : deriveStopDisabledReason(connectionPhase) ?? undefined}
               isBusy={busyProps.isBusy}
