@@ -27,7 +27,7 @@ import {
   buildSessionTokenMismatchPayload,
   isSessionViewer,
 } from '../handler-utils.js'
-import { listProviders, getProvider, resolveDaemonDefaultProvider } from '../providers.js'
+import { listProviders, getProvider, getProviderRuntimeInfo, resolveDaemonDefaultProvider } from '../providers.js'
 import { isProviderModelUnrestricted } from '../config.js'
 import { getProviderPermissionModeSupport } from '../permission-mode-support.js'
 import { createLogger, loggableValue, loggerForSession, sessionLogger } from '../logger.js'
@@ -443,6 +443,7 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
         // to `undefined`, so the audit log silently fell back to 'approve'
         // regardless of the real previous mode (Copilot review on PR #3730).
         // Reuse `previousMode` from above (line 203) — same source of truth.
+        const previousNativeResume = entry.session.providerRuntimeCapabilities?.nativeResume
         entry.session.setPermissionMode(msg.mode)
         // Mid-turn changes and failed provider updates can leave the mode
         // unchanged. Use the post-call value to decide whether to broadcast.
@@ -473,6 +474,13 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
           ctx.sessions.sessionManager?.serializeState?.()
         } catch (err) {
           _pmLog.warn(`Failed to persist permission mode for ${permModeSessionId}: ${err?.message || err}`)
+        }
+        if (entry.session.providerRuntimeCapabilities?.nativeResume !== previousNativeResume) {
+          ctx.transport.broadcastToSession(permModeSessionId, {
+            type: 'provider_runtime_info',
+            sessionId: permModeSessionId,
+            ...getProviderRuntimeInfo(entry.provider, entry.session),
+          })
         }
         ctx.transport.broadcastToSession(permModeSessionId, { type: 'permission_mode_changed', mode: msg.mode })
         if (msg.requestAck && msg.requestId && permModeSessionId) {

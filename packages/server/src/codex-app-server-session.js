@@ -25,7 +25,7 @@ import { getRegistryForProvider } from './models.js'
 import { labelBinarySpawnFailure } from './utils/verify-binary.js'
 import { createLogger, loggerForSession } from './logger.js'
 import { USAGE_LIMIT_CODE } from './claude-tui/usage-limit.js'
-import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_PERMISSION_MODES, NATIVE_RESUME_VERIFIED_VERSIONS, isNativeResumeVersionVerified, assertNativeVersionPair, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
+import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_PERMISSION_MODES, NATIVE_RESUME_VERIFIED_VERSIONS, canResumeNatively, isNativeResumeVersionVerified, assertNativeVersionPair, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
 
 // #9533: the value the clients give the Other option they add to every
 // question (store-core OTHER_OPTION_VALUE). Never a real answer.
@@ -220,13 +220,18 @@ export class CodexAppServerSession extends BaseSession {
   get providerRuntimeCapabilities() {
     return {
       ...(this.codexCapabilities || {}),
-      nativeResume: this._nativeResumeCapability,
+      nativeResume: this._nativeLocator
+        ? canResumeNatively({ ...this._nativeLocator, settingsVerified: !this._nativeSettingsUnverified }, this.permissionMode)
+        : this._nativeResumeCapability,
       // Native turn readiness. Input during a fresh start is held until ready;
       // input during a resume is refused. Busy sessions still queue follow-ups.
       inputReady: Boolean(this._processReady && this._client),
     }
   }
   static get nativeResumeDriver() { return NATIVE_RESUME_DRIVER }
+
+  /** Successful native restore, independent of later mode or settings changes. */
+  get nativeRestoreVerified() { return this._nativeRestore && this._nativeResumeCapability === true }
 
   /** #9527: the outside thread this session took over, or null. */
   get takenOverThreadId() { return this._takeoverThreadId }
