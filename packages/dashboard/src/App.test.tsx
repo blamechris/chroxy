@@ -4456,6 +4456,26 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
   })
 
+  it('closes when only its confirmation arrives after the created session is already active (#9787)', () => {
+    stateOverrides = freshConnectedState(() => 'dialog-create' as unknown as boolean)
+    const { rerender } = render(<App />)
+    openCreateViaWelcome()
+    fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+    stateOverrides = { ...stateOverrides, createFailures: [{ ids: ['dialog-create'], message: 'Daemon-wide error' }] }
+    rerender(<App />)
+    expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Daemon-wide error')
+    expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
+
+    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedIds: [] }
+    rerender(<App />)
+    expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
+
+    // No active-session or spinner change: confirmation alone must run the effect.
+    stateOverrides = { ...stateOverrides, createConfirmedIds: ['dialog-create'] }
+    rerender(<App />)
+    expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+  })
+
   it('(b) shows the Connection lost error and does NOT latch the spinner when Create is clicked on a closed socket', () => {
     // createSession returns false (closed-socket no-op). The modal is still
     // open (it was opened while connected), but the confirm hits the not-sent

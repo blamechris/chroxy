@@ -857,6 +857,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           defaultPath: trimmedCwd || initialCwd || defaultCwd || undefined,
         }) as string | null
         if (selected) {
+          onClearError?.()
           setCwd(selected)
           cwdValRef.current = selected
           if (!nameManuallyEdited) {
@@ -877,7 +878,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     returnFocusToBrowseRef.current = true
     setBrowsing(true)
     handleBrowseNavigate(startPath)
-  }, [trimmedCwd, lookupCwd, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
+  }, [trimmedCwd, lookupCwd, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName, onClearError])
 
   // #9776: Browse is unmounted while the folder browser is open, so closing the
   // browser (Select or Cancel) remounts it and focus is put back on it. Browse, not
