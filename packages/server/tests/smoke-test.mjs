@@ -582,7 +582,7 @@ async function run() {
     // ---- Console errors ----
     log('')
     log('--- Health ---')
-    const criticalErrors = consoleErrors.filter(e =>
+    const criticalErrors = [...consoleErrors, ...pageErrors].filter(e =>
       !e.includes('favicon') && !e.includes('404') && !e.includes('WebSocket')
     )
     if (criticalErrors.length === 0) {
