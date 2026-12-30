@@ -1072,11 +1072,10 @@ export class ClaudeByokSession extends BaseSession {
     const persistedCfg = ClaudeByokSession._mcpCfgFromEntry(valid.name, written.entry, {
       source: mcpWriteScopeToSource(written.scope),
     })
-    // An add can recreate a higher-precedence definition while a removal is
-    // awaiting teardown. Replace that removal's provisional survivor by name;
-    // two rows would make a later remove mistake the winner for a shadow.
-    const replacingPromotion = this._mcpFleet && !this._mcpFleet.getServerStatuses().some((s) => s.name === valid.name)
-    const existingIdx = replacingPromotion ? this._mcpServerConfigs.findIndex((c) => c.name === valid.name) : -1
+    // A successful same-name add outranks the existing definition (the planner
+    // refuses same-scope and shadowed adds). Keep only the new winner in memory;
+    // the lower-precedence definition stays on disk for promotion on removal.
+    const existingIdx = this._mcpServerConfigs.findIndex((c) => c.name === valid.name)
     this._mcpServerConfigs = existingIdx === -1
       ? [...this._mcpServerConfigs, persistedCfg]
       : this._mcpServerConfigs.map((c, i) => i === existingIdx ? persistedCfg : c)
@@ -1084,8 +1083,19 @@ export class ClaudeByokSession extends BaseSession {
 
     let status = 'configured'
     if (this._mcpFleet) {
-      const result = await this._mcpFleet.addServer(persistedCfg)
-      if (result.status) status = result.status
+      const fleet = this._mcpFleet
+      if (existingIdx !== -1) {
+        if (fleet.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
+        await fleet.removeServer(valid.name)
+      }
+      // Teardown yielded: removal, another add, or session destruction may have
+      // superseded this definition. Only attach if it is still the winner.
+      if (!this._destroying && this._mcpFleet === fleet &&
+          this._mcpServerConfigs.find((c) => c.name === valid.name) === persistedCfg) {
+        const parked = existingIdx !== -1 && this._disabledMcpServers.has(valid.name)
+        const result = await fleet.addServer(persistedCfg, { parked, index: existingIdx })
+        if (result.status) status = result.status
+      }
     } else if (this._processReady) {
       // #7012: no fleet exists yet — either this is the session's first-ever
       // MCP server, or start() never spun one up because zero servers were
@@ -1211,9 +1221,11 @@ export class ClaudeByokSession extends BaseSession {
     // force: removing the last configured server still has to publish the now-
     // empty list, or clients keep rendering the row we just deleted.
     this._emitMcpServers({ force: true })
-    const promoted = survivor && this._mcpServerConfigs.find((c) => c.name === name) === survivor &&
+    const current = this._mcpServerConfigs.find((c) => c.name === name)
+    const promoted = survivor && current === survivor &&
       this._mcpFleet?.getServerStatuses().some((s) => s.name === name)
-    return this._removedResult(written, promoted ? 'promoted' : 'removed')
+    const outcome = promoted ? 'promoted' : current && current !== survivor ? 'superseded' : 'removed'
+    return this._removedResult(written, outcome)
   }
 
   /**
@@ -1222,7 +1234,8 @@ export class ClaudeByokSession extends BaseSession {
    * crash-durability is unproven). The wording says what actually happened:
    * the server stopped (`removed`), the shadowed definition took over
    * (`promoted`), or only a shadowed definition went and the live server was
-   * not touched (`shadowed`).
+   * not touched (`shadowed`). A superseded promotion only confirms that the
+   * definition was removed (`superseded`).
    */
   _removedResult(written, outcome = 'removed') {
     if (written.durabilityUnconfirmed) {
@@ -1232,6 +1245,7 @@ export class ClaudeByokSession extends BaseSession {
         removed: 'The server was removed and is no longer running',
         promoted: 'The definition was removed and the definition it shadowed is now in effect',
         shadowed: 'The shadowed definition was removed and the server in effect was not changed',
+        superseded: 'The definition was removed',
       }[outcome]
       const restored = outcome === 'removed' ? 'it' : 'the removed definition'
       return {
