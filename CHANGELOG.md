@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.17] - 2026-12-30
+
 ### Changed
 
 - A `docker-byok` session started from a project's devcontainer.json mounts only the project folder itself; sub-folder, single-file and outside-folder mounts listed there are dropped.
