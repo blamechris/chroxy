@@ -58,8 +58,14 @@
 #   scripts/preview-daemon.sh restart <smoke-dir> [--expect-head <sha>]
 #       Revalidate, PID-guarded stop if running, then launch on the SAME isolated
 #       home, retaining state and token. Only script-created dirs with an origin
-#       marker are restartable (older previews must be recreated with start).
-#       Refused input exits 2 before stopping or modifying anything. A fresh free
+#       marker AND an out-of-tree creation record are restartable (recreate older previews).
+#       Stopped-tree files are untrusted: agents, tools or edits can change them;
+#       every restart revalidates them. Locks exclude concurrent script operations;
+#       validated config is atomically published and directory identity rechecked.
+#       An active same-uid racer is outside the absolute guarantee (it could also
+#       edit this script/user config); these checks narrow, not eliminate, that race.
+#       Predictable input refusals exit 2 before stopping or changing the preview.
+#       A replacement detected during stop/launch preparation also aborts. A fresh free
 #       port is selected; read URL=/preview.json again after restart.
 #   scripts/preview-daemon.sh url    <smoke-dir>   print the daemon origin
 #   scripts/preview-daemon.sh status <smoke-dir>   exit 0 only if it is up and healthy
@@ -224,8 +230,22 @@ rec() { "$NODE_BIN/node" -e '
   if (v === undefined || v === null) process.exit(3)
   process.stdout.write(String(v))' "$1/preview.json" "$2"; }
 
+# Reject spelling ambiguities BEFORE command substitution can strip newlines.
+validate_path_spelling() {
+  local input="$1"
+  case "$input" in /*) ;; *) die "smoke path must be absolute" 2 ;; esac
+  case "$input" in */|*//*|*/./*|*/../*|*/.|*/..) die "noncanonical smoke path" 2 ;; esac
+  case "$input" in *[[:cntrl:]]*) die "control characters in smoke path" 2 ;; esac
+}
+
 canonical_dir() {
   [ -n "${1:-}" ] || die "missing <smoke-dir> (or set PREVIEW_DAEMON_DIR)" 2
+  validate_path_spelling "$1"
+  local ancestor="$1"
+  while [ "$ancestor" != / ]; do
+    [ ! -L "$ancestor" ] || die "symlink in smoke path: $ancestor" 2
+    ancestor="${ancestor%/*}"; [ -n "$ancestor" ] || ancestor=/
+  done
   [ -d "$1" ] || die "not a directory: $1" 2
   ( cd "$1" && pwd -P )
 }
@@ -249,11 +269,99 @@ proc_lstart() {
   ps -o lstart= -p "$1" 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//' -e 's/  */ /g'
 }
 
+# Out-of-tree authority and per-preview mkdir lock. Never store a token here.
+REGISTRY_DIR=''
+LOCK_DIR=''
+LOCK_STARTED=''
+LOCK_OWNER_DIR=''
+registry_init() {
+  local parent="$1"
+  REGISTRY_DIR="$parent/.preview-registry"
+  ( umask 077; mkdir -m 700 "$REGISTRY_DIR" ) 2>/dev/null || [ -d "$REGISTRY_DIR" ] || die "cannot create preview registry" 2
+  "$NODE_BIN/node" -e '
+    const fs=require("fs")
+    for (const [p, mode] of [[process.argv[1], null], [process.argv[2], 0o700]]) {
+      const s=fs.lstatSync(p)
+      if (!s.isDirectory() || s.uid!==process.getuid() || (s.mode & 0o022) ||
+          (mode!==null && (s.mode & 0o777)!==mode)) process.exit(2)
+    }' "$parent" "$REGISTRY_DIR" || die "unsafe preview registry/parent" 2
+}
+
+release_lock() {
+  [ -n "$LOCK_DIR" ] || return 0
+  # The empty owner directory is an atomic claim: exactly one release/reclaimer
+  # can remove it. No contender writes inside a live owners lock.
+  if rmdir -- "$LOCK_OWNER_DIR" 2>/dev/null; then
+    rmdir -- "$LOCK_DIR" 2>/dev/null || true
+  fi
+  LOCK_DIR=''
+  LOCK_OWNER_DIR=''
+}
+
+acquire_lock() {
+  local smoke="$1" lock owner started current identity claim
+  local claims=()
+  [ "$LOCK_DIR" != "$REGISTRY_DIR/$(basename "$smoke").lock" ] || return 0
+  registry_init "$(dirname "$smoke")"
+  lock="$REGISTRY_DIR/$(basename "$smoke").lock"
+  if ! ( umask 077; mkdir -m 700 "$lock" ) 2>/dev/null; then
+    [ -d "$lock" ] && [ ! -L "$lock" ] || die "unsafe preview lock" 2
+    claims=("$lock"/owner.*)
+    [ "${#claims[@]}" -eq 1 ] && [ -d "${claims[0]}" ] && [ ! -L "${claims[0]}" ] \
+      || die "preview is locked (owner not yet recorded)" 2
+    claim="${claims[0]}"
+    identity="${claim##*/}"; identity="${identity#owner.}"
+    owner="${identity%%.*}"; started="${identity#*.}"
+    case "$owner" in ''|*[!0-9]*) die "invalid lock owner" 2 ;; esac
+    current="$(proc_lstart "$owner")"
+    if [ -z "$started" ] || { [ -n "$current" ] && [ "$current" = "$started" ]; }; then
+      die "preview is locked by pid $owner" 2
+    fi
+    # Only the winner of this exact old claim may remove the enclosing lock.
+    # A loser cannot remove a replacement owners claim, even if the PID changed.
+    if ! { rmdir -- "$claim" && rmdir -- "$lock"; }; then
+      die "stale preview lock changed during reclamation" 2
+    fi
+    ( umask 077; mkdir -m 700 "$lock" ) 2>/dev/null || die "preview lock acquired by another operation" 2
+  fi
+  LOCK_DIR="$lock"
+  LOCK_STARTED="$(proc_lstart "$$")"
+  [ -n "$LOCK_STARTED" ] || die "cannot determine lock owner start time" 1
+  LOCK_OWNER_DIR="$lock/owner.$$.$LOCK_STARTED"
+  mkdir -m 700 "$LOCK_OWNER_DIR" || die "cannot record lock owner" 1
+}
+
+# Check the original object, not just a name that could have been replaced while
+# stopped. Run again after writes, immediately before opening the launch log.
+verify_creation() {
+  "$NODE_BIN/node" -e '
+    const fs=require("fs"), path=require("path"), [,smoke,registry]=process.argv
+    try {
+      let p="/"
+      for (const part of smoke.split("/").filter(Boolean)) {
+        p=path.join(p,part)
+        if(fs.lstatSync(p).isSymbolicLink()) throw Error("symlink in path")
+      }
+      const f=registry+"/"+path.basename(smoke)+".json", rs=fs.lstatSync(f)
+      if(!rs.isFile() || rs.uid!==process.getuid() || (rs.mode&0o777)!==0o600 || rs.nlink!==1)
+        throw Error("unsafe creation record")
+      const r=JSON.parse(fs.readFileSync(f,"utf8")), s=fs.lstatSync(smoke)
+      if(r.smoke!==smoke || r.name!==path.basename(smoke) || !s.isDirectory() ||
+          r.dev!==s.dev || r.ino!==s.ino || r.uid!==s.uid || s.uid!==process.getuid() ||
+          (s.mode&0o777)!==0o700 || !Number.isSafeInteger(r.createdAt) ||
+          !/^[0-9a-f]{64}$/.test(r.tokenHash)) throw Error("preview identity changed")
+    } catch(e) { console.error("preview-daemon: REFUSING creation identity: "+e.message); process.exit(2) }
+  ' "$1" "$REGISTRY_DIR" || exit 2
+}
+
+remove_registry_entry() { rm -f -- "$REGISTRY_DIR/$(basename "$1").json"; }
+
 # --- subcommands ----------------------------------------------------------
 cmd_stop() {
   local smoke pid port rc i
   smoke="$(canonical_dir "${1:-${PREVIEW_DAEMON_DIR:-}}")" || exit $?
   NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found (set PREVIEW_DAEMON_NODE_DIR)" 1
+  acquire_lock "$smoke"
   [ -f "$smoke/preview.json" ] || die "no preview.json in $smoke; nothing to stop" 1
   pid="$(rec "$smoke" pid)" || die "preview.json has no pid" 1
   port="$(rec "$smoke" port)" || die "preview.json has no port" 1
@@ -285,12 +393,9 @@ cmd_stop() {
 
 # Refuse (exit 4) unless $1 (a canonical path) is a dir this script created,
 # directly under the previews root. Restart uses the same guard with exit 2 and
-# additional filesystem checks using the original spelling (so links cannot hide).
+# additional filesystem checks after canonical_dir rejects links/ambiguous spelling.
 guard_removable() {
   local smoke="$1" base refuse_code="${2:-4}"
-  if [ "$refuse_code" -eq 2 ]; then
-    smoke="$(canonical_dir "$smoke")" || exit 2
-  fi
   base="$(basename "$smoke")"
   case "$base" in "$MARKER"*) ;; *) die "REFUSING $smoke: not a $MARKER* dir" "$refuse_code" ;; esac
   [ -f "$smoke/preview.json" ] && [ -d "$smoke/config" ] \
@@ -300,12 +405,13 @@ guard_removable() {
   [ "$(dirname "$smoke")" = "$want_parent" ] \
     || die "REFUSING $smoke: not directly under the previews root $want_parent" "$refuse_code"
   if [ "$refuse_code" -eq 2 ]; then
+    verify_creation "$smoke"
     "$NODE_BIN/node" -e '
       const fs = require("fs"), path = require("path")
       const [, input, nodeDir] = process.argv
       const refuse = m => { console.error("preview-daemon: REFUSING restart: " + m); process.exit(2) }
       try {
-        // Walk the original spelling, including ancestors, before realpath.
+        // Recheck the single canonical spelling, including all ancestors.
         let p = path.isAbsolute(input) ? path.parse(input).root : process.cwd()
         for (const part of input.split(path.sep).filter(Boolean)) {
           p = path.join(p, part)
@@ -321,6 +427,10 @@ guard_removable() {
               fs.readlinkSync(p) === nodeDir + "/" + path.basename(p) && s.uid === process.getuid()) return
           if (s.isSymbolicLink() || (!s.isDirectory() && !s.isFile())) refuse("not a regular file/directory: " + p)
           if (s.uid !== process.getuid() || (s.mode & 0o022)) refuse("unsafe owner/mode: " + p)
+          if (s.isDirectory() && (s.mode & 0o777) !== 0o700) refuse("directory must be 0700: " + p)
+          if (s.isFile() && (p === smoke + "/.preview-origin.json" ||
+              p.startsWith(smoke + "/config/") || p.startsWith(smoke + "/home/")) &&
+              (s.mode & 0o777) !== 0o600) refuse("token-bearing file must be 0600: " + p)
           if (s.isFile() && s.nlink !== 1) refuse("hard-linked file: " + p)
           if (path.dirname(p) === smoke + "/bin") refuse("unexpected PATH entry: " + p)
           if (s.isDirectory()) for (const n of fs.readdirSync(p)) walk(path.join(p, n))
@@ -338,9 +448,12 @@ guard_removable() {
 cmd_clean() {
   local smoke
   smoke="$(canonical_dir "${1:-${PREVIEW_DAEMON_DIR:-}}")" || exit $?
+  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found" 1
+  acquire_lock "$smoke"
   guard_removable "$smoke"
   cmd_stop "$smoke"   # exits non-zero (leaving $smoke) if the daemon cannot be stopped
-  rm -rf -- "$smoke"
+  rm -rf -- "$smoke" || die "could not remove $smoke" 1
+  remove_registry_entry "$smoke"
   echo "removed $smoke"
 }
 
@@ -349,8 +462,11 @@ cmd_clean() {
 cmd_remove_dead() {
   local smoke
   smoke="$(canonical_dir "${1:-}")" || exit $?
+  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found" 1
+  acquire_lock "$smoke"
   guard_removable "$smoke"
-  rm -rf -- "$smoke"
+  rm -rf -- "$smoke" || die "could not remove $smoke" 1
+  remove_registry_entry "$smoke"
   echo "removed $smoke"
 }
 
@@ -384,59 +500,72 @@ cmd_sweep() {
     [ -d "$d" ] || continue
     if [ ! -f "$d/preview.json" ]; then echo "$name: skip (no preview.json)"; continue; fi
     n=$((n + 1))
-    pid="$(rec "$d" pid 2>/dev/null)"
-    case "$pid" in ''|*[!0-9]*) echo "$name: FAILED (preview.json has no usable pid; not touching it)"; [ "$worst" -eq 4 ] || worst=1; continue ;; esac
-
-    # Age: started_at (epoch s), else the record's mtime for legacy files.
-    started="$(rec "$d" started_at 2>/dev/null)"
-    case "$started" in ''|*[!0-9]*) started="$("$NODE_BIN/node" -e 'process.stdout.write(String(Math.floor(require("fs").statSync(process.argv[1]).mtimeMs/1000)))' "$d/preview.json" 2>/dev/null)" ;; esac
-    case "$started" in ''|*[!0-9]*) started="$now" ;; esac
-    age=$((now - started))
-
-    pid_ownership "$pid" "$d"; dstate=$?
-    action=''; reason=''; lgone=''
-    lp="$(rec "$d" launcher_pid 2>/dev/null)"; ls_rec="$(rec "$d" launcher_started 2>/dev/null)"
-    case "$lp" in ''|*[!0-9]*) lp='' ;; esac
-    # The launcher is ADVISORY (the immediate parent of start, often a short-lived
-    # shell): a gone one is reported, never grounds for a signal by itself.
-    if [ -n "$lp" ] && [ -n "$ls_rec" ]; then
-      cur="$(proc_lstart "$lp")"
-      if [ -z "$cur" ]; then lgone="launcher pid $lp is gone"
-      elif [ "$cur" != "$ls_rec" ]; then lgone="launcher pid $lp was reused (started \"$cur\", recorded \"$ls_rec\")"
+    (
+      trap release_lock EXIT
+      if [ "$dry" -eq 1 ]; then
+        # Observation needs no lock mutation. A busy preview is reported without
+        # reading its transient record; a legacy dry run creates no registry.
+        if [ -d "$parent/.preview-registry/$name.lock" ]; then
+          echo "$name: skip (preview operation locked)"; exit 0
+        fi
+      else
+        acquire_lock "$d"
       fi
-    fi
-    stale=0; [ "$age" -gt "$maxage" ] && stale=1
-    forceable=0; [ "$force" -eq 1 ] && [ -n "$lgone" ] && [ "$age" -ge "$minage" ] && forceable=1
-    if [ "$dstate" -eq 1 ]; then
-      action="clean"; reason="daemon pid $pid is not running"
-    elif [ "$dstate" -eq 4 ]; then
-      note="daemon pid $pid now belongs to another process; the preview is dead"
-      if [ "$stale" -eq 1 ]; then action="remove"; reason="$note; older than max age (${age}s > ${maxage}s)"
-      elif [ "$forceable" -eq 1 ]; then action="remove"; reason="$note; $lgone, --force past ${minage}s"
-      else echo "$name: report: $note (dir kept until older than ${maxage}s, age ${age}s)"; continue; fi
-    elif [ "$stale" -eq 1 ]; then
-      action="stop+clean"; reason="older than max age (${age}s > ${maxage}s)"
-    elif [ "$forceable" -eq 1 ]; then
-      action="stop+clean"; reason="$lgone, --force past ${minage}s (age ${age}s)"
-    elif [ -n "$lgone" ]; then
-      if [ "$force" -eq 1 ]; then echo "$name: report: $lgone; --force grace not reached (age ${age}s < ${minage}s); kept"
-      else echo "$name: report: $lgone (advisory; pass --force to stop+clean once older than ${minage}s); kept"; fi
-      continue
-    else
-      if [ -n "$lp" ] && [ -n "$ls_rec" ]; then echo "$name: keep (launcher pid $lp alive, age ${age}s <= ${maxage}s)"
-      else echo "$name: keep (legacy record without launcher fields; daemon alive, age ${age}s <= ${maxage}s)"; fi
-      continue
-    fi
+      pid="$(rec "$d" pid 2>/dev/null)"
+      case "$pid" in ''|*[!0-9]*) echo "$name: FAILED (preview.json has no usable pid; not touching it)"; exit 1 ;; esac
 
-    if [ "$dry" -eq 1 ]; then echo "$name: would $action ($reason)"; continue; fi
-    if [ "$action" = remove ]; then out="$( ( cmd_remove_dead "$d" ) 2>&1 )"; rc=$?
-    else out="$( ( cmd_clean "$d" ) 2>&1 )"; rc=$?; fi
-    if [ "$rc" -eq 0 ]; then
-      echo "$name: $action ($reason): ok"
-    else
-      echo "$name: $action ($reason): FAILED rc=$rc: $(printf '%s' "$out" | tail -n 1)"
-      if [ "$rc" -eq 4 ]; then worst=4; elif [ "$worst" -ne 4 ]; then worst=1; fi
-    fi
+      # Age: started_at (epoch s), else the record's mtime for legacy files.
+      started="$(rec "$d" started_at 2>/dev/null)"
+      case "$started" in ''|*[!0-9]*) started="$("$NODE_BIN/node" -e 'process.stdout.write(String(Math.floor(require("fs").statSync(process.argv[1]).mtimeMs/1000)))' "$d/preview.json" 2>/dev/null)" ;; esac
+      case "$started" in ''|*[!0-9]*) started="$now" ;; esac
+      age=$((now - started))
+
+      pid_ownership "$pid" "$d"; dstate=$?
+      action=''; reason=''; lgone=''
+      lp="$(rec "$d" launcher_pid 2>/dev/null)"; ls_rec="$(rec "$d" launcher_started 2>/dev/null)"
+      case "$lp" in ''|*[!0-9]*) lp='' ;; esac
+      # The launcher is ADVISORY (the immediate parent of start, often a short-lived
+      # shell): a gone one is reported, never grounds for a signal by itself.
+      if [ -n "$lp" ] && [ -n "$ls_rec" ]; then
+        cur="$(proc_lstart "$lp")"
+        if [ -z "$cur" ]; then lgone="launcher pid $lp is gone"
+        elif [ "$cur" != "$ls_rec" ]; then lgone="launcher pid $lp was reused (started \"$cur\", recorded \"$ls_rec\")"
+        fi
+      fi
+      stale=0; [ "$age" -gt "$maxage" ] && stale=1
+      forceable=0; [ "$force" -eq 1 ] && [ -n "$lgone" ] && [ "$age" -ge "$minage" ] && forceable=1
+      if [ "$dstate" -eq 1 ]; then
+        action="clean"; reason="daemon pid $pid is not running"
+      elif [ "$dstate" -eq 4 ]; then
+        note="daemon pid $pid now belongs to another process; the preview is dead"
+        if [ "$stale" -eq 1 ]; then action="remove"; reason="$note; older than max age (${age}s > ${maxage}s)"
+        elif [ "$forceable" -eq 1 ]; then action="remove"; reason="$note; $lgone, --force past ${minage}s"
+        else echo "$name: report: $note (dir kept until older than ${maxage}s, age ${age}s)"; exit 0; fi
+      elif [ "$stale" -eq 1 ]; then
+        action="stop+clean"; reason="older than max age (${age}s > ${maxage}s)"
+      elif [ "$forceable" -eq 1 ]; then
+        action="stop+clean"; reason="$lgone, --force past ${minage}s (age ${age}s)"
+      elif [ -n "$lgone" ]; then
+        if [ "$force" -eq 1 ]; then echo "$name: report: $lgone; --force grace not reached (age ${age}s < ${minage}s); kept"
+        else echo "$name: report: $lgone (advisory; pass --force to stop+clean once older than ${minage}s); kept"; fi
+        exit 0
+      else
+        if [ -n "$lp" ] && [ -n "$ls_rec" ]; then echo "$name: keep (launcher pid $lp alive, age ${age}s <= ${maxage}s)"
+        else echo "$name: keep (legacy record without launcher fields; daemon alive, age ${age}s <= ${maxage}s)"; fi
+        exit 0
+      fi
+
+      if [ "$dry" -eq 1 ]; then echo "$name: would $action ($reason)"; exit 0; fi
+      if [ "$action" = remove ]; then out="$( ( cmd_remove_dead "$d" ) 2>&1 )"; rc=$?
+      else out="$( ( cmd_clean "$d" ) 2>&1 )"; rc=$?; fi
+      if [ "$rc" -eq 0 ]; then
+        echo "$name: $action ($reason): ok"
+      else
+        echo "$name: $action ($reason): FAILED rc=$rc: $(printf '%s' "$out" | tail -n 1)"
+        exit "$rc"
+      fi
+    ); rc=$?
+    if [ "$rc" -eq 4 ]; then worst=4; elif [ "$rc" -ne 0 ] && [ "$worst" -ne 4 ]; then worst=1; fi
   done
   [ "$n" -gt 0 ] || echo "no previews to sweep under $parent"
   return "$worst"
@@ -487,6 +616,7 @@ cleanup_start() {
     echo "preview-daemon: pid $PID_G survived SIGTERM; leaving $SMOKE_G in place" >&2
   elif [ -z "$RESTART_DIR" ]; then
     rm -rf -- "$SMOKE_G"
+    remove_registry_entry "$SMOKE_G"
   fi
 }
 
@@ -509,7 +639,7 @@ check_patch() {
   [ "${2:-patch}" = create ] || [ -f "$1" ] || die "config file not found: $1" 2
   "$NODE_BIN/node" -e '
     const fs = require("fs")
-    const [, f, allowed, ALLOWED_ENTRY, mode, smoke, token, port, stubAcp, nodeBin, root, banned] = process.argv
+    const [, f, allowed, ALLOWED_ENTRY, mode, smoke, token, port, stubAcp, nodeBin, root, banned, registry] = process.argv
     const base = (t, p) => ({ apiToken: t, port: Number(p), host: "127.0.0.1", tunnel: "none",
       cwd: smoke + "/fixture", workspaceRoots: [smoke + "/fixture"],
       sessionCi: { watch: false }, controlRoomRunnerIncludeGithub: false })
@@ -523,6 +653,7 @@ check_patch() {
     catch (e) { console.error("preview-daemon: --config-patch is not valid JSON: " + e.message); process.exit(2) }
     if (v === null || typeof v !== "object" || Array.isArray(v)) {
       console.error("preview-daemon: --config-patch must be a JSON object"); process.exit(2) }
+    const validated = structuredClone(v)
     const isObj = x => x !== null && typeof x === "object" && !Array.isArray(x)
     const refuse = m => { console.error("preview-daemon: REFUSING " + (mode === "restart" ? "restart config" : "--config-patch") + ": " + m); process.exit(2) }
     if (mode === "restart") {
@@ -535,6 +666,9 @@ check_patch() {
         if (!Number.isSafeInteger(rec.pid) || rec.pid <= 1 || !Number.isInteger(rec.port) ||
             rec.port < 1 || rec.port > 65535 || banned.split(" ").map(Number).includes(rec.port) ||
             rec.configDir !== smoke + "/config" || rec.fixture !== smoke + "/fixture") refuse("invalid preview record")
+        const creation = JSON.parse(fs.readFileSync(registry + "/" + require("path").basename(smoke) + ".json", "utf8"))
+        if (creation.tokenHash !== require("crypto").createHash("sha256").update(origin.apiToken).digest("hex") ||
+            creation.stubAcp !== origin.stubAcp) refuse("origin does not match creation record")
         const fixed = base(origin.apiToken, rec.port)
         for (const k of Object.keys(fixed)) {
           if (JSON.stringify(v[k]) !== JSON.stringify(fixed[k])) refuse("changed script-owned key: " + k)
@@ -566,20 +700,22 @@ check_patch() {
         const xs = Object.keys(e).filter(k => !fields.includes(k))
         if (xs.length) refuse("providers.anthropicCompatible[" + n + "] field(s) not in the entry allowlist (" + fields.join(", ") + "): " + xs.join(", "))
       }
-    }' \
-    "$1" "$ALLOWED_KEYS" "$ALLOWED_ENTRY_FIELDS" "${2:-patch}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "$NODE_BIN" "$ROOT" "$BANNED_PORTS" || exit 2
+    }
+    if (mode === "restart") process.stdout.write(JSON.stringify(validated))' \
+    "$1" "$ALLOWED_KEYS" "$ALLOWED_ENTRY_FIELDS" "${2:-patch}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "$NODE_BIN" "$ROOT" "$BANNED_PORTS" "$REGISTRY_DIR" || exit 2
 }
 
 cmd_restart() {
   [ $# -ge 1 ] && [ -n "$1" ] || usage
-  RESTART_DIR="$1"; shift
+  RESTART_DIR="$(canonical_dir "$1")" || exit $?; shift
   # Restart accepts only the head assertion; overlays belong to a fresh start.
   if [ $# -gt 0 ]; then [ $# -eq 2 ] && [ "$1" = --expect-head ] || usage; fi
   cmd_start "$@"
 }
 
 cmd_start() {
-  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture=''
+  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' old_pid='' listener=''
+  umask 077
   while [ $# -gt 0 ]; do
     case "$1" in
       --expect-head) [ $# -ge 2 ] || usage; expect_head="$2"; shift 2 ;;
@@ -600,9 +736,24 @@ cmd_start() {
   NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found (install node@22 or set PREVIEW_DAEMON_NODE_DIR)" 1
   [ -z "$patch" ] || check_patch "$patch"
   if [ -n "$RESTART_DIR" ]; then
-    guard_removable "$RESTART_DIR" 2
-    smoke="$(canonical_dir "$RESTART_DIR")" || exit $?
-    check_patch "$smoke/config/config.json" restart "$smoke"
+    smoke="$RESTART_DIR"
+    acquire_lock "$smoke"
+    guard_removable "$smoke" 2
+    validated_config="$(check_patch "$smoke/config/config.json" restart "$smoke")" || exit 2
+    # A valid override may name our own listener, which stop will free. Any
+    # other occupied port must be refused while the old preview is still healthy.
+    old_pid="$(rec "$smoke" pid)"
+    if [ -n "${PREVIEW_DAEMON_PORT:-}" ]; then
+      listener="$(port_listener_pids "$PREVIEW_DAEMON_PORT")"
+      if [ -n "$listener" ]; then
+        if [ "$listener" != "$old_pid" ] || ! pid_ownership "$old_pid" "$smoke"; then
+          die "port $PREVIEW_DAEMON_PORT already has another listener; refusing" 2
+        fi
+      fi
+      port="$PREVIEW_DAEMON_PORT"
+    else
+      port="$(pick_port)" || die "cannot select preview port" 1
+    fi
   fi
   if [ "$stub_acp" -eq 1 ]; then
     acp_fixture="$ROOT/packages/server/tests/fixtures/fake-acp-agent.js"
@@ -623,6 +774,7 @@ cmd_start() {
   [ -n "${HOME:-}" ] && [ -d "$HOME" ] || die "HOME is not a directory" 1
   local home_real; home_real="$(cd "$HOME" && pwd -P)"
   parent="${PREVIEW_DAEMON_PARENT:-$HOME/chroxy-previews}"
+  validate_path_spelling "$parent"
   if [ -z "$RESTART_DIR" ]; then mkdir -p -- "$parent" || die "cannot create $parent" 1; fi
   parent="$(cd "$parent" && pwd -P)" || die "cannot enter $parent" 1
   case "$parent/" in
@@ -642,20 +794,30 @@ cmd_start() {
 
   if [ -n "$RESTART_DIR" ]; then
     cmd_stop "$smoke" >&2
+    guard_removable "$smoke" 2
     SMOKE_G="$smoke"
   fi
   # From here on, anything that goes wrong or interrupts us removes the scratch
   # dir for a fresh start, and stops the daemon we launched. Restart retains state.
-  trap cleanup_start EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
   if [ -z "$RESTART_DIR" ]; then
     smoke="$(mktemp -d "$parent/${MARKER}XXXXXX")" || die "mktemp failed" 1
     SMOKE_G="$smoke"
     smoke="$(cd "$smoke" && pwd -P)" || die "cannot enter $smoke" 1
     SMOKE_G="$smoke"
+    acquire_lock "$smoke"
+    token="$("$NODE_BIN/node" -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')" \
+      || die "could not generate a token" 1
+    "$NODE_BIN/node" -e '
+      const fs=require("fs"), path=require("path"), crypto=require("crypto"), [,smoke,registry,token,stubAcp]=process.argv
+      const s=fs.lstatSync(smoke)
+      fs.writeFileSync(registry+"/"+path.basename(smoke)+".json", JSON.stringify({
+        smoke, name:path.basename(smoke), dev:s.dev, ino:s.ino, uid:s.uid,
+        createdAt:Date.now(), stubAcp:stubAcp === "1",
+        tokenHash:crypto.createHash("sha256").update(token).digest("hex")
+      }), {mode:0o600, flag:"wx"})' "$smoke" "$REGISTRY_DIR" "$token" "$stub_acp" || die "cannot record preview creation" 1
     mkdir -p "$smoke/config" "$smoke/home" "$smoke/tmp" "$smoke/fixture" "$smoke/bin" || die "mkdir failed" 1
 
+    # shellcheck disable=SC2086 # git emits the whitespace-separated variable names to unset
     # Fixture repo: one committed file. Ambient GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/
     # GIT_CONFIG_PARAMETERS (git hooks, `rebase -x`) would aim these calls at the
     # CALLER's repo, so every repo-local variable git knows is unset first. The caller's git config (hooks, signing,
@@ -680,19 +842,24 @@ cmd_start() {
   fi
 
   # The port is chosen as late as possible, right before launch.
-  port="$(pick_port)"; rc=$?
-  [ "$rc" -eq 0 ] && [ -n "$port" ] || exit "$([ "$rc" -eq 2 ] && echo 2 || echo 1)"
+  if [ -z "$RESTART_DIR" ]; then
+    port="$(pick_port)"; rc=$?
+    [ "$rc" -eq 0 ] && [ -n "$port" ] || exit "$([ "$rc" -eq 2 ] && echo 2 || echo 1)"
+  fi
   case "$port" in 8765) die "port 8765 selected; refusing" 2 ;; esac
 
   cfg="$smoke/config/config.json"
   if [ -n "$RESTART_DIR" ]; then
     "$NODE_BIN/node" -e '
-      const fs = require("fs"), [, f, p] = process.argv, c = JSON.parse(fs.readFileSync(f, "utf8"))
-      c.port = Number(p); fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 })' "$cfg" "$port" \
+      const fs = require("fs"), [, f, p] = process.argv, c = JSON.parse(fs.readFileSync(0, "utf8"))
+      c.port = Number(p)
+      const tmp = f + "." + require("crypto").randomBytes(16).toString("hex")
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(c, null, 2) + "\n", { mode: 0o600, flag: "wx" })
+        fs.renameSync(tmp, f)
+      } finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) }' "$cfg" "$port" <<<"$validated_config" \
       || die "could not update preview port" 1
   else
-    token="$("$NODE_BIN/node" -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')" \
-      || die "could not generate a token" 1
     ( umask 077
       check_patch "$cfg" create "$smoke" "$token" "$port" "$stub_acp" ) \
       || die "could not write config.json" 1
@@ -731,7 +898,13 @@ cmd_start() {
     chmod 600 "$cfg"
   fi
 
+  # Revalidate after stop/build/writes. Opening the checked log once and retaining
+  # its FD avoids a later shell redirect following a replaced pathname.
   log="$smoke/daemon.log"
+  verify_creation "$smoke"
+  [ -z "$RESTART_DIR" ] || guard_removable "$smoke" 2
+  exec 3>"$log" || die "cannot open preview log" 1
+  verify_creation "$smoke"
   # The allowlist. `env -i` empties the environment; only these names exist in
   # the daemon. Do NOT turn this into an `env -u` denylist (#8305).
   nohup env -i \
@@ -745,8 +918,9 @@ cmd_start() {
     CHROXY_DISABLE_KEYCHAIN=1 \
     CHROXY_CRED_DISABLE_KEYCHAIN=1 \
     "$NODE_BIN/node" "$cli" start -c "$cfg" --tunnel none --skip-checks --no-supervisor --host 127.0.0.1 \
-    </dev/null >"$log" 2>&1 &
+    </dev/null >&3 2>&1 3>&- &
   pid=$!
+  exec 3>&-
   PID_G="$pid"
 
   fail_start() {
@@ -770,7 +944,11 @@ cmd_start() {
     const [, out, pid, port, configDir, fixture, head, startedAt, lpid, lstart] = process.argv
     const rec = { pid: Number(pid), port: Number(port), configDir, fixture, head, started_at: Number(startedAt) }
     if (lpid && lstart) { rec.launcher_pid = Number(lpid); rec.launcher_started = lstart }
-    require("fs").writeFileSync(out, JSON.stringify(rec, null, 2) + "\n")' \
+    const fs=require("fs"), tmp=out+"."+require("crypto").randomBytes(16).toString("hex")
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(rec, null, 2) + "\n", {mode:0o600, flag:"wx"})
+      fs.renameSync(tmp,out)
+    } finally { if(fs.existsSync(tmp)) fs.unlinkSync(tmp) }' \
     "$smoke/preview.json" "$pid" "$port" "$smoke/config" "$smoke/fixture" "$head" "$(date +%s)" "$launcher_pid" "$launcher_started" \
     || fail_start "could not write preview.json"
 
@@ -792,11 +970,15 @@ cmd_start() {
     || fail_start "listener on :$port is [${listeners:-none}], not the launched pid $pid"
 
   START_OK=1
-  trap - EXIT INT TERM
   echo "SMOKE=$smoke"
   echo "URL=http://127.0.0.1:$port"
   echo "HEAD=$head"
 }
+
+trap 'cleanup_start; release_lock' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+[ -z "${PREVIEW_DAEMON_DIR:-}" ] || validate_path_spelling "$PREVIEW_DAEMON_DIR"
 
 case "${1:-}" in
   start|restart|url|status|stop|clean|sweep) preflight ;;

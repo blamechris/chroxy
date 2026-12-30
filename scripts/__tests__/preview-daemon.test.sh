@@ -34,6 +34,7 @@
 # Exit status: 0 if all cases pass, 1 otherwise.
 
 set -uo pipefail
+umask 077
 
 # shellcheck disable=SC1007 # deliberate CDPATH= reset for this one command
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)"
@@ -42,7 +43,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=210
+EXPECTED_CASES=251
 
 PASS=0
 FAIL=0
@@ -87,21 +88,65 @@ untrack() {
   for sp in ${SPAWNED[@]+"${SPAWNED[@]}"}; do [ "$sp" = "$1" ] || keep+=("$sp"); done
   SPAWNED=(${keep[@]+"${keep[@]}"})
 }
+# Independent append-only harness ledger, outside every mutable preview. Stubs
+# self-register BEFORE reading config; helpers register immediately after spawn.
+# Registration precedes any stub work. Cleanup closes registration, then renames
+# the workspace before its final ledger read: late arrivals cannot start serving
+# or append after that stable snapshot (their original paths no longer exist).
+cat >"$WORK/stubs/register.js" <<'JS'
+const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process')
+module.exports = (pid = process.pid) => {
+  const tracker = path.resolve(__dirname, '../stub-pids')
+  const started = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().replace(/ +/g, ' ')
+  if (!started) {
+    if (pid === process.pid) throw Error('cannot track stub identity')
+    return
+  }
+  fs.appendFileSync(tracker, JSON.stringify({ pid, started }) + '\n', { mode: 0o600 })
+  if (fs.existsSync(path.resolve(__dirname, '../.closing')) || !fs.existsSync(tracker)) process.exit(75)
+}
+JS
+track_pid() { node -e 'require(process.argv[1])(Number(process.argv[2]))' "$WORK/stubs/register.js" "$1"; }
+
+# Call only as a background job: register the wrapper PID before exec preserves
+# that PID/start time for the actual helper. Closing registration aborts exec.
+tracked_helper() {
+  exec bash -c '
+    register="$1"; shift
+    node -e "require(process.argv[1])(Number(process.argv[2]))" "$register" "$$" || exit $?
+    exec "$@"
+  ' _ "$WORK/stubs/register.js" "$@"
+}
+
+terminate_tracked() {
+  node -e '
+    const fs=require("fs"), {spawnSync}=require("child_process"), f=process.argv[1]
+    const records=fs.existsSync(f)?fs.readFileSync(f,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse):[]
+    const same=r=>{
+      const start=spawnSync("ps",["-o","lstart=","-p",String(r.pid)],{encoding:"utf8"}).stdout.trim().replace(/ +/g," ")
+      const state=spawnSync("ps",["-o","stat=","-p",String(r.pid)],{encoding:"utf8"}).stdout.trim()
+      return start===r.started && !state.startsWith("Z")
+    }
+    const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+    ;(async()=>{
+      for(const r of records)if(same(r)){try{process.kill(r.pid,"SIGTERM")}catch(e){if(e.code!=="ESRCH")throw e}}
+      for(let i=0;i<50 && records.some(same);i++)await sleep(100)
+      const left=records.filter(same)
+      if(left.length){console.error("tracked processes survived; preserving workspace: "+JSON.stringify(left));process.exitCode=1}
+    })().catch(e=>{console.error(e);process.exitCode=1})
+  ' "$WORK/stub-pids"
+}
 cleanup() {
-  [ -n "$DECOY_PID" ] && kill "$DECOY_PID" 2>/dev/null
-  [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null
-  # Fake launchers / foreign sleeps the sweep cases spawned (reparented to init, so
-  # their command lines do not necessarily mention $WORK).
-  local sp
-  for sp in ${SPAWNED[@]+"${SPAWNED[@]}"}; do kill "$sp" 2>/dev/null; done
-  # Every scratch daemon the script itself started, stopped by the script's own
-  # `clean` (it kills the recorded pid and removes the dir). A case that fails or
-  # exits early between `start` and its `clean` would otherwise leave the daemon
-  # without a recorded-PID cleanup (#9463).
-  local d
-  for d in "$HOME_T"/chroxy-previews/chroxy-smoke.*; do
-    [ -d "$d" ] && env HOME="$HOME_T" bash "$PD" clean "$d" >/dev/null 2>&1
-  done
+  # Never depend on preview.json: tests deliberately corrupt it while live.
+  # Preserve all recovery metadata if an identity-verified process survives.
+  : >"$WORK/.closing"
+  terminate_tracked || return 1
+  # Atomic rename freezes the ledger namespace before the final read. A stub
+  # registering late either appears in that read or fails before doing any work.
+  local retired="$WORK.retired"
+  mv -- "$WORK" "$retired" || return 1
+  WORK="$retired"
+  terminate_tracked || return 1
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -117,11 +162,25 @@ make_stub() { # <mode> -> path
   cat >"$f" <<'JS'
 const fs = require('fs'), http = require('http'), path = require('path')
 const { spawn } = require('child_process')
+require('./register.js')()
 const MODE = '__MODE__'
 const isChild = process.argv.includes('--child')
 const cfg = JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('-c') + 1], 'utf8'))
 const dir = process.env.CHROXY_CONFIG_DIR
 if (cfg.port === 8765) { console.error('stub: refusing to bind 8765'); process.exit(9) }
+if (MODE === 'rewrite-on-stop' || MODE === 'replace-on-stop' || MODE === 'symlink-on-stop') {
+  process.on('SIGTERM', () => {
+    const smoke = path.dirname(dir)
+    if (MODE === 'rewrite-on-stop') {
+      cfg.noAuth = true
+      fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg))
+    } else if (MODE === 'replace-on-stop') {
+      fs.renameSync(smoke, smoke + '.held')
+      fs.cpSync(smoke + '.held', smoke, { recursive: true, verbatimSymlinks: true })
+    } else fs.symlinkSync('/nonexistent-preview-target', path.join(smoke, 'home/escape'))
+    process.exit(0)
+  })
+}
 const serve = () => http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"status":"ok"}')
 }).listen(cfg.port, cfg.host)
@@ -265,7 +324,8 @@ grep -qF "token $TOKEN_LEN chars" <<<"$DRY" && pass "smoke-test.mjs read the tok
 # 3. stop
 # =========================================================================
 # 3a. PID guard: point the record at a process whose command line lacks $SMOKE.
-sleep 300 & DECOY_PID=$!
+tracked_helper sleep 300 & DECOY_PID=$!
+track_pid "$DECOY_PID"
 cp "$PJ" "$WORK/preview.json.bak"
 node -e 'const f=process.argv[1],r=JSON.parse(require("fs").readFileSync(f,"utf8"));r.pid=Number(process.argv[2]);require("fs").writeFileSync(f,JSON.stringify(r))' "$PJ" "$DECOY_PID"
 pd stop "$SMOKE" >"$WORK/stop.out" 2>&1; RC=$?
@@ -273,7 +333,8 @@ pd stop "$SMOKE" >"$WORK/stop.out" 2>&1; RC=$?
 kill -0 "$DECOY_PID" 2>/dev/null && pass "stop killed nothing when it refused (decoy still alive)" || fail "stop killed nothing when it refused (decoy still alive)"
 kill -0 "$PID" 2>/dev/null && pass "the real daemon is untouched by a refused stop" || fail "the real daemon is untouched by a refused stop"
 # A decoy whose command line merely MENTIONS $SMOKE/ is still not ours.
-node -e "setTimeout(() => {}, 300000)" "$SMOKE/config/config.json" & MENTION_PID=$!
+node -e 'require(process.argv[1])();setTimeout(() => {}, 300000)' "$WORK/stubs/register.js" "$SMOKE/config/config.json" & MENTION_PID=$!
+track_pid "$MENTION_PID"
 node -e 'const f=process.argv[1],r=JSON.parse(require("fs").readFileSync(f,"utf8"));r.pid=Number(process.argv[2]);require("fs").writeFileSync(f,JSON.stringify(r))' "$PJ" "$MENTION_PID"
 pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 4 ] && kill -0 "$MENTION_PID" 2>/dev/null && pass "stop refuses a PID whose command line only mentions \$SMOKE (exact shape required)" || fail "stop refuses a PID whose command line only mentions \$SMOKE (exact shape required)" "rc=$RC"
@@ -342,6 +403,75 @@ restart_refused() {
   if [ "$rc" -eq 2 ] && [ "$before" = "$after" ] && [ ! -s "$WORK/refuse.out" ]; then pass "$label";
   else fail "$label" "rc=$rc $(cat "$WORK/refuse.err")"; fi
 }
+# The authority contains identity + a hash, never the bearer token.
+REGISTRY="$HOME_T/chroxy-previews/.preview-registry"
+CREATION="$REGISTRY/$(basename "$SMOKE").json"
+ok "creation registry binds device/inode/owner and token hash outside the preview" "invalid creation record" -- node -e '
+  const fs=require("fs"),crypto=require("crypto"),[s,f]=process.argv.slice(1),r=JSON.parse(fs.readFileSync(f)),st=fs.statSync(s),t=JSON.parse(fs.readFileSync(s+"/config/config.json")).apiToken;
+  if(r.smoke!==s||r.name!==require("path").basename(s)||r.dev!==st.dev||r.ino!==st.ino||r.uid!==st.uid||!r.createdAt||r.tokenHash!==crypto.createHash("sha256").update(t).digest("hex")||fs.readFileSync(f,"utf8").includes(t)||(fs.statSync(f).mode&511)!==384||(fs.statSync(require("path").dirname(f)).mode&511)!==448)process.exit(1)' "$SMOKE" "$CREATION"
+mv "$CREATION" "$WORK/held-creation"
+restart_refused "restart refuses missing out-of-tree provenance despite valid marker" "$SMOKE"
+mv "$WORK/held-creation" "$CREATION"
+cp "$CREATION" "$WORK/creation.bak"
+for field in dev ino uid smoke; do
+  node -e 'const fs=require("fs"),f=process.argv[1],k=process.argv[2],r=JSON.parse(fs.readFileSync(f));r[k]=k==="smoke"?r[k]+"x":r[k]+1;fs.writeFileSync(f,JSON.stringify(r))' "$CREATION" "$field"
+  restart_refused "restart refuses changed creation identity $field" "$SMOKE"
+  cp "$WORK/creation.bak" "$CREATION"
+done
+# Even matching in-tree tokens cannot forge the out-of-tree hash.
+cp "$CFG" "$WORK/token-config.bak"; cp "$SMOKE/.preview-origin.json" "$WORK/token-origin.bak"
+node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){const r=JSON.parse(fs.readFileSync(f));r.apiToken="a".repeat(48);fs.writeFileSync(f,JSON.stringify(r))}' "$CFG" "$SMOKE/.preview-origin.json"
+restart_refused "restart refuses matching forged in-tree tokens" "$SMOKE"
+cp "$WORK/token-config.bak" "$CFG"; cp "$WORK/token-origin.bak" "$SMOKE/.preview-origin.json"
+# Preserve both newline spellings as real directory names: command substitution
+# must never turn them into an accepted neighbouring preview.
+for suffix in $'\n' $'\nembedded'; do
+  NEWLINE_DIR="$SMOKE$suffix"
+  cp -R "$SMOKE" "$NEWLINE_DIR"
+  restart_refused "restart refuses smoke name containing $(printf %q "$suffix")" "$NEWLINE_DIR"
+  PREVIEW_DAEMON_DIR="$NEWLINE_DIR" restart_refused "restart refuses PREVIEW_DAEMON_DIR containing $(printf %q "$suffix")" "$SMOKE"
+  rm -rf "$NEWLINE_DIR"
+done
+for spelling in "$SMOKE/" "$SMOKE/../$(basename "$SMOKE")" "${SMOKE#/}" "$SMOKE"$'\t'; do
+  restart_refused "restart refuses ambiguous spelling $(printf %q "$spelling")" "$spelling"
+done
+for rel in .preview-origin.json config/config.json config/stub-env.json; do
+  chmod 644 "$SMOKE/$rel"
+  restart_refused "restart refuses readable token-bearing $rel" "$SMOKE"
+  chmod 600 "$SMOKE/$rel"
+done
+for rel in '' /config /home /tmp; do
+  chmod 755 "$SMOKE$rel"
+  restart_refused "restart refuses exposed directory smoke$rel" "$SMOKE"
+  chmod 700 "$SMOKE$rel"
+done
+# A lock held by this harness is live; no script operation may interleave.
+LOCK="$REGISTRY/$(basename "$SMOKE").lock"
+mkdir -m 700 "$LOCK"
+LSTART="$(ps -o lstart= -p $$ | sed -e 's/^ *//' -e 's/ *$//' -e 's/  */ /g')"
+mkdir -m 700 "$LOCK/owner.$$.$LSTART"
+restart_refused "restart refuses a live operation lock without tree changes" "$SMOKE"
+for operation in stop clean; do
+  pd "$operation" "$SMOKE" >/dev/null 2>&1; RC=$?
+  [ "$RC" -eq 2 ] && [ -d "$SMOKE" ] && pass "$operation honours the preview operation lock" || fail "$operation honours the preview operation lock" "rc=$RC"
+done
+PREVIEW_DAEMON_MAX_AGE=1 pd sweep >"$WORK/locked-sweep.out" 2>&1; RC=$?
+[ "$RC" -ne 0 ] && [ -d "$SMOKE" ] && pass "sweep honours the preview operation lock" || fail "sweep honours the preview operation lock" "rc=$RC"
+# PID reuse is stale, even when that PID is currently alive; no signal is sent.
+rmdir "$LOCK/owner.$$.$LSTART"
+mkdir -m 700 "$LOCK/owner.$$.Mon Jan 1 00:00:00 2001"
+pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 0 ] && [ ! -d "$LOCK" ] && pass "stale lock is reclaimed by PID and start time without signalling its reused PID" || fail "stale lock is reclaimed by PID and start time without signalling its reused PID" "rc=$RC"
+mkdir -m 700 "$LOCK" "$LOCK/owner.999999.Mon Jan 1 00:00:00 2001"
+pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 0 ] && [ ! -e "$LOCK" ] && pass "a dead PID operation lock is reclaimed" || fail "a dead PID operation lock is reclaimed" "rc=$RC"
+for round in $(seq 1 8); do
+  tracked_helper env HOME="$HOME_T" bash "$PD" stop "$SMOKE" >"$WORK/lock-$round.out" 2>&1 &
+  track_pid "$!"
+done
+wait
+pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 0 ] && [ ! -e "$LOCK" ] && pass "ordinary concurrent lock contenders leave no stranded ownerless lock" || fail "ordinary concurrent lock contenders leave no stranded ownerless lock" "rc=$RC"
 cp "$PJ" "$WORK/restart-record.bak"
 restart_refused "restart refuses an empty smoke path" ""
 mkdir -p "$WORK/chroxy-smoke.outside/config"
@@ -364,7 +494,7 @@ restart_refused "restart refuses a world-writable smoke directory" "$SMOKE"
 chmod 700 "$SMOKE"
 chmod 770 "$SMOKE/config"
 restart_refused "restart refuses a group-writable config directory" "$SMOKE"
-chmod 755 "$SMOKE/config"
+chmod 700 "$SMOKE/config"
 cp "$CFG" "$WORK/current-config.bak"
 cp "$SMOKE/.preview-origin.json" "$WORK/origin.bak"
 node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){const c=JSON.parse(fs.readFileSync(f));c.apiToken=[c.apiToken];fs.writeFileSync(f,JSON.stringify(c))}' "$CFG" "$SMOKE/.preview-origin.json"
@@ -409,17 +539,128 @@ CLI="$STUB_WRONGROOT" pd restart "$SMOKE" >/dev/null 2>&1; RC=$?
 pd restart "$SMOKE" >/dev/null 2>"$WORK/retry.err"; RC=$?
 [ "$RC" -eq 0 ] && pd status "$SMOKE" >/dev/null 2>&1 \
   && pass "the same home can be retried after a failed restart" || fail "the same home can be retried after a failed restart" "rc=$RC $(cat "$WORK/retry.err")"
+# A busy override must not sacrifice the healthy old listener; its own port works.
+PID="$(json "$PJ" pid)"; OWN_PORT="$(json "$PJ" port)"
+tracked_helper node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>console.log(s.address().port))' >"$WORK/restart-busy.port" &
+LISTENER_PID=$!; track_pid "$LISTENER_PID"
+for _ in $(seq 1 50); do [ -s "$WORK/restart-busy.port" ] && break; sleep 0.1; done
+BUSY="$(cat "$WORK/restart-busy.port")"
+PREVIEW_DAEMON_PORT="$BUSY" restart_refused "occupied override is refused before stopping a running preview" "$SMOKE"
+pd status "$SMOKE" >/dev/null 2>&1 && [ "$(json "$PJ" pid)" = "$PID" ] \
+  && pass "occupied override leaves the old PID running and healthy" || fail "occupied override leaves the old PID running and healthy"
+kill "$LISTENER_PID"; wait "$LISTENER_PID" 2>/dev/null; LISTENER_PID=''
+PREVIEW_DAEMON_PORT="$OWN_PORT" pd restart "$SMOKE" >"$WORK/own-port.out" 2>"$WORK/own-port.err"; RC=$?
+[ "$RC" -eq 0 ] && [ "$(json "$PJ" port)" = "$OWN_PORT" ] && pd status "$SMOKE" >/dev/null 2>&1 \
+  && pass "restart allows its own current listener as the port override" || fail "restart allows its own current listener as the port override" "rc=$RC $(cat "$WORK/own-port.err")"
 # Invalid input must not even stop an existing healthy preview.
 PID="$(json "$PJ" pid)"
 node -e 'const fs=require("fs"),f=process.argv[1],c=JSON.parse(fs.readFileSync(f));c.noAuth=true;fs.writeFileSync(f,JSON.stringify(c))' "$CFG"
 restart_refused "invalid config is refused before stopping a running preview" "$SMOKE"
 kill -0 "$PID" 2>/dev/null && pass "a refused restart leaves the running daemon alive" || fail "a refused restart leaves the running daemon alive"
 
+# Stop can run code in the old process: never launch on what it rewrites.
+CLI="$(make_stub rewrite-on-stop)" pd start >"$WORK/stop-edit.out" 2>/dev/null
+EDIT_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/stop-edit.out")"
+pd restart "$EDIT_SMOKE" >/dev/null 2>"$WORK/stop-edit.err"; RC=$?
+if [ "$RC" -eq 0 ] && node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1]));if("noAuth" in c)process.exit(1)' "$EDIT_SMOKE/config/config.json" && pd status "$EDIT_SMOKE" >/dev/null 2>&1; then
+  pass "restart publishes the validated in-memory config despite stop-time edits"
+else fail "restart publishes the validated in-memory config despite stop-time edits" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+pd clean "$EDIT_SMOKE" >/dev/null 2>&1
+for mode in replace-on-stop symlink-on-stop; do
+  CLI="$(make_stub "$mode")" pd start >"$WORK/stop-edit.out" 2>/dev/null
+  EDIT_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/stop-edit.out")"
+  EDIT_PID="$(json "$EDIT_SMOKE/preview.json" pid)"
+  pd restart "$EDIT_SMOKE" >/dev/null 2>"$WORK/stop-edit.err"; RC=$?
+  if [ "$RC" -eq 2 ] && [ "$(json "$EDIT_SMOKE/preview.json" pid)" = "$EDIT_PID" ] && ! kill -0 "$EDIT_PID" 2>/dev/null; then
+    pass "restart aborts without launching after $mode changes the checked tree"
+  else fail "restart aborts without launching after $mode changes the checked tree" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+  if [ "$mode" = replace-on-stop ]; then rm -rf "$EDIT_SMOKE"; mv "$EDIT_SMOKE.held" "$EDIT_SMOKE"
+  else rm "$EDIT_SMOKE/home/escape"; fi
+  pd clean "$EDIT_SMOKE" >/dev/null 2>&1
+done
+
+# Exercise the ACTUAL exit/interrupt cleanup with a corrupted preview.json and
+# a live stub. Its independent ledger must be sufficient to terminate the stub.
+for interrupted_kind in daemon listener; do
+INT_WORK="$WORK/interrupted-harness-$interrupted_kind"; mkdir -p "$INT_WORK/stubs" "$INT_WORK/config"
+cp "$STUB_OK" "$INT_WORK/stubs/stub.js"
+cp "$WORK/stubs/register.js" "$INT_WORK/stubs/register.js"
+printf '{"port":0,"host":"127.0.0.1"}' >"$INT_WORK/config/config.json"
+{
+  echo '#!/usr/bin/env bash'
+  declare -f tracked_helper terminate_tracked cleanup
+  cat <<'SH'
+WORK="$1"
+trap cleanup EXIT
+trap 'exit 143' TERM
+if [ "$3" = daemon ]; then
+  CHROXY_CONFIG_DIR="$WORK/config" node "$WORK/stubs/stub.js" start -c "$WORK/config/config.json" >"$WORK/log" 2>&1 &
+else
+  tracked_helper node -e 'require("net").createServer().listen(0,"127.0.0.1",()=>console.log("listening"))' >"$WORK/log" 2>&1 &
+fi
+pid=$!
+# Deliberately interrupt BEFORE the parent registers this PID. The child has
+# already started real work and must be recoverable from its own registration.
+for _ in $(seq 1 50); do [ -s "$WORK/log" ] && break; sleep 0.1; done
+printf '%s\n' "$pid" >"$2"
+printf '{"pid":1}' >"$WORK/preview.json"
+kill -TERM $$
+SH
+} >"$WORK/interrupt-harness.sh"
+bash "$WORK/interrupt-harness.sh" "$INT_WORK" "$WORK/interrupted.pid" "$interrupted_kind"; RC=$?
+INT_PID="$(cat "$WORK/interrupted.pid")"
+if [ "$RC" -eq 143 ] && ! kill -0 "$INT_PID" 2>/dev/null && [ ! -d "$INT_WORK" ]; then
+  pass "interrupt cleanup terminates the $interrupted_kind despite a corrupted preview PID before removing its workspace"
+else fail "interrupt cleanup terminates the $interrupted_kind despite a corrupted preview PID before removing its workspace" "rc=$RC pid=$INT_PID"; fi
+done
+LATE_WORK="$WORK/late-registration"; mkdir -p "$LATE_WORK/stubs"
+cp "$WORK/stubs/register.js" "$LATE_WORK/stubs/register.js"
+cat >"$LATE_WORK/stubs/late.js" <<'JS'
+const fs=require('fs'), path=require('path')
+// Wait until cleanup closes registration, then register from already loaded code.
+const register=require('./register.js')
+fs.writeFileSync(path.resolve(__dirname,'../loaded'),String(process.pid))
+const poll=setInterval(()=>{
+  const root=path.resolve(__dirname,'..')
+  if(fs.existsSync(root+'/.closing') || !fs.existsSync(root)) {
+    clearInterval(poll)
+    register()
+    fs.writeFileSync(root+'/ESCAPED','late stub reached work')
+    setInterval(()=>{},1000)
+  }
+},5)
+JS
+node "$LATE_WORK/stubs/late.js" >"$WORK/late-registration.log" 2>&1 &
+LATE_PID=$!; track_pid "$LATE_PID"
+for _ in $(seq 1 50); do [ -s "$LATE_WORK/loaded" ] && break; sleep 0.1; done
+( WORK="$LATE_WORK"; cleanup ); RC=$?
+wait "$LATE_PID" 2>/dev/null
+[ "$RC" -eq 0 ] && ! kill -0 "$LATE_PID" 2>/dev/null && [ ! -d "$LATE_WORK" ] && [ ! -d "$LATE_WORK.retired" ] \
+  && pass "cleanup cannot lose a stub registering after teardown begins" || fail "cleanup cannot lose a stub registering after teardown begins" "rc=$RC pid=$LATE_PID"
+CLOSED_WORK="$WORK/closed-helper"; mkdir -p "$CLOSED_WORK/stubs"
+cp "$WORK/stubs/register.js" "$CLOSED_WORK/stubs/register.js"; touch "$CLOSED_WORK/.closing"
+(
+  WORK="$CLOSED_WORK"
+  tracked_helper bash -c 'touch "$1/ESCAPED"; sleep 300' _ "$WORK" &
+  wrapper=$!
+  wait "$wrapper"
+); RC=$?
+[ "$RC" -eq 75 ] && [ ! -e "$CLOSED_WORK/ESCAPED" ] && pass "helper bootstrap refuses work after cleanup closes registration" || fail "helper bootstrap refuses work after cleanup closes registration" "rc=$RC"
+# A reused PID must be ignored by that same cleanup implementation.
+tracked_helper sleep 300 & REUSED_PID=$!; track_pid "$REUSED_PID"
+(
+  WORK="$WORK/reused-pid-cleanup"; mkdir "$WORK"
+  printf '{"pid":%s,"started":"Mon Jan 1 00:00:00 2001"}\n' "$REUSED_PID" >"$WORK/stub-pids"
+  terminate_tracked
+); RC=$?
+[ "$RC" -eq 0 ] && kill -0 "$REUSED_PID" 2>/dev/null && pass "harness cleanup verifies process start time before signalling" || fail "harness cleanup verifies process start time before signalling"
+kill "$REUSED_PID"; wait "$REUSED_PID" 2>/dev/null
+
 # =========================================================================
 # 4. clean
 # =========================================================================
 pd clean "$SMOKE" >/dev/null 2>&1; RC=$?
-[ "$RC" -eq 0 ] && [ ! -e "$SMOKE" ] && pass "clean removes \$SMOKE (it holds the token)" || fail "clean removes \$SMOKE (it holds the token)" "rc=$RC exists=$([ -e "$SMOKE" ] && echo y || echo n)"
+[ "$RC" -eq 0 ] && [ ! -e "$SMOKE" ] && [ ! -e "$CREATION" ] && pass "clean removes \$SMOKE (it holds the token)" || fail "clean removes \$SMOKE (it holds the token)" "rc=$RC exists=$([ -e "$SMOKE" ] && echo y || echo n)"
 
 # clean on a running daemon stops it first.
 OUT="$(pd start 2>/dev/null)"; S2="$(printf '%s\n' "$OUT" | sed -n 's/^SMOKE=//p')"; P2="$(json "$S2/preview.json" pid)"
@@ -474,8 +715,9 @@ pd_eh start --expect-head "${EH_HEAD:0:12}" >/dev/null 2>"$WORK/dirty.err"; RC=$
 BEFORE="$(count_smoke_dirs)"
 PREVIEW_DAEMON_PORT=8765 pd start >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 2 ] && [ "$(count_smoke_dirs)" = "$BEFORE" ] && pass "start refuses port 8765 before creating anything" || fail "start refuses port 8765 before creating anything" "rc=$RC"
-node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port)})' >"$WORK/busy.port" &
+tracked_helper node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port)})' >"$WORK/busy.port" &
 LISTENER_PID=$!
+track_pid "$LISTENER_PID"
 for _ in $(seq 1 50); do [ -s "$WORK/busy.port" ] && break; sleep 0.1; done
 BUSY="$(cat "$WORK/busy.port")"
 PREVIEW_DAEMON_PORT="$BUSY" pd start >/dev/null 2>&1; RC=$?
@@ -495,10 +737,11 @@ env -i HOME="$HOME_T" PATH="$WORK/nolsof" /bin/bash "$PD" start >"$WORK/nolsof.o
 [ "$(count_smoke_dirs)" = "$BEFORE" ] && pass "the missing-lsof refusal created no scratch dir" || fail "the missing-lsof refusal created no scratch dir"
 
 # Trap: killing a start that is waiting on /health removes the dir and the daemon.
-( exec env HOME="$HOME_T" PREVIEW_DAEMON_SKIP_BUILD=1 PREVIEW_DAEMON_CLI="$STUB_NOHEALTH" PREVIEW_DAEMON_HEALTH_TIMEOUT=60 bash "$PD" start ) >/dev/null 2>&1 &
+tracked_helper env HOME="$HOME_T" PREVIEW_DAEMON_SKIP_BUILD=1 PREVIEW_DAEMON_CLI="$STUB_NOHEALTH" PREVIEW_DAEMON_HEALTH_TIMEOUT=60 bash "$PD" start >/dev/null 2>&1 &
 SP=$!; SPAWNED+=("$SP")
+track_pid "$SP"
 for _ in $(seq 1 100); do ls "$HOME_T"/chroxy-previews/chroxy-smoke.*/config/stub-argv.json >/dev/null 2>&1 && break; sleep 0.1; done
-STUB_PID="$(pgrep -f "$WORK/stubs/stub-nohealth.js" | head -1)"
+STUB_PID="$(node -e 'const fs=require("fs"),r=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(r[r.length-1].pid)' "$WORK/stub-pids")"
 kill -TERM "$SP" 2>/dev/null; wait "$SP" 2>/dev/null; RC=$?; untrack "$SP"
 [ "$RC" -eq 143 ] && pass "an interrupted start exits 143" || fail "an interrupted start exits 143" "rc=$RC"
 [ "$(count_smoke_dirs)" = "$BEFORE" ] && pass "an interrupted start removes the scratch dir (the token)" || fail "an interrupted start removes the scratch dir (the token)"
@@ -704,6 +947,7 @@ ok "usage documents --stub-acp and the HANG_UNTIL_CANCEL way to hold a turn busy
 cat >"$WORK/acp-drive.js" <<'JS'
 const { spawn } = require('child_process')
 const child = spawn(process.execPath, [process.argv[2]], { stdio: ['pipe', 'pipe', 'ignore'] })
+require('./stubs/register.js')(child.pid)
 const msgs = []
 let waiters = []
 let buf = ''
@@ -770,9 +1014,10 @@ fake_daemon() {
   mkdir -p "$1/config"
   # Started from a subshell so it is reparented to init: a killed child of THIS
   # shell would linger as a zombie, and stop's kill -0 poll would wait on it.
-  FD_PID="$(node -e 'setInterval(()=>{},1e6)' -- start -c "$1/config/config.json" x >/dev/null 2>&1 </dev/null & echo $!)"; SPAWNED+=("$FD_PID")
+  FD_PID="$(node -e 'require(process.argv[1])();setInterval(()=>{},1e6)' "$WORK/stubs/register.js" -- start -c "$1/config/config.json" x >/dev/null 2>&1 </dev/null & echo $!)"; SPAWNED+=("$FD_PID")
+  track_pid "$FD_PID"
 }
-fake_launcher() { FL_PID="$(sleep 300 >/dev/null 2>&1 & echo $!)"; SPAWNED+=("$FL_PID"); }
+fake_launcher() { FL_PID="$(tracked_helper sleep 300 >/dev/null 2>&1 & echo $!)"; SPAWNED+=("$FL_PID"); track_pid "$FL_PID"; }
 # mk_preview <name> <daemon-pid> [json-extra-object]: writes preview.json in the swept root.
 mk_preview() {
   local d="$SW_ROOT/chroxy-smoke.$1"
@@ -859,6 +1104,15 @@ sweep --force >"$WORK/sw.out" 2>&1; RC=$?
 reap_wait "$WD"
 if [ "$RC" -eq 0 ] && ! alive "$WD" && [ ! -e "$SP" ]; then pass "sweep --force reaps that preview once it is past the grace"; else fail "sweep --force reaps that preview once it is past the grace" "rc=$RC $(cat "$WORK/sw.out")"; fi
 
+DRY_ROOT="$HOME_T/dry-previews"; mkdir -p "$DRY_ROOT/chroxy-smoke.legacy/config"
+printf '{"pid":999999,"port":29997}' >"$DRY_ROOT/chroxy-smoke.legacy/preview.json"
+DRY_BEFORE="$(snapshot_preview "$DRY_ROOT")"
+PREVIEW_DAEMON_PARENT="$DRY_ROOT" pd sweep --dry-run >"$WORK/legacy-dry.out" 2>&1; RC=$?
+DRY_AFTER="$(snapshot_preview "$DRY_ROOT")"
+[ "$RC" -eq 0 ] && [ "$DRY_BEFORE" = "$DRY_AFTER" ] && [ ! -e "$DRY_ROOT/.preview-registry" ] \
+  && pass "sweep dry-run leaves a legacy root and its metadata unchanged" || fail "sweep dry-run leaves a legacy root and its metadata unchanged" "rc=$RC"
+rm -rf "$DRY_ROOT"
+
 # --- launcher PID reused (alive, different lstart): report-only, --force acts ---
 fake_launcher; LP=$FL_PID
 D_RE="$SW_ROOT/chroxy-smoke.reused"; fake_daemon "$D_RE"; DP=$FD_PID
@@ -898,7 +1152,8 @@ if [ "$RC" -eq 0 ] && [ ! -e "$D_DEAD" ] && alive "$LP" && grep -q "chroxy-smoke
 kill_launcher "$LP"
 
 # --- foreign process on the recorded PID: the preview is dead; never signalled --
-FOREIGN="$(sleep 300 >/dev/null 2>&1 & echo $!)"; SPAWNED+=("$FOREIGN")
+FOREIGN="$(tracked_helper sleep 300 >/dev/null 2>&1 & echo $!)"; SPAWNED+=("$FOREIGN")
+track_pid "$FOREIGN"
 D_FOR="$SW_ROOT/chroxy-smoke.foreign"
 mk_preview foreign "$FOREIGN" "{\"launcher_pid\":999999,\"launcher_started\":\"Mon Jan 1 00:00:00 2001\",\"started_at\":$(date +%s)}"
 sweep >"$WORK/sw.out" 2>&1; RC=$?
@@ -935,10 +1190,11 @@ reap_wait "$DP"
 if [ "$RC" -eq 0 ] && ! alive "$DP" && [ ! -e "$D_LEG" ] && grep -q "older than max age" "$WORK/sw.out"; then pass "sweep reaps a legacy record by max age (preview.json mtime)"; else fail "sweep reaps a legacy record by max age (preview.json mtime)" "rc=$RC $(cat "$WORK/sw.out")"; fi
 
 # --- every process this harness spawned is gone ------------------------------------
-for p in "${SPAWNED[@]}"; do kill "$p" 2>/dev/null; reap_wait "$p"; done
+terminate_tracked
+for p in "${SPAWNED[@]}"; do reap_wait "$p"; done
 LEAKED=0; for p in "${SPAWNED[@]}"; do alive "$p" && LEAKED=$((LEAKED + 1)); done
 [ "${#SPAWNED[@]}" -gt 0 ] && [ "$LEAKED" -eq 0 ] && pass "no fake daemon or launcher the sweep cases spawned is left running (${#SPAWNED[@]} spawned)" || fail "no fake daemon or launcher the sweep cases spawned is left running" "leaked=$LEAKED spawned=${#SPAWNED[@]}"
-[ -z "$(ls -A "$SW_ROOT")" ] && pass "the sweep cases left no preview dirs behind" || fail "the sweep cases left no preview dirs behind" "$(ls "$SW_ROOT")"
+[ -z "$(find "$SW_ROOT" -mindepth 1 -maxdepth 1 ! -name .preview-registry -print)" ] && pass "the sweep cases left no preview dirs behind" || fail "the sweep cases left no preview dirs behind" "$(ls "$SW_ROOT")"
 
 # =========================================================================
 # 7. the script itself
