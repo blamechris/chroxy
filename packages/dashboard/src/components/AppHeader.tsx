@@ -311,6 +311,7 @@ export function AppHeader(props: AppHeaderProps) {
           triggerLabel="More session settings"
           align="start"
           anchorOffset={overflowOffset}
+          inlineControlsRef={centerRef}
           hasControls={collapsedKinds.size > 0}
           controls={({ close }) => (
             <ChatSettingsDropdown

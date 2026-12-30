@@ -36,8 +36,21 @@
  * Mirrors the SessionContextMenu (#4248) pattern verbatim — both menus
  * now satisfy the same WAI-ARIA acceptance set.
  */
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { isEscapeConsumed } from '../hooks/useModalOverlay'
+
+function isVisible(element: HTMLElement) {
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    const style = window.getComputedStyle(node)
+    if (node.hidden || node.inert || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false
+  }
+  return element.isConnected
+}
+
+function availableControls(root: HTMLElement | null) {
+  return Array.from(root?.querySelectorAll<HTMLElement>('select:not([disabled]), button:not([disabled])') ?? [])
+    .filter(element => !element.matches(':disabled') && isVisible(element))
+}
 
 export interface HeaderOverflowItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -76,6 +89,8 @@ export interface HeaderOverflowMenuProps {
   align?: 'start' | 'end'
   /** Re-fit an open settings popover when the visible controls move its anchor. */
   anchorOffset?: number
+  /** Inline counterparts share each setting's `data-kind`; used when the dialog empties during reflow. */
+  inlineControlsRef?: RefObject<HTMLElement | null>
 }
 
 export function HeaderOverflowMenu({
@@ -87,6 +102,7 @@ export function HeaderOverflowMenu({
   testIdPrefix = 'header-overflow',
   align = 'end',
   anchorOffset = 0,
+  inlineControlsRef,
 }: HeaderOverflowMenuProps) {
   const [open, setOpen] = useState(false)
   // #4980 — roving tabindex requires tracking the currently-focused index.
@@ -97,6 +113,8 @@ export function HeaderOverflowMenu({
   // #8629: the popover holds the menu AND the sibling controls group; "inside"
   // for dismissal and focus restore means inside the popover, not just the list.
   const popoverRef = useRef<HTMLDivElement>(null)
+  const focusedControlRef = useRef<{ element: HTMLElement; kind?: string } | null>(null)
+  const reflowFocusTargetRef = useRef<HTMLElement | null>(null)
   // #8629: the room under the trigger. The trigger's own height varies (the header's
   // right group wraps onto a second row on a narrow window), so the bound is measured
   // from where the trigger actually is rather than assumed from a header height.
@@ -218,6 +236,11 @@ export function HeaderOverflowMenu({
         ? active
         : triggerRef.current
     return () => {
+      // The layout effect may already have returned focus to an inline setting
+      // before this auto-close cleanup runs. Keep that deliberate destination.
+      const reflowTarget = reflowFocusTargetRef.current
+      reflowFocusTargetRef.current = null
+      if (reflowTarget === document.activeElement) return
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus()
       }
@@ -229,11 +252,27 @@ export function HeaderOverflowMenu({
   // SessionContextMenu.
   useEffect(() => {
     if (!open) return
-    const target = itemRefs.current[focusedIndex] ?? popoverRef.current?.querySelector<HTMLElement>('select, button')
+    const target = itemRefs.current[focusedIndex] ?? availableControls(popoverRef.current)[0] ?? popoverRef.current
     if (target && document.activeElement !== target) {
       target.focus()
     }
   }, [focusedIndex, open])
+
+  // A resize can unmount a focused setting without blurring it. Remember its
+  // identity on focus, then repair only lost focus after the DOM has reflowed.
+  // Running after every commit also covers changed controls with the same count.
+  useLayoutEffect(() => {
+    const focused = focusedControlRef.current
+    if (!open || !focused) return
+    if (document.activeElement !== document.body && document.activeElement !== focused.element) return
+    if (isVisible(focused.element)) return
+    const target = visibleItems.length === 0 && !hasControls
+      ? availableControls(inlineControlsRef?.current ?? null).find(element => element.dataset.kind === focused.kind) ?? triggerRef.current
+      : itemRefs.current[focusedIndex] ?? availableControls(popoverRef.current)[0] ?? popoverRef.current
+    if (visibleItems.length === 0 && !hasControls) reflowFocusTargetRef.current = target
+    focusedControlRef.current = null
+    target?.focus()
+  })
 
   // #4980 (review feedback PR #4996) — clamp `focusedIndex` when the
   // visible item set shrinks while the menu is open (e.g. App.tsx gates
@@ -284,8 +323,16 @@ export function HeaderOverflowMenu({
       {open && (
         <div ref={popoverRef} className="header-overflow-popover" data-testid={`${testIdPrefix}-popover`}
           role={visibleItems.length === 0 ? 'dialog' : undefined}
+          tabIndex={visibleItems.length === 0 ? -1 : undefined}
           aria-label={visibleItems.length === 0 ? controlsLabel : undefined}
           id={visibleItems.length === 0 ? menuId : undefined}
+          onFocusCapture={event => {
+            const element = event.target as HTMLElement
+            focusedControlRef.current = { element, kind: element.closest<HTMLElement>('[data-kind]')?.dataset.kind }
+          }}
+          onBlurCapture={event => {
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) focusedControlRef.current = null
+          }}
           style={{ maxHeight, ...(align === 'start' ? { left, right: 'auto', maxWidth: 'calc(100vw - 16px)' } : {}) }}>
         {visibleItems.length > 0 && <ul
           ref={menuRef}

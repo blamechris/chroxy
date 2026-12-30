@@ -16,7 +16,7 @@
  *   7. Outside-click dismisses the menu (capturing-phase mousedown so
  *      we close before any sibling button handler fires).
  */
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, act } from '@testing-library/react'
 import { HeaderOverflowMenu, type HeaderOverflowItem } from './HeaderOverflowMenu'
@@ -448,6 +448,90 @@ describe('HeaderOverflowMenu controls section (#8629)', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     rerender(<HeaderOverflowMenu {...props} hasControls />)
     expect(screen.getByTestId('header-overflow-trigger')).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  function ReflowSettings({ collapsed }: { collapsed: string[] }) {
+    const inlineRef = useRef<HTMLDivElement>(null)
+    const setting = (kind: string) => <select key={kind} data-kind={kind} aria-label={kind}><option>Default</option></select>
+    return <>
+      <button type="button">Outside</button>
+      <div ref={inlineRef}>
+        {['permission', 'thinking'].map(kind => <div key={kind} hidden={collapsed.includes(kind)}>{setting(kind)}</div>)}
+      </div>
+      <HeaderOverflowMenu items={[]} hasControls={collapsed.length > 0} inlineControlsRef={inlineRef}
+        controls={() => collapsed.map(setting)} />
+    </>
+  }
+
+  it('keeps focus in the dialog when the focused setting returns inline during partial reflow (#10134)', () => {
+    const { rerender } = render(<ReflowSettings collapsed={['permission', 'thinking']} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(document.activeElement).toBe(screen.getByRole('combobox', { name: 'permission' }))
+    rerender(<ReflowSettings collapsed={['thinking']} />)
+    const remaining = screen.getByRole('combobox', { name: 'thinking' })
+    expect(document.activeElement).toBe(remaining)
+    expect(screen.getByRole('dialog')).toContainElement(remaining)
+  })
+
+  it('focuses the corresponding inline setting when all settings return inline (#10134)', () => {
+    const { rerender } = render(<ReflowSettings collapsed={['permission', 'thinking']} />)
+    // A mouse click need not focus the trigger (e.g. Safari). The old outside
+    // focus snapshot must not override the inline destination during auto-close.
+    screen.getByRole('button', { name: 'Outside' }).focus()
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    screen.getByRole('combobox', { name: 'thinking' }).focus()
+    rerender(<ReflowSettings collapsed={[]} />)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(document.activeElement).toBe(screen.getByRole('combobox', { name: 'thinking' }))
+  })
+
+  it('preserves focus on a surviving setting during partial reflow', () => {
+    const { rerender } = render(<ReflowSettings collapsed={['permission', 'thinking']} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    const thinking = screen.getByRole('combobox', { name: 'thinking' })
+    thinking.focus()
+    rerender(<ReflowSettings collapsed={['thinking']} />)
+    expect(document.activeElement).toBe(thinking)
+  })
+
+  it('does not reclaim focus moved outside the dialog before reflow', () => {
+    const { rerender } = render(<ReflowSettings collapsed={['permission', 'thinking']} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    const outside = screen.getByRole('button', { name: 'Outside' })
+    outside.focus()
+    rerender(<ReflowSettings collapsed={['thinking']} />)
+    expect(document.activeElement).toBe(outside)
+  })
+
+  it('focuses a read-only settings dialog with no interactive controls', () => {
+    render(<HeaderOverflowMenu items={[]} hasControls controls={() => <span>Provider model</span>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveAttribute('tabindex', '-1')
+    expect(document.activeElement).toBe(dialog)
+  })
+
+  it('skips disabled controls and controls hidden by attributes or styles when focusing', () => {
+    render(<HeaderOverflowMenu items={[]} hasControls controls={() => <>
+      <select disabled aria-label="Disabled"><option>Default</option></select>
+      <fieldset disabled><button type="button">Disabled by fieldset</button></fieldset>
+      <div hidden><button type="button">Hidden ancestor</button></div>
+      <button type="button" hidden>Hidden</button>
+      <div style={{ display: 'none' }}><button type="button">Display none</button></div>
+      <div style={{ visibility: 'hidden' }}><button type="button">Invisible</button></div>
+      <button type="button">Available</button>
+    </>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Available' }))
+  })
+
+  it('focuses the dialog when every interactive control is disabled or hidden', () => {
+    render(<HeaderOverflowMenu items={[]} hasControls controls={() => <>
+      <button type="button" disabled>Disabled</button>
+      <button type="button" hidden>Hidden</button>
+    </>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(document.activeElement).toBe(screen.getByRole('dialog'))
   })
 
   it('still renders nothing with no actions and no controls', () => {
