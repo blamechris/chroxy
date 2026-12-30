@@ -224,8 +224,8 @@ export function sessionGitConfigArgsSync(cwd, { env = process.env } = {}) {
     const direct = execFileSync(getGitBinary(), DIRECT_CONFIG_ARGS, options)
     const directNames = execFileSync(getGitBinary(), [...DIRECT_CONFIG_ARGS, '--name-only'], options)
     return configFromRecords(parseSessionGitConfig(output, names), parseSessionGitConfig(direct, directNames), cwd)
-  } catch {
-    throw new Error('Git config could not be read safely; daemon git operations are disabled for this repository')
+  } catch (cause) {
+    throw new Error('Git config could not be read safely; daemon git operations are disabled for this repository', { cause })
   }
 }
 

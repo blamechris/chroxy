@@ -377,7 +377,7 @@ describe('daemon commit (#8324)', () => {
     let calls = 0
     const spawn = (cmd, args, opts) => {
       calls++
-      if (calls === 1) return { status: null, stdout: '', error: new Error('ETIMEDOUT') }
+      if (calls === 1) return { status: null, stdout: '', error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) }
       return spawnSync(cmd, args, opts)
     }
     assert.equal(resolveRepoCommit(dir, { spawn }), head)
@@ -386,7 +386,7 @@ describe('daemon commit (#8324)', () => {
     resolveRepoCommit(dir, { spawn: (c, a, o) => { seen = o; return spawnSync(c, a, o) } })
     assert.equal(seen.timeout, 5000, 'a 5s timeout per attempt')
     let n = 0
-    assert.equal(resolveRepoCommit(dir, { spawn: () => { n++; return { status: 1, stdout: '' } } }), head)
+    assert.equal(resolveRepoCommit(dir, { spawn: () => { n++; return { status: null, error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) } } }), head)
     assert.equal(n, 2, 'one retry, not an endless loop')
   })
 
@@ -423,7 +423,7 @@ describe('daemon commit (#8324)', () => {
     const sha = 'a'.repeat(40)
     const cases = {
       'non-zero exit': () => ({ status: 128, stdout: '', error: null }),
-      'spawn error (git missing / timeout)': () => ({ status: null, stdout: '', error: new Error('ENOENT') }),
+      'spawn error (git missing / timeout)': () => ({ status: null, stdout: '', error: Object.assign(new Error('missing git'), { code: 'ENOENT' }) }),
       'throws': () => { throw new Error('boom') },
       'no result': () => undefined,
       'empty output': () => ({ status: 0, stdout: '' }),
