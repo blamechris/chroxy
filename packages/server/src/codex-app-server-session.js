@@ -220,7 +220,9 @@ export class CodexAppServerSession extends BaseSession {
   get providerRuntimeCapabilities() {
     return {
       ...(this.codexCapabilities || {}),
-      nativeResume: this._nativeResumeCapability,
+      nativeResume: this._nativeLocator
+        ? NATIVE_RESUME_PERMISSION_MODES.includes(this.permissionMode)
+        : this._nativeResumeCapability,
       // Native turn readiness. Input during a fresh start is held until ready;
       // input during a resume is refused. Busy sessions still queue follow-ups.
       inputReady: Boolean(this._processReady && this._client),

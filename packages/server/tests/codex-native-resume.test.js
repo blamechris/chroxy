@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodexAppServerSession } from '../src/codex-app-server-session.js'
+import { settingsHandlers } from '../src/handlers/settings-handlers.js'
 import { bindNativeOwnership, policyNoBroader, resumeParams, validateLocator, validateEcho, isNativeResumeVersionVerified, NATIVE_RESUME_VERIFIED_VERSIONS } from '../src/codex-native-resume.js'
 import '../src/providers.js'
 
@@ -38,6 +39,60 @@ async function saved(f) { const s = f.session(); await s.start(); const locator 
 const rpc = f => f.calls.filter(([m]) => ['thread/start', 'thread/resume', 'turn/start'].includes(m))
 
 describe('Codex native restart contract', () => {
+  for (const kind of ['fresh', 'restored']) it(`updates nativeResume across Approve and Auto switches on a ${kind} session (#9756)`, async () => {
+    const f = fixture(); let s
+    try {
+      const extra = kind === 'restored' ? { nativeResume: await saved(f), isRestore: true } : {}
+      s = f.session(extra)
+      await s.start()
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, true)
+      for (const [mode, expected] of [['auto', false], ['approve', true], ['acceptEdits', true], ['auto', false], ['approve', true]]) {
+        assert.equal(s.setPermissionMode(mode), true)
+        assert.equal(s.providerRuntimeCapabilities.nativeResume, expected, mode)
+        if (expected) assert.equal(validateLocator(s.nativeResumeState, mode).permissionMode, mode)
+        else assert.throws(() => validateLocator(s.nativeResumeState, mode), { code: 'CODEX_NATIVE_PERMISSION_MISMATCH' })
+      }
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  it('mode switches do not claim nativeResume without a verified locator (#9756)', async () => {
+    const f = fixture(); let s
+    try {
+      f.initialize({ ...f.init, userAgent: 'codex/0.164.0' })
+      s = f.session({ permissionMode: 'auto' })
+      await s.start()
+      assert.equal(s.nativeResumeState, null)
+      for (const mode of ['approve', 'auto', 'approve']) {
+        assert.equal(s.setPermissionMode(mode), true)
+        assert.equal(s.providerRuntimeCapabilities.nativeResume, 'unknown', mode)
+      }
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  it('tells clients the current nativeResume capability after each mode switch (#9756)', async () => {
+    const f = fixture(); let s
+    try {
+      const locator = await saved(f)
+      s = f.session({ nativeResume: locator, isRestore: true })
+      await s.start()
+      const frames = []
+      const ctx = nsCtx({
+        sessionManager: { getSession: () => ({ session: s, provider: 'codex' }) },
+        config: { allowAutoPermissionMode: true },
+        broadcastToSession: (sessionId, frame) => frames.push({ sessionId, ...frame }),
+        send: (_ws, frame) => assert.fail(`Unexpected response: ${frame.type}`),
+      })
+      const client = { id: 'native-resume-client', activeSessionId: 'native-session' }
+      for (const [mode, expected] of [['auto', false], ['approve', true]]) {
+        frames.length = 0
+        settingsHandlers.set_permission_mode({}, client, { mode, confirmed: true }, ctx)
+        assert.equal(s.permissionMode, mode)
+        const runtime = frames.filter(frame => frame.type === 'provider_runtime_info')
+        assert.equal(runtime.length, 1, `runtime refresh for ${mode}`)
+        assert.equal(runtime[0].sessionId, 'native-session')
+        assert.deepEqual(runtime[0].capabilities.find(cap => cap.name === 'nativeResume'), { name: 'nativeResume', state: expected })
+        assert.ok(frames.some(frame => frame.type === 'permission_mode_changed' && frame.mode === mode))
+      }
+    } finally { await s?.destroy(); f.cleanup() }
+  })
   it('resumes native identity without settings/history/instruction overrides', async () => {
     const f = fixture()
     try {
