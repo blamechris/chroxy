@@ -5,10 +5,18 @@ import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
 
 const script = resolve(import.meta.dirname, '../../../scripts/maestro-warm-metro.mjs')
+const abortMarker = 'Metro fetch signal aborted'
 
 async function withMetro(options, verify) {
   const requests = []
+  const responses = []
+  let recordCancellation
+  const cancelled = new Promise(resolve => { recordCancellation = resolve })
   const server = createServer((req, res) => {
+    responses.push(res)
+    res.once('close', () => {
+      if (!res.writableEnded) recordCancellation()
+    })
     requests.push({ url: req.url, accept: req.headers.accept, platform: req.headers['expo-platform'] })
     if (req.url === '/' && options.manifestRedirect) {
       res.writeHead(302, { location: '/redirected-manifest' })
@@ -54,27 +62,51 @@ async function withMetro(options, verify) {
   })
   await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
   try {
-    await verify({ origin: `http://127.0.0.1:${server.address().port}`, requests })
+    await verify({ origin: `http://127.0.0.1:${server.address().port}`, requests, responses, cancelled })
   } finally {
     server.closeAllConnections()
     await new Promise(resolveClose => server.close(resolveClose))
   }
 }
 
-function run(origin, timeoutMs = 1000, watchdogMs = 8000) {
+function run(origin, timeoutMs = 1000, watchdogMs = 8000, cancelled) {
   return new Promise((resolveRun, reject) => {
-    const child = spawn(process.execPath, [script, origin], {
+    // Hold the child alive until the fixture sees cancellation. Otherwise its
+    // natural exit closes the socket too. Observe the fetch signal as well:
+    // garbage collection can also close an abandoned body without an abort.
+    const args = cancelled ? ['--import', `data:text/javascript,${encodeURIComponent(`
+      const keepAlive = setInterval(() => {}, 1000)
+      process.stdin.resume()
+      process.stdin.once('end', () => clearInterval(keepAlive))
+      const originalFetch = globalThis.fetch
+      globalThis.fetch = (input, init) => {
+        init?.signal?.addEventListener('abort', () => console.log(${JSON.stringify(abortMarker)}), { once: true })
+        return originalFetch(input, init)
+      }
+    `)}`, script, origin] : [script, origin]
+    const child = spawn(process.execPath, args, {
       env: { ...process.env, MAESTRO_METRO_TIMEOUT_MS: String(timeoutMs) }
     })
     let stdout = ''
     let stderr = ''
+    let responseCancelled = false
+    let watchdogFired = false
     child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
-    const watchdog = setTimeout(() => child.kill('SIGKILL'), watchdogMs)
+    const watchdog = setTimeout(() => {
+      watchdogFired = true
+      child.kill('SIGKILL')
+    }, watchdogMs)
+    cancelled?.then(() => {
+      if (!watchdogFired && child.exitCode === null && child.signalCode === null) {
+        responseCancelled = true
+        child.stdin.end()
+      }
+    })
     child.on('error', reject)
     child.on('close', (code, signal) => {
       clearTimeout(watchdog)
-      resolveRun({ code, signal, stdout, stderr })
+      resolveRun({ code, signal, stdout, stderr, responseCancelled })
     })
   })
 }
@@ -188,17 +220,24 @@ describe('Maestro iOS Metro warmup', () => {
     })
   })
 
-  it('exits promptly when rejected response bodies never finish', async () => {
+  it('cancels rejected response bodies before exiting when they never finish', async () => {
     for (const [options, expected] of [
       [{ manifestType: 'text/plain', manifestHang: true }, 'manifest returned HTTP 200'],
       [{ bundleType: 'text/plain', hang: true }, 'bundle returned HTTP 200'],
       [{ manifestRedirect: true, manifestRedirectHang: true }, 'manifest returned HTTP 302'],
       [{ bundleRedirect: true, bundleRedirectHang: true }, 'bundle returned HTTP 302']
     ]) {
-      await withMetro(options, async ({ origin }) => {
-        const result = await run(origin, 200)
+      await withMetro(options, async ({ origin, responses, cancelled }) => {
+        // Neither the deadline nor process exit may close the rejected body.
+        // Keep a broad watchdog that includes startup on a loaded host.
+        const result = await run(origin, 60_000, 30_000, cancelled)
+        assert.ok(result.stdout.includes(abortMarker),
+          `fetch signal must abort the rejected response: ${expected}`)
+        assert.equal(result.responseCancelled, true,
+          `client must cancel the unfinished response before exit: ${expected}`)
         assert.equal(result.code, 1, `rejected response must exit without watchdog kill: ${expected}`)
         assert.equal(result.signal, null)
+        assert.equal(responses.at(-1).writableEnded, false, 'the rejected body was never completed')
         assert.ok(result.stderr.includes(expected), result.stderr)
       })
     }
