@@ -91,7 +91,11 @@ export class PushNotificationHandler {
       const reportedModel = data.model || entry?.session?.model || entry?.session?.bootedModel || null
       log.info(`Session ${sessionId} ready: ${data.sessionId} (model: ${reportedModel})`)
     } else if (event === 'error') {
-      log.error(`Session ${sessionId} error: ${data.message}`)
+      // MCP prompt failures are already logged by SessionManager, at WARN for
+      // local argument mistakes and ERROR for resolution/server failures (#9769).
+      if (data.code !== 'mcp_prompt_invalid_arguments' && data.code !== 'mcp_prompt_resolution_failed') {
+        log.error(`Session ${sessionId} error: ${data.message}`)
+      }
       // Error is already broadcast as { type: 'message', messageType: 'error' } through
       // the forwarding path (ws-forwarding.js → EventNormalizer). Don't also broadcastError()
       // here — that produces a duplicate server_error message on every client.

@@ -6,7 +6,7 @@
  *
  *  - One declared argument: the whole text after the command is its value,
  *    exactly as before. Nothing is parsed.
- *  - No declared arguments: nothing is passed.
+ *  - No declared arguments: trailing text is refused; without text nothing is passed.
  *  - Two or more declared arguments: whitespace-separated `name=value` pairs.
  *    A value may be quoted with double or single quotes to hold spaces; inside
  *    double quotes `\"` is a quote (single quotes have no escape). `name=` is
@@ -160,6 +160,10 @@ export function parseMcpPromptArguments(text, declaredArgs, prefixedName) {
     const entry = { name, required: a.required === true }
     byName.set(name, entry)
     declared.push(entry)
+  }
+
+  if (declared.length === 0 && text_.trim()) {
+    return { ok: false, error: `This prompt takes no arguments. Run /${clip(String(prefixedName), MAX_PROMPT_ECHO)} without trailing text` }
   }
 
   if (declared.length < 2) {

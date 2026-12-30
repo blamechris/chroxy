@@ -62,6 +62,9 @@ import { turnOutcomeField, outcomeFromByokTurn } from './turn-outcome.js'
 
 const log = createLogger('byok-session')
 
+// Only local argument validation is an input mistake; MCP server failures remain errors.
+class McpPromptArgumentError extends Error {}
+
 // Default per-turn token cap. Mirrors what the spike used; the SDK accepts
 // up to 200k for Opus 4.7. 64k is generous for typical chroxy turns and
 // the model stops at end_turn long before this in practice.
@@ -1263,6 +1266,7 @@ export class ClaudeByokSession extends BaseSession {
         this._isBusy = false
         this._permissions.clearUserStopInFlight() // #8430: this turn ends here, off the _finishTurn path
         this.emit('error', {
+          code: err instanceof McpPromptArgumentError ? 'mcp_prompt_invalid_arguments' : 'mcp_prompt_resolution_failed',
           message: `MCP prompt /${mcpPromptMatch.prefixedName} failed: ${err?.message || String(err)}`,
         })
         reportInputAdmission(sendOptions, {
@@ -2866,7 +2870,7 @@ export class ClaudeByokSession extends BaseSession {
   /**
    * Resolve an MCP prompt command to the text injected as the user turn. Calls
    * `prompts/get` (with best-effort argument mapping) and flattens the returned
-   * messages into text. No-argument prompts are first-class; when the prompt
+   * messages into text. No-argument prompts refuse trailing text; when the prompt
    * declares arguments and the user supplied trailing text, that raw text maps
    * to the FIRST declared argument (see PR #6823); a prompt with two or more
    * declared arguments takes name=value pairs (#6976, byok-mcp-prompt-args.js). Throws (surfaced to the user) when the server errors or the
@@ -2878,7 +2882,7 @@ export class ClaudeByokSession extends BaseSession {
     // blank-name rule included); two or more take name=value pairs. A bad
     // call throws here, before any prompts/get, into the caller's catch.
     const parsed = parseMcpPromptArguments(match.rest, declared, match.prefixedName)
-    if (!parsed.ok) throw new Error(parsed.error)
+    if (!parsed.ok) throw new McpPromptArgumentError(parsed.error)
     const args = parsed.args
     const result = await this._mcpFleet.getPrompt(
       match.prefixedName,

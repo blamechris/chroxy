@@ -7,6 +7,8 @@ import { EventEmitter } from 'events'
 import { SessionManager } from '../src/session-manager.js'
 import { ClaudeByokSession } from '../src/byok-session.js'
 import { DockerByokSession } from '../src/docker-byok-session.js'
+import { PushNotificationHandler } from '../src/server-cli/push-notification-handler.js'
+import { addLogListener, removeLogListener, createLogger } from '../src/logger.js'
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'sm-byok-fwd-'))
 after(() => rmSync(tmpDir, { recursive: true, force: true }))
@@ -27,6 +29,69 @@ function wire(mgr, session, provider) {
   mgr._wireSessionEvents('s1', session)
   return frames
 }
+
+describe('BYOK MCP prompt refusals (#9771, #9769)', () => {
+  const prompts = [
+    { name: 'mcp__stub__summary' },
+    { name: 'mcp__stub__review', arguments: [{ name: 'file', required: true }, { name: 'focus' }] },
+  ]
+  for (const [label, command, serverFails, expectedLevel] of [
+    ['no-argument prompt with trailing text', '/mcp__stub__summary some text', false, 'warn'],
+    ['missing required argument', '/mcp__stub__review focus=perf', false, 'warn'],
+    ['bad argument syntax', '/mcp__stub__review file="unterminated', false, 'warn'],
+    ['MCP server failure', '/mcp__stub__summary', true, 'error'],
+  ]) {
+    it(`${label}: logs once at ${expectedLevel} and leaves the session usable`, async () => {
+      const mgr = makeManager()
+      const session = new ClaudeByokSession({ cwd: tmpDir })
+      const calls = []
+      session._mcpFleet = {
+        prompts,
+        getPrompt: async (...args) => {
+          calls.push(args)
+          throw new Error('MCP server unreachable')
+        },
+      }
+      session._processReady = true
+      let streams = 0
+      session._client = { messages: { stream: () => { streams += 1; throw new Error('unexpected model dispatch') } } }
+      const frames = wire(mgr, session, 'byok')
+      const pushes = []
+      new PushNotificationHandler({
+        sessionManager: mgr,
+        pushManager: { hasConfiguredSinks: () => true, send: (...args) => pushes.push(args) },
+        logger: createLogger('prompt-test-push'),
+      }).start()
+      const logs = []
+      const listener = (entry) => logs.push(entry)
+      addLogListener(listener)
+      try {
+        await session.sendMessage(command)
+        const promptLogs = logs.filter((entry) => entry.message.includes('MCP prompt /mcp__stub__'))
+        assert.equal(promptLogs.length, 1, 'manager and notification handler must not both log the refusal')
+        assert.equal(promptLogs[0].level, expectedLevel)
+        assert.equal(calls.length, serverFails ? 1 : 0, 'input errors must not reach MCP')
+        assert.equal(streams, 0, 'a refused prompt must not reach the model')
+        assert.equal(session.isRunning, false)
+        const errors = frames.filter((frame) => frame.event === 'error')
+        assert.equal(errors.length, 1, 'client still receives one error')
+        assert.equal(pushes.length, 1, 'existing error notification is preserved')
+        if (label.startsWith('no-argument')) assert.ok(errors[0].data.message.includes('takes no arguments'))
+        // A corrected command with no trailing text still resolves as before.
+        session._mcpFleet.getPrompt = async (name, args) => {
+          assert.equal(name, 'mcp__stub__summary')
+          assert.equal(args, undefined)
+          return { messages: [{ role: 'user', content: { type: 'text', text: 'summary prompt' } }] }
+        }
+        assert.equal(await session._resolveMcpPromptToText(session._matchMcpPromptCommand('/mcp__stub__summary  \t')), 'summary prompt')
+      } finally {
+        removeLogListener(listener)
+        session._mcpFleet = null
+        mgr.destroyAll()
+      }
+    })
+  }
+})
 
 // #8574: tool_start / tool_result are PROXIED events (recorded to history AND
 // forwarded). A provider that also lists them in `customEvents` got a second
