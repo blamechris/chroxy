@@ -655,6 +655,8 @@ describe('queued follow-ups', () => {
             { prompt: 'live', attachments: undefined, sendOptions: { isAuthorized: () => true } },
           ]
           s._destroying = false
+          // Bare prototype objects skip the constructor: seed the deferred-dispatch map (#10187).
+          s._deferredDequeues = new Map()
           s._log = { info() {}, warn() {} }
           s.emit = () => true
           s.sendMessage = (p) => { sent.push(p) }
@@ -672,6 +674,7 @@ describe('queued follow-ups', () => {
             { prompt: 'live', attachments: [], sendOptions: { isAuthorized: () => true } },
           ]
           s._dequeuesInFlight = 0
+          s._deferredDequeues = new Map()
           s._isBusy = false
           s._processReady = true
           s._destroying = false
@@ -701,6 +704,7 @@ describe('queued follow-ups', () => {
         s._processReady = true
         s._isBusy = false
         s._dequeuesInFlight = 0
+        s._deferredDequeues = new Map()
         s._log = { info() {}, warn() {} }
         s.emit = () => true
         s.sendMessage = (p) => { sent.push(p) }

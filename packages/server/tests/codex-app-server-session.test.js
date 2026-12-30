@@ -2615,6 +2615,180 @@ describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
     } finally { await s.destroy(); cleanup() }
   })
 
+  for (const destroyImmediately of [false, true]) {
+    for (const [held, shifted] of [[1, 1], [2, 1], [3, 2]]) {
+      it(`#10187 settles ${shifted} shifted and ${held - shifted} held follow-ups on exit${destroyImmediately ? ' then immediate destroy' : ''}`, async () => {
+        const { s, cleanup, client, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO })
+        const events = capture(s, ['error', 'message_dequeued'])
+        const ids = ['a', 'b', 'c'].slice(0, held)
+        const expected = ids.map((id, i) => [id, 'cancelled', 'start_failed', held - i - 1])
+        const dequeues = () => events.filter(([event]) => event === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.notSentReason, p.queueLength])
+        try {
+          await s.start()
+          await s.sendMessage('busy turn')
+          for (const id of ids) await s.sendMessage(`follow-up ${id}`, [], { clientMessageId: id })
+          // The terminal error shifts a follow-up; exit and destroy land before its next-tick send.
+          client.emit('notification', { method: 'error', params: { error: { message: 'terminal turn failure' } } })
+          for (let i = 1; i < shifted; i++) s.dequeueNextOutgoing()
+          assert.equal(s._dequeuesInFlight, shifted)
+          assert.deepEqual(dequeues(), [])
+          client.emit('exit', { code: 1, signal: null })
+          assert.equal(s._dequeuesInFlight, 0)
+          assert.equal(s._deferredDequeues.size, 0)
+          const destroying = destroyImmediately ? s.destroy() : null
+          await destroying
+          await new Promise(resolve => setImmediate(resolve))
+          assert.deepEqual(dequeues(), expected, 'each undispatched item gets exactly one outcome with a descending remaining count')
+          assert.equal(s._dequeuesInFlight, 0)
+          assert.equal(s._deferredDequeues.size, 0)
+          assert.deepEqual(s.getQueuedFollowUps(), [])
+          assert.deepEqual(s.getOutgoingQueueSnapshot().queuedClientMessageIds, [])
+          assert.deepEqual(calls.filter(([method]) => method === 'turn/start').map(([, params]) => params.input[0].text), ['busy turn'])
+          client.emit('exit', { code: 1, signal: null })
+          client.emit('notification', { method: 'turn/completed', params: { turn: { status: 'completed' } } })
+          await new Promise(resolve => setImmediate(resolve))
+          assert.deepEqual(dequeues(), expected, 'late events and deferred callbacks cannot settle an item twice')
+          assert.equal(s._dequeuesInFlight, 0)
+          assert.equal(s._deferredDequeues.size, 0)
+        } finally { await s.destroy(); cleanup() }
+      })
+    }
+  }
+
+  for (const destroyImmediately of [false, true]) {
+    it(`#10187 preserves Stop for a shifted follow-up on exit${destroyImmediately ? ' then immediate destroy' : ''}`, async () => {
+      const { s, cleanup, client, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO })
+      const events = capture(s, ['error', 'message_dequeued'])
+      const dequeues = () => events.filter(([event]) => event === 'message_dequeued').map(([, p]) => p)
+      try {
+        await s.start()
+        await s.sendMessage('busy turn')
+        await s.sendMessage('first held', [], { clientMessageId: 'a', attempt: 2 })
+        await s.sendMessage('second held', [], { clientMessageId: 'b' })
+        client.emit('notification', { method: 'error', params: { error: { message: 'terminal turn failure' } } })
+        assert.equal(s._dequeuesInFlight, 1)
+        const stopping = s.interrupt()
+        client.emit('exit', { code: 1, signal: null })
+        assert.equal(s._dequeuesInFlight, 0)
+        assert.equal(s._deferredDequeues.size, 0)
+        const destroying = destroyImmediately ? s.destroy() : null
+        await stopping
+        await destroying
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(dequeues().map(p => [p.clientMessageId, p.reason, p.notSentReason, p.queueLength]), [
+          ['b', 'interrupted', undefined, 1],
+          ['a', 'interrupted', undefined, 0],
+        ], 'Stop must retain the interrupted outcome that cancels client delivery retries')
+        const wire = new EventNormalizer().normalize('message_dequeued', dequeues()[1], { sessionId: 's1' }).messages[0].msg
+        assert.equal(wire.reason, 'interrupted')
+        assert.equal(wire.clientMessageId, 'a')
+        assert.equal(wire.attempt, 2)
+        assert.equal(s._dequeuesInFlight, 0)
+        assert.equal(s._deferredDequeues.size, 0)
+        assert.deepEqual(s.getQueuedFollowUps(), [])
+        assert.deepEqual(s.getOutgoingQueueSnapshot().queuedClientMessageIds, [])
+        assert.deepEqual(calls.filter(([method]) => method === 'turn/start').map(([, params]) => params.input[0].text), ['busy turn'])
+      } finally { await s.destroy(); cleanup() }
+    })
+  }
+
+  for (const phase of ['initialize', 'thread/start']) {
+    for (const destroyImmediately of [false, true]) {
+      it(`#10187 refuses reentrant input from startup exit errors during ${phase}${destroyImmediately ? ' then immediate destroy' : ''}`, async () => {
+        let failStart
+        const waiting = new Promise((_, reject) => { failStart = reject })
+        const { s, cleanup, client, calls } = mkStartedSession(
+          { binaryFailureLabeler: () => null },
+          { 'thread/start': THREAD_START_ECHO, [phase]: waiting },
+        )
+        const events = capture(s, ['message_queued', 'message_dequeued', 'error'])
+        const sends = []
+        const admissions = []
+        const attempted = new Set()
+        s.on('error', ({ message }) => {
+          const id = message.startsWith('Message not sent:') ? 'notice-listener' : message.startsWith('Codex app-server exited') ? 'exit-listener' : null
+          if (!id || attempted.has(id)) return
+          attempted.add(id)
+          sends.push(s.sendMessage(`reentrant ${id}`, [], { clientMessageId: id, onInputAdmission: a => admissions.push([id, a]) }))
+        })
+        try {
+          const starting = s.start()
+          const rejected = assert.rejects(starting, /fixture client exit/)
+          await new Promise(resolve => setImmediate(resolve))
+          assert.ok(calls.some(([method]) => method === phase))
+          await s.sendMessage('held input', [], { clientMessageId: 'held' })
+          failStart(new Error('fixture client exit'))
+          client.emit('exit', { code: 1, signal: null })
+          const destroying = destroyImmediately ? s.destroy() : null
+          await rejected
+          await destroying
+          await Promise.all(sends)
+          await new Promise(resolve => setImmediate(resolve))
+          assert.deepEqual(admissions.map(([id, a]) => [id, a.status, a.delivery, a.reason]), [
+            ['exit-listener', 'rejected', 'not_dispatched', 'not_runnable'],
+            ['notice-listener', 'rejected', 'not_dispatched', 'not_runnable'],
+          ], 'terminal exit events must not admit reentrant input into a dead startup queue')
+          assert.deepEqual(events.filter(([event]) => event === 'message_queued').map(([, p]) => p.clientMessageId), ['held'])
+          assert.deepEqual(events.filter(([event]) => event === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.notSentReason]), [
+            ['held', 'cancelled', 'start_failed'],
+          ])
+          assert.equal(events.filter(([event, p]) => event === 'error' && p.message.startsWith('Message not sent:')).length, 1)
+          assert.equal(s._starting, false)
+          assert.equal(s._outgoingQueue.length, 0)
+          assert.equal(s._dequeuesInFlight, 0)
+          assert.equal(s._deferredDequeues.size, 0)
+          assert.deepEqual(s.getQueuedFollowUps(), [])
+          assert.deepEqual(s.getOutgoingQueueSnapshot().queuedClientMessageIds, [])
+          assert.equal(calls.some(([method]) => method === 'turn/start'), false)
+        } finally { failStart(new Error('fixture client exit')); await s.destroy(); cleanup() }
+      })
+    }
+  }
+
+  for (const phase of ['initialize', 'thread/start']) {
+    for (const destroyImmediately of [false, true]) {
+      it(`#10187 exit during ${phase}${destroyImmediately ? ' then immediate destroy' : ''} reports the failed-to-start notice once`, async () => {
+        let failStart
+        const waiting = new Promise((_, reject) => { failStart = reject })
+        const { s, cleanup, client, calls } = mkStartedSession(
+          { binaryFailureLabeler: () => null },
+          { 'thread/start': THREAD_START_ECHO, [phase]: waiting },
+        )
+        const events = capture(s, ['message_dequeued', 'error', 'ready'])
+        try {
+          const starting = s.start()
+          const rejected = assert.rejects(starting, /fixture client exit/)
+          await new Promise(resolve => setImmediate(resolve))
+          assert.ok(calls.some(([method]) => method === phase), 'the startup request is pending')
+          await s.sendMessage('first', [], { clientMessageId: 'a' })
+          await s.sendMessage('second', [], { clientMessageId: 'b' })
+          // The transport rejects pending requests before emitting exit. The
+          // start catch runs later, after a possible synchronous destroy.
+          failStart(new Error('fixture client exit'))
+          client.emit('exit', { code: 1, signal: null })
+          const destroying = destroyImmediately ? s.destroy() : null
+          await rejected
+          await destroying
+          await new Promise(resolve => setImmediate(resolve))
+          assert.deepEqual(events.filter(([event]) => event === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.notSentReason, p.queueLength]), [
+            ['a', 'cancelled', 'start_failed', 1],
+            ['b', 'cancelled', 'start_failed', 0],
+          ])
+          const errors = events.filter(([event]) => event === 'error').map(([, p]) => p)
+          assert.ok(errors.some(p => /Codex app-server exited/.test(p.message)))
+          const notices = errors.filter(p => /Message not sent:.*Codex app-server failed to start/.test(p.message))
+          assert.equal(notices.length, 1, 'exit must not swallow or duplicate the held-input notice')
+          assert.equal(notices[0].recoverable, false)
+          assert.equal(s.providerRuntimeCapabilities.inputReady, false)
+          assert.deepEqual(s.getQueuedFollowUps(), [])
+          assert.equal(s._outgoingQueue.length, 0)
+          assert.equal(calls.some(([method]) => method === 'turn/start'), false)
+          assert.equal(events.some(([event]) => event === 'ready'), false)
+        } finally { failStart(new Error('fixture client exit')); await s.destroy(); cleanup() }
+      })
+    }
+  }
+
   for (const phase of ['initialize', 'thread/start']) {
     it(`#9781 destroy after the ${phase} reply resolves cannot restore readiness`, async () => {
       let resolveReply
