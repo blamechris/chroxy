@@ -1739,9 +1739,11 @@ export interface ConnectionState {
   // subset the daemon has not answered yet; `createFailures` are the refusals
   // attributed to those creates (see create-failure.ts for the rule). A create
   // newer than the window drops refusals about creates older than it, and
-  // disconnect clears all three.
+  // disconnect clears all tracking, including confirmed ids.
   createRecentIds: string[];
   createInFlight: string[];
+  // #9787: echoed successes, retained even after an id-less error ended the spinner.
+  createConfirmedIds: string[];
   createFailures: CreateFailure[];
 
   // Info-level notifications (update available, etc.) — last 10

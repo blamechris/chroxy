@@ -93,6 +93,7 @@ export interface AppModalsProps {
   // Create-session modal
   showCreateSession: boolean
   onCreateSessionClose: () => void
+  onCreateSessionClearError: () => void
   onCreateSession: ComponentProps<typeof CreateSessionModal>['onCreate']
   createSessionInitialCwd: string | null
   knownCwds: string[]
@@ -233,6 +234,7 @@ export function AppModals(props: AppModalsProps) {
       <CreateSessionModal
         open={props.showCreateSession}
         onClose={props.onCreateSessionClose}
+        onClearError={props.onCreateSessionClearError}
         onCreate={props.onCreateSession}
         initialCwd={props.createSessionInitialCwd}
         knownCwds={props.knownCwds}

@@ -31,6 +31,7 @@ export interface CreateFailure {
 export interface CreateTrackingState {
   createRecentIds: string[]
   createInFlight: string[]
+  createConfirmedIds: string[]
   createFailures: CreateFailure[]
 }
 
@@ -39,6 +40,7 @@ function tracked(state: Partial<CreateTrackingState>): CreateTrackingState {
   return {
     createRecentIds: state.createRecentIds ?? [],
     createInFlight: state.createInFlight ?? [],
+    createConfirmedIds: state.createConfirmedIds ?? [],
     createFailures: state.createFailures ?? [],
   }
 }
@@ -52,6 +54,7 @@ export function afterCreateSent(current: Partial<CreateTrackingState>, id: strin
   return {
     createRecentIds,
     createInFlight: keep([...state.createInFlight, id]),
+    createConfirmedIds: state.createConfirmedIds.filter((x) => createRecentIds.includes(x)),
     // Refusals about creates that have aged out of the window are dropped.
     createFailures: state.createFailures.filter((f) => f.ids.some((x) => createRecentIds.includes(x))),
   }
@@ -60,8 +63,13 @@ export function afterCreateSent(current: Partial<CreateTrackingState>, id: strin
 /** State after the daemon confirmed the create with `id` (its `session_switched` echoed it). */
 export function afterCreateConfirmed(current: Partial<CreateTrackingState>, id: string): Partial<CreateTrackingState> | null {
   const state = tracked(current)
-  if (!state.createInFlight.includes(id)) return null
-  return { createInFlight: state.createInFlight.filter((x) => x !== id) }
+  // An id-less daemon error may already have ended "in flight". The echoed
+  // success still confirms this client's create, independently of that error.
+  if (!state.createRecentIds.includes(id)) return null
+  return {
+    createInFlight: state.createInFlight.filter((x) => x !== id),
+    createConfirmedIds: keep([...state.createConfirmedIds.filter((x) => x !== id), id]),
+  }
 }
 
 /**

@@ -327,6 +327,7 @@ export function App() {
   const availableProviders = useConnectionStore(s => s.availableProviders)
   const serverErrors = useConnectionStore(s => s.serverErrors)
   const createFailures = useConnectionStore(s => s.createFailures)
+  const createConfirmedIds = useConnectionStore(s => s.createConfirmedIds)
   const infoNotifications = useConnectionStore(s => s.infoNotifications ?? [])
   const connectionError = useConnectionStore(s => s.connectionError)
   const serverPhase = useConnectionStore(s => s.serverPhase)
@@ -1613,10 +1614,12 @@ export function App() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connect])
 
-  // Close Create Session modal when server confirms (activeSessionId changes)
+  // Close on confirmation even if an earlier error stopped the spinner (#9787).
   useEffect(() => {
-    if (isCreatingSession && activeSessionId && creatingFromSessionIdsRef.current &&
+    const confirmed = dialogCreateIdRef.current !== null && createConfirmedIds?.includes(dialogCreateIdRef.current)
+    if ((isCreatingSession || confirmed) && activeSessionId && creatingFromSessionIdsRef.current &&
         !creatingFromSessionIdsRef.current.has(activeSessionId)) {
+      dialogCreateIdRef.current = null
       setShowCreateSession(false)
       setIsCreatingSession(false)
       setSessionCreateError(null)
@@ -1646,7 +1649,7 @@ export function App() {
         pendingSeedPromptRef.current = null
       }
     }
-  }, [activeSessionId, isCreatingSession])
+  }, [activeSessionId, isCreatingSession, createConfirmedIds])
 
   // Show the create's own refusal in the modal when creating (#9740). Only a
   // refusal the store attributed to THIS dialog's create counts (see
@@ -2716,6 +2719,7 @@ export function App() {
       dialogCreateIdRef.current = typeof sent === 'string' ? sent : null
       setIsCreatingSession(true)
     } else {
+      dialogCreateIdRef.current = null
       creatingFromSessionIdsRef.current = null
       setSessionCreateError('Connection lost — try again')
     }
@@ -4041,7 +4045,8 @@ export function App() {
         onTranscriptViewerClose={closeTranscriptViewer}
         onTranscriptViewerRetry={requestConversationTranscript}
         showCreateSession={showCreateSession}
-        onCreateSessionClose={() => { setShowCreateSession(false); setIsCreatingSession(false); setSessionCreateError(null); pendingSeedPromptRef.current = null; pendingSeedIsExplicitRef.current = false; creatingFromSessionIdsRef.current = null }}
+        onCreateSessionClose={() => { setShowCreateSession(false); setIsCreatingSession(false); setSessionCreateError(null); dialogCreateIdRef.current = null; pendingSeedPromptRef.current = null; pendingSeedIsExplicitRef.current = false; creatingFromSessionIdsRef.current = null }}
+        onCreateSessionClearError={() => setSessionCreateError(null)}
         onCreateSession={handleCreateSession}
         createSessionInitialCwd={pendingCwd}
         knownCwds={knownCwds}

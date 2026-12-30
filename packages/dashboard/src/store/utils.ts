@@ -529,11 +529,12 @@ export function createEmptyDaemonSnapshots() {
  */
 export function createEmptyInFlightMarkers() {
   return {
-    // #9786: create request ids and their refusals belong to the socket that
+    // #9786/#9787: create request ids, confirmations and refusals belong to the socket that
     // sent them. An unanswered create must not claim an id-less error after a
     // reconnect, and an earlier refusal must not survive that connection.
     createRecentIds: [] as string[],
     createInFlight: [] as string[],
+    createConfirmedIds: [] as string[],
     createFailures: [] as ConnectionState['createFailures'],
     // #5277: an in-flight cancel_activity's ack/failure is socket-scoped. The
     // tree re-seeds from activity_snapshot on resubscribe.
