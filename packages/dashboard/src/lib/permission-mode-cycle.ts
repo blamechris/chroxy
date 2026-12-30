@@ -50,6 +50,10 @@ export function nextPermissionMode(
   return null
 }
 
+export type PermissionModeChangeResult =
+  | { status: 'sent'; requestId: string }
+  | { status: 'declined' | 'failed' }
+
 export interface CyclePermissionModeArgs {
   /** The roster the header select renders, in list order. */
   roster: ReadonlyArray<Pick<PermissionMode, 'id' | 'label' | 'supported'>>
@@ -59,11 +63,9 @@ export interface CyclePermissionModeArgs {
   /** Read at call time (the live mode, not a render-time snapshot). */
   getCurrentMode: () => string | null | undefined
   /** The select's own change handler: its confirmation and rollback apply. */
-  setPermissionMode: (mode: string) => void
+  setPermissionMode: (mode: string) => PermissionModeChangeResult
   /** Arm the status line for a change just sent; shown only once the daemon accepts it. */
-  armNotice?: (mode: string, message: string) => void
-  /** Drop the armed status line (the change was not sent). */
-  cancelNotice?: () => void
+  armNotice?: (requestId: string, message: string) => void
 }
 
 /**
@@ -75,16 +77,15 @@ export interface CyclePermissionModeArgs {
  * rollback behave identically.
  *
  * Declined Auto: the store returns without changing anything when the person
- * declines the Auto confirmation (or when the send fails), so the live mode is
- * unchanged right after the call. The same press then moves on to the next
+ * declines the Auto confirmation. The same press then moves on to the next
  * selectable mode after the one that was declined, so repeated presses reach
  * every selectable mode instead of asking for Auto again. At most one pass
  * around the roster per press; the current mode is never a target, and Auto is
  * only ever sent through the store's confirmation (asked once per press).
  *
  * Status line: "Permission mode: <label>" is armed when a change is sent and
- * shown by the store only when the daemon accepts it (`permission_mode_changed`
- * for that session and mode). A refusal (the daemon refuses non-Auto changes
+ * shown by the store only when the daemon acknowledges that request. A refusal
+ * (the daemon refuses non-Auto changes
  * during a turn), a declined confirmation, a session switch, or the bound
  * expiring shows nothing.
  */
@@ -98,12 +99,12 @@ export function cyclePermissionMode(args: CyclePermissionModeArgs): void {
     if (target === null || target === start || tried.has(target)) return
     tried.add(target)
     const label = args.roster.find(m => m.id === target)?.label ?? target
-    args.armNotice?.(target, `Permission mode: ${label}`)
-    args.setPermissionMode(target)
-    // The store writes the mode optimistically once it has sent; unchanged
-    // means it declined (or could not send), so move past this target.
-    if (args.getCurrentMode() === target) return
-    args.cancelNotice?.()
+    const result = args.setPermissionMode(target)
+    if (result.status === 'sent') {
+      args.armNotice?.(result.requestId, `Permission mode: ${label}`)
+      return
+    }
+    if (result.status !== 'declined') return
     from = target
   }
 }

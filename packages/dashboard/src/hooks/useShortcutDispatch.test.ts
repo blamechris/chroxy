@@ -380,7 +380,7 @@ describe('useShortcutDispatch', () => {
     const cycleProps = (overrides: Partial<ShortcutDispatchProps> = {}) => makeProps({
       permissionModes: ROSTER,
       permissionModeCycleEnabled: true,
-      setPermissionMode: vi.fn((m: string) => { live.permissionMode = m }),
+      setPermissionMode: vi.fn((m: string) => { live.permissionMode = m; return { status: 'sent' as const, requestId: `key-${m}` } }),
       ...overrides,
     })
 
@@ -479,7 +479,11 @@ describe('useShortcutDispatch', () => {
       const props = cycleProps({
         permissionModes: ROSTER,
         autoPermissionModeAllowed: true,
-        setPermissionMode: vi.fn((m: string) => { if (m !== 'auto') live.permissionMode = m }),
+        setPermissionMode: vi.fn((m: string) => {
+          if (m === 'auto') return { status: 'declined' as const }
+          live.permissionMode = m
+          return { status: 'sent' as const, requestId: `key-${m}` }
+        }),
       })
       renderHook(() => useShortcutDispatch(props))
       press()
@@ -490,7 +494,7 @@ describe('useShortcutDispatch', () => {
 
     it('tries each mode at most once per press when every send is declined', () => {
       const { spy } = stubStore('approve')
-      const props = cycleProps({ setPermissionMode: vi.fn() })
+      const props = cycleProps({ setPermissionMode: vi.fn(() => ({ status: 'declined' as const })) })
       renderHook(() => useShortcutDispatch(props))
       press()
       const calls = (props.setPermissionMode as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0])
