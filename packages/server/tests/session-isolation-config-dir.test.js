@@ -37,7 +37,7 @@ describe('isolated session folders containing the config directory (#10172)', ()
   }
 
   beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-isolation-config-')))
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-isolation-config-')))
     parent = join(root, 'home')
     mkdirSync(parent)
     config = mkdtempSync(join(parent, 'config-'))

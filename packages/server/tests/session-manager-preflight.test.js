@@ -823,7 +823,7 @@ describe('SessionManager end-to-end — per-turn subprocess spawn gate, Gemini +
       const mgr = new SessionManager({
         maxSessions: 5,
         stateFilePath: tmpStateFile(),
-        defaultCwd: tmpdir(),
+        defaultCwd: dir,
         binaryProvenanceMode: 'block',
         binaryProvenanceLedger: ledger,
       })
@@ -871,7 +871,7 @@ describe('SessionManager end-to-end — per-turn subprocess spawn gate, Gemini +
     it(`${label}: a PATH change after create never redirects the spawn away from the create-time-pinned path`, async () => {
       const { dir, shimPath, markerPath } = makeGateShim()
       ProviderClass.shimPath = shimPath
-      const mgr = new SessionManager({ maxSessions: 5, stateFilePath: tmpStateFile(), defaultCwd: tmpdir() })
+      const mgr = new SessionManager({ maxSessions: 5, stateFilePath: tmpStateFile(), defaultCwd: dir })
       let id = null
       try {
         id = mgr.createSession({ provider: providerId, skipPersist: true })

@@ -9,7 +9,7 @@ import { runCli } from './cli/__helpers/spawn-cli.js'
 describe('isolation release CLI (#10172)', () => {
   let root, project, child, previousConfig
   beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-cli-isolation-')))
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-cli-isolation-')))
     previousConfig = process.env.CHROXY_CONFIG_DIR
     process.env.CHROXY_CONFIG_DIR = mkdtempSync(join(root, 'config-'))
     project = join(root, 'project')
