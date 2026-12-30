@@ -189,7 +189,7 @@ describe('small window layout (#9745)', () => {
     await page.locator('[data-modal-overlay]').last().waitFor({ state: 'visible' })
   }
 
-  for (const [width, height] of [SMALL, [480, 600], [340, 640]]) {
+  for (const [width, height] of [SMALL, [480, 600], [340, 640], [360, 640]]) {
     for (const [name, key] of OVERLAY_KEYS) {
       test(`#9831: ${name} locks backdrop scrolling at ${width}x${height} and closes without a jump`, () => run(width, height, 'ci=1&turn=0', async (page) => {
         const before = await scrollToEnd(page)
@@ -262,7 +262,7 @@ describe('small window layout (#9745)', () => {
 
   // Outside both bounds, compare computed document/layout properties before and during an
   // overlay, and on resize with it still open: no scroll-lock styles may escape the media query.
-  for (const [width, height] of [[481, 600], [480, 601], [341, 640], [340, 641], [390, 844], [1280, 800]]) {
+  for (const [width, height] of [[481, 600], [480, 601], [361, 640], [360, 641], [390, 844], [1280, 800]]) {
     test(`#9831: overlays leave document styles unchanged outside the bound at ${width}x${height}`, () => run(width, height, 'ci=1&turn=0', async (page) => {
       const styles = () => page.evaluate(() => {
         const s = getComputedStyle(document.documentElement)
@@ -513,23 +513,24 @@ describe('small window layout (#9745)', () => {
     }
   }
 
-  // The bound is 480x600, and 340x640 for the narrowest phones (#9745): phones whose page fits at a larger height keep it as it was, and the windows
+  // The bound is 480x600, and 360x640 for narrow phones (#9745, #9832): phones whose page fits at a larger height keep it as it was, and the windows
   // inside it keep the view's floor. Both in the worst state (a turn running, the "CI unavailable" chip up) and plain.
   const PHONE_STATES = [['turn running, CI chip up', 'ci=1'], ['plain, idle', 'turn=0']]
   async function bound(page) {
     return page.evaluate(() => ({
       vw: innerWidth, vh: innerHeight,
       pageH: document.documentElement.scrollHeight,
+      pageW: document.documentElement.scrollWidth,
+      chat: document.querySelector('[data-testid="chat-view"]').getBoundingClientRect().height,
       declared: getComputedStyle(document.documentElement).getPropertyValue('--small-window-view-min').trim(),
       flexBasis: getComputedStyle(document.querySelector('.main-content')).flexBasis,
       appH: document.querySelector('#app').getBoundingClientRect().height,
-      rem: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
       view: document.querySelector('.main-content').getBoundingClientRect().height,
       barBottom: document.querySelector('[data-testid="input-bar"]').getBoundingClientRect().bottom,
     }))
   }
   // [width, height, the page fitted the window before this change]
-  const OUTSIDE = [[320, 660, true], [390, 664, true], [375, 667, true], [390, 720, true], [480, 720, true], [480, 601, false], [481, 600, false]]
+  const OUTSIDE = [[320, 660, true], [390, 664, true], [375, 667, true], [390, 720, true], [480, 720, true], [480, 601, false], [481, 600, false], [361, 640, true], [360, 641, true]]
   for (const [width, height, fitted] of OUTSIDE) {
     for (const [state, query] of PHONE_STATES) {
       test(`${width}x${height}, ${state}: outside the short-window bound, so the rules are off${fitted ? ' and the page still fits the window' : ''}`, () => run(width, height, query, async (page) => {
@@ -545,14 +546,24 @@ describe('small window layout (#9745)', () => {
       }))
     }
   }
-  for (const [width, height] of [[480, 600], [375, 553], [320, 640]]) {
+  for (const [width, height] of [[480, 600], [375, 553], [320, 640], [341, 640], [360, 640]]) {
     for (const [state, query] of PHONE_STATES) {
       test(`${width}x${height}, ${state}: inside the bound, the view keeps the floor the page declares and the page scrolls`, () => run(width, height, query, async (page) => {
         await page.locator('[data-testid="input-bar"]').waitFor({ state: 'visible' })
         const m = await bound(page)
         assert.equal(m.declared, '14rem', 'the short-window rules are in force')
-        assert.ok(m.view >= m.rem * 14 - 0.5, `the view is ${m.view.toFixed(0)}px, under 14rem`)
+        const floor = await rootRem(page) * 14
+        assert.ok(m.view >= floor - 0.5, `the view is ${m.view.toFixed(0)}px, under 14rem`)
+        assert.ok(m.chat >= floor - 0.5, `the rendered chat view is ${m.chat.toFixed(0)}px, under 14rem`)
         assert.ok(m.pageH > m.vh + 0.5, `the page is ${m.pageH}px in a ${m.vh}px window and does not scroll`)
+        assert.ok(m.pageW <= m.vw + 0.5, 'the page does not scroll sideways')
+        assertReachable(await revealed(page, '[data-testid="input-bar"] textarea', 'the textarea'))
+        if (query === 'ci=1') {
+          assertReachable(await revealed(page, '[data-testid="interrupt-button"]', 'Stop'))
+        } else {
+          await page.locator('[data-testid="input-bar"] textarea').fill('a draft to send')
+          assertReachable(await revealed(page, '[data-testid="send-button"]', 'Send'))
+        }
       }))
     }
   }
