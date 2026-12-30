@@ -1487,7 +1487,6 @@ jobs:
             ~/.cargo/git
             packages/desktop/src-tauri/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('packages/desktop/src-tauri/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
 
       - name: Create stub resource directories for Tauri build script
         run: mkdir -p server-bundle ../dist
