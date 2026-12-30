@@ -893,7 +893,7 @@ describe('ClaudeByokSession', () => {
       await startingClients
       assert.equal(session._mcpFleet._startCapMs, 400, 'mcpStartCapMs must reach the fleet')
       t.mock.timers.tick(399)
-      await Promise.resolve()
+      await new Promise(resolve => setImmediate(resolve))
       assert.equal(ready, false, 'ready must wait for convergence or the cap')
       t.mock.timers.tick(1)
       await new Promise(resolve => setImmediate(resolve))
