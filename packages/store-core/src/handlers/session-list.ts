@@ -161,7 +161,9 @@ export interface SessionListPatches {
    * this resync only in #7518, and a second hand-written inversion is exactly
    * the drift the shared builder exists to prevent.
    *
-   * The write is `isIdle` ALONE. `agent_idle` also clears `streamingMessageId`
+   * An explicit idle snapshot also finalizes open thinking bubbles (#9822),
+   * including when an error ends a turn without a result. Other turn-scoped
+   * state stays untouched: `agent_idle` also clears `streamingMessageId`
    * and `activeTools` because it is a turn BOUNDARY; a snapshot resync is not,
    * and clearing turn-scoped state on it would fight #7500's replay synthesis
    * and #7508's pending-question resend for fields they own.

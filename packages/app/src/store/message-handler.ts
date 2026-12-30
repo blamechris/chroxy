@@ -2984,9 +2984,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         if (!get().sessionStates[sid]) continue;
         // #8965 — an idle resync means no turn runs: drop any stream whose end was missed.
         if (desiredIsIdle) noteTurnEnded(sid);
-        updateSession(sid, (ss) =>
-          ss.isIdle === desiredIsIdle ? {} : { isIdle: desiredIsIdle }
-        );
+        updateSession(sid, (ss) => {
+          const messages = desiredIsIdle ? finalizeThinkingStreams(ss.messages) : ss.messages;
+          return ss.isIdle === desiredIsIdle && messages === ss.messages
+            ? {} : { isIdle: desiredIsIdle, messages };
+        });
       }
       // Sync conversationId from session list into session states
       for (const [sid, cid] of conversationIdPatches) {

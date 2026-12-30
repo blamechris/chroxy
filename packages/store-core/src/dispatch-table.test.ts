@@ -502,6 +502,25 @@ describe('shared dispatch table', () => {
       })
     }
 
+    it.each([
+      { type: 'agent_idle', sessionId: 's1' },
+      { type: 'session_activity', sessionId: 's1', isBusy: false },
+    ])('$type closes an open thinking block when no result arrived (#9822)', (end) => {
+      const env = seeded()
+      // Already idle locally: the stream still needs closing on an idle resync.
+      env.sessions.s1.isIdle = true
+      env.sessions.s1.messages = [{ id: 't1', type: 'thinking', content: 'Reasoning', timestamp: 1, thinkingStreaming: true }]
+      dispatch(env, end)
+      expect(env.sessions.s1.messages[0]).toMatchObject({ content: 'Reasoning', thinkingStreaming: false })
+    })
+
+    it('a busy activity ping leaves the thinking stream open (#9822)', () => {
+      const env = seeded()
+      env.sessions.s1.messages = [{ id: 't1', type: 'thinking', content: 'Reasoning', timestamp: 1, thinkingStreaming: true }]
+      dispatch(env, { type: 'session_activity', sessionId: 's1', isBusy: true })
+      expect(env.sessions.s1.messages[0].thinkingStreaming).toBe(true)
+    })
+
     /** The full `handleAgentIdle()` patch, asserted by VALUE on every case. */
     function expectHealed(env: ReturnType<typeof makeAdapter>) {
       expect(env.sessions.s1.activeTools).toEqual([])
@@ -1777,6 +1796,59 @@ describe('shared dispatch table', () => {
       const env = makeAdapter({ sessions: { s1: { sessionId: 's1', messages: [] } }, infoToast: true })
       dispatch(env, { type: 'session_stopped', sessionId: 's1', code: 0 })
       expect(env.infoNotifications).toEqual(['Session stopped.'])
+    })
+
+    it.each([0, 143])('agent exit (%s) closes every open thinking block in only the stopped session (#9822)', (code) => {
+      const thinking: ChatMessage = {
+        id: 't1', type: 'thinking', content: 'Still reasoning', timestamp: 1, thinkingStreaming: true,
+      }
+      const response: ChatMessage = { id: 'r1', type: 'response', content: 'Earlier reply', timestamp: 0 }
+      const finished: ChatMessage = { ...thinking, id: 't0', thinkingStreaming: false, thinkingDurationMs: 500 }
+      const env = makeAdapter({
+        activeSessionId: 's2',
+        sessions: {
+          s1: { sessionId: 's1', messages: [response, finished, thinking, { ...thinking, id: 't2', content: '' }] },
+          s2: { sessionId: 's2', messages: [thinking] },
+        },
+      })
+
+      dispatch(env, { type: 'session_stopped', sessionId: 's1', code })
+
+      expect(env.sessions.s1.messages).toEqual([
+        response, finished, { ...thinking, thinkingStreaming: false },
+        { ...thinking, id: 't2', content: '', thinkingStreaming: false },
+      ])
+      expect(env.sessions.s1.messages[0]).toBe(response)
+      expect(env.sessions.s1.messages[1]).toBe(finished)
+      expect(env.sessions.s2.messages[0]).toBe(thinking)
+      expect(thinking.thinkingStreaming).toBe(true)
+      const settled = env.sessions.s1.messages
+      dispatch(env, { type: 'session_stopped', sessionId: 's1', code })
+      expect(env.sessions.s1.messages).toBe(settled)
+    })
+
+    it('Stop closes thinking without restoring a retired pending placeholder (#9822)', () => {
+      const env = makeAdapter({
+        activeSessionId: 's1',
+        sessions: {
+          s1: {
+            sessionId: 's1', streamingMessageId: 'pending', pendingClientMessageId: 'u1',
+            inputDeliveries: { u1: { status: 'accepted', disposition: 'dispatched' } },
+            messages: [
+              { id: 'u1', type: 'user_input', content: 'Continue', timestamp: 0 },
+              { id: 't1', type: 'thinking', content: 'Reasoning', timestamp: 1, thinkingStreaming: true },
+              makeThinkingPlaceholder(),
+            ],
+          },
+        },
+      })
+
+      dispatch(env, { type: 'session_stopped', code: 0 })
+
+      expect(env.sessions.s1.messages.map((m) => m.id)).toEqual(['u1', 't1'])
+      expect(env.sessions.s1.messages[1]).toMatchObject({ content: 'Reasoning', thinkingStreaming: false })
+      expect(env.sessions.s1.streamingMessageId).toBeNull()
+      expect(env.sessions.s1.pendingClientMessageId).toBeNull()
     })
   })
 
