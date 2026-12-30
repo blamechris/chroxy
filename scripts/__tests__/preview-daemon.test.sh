@@ -42,7 +42,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=160
+EXPECTED_CASES=210
 
 PASS=0
 FAIL=0
@@ -97,15 +97,11 @@ cleanup() {
   # Every scratch daemon the script itself started, stopped by the script's own
   # `clean` (it kills the recorded pid and removes the dir). A case that fails or
   # exits early between `start` and its `clean` would otherwise leave the daemon
-  # to the pgrep below, which only sees a command line that still mentions WORK (#9463).
+  # without a recorded-PID cleanup (#9463).
   local d
   for d in "$HOME_T"/chroxy-previews/chroxy-smoke.*; do
     [ -d "$d" ] && env HOME="$HOME_T" bash "$PD" clean "$d" >/dev/null 2>&1
   done
-  # Any stub daemon a failing case left behind: only ones whose command line is
-  # under WORK (never a pattern kill outside it).
-  local p
-  for p in $(pgrep -f "$WORK/" 2>/dev/null); do [ "$p" = "$$" ] || kill "$p" 2>/dev/null; done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -300,6 +296,126 @@ pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 0 ] && pass "stop is idempotent on an already-stopped daemon" || fail "stop is idempotent on an already-stopped daemon" "rc=$RC"
 
 # =========================================================================
+# 3c. restart on the SAME script-created home (#9758)
+# =========================================================================
+echo saved >"$SMOKE/config/saved-state.json"
+echo note >"$SMOKE/home/restore-note"
+cp "$CFG" "$WORK/restart-config.bak"
+OUT="$(PREVIEW_DAEMON_LAUNCHER_PID=$$ pd restart "$SMOKE" 2>"$WORK/restart.err")"; RC=$?
+NEW_PID="$(json "$PJ" pid)"
+if [ "$RC" -eq 0 ] && [ "$NEW_PID" != "$PID" ] && pd status "$SMOKE" >/dev/null 2>&1 \
+  && grep -qx "SMOKE=$SMOKE" <<<"$OUT" && grep -qx "HEAD=$HEAD_SHA" <<<"$OUT" \
+  && grep -qx "URL=$(pd url "$SMOKE")" <<<"$OUT"; then
+  pass "restart starts the stopped preview on the same home with start's output contract"
+else fail "restart starts the stopped preview on the same home with start's output contract" "rc=$RC $(cat "$WORK/restart.err")"; fi
+[ "$(json "$PJ" launcher_pid)" = "$$" ] && [ -n "$(json "$PJ" launcher_started)" ] \
+  && pass "restart updates the launcher record" || fail "restart updates the launcher record"
+[ "$(cat "$SMOKE/config/saved-state.json")" = saved ] && [ "$(cat "$SMOKE/home/restore-note")" = note ] \
+  && pass "restart preserves saved state and restore notes" || fail "restart preserves saved state and restore notes"
+ok "restart retains the script-generated token" "token changed" -- node -e '
+  const fs=require("fs"),read=f=>JSON.parse(fs.readFileSync(f));
+  if(read(process.argv[1]).apiToken!==read(process.argv[2]).apiToken)process.exit(1)' "$CFG" "$WORK/restart-config.bak"
+ok "restart keeps the exact isolated environment and disabled keychains" "environment changed" -- node -e '
+  const fs=require("fs"),e=JSON.parse(fs.readFileSync(process.argv[1])),s=process.argv[2];
+  const keys=Object.keys(e).filter(k=>k!=="__CF_USER_TEXT_ENCODING").sort().join(" ");
+  if(keys!==process.argv[3]||e.HOME!==s+"/home"||e.CHROXY_CONFIG_DIR!==s+"/config"||e.TMPDIR!==s+"/tmp"||
+    e.PATH!==s+"/bin:/usr/bin:/bin:/usr/sbin:/sbin"||e.CHROXY_DISABLE_KEYCHAIN!=="1"||e.CHROXY_CRED_DISABLE_KEYCHAIN!=="1")process.exit(1)' "$ENVJ" "$SMOKE" "$WANT"
+OUT="$(pd restart "$SMOKE" 2>"$WORK/restart.err")"; RC=$?
+[ "$RC" -eq 0 ] && ! kill -0 "$NEW_PID" 2>/dev/null && pd status "$SMOKE" >/dev/null 2>&1 \
+  && pass "restart stops a running preview by its recorded PID before relaunching" \
+  || fail "restart stops a running preview by its recorded PID before relaunching" "rc=$RC $(cat "$WORK/restart.err")"
+pd stop "$SMOKE" >/dev/null 2>&1
+
+# Every rejection must leave the tree byte-for-byte/metadata unchanged, without
+# even stopping the old daemon. Snapshot with lstat (never follow a symlink).
+snapshot_preview() { node -e '
+  const fs=require("fs"),path=require("path"),crypto=require("crypto"),out=[];
+  const walk=p=>{const s=fs.lstatSync(p);out.push([p,s.mode,s.uid,s.mtimeMs,s.size,
+    s.isSymbolicLink()?fs.readlinkSync(p):s.isFile()?crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex"):""]);
+    if(s.isDirectory())for(const n of fs.readdirSync(p).sort())walk(path.join(p,n))};
+  walk(process.argv[1]);console.log(JSON.stringify(out))' "$1"; }
+restart_refused() {
+  local label="$1" dir="$2" before after rc; shift 2
+  before="$(snapshot_preview "$SMOKE")"
+  pd restart "$dir" "$@" >"$WORK/refuse.out" 2>"$WORK/refuse.err"; rc=$?
+  after="$(snapshot_preview "$SMOKE")"
+  if [ "$rc" -eq 2 ] && [ "$before" = "$after" ] && [ ! -s "$WORK/refuse.out" ]; then pass "$label";
+  else fail "$label" "rc=$rc $(cat "$WORK/refuse.err")"; fi
+}
+cp "$PJ" "$WORK/restart-record.bak"
+restart_refused "restart refuses an empty smoke path" ""
+mkdir -p "$WORK/chroxy-smoke.outside/config"
+cp "$PJ" "$WORK/chroxy-smoke.outside/preview.json"
+restart_refused "restart refuses a directory outside the previews root" "$WORK/chroxy-smoke.outside"
+ln -s "$SMOKE" "$HOME_T/chroxy-previews/chroxy-smoke.link"
+restart_refused "restart refuses a symlinked smoke directory" "$HOME_T/chroxy-previews/chroxy-smoke.link"
+rm "$HOME_T/chroxy-previews/chroxy-smoke.link"
+ln -s "$HOME_T/chroxy-previews" "$HOME_T/root-link"
+restart_refused "restart refuses a symlink in a path ancestor" "$HOME_T/root-link/$(basename "$SMOKE")"
+rm "$HOME_T/root-link"
+mv "$PJ" "$WORK/held-record"
+restart_refused "restart refuses a directory missing preview.json" "$SMOKE"
+mv "$WORK/held-record" "$PJ"
+if [ -f "$SMOKE/.preview-origin.json" ]; then mv "$SMOKE/.preview-origin.json" "$WORK/held-origin"; fi
+restart_refused "restart refuses a directory missing the origin marker" "$SMOKE"
+if [ -f "$WORK/held-origin" ]; then mv "$WORK/held-origin" "$SMOKE/.preview-origin.json"; fi
+chmod 777 "$SMOKE"
+restart_refused "restart refuses a world-writable smoke directory" "$SMOKE"
+chmod 700 "$SMOKE"
+chmod 770 "$SMOKE/config"
+restart_refused "restart refuses a group-writable config directory" "$SMOKE"
+chmod 755 "$SMOKE/config"
+cp "$CFG" "$WORK/current-config.bak"
+cp "$SMOKE/.preview-origin.json" "$WORK/origin.bak"
+node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){const c=JSON.parse(fs.readFileSync(f));c.apiToken=[c.apiToken];fs.writeFileSync(f,JSON.stringify(c))}' "$CFG" "$SMOKE/.preview-origin.json"
+restart_refused "restart requires a string token in the origin marker" "$SMOKE"
+cp "$WORK/current-config.bak" "$CFG"; cp "$WORK/origin.bak" "$SMOKE/.preview-origin.json"
+for key in noAuth apiToken host tunnel port dangerouslySkipPermissions externalUrl mcpServers codexBinary notifications providers; do
+  node -e 'const fs=require("fs"),f=process.argv[1],k=process.argv[2],c=JSON.parse(fs.readFileSync(f));
+    c[k]=k==="apiToken"?"env:API_TOKEN":k==="providers"?{anthropicCompatible:[{id:"bad",apiKeyEnv:"SECRET"}]}:true;
+    fs.writeFileSync(f,JSON.stringify(c))' "$CFG" "$key"
+  restart_refused "restart refuses tampered config key $key without changing files" "$SMOKE"
+  cp "$WORK/current-config.bak" "$CFG"
+done
+for rel in config/config.json preview.json daemon.log; do
+  mv "$SMOKE/$rel" "$WORK/held-file"
+  ln -s "$WORK/held-file" "$SMOKE/$rel"
+  restart_refused "restart refuses a symlinked $rel" "$SMOKE"
+  rm "$SMOKE/$rel"; mv "$WORK/held-file" "$SMOKE/$rel"
+done
+ln "$CFG" "$WORK/config-hardlink"
+restart_refused "restart refuses hard-linked files" "$SMOKE"
+rm "$WORK/config-hardlink"
+echo '{invalid' >"$CFG"
+restart_refused "restart refuses invalid config JSON" "$SMOKE"
+cp "$WORK/current-config.bak" "$CFG"
+echo '{}' >"$PJ"
+restart_refused "restart refuses an invalid preview record" "$SMOKE"
+cp "$WORK/restart-record.bak" "$PJ"
+for refused_port in 8765 3131 8080 3000 08765 0 65536; do
+  PREVIEW_DAEMON_PORT="$refused_port" restart_refused "restart refuses port override $refused_port" "$SMOKE"
+done
+ln -s "$WORK" "$SMOKE/home/escape"
+restart_refused "restart refuses a symlink hidden in the isolated home" "$SMOKE"
+rm "$SMOKE/home/escape"
+echo '#!/bin/sh' >"$SMOKE/bin/claude"; chmod +x "$SMOKE/bin/claude"
+restart_refused "restart refuses extra programs in its node-only PATH" "$SMOKE"
+rm "$SMOKE/bin/claude"
+pd restart "$SMOKE" --expect-head deadbeefdeadbeef >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 3 ] && pass "restart honours --expect-head before stopping or launching" || fail "restart honours --expect-head before stopping or launching" "rc=$RC"
+CLI="$STUB_WRONGROOT" pd restart "$SMOKE" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 1 ] && [ -f "$SMOKE/config/saved-state.json" ] && [ -f "$PJ" ] \
+  && pass "a failed restart preserves the home and its record" || fail "a failed restart preserves the home and its record" "rc=$RC"
+pd restart "$SMOKE" >/dev/null 2>"$WORK/retry.err"; RC=$?
+[ "$RC" -eq 0 ] && pd status "$SMOKE" >/dev/null 2>&1 \
+  && pass "the same home can be retried after a failed restart" || fail "the same home can be retried after a failed restart" "rc=$RC $(cat "$WORK/retry.err")"
+# Invalid input must not even stop an existing healthy preview.
+PID="$(json "$PJ" pid)"
+node -e 'const fs=require("fs"),f=process.argv[1],c=JSON.parse(fs.readFileSync(f));c.noAuth=true;fs.writeFileSync(f,JSON.stringify(c))' "$CFG"
+restart_refused "invalid config is refused before stopping a running preview" "$SMOKE"
+kill -0 "$PID" 2>/dev/null && pass "a refused restart leaves the running daemon alive" || fail "a refused restart leaves the running daemon alive"
+
+# =========================================================================
 # 4. clean
 # =========================================================================
 pd clean "$SMOKE" >/dev/null 2>&1; RC=$?
@@ -339,6 +455,11 @@ pd_eh() { env HOME="$HOME_T" PREVIEW_DAEMON_SKIP_BUILD=1 PREVIEW_DAEMON_CLI="$ST
 OUT="$(pd_eh start --expect-head "${EH_HEAD:0:12}" 2>/dev/null)"; RC=$?
 S3="$(printf '%s\n' "$OUT" | sed -n 's/^SMOKE=//p')"
 [ "$RC" -eq 0 ] && [ -d "$S3" ] && pass "--expect-head accepts the matching head (abbreviated) on a clean tree" || fail "--expect-head accepts the matching head (abbreviated) on a clean tree" "rc=$RC"
+pd_eh restart "$S3" --expect-head "${EH_HEAD:0:12}" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 0 ] && pass "restart accepts --expect-head on a clean matching tree" || fail "restart accepts --expect-head on a clean matching tree" "rc=$RC"
+echo changed >"$EH/tracked.txt"
+pd_eh restart "$S3" --expect-head "${EH_HEAD:0:12}" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 3 ] && pass "restart refuses --expect-head on a dirty tree" || fail "restart refuses --expect-head on a dirty tree" "rc=$RC"
 [ -n "$S3" ] && pd_eh clean "$S3" >/dev/null 2>&1
 echo changed >"$EH/tracked.txt"
 BEFORE="$(count_smoke_dirs)"
@@ -542,6 +663,13 @@ SP="$(printf '%s\n' "$OUT" | sed -n 's/^SMOKE=//p')"; ACFG="$SP/config/config.js
   && [ "$(cfg_get "$ACFG" providers.anthropicCompatible.0.id)" = '"other"' ] && [ "$(cfg_get "$ACFG" providers.anthropicCompatible.1.id)" = '"smoke-stub"' ] \
   && [ "$(cfg_get "$ACFG" providers.acp.length)" = 1 ] && [ "$(cfg_get "$ACFG" providers.acp.0.id)" = '"smoke-acp"' ] \
   && pass "--stub-acp coexists with --config-patch providers and --stub-provider" || fail "--stub-acp coexists with --config-patch providers and --stub-provider" "rc=$RC $(cat "$WORK/acp.err") $(cat "$ACFG" 2>&1)"
+pd restart "$SP" >/dev/null 2>"$WORK/acp.err"; RC=$?
+[ "$RC" -eq 0 ] && [ "$(cfg_get "$ACFG" providers.anthropicCompatible.length)" = 2 ] && [ "$(cfg_get "$ACFG" providers.acp.length)" = 1 ] \
+  && pass "restart revalidates and preserves keyless HTTP and exact ACP fixture providers" \
+  || fail "restart revalidates and preserves keyless HTTP and exact ACP fixture providers" "rc=$RC $(cat "$WORK/acp.err")"
+node -e 'const fs=require("fs"),f=process.argv[1],c=JSON.parse(fs.readFileSync(f));c.providers.acp[0].command="/bin/sh";fs.writeFileSync(f,JSON.stringify(c))' "$ACFG"
+pd restart "$SP" >/dev/null 2>&1; RC=$?
+[ "$RC" -eq 2 ] && pass "restart refuses a changed ACP fixture command" || fail "restart refuses a changed ACP fixture command" "rc=$RC"
 [ -n "$SP" ] && pd clean "$SP" >/dev/null 2>&1
 
 printf '%s' '{"provider":"smoke-acp"}' >"$PATCH_DIR/sel.json"

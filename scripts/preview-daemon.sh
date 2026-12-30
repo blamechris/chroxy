@@ -55,6 +55,12 @@
 #                       --config-patch still cannot set providers.acp; only this
 #                       flag registers it, and only this fixture. Refused (exit 2,
 #                       nothing created) if the fixture file is missing.
+#   scripts/preview-daemon.sh restart <smoke-dir> [--expect-head <sha>]
+#       Revalidate, PID-guarded stop if running, then launch on the SAME isolated
+#       home, retaining state and token. Only script-created dirs with an origin
+#       marker are restartable (older previews must be recreated with start).
+#       Refused input exits 2 before stopping or modifying anything. A fresh free
+#       port is selected; read URL=/preview.json again after restart.
 #   scripts/preview-daemon.sh url    <smoke-dir>   print the daemon origin
 #   scripts/preview-daemon.sh status <smoke-dir>   exit 0 only if it is up and healthy
 #   scripts/preview-daemon.sh stop   <smoke-dir>   SIGTERM the recorded PID, PID-guarded
@@ -87,6 +93,8 @@
 #   node my-stub.mjs 18470 &                       # any Anthropic /v1/messages SSE stub
 #   scripts/preview-daemon.sh start --stub-provider 18470   # -> SMOKE=<dir>
 #   # create a session with provider "smoke-stub" over WS or the dashboard, send a turn
+#   scripts/preview-daemon.sh stop <dir>           # save/restore smoke step
+#   scripts/preview-daemon.sh restart <dir>        # same home; reconnect to new URL=
 #   scripts/preview-daemon.sh clean <dir>; kill %1
 # Or hand-roll the overlay:  --config-patch patch.json  where patch.json is
 #   {"providers":{"anthropicCompatible":[{"id":"smoke-stub","label":"smoke-stub",
@@ -183,6 +191,8 @@ is_banned_port() {
 validate_port_override() {
   [ -n "${PREVIEW_DAEMON_PORT:-}" ] || return 0
   case "$PREVIEW_DAEMON_PORT" in ''|*[!0-9]*) die "PREVIEW_DAEMON_PORT is not a number: $PREVIEW_DAEMON_PORT" 2 ;; esac
+  case "$PREVIEW_DAEMON_PORT" in 0*) die "PREVIEW_DAEMON_PORT must use canonical decimal notation" 2 ;; esac
+  [ "$PREVIEW_DAEMON_PORT" -ge 1 ] && [ "$PREVIEW_DAEMON_PORT" -le 65535 ] || die "PREVIEW_DAEMON_PORT out of range" 2
   is_banned_port "$PREVIEW_DAEMON_PORT" && die "port $PREVIEW_DAEMON_PORT is reserved (production/common dev port); refusing" 2
   return 0
 }
@@ -274,17 +284,55 @@ cmd_stop() {
 }
 
 # Refuse (exit 4) unless $1 (a canonical path) is a dir this script created,
-# directly under the previews root. Shared by clean and the sweep's no-signal remove.
+# directly under the previews root. Restart uses the same guard with exit 2 and
+# additional filesystem checks using the original spelling (so links cannot hide).
 guard_removable() {
-  local smoke="$1" base
+  local smoke="$1" base refuse_code="${2:-4}"
+  if [ "$refuse_code" -eq 2 ]; then
+    smoke="$(canonical_dir "$smoke")" || exit 2
+  fi
   base="$(basename "$smoke")"
-  case "$base" in "$MARKER"*) ;; *) die "REFUSING to remove $smoke: not a $MARKER* dir" 4 ;; esac
+  case "$base" in "$MARKER"*) ;; *) die "REFUSING $smoke: not a $MARKER* dir" "$refuse_code" ;; esac
   [ -f "$smoke/preview.json" ] && [ -d "$smoke/config" ] \
-    || die "REFUSING to remove $smoke: no preview.json/config (not created by this script)" 4
+    || die "REFUSING $smoke: no preview.json/config (not created by this script)" "$refuse_code"
   local want_parent; want_parent="$(cd "${PREVIEW_DAEMON_PARENT:-${HOME:-/nonexistent}/chroxy-previews}" 2>/dev/null && pwd -P)" \
-    || die "REFUSING to remove $smoke: the previews root does not exist" 4
+    || die "REFUSING $smoke: the previews root does not exist" "$refuse_code"
   [ "$(dirname "$smoke")" = "$want_parent" ] \
-    || die "REFUSING to remove $smoke: not directly under the previews root $want_parent" 4
+    || die "REFUSING $smoke: not directly under the previews root $want_parent" "$refuse_code"
+  if [ "$refuse_code" -eq 2 ]; then
+    "$NODE_BIN/node" -e '
+      const fs = require("fs"), path = require("path")
+      const [, input, nodeDir] = process.argv
+      const refuse = m => { console.error("preview-daemon: REFUSING restart: " + m); process.exit(2) }
+      try {
+        // Walk the original spelling, including ancestors, before realpath.
+        let p = path.isAbsolute(input) ? path.parse(input).root : process.cwd()
+        for (const part of input.split(path.sep).filter(Boolean)) {
+          p = path.join(p, part)
+          if (fs.lstatSync(p).isSymbolicLink()) refuse("symlink in path: " + p)
+        }
+        const smoke = fs.realpathSync(input)
+        const walk = p => {
+          const s = fs.lstatSync(p)
+          // Only the exact node/npm/npx links start made are permitted. Nothing
+          // else in the tree may redirect a read, write or executable lookup.
+          if (s.isSymbolicLink() && path.dirname(p) === smoke + "/bin" &&
+              ["node", "npm", "npx"].includes(path.basename(p)) &&
+              fs.readlinkSync(p) === nodeDir + "/" + path.basename(p) && s.uid === process.getuid()) return
+          if (s.isSymbolicLink() || (!s.isDirectory() && !s.isFile())) refuse("not a regular file/directory: " + p)
+          if (s.uid !== process.getuid() || (s.mode & 0o022)) refuse("unsafe owner/mode: " + p)
+          if (s.isFile() && s.nlink !== 1) refuse("hard-linked file: " + p)
+          if (path.dirname(p) === smoke + "/bin") refuse("unexpected PATH entry: " + p)
+          if (s.isDirectory()) for (const n of fs.readdirSync(p)) walk(path.join(p, n))
+        }
+        walk(smoke)
+        for (const n of ["preview.json", ".preview-origin.json", "config/config.json"])
+          if (!fs.lstatSync(smoke + "/" + n).isFile()) refuse("missing regular " + n)
+        for (const n of ["config", "home", "tmp", "fixture", "bin"])
+          if (!fs.lstatSync(smoke + "/" + n).isDirectory()) refuse("missing directory " + n)
+        if (!fs.lstatSync(smoke + "/bin/node").isSymbolicLink()) refuse("missing node link")
+      } catch (e) { refuse(e.message) }' "$1" "$NODE_BIN" || exit 2
+  fi
 }
 
 cmd_clean() {
@@ -423,6 +471,7 @@ cmd_status() {
 SMOKE_G=''
 PID_G=''
 START_OK=0
+RESTART_DIR=''
 
 cleanup_start() {
   [ "$START_OK" = 1 ] && return 0
@@ -436,7 +485,7 @@ cleanup_start() {
   # stopped; never delete the directory under a live process.
   if [ -n "$PID_G" ] && kill -0 "$PID_G" 2>/dev/null; then
     echo "preview-daemon: pid $PID_G survived SIGTERM; leaving $SMOKE_G in place" >&2
-  else
+  elif [ -z "$RESTART_DIR" ]; then
     rm -rf -- "$SMOKE_G"
   fi
 }
@@ -451,20 +500,55 @@ ALLOWED_KEYS="providers provider model"
 # deliberately absent: a keyless smoke stub needs neither.
 ALLOWED_ENTRY_FIELDS="id label baseUrl defaultModel models pricing contextWindow"
 
-# Validate a patch file: readable, valid JSON, a plain object, only allowlisted
+# Create the fixed config, or validate a patch/restart config with one schema.
+# On restart, strip only verified script-owned values before the patch allowlist.
+# A patch must be readable, valid JSON, a plain object, with only allowlisted
 # top-level keys, and only allowlisted fields on each provider entry. Every refusal
 # names its cause (the offending key, field or entry index) on stderr, exit 2.
 check_patch() {
-  [ -f "$1" ] || die "--config-patch file not found: $1" 2
+  [ "${2:-patch}" = create ] || [ -f "$1" ] || die "config file not found: $1" 2
   "$NODE_BIN/node" -e '
-    const [, f, allowed, ALLOWED_ENTRY] = process.argv
+    const fs = require("fs")
+    const [, f, allowed, ALLOWED_ENTRY, mode, smoke, token, port, stubAcp, nodeBin, root, banned] = process.argv
+    const base = (t, p) => ({ apiToken: t, port: Number(p), host: "127.0.0.1", tunnel: "none",
+      cwd: smoke + "/fixture", workspaceRoots: [smoke + "/fixture"],
+      sessionCi: { watch: false }, controlRoomRunnerIncludeGithub: false })
+    if (mode === "create") {
+      fs.writeFileSync(f, JSON.stringify(base(token, port), null, 2) + "\n", { mode: 0o600 })
+      fs.writeFileSync(smoke + "/.preview-origin.json", JSON.stringify({ apiToken: token, stubAcp: stubAcp === "1" }), { mode: 0o600 })
+      process.exit(0)
+    }
     let v
     try { v = JSON.parse(require("fs").readFileSync(f, "utf8")) }
     catch (e) { console.error("preview-daemon: --config-patch is not valid JSON: " + e.message); process.exit(2) }
     if (v === null || typeof v !== "object" || Array.isArray(v)) {
       console.error("preview-daemon: --config-patch must be a JSON object"); process.exit(2) }
     const isObj = x => x !== null && typeof x === "object" && !Array.isArray(x)
-    const refuse = m => { console.error("preview-daemon: REFUSING --config-patch: " + m); process.exit(2) }
+    const refuse = m => { console.error("preview-daemon: REFUSING " + (mode === "restart" ? "restart config" : "--config-patch") + ": " + m); process.exit(2) }
+    if (mode === "restart") {
+      try {
+        const origin = JSON.parse(fs.readFileSync(smoke + "/.preview-origin.json", "utf8"))
+        const rec = JSON.parse(fs.readFileSync(smoke + "/preview.json", "utf8"))
+        if (!isObj(origin) || Object.keys(origin).sort().join(" ") !== "apiToken stubAcp" ||
+            typeof origin.apiToken !== "string" || !/^[0-9a-f]{48}$/.test(origin.apiToken) ||
+            typeof origin.stubAcp !== "boolean") refuse("invalid origin marker")
+        if (!Number.isSafeInteger(rec.pid) || rec.pid <= 1 || !Number.isInteger(rec.port) ||
+            rec.port < 1 || rec.port > 65535 || banned.split(" ").map(Number).includes(rec.port) ||
+            rec.configDir !== smoke + "/config" || rec.fixture !== smoke + "/fixture") refuse("invalid preview record")
+        const fixed = base(origin.apiToken, rec.port)
+        for (const k of Object.keys(fixed)) {
+          if (JSON.stringify(v[k]) !== JSON.stringify(fixed[k])) refuse("changed script-owned key: " + k)
+          delete v[k]
+        }
+        if (isObj(v.providers) && "acp" in v.providers) {
+          const fixture = root + "/packages/server/tests/fixtures/fake-acp-agent.js"
+          const expected = [{ id: "smoke-acp", label: "Smoke ACP stub", command: nodeBin + "/node", args: [fixture] }]
+          if (!origin.stubAcp || JSON.stringify(v.providers.acp) !== JSON.stringify(expected) || !fs.statSync(fixture).isFile())
+            refuse("ACP must be the script-owned fixture")
+          delete v.providers.acp
+        }
+      } catch (e) { refuse(e.message) }
+    }
     const ok = allowed.split(" ")
     const bad = Object.keys(v).filter(k => !ok.includes(k))
     if (bad.length) refuse("key(s) not in the allowlist (" + ok.join(", ") + "): " + bad.join(", "))
@@ -483,7 +567,15 @@ check_patch() {
         if (xs.length) refuse("providers.anthropicCompatible[" + n + "] field(s) not in the entry allowlist (" + fields.join(", ") + "): " + xs.join(", "))
       }
     }' \
-    "$1" "$ALLOWED_KEYS" "$ALLOWED_ENTRY_FIELDS" || exit 2
+    "$1" "$ALLOWED_KEYS" "$ALLOWED_ENTRY_FIELDS" "${2:-patch}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "$NODE_BIN" "$ROOT" "$BANNED_PORTS" || exit 2
+}
+
+cmd_restart() {
+  [ $# -ge 1 ] && [ -n "$1" ] || usage
+  RESTART_DIR="$1"; shift
+  # Restart accepts only the head assertion; overlays belong to a fresh start.
+  if [ $# -gt 0 ]; then [ $# -eq 2 ] && [ "$1" = --expect-head ] || usage; fi
+  cmd_start "$@"
 }
 
 cmd_start() {
@@ -507,6 +599,11 @@ cmd_start() {
   validate_port_override
   NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found (install node@22 or set PREVIEW_DAEMON_NODE_DIR)" 1
   [ -z "$patch" ] || check_patch "$patch"
+  if [ -n "$RESTART_DIR" ]; then
+    guard_removable "$RESTART_DIR" 2
+    smoke="$(canonical_dir "$RESTART_DIR")" || exit $?
+    check_patch "$smoke/config/config.json" restart "$smoke"
+  fi
   if [ "$stub_acp" -eq 1 ]; then
     acp_fixture="$ROOT/packages/server/tests/fixtures/fake-acp-agent.js"
     [ -f "$acp_fixture" ] || die "--stub-acp: fixture not found: $acp_fixture" 2
@@ -526,7 +623,7 @@ cmd_start() {
   [ -n "${HOME:-}" ] && [ -d "$HOME" ] || die "HOME is not a directory" 1
   local home_real; home_real="$(cd "$HOME" && pwd -P)"
   parent="${PREVIEW_DAEMON_PARENT:-$HOME/chroxy-previews}"
-  mkdir -p -- "$parent" || die "cannot create $parent" 1
+  if [ -z "$RESTART_DIR" ]; then mkdir -p -- "$parent" || die "cannot create $parent" 1; fi
   parent="$(cd "$parent" && pwd -P)" || die "cannot enter $parent" 1
   case "$parent/" in
     "$home_real"/*) ;;
@@ -543,61 +640,63 @@ cmd_start() {
       || die "build failed" 1
   fi
 
+  if [ -n "$RESTART_DIR" ]; then
+    cmd_stop "$smoke" >&2
+    SMOKE_G="$smoke"
+  fi
   # From here on, anything that goes wrong or interrupts us removes the scratch
-  # dir (it holds the token) and the daemon we launched.
+  # dir for a fresh start, and stops the daemon we launched. Restart retains state.
   trap cleanup_start EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  smoke="$(mktemp -d "$parent/${MARKER}XXXXXX")" || die "mktemp failed" 1
-  SMOKE_G="$smoke"
-  smoke="$(cd "$smoke" && pwd -P)" || die "cannot enter $smoke" 1
-  SMOKE_G="$smoke"
-  mkdir -p "$smoke/config" "$smoke/home" "$smoke/tmp" "$smoke/fixture" "$smoke/bin" || die "mkdir failed" 1
+  if [ -z "$RESTART_DIR" ]; then
+    smoke="$(mktemp -d "$parent/${MARKER}XXXXXX")" || die "mktemp failed" 1
+    SMOKE_G="$smoke"
+    smoke="$(cd "$smoke" && pwd -P)" || die "cannot enter $smoke" 1
+    SMOKE_G="$smoke"
+    mkdir -p "$smoke/config" "$smoke/home" "$smoke/tmp" "$smoke/fixture" "$smoke/bin" || die "mkdir failed" 1
 
-  # Fixture repo: one committed file. Ambient GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/
-  # GIT_CONFIG_PARAMETERS (git hooks, `rebase -x`) would aim these calls at the
-  # CALLER's repo, so every repo-local variable git knows is unset first. The caller's git config (hooks, signing,
-  # templates, identity) must not apply, so global/system config is switched off.
-  ( cd "$smoke/fixture" \
-    && local_env="$(git rev-parse --local-env-vars)" && [ -n "$local_env" ] \
-    && unset $local_env XDG_CONFIG_HOME \
-    && export HOME="$smoke/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-    && git -c init.templateDir= init -q . \
-    && echo "# preview fixture" > README.md \
-    && git add README.md \
-    && git -c core.hooksPath=/dev/null -c user.name=preview -c user.email=preview@localhost \
-         -c commit.gpgsign=false commit -q --no-verify -m "fixture" ) \
-    >/dev/null 2>&1 || die "could not create the fixture repo" 1
+    # Fixture repo: one committed file. Ambient GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/
+    # GIT_CONFIG_PARAMETERS (git hooks, `rebase -x`) would aim these calls at the
+    # CALLER's repo, so every repo-local variable git knows is unset first. The caller's git config (hooks, signing,
+    # templates, identity) must not apply, so global/system config is switched off.
+    ( cd "$smoke/fixture" \
+      && local_env="$(git rev-parse --local-env-vars)" && [ -n "$local_env" ] \
+      && unset $local_env XDG_CONFIG_HOME \
+      && export HOME="$smoke/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+      && git -c init.templateDir= init -q . \
+      && echo "# preview fixture" > README.md \
+      && git add README.md \
+      && git -c core.hooksPath=/dev/null -c user.name=preview -c user.email=preview@localhost \
+           -c commit.gpgsign=false commit -q --no-verify -m "fixture" ) \
+      >/dev/null 2>&1 || die "could not create the fixture repo" 1
 
-  # Node-only PATH dir: node (and npm/npx when present), nothing else.
-  local t
-  for t in node npm npx; do
-    [ -e "$NODE_BIN/$t" ] && ln -s "$NODE_BIN/$t" "$smoke/bin/$t"
-  done
-  [ -x "$smoke/bin/node" ] || die "could not link node into $smoke/bin" 1
+    # Node-only PATH dir: node (and npm/npx when present), nothing else.
+    local t
+    for t in node npm npx; do
+      [ -e "$NODE_BIN/$t" ] && ln -s "$NODE_BIN/$t" "$smoke/bin/$t"
+    done
+    [ -x "$smoke/bin/node" ] || die "could not link node into $smoke/bin" 1
+  fi
 
   # The port is chosen as late as possible, right before launch.
   port="$(pick_port)"; rc=$?
   [ "$rc" -eq 0 ] && [ -n "$port" ] || exit "$([ "$rc" -eq 2 ] && echo 2 || echo 1)"
   case "$port" in 8765) die "port 8765 selected; refusing" 2 ;; esac
 
-  token="$("$NODE_BIN/node" -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')" \
-    || die "could not generate a token" 1
   cfg="$smoke/config/config.json"
-  ( umask 077
+  if [ -n "$RESTART_DIR" ]; then
     "$NODE_BIN/node" -e '
-      const [, cfg, token, port, fixture] = process.argv
-      require("fs").writeFileSync(cfg, JSON.stringify({
-        apiToken: token,
-        port: Number(port),
-        host: "127.0.0.1",
-        tunnel: "none",
-        cwd: fixture,
-        workspaceRoots: [fixture],
-        sessionCi: { watch: false },
-        controlRoomRunnerIncludeGithub: false,
-      }, null, 2) + "\n", { mode: 0o600 })' "$cfg" "$token" "$port" "$smoke/fixture" ) \
-    || die "could not write config.json" 1
+      const fs = require("fs"), [, f, p] = process.argv, c = JSON.parse(fs.readFileSync(f, "utf8"))
+      c.port = Number(p); fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 })' "$cfg" "$port" \
+      || die "could not update preview port" 1
+  else
+    token="$("$NODE_BIN/node" -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')" \
+      || die "could not generate a token" 1
+    ( umask 077
+      check_patch "$cfg" create "$smoke" "$token" "$port" "$stub_acp" ) \
+      || die "could not write config.json" 1
+  fi
   chmod 600 "$cfg"
 
   # Overlay: deep-merge the (already validated) patch, then the stub provider.
@@ -654,8 +753,26 @@ cmd_start() {
     echo "preview-daemon: start failed: $1" >&2
     echo "--- last log lines ---" >&2
     tail -n 20 "$log" 2>/dev/null | sed -E 's/[0-9a-f]{32,}/<redacted>/g' >&2
-    exit 1   # the EXIT trap kills the daemon and removes $smoke
+    exit 1   # the EXIT trap stops our daemon; restart retains the home
   }
+
+  # Record the attempt before health checks so a failed restart remains
+  # stoppable/retryable with a port consistent with config.json.
+  # Launcher identity for `sweep` (#8742): the process that ran this script, plus its
+  # start time so a reused PID is not mistaken for it. Omitted when ps cannot say.
+  local launcher_pid launcher_started
+  launcher_pid="${PREVIEW_DAEMON_LAUNCHER_PID:-$PPID}"
+  case "$launcher_pid" in ''|*[!0-9]*) launcher_pid='' ;; esac
+  launcher_started=''
+  [ -z "$launcher_pid" ] || launcher_started="$(proc_lstart "$launcher_pid")"
+  [ -n "$launcher_started" ] || launcher_pid=''
+  "$NODE_BIN/node" -e '
+    const [, out, pid, port, configDir, fixture, head, startedAt, lpid, lstart] = process.argv
+    const rec = { pid: Number(pid), port: Number(port), configDir, fixture, head, started_at: Number(startedAt) }
+    if (lpid && lstart) { rec.launcher_pid = Number(lpid); rec.launcher_started = lstart }
+    require("fs").writeFileSync(out, JSON.stringify(rec, null, 2) + "\n")' \
+    "$smoke/preview.json" "$pid" "$port" "$smoke/config" "$smoke/fixture" "$head" "$(date +%s)" "$launcher_pid" "$launcher_started" \
+    || fail_start "could not write preview.json"
 
   deadline=$((SECONDS + timeout))
   until curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
@@ -674,22 +791,6 @@ cmd_start() {
   [ "$listeners" = "$pid" ] \
     || fail_start "listener on :$port is [${listeners:-none}], not the launched pid $pid"
 
-  # Launcher identity for `sweep` (#8742): the process that ran this script, plus its
-  # start time so a reused PID is not mistaken for it. Omitted when ps cannot say.
-  local launcher_pid launcher_started
-  launcher_pid="${PREVIEW_DAEMON_LAUNCHER_PID:-$PPID}"
-  case "$launcher_pid" in ''|*[!0-9]*) launcher_pid='' ;; esac
-  launcher_started=''
-  [ -z "$launcher_pid" ] || launcher_started="$(proc_lstart "$launcher_pid")"
-  [ -n "$launcher_started" ] || launcher_pid=''
-  "$NODE_BIN/node" -e '
-    const [, out, pid, port, configDir, fixture, head, startedAt, lpid, lstart] = process.argv
-    const rec = { pid: Number(pid), port: Number(port), configDir, fixture, head, started_at: Number(startedAt) }
-    if (lpid && lstart) { rec.launcher_pid = Number(lpid); rec.launcher_started = lstart }
-    require("fs").writeFileSync(out, JSON.stringify(rec, null, 2) + "\n")' \
-    "$smoke/preview.json" "$pid" "$port" "$smoke/config" "$smoke/fixture" "$head" "$(date +%s)" "$launcher_pid" "$launcher_started" \
-    || fail_start "could not write preview.json"
-
   START_OK=1
   trap - EXIT INT TERM
   echo "SMOKE=$smoke"
@@ -698,10 +799,11 @@ cmd_start() {
 }
 
 case "${1:-}" in
-  start|url|status|stop|clean|sweep) preflight ;;
+  start|restart|url|status|stop|clean|sweep) preflight ;;
 esac
 case "${1:-}" in
   start)  shift; cmd_start "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
   url)    shift; cmd_url "$@" ;;
   status) shift; cmd_status "$@" ;;
   stop)   shift; cmd_stop "$@" ;;
