@@ -167,14 +167,38 @@ describe('scheduler waits for a starting session before its first turn (#9245)',
     })
   }
 
-  it('the start wait spends the run budget: the turn gets the remainder and ends timeout', async () => {
-    // Budget 600ms: start ~300ms, then a 450ms turn fits the FULL budget but not the remainder.
+  it('the start wait spends the run budget: the turn gets the remainder and ends timeout', async (t) => {
+    // #9890: advance Date and timers together, yielding between phases so the
+    // startup promise settles and the turn arms its timer BEFORE time advances.
+    // A loaded host must not choose the ordering of the result and deadline.
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
     SlowStartProvider.delayMs = 300
     SlowStartProvider.turnMs = 450
     const eng = newEngine({ runTimeoutMs: 600 })
-    const keepAlive = setInterval(() => {}, 20)
-    let res
-    try { res = await fire(eng, addTask()) } finally { clearInterval(keepAlive) }
+    const outcomes = []
+    eng.on('run-end', (res) => outcomes.push(res))
+    const completed = fire(eng, addTask())
+
+    t.mock.timers.tick(299)
+    await new Promise(setImmediate)
+    assert.deepEqual(SlowStartProvider.sends, [], 'startup has not finished')
+    assert.equal(outcomes.length, 0)
+
+    t.mock.timers.tick(1)
+    await new Promise(setImmediate)
+    assert.deepEqual(SlowStartProvider.sends, ['first fire'], 'turn starts after 300ms of startup')
+    assert.equal(outcomes.length, 0)
+
+    t.mock.timers.tick(299)
+    await new Promise(setImmediate)
+    assert.equal(outcomes.length, 0, 'turn is still running just before the overall deadline')
+
+    // The 450ms turn would finish at t=750. It must time out at t=600,
+    // after only its 300ms remainder, rather than get a fresh 600ms budget.
+    t.mock.timers.tick(1)
+    await new Promise(setImmediate)
+    assert.equal(outcomes.length, 1, 'run must end at the overall 600ms budget')
+    const res = await completed
     assert.equal(res.status, 'timeout', res.error)
     assert.ok(/run exceeded 600ms/.test(res.error), res.error)
   })
