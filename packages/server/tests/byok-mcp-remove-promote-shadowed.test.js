@@ -256,16 +256,133 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.ok(result.warning.includes('power loss could restore it'), 'the durability caveat remains')
   })
 
-  it('#9660 adding over a running definition does not make its later removal look shadowed', async () => {
-    writeConfig({ user: { both: entry('user-cmd') } })
-    const { session, initial, fleet } = sessionWithStubFleet()
+  for (const firstRemoved of ['project', 'user']) {
+    it(`#10214 adding over a running definition stays consistent when ${firstRemoved} is removed first`, async () => {
+      writeConfig({ user: { both: entry('user-cmd'), other: entry('other-cmd') } })
+      const { session, initial, fleet, made } = sessionWithStubFleet()
+      const emitted = []
+      session.on('mcp_servers', (d) => emitted.push(d))
+      session._decideMcpSpawnTrust = async () => ({ allowed: true })
+
+      const added = await session.addMcpServer('both', entry('new-project'), 'project')
+      assert.equal(added.ok, true)
+      const assertWinner = (command, source, scope) => {
+        const configs = session._mcpServerConfigs.filter((c) => c.name === 'both')
+        assert.equal(configs.length, 1, 'one in-effect session definition')
+        assert.equal(configs[0].command, command)
+        assert.equal(configs[0].source, source)
+        assert.deepEqual(session.mcpServers.map((s) => s.name), ['both', 'other'])
+        const clients = fleet.clients.filter((c) => c.name === 'both')
+        assert.equal(clients.length, 1, 'one in-effect fleet client')
+        assert.deepEqual(clients[0].cfg, configs[0], 'the fleet runs the exact session definition')
+        assert.equal(clients[0].started, true)
+        assert.deepEqual(lastEmitted(emitted).map((s) => [s.name, s.scope, s.status]), [
+          ['both', scope, 'connected'], ['other', 'user', 'connected'],
+        ])
+      }
+      assertWinner('new-project', 'local', 'project')
+      assert.equal(added.status, 'connected')
+      assert.equal(initial[0].destroyed, true, 'add stops the old client before returning')
+      const disk = JSON.parse(readFileSync(configPath, 'utf8'))
+      assert.equal(disk.mcpServers.both.command, 'user-cmd', 'the shadow is retained for promotion')
+      assert.equal(disk.projects[projectCwd].mcpServers.both.command, 'new-project')
+      const projectClient = made[0]
+
+      assert.equal((await session.removeMcpServer('both', firstRemoved)).found, true)
+      if (firstRemoved === 'project') {
+        assertWinner('user-cmd', 'user', 'user')
+        assert.equal(projectClient.destroyed, true, 'removal stops the higher-precedence client')
+      } else {
+        assertWinner('new-project', 'local', 'project')
+        assert.equal(fleet.clients.find((c) => c.name === 'both'), projectClient, 'removing the shadow leaves the winner untouched')
+        assert.equal(projectClient.destroyed, false)
+      }
+
+      const secondRemoved = firstRemoved === 'project' ? 'user' : 'project'
+      assert.equal((await session.removeMcpServer('both', secondRemoved)).found, true)
+      assert.deepEqual(session._mcpServerConfigs.map((c) => c.name), ['other'])
+      assert.deepEqual(session.mcpServers.map((s) => s.name), ['other'])
+      assert.deepEqual(fleet.getServerStatuses().map((s) => s.name), ['other'])
+      assert.deepEqual(lastEmitted(emitted).map((s) => s.name), ['other'])
+      assert.ok(made.every((c) => c.destroyed), 'no client outlives its last definition')
+      assert.equal(initial[1].destroyed, false, 'unrelated clients are untouched')
+      const finalDisk = JSON.parse(readFileSync(configPath, 'utf8'))
+      assert.equal(finalDisk.mcpServers.both, undefined)
+      assert.equal(finalDisk.projects[projectCwd].mcpServers.both, undefined)
+    })
+  }
+
+  it('#10214 a project add replaces a running .mcp.json definition and removal restores it', async () => {
+    writeConfig({ user: { both: entry('user-cmd') }, mcpJson: { both: entry('repo-cmd') } })
+    const { session, fleet, initial } = sessionWithStubFleet()
     session._decideMcpSpawnTrust = async () => ({ allowed: true })
-    assert.equal((await session.addMcpServer('both', entry('new-project'), 'project')).ok, true)
-    await session.removeMcpServer('both', 'user')
-    assert.equal(initial[0].destroyed, true, 'the deleted definition cannot keep running')
-    assert.equal(fleet.clients.length, 1)
+
+    assert.equal((await session.addMcpServer('both', entry('new-project'), 'project')).status, 'connected')
+    assert.equal(initial[0].destroyed, true)
+    assert.equal(session._mcpServerConfigs.length, 1)
     assert.equal(fleet.clients[0].cfg.command, 'new-project')
+    assert.equal((await session.removeMcpServer('both', 'project')).found, true)
+    assert.equal(session._mcpServerConfigs.length, 1)
+    assert.deepEqual(fleet.clients[0].cfg, session._mcpServerConfigs[0])
+    assert.equal(fleet.clients[0].cfg.command, 'repo-cmd')
   })
+
+  it('#10214 a project add before start replaces the config without constructing a fleet', async () => {
+    writeConfig({ user: { both: entry('user-cmd') } })
+    const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    session._decideMcpSpawnTrust = async () => ({ allowed: true })
+
+    assert.equal((await session.addMcpServer('both', entry('new-project'), 'project')).status, 'configured')
+    assert.equal(session._mcpFleet, null)
+    assert.equal(session._mcpServerConfigs.length, 1)
+    assert.equal(session._mcpServerConfigs[0].command, 'new-project')
+    assert.equal((await session.removeMcpServer('both', 'project')).found, true)
+    assert.equal(session._mcpServerConfigs.length, 1)
+    assert.equal(session._mcpServerConfigs[0].command, 'user-cmd')
+  })
+
+  it('#10214 replacing a disabled name keeps its new definition parked', async () => {
+    writeConfig({ user: { both: entry('user-cmd') } })
+    const { session, fleet, made } = sessionWithStubFleet({ disabled: ['both'] })
+    session._decideMcpSpawnTrust = async () => ({ allowed: true })
+
+    assert.equal((await session.addMcpServer('both', entry('new-project'), 'project')).status, 'disabled')
+    assert.equal(session._mcpServerConfigs.length, 1)
+    assert.equal(session._mcpServerConfigs[0].command, 'new-project')
+    assert.equal(made.length, 0, 'replacement does not start a disabled server')
+    assert.deepEqual(fleet.getServerStatuses().map((s) => [s.scope, s.status]), [['project', 'disabled']])
+    assert.deepEqual(session.getDisabledMcpServers(), ['both'])
+    assert.equal((await session.setMcpServerEnabled('both', true)).changed, true)
+    assert.deepEqual(fleet.clients[0].cfg, session._mcpServerConfigs[0])
+    assert.equal(fleet.clients[0].started, true)
+  })
+
+  for (const action of ['remove', 'destroy']) {
+    it(`#10214 ${action} during replacement teardown prevents a stale add`, { timeout: 5000 }, async () => {
+      writeConfig({ user: { both: entry('user-cmd') } })
+      const { session, fleet, initial, made } = sessionWithStubFleet()
+      session._decideMcpSpawnTrust = async () => ({ allowed: true })
+      const { promise: stopped, resolve: markStopped } = Promise.withResolvers()
+      const { promise: teardown, resolve: release } = Promise.withResolvers()
+      initial[0].destroy = async () => { markStopped(); await teardown }
+      const adding = session.addMcpServer('both', entry('new-project'), 'project')
+      await stopped
+      try {
+        assert.equal(fleet.clients.length, 0, 'replacement waits for the old client to stop')
+        assert.equal(made.length, 0)
+        if (action === 'remove') {
+          assert.equal((await session.removeMcpServer('both', 'user')).found, true)
+          assert.equal((await session.removeMcpServer('both', 'project')).found, true)
+        } else {
+          await session.destroy()
+        }
+      } finally { release() }
+      assert.equal((await adding).ok, true, 'the add was persisted before teardown')
+      assert.equal(made.length, 0, 'a superseded add cannot start a client')
+      assert.deepEqual(fleet.getServerStatuses(), [])
+      if (action === 'remove') assert.deepEqual(session._mcpServerConfigs, [])
+    })
+  }
 
   it('#9660 promotion honours a disable marked in the fleet before its teardown finishes', async () => {
     writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
