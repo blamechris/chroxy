@@ -27,7 +27,8 @@ import {
   buildSessionTokenMismatchPayload,
   isSessionViewer,
 } from '../handler-utils.js'
-import { listProviders, getProvider, getProviderRuntimeInfo, resolveDaemonDefaultProvider } from '../providers.js'
+import { listProviders, getProvider, resolveDaemonDefaultProvider } from '../providers.js'
+import { broadcastProviderRuntimeInfo } from '../provider-runtime-info.js'
 import { isProviderModelUnrestricted } from '../config.js'
 import { getProviderPermissionModeSupport } from '../permission-mode-support.js'
 import { createLogger, loggableValue, loggerForSession, sessionLogger } from '../logger.js'
@@ -476,11 +477,7 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
           _pmLog.warn(`Failed to persist permission mode for ${permModeSessionId}: ${err?.message || err}`)
         }
         if (entry.session.providerRuntimeCapabilities?.nativeResume !== previousNativeResume) {
-          ctx.transport.broadcastToSession(permModeSessionId, {
-            type: 'provider_runtime_info',
-            sessionId: permModeSessionId,
-            ...getProviderRuntimeInfo(entry.provider, entry.session),
-          })
+          broadcastProviderRuntimeInfo(ctx.transport.broadcastToSession, permModeSessionId, entry)
         }
         ctx.transport.broadcastToSession(permModeSessionId, { type: 'permission_mode_changed', mode: msg.mode })
         if (msg.requestAck && msg.requestId && permModeSessionId) {

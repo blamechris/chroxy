@@ -6,6 +6,7 @@ import { terminalMirrorRecipient } from './handler-utils.js'
 import { isBoundClient } from './environments/authority.js'
 import { broadcastRosterPerRecipient } from './roster-broadcast.js'
 import { getProviderRuntimeInfo } from './providers.js'
+import { broadcastProviderRuntimeInfo } from './provider-runtime-info.js'
 import { buildFolderTrustStateMessageForDisplay, noteFolderTrustFrame } from './folder-trust-wire.js'
 import { MODEL_UNSUPPORTED_CODE } from './codex-model-rejections.js'
 import { canReceiveStartupRestoreReport } from './ws-history.js'
@@ -237,6 +238,10 @@ function setupSessionForwarding(normalizer, ctx) {
     // Contain it: wrap the body, log with the session id, and swallow so a
     // single malformed event can't bring down the process.
     try {
+    if (event === 'provider_runtime_info_changed') {
+      broadcastProviderRuntimeInfo(broadcastToSession, sessionId, sessionManager.getSession(sessionId))
+      return
+    }
     // models_updated is global — not scoped to viewers of one session (unlike
     // broadcastToSession). #7895: it is no longer sent to every client
     // unconditionally either — broadcastRosterPerRecipient fans it out so

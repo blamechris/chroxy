@@ -208,6 +208,7 @@ export class CodexAppServerSession extends BaseSession {
 
   static get customizationDescriptor() { return CODEX_APPSERVER_CUSTOMIZATION }
   static get inputRequiresReady() { return true }
+  static get customEvents() { return ['provider_runtime_info_changed'] }
 
   get providerBinaryVersion() { return this.codexVersion || 'unknown' }
   // #8609 — WHICH codex this session launched, and a newer bundled one it did not.
@@ -985,9 +986,17 @@ export class CodexAppServerSession extends BaseSession {
       if (!(thread.reasoningEffort === null || this._readModelId(thread.reasoningEffort))) return
       this.bootedModel = thread.model
       this._bootedReasoningEffort = thread.reasoningEffort
-      this._nativeSettingsUnverified = false
+      this._setNativeSettingsUnverified(false)
       this._nativeResumePersist?.()
     } catch { /* retain unverified state rather than invent a settings echo */ }
+  }
+
+  _setNativeSettingsUnverified(unverified) {
+    const previousNativeResume = this.providerRuntimeCapabilities.nativeResume
+    this._nativeSettingsUnverified = unverified
+    if (this.providerRuntimeCapabilities.nativeResume !== previousNativeResume) {
+      this.emit('provider_runtime_info_changed')
+    }
   }
 
   /**
@@ -1485,7 +1494,7 @@ export class CodexAppServerSession extends BaseSession {
     const previouslyUnverified = this._nativeSettingsUnverified
     // Freeze the choices actually sent, before notifications can complete this
     // turn or setters select a different choice for the next one.
-    this._nativeSettingsUnverified = previouslyUnverified || !!((turnParams.model && turnParams.model !== this.bootedModel) || (turnParams.effort && turnParams.effort !== this._bootedReasoningEffort))
+    this._setNativeSettingsUnverified(previouslyUnverified || !!((turnParams.model && turnParams.model !== this.bootedModel) || (turnParams.effort && turnParams.effort !== this._bootedReasoningEffort)))
     try {
       // Retire restart recovery before writing, without admitting the input.
       // A crash between this write and a refusal forfeits restart resend rather
@@ -1498,7 +1507,7 @@ export class CodexAppServerSession extends BaseSession {
       // An admission callback throwing after a reply must not report twice.
       if (admissionReported) return
       const refused = typeof err?.jsonRpcCode === 'number'
-      if (refused && this._activeTurn === dispatchedTurn) this._nativeSettingsUnverified = previouslyUnverified
+      if (refused && this._activeTurn === dispatchedTurn) this._setNativeSettingsUnverified(previouslyUnverified)
       const admission = refused ? {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
         reason: 'turn_start_failed', message: 'The provider rejected the turn before it started.',
