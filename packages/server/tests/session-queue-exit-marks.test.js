@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, promises as fsPromises } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
@@ -29,6 +29,12 @@ function tmpStateFile() {
   return join(tmpDir, `state-${Date.now()}-${Math.random().toString(36).slice(2)}.json`)
 }
 after(() => { if (tmpDir) rmSync(tmpDir, { recursive: true, force: true }) })
+
+async function cleanupManager(mgr) {
+  mgr.destroyAll()
+  // destroyAll cancels queued persists, but an async write may still own the temp dir.
+  await mgr._persistence.whenIdle()
+}
 
 class FakeSession extends BaseSession {
   constructor(opts = {}) {
@@ -76,7 +82,7 @@ const reasonOf = (mgr, sid, id) => userEntries(mgr, sid).find((e) => e.messageId
 describe('a follow-up that left the queue without reaching the provider is marked (#9824)', () => {
   let mgr
   beforeEach(() => { mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() }) })
-  afterEach(() => { mgr.destroyAll() })
+  afterEach(async () => { await cleanupManager(mgr) })
 
   it('cancelled by hand: marked `cancelled`, before the frame goes out, and the frame is still `cancelled`', () => {
     const session = makeBusySession(mgr, 's1')
@@ -212,7 +218,7 @@ describe('the snapshot keeps a Stop discard and every other exit apart (#9824)',
       assert.deepEqual(snap.notSentClientMessageIds, ['q-stop'])
       assert.deepEqual(snap.cancelledClientMessageIds, ['q-hand'])
     } finally {
-      mgr.destroyAll()
+      await cleanupManager(mgr)
     }
   })
 })
@@ -243,7 +249,7 @@ describe('the snapshot names each dropped follow-up\'s reason (#9981)', () => {
       assert.deepEqual(started.droppedNotSent, [{ clientMessageId: 'q-start', reason: 'start_failed', origin: 'user' }])
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(started).success, true)
     } finally {
-      mgr.destroyAll()
+      await cleanupManager(mgr)
     }
   })
 })
@@ -251,7 +257,7 @@ describe('the snapshot names each dropped follow-up\'s reason (#9981)', () => {
 describe('a replay never brings back a follow-up the person cancelled by hand (#9824)', () => {
   let mgr
   beforeEach(() => { mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() }) })
-  afterEach(() => { mgr.destroyAll() })
+  afterEach(async () => { await cleanupManager(mgr) })
 
   async function replay(cursor) {
     const sent = []
@@ -287,5 +293,40 @@ describe('a replay never brings back a follow-up the person cancelled by hand (#
     assert.equal(frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'cancelled', notSentReason: 'refused' }).notSentReason, 'refused')
     assert.equal('notSentReason' in frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'flush', notSentReason: 'start_failed' }), false)
     assert.equal('notSentReason' in frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'interrupted' }), false)
+  })
+})
+
+describe('test cleanup (#10216)', () => {
+  it('waits for a pending async state write before allowing the temp directory to be removed', async () => {
+    const mgr = new SessionManager({ skipPreflight: true, stateFilePath: tmpStateFile() })
+    const gate = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    mgr._persistence._asyncWriteOptions = { _fs: {
+      ...fsPromises,
+      async writeFile(...args) {
+        started.resolve()
+        await gate.promise
+        return fsPromises.writeFile(...args)
+      },
+    } }
+    let cleanedUp = false
+    let cleanup
+    try {
+      const session = makeBusySession(mgr, 's1')
+      queueFollowUp(mgr, session, 's1', 'q-held', 'holds an async state write')
+      await started.promise
+      assert.ok(mgr._persistence._inFlight, 'the queue change started a real async persist')
+      cleanup = cleanupManager(mgr).then(() => { cleanedUp = true })
+      await tick()
+      assert.equal(cleanedUp, false, 'cleanup must not finish while the state write is held')
+      gate.resolve()
+      await cleanup
+      assert.equal(mgr._persistence._inFlight, null, 'no write can race temp directory removal')
+    } finally {
+      gate.resolve()
+      await cleanup
+      await mgr._persistence.whenIdle()
+      mgr.destroyAll()
+    }
   })
 })
