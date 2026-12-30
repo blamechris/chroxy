@@ -61,6 +61,13 @@ const KILL_GRACE_MS = 1000
 // handshake budget is up to 2× this (initialize + tools/list).
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 30_000
+// Match the MCP SDK's 10 MiB stdio buffer cap. Applies before JSON parsing to
+// every call, including handshake listings; not a per-caller attachment limit.
+export const MCP_RESPONSE_MAX_BYTES = 10 * 1024 * 1024
+
+function responseLimitError() {
+  return new Error(`MCP response exceeds limit of ${MCP_RESPONSE_MAX_BYTES} bytes`)
+}
 // #9782: the `reason` of a notifications/cancelled. One sentence that is true
 // whenever the caller stops waiting (a Stop, a teardown, a superseded turn).
 export const MCP_CANCEL_REASON = 'the request was cancelled'
@@ -141,6 +148,8 @@ export class MCPClient extends EventEmitter {
     this._serverCapabilities = null
     this._child = null
     this._stdoutBuf = ''
+    this._stdoutBytes = 0
+    this._stdoutDecoder = new TextDecoder()
     this._nextId = 1
     this._pending = new Map()
     this._restartTimer = null
@@ -436,10 +445,32 @@ export class MCPClient extends EventEmitter {
   }
 
   _onStdoutChunk(chunk) {
-    this._stdoutBuf += chunk.toString('utf8')
-    const lines = this._stdoutBuf.split('\n')
-    this._stdoutBuf = lines.pop() ?? ''
-    for (const line of lines) {
+    if (this._destroyed) return
+    // Frame on raw bytes so fragmented UTF-8 counts correctly and is decoded
+    // intact. Check each line before retaining it, even without a trailing LF.
+    let start = 0
+    while (start < chunk.length) {
+      const end = chunk.indexOf(10, start)
+      const part = chunk.subarray(start, end === -1 ? chunk.length : end)
+      if (this._stdoutBytes + part.length > MCP_RESPONSE_MAX_BYTES) {
+        const err = responseLimitError()
+        this._log.warn(`MCP server ${this.name}: ${err.message}; closing stdio connection`)
+        for (const settle of this._pending.values()) settle(err)
+        this._stdoutBuf = ''
+        this._stdoutBytes = 0
+        // An incomplete JSON frame has no trustworthy request id. Close only
+        // this MCP child, using the existing TERM/KILL teardown, without restart.
+        this._child?.stdout.destroy()
+        void this.destroy()
+        return
+      }
+      this._stdoutBytes += part.length
+      this._stdoutBuf += this._stdoutDecoder.decode(part, { stream: true })
+      if (end === -1) return
+      const line = this._stdoutBuf + this._stdoutDecoder.decode()
+      this._stdoutBuf = ''
+      this._stdoutBytes = 0
+      start = end + 1
       if (!line) continue
       let msg
       try {
@@ -479,6 +510,8 @@ export class MCPClient extends EventEmitter {
     for (const settle of this._pending.values()) settle(new Error('MCP child exited'))
     this._pending.clear()
     this._stdoutBuf = ''
+    this._stdoutBytes = 0
+    this._stdoutDecoder = new TextDecoder()
     this._child = null
 
     if (this._destroyed) {
@@ -585,8 +618,72 @@ async function* iterateStream(stream) {
       if (value) yield value
     }
   } finally {
+    try { await reader.cancel() } catch { /* stream already closed */ }
     try { reader.releaseLock() } catch { /* stream already closed */ }
   }
+}
+
+/** Bound each SSE event, not the lifetime of a persistent legacy stream. */
+async function* readSseEvents(body) {
+  let parts = []
+  let bytes = 0
+  let lineBytes = 0
+  let afterCR = false
+  let firstEvent = true
+  for await (const chunk of iterateStream(body)) {
+    const data = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    let start = 0
+    while (start < data.length) {
+      // A CRLF split across reads is one newline, including its raw byte cost.
+      if (afterCR) {
+        afterCR = false
+        if (data[start] === 10) {
+          if (bytes > 0) {
+            if (++bytes > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
+            parts.push(data.subarray(start, start + 1))
+          }
+          start++
+          continue
+        }
+      }
+      let stop = start
+      while (stop < data.length && data[stop] !== 13 && data[stop] !== 10) stop++
+      const size = stop - start
+      if (bytes + size > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
+      if (size) parts.push(data.subarray(start, stop))
+      bytes += size
+      lineBytes += size
+      if (stop === data.length) break
+      afterCR = data[stop] === 13
+      if (lineBytes === 0) {
+        let event = Buffer.concat(parts, bytes).toString('utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+        // SSE ignores one BOM at the start of the stream, as TextDecoder did
+        // before framing moved to raw bytes. Later BOMs remain payload bytes.
+        if (firstEvent) event = event.replace(/^\uFEFF/, '')
+        firstEvent = false
+        yield event
+        parts = []
+        bytes = 0
+      } else {
+        if (++bytes > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
+        parts.push(data.subarray(stop, stop + 1))
+        lineBytes = 0
+      }
+      start = stop + 1
+    }
+  }
+}
+
+async function readJsonBody(body) {
+  const decoder = new TextDecoder()
+  let text = ''
+  let bytes = 0
+  for await (const chunk of iterateStream(body)) {
+    bytes += chunk.byteLength
+    if (bytes > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
+    text += decoder.decode(chunk, { stream: true })
+  }
+  return text + decoder.decode()
 }
 
 /**
@@ -1033,8 +1130,8 @@ export class MCPRemoteClient extends EventEmitter {
 
   /**
    * #6823: fetch a capability-gated list (prompts/list or resources/list) over
-   * the negotiated transport, degrading to an empty frozen array on any error —
-   * same non-fatal contract as the stdio client's _loadListing.
+   * the negotiated transport. A per-call error degrades to an empty list, but
+   * losing the shared transport must fail startup rather than resurrect READY.
    */
   async _loadListing(method, field) {
     try {
@@ -1042,6 +1139,7 @@ export class MCPRemoteClient extends EventEmitter {
       const list = Array.isArray(result?.[field]) ? result[field] : []
       return Object.freeze(list.map((item) => Object.freeze({ ...item })))
     } catch (err) {
+      if (this._state === MCP_STATES.DEAD) throw err
       this._log.debug(`MCP server ${this.name}: ${method} failed: ${err?.message || err}`)
       return []
     }
@@ -1133,7 +1231,7 @@ export class MCPRemoteClient extends EventEmitter {
         message = await this._readSseUntilId(res.body, id)
       } else {
         let text
-        try { text = await res.text() } catch (err) {
+        try { text = await readJsonBody(res.body) } catch (err) {
           if (aborted) throw new Error(`MCP ${method} aborted`)
           if (timedOut) throw new Error(`MCP ${method} timeout`)
           throw err
@@ -1185,21 +1283,13 @@ export class MCPRemoteClient extends EventEmitter {
   /** Read an SSE stream until the JSON-RPC response with `id` arrives (or the stream ends). */
   async _readSseUntilId(body, id) {
     if (!body) return null
-    const decoder = new TextDecoder()
-    let buf = ''
-    for await (const chunk of iterateStream(body)) {
-      buf += decoder.decode(chunk, { stream: true })
-      buf = buf.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-      let idx
-      while ((idx = buf.indexOf('\n\n')) !== -1) {
-        const { data } = parseSseEvent(buf.slice(0, idx))
-        buf = buf.slice(idx + 2)
-        if (data == null) continue
-        let msg
-        try { msg = JSON.parse(data) } catch { continue }
-        if (msg && msg.id === id) return msg
-        // Server-initiated notifications/requests before the response: ignore.
-      }
+    for await (const event of readSseEvents(body)) {
+      const { data } = parseSseEvent(event)
+      if (data == null) continue
+      let msg
+      try { msg = JSON.parse(data) } catch { continue }
+      if (msg && msg.id === id) return msg
+      // Server-initiated notifications/requests before the response: ignore.
     }
     return null
   }
@@ -1261,20 +1351,18 @@ export class MCPRemoteClient extends EventEmitter {
   }
 
   async _runSseDispatchLoop(body) {
-    const decoder = new TextDecoder()
-    let buf = ''
     try {
-      for await (const chunk of iterateStream(body)) {
-        buf += decoder.decode(chunk, { stream: true })
-        buf = buf.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-        let idx
-        while ((idx = buf.indexOf('\n\n')) !== -1) {
-          this._handleLegacyEvent(buf.slice(0, idx))
-          buf = buf.slice(idx + 2)
-        }
+      for await (const event of readSseEvents(body)) {
+        this._handleLegacyEvent(event)
       }
     } catch (err) {
-      if (!this._destroyed) this._log.debug(`MCP server ${this.name}: SSE stream error: ${err?.message || err}`)
+      if (!this._destroyed) {
+        this._log.warn(`MCP server ${this.name}: SSE stream closed: ${err?.message || err}`)
+        this._endpointReject?.(err)
+        if (this._endpointTimer) { clearTimeout(this._endpointTimer); this._endpointTimer = null }
+        this._rejectAllPending(err)
+        this._toDead()
+      }
     } finally {
       if (!this._destroyed) this._rejectAllPending(new Error('SSE stream closed'))
     }
@@ -1576,6 +1664,7 @@ export class MCPRemoteClient extends EventEmitter {
   }
 
   _toDead() {
+    if (this._state === MCP_STATES.DEAD) return
     this._tools = []
     // #6823: parity with the stdio client — a dead remote server contributes
     // zero prompts/resources.
