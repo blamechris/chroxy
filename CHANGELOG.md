@@ -13,7 +13,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Collapsed dashboard session settings now have a ⋯ beside the last visible setting, with space reserved for its button; Codex effort selection in New Session is tracked separately in #10186 (#10134).
 - Isolated session registrations under heavy concurrency wait up to 5 seconds (was 1 second) before giving up on a busy registry lock (#10171).
 - BYOK MCP prompt commands that take no arguments refuse trailing text with an explanation; prompt failures log once, at WARN for bad arguments and ERROR for MCP server failures (#9771, #9769).
 - An isolated session opened in a folder that contains the Chroxy configuration directory is refused with a message to open the project folder instead. A saved session in such a folder is shown as a failed restore, and its folder is not registered (#10172).
