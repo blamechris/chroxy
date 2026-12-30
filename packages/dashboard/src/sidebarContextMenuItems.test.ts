@@ -78,6 +78,20 @@ function makeArgs(
 
 describe('buildSidebarContextMenuItems', () => {
   describe('resumable branch (#4249)', () => {
+    it.each(['claude', 'codex'] as const)('#9651: a held %s conversation offers only read-only opening', (provider) => {
+      const args = makeArgs({
+        target: { type: 'resumable', conversationId: 'conv-123', provider },
+        conversationHistory: [makeConversation({ provider, inUse: true, inUseBy: 'cli' })],
+      })
+      const items = buildSidebarContextMenuItems(args)
+      expect(items.find(i => i.id === 'resume')).toBeUndefined()
+      const view = items.find(i => i.id === 'view')
+      expect(view?.label).toBe('View Transcript (read-only)')
+      view?.onClick?.()
+      expect(args.viewConversation).toHaveBeenCalledExactlyOnceWith('conv-123', '/home/user/projects/api', provider)
+      expect(args.resumeConversation).not.toHaveBeenCalled()
+    })
+
     it('returns a non-empty menu — fixes the silent dead-click', () => {
       const items = buildSidebarContextMenuItems(makeArgs())
       expect(items.length).toBeGreaterThan(0)

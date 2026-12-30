@@ -5,7 +5,7 @@
  * Collapsible with Cmd+B toggle.
  */
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
-import type { CumulativeUsage, McpServer, SessionInfo, SessionVisualStatus, SessionRole, ChatActivityState } from '@chroxy/store-core'
+import type { ConversationSummary, CumulativeUsage, McpServer, SessionInfo, SessionVisualStatus, SessionRole, ChatActivityState } from '@chroxy/store-core'
 import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo, SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core'
 import type { BillingClass } from '@chroxy/store-core'
 import type { DeclaredStatus } from '@chroxy/protocol'
@@ -148,6 +148,7 @@ export interface SidebarProps {
   onToggle: () => void
   onContextMenu: (target: ContextMenuTarget, event: React.MouseEvent) => void
   searchResults?: SearchResult[]
+  conversationHistory?: ConversationSummary[]
   searchLoading?: boolean
   searchQuery?: string
   searchConversations?: (query: string) => void
@@ -220,6 +221,7 @@ export function Sidebar({
   onToggle,
   onContextMenu,
   searchResults = [],
+  conversationHistory,
   searchLoading = false,
   searchQuery = '',
   searchConversations,
@@ -859,12 +861,13 @@ export function Sidebar({
           {searchConversations && clearSearchResults && (
             <ConversationSearch
               searchResults={searchResults}
+              conversationHistory={conversationHistory}
               searchLoading={searchLoading}
               searchQuery={searchQuery}
               searchConversations={searchConversations}
               clearSearchResults={clearSearchResults}
               onResumeSession={(convId, cwd) => onResumeSession(convId, cwd)}
-              onViewConversation={(convId, cwd) => onViewConversation?.(convId, cwd)}
+              onViewConversation={(convId, cwd, provider) => onViewConversation?.(convId, cwd, provider)}
             />
           )}
 

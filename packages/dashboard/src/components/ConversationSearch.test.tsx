@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, act, cleanup } from '@testing-library/react'
 import { ConversationSearch } from './ConversationSearch'
-import type { SearchResult } from '../store/types'
+import type { ConversationSummary, SearchResult } from '../store/types'
 
 describe('ConversationSearch (#1077)', () => {
   const mockSearchConversations = vi.fn()
@@ -37,6 +37,72 @@ describe('ConversationSearch (#1077)', () => {
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
+  })
+
+  describe('#9651: held and free search results', () => {
+    const history = (inUse: boolean): ConversationSummary[] => [{
+      conversationId: 'CONV-1', project: null, projectName: 'my-project', cwd: '/home/user/my-project',
+      modifiedAt: '2026-12-01', modifiedAtMs: 1, sizeBytes: 1, preview: 'Fix authentication bug',
+      provider: 'claude', inUse, inUseBy: 'claude-desktop',
+    }]
+
+    for (const entry of ['click', 'Enter', ' ', 'primary button'] as const) {
+      it.each([true, false])(`${entry} routes correctly when inUse=%s`, (inUse) => {
+        render(<ConversationSearch
+          searchResults={[sampleResults[0]!]}
+          conversationHistory={history(inUse)}
+          searchLoading={false}
+          searchQuery="auth"
+          searchConversations={mockSearchConversations}
+          clearSearchResults={mockClearSearchResults}
+          onResumeSession={mockOnResumeSession}
+          onViewConversation={mockOnViewConversation}
+        />)
+        const row = screen.getByRole('option')
+        const primary = screen.getByTestId('conversation-search-resume-conv-1')
+        if (entry === 'click') fireEvent.click(row)
+        else if (entry === 'primary button') fireEvent.click(primary)
+        else fireEvent.keyDown(row, { key: entry })
+        const called = inUse ? mockOnViewConversation : mockOnResumeSession
+        const uncalled = inUse ? mockOnResumeSession : mockOnViewConversation
+        expect(called).toHaveBeenCalledExactlyOnceWith('conv-1', '/home/user/my-project', ...(inUse ? ['claude'] : []))
+        expect(uncalled).not.toHaveBeenCalled()
+        expect(primary).toHaveTextContent(inUse ? 'Open read-only' : 'Resume')
+      })
+    }
+
+    it('refreshes the action when the conversation list releases a hit', () => {
+      const props = {
+        searchResults: [sampleResults[0]!], searchLoading: false, searchQuery: 'auth',
+        searchConversations: mockSearchConversations, clearSearchResults: mockClearSearchResults,
+        onResumeSession: mockOnResumeSession, onViewConversation: mockOnViewConversation,
+      }
+      const { rerender } = render(<ConversationSearch {...props} conversationHistory={history(true)} />)
+      fireEvent.click(screen.getByRole('option'))
+      expect(mockOnViewConversation).toHaveBeenCalledTimes(1)
+      expect(mockOnResumeSession).not.toHaveBeenCalled()
+      rerender(<ConversationSearch {...props} conversationHistory={history(false)} />)
+      fireEvent.click(screen.getByRole('option'))
+      expect(mockOnResumeSession).toHaveBeenCalledExactlyOnceWith('conv-1', '/home/user/my-project')
+      expect(mockOnViewConversation).toHaveBeenCalledTimes(1)
+    })
+
+    it('uses Claude history, including legacy untagged rows, rather than a same-id Codex holder', () => {
+      const props = {
+        searchResults: [sampleResults[0]!], searchLoading: false, searchQuery: 'auth',
+        searchConversations: mockSearchConversations, clearSearchResults: mockClearSearchResults,
+        onResumeSession: mockOnResumeSession, onViewConversation: mockOnViewConversation,
+      }
+      const codex = { ...history(true)[0]!, provider: 'codex' }
+      const { rerender } = render(<ConversationSearch {...props} conversationHistory={[codex, ...history(false)]} />)
+      fireEvent.click(screen.getByRole('option'))
+      expect(mockOnResumeSession).toHaveBeenCalledTimes(1)
+      expect(mockOnViewConversation).not.toHaveBeenCalled()
+      rerender(<ConversationSearch {...props} conversationHistory={[codex, { ...history(true)[0]!, provider: null }]} />)
+      fireEvent.click(screen.getByRole('option'))
+      expect(mockOnViewConversation).toHaveBeenCalledExactlyOnceWith('conv-1', '/home/user/my-project', null)
+      expect(mockOnResumeSession).toHaveBeenCalledTimes(1)
+    })
   })
 
   it('a filled search box does not count as unsaved work (#8385)', async () => {
@@ -215,7 +281,7 @@ describe('ConversationSearch (#1077)', () => {
       )
 
       fireEvent.click(screen.getByTestId('conversation-search-view-conv-1'))
-      expect(mockOnViewConversation).toHaveBeenCalledWith('conv-1', '/home/user/my-project')
+      expect(mockOnViewConversation).toHaveBeenCalledWith('conv-1', '/home/user/my-project', null)
       expect(mockOnResumeSession).not.toHaveBeenCalled()
     })
 

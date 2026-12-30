@@ -21,11 +21,13 @@
  * filters them at render time (no caller-side filtering needed).
  */
 import type { SessionInfo, ConversationSummary } from '@chroxy/store-core'
+import { conversationInUseLabel } from '@chroxy/store-core'
 import type { ContextMenuItem } from './components/SessionContextMenu'
 import type { ContextMenuTarget } from './components/Sidebar'
 import { sessionGroupKey } from './utils/repoLabel'
 import { findConversation } from './utils/findConversation'
-import { conversationCanResume, resumeConversationLabel } from './lib/conversation-provider'
+import { resumeConversationLabel } from './lib/conversation-provider'
+import { outsideConversationAction } from './utils/outsideConversationAction'
 
 export interface BuildSidebarContextMenuItemsArgs {
   /** Current right-click target. */
@@ -263,9 +265,12 @@ export function buildSidebarContextMenuItems(
     // already have it.
     const cwd = conv?.cwd ?? undefined
     return [
-      // #7828: Resume is absent for a provider whose conversations cannot be
-      // resumed from here, so the menu never offers it and refuses.
-      ...(conversationCanResume(conv?.provider) ? [{
+      // Held conversations and unsupported providers only offer the viewer,
+      // matching the row's primary action (#9651).
+      ...(outsideConversationAction({
+        provider: conv?.provider,
+        inUseLabel: conv ? conversationInUseLabel(conv) : null,
+      }) === 'resume' ? [{
         id: 'resume',
         // #7828: worded per provider — a Claude conversation resumes its native
         // context, a Codex thread is taken over by Codex.

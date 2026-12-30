@@ -9,7 +9,7 @@ import * as path from 'path'
 import { Sidebar, type SidebarProps, type RepoNode } from './Sidebar'
 import { overlayLiveUsage } from '../store/live-usage'
 import type { ConnectedClient } from '../store/types'
-import type { CumulativeUsage, SessionInfo } from '@chroxy/store-core'
+import type { ConversationSummary, CumulativeUsage, SessionInfo } from '@chroxy/store-core'
 import { getProviderInfo } from '@chroxy/store-core'
 import { DEFAULT_PROVIDER } from '@chroxy/protocol'
 import { FALLBACK_TREE_FLOOR } from './useSidebarTreeFlow'
@@ -104,6 +104,25 @@ function renderSidebar(props: Partial<SidebarProps> = {}) {
 }
 
 describe('Sidebar', () => {
+  it.each([true, false])('#9651: search uses the full conversation history even for a hit outside the visible rows (inUse=%s)', (inUse) => {
+    const onResumeSession = vi.fn()
+    const onViewConversation = vi.fn()
+    const conversation: ConversationSummary = {
+      conversationId: 'search-only', project: '/old/project', projectName: 'old', cwd: '/old/project',
+      modifiedAt: '2026-12-01', modifiedAtMs: 1, sizeBytes: 1, preview: 'Older conversation',
+      provider: 'claude', inUse, inUseBy: 'cli',
+    }
+    renderSidebar({
+      conversationHistory: [conversation],
+      searchResults: [{ ...conversation, snippet: 'Matching text', matchCount: 1 }],
+      searchQuery: 'Matching', searchConversations: vi.fn(), clearSearchResults: vi.fn(),
+      onResumeSession, onViewConversation,
+    })
+    fireEvent.click(screen.getByRole('option'))
+    expect(inUse ? onViewConversation : onResumeSession).toHaveBeenCalledExactlyOnceWith('search-only', '/old/project', ...(inUse ? ['claude'] : []))
+    expect(inUse ? onResumeSession : onViewConversation).not.toHaveBeenCalled()
+  })
+
   it('renders repo names', () => {
     renderSidebar()
     expect(screen.getByText('api')).toBeInTheDocument()

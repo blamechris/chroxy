@@ -1,8 +1,13 @@
-import { useState, useCallback, useRef, useEffect, useId } from 'react'
-import type { SearchResult } from '../store/types'
+import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react'
+import { conversationInUseLabel } from '@chroxy/store-core'
+import type { ConversationSummary, SearchResult } from '../store/types'
+import { findConversation } from '../utils/findConversation'
+import { outsideConversationAction } from '../utils/outsideConversationAction'
 
 export interface ConversationSearchProps {
   searchResults: SearchResult[]
+  /** Full listing, including hits outside the sidebar's capped recent rows. */
+  conversationHistory?: ConversationSummary[]
   searchLoading: boolean
   searchQuery: string
   searchConversations: (query: string) => void
@@ -12,16 +17,17 @@ export interface ConversationSearchProps {
    * #6863 (epic #6765) — open a read-only transcript viewer for this
    * conversation instead of resuming it. NEVER calls `createSession` /
    * spawns a provider — reading is the entire contract, unlike
-   * `onResumeSession`. Additive: the row's existing click/Enter → Resume
-   * behavior is unchanged; View is only reachable via its own button.
+   * `onResumeSession`. Held results also use this for their primary action.
    */
-  onViewConversation: (conversationId: string, cwd: string) => void
+  onViewConversation: (conversationId: string, cwd: string, provider?: string | null) => void
 }
 
 const DEBOUNCE_MS = 300
+const EMPTY_HISTORY: ConversationSummary[] = []
 
 export function ConversationSearch({
   searchResults,
+  conversationHistory = EMPTY_HISTORY,
   searchLoading,
   searchQuery,
   searchConversations,
@@ -34,6 +40,37 @@ export function ConversationSearch({
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLUListElement>(null)
   const listboxId = useId()
+
+  const claudeConversations = useMemo(() => {
+    // Search is Claude-only. Do not borrow a same-id Codex thread's holder;
+    // retain the shared lookup's legacy/ambiguity rules, once per listing.
+    const byId = new Map<string, ConversationSummary[]>()
+    for (const conversation of conversationHistory) {
+      if (conversation.provider && conversation.provider !== 'claude') continue
+      const id = conversation.conversationId.toLowerCase()
+      const rows = byId.get(id)
+      if (rows) rows.push(conversation)
+      else byId.set(id, [conversation])
+    }
+    return new Map(Array.from(byId, ([id, rows]) => [id, findConversation(rows, id)]))
+  }, [conversationHistory])
+
+  const actionFor = useCallback((result: SearchResult) => {
+    const conversation = claudeConversations.get(result.conversationId.toLowerCase())
+    return outsideConversationAction({
+      inUseLabel: conversation ? conversationInUseLabel(conversation) : null,
+    })
+  }, [claudeConversations])
+
+  const viewResult = useCallback((result: SearchResult) => {
+    const conversation = claudeConversations.get(result.conversationId.toLowerCase())
+    onViewConversation(result.conversationId, result.cwd ?? '', conversation?.provider ?? null)
+  }, [claudeConversations, onViewConversation])
+
+  const openResult = useCallback((result: SearchResult) => {
+    if (actionFor(result) === 'view') viewResult(result)
+    else onResumeSession(result.conversationId, result.cwd ?? '')
+  }, [actionFor, viewResult, onResumeSession])
 
   const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value
@@ -97,11 +134,11 @@ export function ConversationSearch({
       case 'Enter':
       case ' ': {
         e.preventDefault()
-        onResumeSession(result.conversationId, result.cwd ?? '')
+        openResult(result)
         break
       }
     }
-  }, [onResumeSession])
+  }, [openResult])
 
   const hasQuery = searchQuery.length > 0
   const showNoResults = hasQuery && !searchLoading && searchResults.length === 0
@@ -140,7 +177,7 @@ export function ConversationSearch({
               role="option"
               tabIndex={-1}
               aria-selected={false}
-              onClick={() => onResumeSession(result.conversationId, result.cwd ?? '')}
+              onClick={() => openResult(result)}
               onKeyDown={e => handleOptionKeyDown(e, index, result)}
             >
               <div className="conversation-search-result-title">
@@ -152,8 +189,7 @@ export function ConversationSearch({
               <div className="conversation-search-result-meta">
                 {result.projectName} &middot; {result.matchCount} match{result.matchCount !== 1 ? 'es' : ''}
               </div>
-              {/* #6863 — View / Resume actions, additive alongside the row's
-                  existing click/Enter → Resume behavior above. stopPropagation
+              {/* View and the primary action share the row's routing. stopPropagation
                   on both so a button click doesn't ALSO fire the row's onClick
                   (which would double-dispatch a resume). */}
               <div className="conversation-search-result-actions">
@@ -163,7 +199,7 @@ export function ConversationSearch({
                   data-testid={`conversation-search-view-${result.conversationId}`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onViewConversation(result.conversationId, result.cwd ?? '')
+                    viewResult(result)
                   }}
                 >
                   View transcript
@@ -174,10 +210,10 @@ export function ConversationSearch({
                   data-testid={`conversation-search-resume-${result.conversationId}`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onResumeSession(result.conversationId, result.cwd ?? '')
+                    openResult(result)
                   }}
                 >
-                  Resume
+                  {actionFor(result) === 'view' ? 'Open read-only' : 'Resume'}
                 </button>
               </div>
             </li>
