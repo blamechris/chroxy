@@ -7,6 +7,9 @@ import { isPathWithin } from './utils/path-containment.js'
 
 const log = createLogger('git-isolation')
 const refusalNotices = new Set()
+const REGISTRY_LOCK_TIMEOUT_MS = 5000
+const REGISTRY_LOCK_INITIAL_BACKOFF_MS = 5
+const REGISTRY_LOCK_MAX_BACKOFF_MS = 50
 
 export const ISOLATED_GIT_ERROR = 'Git actions from the dashboard are unavailable for isolated sessions'
 export const ISOLATED_ROOT_CONTAINS_CONFIG = 'ISOLATED_ROOT_CONTAINS_CONFIG'
@@ -149,8 +152,9 @@ function registryLockTimeout(lock) {
 function withRegistryLock(fn) {
   const lock = configPath('isolated-git-roots.json.lock')
   mkdirSync(dirname(lock), { recursive: true, mode: 0o700 })
-  const deadline = Date.now() + 1000
+  const deadline = Date.now() + REGISTRY_LOCK_TIMEOUT_MS
   const wait = new Int32Array(new SharedArrayBuffer(4))
+  let backoffMs = REGISTRY_LOCK_INITIAL_BACKOFF_MS
   let fd
   for (;;) {
     try { fd = openSync(lock, 'wx', 0o600); break } catch (err) {
@@ -159,8 +163,12 @@ function withRegistryLock(fn) {
       // meanwhile fails with EPERM; that is the same wait as EEXIST.
       const busy = err.code === 'EEXIST' || (process.platform === 'win32' && err.code === 'EPERM')
       if (!busy) throw err
-      if (Date.now() >= deadline) throw err.code === 'EEXIST' ? registryLockTimeout(lock) : err
-      Atomics.wait(wait, 0, 0, 10)
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) throw err.code === 'EEXIST' ? registryLockTimeout(lock) : err
+      // Equal jitter spreads contenders out as the capped backoff grows.
+      const delayMs = backoffMs * (0.5 + Math.random() / 2)
+      Atomics.wait(wait, 0, 0, Math.min(delayMs, remainingMs))
+      backoffMs = Math.min(backoffMs * 2, REGISTRY_LOCK_MAX_BACKOFF_MS)
     }
   }
   try {
