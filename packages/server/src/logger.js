@@ -20,7 +20,7 @@ import {
   openSync, readSync, closeSync, writeFileSync, truncateSync,
 } from 'fs'
 import { join } from 'path'
-import { SENSITIVE_PATTERNS, API_KEY_PATTERNS, redactValue, redactWhole, clipRedacted, noteRedactionFallback } from './redaction.js'
+import { SENSITIVE_PATTERNS, API_KEY_PATTERNS, redactionMatches, redactValue, redactWhole, clipRedacted, noteRedactionFallback } from './redaction.js'
 import { configPath } from './config-dir.js'
 
 function defaultLogDir() {
@@ -139,13 +139,10 @@ export function redactSensitivePreservingEscapes(s, fill = 'X') {
   let changed = false
   try {
     for (const pattern of [...SENSITIVE_PATTERNS, ...API_KEY_PATTERNS]) {
-      pattern.lastIndex = 0
-      let match
-      while ((match = pattern.exec(stripped)) !== null) {
+      for (const match of redactionMatches(pattern, stripped)) {
         const [start, end] = match.indices?.groups?.urlPassword ?? [match.index, match.index + match[0].length]
         for (let k = start; k < end; k++) chars[map[k]] = fill
         changed = true
-        if (match[0].length === 0) pattern.lastIndex++ // guard against a zero-width match
       }
     }
   } catch (err) {

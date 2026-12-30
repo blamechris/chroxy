@@ -666,11 +666,13 @@ describe('redactSensitive API key patterns (#2961)', () => {
     assert.equal(result, msg, 'short sk- strings should not be false-positively redacted')
   })
 
-  it('does NOT redact the literal word "AIzawa" or non-key "AIza" prefixed names', () => {
+  it('keeps short Google-prefixed names and masks the fixed shape in a long run', () => {
     // AIza-style prefix with fewer than 35 trailing chars should not match
     const msg = 'AIza123 is too short to be a key'
     const result = redactSensitive(msg)
     assert.equal(result, msg, 'short AIza strings should not be false-positively redacted')
+    assert.equal(redactSensitive('AIzawa'), 'AIzawa')
+    assert.equal(redactSensitive('AIza' + 'a'.repeat(200)), '[REDACTED]' + 'a'.repeat(165))
   })
 
   it('does NOT redact unrelated SKU identifiers', () => {

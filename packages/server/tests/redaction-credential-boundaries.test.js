@@ -1,7 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { sanitizeToolInput, redactValue } from '../src/redaction.js'
+import { sanitizeToolInput, redactValue, API_KEY_PATTERNS, SENSITIVE_PATTERNS, JWT_PATTERN } from '../src/redaction.js'
 import { buildDenyMessage } from '../src/permission-manager.js'
+import { redactSensitivePreservingEscapes } from '../src/logger.js'
 
 // Synthetic shapes only (#8416).
 const github = 'ghp_' + 'A1b2C3d4'.repeat(4) + 'E5f6'
@@ -13,6 +14,85 @@ const discord = 'https://discord.com/api/webhooks/123456789/' + 'U'.repeat(40)
 const awsValue = 'syntheticAwsSecret0123456789ABCDEFGHIJKLM'
 
 const credentials = { github, openaiProj, openai, anthropic, google, discord }
+const jwt = 'eyJ' + 'h'.repeat(10) + '.' + 'p'.repeat(10) + '.' + 's'.repeat(10)
+const openrouter = ['sk', 'or', 'v1'].join('-') + '-' + 'V'.repeat(64)
+const pem = ['-----', 'BEGIN PRIVATE KEY', '-----', '\n', 'demo'.repeat(8), '\n', '-----', 'END PRIVATE KEY', '-----'].join('')
+const shapes = { ...credentials, jwt, openrouter, pem }
+
+describe('glued credential shapes', () => {
+  it('the pair table covers every API pattern', () => {
+    for (const pattern of API_KEY_PATTERNS) {
+      assert.ok(Object.values(shapes).some((value) => {
+        pattern.lastIndex = 0
+        return pattern.test(value)
+      }), `no pair fixture for ${pattern.source ?? 'JWT'}`)
+      pattern.lastIndex = 0
+    }
+  })
+
+  for (const [leftName, left] of Object.entries(shapes)) {
+    for (const [rightName, right] of Object.entries(shapes)) {
+      it(`masks ${leftName} followed directly by ${rightName}`, () => {
+        assert.equal(redactValue(left + right), '[REDACTED]')
+        assert.equal(sanitizeToolInput({ command: left + right }).command, '[REDACTED]')
+        assert.equal(redactSensitivePreservingEscapes(left + '\x1b[0m' + right), 'X'.repeat(left.length) + '\x1b[0m' + 'X'.repeat(right.length))
+      })
+    }
+  }
+
+  it('masks the same pairs when the API pattern list is reversed', () => {
+    API_KEY_PATTERNS.reverse()
+    try {
+      for (const left of Object.values(shapes)) {
+        for (const right of Object.values(shapes)) assert.equal(redactValue(left + right), '[REDACTED]')
+      }
+    } finally {
+      API_KEY_PATTERNS.reverse()
+    }
+  })
+
+  it('merges JWTs that start within a preceding payload', () => {
+    const run = 'eyJ' + 'a'.repeat(8)
+    const text = [run, run, 'b'.repeat(8), 'c'.repeat(8)].join('.')
+    assert.equal(redactValue(text), '[REDACTED]')
+  })
+
+  it('merges a Google-shaped prefix and a whole OpenRouter key', () => {
+    assert.equal(redactValue('AIza' + 'a'.repeat(30) + openrouter), '[REDACTED]')
+  })
+
+  it('keeps masking a quoted assignment exposed by the Bearer pass', () => {
+    assert.equal(redactValue('Bearer xpassword="password="__'), 'Bearer xpassword= [REDACTED]')
+  })
+})
+
+describe('credential shapes at identifier offsets', () => {
+  for (const [name, value] of Object.entries(shapes)) {
+    for (const prefix of ['', '__', 'x', '7']) {
+      it(`masks ${name} after ${JSON.stringify(prefix)}`, () => {
+        assert.equal(redactValue(prefix + value), prefix + '[REDACTED]')
+      })
+    }
+  }
+
+  it('keeps dotted identifiers without the header marker or minimum segment lengths', () => {
+    for (const value of ['prefix__module.component.method', 'prefix__eyJshort.payload.signature', 'eyJ' + 'a'.repeat(8) + '.short.signature']) {
+      assert.equal(redactValue(value), value)
+    }
+  })
+
+  // URL user-info is the other leading check. Retain its URL grammar: a letter may extend the
+  // scheme, but a leading digit or underscore makes it invalid. Scheme-relative URLs still need
+  // a token boundary so path-internal double slashes remain ordinary paths (#9819).
+  for (const prefix of ['', '__', 'x', '7']) {
+    it(`retains URL user-info boundary rules after ${JSON.stringify(prefix)}`, () => {
+      const url = 'https://demo:demo-pass@host.test/'
+      assert.equal(redactValue(prefix + url), prefix === '' || prefix === 'x' ? prefix + 'https://demo:[REDACTED]@host.test/' : prefix + url)
+      const relative = '//demo:demo-pass@host.test/'
+      assert.equal(redactValue(prefix + relative), prefix === '' ? '//demo:[REDACTED]@host.test/' : prefix + relative)
+    })
+  }
+})
 
 describe('credentials not preceded by a word boundary (#8416)', () => {
   for (const [name, token] of Object.entries(credentials)) {
@@ -118,11 +198,11 @@ describe('prefix-glued credential shapes are masked on purpose (#8416)', () => {
 
 describe('credentials followed by an identifier character are masked (#9130)', () => {
   const openrouter = ['sk', 'or', 'v1'].join('-') + '-' + 'V'.repeat(40)
-  // Fixed-length shapes: the match ends exactly where the token does, so the text around it is untouched.
-  const fixed = { github, google }
+  // Fixed-length shape: the match ends exactly where the token does, so surrounding text is untouched.
+  const fixed = { google }
   // Variable-length shapes: the character class holds `_` and (but for sk-) `-`, so the match
   // runs on through the identifier characters that follow and masks them too.
-  const variable = { openaiProj, openai, anthropic, openrouter }
+  const variable = { github, openaiProj, openai, anthropic, openrouter }
 
   const contexts = [
     ['between double underscores', 'mcp__', '__tool'],
@@ -153,8 +233,8 @@ describe('credentials followed by an identifier character are masked (#9130)', (
     }
   }
 
-  it('masks only the fixed token length when a longer run follows', () => {
-    assert.equal(redactValue(github + 'Z9'), '[REDACTED]Z9')
+  it('masks a longer classic-token run and the fixed Google length', () => {
+    assert.equal(redactValue(github + 'Z9'), '[REDACTED]')
     assert.equal(redactValue(google + 'Z9'), '[REDACTED]Z9')
   })
 
@@ -175,14 +255,14 @@ describe('a credential next to a look-alike prefix stays masked (#9130)', () => 
   it('masks a classic token that follows a Google prefix and 33 alphanumerics', () => {
     const lead = 'AIza' + alnum(33)
     assert.equal(lead.length, 37)
-    assert.equal(redactValue(lead + github), lead + '[REDACTED]')
+    assert.equal(redactValue(lead + github), '[REDACTED]')
   })
 
   it('masks an OpenRouter key that follows a classic prefix and 35 alphanumerics', () => {
     const openrouterKey = ['sk', 'or', 'v1'].join('-') + '-' + 'c'.repeat(64)
     const lead = 'ghp_' + alnum(35)
     assert.equal(lead.length, 39)
-    assert.equal(redactValue(lead + openrouterKey), lead + '[REDACTED]')
+    assert.equal(redactValue(lead + openrouterKey), '[REDACTED]')
   })
 
   it('masks a whole JWT whose signature holds a Google prefix and 35 class characters', () => {
@@ -197,14 +277,105 @@ describe('a credential next to a look-alike prefix stays masked (#9130)', () => 
     assert.equal(redactValue('see ' + url + ' now'), 'see [REDACTED] now')
   })
 
-  it('KNOWN LIMIT: two shapes only the unbounded entries match, glued, leave the second body readable', () => {
-    // A Google prefix + 33 alphanumerics + a whole classic token + `_x`: the token is followed by an
-    // identifier character, so only the unbounded entries match. The Google one runs first and takes
-    // 39 characters (its own 37 and the first two of the token), so the classic entry finds no token
-    // left and the rest stays readable. A change that masks all of it should update this test.
+  it('merges a Google-shaped prefix with a following classic token', () => {
     const lead = 'AIza' + alnum(33)
     const out = redactValue(lead + github + '_x')
     assert.ok(out.startsWith('[REDACTED]'), out.slice(0, 20))
-    assert.equal(out, '[REDACTED]' + (github + '_x').slice(2))
+    assert.equal(out, '[REDACTED]_x')
   })
+})
+
+// A deliberately slow oracle: try every overlapping API start on these short generated inputs,
+// mark source positions, add anything the old sequential passes masked, and render their union.
+// Production must also handle very long inputs.
+function referenceMask(text) {
+  const mask = new Uint8Array(text.length)
+  const spaces = new Set()
+  const empty = new Set()
+  for (const pattern of [...SENSITIVE_PATTERNS, ...API_KEY_PATTERNS]) {
+    pattern.lastIndex = 0
+    for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
+      let start = m.index
+      const end = start + m[0].length
+      if (SENSITIVE_PATTERNS.includes(pattern)) {
+        if (m.groups?.urlPassword !== undefined) start = m.indices.groups.urlPassword[0]
+        else {
+          const sep = m[0].search(/[:=]/)
+          if (sep >= 0) { start += sep + 1; spaces.add(start) }
+          else if (m[0].startsWith('Bearer')) start += 'Bearer '.length
+        }
+      }
+      mask.fill(1, start, end)
+      if (start === end) empty.add(start)
+      if (API_KEY_PATTERNS.includes(pattern)) pattern.lastIndex = m.index + 1
+    }
+  }
+  for (const pos of legacyRemoved(text)) mask[pos] = 1
+  let out = ''
+  for (let i = 0; i <= text.length;) {
+    if (empty.has(i) && !mask[i] && !mask[i - 1]) out += (spaces.has(i) ? ' ' : '') + '[REDACTED]'
+    if (i === text.length) break
+    if (!mask[i]) out += text[i++]
+    else {
+      out += (spaces.has(i) ? ' ' : '') + '[REDACTED]'
+      while (mask[i]) i++
+    }
+  }
+  return { mask, out }
+}
+
+// Track source positions through the old sequential replacements. Inserted markers have no
+// source position, so the comparison checks readable characters rather than output lengths.
+function legacyRemoved(text) {
+  let positions = Array.from({ length: text.length }, (_, i) => i)
+  const removed = new Set()
+  const api = API_KEY_PATTERNS.map((p) => {
+    if (p === JWT_PATTERN) return /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+    if (p.source.startsWith('ghp_')) return /ghp_[A-Za-z0-9]{36}\b/g
+    if (p.source.startsWith('AIza')) return /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_])/g
+    return new RegExp(p.source, p.flags)
+  })
+  api.push(/AIza[A-Za-z0-9_-]{35}/g, /ghp_[A-Za-z0-9]{36}/g)
+  for (const p of [...SENSITIVE_PATTERNS, ...api]) {
+    const next = []
+    let last = 0
+    text = text.replace(p, (match, ...args) => {
+      const groups = typeof args.at(-1) === 'object' ? args.pop() : undefined
+      const offset = args.at(-2)
+      let keep = 0
+      let replacement = '[REDACTED]'
+      if (SENSITIVE_PATTERNS.includes(p)) {
+        if (groups?.urlPassword !== undefined) keep = match.length - groups.urlPassword.length
+        else {
+          const sep = match.search(/[:=]/)
+          if (sep >= 0) { keep = sep + 1; replacement = ' [REDACTED]' }
+          else if (match.startsWith('Bearer')) keep = 'Bearer '.length
+        }
+      }
+      next.push(...positions.slice(last, offset + keep), ...Array(replacement.length).fill(null))
+      for (const pos of positions.slice(offset + keep, offset + match.length)) if (pos !== null) removed.add(pos)
+      last = offset + match.length
+      return match.slice(0, keep) + replacement
+    })
+    next.push(...positions.slice(last))
+    positions = next
+  }
+  return removed
+}
+
+it('matches the span union and leaves no additional source character readable over generated strings', () => {
+  const atoms = [...Object.values(shapes), 'AIza' + 'a'.repeat(30), 'ghp_' + 'b'.repeat(35), ' ', '__', 'x', '7', '.', '-', 'token=', 'password="', '"', 'Bearer ', 'https://demo:abcdefgh@host.test/']
+  let seed = 9812
+  const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32
+  let comparisons = 0
+  for (let i = 0; i < 6000; i++) {
+    let text = ''
+    for (let j = 1 + Math.floor(next() * 8); j > 0; j--) text += atoms[Math.floor(next() * atoms.length)]
+    const { mask, out } = referenceMask(text)
+    assert.ok(redactValue(text) === out, `span union differs at generated case ${i}: ${JSON.stringify({ text, actual: redactValue(text), expected: out })}`)
+    const old = legacyRemoved(text)
+    if (old.size) comparisons++
+    assert.ok([...old].every((pos) => mask[pos]), `more readable at generated case ${i}: ${JSON.stringify({ text, out, missing: [...old].filter((pos) => !mask[pos]) })}`)
+  }
+  assert.ok(comparisons > 4000, 'the generator exercises masking')
 })

@@ -79,8 +79,8 @@ describe('additive secret grammar', () => {
     })
   }
 
-  it('masks the 36 token characters of a longer run or a token followed by an identifier (#9130)', () => {
-    assert.equal(redactValue('ghp_' + 'a'.repeat(37)), '[REDACTED]a')
+  it('masks a whole longer classic-token run and stops at an underscore', () => {
+    assert.equal(redactValue('ghp_' + 'a'.repeat(37)), '[REDACTED]')
     assert.equal(redactValue('ghp_' + 'a'.repeat(36) + '_suffix'), '[REDACTED]_suffix')
   })
 
