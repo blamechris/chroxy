@@ -1577,8 +1577,9 @@ async function handleAddMcpServer(ws, client, msg, ctx) {
  * SessionManager id the event normalizer stamps on the ordinary broadcast; it is
  * omitted when empty (the legacy single-session path), matching that stamp.
  */
-function sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx) {
-  if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 128) return
+function sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, warning) {
+  const hasRequestId = typeof requestId === 'string' && requestId.length >= 1 && requestId.length <= 128
+  if (!hasRequestId && !warning) return
   try {
     const snapshot = entry.session.getMcpServersSnapshot?.()
     if (!snapshot || !Array.isArray(snapshot.servers)) {
@@ -1589,7 +1590,8 @@ function sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx) {
       type: 'mcp_servers',
       ...(typeof sessionId === 'string' && sessionId.length > 0 ? { sessionId } : {}),
       servers: snapshot.servers,
-      requestId,
+      ...(hasRequestId ? { requestId } : {}),
+      ...(warning ? { warning } : {}),
     })
   } catch (err) {
     sessionLogger(sessionId).warn(`Failed to send MCP remove acknowledgement: ${err?.message || err}`)
@@ -1660,7 +1662,8 @@ async function handleRemoveMcpServer(ws, client, msg, ctx) {
     sessionLogger(sessionId).info(
       `MCP server '${name}' removed from ${scope} scope by ${client.id} on session ${sessionId}`,
     )
-    sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx)
+    if (result.warning) sessionLogger(sessionId).warn(`MCP config durability: ${result.warning}`)
+    sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, result.warning)
   } catch (err) {
     sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED',
       `Failed to remove MCP server '${name}': ${err?.message || String(err)}`, undefined, ctx)

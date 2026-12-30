@@ -5190,6 +5190,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
   // resolves that op directly (#8561: a successful remove can leave the name
   // in the list); the list-derived check below still serves add_mcp_server.
   if (msg.type === 'mcp_servers') {
+    // The ordinary broadcast may already have settled the remove callback and
+    // unmounted its row. Keep this requester-only caveat at panel level.
+    const warning = (msg as { warning?: unknown }).warning;
+    const warningSessionId = resolveSessionId(msg, get().activeSessionId);
+    if (typeof warning === 'string' && warning.length > 0 && warningSessionId) {
+      set({ mcpConfigWarnings: { ...get().mcpConfigWarnings, [warningSessionId]: warning } });
+    }
     _resolveMcpServerOpFromStamp((msg as { requestId?: unknown }).requestId);
     _resolveMcpServerOpsFromBroadcast(resolveSessionId(msg, get().activeSessionId), (msg as { servers?: unknown }).servers);
   }
@@ -5388,6 +5395,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           folderTrust: {},
           folderTrustPending: {},
           folderTrustError: {},
+          mcpConfigWarnings: {},
           cancellingActivityIds: new Set<string>(),
           // #7555 — the FLAT session mirror goes with the roster too, and for
           // the same mechanical reason one level over: those twelve fields hold
@@ -5816,6 +5824,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         // #7483 — the in-flight cancel_activity keys (#5277). A DIFFERENT
         // shape: a `Set` keyed `${sessionId}:${activityId}`, because activity
         // ids are only unique within a session. `pruneSessionKeyedMap` cannot
@@ -7814,6 +7823,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         patch.cancellingActivityIds = pruneSessionScopedKeySet(get().cancellingActivityIds, removedIds);
         // #7470 timeout-reset-end
         // If the timed-out session was active, switch to next and sync flat fields (#816)

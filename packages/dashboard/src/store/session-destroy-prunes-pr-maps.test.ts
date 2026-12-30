@@ -234,6 +234,7 @@ function baseState(): Partial<ConnectionState> {
     sessionPrStatusRequestedAt: { [DEAD]: 1000, [LIVE]: 2000 },
     sessionPrThreads: { [DEAD]: prThreads(DEAD, 3), [LIVE]: prThreads(LIVE, 4) },
     sessionPrThreadsLoading: { [DEAD]: true, [LIVE]: true },
+    mcpConfigWarnings: { [DEAD]: 'dead session warning', [LIVE]: 'live session warning' },
     // #7478 — the server-provided composer seed. A plain `Record<sessionId, …>`,
     // so `pruneSessionKeyedMap` applies to it unchanged.
     pendingServerSeed: { [DEAD]: 'seed for the dead session', [LIVE]: 'seed for the live session' },
@@ -257,6 +258,24 @@ function baseState(): Partial<ConnectionState> {
     folderTrustError: { [DEAD]: 'dead error', [LIVE]: 'live error' },
   }
 }
+
+describe('#9662 MCP warning lifetime', () => {
+  afterEach(() => { stopHeartbeat() })
+
+  it.each(['session_list', 'session_timeout'])('prunes only the removed session on %s', (type) => {
+    const store = createMockStore(baseState())
+    setStore(store)
+    const socket = createMockSocket()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const frame = type === 'session_list'
+        ? { type, sessions: [{ sessionId: LIVE, isBusy: false }] }
+        : { type, sessionId: DEAD, name: 'dead', idleMs: 600000 }
+      handleMessage(frame, { url: 'wss://t', token: 'tok', socket, isReconnect: false, silent: false } as never)
+      expect(store.getState().mcpConfigWarnings).toEqual({ [LIVE]: 'live session warning' })
+    } finally { warn.mockRestore() }
+  })
+})
 
 /** A `session_list` snapshot that no longer contains `sess-dead`. */
 function listWithoutDead(): Record<string, unknown> {
@@ -1149,6 +1168,7 @@ describe('#7470 roster coverage: every session-keyed collection is classified an
     'folderTrust',
     'folderTrustPending',
     'folderTrustError',
+    'mcpConfigWarnings',
   ]
 
   // -- Bucket 2: session-scoped, cleaned by its OWN code at all five sites. --

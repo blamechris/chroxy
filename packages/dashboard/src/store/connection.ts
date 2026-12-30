@@ -1692,6 +1692,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // #6999: no verdict yet — never assume the MCP add/remove UI is forbidden
   // before an actual rejection (see the field's doc comment in types.ts).
   mcpConfigForbiddenNonPrimary: false,
+  mcpConfigWarnings: {},
 
   launchWebTask: (prompt: string, cwd?: string) => {
     const { socket } = get();
@@ -4053,6 +4054,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // (possibly primary) token, so don't carry a stale "forbidden"
       // verdict past a user-initiated disconnect.
       mcpConfigForbiddenNonPrimary: false,
+      mcpConfigWarnings: {},
       savedConnection: null,
       userDisconnected: true,
       viewingCachedSession: false,
@@ -4129,6 +4131,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       folderTrust: {},
       folderTrustPending: {},
       folderTrustError: {},
+      mcpConfigWarnings: {},
       // #7483 — moved INSIDE these markers, unchanged in behaviour: this clear
       // predates #7470 (it is #5277's) and was already correct here. Its
       // position is what changed, so the roster guard in
@@ -4352,6 +4355,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       folderTrust: {},
       folderTrustPending: {},
       folderTrustError: {},
+      mcpConfigWarnings: {},
       // #7483 — moved inside the markers, behaviour unchanged (see
       // forgetSession above for why).
       cancellingActivityIds: new Set<string>(),

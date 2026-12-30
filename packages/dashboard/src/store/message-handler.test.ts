@@ -1712,6 +1712,21 @@ describe('dashboard message-handler dispatch', () => {
   })
 
   describe('add_mcp_server / remove_mcp_server op tracking (#6999)', () => {
+    it('#9662 retains a removal warning even after the broadcast already settled its callback', () => {
+      const cb = vi.fn()
+      armMcpServerOpCallback('remove-warning', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+      handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: [] }, ctx() as any)
+      expect(cb).toHaveBeenCalledWith({ ok: true })
+      const warning = 'Removed, but a power loss could restore it.'
+      handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: [], requestId: 'remove-warning', warning }, ctx() as any)
+      expect((store.getState() as any).mcpConfigWarnings).toEqual({ s1: warning })
+      handleMessage({ type: 'mcp_servers', sessionId: 's2', servers: [], warning: 'Session two warning' }, ctx() as any)
+      // Ordinary status broadcasts do not erase the caveat.
+      handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: [] }, ctx() as any)
+      expect((store.getState() as any).mcpConfigWarnings).toEqual({ s1: warning, s2: 'Session two warning' })
+      expect(cb).toHaveBeenCalledTimes(1)
+    })
+
     afterEach(() => {
       vi.useRealTimers()
     })
@@ -1825,7 +1840,10 @@ describe('dashboard message-handler dispatch', () => {
     })
 
     it('a fresh auth_ok resets mcpConfigForbiddenNonPrimary to false', () => {
-      store = createMockStore(baseState({ mcpConfigForbiddenNonPrimary: true } as any))
+      store = createMockStore(baseState({
+        mcpConfigForbiddenNonPrimary: true,
+        mcpConfigWarnings: { s1: 'Previous connection warning' },
+      } as any))
       setStore(store)
       handleMessage(
         {
@@ -1840,6 +1858,7 @@ describe('dashboard message-handler dispatch', () => {
       )
       const state = store.getState() as any
       expect(state.mcpConfigForbiddenNonPrimary).toBe(false)
+      expect(state.mcpConfigWarnings).toEqual({})
     })
 
     it('resolves ok:false with TIMEOUT after MCP_SERVER_OP_TIMEOUT_MS with no reply — the no-reply path cannot hang forever', () => {
