@@ -4187,11 +4187,11 @@ describe('ClaudeByokSession', () => {
       assert.deepEqual(r.executed, [], 'no call ran')
       for (const id of ['tu_c1', 'tu_c2', 'tu_c3']) assert.equal(r.ev(id).length, 1, `exactly one result for ${id}`)
       assert.equal(r.ev('tu_c1')[0].isError, true)
-      assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a teardown is not the person\'s Stop')
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, 'session_teardown', 'a teardown is not the person\'s Stop')
       assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
       // The never-asked call tells the same story: one batch, one cause.
       assert.equal(r.ev('tu_c3')[0].isError, true)
-      assert.equal(r.ev('tu_c3')[0].terminatedReason, undefined)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, 'session_teardown')
       assert.ok(/[Nn]ot started/.test(r.ev('tu_c3')[0].result))
     })
 
@@ -4200,10 +4200,10 @@ describe('ClaudeByokSession', () => {
       assert.deepEqual(r.executed, [], 'no call ran')
       for (const id of ['tu_c1', 'tu_c2', 'tu_c3']) assert.equal(r.ev(id).length, 1, `exactly one result for ${id}`)
       assert.equal(r.ev('tu_c1')[0].isError, true)
-      assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a cascade is not the person\'s Stop')
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, 'parent_stop', 'a cascade is not the person\'s Stop')
       assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
       assert.equal(r.ev('tu_c3')[0].isError, true)
-      assert.equal(r.ev('tu_c3')[0].terminatedReason, undefined)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, 'parent_stop')
       assert.ok(/[Nn]ot started/.test(r.ev('tu_c3')[0].result))
       await r.session.destroy()
     })
@@ -5761,6 +5761,141 @@ describe('ClaudeByokSession', () => {
       assert.equal(session._subagentUsageThisTurn.input_tokens, 0,
         'subagent usage accumulator resets after the failed turn')
       await session.destroy()
+    })
+
+    for (const path of ['synthetic result', 'running tool', 'pending permission']) {
+      for (const [cause, reason] of [
+        ['Stop', 'user_stop'], ['destroy', 'session_teardown'], ['cascade', 'parent_stop'],
+      ]) {
+        it(`${path} cut off by ${cause} carries ${reason} (#9762)`, async (t) => {
+          const session = new ClaudeByokSession({ cwd: '/tmp' })
+          t.after(() => session.destroy())
+          session._isBusy = true
+          session._abortController = new AbortController()
+          const events = []
+          const emit = session._emitToolResult.bind(session)
+          session._emitToolResult = (event) => { events.push(event); emit(event) }
+          let teardown
+          const cut = () => {
+            if (cause === 'destroy') teardown = session.destroy()
+            else session.interrupt({ cascaded: cause === 'cascade' })
+          }
+          if (path === 'synthetic result') {
+            cut()
+            session._interruptedToolResult({ messageId: 'm', toolUseId: 'tu_cut', content: 'Interrupted' })
+          } else if (path === 'pending permission') {
+            session._permissions.handlePermission = async () => { cut(); return { behavior: 'deny', message: 'Permission wait ended' } }
+            session._dispatchBuiltinTool = async () => { throw new Error('tool must not run') }
+            await session._executeToolBlock({
+              block: { type: 'tool_use', id: 'tu_cut', name: 'Read', input: {} }, messageId: 'm',
+            })
+          } else {
+            session._dispatchBuiltinTool = async () => { cut(); return { content: 'Partial output', isError: true } }
+            await session._executeToolBlock({
+              block: { type: 'tool_use', id: 'tu_cut', name: 'Read', input: {} },
+              messageId: 'm', decision: { behavior: 'allow' },
+            })
+            assert.equal(events[0].result, 'Partial output')
+          }
+          await teardown
+          assert.equal(events.length, 1)
+          assert.equal(events[0].terminatedReason, reason)
+          assert.equal(events[0].isError, true)
+        })
+      }
+    }
+
+    // #9762: exercise both Task abort checks, including the dispatch result
+    // before _executeToolBlock turns it into the client event/history block.
+    for (const window of ['before spawn', 'before start']) {
+      for (const [cause, reason] of [
+        ['Stop', 'user_stop'],
+        ['destroy', 'session_teardown'],
+        ['cascade', 'parent_stop'],
+      ]) {
+        it(`Task ${window} cut off by ${cause} carries ${reason} (#9762)`, async (t) => {
+          const session = new ClaudeByokSession({ cwd: '/tmp' })
+          t.after(() => session.destroy())
+          session._isBusy = true
+          session._abortController = new AbortController()
+          const events = []
+          const emit = session._emitToolResult.bind(session)
+          session._emitToolResult = (event) => { events.push(event); emit(event) }
+          let teardown
+          const cut = () => {
+            if (cause === 'destroy') teardown = session.destroy()
+            else session.interrupt({ cascaded: cause === 'cascade' })
+          }
+          let child
+          let childSends = 0
+          const register = session._subagentSessions.set.bind(session._subagentSessions)
+          session._subagentSessions.set = (id, value) => {
+            child = value
+            value.sendMessage = async () => { childSends++; throw new Error('child must not start') }
+            const result = register(id, value)
+            cut()
+            return result
+          }
+          if (window === 'before spawn') cut()
+          let dispatched
+          const execute = session._executeTaskTool.bind(session)
+          session._executeTaskTool = async (args) => { dispatched = await execute(args); return dispatched }
+          const history = await session._executeToolBlock({
+            block: { type: 'tool_use', id: 'tu_early', name: 'Task', input: { prompt: 'work' } },
+            messageId: 'm',
+            decision: { behavior: 'allow' },
+          })
+          await teardown
+          assert.equal(childSends, 0)
+          assert.equal(Boolean(child), window === 'before start')
+          assert.equal(session._subagentSessions.size, 0)
+          assert.equal(session._activeAgents.size, 0)
+          assert.equal(events.length, 1)
+          assert.equal(events[0].terminatedReason, reason)
+          assert.equal(dispatched.terminatedReason, reason, 'the Task result itself retains the cause')
+          assert.equal(history.is_error, true)
+          assert.equal(history.content, events[0].result)
+          assert.equal('terminatedReason' in history, false, 'wire metadata stays out of API history')
+          assert.equal(/by user/.test(events[0].result), cause === 'Stop')
+        })
+      }
+    }
+
+    it('a parent Stop preserves parent_stop on the child tool and user_stop on Task (#9762)', async (t) => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      t.after(() => session.destroy())
+      session.setPermissionMode('auto')
+      const events = captureEvents(session)
+      const nested = []
+      session.on('agent_event', (event) => nested.push(event))
+      const register = session._subagentSessions.set.bind(session._subagentSessions)
+      session._subagentSessions.set = (id, child) => {
+        let gates = 0
+        child._permissions.handlePermission = async () => {
+          if (++gates === 1) return { behavior: 'allow' }
+          session.interrupt()
+          return { behavior: 'deny', message: 'Parent ended permission wait' }
+        }
+        child._dispatchBuiltinTool = async () => { throw new Error('child tool must not run') }
+        return register(id, child)
+      }
+      setupParentEmittingTaskOnce(session, {
+        taskInput: { prompt: 'delegate' },
+        childStreamImpl: () => fakeStream([], {
+          stop_reason: 'tool_use', usage: {},
+          content: [1, 2, 3].map((n) => ({ type: 'tool_use', id: `nested-${n}`, name: 'Read', input: {} })),
+        }),
+      })
+      await session.start()
+      await session.sendMessage('go')
+      for (const id of ['nested-1', 'nested-2', 'nested-3']) {
+        const results = nested.filter((e) => e.type === 'tool_result' && e.payload.toolUseId === id)
+        assert.equal(results.length, 1)
+        assert.equal(results[0].payload.terminatedReason, 'parent_stop')
+      }
+      const task = events.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === 'tu_task_1')
+      assert.equal(task.length, 1)
+      assert.equal(task[0].payload.terminatedReason, 'user_stop')
     })
 
     it('parent interrupt cascades to child subagent', async () => {

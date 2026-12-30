@@ -2060,7 +2060,7 @@ export class ClaudeByokSession extends BaseSession {
     //     signal (TodoWrite, Edit, ...) from running to completion after the person
     //     pressed Stop. When the abort is a teardown or a parent's cascade rather
     //     than the person's Stop, neither starts and neither is written up as the
-    //     person's doing: both get the not-started result, with no reason;
+    //     person's doing: both get the not-started result with their actual cause;
     //   - asked and not allowed: left to the executor's deny path, so a denial the
     //     person gave before the Stop stays word for word, and the call the Stop
     //     answered on its card reads stopped (#9744).
@@ -2127,19 +2127,20 @@ export class ClaudeByokSession extends BaseSession {
     // tracking has to live here. Wrap the whole permission gate so
     // both the allow-and-deny paths drain.
     this._pendingPermissionToolUseIds.add(toolUseId)
-    // #9744: a gate that is not an allow and ends with the user's Stop in force was
-    // cut off by the Stop (the abort resolves a waiting prompt as a deny), not
-    // refused by the person: tag it so its tool_result reads "stopped". Read at
-    // the moment the gate returns, so a denial the person gave BEFORE the Stop
-    // (the signal was not aborted yet) stays a plain denial.
-    const stoppedDuringGate = (decision) => (
-      decision?.behavior !== 'allow' && signal?.aborted === true &&
-      this._stopRequestedThisTurn && !this._abortIsTeardownOrCascade()
-        ? { ...decision, interruptedByStop: true }
-        : decision
-    )
+    // #9744/#9762: an abort resolves a waiting prompt as a deny. Preserve
+    // whether it was this session's Stop, a parent cancellation or teardown.
+    // Read when the gate returns so an earlier denial stays unchanged.
+    const endedDuringGate = (decision) => {
+      if (decision?.behavior === 'allow' || !signal?.aborted || !this._stopRequestedThisTurn) return decision
+      const terminatedReason = this._toolAbortReason()
+      return {
+        ...decision,
+        terminatedReason,
+        ...(terminatedReason === 'user_stop' ? { interruptedByStop: true } : {}),
+      }
+    }
     try {
-      return stoppedDuringGate(await this._permissions.handlePermission(
+      return endedDuringGate(await this._permissions.handlePermission(
         toolName,
         input,
         signal,
@@ -2150,7 +2151,7 @@ export class ClaudeByokSession extends BaseSession {
     } catch (err) {
       // permission_request was rejected (timeout, abort, etc.). Surface
       // as a deny so the executor short-circuits to a tool_result.
-      return stoppedDuringGate({
+      return endedDuringGate({
         behavior: 'deny',
         message: `Permission gate error: ${err?.message || String(err)}`,
       })
@@ -2188,13 +2189,15 @@ export class ClaudeByokSession extends BaseSession {
 
     if (resolvedDecision.behavior !== 'allow') {
       const msg = resolvedDecision.message || 'Permission denied by user.'
+      const terminatedReason = resolvedDecision.terminatedReason ||
+        (resolvedDecision.interruptedByStop ? 'user_stop' : undefined)
       this._emitToolResult({
         messageId,
         toolUseId,
         result: msg,
         isError: true,
-        // #9744: the Stop ended this call's permission wait; it was not refused.
-        ...(resolvedDecision.interruptedByStop ? { terminatedReason: 'user_stop' } : {}),
+        // The abort ended this permission wait; it was not a refusal.
+        ...(terminatedReason ? { terminatedReason } : {}),
       })
       return {
         type: 'tool_result',
@@ -2237,20 +2240,20 @@ export class ClaudeByokSession extends BaseSession {
     }
     const { content, isError } = dispatchResult
 
-    // #9746: a call that was running when the person pressed Stop keeps the
-    // output it produced but reads as stopped, not failed (the abort made it
-    // report an error). Read when the executor settles, so a call that failed for
-    // its own reason at the same instant, or a tool that takes no signal (an MCP
-    // call) and errors after the Stop, also reads stopped; that is accepted.
-    const stoppedWhileRunning = isError && signal?.aborted === true &&
-      this._stopRequestedThisTurn && !this._abortIsTeardownOrCascade()
+    // #9746/#9762: keep partial output but distinguish a Stop from teardown or
+    // a parent's cascade. Task's pre-start checks carry their reason explicitly.
+    // Read other executors' abort state when they settle: an error racing the
+    // abort also gets the abort's reason; that attribution is accepted.
+    const terminatedReason = dispatchResult.terminatedReason || (
+      isError && signal?.aborted === true ? this._toolAbortReason() : undefined
+    )
 
     this._emitToolResult({
       messageId,
       toolUseId,
       result: content,
       isError,
-      ...(stoppedWhileRunning ? { terminatedReason: 'user_stop' } : {}),
+      ...(terminatedReason ? { terminatedReason } : {}),
     })
 
     return {
@@ -2300,7 +2303,7 @@ export class ClaudeByokSession extends BaseSession {
    *   - subagent_type profile registry — the field is accepted in the
    *     schema for forward-compat but the runner ignores it in v1
    *
-   * @returns {Promise<{content: string, isError: boolean}>}
+   * @returns {Promise<{content: string, isError: boolean, terminatedReason?: string}>}
    */
   async _executeTaskTool({ toolUseId, input, messageId, signal }) {
     void messageId
@@ -2383,7 +2386,7 @@ export class ClaudeByokSession extends BaseSession {
       }
     }
     if (signal?.aborted) {
-      return { content: 'Interrupted by user before subagent spawned', isError: true }
+      return this._interruptedTaskResult('spawned')
     }
     // Emit agent_spawned BEFORE creating the child so the dashboard's
     // active-agents badge updates immediately. Same shape as
@@ -2643,7 +2646,7 @@ export class ClaudeByokSession extends BaseSession {
         log.warn(`subagent destroy on pre-send abort failed: ${err?.message || err}`)
       }
       this._finalizeAgentByToolUseId(toolUseId)
-      return { content: 'Interrupted by user before subagent started', isError: true }
+      return this._interruptedTaskResult('started')
     }
     try {
       await child.sendMessage(prompt)
@@ -3211,13 +3214,31 @@ export class ClaudeByokSession extends BaseSession {
   }
 
   /**
+   * #9762: cause of an abort already observed by a tool. Teardown wins even
+   * after a Stop; a parent's cascade ends this session without being its own
+   * Stop. Both use explicit termination reasons, never a fabricated user_stop.
+   */
+  _toolAbortReason() {
+    if (this._destroying) return 'session_teardown'
+    if (this._abortCascaded) return 'parent_stop'
+    return 'user_stop'
+  }
+
+  _interruptedTaskResult(stage) {
+    const terminatedReason = this._toolAbortReason()
+    const cause = terminatedReason === 'user_stop' ? 'user'
+      : terminatedReason === 'parent_stop' ? 'parent session' : 'session teardown'
+    return { content: `Interrupted by ${cause} before subagent ${stage}`, isError: true, terminatedReason }
+  }
+
+  /**
    * #9746: the result of a call that was allowed but did not start because the
    * session's abort was a teardown or a parent's cascade, not the person's Stop:
-   * an error with no `user_stop` reason (nobody pressed Stop).
+   * an error with `session_teardown` or `parent_stop`, not `user_stop`.
    */
   _notStartedToolResult({ messageId, toolUseId }) {
     const content = 'Not started: the session ended before this tool ran'
-    this._emitToolResult({ messageId, toolUseId, result: content, isError: true })
+    this._emitToolResult({ messageId, toolUseId, result: content, isError: true, terminatedReason: this._toolAbortReason() })
     return { type: 'tool_result', tool_use_id: toolUseId, content, is_error: true }
   }
 
@@ -3228,15 +3249,15 @@ export class ClaudeByokSession extends BaseSession {
    * place that shape lives -- the tool-phase Stop (`_processToolBlocks`) and the
    * Stop that threw between the history pushes (`_commitStoppedStream`) both use it.
    *
-   * The EVENT carries `terminatedReason: 'user_stop'` (#9744) so clients render the
-   * "stopped" state rather than a failed command, as the other providers do (#7376,
-   * #8363). `user_stop`, not `user_stop_before_run`: the latter claims the tool was
+   * The EVENT carries the abort's actual reason (#9762): clients render a local
+   * Stop as "stopped" (#9744), teardown/cascade as "terminated", rather than a
+   * failed command (#7376, #8363). `user_stop`, not `user_stop_before_run`: the latter claims the tool was
    * never approved, which neither path can say (the commit path may follow a tool
    * that already ran). The history block below is what the model is told; it keeps
    * its own wording and carries no reason.
    */
   _interruptedToolResult({ messageId, toolUseId, content }) {
-    this._emitToolResult({ messageId, toolUseId, result: content, isError: true, terminatedReason: 'user_stop' })
+    this._emitToolResult({ messageId, toolUseId, result: content, isError: true, terminatedReason: this._toolAbortReason() })
     return { type: 'tool_result', tool_use_id: toolUseId, content, is_error: true }
   }
 
