@@ -3048,6 +3048,10 @@ export class CodexAppServerSession extends BaseSession {
     const detail = error ? error.message : `code=${code}${signal ? ` signal=${signal}` : ''}`
     ;(this._log || log).warn(`codex app-server exited unexpectedly (${detail})`)
     this._processReady = false
+    // Close startup input admission before any terminal event can reenter
+    // sendMessage. Keep whether the held-input startup notice is still owed.
+    const wasStarting = this._starting
+    this._starting = false
     // #6708 — app-server has no respawn, so an unexpected exit IS the terminal
     // signal. If the child died because its binary was quarantined/removed out
     // from under the running daemon, name the cause + fix instead of a bare
@@ -3064,7 +3068,7 @@ export class CodexAppServerSession extends BaseSession {
     // follow-ups that the guarded drain can no longer dispatch. Include items
     // shifted by an earlier terminal error: destroy may run before their tick.
     const cleared = this.clearOutgoingQueue({ reason: 'cancelled', includeDeferred: true })
-    if (this._starting && cleared > 0) {
+    if (wasStarting && cleared > 0) {
       // The exit owns this clear, so start()'s later catch has no held items
       // left to announce. Emit its notice now, while listeners are still live.
       this.emit('error', {
