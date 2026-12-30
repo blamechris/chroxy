@@ -85,6 +85,28 @@ function expandEntry(root: renderer.ReactTestRenderer, entryTestId: string) {
 }
 
 describe('ActivityGroup / ActivityEntry — structured-renderer wiring (#4201)', () => {
+  it.each([
+    ['stdout: line-one\n[aborted, exit=killed, signal=SIGTERM, ~2600ms]', true],
+    ['Interrupted by user before execution', false],
+    ['Request cancelled', false],
+  ])('keeps the stopped note above output, excluding placeholder %j (#9783)', (toolResult, visible) => {
+    const root = renderGroup([makeToolMessage({
+      id: 'stopped', tool: 'Bash', toolResult,
+      toolResultIsError: true, toolResultTerminatedReason: 'user_stop',
+    })]);
+    expandGroup(root);
+    const text = () => root.root.findAllByType(Text)
+      .map((node) => node.props.children).filter((child): child is string => typeof child === 'string');
+    expect(text()).not.toContain(toolResult);
+    expandEntry(root, 'activity-entry-stopped');
+    expect(text()).toContain('Stopped. Check whether it took effect before retrying.');
+    expect(text().includes(toolResult)).toBe(visible);
+    if (visible) {
+      expect(text().lastIndexOf('Stopped. Check whether it took effect before retrying.')).toBeLessThan(text().indexOf(toolResult));
+    }
+    expect(findByTestId(root, 'activity-entry-error-stopped')).toHaveLength(0);
+  });
+
   it('does not render the TodoList while the group is collapsed', () => {
     const root = renderGroup([makeToolMessage({ id: 'm1' })]);
     expect(findByTestId(root, 'todo-list-header')).toHaveLength(0);

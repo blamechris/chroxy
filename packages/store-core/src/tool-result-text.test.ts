@@ -1,5 +1,29 @@
 import { describe, it, expect } from 'vitest'
-import { unwrapToolResultText } from './tool-result-text'
+import { getStoppedToolOutput, unwrapToolResultText } from './tool-result-text'
+
+describe('getStoppedToolOutput (#9783)', () => {
+  it.each([
+    undefined, '', '  ', 'Interrupted by user before execution', 'Request cancelled',
+    'Stopped. Check whether it took effect before retrying.',
+    'Stopped before this tool returned a result. Check whether it took effect before retrying.',
+  ])('omits the no-output result %j', (result) => {
+    expect(getStoppedToolOutput(result, 'user_stop')).toBeUndefined()
+  })
+
+  it.each([
+    'stdout: line-one\n[aborted, exit=killed, signal=SIGTERM, ~2600ms]',
+    'Request cancelled\nthis is command output, not a cancellation placeholder',
+    '  stderr: partial output  ',
+  ])('preserves output verbatim: %j', (result) => {
+    expect(getStoppedToolOutput(result, 'user_stop')).toBe(result)
+  })
+
+  it.each(['user_stop_before_run', 'permission_mode_switch', 'future_reason', undefined])(
+    'leaves other termination reasons unchanged: %j', (reason) => {
+      expect(getStoppedToolOutput('result', reason)).toBeUndefined()
+    },
+  )
+})
 
 // #5800 — moved verbatim from packages/dashboard/src/lib/tool-result-text.test.ts
 // when the implementation was hoisted into store-core. The dashboard keeps a

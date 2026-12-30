@@ -1289,6 +1289,7 @@ export type {
 // parity gap). Zero behavior change for the dashboard.
 export {
   unwrapToolResultText,
+  getStoppedToolOutput,
 } from './tool-result-text'
 
 // #5759 — shared pending-permission derivation (single source of truth for the

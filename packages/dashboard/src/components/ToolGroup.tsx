@@ -19,6 +19,7 @@ import {
   getPartialSummary,
   shouldSuppressRawToolInput,
   describeTurnTermination,
+  getStoppedToolOutput,
 } from '@chroxy/store-core'
 import { ChildAgentEventList } from './ChildAgentEventList'
 import { ImageLightbox } from './ImageLightbox'
@@ -207,9 +208,9 @@ function ToolGroupEntry({
   // and text-bearing results still show the Result section as before).
   const hasImages = (message.toolResultImages?.length ?? 0) > 0
   const hasTextResult = message.toolResult !== undefined && message.toolResult !== ''
-  // #7376: a terminated tool's `toolResult` is the server's synthesized
-  // placeholder; the status line below says it better, so don't repeat it.
-  const showResultText = !terminated && !unrecorded && (!hasResult || hasTextResult || !hasImages)
+  // #9783: a stopped call may have output worth keeping below the status note.
+  const stoppedOutput = getStoppedToolOutput(message.toolResult, message.toolResultTerminatedReason)
+  const showResultText = !unrecorded && (terminated ? stoppedOutput !== undefined : (!hasResult || hasTextResult || !hasImages))
   // #6755 — full-resolution click-to-zoom, same pattern as ToolBubble:
   // store the INDEX (not the data URI) so the lightbox label can read
   // "Image N of M".

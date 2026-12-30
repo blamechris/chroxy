@@ -30,6 +30,12 @@ function ToolLayoutFixture() {
         <section data-case="grouped-control" style={column}>
           <ToolGroup isActive messages={[{ id: 'grouped', type: 'tool_use', content: '', timestamp: 0, tool: 'Shell', toolInput: token, toolResult: text }]} />
         </section>
+        <section data-case="stopped-output" style={column}>
+          <ToolBubble toolName="Shell" toolUseId="stopped" result={'stdout: line-one\n[aborted, exit=killed, signal=SIGTERM, ~2600ms]'} terminatedReason="user_stop" />
+        </section>
+        <section data-case="stopped-placeholder" style={column}>
+          <ToolBubble toolName="Shell" toolUseId="cancelled" result="Request cancelled" terminatedReason="user_stop" />
+        </section>
       </main>
     </ChatExpandContext.Provider>
   )

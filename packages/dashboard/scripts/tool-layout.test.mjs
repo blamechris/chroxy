@@ -50,6 +50,37 @@ describe('tool card layout', () => {
     try { await browser?.close() } finally { await vite?.close() }
   })
 
+  test('stopped output expands below its note while cancellation placeholders stay hidden (#9783)', async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 1000 } })
+    try {
+      await page.goto(url)
+      const bubble = page.getByTestId('tool-bubble-stopped')
+      const note = page.getByTestId('tool-bubble-terminated-stopped')
+      await note.waitFor({ state: 'visible', timeout: 10000 })
+      assert.equal(await note.innerText(), '⊘ Stopped. Check whether it took effect before retrying.')
+      // The expand registry seeds these fixtures open. Verify both toggle states.
+      assert.equal(await bubble.locator('pre').innerText(), 'stdout: line-one\n[aborted, exit=killed, signal=SIGTERM, ~2600ms]')
+      const noteBox = await note.boundingBox()
+      const outputBox = await bubble.locator('pre').boundingBox()
+      assert.ok(noteBox && outputBox && noteBox.y + noteBox.height <= outputBox.y, 'stopped note must appear above output')
+      await bubble.click()
+      assert.equal(await bubble.locator('pre').count(), 0)
+      assert.equal(await note.isVisible(), true)
+      await bubble.click()
+      assert.equal(await bubble.locator('pre').isVisible(), true)
+      const placeholder = page.getByTestId('tool-bubble-cancelled')
+      assert.equal(await placeholder.locator('.tool-bubble-terminated-note').isVisible(), true)
+      assert.equal(await placeholder.locator('pre').count(), 0)
+      assert.equal((await placeholder.innerText()).includes('Request cancelled'), false)
+      if (process.env.TOOL_LAYOUT_SCREENSHOTS) {
+        await mkdir(process.env.TOOL_LAYOUT_SCREENSHOTS, { recursive: true })
+        await page.locator('[data-case="stopped-output"]').screenshot({ path: join(process.env.TOOL_LAYOUT_SCREENSHOTS, 'stopped-output.png') })
+      }
+    } finally {
+      await page.close()
+    }
+  })
+
   for (const width of [320, 390, 800, 1280, 1440]) {
     for (const scenario of ['short-result', 'long-preview', 'long-expanded', 'running-input', 'grouped-control', 'failed-result', 'failed-collapsed']) {
       test(`${scenario} keeps all text inside its tool card at ${width}px`, async () => {

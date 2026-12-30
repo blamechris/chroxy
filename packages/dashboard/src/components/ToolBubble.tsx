@@ -37,6 +37,7 @@ import {
   parseWebFetchResult,
   describeTurnTermination,
   wasTurnTerminated,
+  getStoppedToolOutput,
 } from '@chroxy/store-core'
 import type { ChildAgentEvent, ToolResultImage } from '@chroxy/store-core'
 import { TodoList, parseTodoList } from './TodoList'
@@ -92,8 +93,8 @@ export interface ToolBubbleProps {
    * #7376: the server's `terminatedReason` when this tool was cut off because
    * its TURN was terminated underneath it (permission-mode switch, Stop, crash,
    * watchdog, daemon restart) -- distinct from the command running and failing.
-   * Renders a "turn ended before a result, check before retrying" note in place of the (synthesized)
-   * result text. Any non-empty string counts; an unrecognised reason from a newer
+   * Renders a "check before retrying" note, preserving any output from a stopped
+   * call below it when expanded. Any non-empty string counts; an unrecognised reason from a newer
    * server gets the generic wording.
    */
   terminatedReason?: string
@@ -176,11 +177,10 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
   // ActivityIndicator's in-flight predicate. Without this the header
   // pulses forever for computer-use / screenshot tools.
   const hasResult = rawResult !== undefined || (resultImages?.length ?? 0) > 0
-  // #7376: a terminated tool's `result` is the server's synthesized placeholder
-  // text. The note below says it better, so withhold it from every renderer path
-  // (the structured parsers, the collapse pill, the `<pre>`) rather than show both.
+  // #9783: stopped calls can carry real output; only cancellation placeholders
+  // are replaced by the note. Other terminated calls keep their note-only view.
   const termination = hasResult && wasTurnTerminated(terminatedReason) ? describeTurnTermination(terminatedReason) : null
-  const result = termination ? undefined : rawResult
+  const result = termination ? getStoppedToolOutput(rawResult, terminatedReason) : rawResult
   // #9744: same precedence as ToolGroup's entry: a cut-off call is not "failed".
   const resultIsError = hasResult && !termination && resultIsErrorProp
   // #6755 — split `hasResult` into its two constituents so the expanded

@@ -320,7 +320,7 @@ describe('ActivityTree: a call a turn termination cut off (#9816)', () => {
     render(<ActivityTree activity={buildActivity([stopped, crashed])} sessionId={SESSION_ID} />)
     fireEvent.click(screen.getByTestId('control-room-entry-toggle-t-stopped'))
     fireEvent.click(screen.getByTestId('control-room-entry-toggle-t-crashed'))
-    expect(screen.getByTestId('control-room-output-why-t-stopped')).toHaveTextContent('Stopped before this tool returned a result')
+    expect(screen.getByTestId('control-room-output-why-t-stopped')).toHaveTextContent('Stopped. Check whether it took effect before retrying.')
     expect(screen.getByTestId('control-room-output-why-t-crashed')).toHaveTextContent('Turn ended (session process exit) before this tool returned a result')
   })
 

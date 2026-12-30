@@ -69,6 +69,7 @@ describe('describeTurnTermination (#7376)', () => {
     assert.ok(/^Stopped/.test(summary), summary)
     assert.equal(/terminated/i.test(summary), false)
     assert.ok(/Check whether it took effect before retrying/.test(summary), summary)
+    assert.equal(summary, 'Stopped. Check whether it took effect before retrying.')
   })
 
   it('no reason asserts the tool did not run or tells the user to blindly re-send (the server cannot know)', () => {

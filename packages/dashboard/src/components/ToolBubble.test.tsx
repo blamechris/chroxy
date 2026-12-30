@@ -89,6 +89,28 @@ describe('ToolBubble', () => {
     expect(screen.getByTestId('tool-bubble-tool-1')).toHaveTextContent('file contents here')
   })
 
+  it('keeps stopped output below the note only when expanded (#9783)', () => {
+    const output = 'stdout: line-one\n[aborted, exit=killed, signal=SIGTERM, ~2600ms]'
+    render(<ToolBubble {...baseProps} toolName="Bash" result={output} terminatedReason="user_stop" resultIsError />)
+    const note = screen.getByTestId('tool-bubble-terminated-tool-1')
+    expect(note).toHaveTextContent('Stopped. Check whether it took effect before retrying.')
+    expect(screen.queryByText(output, { exact: false })).toBeNull()
+    fireEvent.click(screen.getByTestId('tool-bubble-tool-1'))
+    const result = document.getElementById('tool-result-tool-1')!
+    expect(result).toHaveTextContent('stdout: line-one')
+    expect(result).toHaveTextContent('signal=SIGTERM')
+    expect(note.compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.queryByTestId('tool-bubble-error-tool-1')).toBeNull()
+  })
+
+  it.each(['Interrupted by user before execution', 'Request cancelled', '',
+    'Stopped before this tool returned a result. Check whether it took effect before retrying.',
+  ])('keeps the note-only row for stopped placeholder %j (#9783)', (result) => {
+    render(<ToolBubble {...baseProps} result={result} terminatedReason="user_stop" isTail />)
+    expect(screen.getByTestId('tool-bubble-terminated-tool-1')).toBeInTheDocument()
+    expect(document.getElementById('tool-result-tool-1')).toBeNull()
+  })
+
   it('a still-running tool is not shown as terminated (#7376)', () => {
     render(<ToolBubble toolName="Bash" toolUseId="tool-9" input="ls" terminatedReason="permission_mode_switch" />)
     expect(screen.queryByTestId('tool-bubble-terminated-tool-9')).toBeNull()

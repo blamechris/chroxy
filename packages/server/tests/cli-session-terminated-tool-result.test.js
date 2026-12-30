@@ -85,7 +85,7 @@ describe('CliSession — a tool cut off by a terminated turn says so (#7376)', (
     session._handleChildClose(130)
     assert.equal(results.length, 1)
     assert.equal(results[0].terminatedReason, 'user_stop')
-    assert.match(results[0].result, /Stopped before this tool returned a result/)
+    assert.match(results[0].result, /^Stopped\. /)
     assert.match(results[0].result, /Check whether it took effect before retrying/)
     assert.doesNotMatch(results[0].result, /did not finish|Re-send to retry/)
   })
