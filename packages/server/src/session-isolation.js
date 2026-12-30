@@ -9,6 +9,7 @@ const log = createLogger('git-isolation')
 const refusalNotices = new Set()
 
 export const ISOLATED_GIT_ERROR = 'Git actions from the dashboard are unavailable for isolated sessions'
+export const ISOLATED_ROOT_CONTAINS_CONFIG = 'ISOLATED_ROOT_CONTAINS_CONFIG'
 
 // POSIX shells close and reopen the quote around a single quote; PowerShell doubles
 // it, and also treats the typographic single quotes as quote characters.
@@ -199,21 +200,32 @@ function writeRoots(roots) {
 
 export function rememberSessionGitBoundary(entry, { environmentCwd } = {}) {
   if (!sessionRunsIsolated(entry)) return
+  // Validate every spelling before taking the lock or recording any folder.
+  const folders = new Set()
+  const privateRoots = new Set([resolve(configDir()), canonicalPath(configDir())])
+  for (const path of [entry.cwd, entry.worktreePath, environmentCwd, entry.environmentCwd]) {
+    if (typeof path !== 'string' || !path) continue
+    const absolute = resolve(path)
+    let real = absolute
+    try { real = canonical(path) } catch { /* Keep the path even when it cannot be resolved. */ }
+    for (const value of new Set([absolute, real])) {
+      if ([...privateRoots].some(root => isPathWithin(root, value))) {
+        const err = new Error(`Cannot open an isolated session in ${JSON.stringify(path)} because it contains the Chroxy config directory. Open the session in the project folder instead.`)
+        err.code = ISOLATED_ROOT_CONTAINS_CONFIG
+        throw err
+      }
+      folders.add(value)
+    }
+  }
   return withRegistryLock(() => {
     const roots = readRoots()
-    for (const path of [entry.cwd, entry.worktreePath, environmentCwd, entry.environmentCwd]) {
-      if (typeof path !== 'string' || !path) continue
-      const absolute = resolve(path)
-      let real = absolute
-      try { real = canonical(path) } catch { /* Keep the path even when it cannot be resolved. */ }
-      for (const value of new Set([absolute, real])) {
-        let stat, layout
-        try { stat = statSync(value, { bigint: true }) } catch { /* Identity is optional. */ }
-        try { layout = gitRepositoryLayout(value) } catch { /* Registration does not require readable git metadata. */ }
-        roots.push({ path: value, commonDir: layout?.commonDir || null, gitDir: layout?.gitDir || null,
-          dev: stat ? String(stat.dev) : null, ino: stat ? String(stat.ino) : null,
-          birthtimeNs: birthtime(stat) })
-      }
+    for (const value of folders) {
+      let stat, layout
+      try { stat = statSync(value, { bigint: true }) } catch { /* Identity is optional. */ }
+      try { layout = gitRepositoryLayout(value) } catch { /* Registration does not require readable git metadata. */ }
+      roots.push({ path: value, commonDir: layout?.commonDir || null, gitDir: layout?.gitDir || null,
+        dev: stat ? String(stat.dev) : null, ino: stat ? String(stat.ino) : null,
+        birthtimeNs: birthtime(stat) })
     }
     writeRoots(compactRoots(roots))
   })

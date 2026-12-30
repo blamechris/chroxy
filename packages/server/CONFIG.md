@@ -1424,6 +1424,14 @@ partial clone that the dashboard needs to inspect.
 Isolated repository registrations persist after sessions end. List them with
 `chroxy isolation list`. After reviewing a folder, run
 `chroxy isolation release <path>` to release registrations at or beneath it.
+Use `chroxy isolation release --only <path>` to release just that folder's
+registration and keep its descendants registered. Both forms report how many
+registrations were released.
 Approving that folder through Chroxy's folder-trust review also releases those
 registrations. The empty hooks directory and operation temporary files live in
 private 0700 directories beneath the active configuration directory.
+
+An isolated session cannot be opened in a folder that contains the active
+configuration directory, including the configuration directory itself. Open the
+session in the project folder instead. A saved session with such a folder is
+shown as a failed restore and its folder is not registered.
