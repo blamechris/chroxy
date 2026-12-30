@@ -184,6 +184,78 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.deepEqual(session.getDisabledMcpServers(), ['both'])
   })
 
+  it('#9660 toggling another server preserves disable intent while promotion awaits teardown', { timeout: 5000 }, async () => {
+    writeConfig({
+      user: { both: entry('user-cmd'), other: entry('other-cmd') },
+      local: { both: entry('local-cmd') },
+    })
+    const { session, initial, fleet, made } = sessionWithStubFleet()
+    const { promise: stopped, resolve: markStopped } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial.find((c) => c.name === 'both').destroy = async () => { markStopped(); await teardown }
+    const removal = session.removeMcpServer('both', 'project')
+    await stopped
+    try {
+      assert.equal(fleet.getServerStatuses().some((s) => s.name === 'both'), false, 'the survivor is detached')
+      assert.equal((await session.setMcpServerEnabled('both', false)).found, true)
+      assert.deepEqual(session.getDisabledMcpServers(), ['both'])
+      assert.deepEqual(await session.setMcpServerEnabled('other', true), {
+        found: true, changed: false, status: 'connected',
+      })
+    } finally { release() }
+    await removal
+    assert.equal(made.length, 0, 'the promoted survivor never gets an enabled client')
+    assert.equal(fleet.getServerStatuses().find((s) => s.name === 'both').status, 'disabled')
+    assert.deepEqual(session.getDisabledMcpServers(), ['both'])
+  })
+
+  it('#9660 attached-server toggles still sync the fleet disabled set exactly', async () => {
+    writeConfig({ user: { both: entry('user-cmd'), other: entry('other-cmd') } })
+    const { session, fleet } = sessionWithStubFleet()
+    // Stale intent for an attached server (and a removed name) is not retained.
+    session._disabledMcpServers = new Set(['both', 'removed'])
+    await session.setMcpServerEnabled('other', false)
+    assert.deepEqual(fleet.disabledServers, ['other'])
+    assert.deepEqual(session.getDisabledMcpServers(), fleet.disabledServers)
+    await session.setMcpServerEnabled('both', false)
+    assert.deepEqual(fleet.disabledServers, ['both', 'other'])
+    assert.deepEqual(session.getDisabledMcpServers(), fleet.disabledServers)
+    await session.setMcpServerEnabled('other', true)
+    assert.deepEqual(fleet.disabledServers, ['both'])
+    assert.deepEqual(session.getDisabledMcpServers(), fleet.disabledServers)
+    await session.setMcpServerEnabled('both', true)
+    assert.deepEqual(fleet.disabledServers, [])
+    assert.deepEqual(session.getDisabledMcpServers(), fleet.disabledServers)
+  })
+
+  it('#9662 overlapping removal warns only about completed removal when the survivor was deleted', {
+    timeout: 5000,
+    skip: process.platform === 'win32',
+  }, async () => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, initial, fleet, made } = sessionWithStubFleet()
+    session._mcpConfigFsync = (_fd, { isDir }) => {
+      if (isDir) throw Object.assign(new Error('simulated directory fsync failure'), { code: 'EIO' })
+    }
+    const { promise: stopped, resolve: markStopped } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial[0].destroy = async () => { markStopped(); await teardown }
+    const first = session.removeMcpServer('both', 'project')
+    await stopped
+    try {
+      assert.equal((await session.removeMcpServer('both', 'user')).ok, true)
+    } finally { release() }
+    const result = await first
+    assert.equal(result.ok, true)
+    assert.equal(result.found, true)
+    assert.deepEqual(fleet.getServerStatuses(), [])
+    assert.deepEqual(session._mcpServerConfigs, [])
+    assert.equal(made.length, 0)
+    assert.ok(result.warning.startsWith('The server was removed and is no longer running,'), result.warning)
+    assert.ok(!result.warning.includes('now in effect'), 'no deleted survivor is claimed to be active')
+    assert.ok(result.warning.includes('power loss could restore it'), 'the durability caveat remains')
+  })
+
   it('#9660 adding over a running definition does not make its later removal look shadowed', async () => {
     writeConfig({ user: { both: entry('user-cmd') } })
     const { session, initial, fleet } = sessionWithStubFleet()
@@ -559,7 +631,8 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     const failDir = (_t, { isDir }) => { if (isDir) throw new Error('eio') }
     const run = async (cfg, scope) => {
       writeConfig(cfg)
-      const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath, _mcpConfigFsync: failDir })
+      const { session } = sessionWithStubFleet()
+      session._mcpConfigFsync = failDir
       return session.removeMcpServer('both', scope)
     }
     const both = { user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } }

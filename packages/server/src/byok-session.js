@@ -804,6 +804,17 @@ export class ClaudeByokSession extends BaseSession {
     }
   }
 
+  _syncDisabledMcpServersFromFleet() {
+    const attachedNames = new Set(this._mcpFleet.getServerStatuses().map((s) => s.name))
+    const disabled = new Set(this._mcpFleet.disabledServers)
+    // A configured survivor can be detached while its predecessor tears down.
+    // Only the session knows its toggle intent until it rejoins the fleet.
+    for (const { name } of this._mcpServerConfigs) {
+      if (!attachedNames.has(name) && this._disabledMcpServers.has(name)) disabled.add(name)
+    }
+    this._disabledMcpServers = disabled
+  }
+
   /**
    * #6824: enable or disable a single configured MCP server for this session.
    * Delegates the park/unpark to the fleet (destroy-and-forget vs
@@ -824,7 +835,7 @@ export class ClaudeByokSession extends BaseSession {
       // legitimately ignore this toggle (changed:false while another park/
       // unpark for the same server is awaiting), and blindly recording the
       // request here would diverge what respawn honours from what actually ran.
-      this._disabledMcpServers = new Set(this._mcpFleet.disabledServers)
+      this._syncDisabledMcpServersFromFleet()
     } else {
       // Not attached yet (before start, or while promotion awaits teardown):
       // record intent now so the next attachment honours it.
@@ -1162,7 +1173,7 @@ export class ClaudeByokSession extends BaseSession {
     // may have replaced it, or destroy() may have detached the whole fleet.
     // Revalidate immediately before attaching, with no await between the check
     // and addServer (which installs its client synchronously before start()).
-    if (survivor && !this._destroying && !this._destroyed &&
+    if (survivor && !this._destroying &&
         this._mcpServerConfigs.find((c) => c.name === name) === survivor &&
         !this._mcpFleet?.clients.some((c) => c.name === name)) {
       try {
@@ -1182,7 +1193,9 @@ export class ClaudeByokSession extends BaseSession {
     // force: removing the last configured server still has to publish the now-
     // empty list, or clients keep rendering the row we just deleted.
     this._emitMcpServers({ force: true })
-    return this._removedResult(written, survivor ? 'promoted' : 'removed')
+    const promoted = survivor && this._mcpServerConfigs.find((c) => c.name === name) === survivor &&
+      this._mcpFleet?.getServerStatuses().some((s) => s.name === name)
+    return this._removedResult(written, promoted ? 'promoted' : 'removed')
   }
 
   /**
