@@ -81,6 +81,32 @@ function withCeiling(promise, ceilingMs, label) {
 }
 
 describe('MCPClient', () => {
+  it('accepts a stdio response exactly at the byte limit with intact UTF-8 (#9840)', async (t) => {
+    const client = new MCPClient(stubConfig(), { log: silentLog() })
+    t.after(() => client.destroy())
+    await client.start()
+    const result = await client.callTool('echo', { responseBytes: 10 * 1024 * 1024 })
+    assert.equal(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 3, result })), 10 * 1024 * 1024)
+    assert.ok(/^é+x?$/.test(result.content[0].text), 'UTF-8 must survive chunk boundaries')
+    assert.equal(client.state, MCP_STATES.READY)
+  })
+
+  for (const unterminated of [false, true]) {
+    it(`bounds an oversized stdio response before parsing (unterminated=${unterminated}) (#9840)`, async (t) => {
+      const client = new MCPClient(stubConfig(), { log: silentLog() })
+      t.after(() => client.destroy())
+      await client.start()
+      await assert.rejects(
+        client.callTool('echo', { responseBytes: 10 * 1024 * 1024 + 100, unterminated }, 2000),
+        /response.*limit.*10485760 bytes/i,
+      )
+      await waitForState(client, MCP_STATES.DESTROYED)
+      assert.equal(client._pending.size, 0)
+      assert.equal(client._stdoutBuf, '')
+      await assert.rejects(client.callTool('echo', {}), /not ready/)
+    })
+  }
+
   describe('handshake', () => {
     it('initializes, fetches tools/list, and reaches READY', async () => {
       const client = new MCPClient(stubConfig(), { log: silentLog() })

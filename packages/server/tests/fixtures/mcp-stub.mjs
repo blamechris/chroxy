@@ -74,6 +74,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (process.env.MCP_STUB_TOOLS_LIST_HANG === '1') return
     reply(msg.id, { tools })
   } else if (msg.method === 'tools/call') {
+    if (msg.params?.arguments?.responseBytes) {
+      const result = { content: [{ type: 'text', text: '' }] }
+      const overhead = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
+      const textBytes = msg.params.arguments.responseBytes - overhead
+      result.content[0].text = 'é'.repeat(Math.floor(textBytes / 2)) + 'x'.repeat(textBytes % 2)
+      const response = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })
+      process.stdout.write(response + (msg.params.arguments.unterminated ? '' : '\n'))
+      return
+    }
     if (process.env.MCP_STUB_TOOL_DIE === '1') {
       process.exit(1)
     }

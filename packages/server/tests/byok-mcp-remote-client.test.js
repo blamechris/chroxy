@@ -10,6 +10,7 @@ import {
   createMcpClient,
   MCP_STATES,
   MCP_PROTOCOL_VERSION,
+  MCP_RESPONSE_MAX_BYTES,
   DEFAULT_HANDSHAKE_TIMEOUT_MS,
 } from '../src/byok-mcp-client.js'
 import {
@@ -44,6 +45,7 @@ function startMockMcpServer(opts = {}) {
     destroyOnCancel = false, // #9782: close the socket on a notifications/cancelled POST
     cancelStatus = null, // #9782: answer a notifications/cancelled POST with this HTTP status
     openStreamOnToolCall = false, // #9782: answer tools/call with an open event stream and no event
+    leadingBom = false,
   } = opts
 
   const captured = []
@@ -89,6 +91,18 @@ function startMockMcpServer(opts = {}) {
       }
 
       const rpc = msg?.method
+      if (rpc === 'tools/call' && msg.params?.arguments?.responseBytes) {
+        const message = { jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: '' }] } }
+        const overhead = Buffer.byteLength(JSON.stringify(message)) + (mode === 'sse' ? 7 : 0)
+        const textBytes = msg.params.arguments.responseBytes - overhead
+        message.result.content[0].text = 'é'.repeat(Math.floor(textBytes / 2)) + 'x'.repeat(textBytes % 2)
+        const response = JSON.stringify(message)
+        res.writeHead(200, { 'content-type': mode === 'sse' ? 'text/event-stream' : 'application/json' })
+        res.write((mode === 'sse' ? 'data: ' : '') + response)
+        if (msg.params.arguments.complete) res.end(mode === 'sse' ? '\n\n' : '')
+        // Leave the body/event unfinished: rejection must happen while reading.
+        return
+      }
       // Notifications (no id) → 202 Accepted, no body.
       if (msg && msg.id == null) {
         res.writeHead(202).end()
@@ -135,7 +149,7 @@ function startMockMcpServer(opts = {}) {
 
       const extraHeaders = {}
       if (sessionId && rpc === 'initialize') extraHeaders['Mcp-Session-Id'] = sessionId
-      respond(res, mode, { jsonrpc: '2.0', id: msg.id, result }, extraHeaders)
+      respond(res, mode, { jsonrpc: '2.0', id: msg.id, result }, extraHeaders, leadingBom)
     })
   })
 
@@ -151,9 +165,13 @@ function startMockMcpServer(opts = {}) {
   })
 }
 
-function respond(res, mode, message, extraHeaders = {}) {
+function respond(res, mode, message, extraHeaders = {}, leadingBom = false) {
   if (mode === 'sse') {
     res.writeHead(200, { 'content-type': 'text/event-stream', ...extraHeaders })
+    if (leadingBom) {
+      res.end(`\uFEFFdata: ${JSON.stringify(message)}\n\n`)
+      return
+    }
     // Emit a server notification first to exercise the "ignore until our id"
     // branch, then the real response.
     res.write('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\n\n')
@@ -170,6 +188,136 @@ describe('MCPRemoteClient — Streamable HTTP (#6821)', () => {
   afterEach(async () => {
     if (srv) { await srv.close(); srv = null }
   })
+
+  it('accepts a leading BOM on an HTTP SSE response (#9840)', async (t) => {
+    srv = await startMockMcpServer({ mode: 'sse', leadingBom: true })
+    const client = new MCPRemoteClient({ name: 'remote', url: srv.url }, { log: silentLog() })
+    t.after(() => client.destroy())
+    await client.start()
+    assert.equal(client.state, MCP_STATES.READY)
+    const result = await client.callTool('echo', { msg: 'bom' })
+    assert.equal(result.content[0].text, JSON.stringify({ msg: 'bom' }))
+    await client.destroy()
+  })
+
+  for (const newline of ['\n', '\r\n', '\r']) {
+    it(`reads fragmented SSE UTF-8 and ${JSON.stringify(newline)} framing and cancels the reader (#9840)`, async () => {
+      const client = new MCPRemoteClient({ name: 'remote', url: 'http://127.0.0.1/mcp' }, { log: silentLog() })
+      const wire = Buffer.from(`: progress${newline}${newline}data: {"id":7,"result":"é"}${newline}${newline}`)
+      let pos = 0
+      let cancelled = false
+      let released = false
+      // Exercise iterateStream's getReader fallback as well as byte boundaries.
+      const body = { getReader: () => ({
+        read: async () => pos < wire.length ? { value: wire.subarray(pos, ++pos), done: false } : { done: true },
+        cancel: async () => { cancelled = true },
+        releaseLock: () => { released = true },
+      }) }
+      const message = await client._readSseUntilId(body, 7)
+      assert.deepEqual(message, { id: 7, result: 'é' })
+      assert.equal(cancelled, true)
+      assert.equal(released, true)
+      await client.destroy()
+    })
+  }
+
+  it('bounds retained SSE buffers independently of the number of short lines (#9840)', async (t) => {
+    const client = new MCPRemoteClient({ name: 'remote', url: 'http://127.0.0.1/mcp' }, { log: silentLog() })
+    const shortLines = ':\n'.repeat(32 * 1024)
+    const responseLine = 'data: {"id":7,"result":"bounded"}\n'
+    const padding = 'x'.repeat(MCP_RESPONSE_MAX_BYTES - shortLines.length - responseLine.length - 2)
+    const wire = Buffer.from(`${shortLines}:${padding}\n${responseLine}\n`)
+    assert.equal(wire.length, MCP_RESPONSE_MAX_BYTES + 1, 'only the final blank line is excluded')
+    const chunks = []
+    for (let i = 0; i < wire.length; i += 64 * 1024) chunks.push(wire.subarray(i, i + 64 * 1024))
+    const body = { async *[Symbol.asyncIterator]() { yield* chunks } }
+    const allocated = []
+    let maxRetainedPieces = 0
+    const allocUnsafe = Buffer.allocUnsafe
+    const concat = Buffer.concat
+    const allocSpy = t.mock.method(Buffer, 'allocUnsafe', (size) => {
+      allocated.push(size)
+      return allocUnsafe(size)
+    })
+    const concatSpy = t.mock.method(Buffer, 'concat', (pieces, ...args) => {
+      maxRetainedPieces = Math.max(maxRetainedPieces, pieces.length)
+      return concat(pieces, ...args)
+    })
+    try {
+      assert.deepEqual(await client._readSseUntilId(body, 7), { id: 7, result: 'bounded' })
+      assert.ok(maxRetainedPieces <= chunks.length, `retained ${maxRetainedPieces} pieces for ${chunks.length} chunks`)
+      assert.ok(allocated.length <= 10, `allocated ${allocated.length} event buffers`)
+      assert.ok(allocated.every((size) => size <= MCP_RESPONSE_MAX_BYTES), 'each event buffer stays within the cap')
+      assert.ok(allocated.reduce((sum, size) => sum + size, 0) < 3 * MCP_RESPONSE_MAX_BYTES, 'total buffer growth stays proportional to payload bytes')
+    } finally {
+      allocSpy.mock.restore()
+      concatSpy.mock.restore()
+      await client.destroy()
+    }
+  })
+
+  for (const extraByte of [0, 1]) {
+    it(`counts CRLF in the SSE event byte limit (extraByte=${extraByte}) and cancels the reader (#9840)`, async () => {
+      const client = new MCPRemoteClient({ name: 'remote', url: 'http://127.0.0.1/mcp' }, { log: silentLog() })
+      const prefix = 'data: {"id":7,"result":"'
+      const suffix = '"}\r\n'
+      const length = MCP_RESPONSE_MAX_BYTES - prefix.length - suffix.length + extraByte
+      const wire = Buffer.from(`${prefix}${'x'.repeat(length)}${suffix}\r\n`)
+      // Split both CRLF pairs. The first LF costs one byte; the final pair is
+      // the blank-line terminator and must not count against the event.
+      const chunks = [wire.subarray(0, -3), wire.subarray(-3, -1), wire.subarray(-1)]
+      let index = 0
+      let cancelled = false
+      let released = false
+      const body = { getReader: () => ({
+        read: async () => index < chunks.length ? { value: chunks[index++], done: false } : { done: true },
+        cancel: async () => { cancelled = true },
+        releaseLock: () => { released = true },
+      }) }
+      if (extraByte) {
+        await assert.rejects(client._readSseUntilId(body, 7), /response.*limit.*10485760 bytes/i)
+      } else {
+        const message = await client._readSseUntilId(body, 7)
+        assert.equal(message.result.length, length)
+      }
+      assert.equal(cancelled, true)
+      assert.equal(released, true)
+      await client.destroy()
+    })
+  }
+
+  for (const mode of ['json', 'sse']) {
+    it(`accepts a ${mode} response exactly at the byte limit (#9840)`, async (t) => {
+      srv = await startMockMcpServer({ mode })
+      const client = new MCPRemoteClient({ name: 'remote', type: 'http', url: srv.url }, { log: silentLog() })
+      t.after(() => client.destroy())
+      await client.start()
+      const result = await client.callTool('echo', { responseBytes: 10 * 1024 * 1024, complete: true })
+      const size = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 3, result })) + (mode === 'sse' ? 7 : 0)
+      assert.equal(size, 10 * 1024 * 1024)
+      assert.ok(/^é+x?$/.test(result.content[0].text), 'UTF-8 must survive chunk boundaries')
+      await client.destroy()
+    })
+
+    it(`bounds an unfinished oversized ${mode} response and keeps other calls usable (#9840)`, async (t) => {
+      srv = await startMockMcpServer({ mode, sessionId: 'bounded-session' })
+      const client = new MCPRemoteClient({ name: 'remote', type: 'http', url: srv.url }, { log: silentLog() })
+      t.after(() => client.destroy())
+      await client.start()
+      const oversized = assert.rejects(
+        client.callTool('echo', { responseBytes: 10 * 1024 * 1024 + 100 }, 2000),
+        /response.*limit.*10485760 bytes/i,
+      )
+      const other = await client.callTool('echo', { msg: 'concurrent' })
+      assert.equal(other.content[0].text, JSON.stringify({ msg: 'concurrent' }))
+      await oversized
+      assert.equal(client.state, MCP_STATES.READY)
+      const later = await client.callTool('echo', { msg: 'later' })
+      assert.equal(later.content[0].text, JSON.stringify({ msg: 'later' }))
+      assert.equal(client._controllers.size, 0)
+      await client.destroy()
+    })
+  }
 
   it('completes initialize → tools/list and reaches READY (JSON response)', async () => {
     srv = await startMockMcpServer()
@@ -614,8 +762,9 @@ describe('createMcpClient factory (#6821)', () => {
 // endpointOverride: literal absolute url to emit (SSRF tests, e.g. an attacker origin).
 // sameOriginAbsolute: emit this server's OWN absolute origin + /messages (regression guard).
 // notifyStatus: HTTP status for NOTIFICATION posts (id == null) — e.g. 401 for the oauth path.
-function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sameOriginAbsolute = false, notifyStatus = null, holdToolCall = false, destroyOnCancel = false, cancelStatus = null } = {}) {
+function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sameOriginAbsolute = false, notifyStatus = null, holdToolCall = false, holdToolCallPost = false, destroyOnCancel = false, cancelStatus = null, leadingBom = false, oversizedListing = null } = {}) {
   const posted = [] // #9782: every JSON-RPC message POSTed to the endpoint
+  const heldPosts = new Set()
   let sseRes = null
   let ownOrigin = null
   const server = createServer((req, res) => {
@@ -624,7 +773,7 @@ function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sa
       sseRes = res
       // Announce the POST endpoint per the legacy transport handshake.
       const endpoint = endpointOverride || (sameOriginAbsolute ? `${ownOrigin}/messages` : '/messages')
-      res.write(`event: endpoint\ndata: ${endpoint}\n\n`)
+      res.write(`${leadingBom ? '\uFEFF' : ''}event: endpoint\ndata: ${endpoint}\n\n`)
       return
     }
     // POST to /messages — respond over the persistent SSE stream, matched by id.
@@ -646,15 +795,29 @@ function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sa
         res.writeHead(notifyStatus).end()
         return
       }
+      if (holdToolCallPost && msg?.method === 'tools/call') {
+        heldPosts.add(res)
+        res.on('close', () => heldPosts.delete(res))
+        return // deliberately withhold even the HTTP headers
+      }
       res.writeHead(202).end()
       if (!msg || msg.id == null || !sseRes) return
+      if (msg.method === oversizedListing) {
+        sseRes.write(`data: ${JSON.stringify({ id: msg.id, result: { items: 'é'.repeat(5 * 1024 * 1024) } })}`)
+        return
+      }
       let result
       if (msg.method === 'initialize') {
-        result = { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, serverInfo: { name: 'sse', version: '0' } }
+        const capabilities = oversizedListing ? { [oversizedListing.split('/')[0]]: {} } : {}
+        result = { protocolVersion: MCP_PROTOCOL_VERSION, capabilities, serverInfo: { name: 'sse', version: '0' } }
       } else if (msg.method === 'tools/list') {
         result = { tools }
       } else if (msg.method === 'tools/call') {
         if (holdToolCall) return // #9782: accepted, never answered
+        if (msg.params?.arguments?.responseBytes) {
+          sseRes.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { text: 'é'.repeat(Math.ceil(msg.params.arguments.responseBytes / 2)) } })}${msg.params.arguments.complete ? '\n\n' : ''}`)
+          return // no event delimiter: the bound must not wait for one
+        }
         result = { content: [{ type: 'text', text: JSON.stringify(msg.params?.arguments ?? {}) }] }
       } else {
         sseRes.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'nope' } })}\n\n`)
@@ -670,6 +833,8 @@ function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sa
       resolve({
         url: `${ownOrigin}/sse`,
         posted,
+        heldPosts,
+        writeSse: (event) => sseRes.write(event),
         close: () => new Promise((r) => { try { sseRes?.end() } catch {} ; server.close(r) }),
       })
     })
@@ -679,6 +844,125 @@ function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sa
 describe('MCPRemoteClient — legacy HTTP+SSE (#6821)', () => {
   let srv
   afterEach(async () => { if (srv) { await srv.close(); srv = null } })
+
+  for (const oversizedListing of ['prompts/list', 'resources/list']) {
+    it(`keeps a legacy connection closed after oversized ${oversizedListing} during startup (#9840)`, async (t) => {
+      srv = await startMockSseServer({ oversizedListing })
+      const warnings = []
+      const log = { ...silentLog(), warn: (msg) => warnings.push(msg) }
+      const client = new MCPRemoteClient({ name: 'legacy', type: 'sse', url: srv.url }, { log, handshakeTimeoutMs: 1000 })
+      t.after(() => client.destroy())
+      let ready = 0
+      let dead = 0
+      client.on('ready', () => ready++)
+      client.on('dead', () => dead++)
+      await client.start()
+      assert.equal(client.state, MCP_STATES.DEAD)
+      assert.equal(ready, 0)
+      assert.equal(dead, 1)
+      assert.ok(warnings.some((msg) => /response.*limit.*10485760 bytes/i.test(msg)))
+      await assert.rejects(client.callTool('echo', {}), /not ready/)
+      await client.destroy()
+    })
+  }
+
+  it('accepts a leading BOM on the legacy SSE endpoint event (#9840)', async (t) => {
+    srv = await startMockSseServer({ leadingBom: true })
+    const client = new MCPRemoteClient({ name: 'legacy', type: 'sse', url: srv.url }, { log: silentLog(), handshakeTimeoutMs: 1000 })
+    t.after(() => client.destroy())
+    await client.start()
+    assert.equal(client.state, MCP_STATES.READY)
+    const result = await client.callTool('echo', { msg: 'bom' })
+    assert.equal(result.content[0].text, JSON.stringify({ msg: 'bom' }))
+    await client.destroy()
+  })
+
+  it('bounds individual legacy SSE events rather than the stream lifetime (#9840)', async (t) => {
+    srv = await startMockSseServer()
+    const client = new MCPRemoteClient({ name: 'legacy', type: 'sse', url: srv.url }, { log: silentLog() })
+    t.after(() => client.destroy())
+    await client.start()
+    for (let i = 0; i < 2; i++) {
+      const result = await client.callTool('echo', { responseBytes: 6 * 1024 * 1024, complete: true })
+      assert.equal(result.text.length, 3 * 1024 * 1024)
+    }
+    assert.equal(client.state, MCP_STATES.READY)
+    await client.destroy()
+  })
+
+  it('aborts every unacknowledged legacy POST promptly with the SSE limit error and clears its timers (#9840)', async (t) => {
+    srv = await startMockSseServer({ holdToolCallPost: true })
+    const client = new MCPRemoteClient({ name: 'legacy', type: 'sse', url: srv.url }, {
+      log: silentLog(),
+      fetchImpl: async (...args) => {
+        try { return await fetch(...args) } catch (err) {
+          // An adapter need not propagate signal.reason as its fetch error.
+          if (args[1].signal.aborted) throw new Error('fixture fetch aborted')
+          throw err
+        }
+      },
+    })
+    await client.start()
+    const requestTimeoutMs = 5000
+    const activeTimers = new Set()
+    let armedTimers = 0
+    const setTimer = global.setTimeout
+    const clearTimer = global.clearTimeout
+    t.mock.method(global, 'setTimeout', (fn, ms, ...args) => {
+      const timer = setTimer(fn, ms, ...args)
+      if (ms === requestTimeoutMs) { armedTimers++; activeTimers.add(timer) }
+      return timer
+    })
+    t.mock.method(global, 'clearTimeout', (timer) => {
+      activeTimers.delete(timer)
+      return clearTimer(timer)
+    })
+    let deadline
+    try {
+      const calls = Array.from({ length: 3 }, (_, i) => client.callTool('echo', { i }, requestTimeoutMs))
+      const settled = Promise.allSettled(calls)
+      await waitFor(() => srv.heldPosts.size === 3, { timeoutMs: 1000, label: 'three unacknowledged POSTs' })
+      const controllers = [...client._controllers]
+      assert.equal(controllers.length, 4, 'the SSE GET plus three in-flight POSTs')
+      assert.equal(client._pending.size, 3)
+      assert.equal(armedTimers, 6, 'each request arms a response timer and a POST timer')
+      srv.writeSse(`data: ${'x'.repeat(MCP_RESPONSE_MAX_BYTES)}`)
+      const outcomes = await Promise.race([
+        settled,
+        new Promise((_, reject) => { deadline = setTimer(() => reject(new Error('legacy requests did not reject promptly after overflow')), 1500) }),
+      ])
+      for (const outcome of outcomes) {
+        assert.equal(outcome.status, 'rejected')
+        assert.ok(/response.*limit.*10485760 bytes/i.test(outcome.reason.message), outcome.reason.message)
+      }
+      assert.ok(controllers.every((controller) => controller.signal.aborted), 'all GET/POST controllers must be aborted')
+      assert.ok(controllers.every((controller) => /response.*limit/i.test(controller.signal.reason.message)), 'all abort reasons retain the limit error')
+      assert.equal(client.state, MCP_STATES.DEAD)
+      assert.equal(client._controllers.size, 0)
+      assert.equal(client._pending.size, 0)
+      assert.equal(client._endpointTimer, null)
+      assert.equal(activeTimers.size, 0, 'no response or POST deadline survives overflow')
+      await waitFor(() => srv.heldPosts.size === 0, { timeoutMs: 1000, label: 'all held POST connections to close' })
+    } finally {
+      clearTimer(deadline)
+      await client.destroy()
+    }
+  })
+
+  it('bounds an unfinished oversized legacy SSE event, reports the limit, and closes the connection (#9840)', async (t) => {
+    srv = await startMockSseServer()
+    const client = new MCPRemoteClient({ name: 'legacy', type: 'sse', url: srv.url }, { log: silentLog() })
+    t.after(() => client.destroy())
+    await client.start()
+    await assert.rejects(
+      client.callTool('echo', { responseBytes: 10 * 1024 * 1024 + 100 }, 2000),
+      /response.*limit.*10485760 bytes/i,
+    )
+    assert.equal(client.state, MCP_STATES.DEAD)
+    assert.equal(client._pending.size, 0)
+    await assert.rejects(client.callTool('echo', {}), /not ready/)
+    await client.destroy()
+  })
 
   it('resolves the endpoint event, handshakes, and calls a tool', async () => {
     srv = await startMockSseServer()
