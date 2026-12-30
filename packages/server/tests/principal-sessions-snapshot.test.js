@@ -562,7 +562,7 @@ describe('principal_sessions_snapshot', () => {
       assert.equal(row.name, 'Row')
       assert.equal(row.provider, 'test-principal-roster')
       assert.equal(row.leaseHolder, null)
-      assert.equal(typeof row.lastActivityAt, 'number')
+      assert.equal(row.lastActivityAt, null, 'creation alone is not recorded activity')
       assert.equal(JSON.stringify(sent[0]).includes('/tmp'), false, 'no cwd anywhere in the reply')
     })
 

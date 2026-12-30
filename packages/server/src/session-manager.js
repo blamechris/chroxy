@@ -2891,7 +2891,8 @@ export class SessionManager extends EventEmitter {
     // is in _sessions. Cleared on removal by _cleanupSessionMaps.
     if (agentCommId) this.registerAgentCommId(sessionId, agentCommId)
     metrics.inc('sessions.created')
-    this.touchActivity(sessionId)
+    // Start the idle timer without recording user/agent activity before any has occurred.
+    this._timeoutManager.touchActivity(sessionId)
     this._wireSessionEvents(sessionId, session)
 
     try {
@@ -3524,14 +3525,14 @@ export class SessionManager extends EventEmitter {
   /**
    * When this session last saw meaningful activity (what `listSessions()` reports as
    * `lastActivityAt`), read for one session without touching any other session or any provider
-   * getter. `null` when the session is not there (#9120).
+   * getter. `null` when no activity is recorded or the session is not there (#9120, #9724).
    * @param {string} sessionId
    * @returns {number|null}
    */
   getLastActivityAt(sessionId) {
     const entry = this._sessions.get(sessionId)
     if (!entry) return null
-    return this._sessionLastActivityAt.get(sessionId) || entry.createdAt || null
+    return this._sessionLastActivityAt.get(sessionId) ?? null
   }
 
   /**
@@ -3548,7 +3549,8 @@ export class SessionManager extends EventEmitter {
       const owned = isScheduledTaskIdShape(entry.metadata?.scheduledTaskId)
       const taskId = owned ? entry.metadata.scheduledTaskId : entry.restoredScheduledTaskId
       if (!isScheduledTaskIdShape(taskId)) continue
-      out.push({ sessionId, taskId, owned, lastActivityAt: this.getLastActivityAt(sessionId) || 0 })
+      // Scheduler adoption uses creation as an idle-age baseline, even before the first activity.
+      out.push({ sessionId, taskId, owned, lastActivityAt: this.getLastActivityAt(sessionId) ?? entry.createdAt ?? 0 })
     }
     return out
   }
@@ -3789,7 +3791,7 @@ export class SessionManager extends EventEmitter {
         // shells included), so it can be > 0 while pendingBackgroundShells is [].
         ...busyStateOf(entry.session),
         createdAt: entry.createdAt,
-        lastActivityAt: this._sessionLastActivityAt.get(sessionId) || entry.createdAt,
+        lastActivityAt: this.getLastActivityAt(sessionId) ?? undefined,
         conversationId: entry.session.resumeSessionId || null,
         provider: resolvedProvider,
         // #5630/#5629: era-aware billing class so the dashboard labels the
@@ -4570,7 +4572,10 @@ export class SessionManager extends EventEmitter {
         // via createSession on restore below). Null when the session never
         // registered one; older state files (no field) restore as null.
         agentCommId: entry.agentCommId || null,
-        lastActivityAt: this._sessionLastActivityAt.get(id) || entry.createdAt,
+        // Creation is not activity, but remains the baseline for unused sessions
+        // (scheduler adoption and failed-restore expiry) across daemon restarts.
+        createdAt: entry.createdAt,
+        lastActivityAt: this.getLastActivityAt(id),
         history,
         // Last issued admission identity survives eviction of every row for an id.
         inputAttemptSeq: inputAttemptSequence(entry.session._inputAttemptSeq, history),
@@ -4812,7 +4817,7 @@ export class SessionManager extends EventEmitter {
   /**
    * Restore ONE saved session: resolve its container binding, create the
    * session, then re-seed everything createSession does NOT (usage counters,
-   * the auto-name counter, message history, lastActivityAt).
+   * the auto-name counter, message history, createdAt and lastActivityAt).
    *
    * Extracted from restoreState()'s loop by #7625 so the boot path and the
    * operator-triggered retry drive the SAME recipe. Keeping two copies was the
@@ -4990,6 +4995,11 @@ export class SessionManager extends EventEmitter {
       //   - costUsd accepts negatives per #4099 (refund / credit
       //     adjustments). Only non-finite values fall back to 0.
       const restoredEntry = this._sessions.get(sessionId)
+      // Older files have no creation timestamp and keep createSession's default.
+      // Their persisted lastActivityAt remains the activity/expiry baseline.
+      if (typeof saved.createdAt === 'number' && Number.isFinite(saved.createdAt) && saved.createdAt > 0) {
+        restoredEntry.createdAt = saved.createdAt
+      }
       // #7082: the restore path reads ~/.chroxy/session-state.json, so a hand-edited
       // or corrupt file can carry a fractional / past-2^53 / negative counter straight
       // into the live snapshot. Same coercion as the accumulate path above.
@@ -5356,11 +5366,11 @@ export class SessionManager extends EventEmitter {
    * its parked entry can be restored verbatim (#7625 review).
    *
    * The window this closes: `_attemptRestoreOne` calls createSession() and then
-   * re-seeds usage counters, the name counter, history and lastActivityAt. A
+   * re-seeds usage counters, the name counter, history and timestamps. A
    * throw in that TAIL leaves a live-but-half-seeded session in `_sessions` —
-   * with NO history, because the seed never ran, and with a lastActivityAt of
-   * `now` from createSession's own touchActivity rather than the frozen value
-   * #7627 depends on.
+   * with NO history, because the seed never ran, and potentially with a null
+   * lastActivityAt rather than the frozen value #7627 depends on. Creation
+   * starts the idle timer but does not record meaningful activity.
    *
    * The first version of the retry treated that as "keep the live session, it
    * is usable" and flushed it. Review reproduced what that costs: the preserved

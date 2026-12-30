@@ -40,6 +40,7 @@ export function buildDiagnosticsSnapshot({ server, serverVersion, logTailBytes =
         name: entry.name ?? null,
         provider: entry.provider ?? null,
         cwd: entry.cwd ?? null,
+        createdAt: entry.createdAt ?? null,
         isBusy: !!session._isBusy,
         permissionMode: session.permissionMode ?? null,
         currentMessageId: session._currentMessageId ?? null,

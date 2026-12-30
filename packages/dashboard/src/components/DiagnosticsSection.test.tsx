@@ -175,6 +175,18 @@ describe('DiagnosticsSection — fetch and sections', () => {
     expect(screen.queryByTestId('diagnostics-sessions-table')).toBeNull()
   })
 
+  it('distinguishes a never-used session from activity at creation (#9724)', async () => {
+    const base = { ...snapshot().sessions[0]!, createdAt: NOW - 180000 }
+    const unused = { ...base, id: 'unused', lastActivityAt: null }
+    const used = { ...base, id: 'used', lastActivityAt: base.createdAt }
+    renderSection(stubFetch(async () => jsonResponse(snapshot({ sessions: [unused, used] }))))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-session-unused')).toBeTruthy())
+    expect(screen.getByTestId('diagnostics-session-unused').textContent).toContain('No activity recorded')
+    const usedRow = screen.getByTestId('diagnostics-session-used')
+    expect(usedRow.textContent).toContain('3m 0s before the read')
+    expect(usedRow.textContent).not.toContain('No activity recorded')
+  })
+
   it('lists both pending permissions of one session', async () => {
     const base = snapshot().sessions[0]!
     const two = {
