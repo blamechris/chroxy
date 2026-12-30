@@ -1848,6 +1848,9 @@ jobs:
         # orphan reaper's tools). Driven against a fake docker in a mktemp -d.
         run: bash scripts/__tests__/docker-image-smoke.test.sh
 
+      - name: Install dependencies for real preview session persistence tests
+        run: npm ci
+
       - name: Run preview-daemon.sh tests
         # #8305 — the one recipe for an isolated preview daemon (env -i
         # allowlist, keychain off, PID-guarded stop, never 8765). Driven

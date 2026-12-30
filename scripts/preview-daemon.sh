@@ -738,26 +738,52 @@ check_patch() {
 # restored). Validate BOTH before stop, even if the primary is currently valid.
 # This intentionally supports ordinary fixture sessions, not retained container,
 # native-resume or custom sandbox launch contracts: recreate those previews.
+# shellcheck disable=SC2016 # JavaScript template literals are not shell expansions
 check_state() {
   env -i HOME="$1/home" PATH="$NODE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
   CHROXY_CONFIG_DIR="$1/config" CHROXY_DISABLE_KEYCHAIN=1 CHROXY_CRED_DISABLE_KEYCHAIN=1 \
   "$NODE_BIN/node" -e '
     const fs=require("fs"), path=require("path"), {pathToFileURL}=require("url")
-    const [, smoke, config, root]=process.argv, cfg=JSON.parse(config)
+    const {gunzipSync}=require("zlib"), {createHash}=require("crypto")
+    const [, smoke, config, root, expected]=process.argv, cfg=JSON.parse(config)
     const object=v=>v!==null && typeof v==="object" && !Array.isArray(v)
     const builtins=["claude-cli","claude-sdk","claude-tui","claude-channel","claude-byok",
       "deepseek","ollama","gemini","gemini-byok","gemini-acp","codex","codex-appserver"]
     const providers=new Set(builtins.concat(Object.values(cfg.providers||{}).flat().map(p=>p.id)))
-    const top=new Set("version timestamp sessions costs budgetWarned budgetExceeded budgetPaused".split(" "))
-    // Closed schema: new persisted launch fields need an explicit preview policy.
-    const fields=new Set(`id name nameOrigin cwd model bootedModel permissionMode preferredPermissionMode provider
-      sdkSessionId conversationId nativeResume sandbox sandboxSettings codexSandbox environmentCwd
-      conversationPersisted agentConnection worktreePath worktreeRepoDir environmentId containerId containerUser
-      containerCliPath agentCommId lastActivityAt history inputAttemptSeq inputAttemptReservedThrough
-      continuationSeed historyLastSeq seqReservedThrough turnInFlight pendingFollowUps promptEvaluator
-      chroxyContextHint sessionPreamble promptEvaluatorSkipPattern stdinForwardingDisabled disabledMcpServers
-      cumulativeUsage sessionBudget lastReportedCost lastReportedCostSessionId billingByConversation
-      costThresholdNotified declaredStatus decisionActivity scheduledTaskId failedRestore`.split(/\s+/))
+    const string=v=>typeof v==="string", boolean=v=>typeof v==="boolean"
+    const number=v=>typeof v==="number" && Number.isFinite(v)
+    const count=v=>Number.isSafeInteger(v) && v>=0
+    const nullable=check=>v=>v===null || check(v)
+    const array=check=>v=>Array.isArray(v) && v.every(check)
+    const record=check=>v=>object(v) && Object.values(v).every(check)
+    const shape=checks=>v=>object(v) && Object.entries(v).every(([k,x])=>Object.hasOwn(checks,k) && checks[k](x))
+    const usage=shape({inputTokens:count,outputTokens:count,cacheReadTokens:count,
+      cacheCreationTokens:count,costUsd:number,turnsBilled:count,costApproximate:boolean})
+    // Mirrors _serializeSessionEntry + serializePerSessionSettings, including
+    // informational fields. The serializer-backed regression exercises this schema.
+    const fields={}
+    for(const k of `id name nameOrigin model bootedModel sdkSessionId conversationId provider agentCommId
+      lastReportedCostSessionId scheduledTaskId sessionPreamble promptEvaluatorSkipPattern`.split(/\s+/)) fields[k]=nullable(string)
+    for(const k of `messageCounter createdAt lastActivityAt inputAttemptSeq inputAttemptReservedThrough
+      historyLastSeq seqReservedThrough`.split(/\s+/)) fields[k]=count
+    for(const k of `sandbox conversationPersisted turnInFlight promptEvaluator chroxyContextHint
+      stdinForwardingDisabled costThresholdNotified`.split(/\s+/)) fields[k]=boolean
+    for(const k of `cwd worktreePath worktreeRepoDir permissionMode preferredPermissionMode codexSandbox`.split(/\s+/)) fields[k]=nullable(string)
+    for(const k of `nativeResume sandboxSettings environmentCwd environmentId containerId containerUser containerCliPath`.split(/\s+/)) fields[k]=v=>v===null
+    Object.assign(fields,{
+      agentConnection:nullable(object), history:array(object), disabledMcpServers:array(string),
+      cumulativeUsage:nullable(usage), sessionBudget:shape({cost:number}), lastReportedCost:nullable(number),
+      billingByConversation:record(shape({source:nullable(string),billingClass:nullable(string),monthlyAmbiguous:boolean})),
+      pendingFollowUps:array(v=>object(v) && string(v.id) && string(v.text)),
+      continuationSeed:shape({text:string,messagesIncluded:count,messagesTotal:count,bytes:count,
+        name:nullable(string),archivedAt:nullable(number),claimed:boolean}),
+      declaredStatus:shape({state:string,summary:string,next:string,blockedOn:string,etaMinutes:number,
+        decision:string,updatedAt:count,source:string}),
+      decisionActivity:shape({startedAt:count,endedAt:count}),
+      failedRestore:shape({code:string,message:string,failureId:string,acknowledged:boolean})
+    })
+    const top={version:v=>v===1,timestamp:count,sessions:array(object),costs:record(number),
+      budgetWarned:array(string),budgetExceeded:array(string),budgetPaused:array(string)}
     let file="", field="JSON"
     const fail=message=>{throw Error(message)}
     ;(async()=>{
@@ -775,17 +801,14 @@ check_state() {
         if((real!==fixture && !real.startsWith(fixture+path.sep)) || !fs.statSync(real).isDirectory())
           fail("directory escapes preview fixture")
       }
-      for(const name of ["session-state.json","session-state.json.bak"]){
-        file=smoke+"/config/"+name; field="JSON"
-        if(!fs.existsSync(file)) continue
-        const state=JSON.parse(fs.readFileSync(file,"utf8"))
-        if(!object(state)) fail("expected state object")
-        for(const k of Object.keys(state)) if(!top.has(k)){field=k;fail("unknown state field")}
-        field="sessions"; if(!Array.isArray(state.sessions)) fail("expected array")
-        for(const [i,saved] of state.sessions.entries()){
-          const at=k=>{field="sessions["+i+"]."+k}
+      const session=(saved,prefix)=>{
+          const at=k=>{field=prefix+"."+k}
           at("entry"); if(!object(saved)) fail("expected session object")
-          for(const k of Object.keys(saved)) if(!fields.has(k)){at(k);fail("unknown session field")}
+          for(const [k,v] of Object.entries(saved)){
+            at(k)
+            if(!Object.hasOwn(fields,k)) fail("unknown session field")
+            if(!fields[k](v)) fail("invalid session field shape")
+          }
           at("cwd"); contained(saved.cwd)
           for(const k of ["worktreePath","worktreeRepoDir"]){
             at(k); if(saved[k]!=null) contained(saved[k])
@@ -808,24 +831,48 @@ check_state() {
           for(const k of ["sdkSessionId","conversationId"]){
             at(k); if(saved[k]!=null && (typeof saved[k]!=="string" || !/^[A-Za-z0-9_-]+$/.test(saved[k]))) fail("invalid resume id")
           }
-          for(const k of ["model","bootedModel","sessionPreamble","promptEvaluatorSkipPattern"]){
-            at(k); if(saved[k]!=null && typeof saved[k]!=="string") fail("expected string")
-          }
-          for(const k of ["promptEvaluator","chroxyContextHint","stdinForwardingDisabled"]){
-            at(k); if(k in saved && typeof saved[k]!=="boolean") fail("expected boolean")
-          }
+      }
+      for(const name of ["session-state.json","session-state.json.bak"]){
+        file=smoke+"/config/"+name; field="JSON"
+        if(!fs.existsSync(file)) continue
+        const state=JSON.parse(fs.readFileSync(file,"utf8"))
+        if(!object(state)) fail("expected state object")
+        for(const [k,v] of Object.entries(state)){
+          field=k
+          if(!Object.hasOwn(top,k)) fail("unknown state field")
+          if(!top[k](v)) fail("invalid state field shape")
         }
+        field="sessions"; if(!Array.isArray(state.sessions)) fail("expected array")
+        for(const [i,saved] of state.sessions.entries()) session(saved,"sessions["+i+"]")
         out[name]=state
       }
-      process.stdout.write(JSON.stringify(out))
+      // Archive saved entries reach the same restore path as live state. Hash
+      // the compressed bytes we checked, then compare the complete roster just
+      // before launch (including additions/deletions during stop/build).
+      const archiveDir=smoke+"/config/archive", archives={}
+      const prior=expected ? JSON.parse(expected) : null
+      const names=fs.existsSync(archiveDir) ? fs.readdirSync(archiveDir).filter(n=>n.endsWith(".json.gz")).sort() : []
+      for(const name of names){
+        file=archiveDir+"/"+name; field="saved"
+        const compressed=fs.readFileSync(file)
+        archives[name]=createHash("sha256").update(compressed).digest("hex")
+        if(prior && archives[name]!==prior[name]) fail("archive changed after validation; aborting without launching")
+        const entry=JSON.parse(gunzipSync(compressed,{maxOutputLength:128*1024*1024}).toString("utf8"))
+        if(!object(entry)) fail("expected archive object")
+        session(entry.saved,"saved")
+      }
+      if(prior) for(const name of Object.keys(prior)) if(!(name in archives)){
+        file=archiveDir+"/"+name; field="saved"; fail("archive removed after validation; aborting without launching")
+      }
+      process.stdout.write(JSON.stringify({states:out,archives}))
     })().catch(e=>{console.error("preview-daemon: REFUSING restart state: "+file+" field "+field+": "+e.message);process.exit(2)})
-  ' "$1" "$2" "$ROOT" || exit 2
+  ' "$1" "$2" "$ROOT" "${3:-}" || exit 2
 }
 
 publish_state() {
   "$NODE_BIN/node" -e '
     const fs=require("fs"), crypto=require("crypto"), dir=process.argv[1]+"/config/"
-    const states=JSON.parse(fs.readFileSync(0,"utf8"))
+    const {states}=JSON.parse(fs.readFileSync(0,"utf8"))
     for(const name of ["session-state.json","session-state.json.bak"]){
       const f=dir+name
       if(!(name in states)){fs.rmSync(f,{force:true});continue}
@@ -847,7 +894,7 @@ cmd_restart() {
 }
 
 cmd_start() {
-  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' validated_state='' old_pid='' listener='' caller_umask
+  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' validated_state='' archive_snapshot='' was_running=0 old_pid='' listener='' caller_umask
   caller_umask="$(umask)"
   umask 077
   while [ $# -gt 0 ]; do
@@ -878,6 +925,8 @@ cmd_start() {
     # A valid override may name our own listener, which stop will free. Any
     # other occupied port must be refused while the old preview is still healthy.
     old_pid="$(rec "$smoke" pid)"
+    if pid_ownership "$old_pid" "$smoke"; then was_running=1; fi
+    archive_snapshot="$("$NODE_BIN/node" -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0,"utf8")).archives))' <<<"$validated_state")" || exit 2
     if [ -n "${PREVIEW_DAEMON_PORT:-}" ]; then
       listener="$(port_listener_pids "$PREVIEW_DAEMON_PORT")"
       if [ -n "$listener" ]; then
@@ -931,6 +980,12 @@ cmd_start() {
   if [ -n "$RESTART_DIR" ]; then
     cmd_stop "$smoke" restart >&2
     guard_removable "$smoke" 2
+    # A running daemon saves its final history on SIGTERM. Do not overwrite
+    # that with the pre-stop snapshot; unsafe shutdown writes abort the restart.
+    if [ "$was_running" -eq 1 ]; then
+      validated_state="$(check_state "$smoke" "$validated_config")" \
+        || die "post-stop state validation failed; aborting without launching" 2
+    fi
     SMOKE_G="$smoke"
     publish_state "$smoke" <<<"$validated_state" || die "could not publish validated session state" 1
   fi
@@ -1043,6 +1098,9 @@ cmd_start() {
   [ -z "$RESTART_DIR" ] || guard_removable "$smoke" 2
   exec 3>"$log" || die "cannot open preview log" 1
   verify_creation "$smoke"
+  if [ -n "$RESTART_DIR" ]; then
+    check_state "$smoke" "$validated_config" "$archive_snapshot" >/dev/null || exit 2
+  fi
   # The allowlist. `env -i` empties the environment; only these names exist in
   # the daemon. Do NOT turn this into an `env -u` denylist (#8305).
   nohup env -i \
