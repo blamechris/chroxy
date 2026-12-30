@@ -11,11 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Optional `notifications.sessionSignals.watchedMailboxDirs` sends metadata-only Gmail alerts for new mailbox notes, silently baselines existing notes, and prevents repeats across restarts without reading note contents.
 - `chroxy isolation release --only <path>` releases just that folder's registration and keeps descendants registered. Without `--only`, release still includes registrations beneath the folder (#10172).
+- The dashboard and mobile slash pickers show the arguments an MCP prompt declares, marking required ones, with long names clipped and long lists ending in "and N more". Choosing such a prompt leaves the command and a space in the composer (#9770).
 
 ### Fixed
 
 - Isolated session registrations under heavy concurrency wait up to 5 seconds (was 1 second) before giving up on a busy registry lock (#10171).
 - BYOK MCP prompt commands that take no arguments refuse trailing text with an explanation; prompt failures log once, at WARN for bad arguments and ERROR for MCP server failures (#9771, #9769).
+- The dashboard's New Session dialog clears a refusal when the name or provider is edited, or a folder is typed or selected through the web browser or native picker. It closes when its create succeeds even after an error stopped the spinner (#9787).
+- Server MCP-session tests tear down their stub children after failed assertions, and MCP startup-cap and Metro rejection tests no longer depend on fast child startup under load (#9965, #9954).
+- Failed tool calls in the dashboard's child-agent activity list show a cross and announce "tool failed" to screen readers (#9763).
+- The app's Browse sheet safe-area tests unmount the session modal and clean up its provider timeout, so passing runs exit successfully without work after Jest teardown (#10005).
+- The dashboard browser suite's final health check now collects uncaught page exceptions and console errors from every page in its main and scripted-turn contexts, applies the existing allowlist to both, and names the first error in arrival order with its channel (#9815).
+- Stopped tool calls keep any output they produced below the stopped note when expanded in the dashboard and mobile app; calls cancelled before execution keep the note-only row (#9783).
+- Messages received while a new Codex app-server session is starting are held and sent in order once it is ready; if startup fails, they are reported as not sent (#9781).
+- The dashboard's Git toolbar wraps with 44px controls in narrow panels, and keyboard-scrollable dialog regions use the shared focus ring inside their bounds (#9796, #9777).
+- Collapsed dashboard session settings now have a ⋯ beside the last visible setting, with space reserved for its button; Codex effort selection in New Session is tracked separately in #10186 (#10134).
+- The daemon reports the commit it runs even when host git is refused for its own checkout, by reading that checkout's git metadata as bounded text, so auto-deploy can certify a restart after a session in the checkout's parent folder is restored (#10191).
 - An isolated session opened in a folder that contains the Chroxy configuration directory is refused with a message to open the project folder instead. A saved session in such a folder is shown as a failed restore, and its folder is not registered (#10172).
 
 ## [0.11.17] - 2026-12-30
