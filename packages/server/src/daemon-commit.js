@@ -29,6 +29,7 @@ import { ISOLATED_GIT_ERROR } from './session-isolation.js'
 
 const FULL_SHA = /^[0-9a-f]{40}$/
 const METADATA_CAP = 4096
+const CONFIG_CAP = 1024 * 1024
 const PACKED_REFS_CAP = 1024 * 1024
 const GIT_UNAVAILABLE = Symbol('git unavailable')
 const GIT_UNAVAILABLE_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOEXEC', 'ETIMEDOUT'])
@@ -86,9 +87,10 @@ function validRef(ref) {
 
 // Parse a conservative, single-line subset of git config. Continuations and
 // unfamiliar syntax are refused rather than risking a hidden layout setting.
-function hasSafeWorktreeConfig(text) {
+function hasSafeWorktreeConfig(text, { allowBare = false } = {}) {
   // Missing config is allowed, as in the existing linked-worktree validation.
   if (text === null) return true
+  text = text.replace(/^\ufeff/, '')
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]/.test(text) || /\r(?!\n)/.test(text)) return false
   let section
   for (const raw of text.split(/\r?\n/)) {
@@ -105,16 +107,23 @@ function hasSafeWorktreeConfig(text) {
     const match = /^([a-z][a-z0-9-]*)[ \t]*(?:=[ \t]*(.*)|(?:[#;].*)?)$/i.exec(line)
     if (!section || !match || (section === 'core' && match[1].toLowerCase() === 'worktree')) return false
     let quoted = false
+    let parsedValue = ''
     const value = match[2] ?? ''
     for (let i = 0; i < value.length; i++) {
       const char = value[i]
       if (char === '\\') {
-        if (!['\\', '"', 'n', 't', 'b'].includes(value[++i])) return false
+        const escaped = { '\\': '\\', '"': '"', n: '\n', t: '\t', b: '\b' }[value[++i]]
+        if (escaped === undefined) return false
+        parsedValue += escaped
       } else if (char === '"') quoted = !quoted
       else if (!quoted && (char === '#' || char === ';')) break
       else if (char === '\r') return false
+      else parsedValue += char
     }
     if (quoted) return false
+    // A valueless boolean is true; only explicit false values describe a working tree.
+    if (!allowBare && section === 'core' && match[1].toLowerCase() === 'bare' &&
+        (match[2] === undefined || !/^(?:false|no|off|0|)$/i.test(parsedValue.trim()))) return false
   }
   return true
 }
@@ -148,9 +157,12 @@ export function resolveRepoCommitFromFiles(dir) {
       if (!isSameDirectory(dirname(dirname(gitDir)), commonDir) ||
           !isSameDirectory(dirname(gitDir), resolve(commonDir, 'worktrees'))) return null
     } else if (!stat.isDirectory() || stat.isSymbolicLink()) return null
+    // Directory-form gitdirs with a commondir use a different config/ref layout.
+    else if (readGitText(gitDir, 'commondir') !== null) return null
 
-    if (!hasSafeWorktreeConfig(readGitText(commonDir, 'config')) ||
-        !hasSafeWorktreeConfig(readGitText(gitDir, 'config.worktree'))) return null
+    // A verified linked worktree is non-bare even when its common repository is bare.
+    if (!hasSafeWorktreeConfig(readGitText(commonDir, 'config', CONFIG_CAP), { allowBare: stat.isFile() }) ||
+        !hasSafeWorktreeConfig(readGitText(gitDir, 'config.worktree', CONFIG_CAP))) return null
 
     const head = singleLine(readGitText(gitDir, 'HEAD'))
     if (FULL_SHA.test(head ?? '')) return head

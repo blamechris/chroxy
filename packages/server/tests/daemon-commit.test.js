@@ -81,6 +81,62 @@ describe('daemon commit from text (#10191)', () => {
     assert.equal(resolve(), SHA)
   })
 
+  for (const file of ['config', 'config.worktree']) {
+    it(`accepts a large realistic ${file} with many tracked branches`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      const config = '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\thooksPath = .git/hooks\n[remote "origin"]\n\turl = https://example.invalid/repo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' +
+        Array.from({ length: 1400 }, (_, i) => `[branch "topic-${i}"]\n\tremote = origin\n\tmerge = refs/heads/topic-${i}\n`).join('')
+      assert.ok(Buffer.byteLength(config) > 90 * 1024, 'the fixture exceeds the metadata cap by a realistic margin')
+      put(join(gitDir, file), config)
+      assert.equal(resolve(), SHA)
+    })
+
+    it(`accepts one leading UTF-8 BOM in ${file}`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      put(join(gitDir, file), '\ufeff[core]\n\tbare = false\n')
+      assert.equal(resolve(), SHA)
+      put(join(gitDir, file), '\ufeff[core]\n\tworktree = /elsewhere\n')
+      assert.equal(resolve(), null)
+    })
+
+    for (const bare of ['true', 'YES', 'On', '1', '"TrUe" # comment', 'true ; comment', undefined]) {
+      it(`refuses ${file} core.bare ${bare ?? '(valueless)'} for an ordinary checkout`, () => {
+        put(join(gitDir, 'HEAD'), SHA)
+        put(join(gitDir, file), `[CoRe]\n\tBaRe${bare === undefined ? '' : ` = ${bare}`}\n`)
+        assert.equal(resolve(), null)
+      })
+    }
+
+    it(`accepts ${file} core.bare=false for an ordinary checkout`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      put(join(gitDir, file), '[core]\n\tbare = false\n')
+      assert.equal(resolve(), SHA)
+    })
+  }
+
+  it('accepts a linked worktree whose common repository is bare', () => {
+    const common = worktree()
+    put(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+    put(join(common, 'refs/heads/main'), SHA)
+    put(join(common, 'config'), '[core]\n\tbare = true\n')
+    assert.equal(resolve(), SHA)
+    put(join(gitDir, 'config.worktree'), '[core]\n\tbare = false\n')
+    assert.equal(resolve(), SHA)
+    put(join(gitDir, 'config.worktree'), '[core]\n\tbare = true\n')
+    assert.equal(resolve(), null)
+  })
+
+  for (const absolute of [false, true]) {
+    it(`refuses a directory-form .git with ${absolute ? 'absolute' : 'relative'} commondir`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      assert.equal(resolve(), SHA)
+      const common = join(root, 'common')
+      put(join(common, 'config'), '[core]\n\tbare = false\n')
+      put(join(gitDir, 'commondir'), `${absolute ? common : relative(gitDir, common)}\n`)
+      assert.equal(resolve(), null)
+    })
+  }
+
   for (const config of [
     '[core]\nworktree = /elsewhere\n',
     '[Core]\nWorkTree = /elsewhere\n',
@@ -97,7 +153,7 @@ describe('daemon commit from text (#10191)', () => {
     '[core]\nvalue = bad\\q\n',
     '[core]\nvalue = continued\\\n[core]\nworktree = /elsewhere\n',
     '[core]\nvalue = x\0\n',
-    '# oversized' + 'x'.repeat(4096),
+    '# oversized' + 'x'.repeat(1024 * 1024),
   ]) {
     for (const file of ['config', 'config.worktree']) {
       it(`refuses unsafe ${file} ${JSON.stringify(config.slice(0, 65))} with valid HEAD`, () => {
