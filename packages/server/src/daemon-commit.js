@@ -85,6 +85,16 @@ function validRef(ref) {
     ref.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'))
 }
 
+// Trim spaces and tabs with index scans: a regex trim backtracks over long
+// interior blank runs, which a 1 MiB config line would make quadratic.
+function trimBlanks(text) {
+  let start = 0
+  let end = text.length
+  while (start < end && (text[start] === ' ' || text[start] === '\t')) start++
+  while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--
+  return text.slice(start, end)
+}
+
 // Parse a conservative, single-line subset of git config. Continuations and
 // unfamiliar syntax are refused rather than risking a hidden layout setting.
 function hasSafeWorktreeConfig(text, { allowBare = false } = {}) {
@@ -94,7 +104,7 @@ function hasSafeWorktreeConfig(text, { allowBare = false } = {}) {
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]/.test(text) || /\r(?!\n)/.test(text)) return false
   let section
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.replace(/^[ \t]+|[ \t]+$/g, '')
+    const line = trimBlanks(raw)
     if (!line || /^[#;]/.test(line)) continue
     if (line.startsWith('[')) {
       const match = /^\[([a-z0-9-]+(?:\.[a-z0-9.-]+)?)(?:[ \t]+"(?:[^"\\\r\n]|\\["\\])*")?[ \t]*\][ \t]*(?:[#;].*)?$/i.exec(line)

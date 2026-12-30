@@ -91,6 +91,15 @@ describe('daemon commit from text (#10191)', () => {
       assert.equal(resolve(), SHA)
     })
 
+    it(`checks a near-cap ${file} line with a long interior blank run in linear time`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      // A backtracking trim takes minutes on this input; the bound only catches that.
+      put(join(gitDir, file), `[core]\n\tbare = false\n[remote "origin"]\n\turl = a${' '.repeat(1000 * 1000)}b\n`)
+      const started = process.hrtime.bigint()
+      assert.equal(resolve(), SHA)
+      assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 5000, 'config validation finished within 5 s')
+    })
+
     it(`accepts one leading UTF-8 BOM in ${file}`, () => {
       put(join(gitDir, 'HEAD'), SHA)
       put(join(gitDir, file), '\ufeff[core]\n\tbare = false\n')
