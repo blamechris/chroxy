@@ -847,14 +847,38 @@ check_state() {
         out[name]=state
       }
       // Archive saved entries reach the same restore path as live state. Hash
-      // the compressed bytes we checked, then compare the complete roster just
-      // before launch (including additions/deletions during stop/build).
+      // the compressed bytes we checked, then compare the complete post-stop
+      // roster just before launch (including later additions/deletions).
       const archiveDir=smoke+"/config/archive", archives={}
       const prior=expected ? JSON.parse(expected) : null
       const names=fs.existsSync(archiveDir) ? fs.readdirSync(archiveDir).filter(n=>n.endsWith(".json.gz")).sort() : []
+      const maxFileBytes=32*1024*1024, maxArchiveBytes=256*1024*1024, maxRecords=2000
+      if(names.length>maxRecords){
+        file=archiveDir+"/"+names[maxRecords]; field="compressed size"
+        fail("archive record count exceeds "+maxRecords)
+      }
+      // Bound the entire roster before reading compressed bytes, then check
+      // the opened files too so a replacement cannot bypass the size budget.
+      const checkSize=(size,total)=>{
+        if(size>maxFileBytes) fail("compressed archive exceeds 32 MiB per-file limit")
+        if(total+size>maxArchiveBytes) fail("compressed archives exceed 256 MiB aggregate limit")
+        return total+size
+      }
+      let bytes=0
       for(const name of names){
-        file=archiveDir+"/"+name; field="saved"
-        const compressed=fs.readFileSync(file)
+        file=archiveDir+"/"+name; field="compressed size"
+        bytes=checkSize(fs.lstatSync(file).size,bytes)
+      }
+      bytes=0
+      for(const name of names){
+        file=archiveDir+"/"+name; field="compressed size"
+        const fd=fs.openSync(file,"r")
+        let compressed
+        try {
+          bytes=checkSize(fs.fstatSync(fd).size,bytes)
+          compressed=fs.readFileSync(fd)
+        } finally {fs.closeSync(fd)}
+        field="saved"
         archives[name]=createHash("sha256").update(compressed).digest("hex")
         if(prior && archives[name]!==prior[name]) fail("archive changed after validation; aborting without launching")
         const entry=JSON.parse(gunzipSync(compressed,{maxOutputLength:128*1024*1024}).toString("utf8"))
@@ -894,7 +918,7 @@ cmd_restart() {
 }
 
 cmd_start() {
-  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' validated_state='' archive_snapshot='' was_running=0 old_pid='' listener='' caller_umask
+  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' validated_state='' archive_snapshot='' old_pid='' listener='' caller_umask
   caller_umask="$(umask)"
   umask 077
   while [ $# -gt 0 ]; do
@@ -925,8 +949,6 @@ cmd_start() {
     # A valid override may name our own listener, which stop will free. Any
     # other occupied port must be refused while the old preview is still healthy.
     old_pid="$(rec "$smoke" pid)"
-    if pid_ownership "$old_pid" "$smoke"; then was_running=1; fi
-    archive_snapshot="$("$NODE_BIN/node" -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0,"utf8")).archives))' <<<"$validated_state")" || exit 2
     if [ -n "${PREVIEW_DAEMON_PORT:-}" ]; then
       listener="$(port_listener_pids "$PREVIEW_DAEMON_PORT")"
       if [ -n "$listener" ]; then
@@ -980,12 +1002,11 @@ cmd_start() {
   if [ -n "$RESTART_DIR" ]; then
     cmd_stop "$smoke" restart >&2
     guard_removable "$smoke" 2
-    # A running daemon saves its final history on SIGTERM. Do not overwrite
-    # that with the pre-stop snapshot; unsafe shutdown writes abort the restart.
-    if [ "$was_running" -eq 1 ]; then
-      validated_state="$(check_state "$smoke" "$validated_config")" \
-        || die "post-stop state validation failed; aborting without launching" 2
-    fi
+    # The daemon may save and exit before we even sample its PID. Always read
+    # its final state and shutdown archive drain after stop confirms it is gone.
+    validated_state="$(check_state "$smoke" "$validated_config")" \
+      || die "post-stop state validation failed; aborting without launching" 2
+    archive_snapshot="$("$NODE_BIN/node" -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0,"utf8")).archives))' <<<"$validated_state")" || exit 2
     SMOKE_G="$smoke"
     publish_state "$smoke" <<<"$validated_state" || die "could not publish validated session state" 1
   fi

@@ -239,8 +239,8 @@ describe('CI npm cache routing (#7383)', () => {
     // give back the copy-paste this guard exists to catch, and #7383's cost was
     // nine cancelled jobs across four PRs.
     //
-    // `server-tests` and `dashboard-tests` (2026-09-27) are the second and third
-    // entries, for the reason the rule itself names: they are UNROUTED and
+    // `server-tests`, `dashboard-tests` and `scripts-tests` are entries
+    // for the reason the rule itself names: they are UNROUTED and
     // GitHub-hosted for every event (the LONG JOBS ON GITHUB-HOSTED RUNNERS note
     // in ci.yml), so each run starts on a fresh VM with an empty ~/.npm and the
     // restore is the only warm source. They never touch the self-hosted pool,
@@ -251,7 +251,7 @@ describe('CI npm cache routing (#7383)', () => {
     // release.yml's windows-latest image. It needs its own npm restore and can
     // produce the Windows cache on main. ci-long-jobs-hosted.test.js pins the
     // runner, unconditional execution and cache/key; routed rules stay intact.
-    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'dashboard-tests', 'server-tests-windows'])
+    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'dashboard-tests', 'scripts-tests', 'server-tests-windows'])
 
     const offenders = setupNodeSteps
       .filter(({ job, step }) => stepInput(step, 'cache') === 'npm' && !ALLOWED_HARDCODED_CACHE.has(job.id))

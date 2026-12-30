@@ -43,7 +43,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=349
+EXPECTED_CASES=357
 
 PASS=0
 FAIL=0
@@ -186,7 +186,7 @@ if (['rewrite-on-stop', 'invalid-state-on-stop', 'history-on-stop', 'archive-on-
       const { gunzipSync, gzipSync } = require('zlib')
       const file = path.join(dir, 'archive', fs.readdirSync(path.join(dir, 'archive')).find(n => n.endsWith('.json.gz')))
       const record = JSON.parse(gunzipSync(fs.readFileSync(file)))
-      record.saved.name = 'Changed after validation'
+      record.saved.name = 'Saved at SIGTERM'
       fs.writeFileSync(file, gzipSync(JSON.stringify(record)))
     } else if (MODE === 'replace-on-stop') {
       fs.renameSync(smoke, smoke + '.held')
@@ -778,11 +778,143 @@ for mode in invalid-state-on-stop history-on-stop archive-on-stop; do
     if [ "$RC" -eq 0 ] && node -e 'const fs=require("fs"),s=process.argv[1];for(const n of ["session-state.json","session-state.json.bak"])if(JSON.parse(fs.readFileSync(s+"/config/"+n)).sessions[0].history[0].content!=="Saved at SIGTERM")process.exit(1)' "$EDIT_SMOKE"; then
       pass "running restart preserves primary and backup history written at shutdown"
     else fail "running restart preserves primary and backup history written at shutdown" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+  elif [ "$mode" = archive-on-stop ]; then
+    if [ "$RC" -eq 0 ] && pd status "$EDIT_SMOKE" >/dev/null 2>&1 && node -e 'const fs=require("fs"),z=require("zlib"),r=JSON.parse(z.gunzipSync(fs.readFileSync(process.argv[1])));if(r.saved.name!=="Saved at SIGTERM")process.exit(1)' "$EDIT_SMOKE/config/archive/preview.json.gz"; then
+      pass "restart accepts and preserves the archive shutdown drain"
+    else fail "restart accepts and preserves the archive shutdown drain" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
   elif [ "$RC" -eq 2 ] && [ "$(json "$EDIT_SMOKE/preview.json" pid)" = "$EDIT_PID" ] && ! kill -0 "$EDIT_PID" 2>/dev/null && grep -q 'without launching' "$WORK/stop-edit.err"; then
     pass "restart aborts without launching after $mode"
   else fail "restart aborts without launching after $mode" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
   pd clean "$EDIT_SMOKE" >/dev/null 2>&1
 done
+
+# Intercept only check_state invocations, after their output is captured but
+# before the caller can sample liveness or use the validation result. No sleeps
+# race the shell: the wrapper waits for the specific tracked stub to exit.
+mkdir "$WORK/validation-node"
+cat >"$WORK/validation-node/node" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = -e ] && [[ "\${2:-}" == *'const {gunzipSync}'* ]]; then
+  "$BUILD_NODE" --require "$WORK/archive-read-monitor.cjs" "\$@"
+  rc=\$?
+  [ "\$rc" -eq 0 ] || exit "\$rc"
+  exec "$BUILD_NODE" "$WORK/after-validation.cjs"
+fi
+exec "$BUILD_NODE" "\$@"
+SH
+chmod +x "$WORK/validation-node/node"
+cat >"$WORK/archive-read-monitor.cjs" <<'JS'
+const fs = require('fs'), path = require('path')
+const mode = fs.readFileSync(path.join(__dirname, 'validation-mode'), 'utf8')
+if (mode === 'limits') {
+  const read = fs.readFileSync
+  fs.readFileSync = function(file, ...args) {
+    if ((typeof file === 'number' && file !== 0) || String(file).endsWith('.json.gz')) {
+      fs.writeFileSync(path.join(__dirname, 'archive-was-read'), 'yes')
+      throw Error('archive read before budget refusal')
+    }
+    return read.call(this, file, ...args)
+  }
+}
+JS
+cat >"$WORK/after-validation.cjs" <<'JS'
+const fs = require('fs'), path = require('path'), { gzipSync, gunzipSync } = require('zlib')
+const at = n => path.join(__dirname, n)
+const mode = fs.readFileSync(at('validation-mode'), 'utf8')
+const smoke = fs.readFileSync(at('validation-smoke'), 'utf8')
+const countFile = at('validation-count')
+const count = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile)) : 0) + 1
+fs.writeFileSync(countFile, String(count))
+;(async () => {
+  if (mode.startsWith('exit-') && count === 1) {
+    const { pid } = JSON.parse(fs.readFileSync(smoke + '/preview.json'))
+    process.kill(pid, 'SIGTERM')
+    for (let i = 0; i < 150; i++) {
+      try { process.kill(pid, 0) } catch (e) { if (e.code === 'ESRCH') return; throw e }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    throw Error('tracked stub did not exit before liveness sample')
+  }
+  if (mode === 'late-archive' && count === 2) {
+    const file = smoke + '/config/archive/preview.json.gz'
+    const record = JSON.parse(gunzipSync(fs.readFileSync(file)))
+    record.saved.name = 'Changed after post-stop validation'
+    fs.writeFileSync(file, gzipSync(JSON.stringify(record)))
+  }
+})().catch(e => { console.error(e); process.exitCode = 1 })
+JS
+validation_mode() {
+  printf '%s' "$1" >"$WORK/validation-mode"
+  printf '%s' "$2" >"$WORK/validation-smoke"
+  rm -f "$WORK/validation-count" "$WORK/archive-was-read"
+}
+for mode in exit-valid exit-invalid; do
+  STOP_MODE=history-on-stop; [ "$mode" != exit-invalid ] || STOP_MODE=invalid-state-on-stop
+  PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" CLI="$(make_stub "$STOP_MODE")" pd start >"$WORK/stop-edit.out" 2>/dev/null
+  EDIT_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/stop-edit.out")"
+  EDIT_PID="$(json "$EDIT_SMOKE/preview.json" pid)"
+  node -e 'const fs=require("fs"),s=process.argv[1];fs.writeFileSync(s+"/config/session-state.json",JSON.stringify({version:1,sessions:[{cwd:s+"/fixture",history:[]}]}))' "$EDIT_SMOKE"
+  validation_mode "$mode" "$EDIT_SMOKE"
+  PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd restart "$EDIT_SMOKE" >/dev/null 2>"$WORK/stop-edit.err"; RC=$?
+  if [ "$mode" = exit-valid ]; then
+    if [ "$RC" -eq 0 ] && grep -q "pid $EDIT_PID is not running" "$WORK/stop-edit.err" && node -e 'const fs=require("fs"),s=process.argv[1];for(const n of ["session-state.json","session-state.json.bak"])if(JSON.parse(fs.readFileSync(s+"/config/"+n)).sessions[0].history[0].content!=="Saved at SIGTERM")process.exit(1)' "$EDIT_SMOKE"; then
+      pass "restart preserves final primary and new backup when daemon exits before liveness sample"
+    else fail "restart preserves final primary and new backup when daemon exits before liveness sample" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+  elif [ "$RC" -eq 2 ] && [ "$(json "$EDIT_SMOKE/preview.json" pid)" = "$EDIT_PID" ] && grep -q "pid $EDIT_PID is not running" "$WORK/stop-edit.err" && grep -q 'post-stop state validation failed' "$WORK/stop-edit.err"; then
+    pass "restart refuses invalid final state when daemon exits before liveness sample"
+  else fail "restart refuses invalid final state when daemon exits before liveness sample" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+  pd clean "$EDIT_SMOKE" >/dev/null 2>&1
+done
+
+PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd start >"$WORK/stop-edit.out" 2>/dev/null
+EDIT_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/stop-edit.out")"
+EDIT_PID="$(json "$EDIT_SMOKE/preview.json" pid)"
+mkdir "$EDIT_SMOKE/config/archive"
+node -e 'const fs=require("fs"),z=require("zlib"),s=process.argv[1];fs.writeFileSync(s+"/config/archive/preview.json.gz",z.gzipSync(JSON.stringify({saved:{cwd:s+"/fixture",name:"Original"}})))' "$EDIT_SMOKE"
+validation_mode late-archive "$EDIT_SMOKE"
+PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd restart "$EDIT_SMOKE" >/dev/null 2>"$WORK/stop-edit.err"; RC=$?
+if [ "$RC" -eq 2 ] && [ "$(json "$EDIT_SMOKE/preview.json" pid)" = "$EDIT_PID" ] && ! kill -0 "$EDIT_PID" 2>/dev/null && grep -q 'archive changed after validation' "$WORK/stop-edit.err"; then
+  pass "restart still refuses archive changes after post-stop validation without launching"
+else fail "restart still refuses archive changes after post-stop validation without launching" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+pd clean "$EDIT_SMOKE" >/dev/null 2>&1
+
+# Sparse files exercise compressed budgets without allocating hundreds of MiB.
+# The preload records any archive read, so refusal must happen BEFORE reading.
+PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd start >"$WORK/stop-edit.out" 2>/dev/null
+EDIT_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/stop-edit.out")"
+EDIT_PID="$(json "$EDIT_SMOKE/preview.json" pid)"
+mkdir "$EDIT_SMOKE/config/archive"
+node -e 'const fs=require("fs"),z=require("zlib"),s=process.argv[1];fs.writeFileSync(s+"/config/archive/preview.json.gz",z.gzipSync(JSON.stringify({saved:{cwd:s+"/fixture"}})))' "$EDIT_SMOKE"
+validation_mode limits "$EDIT_SMOKE"
+PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd restart "$EDIT_SMOKE" >/dev/null 2>"$WORK/stop-edit.err"; RC=$?
+if [ "$RC" -eq 2 ] && [ -e "$WORK/archive-was-read" ] && grep -q 'archive read before budget refusal' "$WORK/stop-edit.err"; then
+  pass "archive read monitor detects a real compressed read as a positive control"
+else fail "archive read monitor detects a real compressed read as a positive control" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+rm -rf "$EDIT_SMOKE/config/archive"
+for limit in file aggregate records; do
+  mkdir -p "$EDIT_SMOKE/config/archive"
+  node -e '
+    const fs=require("fs"),[s,mode]=process.argv.slice(1),dir=s+"/config/archive/"
+    const count=mode==="records"?2001:mode==="aggregate"?9:1
+    for(let i=0;i<count;i++){
+      const f=dir+String(i).padStart(4,"0")+".json.gz"
+      fs.writeFileSync(f,"")
+      if(mode!=="records")fs.truncateSync(f,32*1024*1024+(mode==="file"?1:0))
+    }' "$EDIT_SMOKE" "$limit"
+  validation_mode limits "$EDIT_SMOKE"
+  PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd restart "$EDIT_SMOKE" >/dev/null 2>"$WORK/stop-edit.err"; RC=$?
+  case "$limit" in
+    file) OVERFLOW=0000; MESSAGE='32 MiB per-file limit' ;;
+    aggregate) OVERFLOW=0008; MESSAGE='256 MiB aggregate limit' ;;
+    records) OVERFLOW=2000; MESSAGE='record count exceeds 2000' ;;
+  esac
+  if [ "$RC" -eq 2 ] && [ ! -e "$WORK/archive-was-read" ] && grep -qF "$EDIT_SMOKE/config/archive/$OVERFLOW.json.gz" "$WORK/stop-edit.err" && grep -qF "$MESSAGE" "$WORK/stop-edit.err"; then
+    pass "archive $limit limit refuses naming overflow file without reading compressed bytes"
+  else fail "archive $limit limit refuses naming overflow file without reading compressed bytes" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+  rm -rf "$EDIT_SMOKE/config/archive"
+done
+kill -0 "$EDIT_PID" 2>/dev/null && pass "archive budget refusals leave the original daemon running" || fail "archive budget refusals leave the original daemon running"
+pd clean "$EDIT_SMOKE" >/dev/null 2>&1
 
 # Real provider turn and persistence, behind the harness stub HTTP transport.
 SESSION_STUB="$(make_stub real-sessions)"
