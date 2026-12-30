@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { parse as acornParse } from 'acorn'
 import { harnessVerdict, SMOKE_MIN_CASES, SCRIPTED_MIN_CASES, smokeMinCases, requireIdeFrom, requireScriptedFrom } from './helpers/harness-floor.mjs'
 import { runScriptedTurns, SCRIPTED_CHECK_LABELS, SCRIPTED_PROVIDER, FALLBACK_PROVIDERS, providerListArrived, waitForProviderList } from './helpers/smoke-scripted-turns.mjs'
@@ -386,8 +387,11 @@ describe('scripted-turn section: verdict floor and fail-closed switch (#8243)', 
     const locator = new Proxy(function () {}, {
       get: (_t, prop) => (prop === 'then' ? undefined : () => (prop === 'count' ? Promise.resolve(0) : prop === 'evaluateAll' ? Promise.resolve([]) : prop === 'waitFor' || prop === 'click' || prop === 'fill' || prop === 'goto' ? Promise.resolve() : locator)),
     })
-    const page = { goto: async () => ({}), keyboard: { press: async () => {} }, getByRole: () => locator, getByLabel: () => locator, getByTestId: () => locator, locator: () => locator }
-    const context = { setDefaultTimeout() {}, routeWebSocket: async () => {}, newPage: async () => page, close: async () => {} }
+    const page = Object.assign(new EventEmitter(), { goto: async () => ({}), keyboard: { press: async () => {} }, getByRole: () => locator, getByLabel: () => locator, getByTestId: () => locator, locator: () => locator })
+    const context = Object.assign(new EventEmitter(), {
+      setDefaultTimeout() {}, routeWebSocket: async () => {}, close: async () => {},
+      newPage: async () => { context.emit('page', page); return page },
+    })
     return { newContext: async () => context }
   }
 
