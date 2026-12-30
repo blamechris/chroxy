@@ -28,6 +28,7 @@ import { EventEmitter, once } from 'node:events'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { collectSmokeErrors } from './smoke-errors.mjs'
 
 export const SCRIPTED_PROVIDER = 'smoke-acp'
 
@@ -129,6 +130,7 @@ export async function waitForProviderList(read, { fallback, scripted, timeoutMs,
  * Run the section.
  * @param {object} o
  * @param {import('playwright').Browser} o.browser
+ * @param {Array<{channel: string, message: string}>} [o.browserErrors] shared smoke error log
  * @param {string} o.origin  daemon origin, e.g. http://127.0.0.1:9123
  * @param {string} o.token   API token (goes in the dashboard URL only)
  * @param {boolean} o.requireScripted  a missing scripted provider is a failure, not a skip
@@ -139,7 +141,7 @@ export async function waitForProviderList(read, { fallback, scripted, timeoutMs,
  * @param {number} [o.providerListTimeoutMs] bound of the provider-list wait (tests shorten it)
  * @returns {Promise<{ran: number, skipped: boolean}>}
  */
-export async function runScriptedTurns({ browser, origin, token, requireScripted, pass, fail, log, screenshot, providerListTimeoutMs = PROVIDER_LIST_TIMEOUT_MS }) {
+export async function runScriptedTurns({ browser, browserErrors = [], origin, token, requireScripted, pass, fail, log, screenshot, providerListTimeoutMs = PROVIDER_LIST_TIMEOUT_MS }) {
   const started = Date.now()
   let ran = 0
   const record = (name, detail) => { ran++; pass(name, detail) }
@@ -158,6 +160,7 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
   }
 
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block', colorScheme: 'dark' })
+  collectSmokeErrors(context, browserErrors)
   context.setDefaultTimeout(STEP_TIMEOUT_MS)
   const wsOrigin = origin.replace(/^http/, 'ws')
   const sockets = new EventEmitter()

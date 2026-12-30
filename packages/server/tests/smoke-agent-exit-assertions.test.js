@@ -1,6 +1,7 @@
 import { it } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { runScriptedTurns, EXIT_FOLLOW_UPS } from './helpers/smoke-scripted-turns.mjs'
 
 // Exercise the real exit check with locator responses, without Playwright or a
@@ -49,15 +50,19 @@ async function exitVerdict(defect) {
       }
       return target
     }
-    return {
+    return Object.assign(new EventEmitter(), {
       ...locator(), locator: (sel, opts) => locator(sel, opts?.hasText),
       goto: async () => {}, close: async () => {}, keyboard: { press: async () => {} },
-    }
+    })
   }
-  const context = {
+  const context = Object.assign(new EventEmitter(), {
     setDefaultTimeout() {}, routeWebSocket: async () => {}, close: async () => {},
-    newPage: async () => page(pageNumber++ > 0),
-  }
+    newPage: async () => {
+      const opened = page(pageNumber++ > 0)
+      context.emit('page', opened)
+      return opened
+    },
+  })
   await runScriptedTurns({
     browser: { newContext: async () => context }, origin: 'http://127.0.0.1:1', token: 'fixture', requireScripted: true,
     pass: (name) => records.push({ name, status: 'PASS' }),

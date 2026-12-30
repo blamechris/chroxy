@@ -35,6 +35,7 @@ import { fileURLToPath } from 'url'
 
 import { harnessVerdict, smokeMinCases, requireIdeFrom, requireScriptedFrom } from './helpers/harness-floor.mjs'
 import { runScriptedTurns } from './helpers/smoke-scripted-turns.mjs'
+import { collectSmokeErrors } from './helpers/smoke-errors.mjs'
 import { parseSmokeArgs, resolveSmokeTarget, USAGE } from './helpers/smoke-target.mjs'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SCREENSHOT_DIR = join(__dirname, 'screenshots')
@@ -121,18 +122,9 @@ async function run() {
   // Launch browser
   browser = await chromium.launch({ headless: !headed })
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const browserErrors = []
+  collectSmokeErrors(context, browserErrors)
   const page = await context.newPage()
-
-  // Collect console errors
-  const consoleErrors = []
-  page.on('console', msg => {
-    if (msg.type() === 'error') consoleErrors.push(msg.text())
-  })
-
-  // Uncaught exceptions never reach the console listener above. React's "Maximum
-  // update depth exceeded" (minified error #185) is thrown, so it arrives here.
-  const pageErrors = []
-  page.on('pageerror', err => pageErrors.push(String((err && err.message) || err)))
 
   try {
     // ---- Test 1: Dashboard loads ----
@@ -283,12 +275,10 @@ async function run() {
       // 5,000 pasted (past the daemon's 4096-character limit). The fault is
       // intermittent, so it runs in three fresh dialogs and a label passes only if
       // every repetition passed.
-      // React's error is thrown, so it lands in `pageErrors`; a logged one lands in
-      // `consoleErrors`. Both are read here, or the check cannot see the fault.
+      // Read both thrown and logged errors from the shared browser error log.
       if (cwdInput) {
         const isReactError = e => /Maximum update depth|Minified React error/i.test(e)
-        const consoleBefore = consoleErrors.length
-        const pageBefore = pageErrors.length
+        const errorsBefore = browserErrors.length
         const typed = '/' + 'a'.repeat(299)
         const pasted = '/' + 'b'.repeat(4999)
         const problems = { typed: [], pasted: [], flagged: [] }
@@ -331,7 +321,7 @@ async function run() {
         else fail('Folder field keeps all 5,000 pasted characters', problems.pasted.join('; '))
         if (problems.flagged.length === 0) pass('A path past the daemon limit is flagged in place and Create is disabled')
         else fail('A path past the daemon limit is flagged in place and Create is disabled', problems.flagged.join('; '))
-        const logged = [...consoleErrors.slice(consoleBefore), ...pageErrors.slice(pageBefore)].filter(isReactError)
+        const logged = browserErrors.slice(errorsBefore).map(e => e.message).filter(isReactError)
         if (logged.length === 0) {
           pass('Typing and pasting a long path logs no React error')
         } else {
@@ -571,7 +561,7 @@ async function run() {
     log('--- Scripted Turns ---')
     try {
       const scripted = await runScriptedTurns({
-        browser, origin: target.origin, token: apiToken, requireScripted, pass, fail, log, screenshot,
+        browser, browserErrors, origin: target.origin, token: apiToken, requireScripted, pass, fail, log, screenshot,
       })
       scriptedSummary = scripted.skipped ? 'skipped (provider not offered)' : `${scripted.ran} checks`
       if (!scripted.skipped && scripted.ran === 0) fail('Scripted turns', 'the section ran zero checks')
@@ -582,13 +572,13 @@ async function run() {
     // ---- Console errors ----
     log('')
     log('--- Health ---')
-    const criticalErrors = [...consoleErrors, ...pageErrors].filter(e =>
-      !e.includes('favicon') && !e.includes('404') && !e.includes('WebSocket')
+    const criticalErrors = browserErrors.filter(e =>
+      !e.message.includes('favicon') && !e.message.includes('404') && !e.message.includes('WebSocket')
     )
     if (criticalErrors.length === 0) {
       pass('No critical console errors')
     } else {
-      fail('Console errors', `${criticalErrors.length}: ${criticalErrors[0]}`)
+      fail('Console errors', `${criticalErrors.length}: ${criticalErrors[0].channel}: ${criticalErrors[0].message}`)
     }
 
     // Final screenshot
