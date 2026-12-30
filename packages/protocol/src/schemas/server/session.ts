@@ -974,6 +974,10 @@ export const ServerAuthBootstrapSchema = z.object({
     name: z.string(),
     description: z.string().optional(),
     source: z.string().optional(),
+    // The daemon caps these lists (mcp-prompt-arguments.ts). The schema checks
+    // types only, so one oversized list cannot reject the whole message.
+    arguments: z.array(z.object({ name: z.string(), required: z.boolean() })).optional(),
+    argumentCount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   })).default([]),
   agents: z.array(z.object({
     name: z.string(),

@@ -14,6 +14,7 @@ import {
 import { MCPFleet } from '../src/byok-mcp-fleet.js'
 import { createBrowserOps } from '../src/ws-file-ops/browser.js'
 import { ClaudeByokSession } from '../src/byok-session.js'
+import { parseMcpPromptArguments } from '../src/byok-mcp-prompt-args.js'
 import { recordTrust } from '../src/byok-mcp-trust.js'
 
 // #7052 — the sandbox config dir this process started with. Tests below
@@ -371,6 +372,59 @@ describe('MCPFleet prompts/resources (#6823)', () => {
 // ---------------------------------------------------------------------------
 
 describe('computeSlashCommands + listFiles MCP surfacing (#6823)', () => {
+  it('carries only declared argument names and required flags through the picker response (#9770)', async () => {
+    let sent
+    const ops = createBrowserOps((_ws, msg) => { sent = msg }, async (c) => c, async () => ({ valid: true }))
+    const session = new ClaudeByokSession({ cwd: '/tmp' })
+    session._mcpFleet = { prompts: [{
+      name: 'mcp__stub__review', description: 'Review',
+      arguments: [{ name: 'file', required: true, description: 'File to review' }, { name: 'focus' }],
+    }] }
+    const prompts = session.getMcpPromptCommands()
+    const expected = [{ name: 'file', required: true }, { name: 'focus', required: false }]
+    assert.deepEqual(prompts[0].arguments, expected)
+    await ops.listSlashCommands({}, null, 'session-1', 'claude-byok', prompts)
+    assert.deepEqual(sent.commands.find((c) => c.source === 'mcp').arguments, expected)
+    assert.equal(sent.sessionId, 'session-1')
+    // The builder also accepts raw declarations; never forward their descriptions.
+    const commands = await ops.computeSlashCommands(null, 'claude-byok', session._mcpFleet.prompts)
+    assert.deepEqual(commands.find((c) => c.source === 'mcp').arguments, expected)
+  })
+
+  it('bounds huge MCP declarations on both picker payload paths without changing refusal text (#9770)', async () => {
+    const declared = Array.from({ length: 2000 }, (_, i) => ({
+      name: i === 0 ? 'x'.repeat(5000) : `arg${i}`, required: i === 1999,
+    }))
+    const fleet = new MCPFleet([stubConfig({ prompts: [{ name: 'huge', arguments: declared }] })], { log: silentLog(), startCapMs: 4000 })
+    try {
+      await fleet.start()
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session._mcpFleet = fleet
+      const name = 'mcp__stub__huge'
+      const full = fleet.prompts[0].arguments
+      const expected = `The required argument "arg1999" is missing. Expected form: /${name} ${'x'.repeat(40)}...=... arg1=... arg2=... arg3=... arg4=... arg5=... arg6=... arg7=... and 1992 more (required: arg1999)`
+      assert.equal(parseMcpPromptArguments('', full, name).error, expected)
+      const prompts = session.getMcpPromptCommands()
+      let sent
+      const ops = createBrowserOps((_ws, msg) => { sent = msg }, async (c) => c, async () => ({ valid: true }))
+      await ops.listSlashCommands({}, null, 'session-1', 'claude-byok', prompts)
+      const rawCommands = await ops.computeSlashCommands(null, 'claude-byok', fleet.prompts)
+      for (const cmd of [prompts[0], sent.commands.find((c) => c.source === 'mcp'), rawCommands.find((c) => c.source === 'mcp')]) {
+        assert.equal(cmd.arguments.length, 8)
+        assert.equal(cmd.argumentCount, 2000)
+        assert.equal(cmd.arguments[0].name, `${'x'.repeat(40)}...`)
+        assert.ok(cmd.arguments.every((a) => a.name.length <= 43))
+        assert.ok(JSON.stringify(cmd).length < 1000, 'picker metadata must stay bounded')
+      }
+      assert.deepEqual(full, declared, 'wire clipping must not mutate invocation declarations')
+      assert.equal(parseMcpPromptArguments('', full, name).error, expected, 'refusal text stays byte-identical')
+      const invocation = parseMcpPromptArguments(`${declared[0].name}=value arg1999=tail`, full, name)
+      assert.deepEqual(invocation, { ok: true, args: { [declared[0].name]: 'value', arg1999: 'tail' } })
+    } finally {
+      await fleet.destroy()
+    }
+  })
+
   it('merges MCP prompts as source:"mcp" commands, sorted after user', async () => {
     const ops = createBrowserOps(() => {}, async (c) => c, async () => ({ valid: true }))
     const mcpPrompts = [

@@ -7,6 +7,7 @@
 import { Fragment, useEffect, useRef, useMemo } from 'react'
 import type { SlashCommand } from '../store/types'
 import { matchSlashCommands } from '../utils/slash-command-match'
+import { formatMcpPromptArguments } from '@chroxy/protocol'
 
 // Chat redesign #6391 (slice 8): section headers for the source groups. Any
 // future/unknown source falls into "Other".
@@ -67,6 +68,7 @@ export function SlashCommandPicker({
           // produces clean Built-in / Project / User sections without reordering
           // here — the flat index `i` stays the keyboard-nav index.
           const showHeader = i === 0 || filtered[i - 1]!.source !== cmd.source
+          const argumentHint = cmd.source === 'mcp' ? formatMcpPromptArguments(cmd.arguments, cmd.argumentCount) : ''
           return (
             <Fragment key={cmd.name}>
               {showHeader && (
@@ -77,11 +79,14 @@ export function SlashCommandPicker({
               <div
                 role="option"
                 aria-selected={i === selectedIndex}
-                className={`slash-picker-item${i === selectedIndex ? ' selected' : ''}`}
+                className={`slash-picker-item${i === selectedIndex ? ' selected' : ''}${argumentHint ? ' slash-picker-item-with-args' : ''}`}
                 onClick={() => onSelect(cmd.name)}
               >
                 <div className="slash-picker-name">/{cmd.name}</div>
-                <div className="slash-picker-desc">{cmd.description}</div>
+                <div className="slash-picker-details">
+                  <div className="slash-picker-desc">{cmd.description}</div>
+                  {argumentHint && <div className="slash-picker-args">{argumentHint}</div>}
+                </div>
                 {/*
                   #3856 — surface a chip on each row so users can tell a
                   provider built-in (locked, can't be shadowed) apart from a

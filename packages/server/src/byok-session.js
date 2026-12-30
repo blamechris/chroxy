@@ -49,6 +49,7 @@ import {
 } from './byok-mcp-config.js'
 import { MCPFleet, MCP_TOOL_PREFIX, parseMcpToolName } from './byok-mcp-fleet.js'
 import { parseMcpPromptArguments } from './byok-mcp-prompt-args.js'
+import { mcpPromptArgumentMetadata } from '@chroxy/protocol'
 import {
   defaultTrustStorePath,
   isTrusted,
@@ -2814,6 +2815,7 @@ export class ClaudeByokSession extends BaseSession {
       name: p.name,
       description: typeof p.description === 'string' ? p.description : '',
       source: 'mcp',
+      ...mcpPromptArgumentMetadata(p.arguments),
     }))
   }
 

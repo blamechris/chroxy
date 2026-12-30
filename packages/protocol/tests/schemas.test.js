@@ -2,6 +2,35 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 describe('@chroxy/protocol schemas', () => {
+  it('preserves MCP picker argument metadata in auth_bootstrap (#9770)', async () => {
+    const { ServerAuthBootstrapSchema } = await import('../src/schemas/server/session.ts')
+    const command = { name: 'mcp__stub__review', source: 'mcp', arguments: [
+      { name: 'file', required: true }, { name: 'focus', required: false },
+    ] }
+    const parsed = ServerAuthBootstrapSchema.parse({ type: 'auth_bootstrap', slashCommands: [command] })
+    assert.deepEqual(parsed.slashCommands[0].arguments, command.arguments)
+    for (const bad of [{ name: 1, required: true }, { name: 'file', required: 'yes' }]) {
+      assert.equal(ServerAuthBootstrapSchema.safeParse({ type: 'auth_bootstrap', slashCommands: [{ ...command, arguments: [bad] }] }).success, false)
+    }
+    assert.ok(ServerAuthBootstrapSchema.safeParse({ type: 'auth_bootstrap', slashCommands: [{ name: 'clear' }] }).success)
+  })
+
+  it('accepts oversized MCP picker argument lists and validates the total count (#9770)', async () => {
+    const { ServerAuthBootstrapSchema } = await import('../src/schemas/server/session.ts')
+    const args = Array.from({ length: 8 }, () => ({ name: 'x'.repeat(43), required: true }))
+    const parse = (arguments_, argumentCount = 2000) => ServerAuthBootstrapSchema.safeParse({
+      type: 'auth_bootstrap', slashCommands: [{ name: 'mcp__stub__review', arguments: arguments_, argumentCount }],
+    })
+    const accepted = parse(args)
+    assert.ok(accepted.success)
+    assert.equal(accepted.data.slashCommands[0].argumentCount, 2000)
+    // The daemon caps the lists; an oversized one from another peer must not
+    // reject the whole bootstrap.
+    assert.ok(parse([...args, args[0]]).success, 'nine entries still parse')
+    assert.ok(parse([{ name: 'x'.repeat(44), required: true }]).success, 'a 44-character name still parses')
+    for (const count of [-1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) assert.equal(parse(args, count).success, false)
+  })
+
   it('exports ClientMessageSchema from schemas entry point', async () => {
     const { ClientMessageSchema } = await import('../src/schemas/index.ts')
     assert.ok(ClientMessageSchema, 'ClientMessageSchema should be exported')

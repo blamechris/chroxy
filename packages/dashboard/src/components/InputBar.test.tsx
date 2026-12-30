@@ -1319,6 +1319,25 @@ describe('InputBar file picker (#1286)', () => {
 })
 
 describe('InputBar slash command picker (#1281)', () => {
+  it.each(['click', 'Enter', 'Tab'])('selects an MCP prompt with %s ready to type arguments (#9770)', (method) => {
+    const onSend = vi.fn()
+    render(<InputBar onSend={onSend} onInterrupt={vi.fn()} sendOnEnter slashCommands={[{
+      name: 'mcp__stub__review', description: 'Review', source: 'mcp',
+      arguments: [{ name: 'file', required: true }, { name: 'focus', required: false }],
+    }]} />)
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(textarea, { target: { value: '/mcp' } })
+    expect(screen.getByRole('option')).toHaveTextContent('Arguments: file (required), focus')
+    if (method === 'click') fireEvent.click(screen.getByRole('option'))
+    else fireEvent.keyDown(textarea, { key: method })
+    expect(textarea.value).toBe('/mcp__stub__review ')
+    expect(textarea).toHaveFocus()
+    expect(screen.queryByTestId('slash-picker')).not.toBeInTheDocument()
+    fireEvent.change(textarea, { target: { value: `${textarea.value}file="a b.js" focus=perf` } })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(onSend).toHaveBeenCalledWith('/mcp__stub__review file="a b.js" focus=perf')
+  })
+
   const mockCommands = [
     { name: 'commit', description: 'Create a git commit', source: 'project' as const },
     { name: 'review-pr', description: 'Review a pull request', source: 'project' as const },

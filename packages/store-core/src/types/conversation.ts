@@ -45,6 +45,10 @@ export interface SlashCommand {
    *   `/mcp__<server>__<prompt>` (#6823). BYOK sessions only.
    */
   source: 'builtin' | 'project' | 'user' | 'mcp';
+  /** MCP prompt declarations; omitted by older daemons and non-MCP commands. */
+  arguments?: import('@chroxy/protocol').McpPromptArgument[];
+  /** Total distinct declarations before the picker metadata was clipped. */
+  argumentCount?: number;
 }
 
 export interface CustomAgent {
