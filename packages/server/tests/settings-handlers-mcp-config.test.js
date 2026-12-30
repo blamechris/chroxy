@@ -342,9 +342,7 @@ describe('handleRemoveMcpServer (#6974)', () => {
     const ctx = makeCtx({ 'sess-1': { session } })
     await removeHandler(WS, { ...PRIMARY }, VALID_REMOVE, ctx)
 
-    const [name, scope, opts] = session.removeMcpServer.mock.calls[0].arguments
-    assert.deepEqual([name, scope], ['my-server', 'user'])
-    assert.equal(opts.isAuthorized(), true)
+    assert.deepEqual(session.removeMcpServer.mock.calls[0].arguments, ['my-server', 'user'])
     assert.equal(ctx.sessions.sessionManager.serializeState.mock.callCount(), 1, 'parked-set change flushed')
     assert.equal(ctx.transport.send.mock.callCount(), 0)
   })

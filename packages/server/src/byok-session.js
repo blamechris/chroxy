@@ -48,7 +48,6 @@ import {
   validateNewMcpServerName,
 } from './byok-mcp-config.js'
 import { MCPFleet, MCP_TOOL_PREFIX, parseMcpToolName } from './byok-mcp-fleet.js'
-import { SessionLockManager } from './session-lock.js'
 import { parseMcpPromptArguments } from './byok-mcp-prompt-args.js'
 import { mcpPromptArgumentMetadata } from '@chroxy/protocol'
 import {
@@ -576,7 +575,6 @@ export class ClaudeByokSession extends BaseSession {
     // #4077: MCPFleet is lazy — created in start() only if servers exist.
     // Held here so destroy() can tear down even if start() never ran.
     this._mcpFleet = null
-    this._mcpRemoveLocks = new SessionLockManager()
     // #5019: when a Task subagent borrows the parent's MCP fleet (the
     // default behaviour for nested tool use — avoids per-spawn MCP
     // child-process startup cost), it points _mcpFleet at the parent's
@@ -819,7 +817,7 @@ export class ClaudeByokSession extends BaseSession {
       return { found: false, changed: false, status: null }
     }
     let result
-    if (this._mcpFleet) {
+    if (this._mcpFleet && this._mcpFleet.getServerStatuses().some((s) => s.name === name)) {
       result = await this._mcpFleet.setEnabled(name, enabled)
       // Sync the persisted set from the fleet's AUTHORITATIVE one rather than
       // applying the requested state — the fleet's in-flight churn latch can
@@ -828,8 +826,8 @@ export class ClaudeByokSession extends BaseSession {
       // request here would diverge what respawn honours from what actually ran.
       this._disabledMcpServers = new Set(this._mcpFleet.disabledServers)
     } else {
-      // Fleet not yet started (no servers spawned): just record intent so
-      // start() honours it. Treat as changed only if the set actually moves.
+      // Not attached yet (before start, or while promotion awaits teardown):
+      // record intent now so the next attachment honours it.
       const was = this._disabledMcpServers.has(name)
       result = { found: true, changed: was === enabled, status: enabled ? 'configured' : 'disabled' }
       if (enabled) this._disabledMcpServers.delete(name)
@@ -1045,7 +1043,14 @@ export class ClaudeByokSession extends BaseSession {
     const persistedCfg = ClaudeByokSession._mcpCfgFromEntry(valid.name, written.entry, {
       source: mcpWriteScopeToSource(written.scope),
     })
-    this._mcpServerConfigs = [...this._mcpServerConfigs, persistedCfg]
+    // An add can recreate a higher-precedence definition while a removal is
+    // awaiting teardown. Replace that removal's provisional survivor by name;
+    // two rows would make a later remove mistake the winner for a shadow.
+    const replacingPromotion = this._mcpFleet && !this._mcpFleet.getServerStatuses().some((s) => s.name === valid.name)
+    const existingIdx = replacingPromotion ? this._mcpServerConfigs.findIndex((c) => c.name === valid.name) : -1
+    this._mcpServerConfigs = existingIdx === -1
+      ? [...this._mcpServerConfigs, persistedCfg]
+      : this._mcpServerConfigs.map((c, i) => i === existingIdx ? persistedCfg : c)
     this._refreshMcpServerMetadata()
 
     let status = 'configured'
@@ -1088,19 +1093,11 @@ export class ClaudeByokSession extends BaseSession {
    *
    * Returns `{ ok, found?, error? }`.
    */
-  async removeMcpServer(name, scope = 'user', { isAuthorized } = {}) {
+  async removeMcpServer(name, scope = 'user') {
     const valid = validateMcpServerNameForRemoval(name)
     if (!valid.ok) return { ok: false, error: valid.error }
 
-    // Keep config removal, teardown and promotion atomic with respect to other
-    // removes of this name, without blocking operations on unrelated servers.
-    const release = await this._mcpRemoveLocks.acquire(valid.name)
-    try {
-      assertAuthorized(isAuthorized)
-      return await this._removeMcpServer(valid.name, scope)
-    } finally {
-      release()
-    }
+    return this._removeMcpServer(valid.name, scope)
   }
 
   async _removeMcpServer(name, scope) {
@@ -1156,11 +1153,21 @@ export class ClaudeByokSession extends BaseSession {
     // A name the user turned off stays turned off across a promotion: a fresh
     // start applies the persisted disabled set by NAME, so the promoted
     // definition is held parked rather than started behind their back.
-    const keepParked = survivor !== null && this._disabledMcpServers.has(name)
-    if (!keepParked) this._disabledMcpServers.delete(name)
+    // A disable may already have marked the fleet before awaiting its client
+    // teardown, without having synced the session's persisted set yet.
+    if (survivor && this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
+    if (!survivor) this._disabledMcpServers.delete(name)
     if (this._mcpFleet) await this._mcpFleet.removeServer(name)
-    if (survivor && !this._destroying) {
+    // Teardown yielded: another remove may have deleted the survivor, an add
+    // may have replaced it, or destroy() may have detached the whole fleet.
+    // Revalidate immediately before attaching, with no await between the check
+    // and addServer (which installs its client synchronously before start()).
+    if (survivor && !this._destroying && !this._destroyed &&
+        this._mcpServerConfigs.find((c) => c.name === name) === survivor &&
+        !this._mcpFleet?.clients.some((c) => c.name === name)) {
       try {
+        const keepParked = this._disabledMcpServers.has(name) || this._mcpFleet?.disabledServers.includes(name)
+        if (keepParked) this._disabledMcpServers.add(name)
         if (this._mcpFleet) {
           await this._mcpFleet.addServer(survivor, { parked: keepParked, index: idx })
         } else if (this._processReady) {
@@ -1188,6 +1195,8 @@ export class ClaudeByokSession extends BaseSession {
    */
   _removedResult(written, outcome = 'removed') {
     if (written.durabilityUnconfirmed) {
+      // This is raw filesystem detail and may contain a private path. The
+      // atomic writer already logged it; use a fixed generic code on the wire.
       const lead = {
         removed: 'The server was removed and is no longer running',
         promoted: 'The definition was removed and the definition it shadowed is now in effect',
@@ -1199,7 +1208,7 @@ export class ClaudeByokSession extends BaseSession {
         found: true,
         warning:
           `${lead}, but the config write could not be confirmed ` +
-          `durable (${written.durabilityUnconfirmed}) — a power loss could restore ${restored} on the next start. ` +
+          `durable (STORAGE_ERROR) — a power loss could restore ${restored} on the next start. ` +
           `Resolve the storage error and re-check.`,
       }
     }

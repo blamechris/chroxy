@@ -1638,7 +1638,7 @@ async function handleRemoveMcpServer(ws, client, msg, ctx) {
   }
 
   try {
-    const result = await entry.session.removeMcpServer(name, scope, { isAuthorized: authorizedFor(ctx, client) })
+    const result = await entry.session.removeMcpServer(name, scope)
     if (!result || result.ok !== true) {
       sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED',
         result?.error || `Failed to remove MCP server '${name}'.`, undefined, ctx)

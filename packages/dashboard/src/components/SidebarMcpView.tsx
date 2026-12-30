@@ -84,7 +84,7 @@ export function SidebarMcpView({ servers: serversProp }: SidebarMcpViewProps = {
   const submitMcpAuthCode = useConnectionStore((s) => s.submitMcpAuthCode)
   const removeMcpServer = useConnectionStore((s) => s.removeMcpServer)
   const forbiddenNonPrimary = useConnectionStore((s) => s.mcpConfigForbiddenNonPrimary)
-  const warning = useConnectionStore((s) => s.mcpConfigWarning && s.mcpConfigWarning.sessionId === s.activeSessionId ? s.mcpConfigWarning.message : null)
+  const warning = useConnectionStore((s) => s.activeSessionId ? s.mcpConfigWarnings?.[s.activeSessionId] : null)
   const servers = serversProp ?? storeServers
 
   return (

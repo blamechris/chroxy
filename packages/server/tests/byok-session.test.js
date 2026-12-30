@@ -1190,9 +1190,10 @@ describe('ClaudeByokSession', () => {
         assert.equal(res.ok, true, 'the removal landed, so this is a success carrying a warning')
         assert.equal(res.found, true)
         assert.ok(
-          /could not be confirmed durable \(simulated directory fsync failure \(EIO\)\)/.test(res.warning || ''),
-          `warning must carry the underlying fsync error; got: ${res.warning}`,
+          /could not be confirmed durable \(STORAGE_ERROR\)/.test(res.warning || ''),
+          `warning must carry a safe storage code; got: ${res.warning}`,
         )
+        assert.ok(!res.warning.includes('simulated directory fsync failure'), 'filesystem detail stays in the operator log')
         assert.deepEqual(Object.keys(JSON.parse(readFileSync(mcpConfigPath, 'utf8')).mcpServers), ['keep'], 'the removal IS on disk')
         assert.deepEqual(session._mcpServerConfigs.map((c) => c.name), ['keep'], 'and in the session')
       })

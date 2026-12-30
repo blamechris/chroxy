@@ -1804,7 +1804,7 @@ export interface ConnectionState {
   // first refusal rather than re-attempting a write that will keep failing.
   mcpConfigForbiddenNonPrimary: boolean;
   // Requester-only removal caveat; keep it after the removed row unmounts.
-  mcpConfigWarning: { sessionId: string | null; message: string } | null;
+  mcpConfigWarnings: Record<string, string>;
 
   // Server startup phase (from server_status events)
   // #2836: 'tunnel_warming' is the current name for the DNS-propagation
