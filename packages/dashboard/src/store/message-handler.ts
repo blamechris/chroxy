@@ -5208,18 +5208,19 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     applySettledCredential(ctx, credentialSettlements.get(ctx)?.confirm(handleAuthBootstrap(msg).sessionToken, encryptedFrame) ?? null);
   }
 
-  // #6761 — the daemon accepted a permission-mode change: release the cycle's
-  // pending notice, if this is the mode the last press asked for. Before the
-  // dispatch applies it, so the notice never races the mode it describes.
-  if (msg.type === 'permission_mode_changed') {
+  // The acknowledgment follows the mode broadcast and identifies exactly which
+  // press succeeded. A broadcast alone could belong to another client.
+  if (msg.type === 'session_action_ack' && typeof msg.requestId === 'string') {
+    const sessionId = resolveSessionId(msg, get().activeSessionId);
     settlePermissionModeNotice({
-      frameSessionId: resolveSessionId(msg, get().activeSessionId),
+      requestId: msg.requestId,
+      frameSessionId: sessionId,
       viewedSessionId: get().activeSessionId,
-      mode: typeof msg.mode === 'string' ? msg.mode : null,
       addInfoNotification: (m) => get().addInfoNotification(m),
       getInfoNotifications: () => get().infoNotifications ?? [],
       dismissInfoNotification: (id) => get().dismissInfoNotification(id),
     });
+    return;
   }
 
   if (runDispatch(_dispatchTable, msg, _dispatchAdapter)) return;
@@ -8368,7 +8369,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // setPermissionMode's session-vs-flat optimistic write so the revert lands
       // exactly where the optimistic update did. Critical for a rejected switch to
       // 'auto'/bypass: without it the dropdown shows bypass the session never entered.
-      if (errCode === 'PERMISSION_MODE_NOT_APPLIED') cancelPermissionModeNotice();
+      if (errReqId) cancelPermissionModeNotice(errReqId);
       if (errCode === 'PERMISSION_MODE_NOT_APPLIED' && errReqId) {
         const revert = consumePendingPermissionModeRevert(errReqId);
         if (revert) {

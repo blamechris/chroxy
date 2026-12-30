@@ -303,6 +303,35 @@ describe('small window layout (#9745)', () => {
     }))
   }
 
+  for (const accepted of [0, 1]) {
+    for (const refusalFirst of [true, false]) {
+      test(`#9737: two cycle presses, accepted=${accepted}, refusalFirst=${refusalFirst}`, () => run(840, 700, 'turn=0&codex=1', async (page) => {
+        await page.evaluate(() => document.activeElement?.blur())
+        await page.keyboard.press('Alt+Shift+p')
+        page.once('dialog', dialog => dialog.accept())
+        await page.keyboard.press('Alt+Shift+p')
+        const frames = await page.evaluate(() => window.__codexSmoke.sent.filter(frame => frame.type === 'set_permission_mode'))
+        assert.equal(frames.length, 2, 'both presses sent before either reply')
+        assert.deepEqual(frames.map(f => f.mode), ['acceptEdits', 'auto'])
+        assert.ok(frames.every(f => f.requestAck === true), 'each press requests its own acknowledgment')
+        await page.evaluate(({ frames, accepted, refusalFirst }) => {
+          const { receive } = window.__codexSmoke
+          const ok = frames[accepted]
+          const refused = frames[1 - accepted]
+          const refuse = () => receive({ type: 'error', requestId: refused.requestId,
+            code: refused.mode === 'auto' ? 'AUTO_MODE_DISABLED_BY_CONFIG' : 'PERMISSION_MODE_NOT_APPLIED', message: 'Mode refused' })
+          if (refusalFirst) refuse()
+          receive({ type: 'permission_mode_changed', sessionId: 's1', mode: ok.mode })
+          receive({ type: 'session_action_ack', sessionId: 's1', requestId: ok.requestId })
+          if (!refusalFirst) refuse()
+        }, { frames, accepted, refusalFirst })
+        const notices = page.getByText(/^Permission mode: /)
+        await notices.first().waitFor({ state: 'visible' })
+        assert.deepEqual(await notices.allTextContents(), [accepted === 0 ? 'Permission mode: Accept Edits' : 'Permission mode: Auto'])
+      }))
+    }
+  }
+
   // The compact header can fit Approve beside the existing tab's short model name.
   // The new tab's longer default model should give way so Approve stays reachable.
   test('#9857: a new Codex tab keeps its own reachable permission selector in a narrow window', () => run(840, 700, 'turn=0&codex=1', async (page) => {
@@ -363,7 +392,7 @@ describe('small window layout (#9745)', () => {
     assert.equal(changes.length, 1)
     const { requestId, ...change } = changes[0]
     assert.ok(requestId)
-    assert.deepEqual(change, { type: 'set_permission_mode', mode: 'auto', confirmed: true, sessionId: 's2' })
+    assert.deepEqual(change, { type: 'set_permission_mode', mode: 'auto', confirmed: true, sessionId: 's2', requestAck: true })
     await page.evaluate(() => window.__codexSmoke.receive({
       type: 'permission_mode_changed', sessionId: 's2', mode: 'auto',
     }))

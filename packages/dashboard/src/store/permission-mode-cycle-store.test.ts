@@ -24,7 +24,7 @@ const { useConnectionStore, createEmptySessionState } = await import('./connecti
 const { handleMessage, stopHeartbeat, clearDeltaBuffers, clearPermissionSplits, resetReplayFlags } =
   await import('./message-handler')
 const { cyclePermissionMode } = await import('../lib/permission-mode-cycle')
-const { armPermissionModeNotice, cancelPermissionModeNotice, PERMISSION_MODE_NOTICE_BOUND_MS } =
+const { armPermissionModeNotice, cancelPermissionModeNotice, _testPermissionModeNoticePending, PERMISSION_MODE_NOTICE_BOUND_MS } =
   await import('./permission-mode-notice')
 
 type State = ReturnType<typeof useConnectionStore.getState>
@@ -63,12 +63,17 @@ function press(allowAuto = true) {
     getCurrentMode: () => get().permissionMode,
     setPermissionMode: (m) => get().setPermissionMode(m),
     armNotice: armPermissionModeNotice,
-    cancelNotice: cancelPermissionModeNotice,
   })
 }
 
 const notices = () => get().infoNotifications.map(n => n.message)
 const modeFrames = () => sent.filter(f => f.type === 'set_permission_mode')
+
+function accept(index: number) {
+  const frame = modeFrames()[index]!
+  receive({ type: 'permission_mode_changed', sessionId: 's1', mode: frame.mode })
+  receive({ type: 'session_action_ack', sessionId: 's1', requestId: frame.requestId })
+}
 
 beforeEach(() => {
   clearDeltaBuffers(); clearPermissionSplits(); resetReplayFlags()
@@ -89,9 +94,9 @@ describe('cycle status line follows the daemon, not the optimistic write', () =>
     expect(modeFrames()[0]!.mode).toBe('acceptEdits')
     expect(get().permissionMode).toBe('acceptEdits') // optimistic
     expect(notices()).toEqual([])
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    accept(0)
     expect(notices()).toEqual(['Permission mode: Accept edits'])
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    accept(0)
     expect(notices()).toEqual(['Permission mode: Accept edits'])
   })
 
@@ -102,7 +107,7 @@ describe('cycle status line follows the daemon, not the optimistic write', () =>
     expect(get().permissionMode).toBe('approve')
     expect(notices()).toEqual([])
     // A later unrelated acceptance of the same mode must not resurrect it.
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    accept(0)
     expect(notices()).toEqual([])
   })
 
@@ -120,7 +125,7 @@ describe('cycle status line follows the daemon, not the optimistic write', () =>
     expect(get().activeSessionId).toBe('s2')
     get().switchSession('s1') // back on the pressed session before the frame lands
     expect(get().activeSessionId).toBe('s1')
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    accept(0)
     expect(notices()).toEqual([])
   })
 
@@ -129,7 +134,7 @@ describe('cycle status line follows the daemon, not the optimistic write', () =>
     get().disconnect()
     // Reconnected on the same session before the frame lands.
     seed('acceptEdits')
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    accept(0)
     expect(notices()).toEqual([])
   })
 
@@ -137,16 +142,16 @@ describe('cycle status line follows the daemon, not the optimistic write', () =>
     vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
     press()
     vi.spyOn(Date, 'now').mockReturnValue(1_000_000 + PERMISSION_MODE_NOTICE_BOUND_MS + 1)
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    accept(0)
     expect(notices()).toEqual([])
   })
 
   it('a later accepted press replaces the earlier notice instead of stacking', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(false) // the second press passes over Auto
     press()
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    accept(0)
     press()
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'plan' })
+    accept(1)
     expect(notices()).toEqual(['Permission mode: Plan'])
   })
 })
@@ -160,7 +165,7 @@ describe('a declined Auto confirmation does not trap the cycle', () => {
     expect(modeFrames().map(f => f.mode)).toEqual(['plan'])
     expect(get().permissionMode).toBe('plan')
     // Repeated presses reach the remaining modes.
-    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'plan' })
+    accept(0)
     press()
     expect(modeFrames().map(f => f.mode)).toEqual(['plan', 'approve'])
     press()
@@ -185,5 +190,109 @@ describe('a declined Auto confirmation does not trap the cycle', () => {
     })
     expect(confirm).not.toHaveBeenCalled()
     expect(sent).toEqual([])
+  })
+})
+
+describe('#9737 — request-scoped notices and send outcomes', () => {
+  it.each([
+    'PERMISSION_MODE_NOT_APPLIED', 'AUTO_MODE_DISABLED_BY_CONFIG',
+    'AUTO_MODE_FORBIDDEN_BOUND_CLIENT', 'INVALID_PERMISSION_MODE', 'CAPABILITY_NOT_SUPPORTED',
+  ])('clears only the refused request for %s', (code) => {
+    press()
+    receive({ type: 'error', requestId: modeFrames()[0]!.requestId, code, message: 'refused' })
+    expect(_testPermissionModeNoticePending()).toBe(false)
+    accept(0)
+    expect(notices()).toEqual([])
+  })
+
+  it.each([true, false])('keeps the accepted first press when refusal arrives first: %s', (refusalFirst) => {
+    press(false) // acceptEdits
+    press(false) // plan, before the first reply
+    const refuse = () => receive({ type: 'error', requestId: modeFrames()[1]!.requestId, code: 'PERMISSION_MODE_NOT_APPLIED', message: 'busy' })
+    if (refusalFirst) refuse()
+    accept(0)
+    if (!refusalFirst) refuse()
+    expect(notices()).toEqual(['Permission mode: Accept edits'])
+    expect(_testPermissionModeNoticePending()).toBe(false)
+  })
+
+  it.each([true, false])('keeps the accepted second press when refusal arrives first: %s', (refusalFirst) => {
+    press(false)
+    press(false)
+    const refuse = () => receive({ type: 'error', requestId: modeFrames()[0]!.requestId, code: 'INVALID_PERMISSION_MODE', message: 'refused' })
+    if (refusalFirst) refuse()
+    accept(1)
+    if (!refusalFirst) refuse()
+    expect(notices()).toEqual(['Permission mode: Plan'])
+    expect(_testPermissionModeNoticePending()).toBe(false)
+  })
+
+  it.each([[0, 1], [1, 0]])('shows the last accepted press in reply order %s then %s', (first, last) => {
+    press(false)
+    press(false)
+    accept(first)
+    accept(last)
+    expect(notices()).toEqual([last === 0 ? 'Permission mode: Accept edits' : 'Permission mode: Plan'])
+    expect(_testPermissionModeNoticePending()).toBe(false)
+  })
+
+  it('does not mistake another client changing to the same mode for this request succeeding', () => {
+    press()
+    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    expect(notices()).toEqual([])
+    accept(0)
+    expect(notices()).toEqual(['Permission mode: Accept edits'])
+  })
+
+  it('keeps an accepted notice when a second press lands between its broadcast and acknowledgment', () => {
+    press(false)
+    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    press(false)
+    receive({ type: 'session_action_ack', sessionId: 's1', requestId: modeFrames()[0]!.requestId })
+    receive({ type: 'error', requestId: modeFrames()[1]!.requestId, code: 'PERMISSION_MODE_NOT_APPLIED', message: 'busy' })
+    expect(notices()).toEqual(['Permission mode: Accept edits'])
+    expect(_testPermissionModeNoticePending()).toBe(false)
+  })
+
+  it('ignores unrelated acknowledgments and refusals while its request is pending', () => {
+    press()
+    receive({ type: 'error', requestId: 'unrelated', code: 'PERMISSION_MODE_NOT_APPLIED', message: 'busy' })
+    receive({ type: 'session_action_ack', requestId: 'unrelated', sessionId: 's1' })
+    expect(_testPermissionModeNoticePending()).toBe(true)
+    expect(notices()).toEqual([])
+    accept(0)
+    expect(notices()).toEqual(['Permission mode: Accept edits'])
+  })
+
+  it('does not try another mode or leave a notice when an open socket send fails', () => {
+    const send = vi.fn(() => { throw new Error('socket closed during send') })
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    useConnectionStore.setState({ socket: { readyState: WebSocket.OPEN, send } as unknown as WebSocket })
+    press(false)
+    expect(send).toHaveBeenCalledOnce()
+    expect(get().permissionMode).toBe('approve')
+    expect(_testPermissionModeNoticePending()).toBe(false)
+  })
+
+  it('leaves no notice when the setter throws', () => {
+    expect(() => cyclePermissionMode({
+      roster: ROSTER, autoPermissionModeAllowed: false, enabled: true,
+      getCurrentMode: () => 'approve',
+      setPermissionMode: () => { throw new Error('setter failed') },
+      armNotice: armPermissionModeNotice,
+    })).toThrow('setter failed')
+    expect(_testPermissionModeNoticePending()).toBe(false)
+  })
+
+  it('returns distinct sent, declined and failed outcomes from the setter', () => {
+    expect(get().setPermissionMode('plan')).toEqual({ status: 'sent', requestId: modeFrames()[0]!.requestId })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    expect(get().setPermissionMode('auto')).toEqual({ status: 'declined' })
+    confirm.mockReturnValue(true)
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    useConnectionStore.setState({ socket: { readyState: WebSocket.OPEN, send: () => { throw new Error('closed') } } as unknown as WebSocket })
+    expect(get().setPermissionMode('auto')).toEqual({ status: 'failed' })
+    useConnectionStore.setState({ socket: null })
+    expect(get().setPermissionMode('approve')).toEqual({ status: 'failed' })
   })
 })

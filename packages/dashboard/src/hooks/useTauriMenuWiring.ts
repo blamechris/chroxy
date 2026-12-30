@@ -1,8 +1,8 @@
 import { useCallback } from 'react'
 import { useConnectionStore } from '../store/connection'
 import { useTauriMenuEvents } from './useTauriMenuEvents'
-import { armPermissionModeNotice, cancelPermissionModeNotice } from '../store/permission-mode-notice'
-import { cyclePermissionMode } from '../lib/permission-mode-cycle'
+import { armPermissionModeNotice } from '../store/permission-mode-notice'
+import { cyclePermissionMode, type CyclePermissionModeArgs } from '../lib/permission-mode-cycle'
 import type { PermissionMode } from '@chroxy/store-core'
 
 export interface UseTauriMenuWiringArgs {
@@ -13,7 +13,7 @@ export interface UseTauriMenuWiringArgs {
   /** Opens the converged Settings surface (Control Room Settings tab, #5544). */
   openSettings: () => void
   setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>
-  setPermissionMode: (mode: string) => void
+  setPermissionMode: CyclePermissionModeArgs['setPermissionMode']
   /**
    * #6761 — the roster the header permission select renders, the server's
    * Auto gate, whether the select is usable right now, and the status line
@@ -75,7 +75,6 @@ export function useTauriMenuWiring({
       getCurrentMode: () => useConnectionStore.getState().permissionMode,
       setPermissionMode,
       armNotice: armPermissionModeNotice,
-      cancelNotice: cancelPermissionModeNotice,
     })
   }, [setPermissionMode, permissionModes, autoPermissionModeAllowed, permissionModeCycleEnabled])
   const menuReload = useCallback(() => {

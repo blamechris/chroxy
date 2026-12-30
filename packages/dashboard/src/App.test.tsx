@@ -283,7 +283,7 @@ vi.mock('./store/connection', async () => {
     createSession: vi.fn(() => true),
     setViewMode: vi.fn(),
     setModel: vi.fn(),
-    setPermissionMode: vi.fn(),
+    setPermissionMode: vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' })),
     dismissServerError: vi.fn(),
     // #4629 — surfaced when the clipboard write fails so the user sees a
     // visible error instead of a silent no-op. Backed by the top-level
@@ -863,7 +863,7 @@ describe('App', () => {
     // on the previous control needs a live check in a real browser (see the
     // PR's "Needs live check" note).
     it('Shift+Tab does NOT toggle plan mode and is NOT prevented on a focused non-text-input control (#8084)', () => {
-      const setPermissionMode = vi.fn()
+      const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
       stateOverrides = { connectionPhase: 'connected', sessions: oneSession, activeSessionId: 's1', setPermissionMode, permissionMode: 'approve' }
       render(<App />)
       const button = screen.getByTestId('header-overflow-trigger')
@@ -875,7 +875,7 @@ describe('App', () => {
     })
 
     it('Shift+Tab does NOT toggle plan mode while focus is in the textarea either (native reverse-tab still applies)', () => {
-      const setPermissionMode = vi.fn()
+      const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
       stateOverrides = { connectionPhase: 'connected', sessions: oneSession, activeSessionId: 's1', setPermissionMode, permissionMode: 'approve' }
       render(<App />)
       const textarea = screen.getByRole('textbox', { name: /message input/i })
@@ -885,7 +885,7 @@ describe('App', () => {
     })
 
     it('Shift+Alt+P (the new default binding) cycles the permission mode when focus is outside a text input (#6761)', () => {
-      const setPermissionMode = vi.fn()
+      const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
       stateOverrides = {
         connectionPhase: 'connected', sessions: [{ ...oneSession[0]!, provider: 'claude-sdk' }], activeSessionId: 's1', setPermissionMode, permissionMode: 'approve',
         permissionModesByProvider: { 'claude-sdk': [{ id: 'approve', label: 'Approve' }, { id: 'plan', label: 'Plan' }] },
@@ -896,7 +896,7 @@ describe('App', () => {
     })
 
     it('Shift+Alt+P does NOT toggle plan mode while focus is in the textarea (disabledInTextInput)', () => {
-      const setPermissionMode = vi.fn()
+      const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
       stateOverrides = { connectionPhase: 'connected', sessions: oneSession, activeSessionId: 's1', setPermissionMode, permissionMode: 'approve' }
       render(<App />)
       const textarea = screen.getByRole('textbox', { name: /message input/i })
@@ -1065,7 +1065,7 @@ describe('App', () => {
     })
 
     it('Shift+Alt+P is a no-op on a claude-tui session (planMode: false)', () => {
-      const setPermissionMode = vi.fn()
+      const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
       stateOverrides = {
         connectionPhase: 'connected',
         sessions: sessionWithProvider('claude-tui'),
@@ -1081,7 +1081,7 @@ describe('App', () => {
     })
 
     it('Shift+Alt+P still toggles normally on a session whose provider supports planMode (positive control)', () => {
-      const setPermissionMode = vi.fn()
+      const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
       stateOverrides = {
         connectionPhase: 'connected',
         sessions: sessionWithProvider('claude-sdk'),
@@ -1115,9 +1115,11 @@ describe('App', () => {
       })
 
       it('sends the same call the select sends for the same target', () => {
-        // Like the store, the setter writes the mode once it has "sent"; a setter
-        // that leaves it alone reads as a declined Auto and the cycle moves on.
-        const setPermissionMode = vi.fn((m: string) => { (reviewStore.getState() as unknown as { permissionMode: string }).permissionMode = m })
+        // Like the store, the setter writes the mode and returns its sent request.
+        const setPermissionMode = vi.fn((m: string) => {
+          (reviewStore.getState() as unknown as { permissionMode: string }).permissionMode = m
+          return { status: 'sent' as const, requestId: 'app-test' }
+        })
         stateOverrides = base('claude-sdk', { availableProviders: [{ name: 'claude-sdk', capabilities: { planMode: true } }], setPermissionMode })
         const { container } = render(<App />)
         const select = container.querySelector('select[data-kind="permission"]') as HTMLSelectElement
@@ -1131,7 +1133,7 @@ describe('App', () => {
       })
 
       it('skips Auto when the server gate is off and Plan when the provider has none', () => {
-        const setPermissionMode = vi.fn()
+        const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
         stateOverrides = base('claude-tui', {
           availableProviders: [{ name: 'claude-tui', capabilities: { planMode: false } }],
           serverCapabilities: { autoPermissionMode: false },
@@ -1145,7 +1147,7 @@ describe('App', () => {
       })
 
       it('sends nothing when the permission select is not offered (provider has no mode switch)', () => {
-        const setPermissionMode = vi.fn()
+        const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
         stateOverrides = base('claude-sdk', { availableProviders: [{ name: 'claude-sdk', capabilities: { permissionModeSwitch: false } }], setPermissionMode })
         render(<App />)
         fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
@@ -1153,7 +1155,7 @@ describe('App', () => {
       })
 
       it('sends nothing while disconnected', () => {
-        const setPermissionMode = vi.fn()
+        const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
         stateOverrides = base('claude-sdk', { connectionPhase: 'disconnected', setPermissionMode })
         render(<App />)
         fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
@@ -1166,7 +1168,7 @@ describe('App', () => {
     // resumed session carries a stale mode). The toggle must still let the
     // user leave plan mode — only ENTERING it is blocked.
     it('still allows leaving plan mode on a claude-tui session that is somehow already in plan', () => {
-      const setPermissionMode = vi.fn()
+      const setPermissionMode = vi.fn(() => ({ status: 'sent' as const, requestId: 'app-test' }))
       stateOverrides = {
         connectionPhase: 'connected',
         sessions: sessionWithProvider('claude-tui'),

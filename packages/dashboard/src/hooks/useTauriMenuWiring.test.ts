@@ -59,7 +59,7 @@ function makeProps(overrides: Partial<UseTauriMenuWiringArgs> = {}): UseTauriMen
     openSettings: vi.fn(),
     setSidebarOpen: vi.fn(),
     // Like the store, the setter writes the mode once it has "sent".
-    setPermissionMode: vi.fn((m: string) => { live.permissionMode = m }),
+    setPermissionMode: vi.fn((m: string) => { live.permissionMode = m; return { status: 'sent' as const, requestId: `menu-${m}` } }),
     permissionModes: ROSTER,
     permissionModeCycleEnabled: true,
     ...overrides,

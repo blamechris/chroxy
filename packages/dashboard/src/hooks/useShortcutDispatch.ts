@@ -33,8 +33,8 @@ import { readClipboardImage } from '../utils/clipboard-image'
 import { processBase64Image } from '../utils/image-utils'
 import { useConnectionStore } from '../store/connection'
 import { persistSplitMode } from '../store/persistence'
-import { cyclePermissionMode } from '../lib/permission-mode-cycle'
-import { armPermissionModeNotice, cancelPermissionModeNotice } from '../store/permission-mode-notice'
+import { cyclePermissionMode, type CyclePermissionModeArgs } from '../lib/permission-mode-cycle'
+import { armPermissionModeNotice } from '../store/permission-mode-notice'
 import { isFreshKeyPress } from '../utils/keyboard'
 
 type ViewMode = 'chat' | 'terminal' | 'files' | 'diff' | 'system' | 'console' | 'snapshots'
@@ -70,7 +70,7 @@ export interface ShortcutDispatchProps {
   handleCloseSession: (sessionId: string) => void
   handleCopyTranscript: () => void
   sendInterrupt: () => void
-  setPermissionMode: (mode: string) => void
+  setPermissionMode: CyclePermissionModeArgs['setPermissionMode']
   /**
    * #6761 — the roster the header's permission select renders (App's
    * `filteredPermissionModes`, in list order), the server's
@@ -357,7 +357,6 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
               getCurrentMode: () => useConnectionStore.getState().permissionMode,
               setPermissionMode,
               armNotice: armPermissionModeNotice,
-              cancelNotice: cancelPermissionModeNotice,
             })
             break
           }

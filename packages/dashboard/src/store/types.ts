@@ -28,6 +28,7 @@ import type { HeldRunDetail } from '@chroxy/store-core'
 // (which owns the union + runtime guard) — the store only needs the type
 // for its state slot, and avoids importing a `.tsx` component here.
 import type { CostBadgeMode } from '../lib/cost-badge-mode'
+import type { PermissionModeChangeResult } from '../lib/permission-mode-cycle'
 import type { SessionDefaultSource, SessionDefaultsNotice } from './session-defaults'
 import type { PermissionEditedInput } from '@chroxy/store-core'
 
@@ -2256,7 +2257,7 @@ export interface ConnectionState {
   markPromptAnswered: (messageId: string, answer: string) => void;
   markPromptAnsweredByRequestId: (requestId: string, answer: string) => void;
   setModel: (model: string) => void;
-  setPermissionMode: (mode: string) => void;
+  setPermissionMode: (mode: string) => PermissionModeChangeResult;
   // #7786: `null` clears the session's override (provider/model default).
   setThinkingLevel: (level: ThinkingLevel | null) => void;
   // #3185: toggle the per-session promptEvaluator. Server broadcasts a

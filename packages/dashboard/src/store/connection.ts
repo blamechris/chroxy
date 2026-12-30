@@ -5563,7 +5563,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
             }),
           )
         : true;
-      if (!ok) return;
+      if (!ok) return { status: 'declined' };
     }
     // #5716: remember the mode we're switching FROM, keyed by a requestId the
     // server echoes on a PERMISSION_MODE_NOT_APPLIED rejection, so the error
@@ -5577,8 +5577,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // Send with confirmed:true for `auto` so the server skips its own confirmation
     // round-trip and broadcasts `permission_mode_changed` directly.
     const payload: Record<string, unknown> = mode === 'auto'
-      ? { type: 'set_permission_mode', mode, confirmed: true, requestId }
-      : { type: 'set_permission_mode', mode, requestId };
+      ? { type: 'set_permission_mode', mode, confirmed: true, requestId, requestAck: true }
+      : { type: 'set_permission_mode', mode, requestId, requestAck: true };
     if (activeSessionId) payload.sessionId = activeSessionId;
     // #6321: when the socket is OPEN we attempt the send and gate the pending
     // registration on its result — if wsSend returns false (the OPEN→CLOSING TOCTOU
@@ -5588,8 +5588,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // the dangerous case) or an orphaned pending request. With NO open socket we
     // keep the #3693 offline behavior: still flip locally so the controlled
     // <select> reflects the choice (no round-trip is pending, so nothing to register).
+    let sent = false;
     if (socket && socket.readyState === WebSocket.OPEN) {
-      if (!wsSend(socket, payload)) return;
+      if (!wsSend(socket, payload)) return { status: 'failed' };
+      sent = true;
       registerPermissionModeChangeRequest(requestId, { sessionId: activeSessionId, previousMode });
     }
     // Optimistically update local state so the controlled `<select>`
@@ -5601,6 +5603,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     } else {
       set({ permissionMode: mode });
     }
+    return sent
+      ? { status: 'sent', requestId }
+      : { status: 'failed' };
   },
 
   setThinkingLevel: (level: string | null) => {
