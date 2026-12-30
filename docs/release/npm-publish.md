@@ -104,14 +104,12 @@ Expect an OTP prompt per publish if 2FA is on for writes.
 - `@chroxy/server` took about 8 minutes;
 - the server tarball returned 404 for about 4 more minutes after `npm view` already showed it.
 
-The script stops, exiting nonzero, at the first package whose publish fails (for example, an expired sign-in) or that has not appeared within about 2 minutes. Because it refuses to run when any of the three is already published, finish by hand:
+The script refreshes registry metadata with `--prefer-online` on every check and waits up to about 12 minutes per newly published package, printing progress every 4 seconds. It stops, exiting nonzero, at the first package whose publish fails (for example, an expired sign-in) or that has not appeared within that window. `CHROXY_PUBLISH_WAIT_TRIES` overrides the default 180 attempts, each 4 seconds apart.
 
 1. Run `npm view @chroxy/<pkg>@X.Y.Z version --prefer-online` for each of `protocol`, `store-core` and `server`. A package that prints its version is published. The terminal's `+ @chroxy/<pkg>@X.Y.Z` lines show what npm accepted, but a package accepted moments ago may not print yet, so give it a few minutes before treating it as missing.
-2. Wait until every accepted package prints its version. Then run the remaining commands from the block above in order, from the same clean checkout, waiting the same way after each one. If none was accepted (for example, the sign-in expired on the first package), start from the first command.
+2. Wait until every accepted package prints its version. Then rerun `bash scripts/publish-siblings.sh` from the same clean release checkout. It skips an already-live prefix (`protocol`, or `protocol` + `store-core`) and publishes the remaining packages in order, waiting after each new publish. Artifact verification runs before publishing unless you pass `--skip-verify` because it just passed on that checkout. Use `--dry-run` to see which packages it would skip and publish.
 
-Re-running a command for a package that npm already accepted fails with a "cannot publish over the previously published versions" error and changes nothing, so a wrong guess here is safe.
-
-Making the script wait longer and resume after a partial publish is tracked in #9446.
+If all three packages are live, rerunning exits successfully with nothing to publish. If the live packages are not a prefix in dependency order (for example, `server` is live but `protocol` is missing), the script refuses to publish anything. Check registry visibility for all three before retrying. A package npm accepted but has not made visible yet can still cause a "cannot publish over the previously published versions" error on an early retry; wait for it to resolve first.
 
 ### 3. Confirm
 

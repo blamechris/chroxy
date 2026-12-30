@@ -13,6 +13,15 @@
 # npm does not allow republishing a version, and unpublish is barred after 72
 # hours, so every check here runs BEFORE anything is sent.
 #
+# Registry reads use --prefer-online to refresh npm's cached metadata. Each
+# newly published package gets up to about 12 minutes to become resolvable.
+# Set CHROXY_PUBLISH_WAIT_TRIES to override the default 180 attempts (4 s apart).
+#
+# Reruns skip an already-live prefix in dependency order and publish the rest.
+# If all three are live, there is nothing to publish. Any other live-package
+# pattern is refused before publishing; artifact verification still gates new
+# publishes unless --skip-verify is passed.
+#
 # Usage:
 #   bash scripts/publish-siblings.sh              # verify, then publish
 #   bash scripts/publish-siblings.sh --dry-run    # verify + rehearse, publish nothing
@@ -29,10 +38,16 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --skip-verify) SKIP_VERIFY=1 ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "Error: unknown flag '$arg'" >&2; exit 1 ;;
   esac
 done
+
+WAIT_TRIES=${CHROXY_PUBLISH_WAIT_TRIES-180}
+if ! [[ "$WAIT_TRIES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: CHROXY_PUBLISH_WAIT_TRIES must be a positive integer without leading zeros." >&2
+  exit 1
+fi
 
 VERSION=$(node -p "require('./packages/server/package.json').version")
 echo "publish-siblings — version $VERSION"
@@ -51,15 +66,37 @@ if ! npm whoami >/dev/null 2>&1; then
 fi
 echo "  npm user: $(npm whoami)"
 
-# Refuse to re-publish a version that is already live, rather than letting npm
-# reject it halfway through the sequence and leave the set half-published.
-for pkg in @chroxy/protocol @chroxy/store-core @chroxy/server; do
-  if npm view "$pkg@$VERSION" version >/dev/null 2>&1; then
-    echo "Error: $pkg@$VERSION is already published. Bump the version first (scripts/bump-version.sh)." >&2
-    exit 1
+# Only a prefix in dependency order can be resumed safely.
+PACKAGES=(@chroxy/protocol @chroxy/store-core @chroxy/server)
+LIVE_COUNT=0
+SEEN_MISSING=0
+NON_PREFIX=0
+for pkg in "${PACKAGES[@]}"; do
+  if [ "$(npm view "$pkg@$VERSION" version --prefer-online 2>/dev/null || true)" = "$VERSION" ]; then
+    LIVE_COUNT=$((LIVE_COUNT + 1))
+    [ "$SEEN_MISSING" = "0" ] || NON_PREFIX=1
+    echo "  already live: $pkg@$VERSION"
+  else
+    SEEN_MISSING=1
   fi
 done
-echo "  none of the three are published at $VERSION yet"
+if [ "$NON_PREFIX" = "1" ]; then
+  echo "Error: live packages at $VERSION are not a prefix in dependency order (protocol, store-core, server)." >&2
+  echo "       Refusing to publish anything. Check registry visibility for all three packages first." >&2
+  exit 1
+fi
+if [ "$LIVE_COUNT" -eq "${#PACKAGES[@]}" ]; then
+  echo "  all three are already live at $VERSION; nothing to publish."
+  exit 0
+fi
+for pkg in "${PACKAGES[@]:0:$LIVE_COUNT}"; do
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "  (dry-run) would skip $pkg@$VERSION (already live)"
+  else
+    echo "  skipping $pkg@$VERSION (already live)"
+  fi
+done
+[ "$LIVE_COUNT" -gt 0 ] || echo "  none of the three are published at $VERSION yet"
 
 # --- the gate ----------------------------------------------------------------
 
@@ -78,10 +115,10 @@ fi
 # Wait for a package to become resolvable. `npm publish` returning 0 does not
 # mean the next `npm view` will see it — the registry is read-through-cached.
 wait_for_registry() {
-  local pkg="$1" want="$2" tries=30
-  echo -n "  waiting for $pkg@$want to be resolvable"
+  local pkg="$1" want="$2" tries="$WAIT_TRIES"
+  echo -n "  waiting for $pkg@$want to be resolvable (up to $((WAIT_TRIES * 4)) s)"
   while [ "$tries" -gt 0 ]; do
-    if [ "$(npm view "$pkg@$want" version 2>/dev/null || true)" = "$want" ]; then
+    if [ "$(npm view "$pkg@$want" version --prefer-online 2>/dev/null || true)" = "$want" ]; then
       echo " — live"
       return 0
     fi
@@ -90,7 +127,7 @@ wait_for_registry() {
     tries=$((tries - 1))
   done
   echo
-  echo "Error: $pkg@$want did not become resolvable within ~2 minutes." >&2
+  echo "Error: $pkg@$want did not become resolvable within ~$((WAIT_TRIES * 4)) seconds ($WAIT_TRIES attempts)." >&2
   echo "       Do NOT publish the next package until it is — the bounded range will not resolve." >&2
   exit 1
 }
@@ -106,17 +143,17 @@ publish() {
   fi
 }
 
-publish "@chroxy/protocol" -w @chroxy/protocol
-[ "$DRY_RUN" = "1" ] || wait_for_registry "@chroxy/protocol" "$VERSION"
-
-echo
-echo "building @chroxy/store-core's publishable form"
-npm run build:publish -w @chroxy/store-core
-publish "@chroxy/store-core" packages/store-core/publish
-[ "$DRY_RUN" = "1" ] || wait_for_registry "@chroxy/store-core" "$VERSION"
-
-publish "@chroxy/server" -w @chroxy/server
-[ "$DRY_RUN" = "1" ] || wait_for_registry "@chroxy/server" "$VERSION"
+for pkg in "${PACKAGES[@]:$LIVE_COUNT}"; do
+  if [ "$pkg" = "@chroxy/store-core" ]; then
+    echo
+    echo "building @chroxy/store-core's publishable form"
+    npm run build:publish -w @chroxy/store-core
+    publish "$pkg" packages/store-core/publish
+  else
+    publish "$pkg" -w "$pkg"
+  fi
+  [ "$DRY_RUN" = "1" ] || wait_for_registry "$pkg" "$VERSION"
+done
 
 echo
 if [ "$DRY_RUN" = "1" ]; then
