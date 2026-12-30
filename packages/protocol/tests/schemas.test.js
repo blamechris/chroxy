@@ -15,7 +15,7 @@ describe('@chroxy/protocol schemas', () => {
     assert.ok(ServerAuthBootstrapSchema.safeParse({ type: 'auth_bootstrap', slashCommands: [{ name: 'clear' }] }).success)
   })
 
-  it('bounds MCP picker argument names, array length and total count (#9770)', async () => {
+  it('accepts oversized MCP picker argument lists and validates the total count (#9770)', async () => {
     const { ServerAuthBootstrapSchema } = await import('../src/schemas/server/session.ts')
     const args = Array.from({ length: 8 }, () => ({ name: 'x'.repeat(43), required: true }))
     const parse = (arguments_, argumentCount = 2000) => ServerAuthBootstrapSchema.safeParse({
@@ -24,8 +24,10 @@ describe('@chroxy/protocol schemas', () => {
     const accepted = parse(args)
     assert.ok(accepted.success)
     assert.equal(accepted.data.slashCommands[0].argumentCount, 2000)
-    assert.equal(parse([...args, args[0]]).success, false, 'nine entries exceed the wire cap')
-    assert.equal(parse([{ name: 'x'.repeat(44), required: true }]).success, false, '44 characters exceed the wire cap')
+    // The daemon caps the lists; an oversized one from another peer must not
+    // reject the whole bootstrap.
+    assert.ok(parse([...args, args[0]]).success, 'nine entries still parse')
+    assert.ok(parse([{ name: 'x'.repeat(44), required: true }]).success, 'a 44-character name still parses')
     for (const count of [-1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) assert.equal(parse(args, count).success, false)
   })
 

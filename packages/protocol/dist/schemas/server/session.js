@@ -5,7 +5,6 @@
  * ../server.ts (barrel). Split per #6201 Tier-3.
  */
 import { z } from 'zod';
-import { MCP_PROMPT_ARGUMENT_LIMITS } from "../../mcp-prompt-arguments.js";
 import { DeclaredStatusSchema, DecisionActivityStateSchema } from "../declared-status.js";
 export const ServerSessionStatusSchema = z.object({
     type: z.literal('session_status'),
@@ -927,7 +926,9 @@ export const ServerAuthBootstrapSchema = z.object({
         name: z.string(),
         description: z.string().optional(),
         source: z.string().optional(),
-        arguments: z.array(z.object({ name: z.string().max(MCP_PROMPT_ARGUMENT_LIMITS.name), required: z.boolean() })).max(MCP_PROMPT_ARGUMENT_LIMITS.count).optional(),
+        // The daemon caps these lists (mcp-prompt-arguments.ts). The schema checks
+        // types only, so one oversized list cannot reject the whole message.
+        arguments: z.array(z.object({ name: z.string(), required: z.boolean() })).optional(),
         argumentCount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
     })).default([]),
     agents: z.array(z.object({
