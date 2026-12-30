@@ -1148,10 +1148,15 @@ export class K8sBackend {
   async createEnvironment(opts) {
     const {
       envId, cwd, containerEnv, namespace, userId, projectId,
-      memoryLimit, cpuLimit, resources: callResources, forwardPorts, mounts,
+      memoryLimit, cpuLimit, resources: callResources, forwardPorts,
       imagePullPolicy: callImagePullPolicy,
       workspacePVC, gitRepo,
     } = opts
+    let mounts = opts.mounts
+    if (opts.projectRoot && mounts?.length) {
+      log.warn('createEnvironment: devcontainer mounts ignored — rebuilt bind specifications are unsupported on k8s')
+      mounts = undefined
+    }
     validateImagePullPolicy(callImagePullPolicy, 'createEnvironment opts')
     // Workspace-strategy validation: three mutually-exclusive strategies decide
     // what backs /workspace:

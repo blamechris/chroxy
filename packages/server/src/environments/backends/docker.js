@@ -1,4 +1,6 @@
 import { execFile, spawn } from 'child_process'
+import { realpathSync } from 'fs'
+import { validateMounts, validateForwardPorts } from '../../devcontainer-config.js'
 import { createLogger } from '../../logger.js'
 import { VALID_USERNAME_RE } from '../../utils/validation-patterns.js'
 import { getChroxyHostEnv } from '../../chroxy-host-metadata.js'
@@ -104,11 +106,11 @@ export class DockerBackend {
    * @returns {Promise<{ containerId: string, containerCliPath: string }>}
    */
   async createEnvironment(opts) {
-    const { envId, cwd, image, memoryLimit, cpuLimit, containerUser,
+    const { envId, cwd, projectRoot, image, memoryLimit, cpuLimit, containerUser,
       containerEnv, forwardPorts, mounts, postCreateCommand } = opts
 
     const containerId = await this._startContainer({
-      envId, cwd, image, memoryLimit, cpuLimit, containerEnv, forwardPorts, mounts,
+      envId, cwd, projectRoot, image, memoryLimit, cpuLimit, containerEnv, forwardPorts, mounts,
     })
 
     let containerCliPath
@@ -626,8 +628,9 @@ export class DockerBackend {
   // Private Docker shellout helpers
   // ──────────────────────────────────────────────────────────────────────────
 
-  _startContainer({ envId, cwd, image, memoryLimit, cpuLimit, containerEnv, forwardPorts, mounts }) {
+  _startContainer({ envId, cwd, projectRoot, image, memoryLimit, cpuLimit, containerEnv, forwardPorts, mounts }) {
     return new Promise((resolve, reject) => {
+      projectRoot ??= realpathSync(cwd)
       const runArgs = [
         'run', '-d', '--init',
         '--name', `chroxy-env-${envId}`,
@@ -639,7 +642,7 @@ export class DockerBackend {
         '--pids-limit', '512',
         '--cap-drop', 'ALL',
         '--security-opt', 'no-new-privileges',
-        '-v', `${cwd}:/workspace`,
+        '-v', `${projectRoot}:/workspace`,
         '-w', '/workspace',
       ]
 
@@ -656,16 +659,14 @@ export class DockerBackend {
       }
 
       // DevContainer: port forwards
-      if (forwardPorts) {
-        for (const port of forwardPorts) {
-          runArgs.push('-p', `${port}:${port}`)
-        }
+      for (const port of validateForwardPorts(forwardPorts, { logger: log })) {
+        runArgs.push('-p', port)
       }
 
       // DevContainer: additional mounts
       if (mounts) {
-        for (const mount of mounts) {
-          runArgs.push('-v', mount)
+        for (const mount of validateMounts(mounts, cwd, { logger: log, longForm: true, rootOnly: true, projectRoot }) || []) {
+          runArgs.push('--mount', mount)
         }
       }
 

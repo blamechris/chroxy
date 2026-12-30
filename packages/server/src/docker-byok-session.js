@@ -73,7 +73,8 @@
  * DevContainer build / dockerFile / dockerComposeFile (#5078)
  * ----------------------------------------------------------
  *   - `build` (object: dockerfile / context / args / target) or the
- *     legacy `dockerFile` string in devcontainer.json — start() shells
+ *     legacy `dockerFile` string in devcontainer.json — with the server's
+ *     `allowDevcontainerBuild` opt-in, start() shells
  *     `docker build` against the project dir and uses the resulting tag
  *     as the image. The tag is a deterministic SHA-256 of the build
  *     inputs, so a repeat session with identical inputs reuses the
@@ -84,7 +85,8 @@
  *     a context that escapes the workspace is refused. An explicit `image`
  *     constructor opt always wins over a devcontainer build.
  *   - `dockerComposeFile` (string | array) in devcontainer.json — when
- *     `useDevcontainer` is set and no explicit `composeFile` opt was
+ *     `useDevcontainer` and the server's `allowDevcontainerCompose` opt-in
+ *     are set and no explicit `composeFile` opt was
  *     passed, the file (resolved relative to the devcontainer.json dir)
  *     is treated as if the operator passed `composeFile`, and the primary
  *     service is taken from devcontainer.json's `service` field. The same
@@ -121,10 +123,10 @@
  */
 
 import { execFile } from 'child_process'
-import { mkdirSync, writeFileSync, rmSync } from 'fs'
+import { mkdirSync, writeFileSync, rmSync, realpathSync } from 'fs'
 import { createHash, randomBytes } from 'crypto'
 import { tmpdir } from 'os'
-import { isAbsolute, join, posix, resolve, sep } from 'path'
+import { isAbsolute, join, posix, resolve, sep, win32 } from 'path'
 import { ClaudeByokSession } from './byok-session.js'
 import { BYOK_CUSTOMIZATION } from './provider-customization.js'
 import { sweepStaleOwnedDirs, ensureOwnedBaseDir, OWNER_PID_FILE } from './utils/stale-session-dirs.js'
@@ -160,6 +162,7 @@ import { writeFileRestricted } from './platform.js'
 import {
   parseDevContainer,
   validateMounts,
+  validateForwardPorts,
   sanitizeContainerEnv,
 } from './devcontainer-config.js'
 import { isOperatorTimeoutInRange } from './duration.js'
@@ -168,6 +171,15 @@ import { VALID_USERNAME_RE } from './utils/validation-patterns.js'
 import { configPath } from './config-dir.js'
 
 const log = createLogger('docker-byok')
+
+function canonicalBuildPath(path, projectRoot) {
+  const canonical = realpathSync(path)
+  const prefix = projectRoot.endsWith(sep) ? projectRoot : projectRoot + sep
+  if (canonical !== projectRoot && !canonical.startsWith(prefix)) {
+    throw new Error(`build path (${canonical}) resolves outside the project dir`)
+  }
+  return canonical
+}
 
 /**
  * #7609 — how long a post-failure `docker inspect` that found the container
@@ -300,8 +312,9 @@ function tailCapture(text, cap = POST_CREATE_OUTPUT_CAP_BYTES) {
  *
  * @param {string} filePath
  * @param {string} hostCwd
+ * @param {{ platform?: string }} [options] - the host platform (defaults to process.platform)
  */
-export function remapToContainerPath(filePath, hostCwd) {
+export function remapToContainerPath(filePath, hostCwd, { platform = process.platform } = {}) {
   if (typeof filePath !== 'string' || filePath.length === 0) {
     const err = new Error('file_path is required')
     err.code = 'EINVAL'
@@ -316,8 +329,16 @@ export function remapToContainerPath(filePath, hostCwd) {
   // root so prefix-matching works on Windows hosts too. Trailing
   // slashes get stripped so `cwd === '/Users/foo'` and the file
   // `/Users/foo` itself map to '/workspace' rather than '/workspace/'.
+  // Windows host paths use backslashes and a drive letter in either case;
+  // compare them in one POSIX form with an upper-case drive letter.
+  const onWindows = platform === 'win32'
+  if (onWindows) {
+    const toPosixForm = p => p.replaceAll('\\', '/').replace(/^([a-z]):/, (_, drive) => `${drive.toUpperCase()}:`)
+    filePath = toPosixForm(filePath)
+    hostCwd = toPosixForm(hostCwd)
+  }
   const normHostCwd = hostCwd.replace(/\/+$/, '')
-  if (isAbsolute(filePath)) {
+  if ((onWindows ? win32.isAbsolute : isAbsolute)(filePath)) {
     if (filePath === normHostCwd) return CONTAINER_WORKSPACE
     if (filePath.startsWith(normHostCwd + '/')) {
       const suffix = filePath.slice(normHostCwd.length)
@@ -505,6 +526,11 @@ export class DockerByokSession extends ClaudeByokSession {
    *   silently change behaviour. The caller (CLI flag, dashboard
    *   toggle, env-manager) is responsible for setting this when the
    *   user has asked for devcontainer-driven environments.
+   * @param {boolean} [opts.allowDevcontainerCompose=false] Server-owner opt-in
+   *   for selecting dockerComposeFile from devcontainer.json. Project settings
+   *   cannot enable it; explicit composeFile remains independent of this gate.
+   * @param {boolean} [opts.allowDevcontainerBuild=false] Server-owner opt-in
+   *   for building images from devcontainer.json. Project settings cannot enable it.
    * @param {string} [opts.composeFile]              #5024: Path to a
    *   `docker-compose.yml`. When set, start() runs `docker compose up
    *   -d` under a session-scoped project id and attaches to the named
@@ -572,6 +598,9 @@ export class DockerByokSession extends ClaudeByokSession {
     // Explicit constructor opts always win — devcontainer.json acts as
     // the "fallback default" when the operator hasn't set a field.
     this._useDevcontainer = opts.useDevcontainer === true
+    this._allowDevcontainerCompose = opts.allowDevcontainerCompose === true
+    this._allowDevcontainerBuild = opts.allowDevcontainerBuild === true
+    this._projectRoot = null
     // Record raw caller opts now so the merge in start() can tell
     // "caller set image=X" apart from "default".
     this._explicitImage = opts.image
@@ -920,7 +949,7 @@ export class DockerByokSession extends ClaudeByokSession {
   _poolKey() {
     return buildPoolKey({
       image: this._image,
-      cwd: this.cwd || process.cwd(),
+      cwd: this._projectRoot ||= realpathSync(this.cwd || process.cwd()),
       memoryLimit: this._memoryLimit,
       cpuLimit: this._cpuLimit,
       containerUser: this._containerUser,
@@ -1403,7 +1432,8 @@ export class DockerByokSession extends ClaudeByokSession {
    */
   _resolveDevContainer() {
     const cwd = this.cwd || process.cwd()
-    const config = parseDevContainer(cwd, { logger: log })
+    const projectRoot = this._projectRoot ||= realpathSync(cwd)
+    const config = parseDevContainer(projectRoot, { logger: log })
     if (config && Object.keys(config).length > 0) {
       log.info(`devcontainer.json overlay active (cwd=${cwd})`)
     }
@@ -1424,7 +1454,7 @@ export class DockerByokSession extends ClaudeByokSession {
     // instead of when docker rejects the run call.
     this._dcConfig = {
       ...config,
-      mounts: validateMounts(config.mounts, cwd, { logger: log }),
+      mounts: validateMounts(config.mounts, projectRoot, { logger: log, projectRoot }),
       containerEnv: sanitizeContainerEnv(config.containerEnv, { logger: log }),
     }
     // #5078 — devcontainer.json may declare a build (Dockerfile) or a
@@ -1432,8 +1462,8 @@ export class DockerByokSession extends ClaudeByokSession {
     // `_acquireOrStartContainer` can branch on them. Explicit constructor
     // opts (image / composeFile) always win — devcontainer.json is the
     // fallback, mirroring the image/remoteUser precedence above.
-    this._resolveDevContainerBuild(config, cwd)
-    this._resolveDevContainerCompose(config, cwd)
+    this._resolveDevContainerBuild(config, projectRoot)
+    this._resolveDevContainerCompose(config, projectRoot)
     // #5080: Compute the pool-key fingerprint from the FULLY-RESOLVED
     // overlay (after mount validation + env sanitisation), not the raw
     // parsed file. That way two devcontainer.json files that differ
@@ -1475,6 +1505,9 @@ export class DockerByokSession extends ClaudeByokSession {
       log.info('devcontainer.json build ignored — explicit image opt wins')
       return
     }
+    if (!this._allowDevcontainerBuild) {
+      throw new Error('devcontainer.json build requires allowDevcontainerBuild: true in the server config. Ask the server owner to enable it for trusted build inputs, or use image instead of build.')
+    }
     // The devcontainer spec treats `image` and `build` as mutually
     // exclusive. If both are present we honour `build` (it overwrites the
     // image overlay applied just above) — surface a warning so the
@@ -1482,36 +1515,20 @@ export class DockerByokSession extends ClaudeByokSession {
     if (config.image) {
       log.warn(`devcontainer.json declares both "image" (${config.image}) and "build" — building from the Dockerfile; "image" is ignored`)
     }
-    const dcDir = config.dir || cwd
-    const absCwd = resolve(cwd)
-    const cwdPrefix = absCwd.endsWith(sep) ? absCwd : absCwd + sep
-
-    // Context defaults to the devcontainer.json dir per spec. Resolve it
-    // relative to that dir so `..` walks up from there, then contain to
-    // the project cwd.
-    const contextResolved = resolve(dcDir, config.build.context || '.')
-    if (contextResolved !== absCwd && !contextResolved.startsWith(cwdPrefix)) {
-      log.warn(
-        `devcontainer.json build.context "${config.build.context}" resolves outside the project dir (${contextResolved}) — ignoring build`,
-      )
-      return
-    }
-
-    // Dockerfile is resolved relative to the build context (docker's own
-    // default) and must also stay inside the project tree.
-    const dockerfileResolved = resolve(contextResolved, config.build.dockerfile)
-    if (dockerfileResolved !== absCwd && !dockerfileResolved.startsWith(cwdPrefix)) {
-      log.warn(
-        `devcontainer.json build.dockerfile "${config.build.dockerfile}" resolves outside the project dir (${dockerfileResolved}) — ignoring build`,
-      )
-      return
-    }
-
-    this._dcBuild = {
-      context: contextResolved,
-      dockerfile: dockerfileResolved,
-      target: typeof config.build.target === 'string' ? config.build.target : null,
-      args: config.build.args && typeof config.build.args === 'object' ? config.build.args : null,
+    const projectRoot = this._projectRoot ||= realpathSync(cwd)
+    try {
+      const dir = canonicalBuildPath(config.dir || projectRoot, projectRoot)
+      const context = canonicalBuildPath(resolve(dir, config.build.context || '.'), projectRoot)
+      const dockerfile = canonicalBuildPath(resolve(context, config.build.dockerfile), projectRoot)
+      this._dcBuild = {
+        dir,
+        context,
+        dockerfile,
+        target: typeof config.build.target === 'string' ? config.build.target : null,
+        args: config.build.args && typeof config.build.args === 'object' ? config.build.args : null,
+      }
+    } catch (err) {
+      throw new Error(`devcontainer.json build input is unavailable or outside the project: ${err.message}`, { cause: err })
     }
   }
 
@@ -1539,6 +1556,9 @@ export class DockerByokSession extends ClaudeByokSession {
     if (this._composeFile) {
       log.info('devcontainer.json dockerComposeFile ignored — explicit composeFile opt wins')
       return
+    }
+    if (!this._allowDevcontainerCompose) {
+      throw new Error('devcontainer.json dockerComposeFile requires allowDevcontainerCompose: true in the server config. Ask the server owner to enable it for trusted Compose files, or remove dockerComposeFile to use a single container.')
     }
     const dcDir = config.dir || cwd
     const files = config.dockerComposeFile.map((f) => resolve(dcDir, f))
@@ -1574,8 +1594,11 @@ export class DockerByokSession extends ClaudeByokSession {
   _buildDevcontainerImage() {
     return new Promise((resolve, reject) => {
       const build = this._dcBuild
+      canonicalBuildPath(build.dir, this._projectRoot)
+      const context = canonicalBuildPath(build.context, this._projectRoot)
+      const dockerfile = canonicalBuildPath(build.dockerfile, this._projectRoot)
       const tag = this._computeBuildTag(build)
-      const buildArgs = ['build', '-t', tag, '-f', build.dockerfile]
+      const buildArgs = ['build', '-t', tag, '-f', dockerfile]
       if (build.target) buildArgs.push('--target', build.target)
       if (build.args) {
         for (const [key, value] of Object.entries(build.args)) {
@@ -1583,7 +1606,7 @@ export class DockerByokSession extends ClaudeByokSession {
         }
       }
       // Context is the final positional argument.
-      buildArgs.push(build.context)
+      buildArgs.push(context)
 
       log.info(`docker-byok building image ${tag} (context=${build.context} dockerfile=${build.dockerfile}${build.target ? ` target=${build.target}` : ''})`)
       this._execFile('docker', buildArgs, { encoding: 'utf-8', timeout: 600_000 }, (err, _stdout, stderr) => {
@@ -1886,6 +1909,7 @@ export class DockerByokSession extends ClaudeByokSession {
    */
   _startContainer() {
     return new Promise((resolve, reject) => {
+      const projectRoot = this._projectRoot ||= realpathSync(this.cwd || process.cwd())
       const runArgs = [
         'run', '-d', '--init', '--rm',
         '--memory', this._memoryLimit,
@@ -1893,7 +1917,7 @@ export class DockerByokSession extends ClaudeByokSession {
         '--pids-limit', '512',
         '--cap-drop', 'ALL',
         '--security-opt', 'no-new-privileges',
-        '-v', `${this.cwd || process.cwd()}:${CONTAINER_WORKSPACE}`,
+        '-v', `${projectRoot}:${CONTAINER_WORKSPACE}`,
         '-w', CONTAINER_WORKSPACE,
       ]
 
@@ -1908,13 +1932,13 @@ export class DockerByokSession extends ClaudeByokSession {
 
       // #5024: devcontainer.json overlay — extra mounts, env, and port
       // forwards. Mounts and env were already validated/sanitized by
-      // `_resolveDevContainer()`; whatever survived is safe to pass
-      // straight through. `forwardPorts` accepts integers and
+      // `_resolveDevContainer()`; mounts are further limited to the
+      // project root at launch. `forwardPorts` accepts integers and
       // "host:container" strings — both shapes emit `-p X:Y`.
       const dc = this._dcConfig
       if (dc) {
         if (Array.isArray(dc.mounts)) {
-          for (const mount of dc.mounts) {
+          for (const mount of validateMounts(dc.mounts, projectRoot, { logger: log, longForm: true, rootOnly: true, projectRoot }) || []) {
             runArgs.push('--mount', mount)
           }
         }
@@ -1923,24 +1947,8 @@ export class DockerByokSession extends ClaudeByokSession {
             runArgs.push('--env', `${key}=${value}`)
           }
         }
-        if (Array.isArray(dc.forwardPorts)) {
-          for (const port of dc.forwardPorts) {
-            if (typeof port === 'number' && Number.isFinite(port) && port > 0 && port < 65536) {
-              runArgs.push('-p', `${port}:${port}`)
-            } else if (typeof port === 'string' && /^\d+(:\d+)?$/.test(port)) {
-              // Bare-port strings ("3000") would otherwise become
-              // `docker run -p 3000`, which Docker treats as "publish
-              // container port 3000 to a RANDOM host port" — surprising
-              // for a DevContainer-style forward where the model
-              // expects 3000:3000. Normalise to host:container when the
-              // colon is missing so the numeric and string forms
-              // behave identically.
-              const normalized = port.includes(':') ? port : `${port}:${port}`
-              runArgs.push('-p', normalized)
-            } else {
-              log.warn(`devcontainer.json forwardPorts entry rejected (invalid): ${port}`)
-            }
-          }
+        for (const port of validateForwardPorts(dc.forwardPorts, { logger: log })) {
+          runArgs.push('-p', port)
         }
       }
 
@@ -1949,7 +1957,7 @@ export class DockerByokSession extends ClaudeByokSession {
       }
 
       const imageToRun = this._snapshotImage || this._image
-      runArgs.push(imageToRun, 'sleep', 'infinity')
+      runArgs.push('--', imageToRun, 'sleep', 'infinity')
 
       log.info(
         this._snapshotImage

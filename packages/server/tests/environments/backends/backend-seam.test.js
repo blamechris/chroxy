@@ -308,7 +308,7 @@ describe('EnvironmentManager.restore() → backend methods', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, backend })
-    const env = await manager.create({ name: 'restore-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'restore-test', cwd: tmpDir })
     const snap = await manager.snapshot(env.id, { name: 'before' })
 
     // Reset call order tracking
@@ -341,7 +341,7 @@ describe('EnvironmentManager.restore() → backend methods', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, backend })
-    const env = await manager.create({ name: 'hc-fail', cwd: '/tmp' })
+    const env = await manager.create({ name: 'hc-fail', cwd: tmpDir })
     const snap = await manager.snapshot(env.id, { name: 'snap' })
 
     destroyedContainers.length = 0

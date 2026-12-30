@@ -388,7 +388,7 @@ describe('validateConfig', () => {
 
 describe('mergeConfig', () => {
   let originalEnv
-  const envKeys = ['API_TOKEN', 'PORT', 'CHROXY_HOST', 'CHROXY_CWD', 'CHROXY_MODEL', 'CHROXY_ALLOWED_TOOLS', 'CHROXY_NO_AUTH', 'CHROXY_TUNNEL', 'CHROXY_TUNNEL_NAME', 'CHROXY_TUNNEL_HOSTNAME', 'CHROXY_LEGACY_CLI', 'CHROXY_PROVIDER', 'CHROXY_PROVIDERS', 'CHROXY_SHOW_TOKEN', 'CHROXY_REPOS', 'CHROXY_RESULT_TIMEOUT_MS', 'CHROXY_STREAM_STALL_TIMEOUT_MS', 'CHROXY_MCP_TOOL_CALL_TIMEOUT_MS', 'CHROXY_PROVIDER_STREAM_STALL_TIMEOUT_MS']
+  const envKeys = ['API_TOKEN', 'PORT', 'CHROXY_HOST', 'CHROXY_CWD', 'CHROXY_MODEL', 'CHROXY_ALLOWED_TOOLS', 'CHROXY_NO_AUTH', 'CHROXY_TUNNEL', 'CHROXY_TUNNEL_NAME', 'CHROXY_TUNNEL_HOSTNAME', 'CHROXY_LEGACY_CLI', 'CHROXY_PROVIDER', 'CHROXY_PROVIDERS', 'CHROXY_SHOW_TOKEN', 'CHROXY_REPOS', 'CHROXY_RESULT_TIMEOUT_MS', 'CHROXY_STREAM_STALL_TIMEOUT_MS', 'CHROXY_MCP_TOOL_CALL_TIMEOUT_MS', 'CHROXY_PROVIDER_STREAM_STALL_TIMEOUT_MS', 'CHROXY_ALLOW_DEVCONTAINER_BUILD', 'CHROXY_ALLOW_DEVCONTAINER_COMPOSE', 'ALLOWDEVCONTAINERBUILD', 'ALLOWDEVCONTAINERCOMPOSE']
 
   beforeEach(() => {
     originalEnv = {}
@@ -430,6 +430,24 @@ describe('mergeConfig', () => {
     const merged = mergeConfig({ defaults, fileConfig })
     assert.equal(merged.port, 7777)
   })
+
+  for (const [key, envKey] of [
+    ['allowDevcontainerBuild', 'CHROXY_ALLOW_DEVCONTAINER_BUILD'],
+    ['allowDevcontainerCompose', 'CHROXY_ALLOW_DEVCONTAINER_COMPOSE'],
+  ]) {
+    for (const [value, expected] of [['1', true], ['true', true], ['0', false], ['false', false]]) {
+      it(`maps ${envKey}=${value} to the ${key} boolean`, () => {
+        process.env[envKey] = value
+        assert.equal(mergeConfig({ fileConfig: { [key]: !expected } })[key], expected)
+      })
+    }
+
+    it(`ignores the unsupported ${key.toUpperCase()} env fallback`, () => {
+      process.env[key.toUpperCase()] = '1'
+      assert.equal(mergeConfig({ fileConfig: { [key]: false } })[key], false)
+      assert.equal(mergeConfig({})[key], undefined)
+    })
+  }
 
   it('CLI overrides environment variables', () => {
     process.env.PORT = '7777'

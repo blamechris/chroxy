@@ -1,5 +1,6 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 
 import {
   DockerByokSession,
@@ -95,7 +96,7 @@ function realPool() {
 
 function buildSession({ backend = backendStub(), pool = realPool(), execFile = execFileStub(), now } = {}) {
   const session = new DockerByokSession({
-    cwd: '/host/cwd', _execFile: execFile, _dockerBackend: backend, _pool: pool, ...(now ? { _now: now } : {}),
+    cwd: process.cwd(), _execFile: execFile, _dockerBackend: backend, _pool: pool, ...(now ? { _now: now } : {}),
   })
   session._containerReady = true
   session._containerId = CTR
@@ -287,7 +288,7 @@ describe('#7600 DockerByokSession — a tool dispatch confirms the vanish via in
 
     // The NEXT dispatch is refused up-front: no exec, no inspect, no host fallback, no re-emit.
     const execBefore = backend.execCalls.length
-    const again = await session._dispatchBuiltinTool({ toolName: 'Read', input: { file_path: '/host/cwd/a.txt' } })
+    const again = await session._dispatchBuiltinTool({ toolName: 'Read', input: { file_path: join(process.cwd(), 'a.txt') } })
     assert.equal(again.isError, true)
     assert.ok(again.content.includes(CONTAINER_VANISHED_MESSAGE), `every refused dispatch names the vanish, not a transient "not ready": ${again.content}`)
     assert.equal(backend.execCalls.length, execBefore)
@@ -375,9 +376,9 @@ describe('#7600 DockerByokSession — a tool dispatch confirms the vanish via in
   // not. Parameterised over the roster so a name dropped from the map goes red
   // here rather than silently becoming a host-side tool.
   const CONTAINER_TOOL_INPUTS = {
-    Read: { file_path: '/host/cwd/a.txt' },
-    Write: { file_path: '/host/cwd/a.txt', content: 'x' },
-    Edit: { file_path: '/host/cwd/a.txt', old_string: 'a', new_string: 'b' },
+    Read: { file_path: join(process.cwd(), 'a.txt') },
+    Write: { file_path: join(process.cwd(), 'a.txt'), content: 'x' },
+    Edit: { file_path: join(process.cwd(), 'a.txt'), old_string: 'a', new_string: 'b' },
     Bash: { command: 'true' },
     Glob: { pattern: '*.js' },
     Grep: { pattern: 'needle' },
@@ -741,7 +742,7 @@ describe('#7600 DockerByokSession — the vanished container never reaches a suc
 
   it('#7610: a pool-less session is unaffected — destroy() after a vanish still does its own single docker rm -f', async () => {
     const execFile = execFileStub()
-    const session = new DockerByokSession({ cwd: '/host/cwd', _execFile: execFile, _dockerBackend: backendStub() })
+    const session = new DockerByokSession({ cwd: process.cwd(), _execFile: execFile, _dockerBackend: backendStub() })
     session._containerReady = true
     session._containerId = CTR
     session.on('error', () => {})

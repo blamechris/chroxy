@@ -679,6 +679,8 @@ export function createDaemonSessionManager(config, sessionManagerOptions) {
         : config?.maxSessions,
     ),
     ...startupSkillPolicy.sessionManagerOptions,
+    allowDevcontainerCompose: config?.allowDevcontainerCompose === true,
+    allowDevcontainerBuild: config?.allowDevcontainerBuild === true,
     // #9808: an explicit sessionCi.wakeOnBackgroundStop wins; unset, the follow-up is
     // on unless sessionCi.wakeAgent is false (that operator wants no daemon-typed turns).
     backgroundStopFollowup: typeof config?.sessionCi?.wakeOnBackgroundStop === 'boolean'

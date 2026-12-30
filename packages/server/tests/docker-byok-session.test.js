@@ -1,11 +1,12 @@
 import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, utimesSync, symlinkSync, readdirSync, statSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, utimesSync, realpathSync, symlinkSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, basename } from 'node:path'
 import { EventEmitter } from 'node:events'
 
 import { DockerByokSession, remapToContainerPath, CONTAINER_WORKSPACE } from '../src/docker-byok-session.js'
+import { extractMountSource } from '../src/devcontainer-config.js'
 import { CONTAINER_CONFINE_OK, GREP_NOTE_PREFIX } from '../src/built-in-tools/tool-transforms.js'
 import { ClaudeByokSession } from '../src/byok-session.js'
 import { registerDockerProvider, getProvider } from '../src/providers.js'
@@ -262,7 +263,7 @@ describe('DockerByokSession start() — preflight + lifecycle', () => {
       exec: { stdout: '' },
     })
     const session = new DockerByokSession({
-      cwd: '/tmp/chroxy-workspace',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStub(),
     })
@@ -277,7 +278,7 @@ describe('DockerByokSession start() — preflight + lifecycle', () => {
     assert.ok(runCall, 'expected a `docker run` call')
     assert.ok(runCall.args.includes('-v'), 'volume flag missing')
     const volumeFlag = runCall.args[runCall.args.indexOf('-v') + 1]
-    assert.equal(volumeFlag, '/tmp/chroxy-workspace:/workspace')
+    assert.equal(volumeFlag, `${realpathSync(tmpHome)}:/workspace`)
     // API key is forwarded.
     assert.ok(
       runCall.args.some((a) => a.startsWith('ANTHROPIC_API_KEY=sk-ant-test-key-fixture')),
@@ -367,6 +368,34 @@ describe('DockerByokSession start() — preflight + lifecycle', () => {
     await session.start()
     assert.ok(events.length >= 1)
     assert.equal(events[0].code, 'docker_image_not_found')
+  })
+})
+
+describe('remapToContainerPath() on a Windows host', () => {
+  const win = { platform: 'win32' }
+  it('maps a backslash path under the cwd to /workspace/<suffix>', () => {
+    assert.equal(remapToContainerPath('C:\\proj\\src\\foo.js', 'C:\\proj', win), '/workspace/src/foo.js')
+  })
+  it('maps the cwd itself, with or without a trailing separator', () => {
+    assert.equal(remapToContainerPath('C:\\proj', 'C:\\proj\\', win), '/workspace')
+  })
+  it('treats the drive letter case-insensitively and keeps the suffix spelling', () => {
+    assert.equal(remapToContainerPath('c:\\proj\\Src\\Foo.js', 'C:\\proj', win), '/workspace/Src/Foo.js')
+    assert.equal(remapToContainerPath('C:/proj/src/foo.js', 'c:\\proj', win), '/workspace/src/foo.js')
+  })
+  it('refuses a sibling folder that shares the cwd prefix', () => {
+    assert.throws(() => remapToContainerPath('C:\\proj2\\foo.js', 'C:\\proj', win), /outside workspace/)
+  })
+  it('refuses a path that leaves the cwd through ..', () => {
+    assert.throws(() => remapToContainerPath('C:\\proj\\..\\other\\foo.js', 'C:\\proj', win), /outside workspace/)
+    assert.throws(() => remapToContainerPath('..\\..\\other\\foo.js', 'C:\\proj', win), /outside workspace/)
+  })
+  it('refuses another drive', () => {
+    assert.throws(() => remapToContainerPath('D:\\proj\\foo.js', 'C:\\proj', win), /outside workspace/)
+  })
+  it('maps a UNC path under a UNC cwd and refuses one under a drive cwd', () => {
+    assert.equal(remapToContainerPath('\\\\srv\\share\\proj\\a.txt', '\\\\srv\\share\\proj', win), '/workspace/a.txt')
+    assert.throws(() => remapToContainerPath('\\\\srv\\share\\proj\\a.txt', 'C:\\proj', win), /outside workspace/)
   })
 })
 
@@ -950,7 +979,7 @@ describe('DockerByokSession — per-session container reuse', () => {
     const _dockerBackend = backendStub({
       defaultResponse: { stdout: 'hello\n', stderr: '' },
     })
-    const session = new DockerByokSession({ cwd: '/host/cwd', _execFile, _dockerBackend })
+    const session = new DockerByokSession({ cwd: tmpHome, _execFile, _dockerBackend })
     session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
     await session.start()
 
@@ -1021,7 +1050,7 @@ describe('DockerByokSession — across-session pool (#5022)', () => {
     const _dockerBackend = backendStub()
     const pool = poolStub({ acquireReturn: null })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend,
       _pool: pool,
@@ -1055,7 +1084,7 @@ describe('DockerByokSession — across-session pool (#5022)', () => {
     const _dockerBackend = backendStub()
     const pool = poolStub({ acquireReturn: 'CONTAINER_POOLED' })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend,
       _pool: pool,
@@ -1108,7 +1137,7 @@ describe('DockerByokSession — across-session pool (#5022)', () => {
     const _dockerBackend = backendStub()
     const pool = poolStub({ acquireReturn: 'CONTAINER_DEAD' })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend,
       _pool: pool,
@@ -1137,7 +1166,7 @@ describe('DockerByokSession — across-session pool (#5022)', () => {
     })
     const pool = poolStub()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       containerId: 'EXTERNAL_MANAGED',
       _execFile,
       _dockerBackend: backendStub(),
@@ -1168,7 +1197,7 @@ describe('DockerByokSession — across-session pool (#5022)', () => {
       rm: { stdout: '' },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStub(),
       _poolEnv: {}, // explicitly empty env → disabled
@@ -1195,7 +1224,7 @@ describe('DockerByokSession — across-session pool (#5022)', () => {
     })
     const pool = poolStub()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStub(),
       _pool: pool,
@@ -1263,7 +1292,7 @@ describe('DockerByokSession — snapshot soiling integration (#5043)', () => {
     })
     const pool = poolStubWithSoiling()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStub(),
       _pool: pool,
@@ -1287,7 +1316,7 @@ describe('DockerByokSession — snapshot soiling integration (#5043)', () => {
       rm: { stdout: '' },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStub(),
       _poolEnv: {}, // pool disabled
@@ -1303,7 +1332,7 @@ describe('DockerByokSession — snapshot soiling integration (#5043)', () => {
   it('markActiveContainerSoiled is a no-op when there is no live container', () => {
     const pool = poolStubWithSoiling()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile: execFileStub({ info: { stdout: 'ok' } }),
       _dockerBackend: backendStub(),
       _pool: pool,
@@ -1323,7 +1352,7 @@ describe('DockerByokSession — snapshot soiling integration (#5043)', () => {
     })
     const pool = poolStubWithSoiling()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStub(),
       _pool: pool,
@@ -1418,7 +1447,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     })
     const backend = backendStubWithCommit()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backend,
       snapshotsDir: join(tmpHome, 'snapshots'),
@@ -1437,7 +1466,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     assert.equal(snap.tag, commit.imageTag)
     assert.equal(snap.name, 'after-deps')
     assert.ok(typeof snap.createdAt === 'string' && snap.createdAt.length > 0)
-    assert.equal(snap.sourceCwd, '/host/cwd')
+    assert.equal(snap.sourceCwd, tmpHome)
     assert.equal(snap.sourceImage, 'node:22-slim')
 
     await session.destroy()
@@ -1452,7 +1481,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     })
     const pool = poolStubWithSoiling()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStubWithCommit(),
       _pool: pool,
@@ -1484,7 +1513,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     })
     const snapshotsDir = join(tmpHome, 'snapshots')
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStubWithCommit(),
       snapshotsDir,
@@ -1500,7 +1529,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     const meta = JSON.parse(readFileSync(join(snapshotsDir, files[0]), 'utf-8'))
     assert.equal(meta.tag, snap.tag)
     assert.equal(meta.name, 'with-meta')
-    assert.equal(meta.sourceCwd, '/host/cwd')
+    assert.equal(meta.sourceCwd, tmpHome)
     assert.equal(meta.sourceImage, 'node:22-slim')
     assert.equal(meta.sourceSessionId, 'sess-abc')
     assert.equal(typeof meta.createdAt, 'string')
@@ -1510,7 +1539,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
 
   it('snapshot() rejects when the container is not ready', async () => {
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile: execFileStub({ info: { stdout: 'ok' } }),
       _dockerBackend: backendStubWithCommit(),
     })
@@ -1532,7 +1561,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
       commitError: new Error('disk full'),
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backend,
       snapshotsDir: join(tmpHome, 'snapshots'),
@@ -1566,7 +1595,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     }
 
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStubWithCommit(),
       snapshotImage: 'chroxy-byok-snap:abc123-1700000000000',
@@ -1603,7 +1632,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     })
     const pool = poolStubWithSoiling()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStubWithCommit(),
       _pool: pool,
@@ -1633,7 +1662,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     const nested = join(tmpHome, 'deeply', 'nested', 'snaps')
     assert.equal(existsSync(nested), false)
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStubWithCommit(),
       snapshotsDir: nested,
@@ -1672,7 +1701,7 @@ describe('DockerByokSession — snapshot / restore (#5023)', () => {
     // makes the regression load-bearing.
     const pool = poolStubWithSoiling({ acquireReturn: 'POOLED_STOCK_CID' })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backendStubWithCommit(),
       _pool: pool,
@@ -1743,7 +1772,7 @@ describe('DockerByokSession — snapshot name validation (#5076)', () => {
       rm: { stdout: '' },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backend || backendStubCounting(),
       snapshotsDir: snapshotsDir || join(tmpHome, 'snapshots'),
@@ -1967,7 +1996,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -1994,7 +2023,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     })
     const backend = freshContainerBackend()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: ['npm install', 'npm run build'],
       _execFile,
       _dockerBackend: backend,
@@ -2020,7 +2049,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     // typo / templating bug immediately.
     assert.throws(
       () => new DockerByokSession({
-        cwd: '/host/cwd',
+        cwd: tmpHome,
         postCreateCommand: ['npm install', null, 'npm test'],
         _execFile: execFileStub({ info: { stdout: 'ok' } }),
         _dockerBackend: { async execInEnvironment() { return { stdout: '', stderr: '' } } },
@@ -2029,7 +2058,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     )
     assert.throws(
       () => new DockerByokSession({
-        cwd: '/host/cwd',
+        cwd: tmpHome,
         postCreateCommand: ['npm install', 42, 'npm test'],
         _execFile: execFileStub({ info: { stdout: 'ok' } }),
         _dockerBackend: { async execInEnvironment() { return { stdout: '', stderr: '' } } },
@@ -2038,7 +2067,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     )
     assert.throws(
       () => new DockerByokSession({
-        cwd: '/host/cwd',
+        cwd: tmpHome,
         postCreateCommand: ['npm install', '   ', 'npm test'],
         _execFile: execFileStub({ info: { stdout: 'ok' } }),
         _dockerBackend: { async execInEnvironment() { return { stdout: '', stderr: '' } } },
@@ -2063,7 +2092,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       execResponses: { 'npm install': { throw: installErr } },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2105,7 +2134,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       execResponses: { 'npm install': { throw: installErr } },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2145,7 +2174,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       execResponses: { './scripts/setup.sh': { throw: bootstrapErr } },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: './scripts/setup.sh',
       _execFile,
       _dockerBackend: backend,
@@ -2181,7 +2210,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       execResponses: { 'apt-get install': { throw: aptErr } },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'apt-get install gibberish-xyz',
       _execFile,
       _dockerBackend: backend,
@@ -2224,7 +2253,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       execResponses: { 'huge-setup.sh': { throw: hugeErr } },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'huge-setup.sh',
       _execFile,
       _dockerBackend: backend,
@@ -2271,7 +2300,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       markerWriteError: markerErr,
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2341,7 +2370,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       forget: async () => {},
     }
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2379,7 +2408,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     })
     const backend = freshContainerBackend()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       postCreateTimeoutMs: 60_000,
       _execFile,
@@ -2406,7 +2435,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     })
     const backend = freshContainerBackend()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2437,7 +2466,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     })
     const backend = freshContainerBackend()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       // 25h — just over MAX_SANE_DURATION_MS (24h)
       postCreateTimeoutMs: 25 * 60 * 60 * 1000,
@@ -2469,7 +2498,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       execResponses: { 'sleep 999': { throw: timeoutErr } },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'sleep 999',
       postCreateTimeoutMs: 100,
       _execFile,
@@ -2496,7 +2525,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     })
     const backend = freshContainerBackend()
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2545,7 +2574,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       async release() { return true },
     }
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2597,7 +2626,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       async release() { return true },
     }
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm ci',
       _execFile,
       _dockerBackend: backend,
@@ -2630,7 +2659,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       },
     }
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       containerId: 'EXTERNAL_MANAGED',
       postCreateCommand: 'npm install',
       _execFile,
@@ -2654,7 +2683,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
     })
     const backend = backendStub({ defaultResponse: { stdout: '', stderr: '' } })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       _execFile,
       _dockerBackend: backend,
     })
@@ -2744,7 +2773,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       },
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2807,7 +2836,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       failAfterStream: failErr,
     })
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2852,7 +2881,7 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
       },
     }
     const session = new DockerByokSession({
-      cwd: '/host/cwd',
+      cwd: tmpHome,
       postCreateCommand: 'npm install',
       _execFile,
       _dockerBackend: backend,
@@ -2874,25 +2903,20 @@ describe('DockerByokSession — postCreateCommand hook (#5025)', () => {
 
 describe('docker-byok provider registration', () => {
   it('registerDockerProvider() wires docker-byok when environments are enabled and docker is available', async () => {
-    // Spy on console.warn so accidental log noise during the test
-    // doesn't leak into the suite output.
     const config = { environments: { enabled: true } }
-    // The lazy import inside registerDockerProvider() shellsout to
-    // `docker info` via execFileSync. We can't stub that without
-    // patching child_process globally — but the registration is
-    // idempotent: if docker is unavailable, the function returns
-    // early. Either way, the result we care about is the registry
-    // shape after the call.
-    await registerDockerProvider(config).catch(() => {})
+    const childProcess = await import('child_process')
+    const probe = mock.fn((cmd, args) => {
+      assert.equal(cmd, 'docker')
+      assert.deepEqual(args, ['info'])
+      return Buffer.from('ok')
+    })
+    const moduleMock = mock.module('child_process', { namedExports: { ...childProcess, execFileSync: probe } })
     try {
+      await registerDockerProvider(config)
+      assert.equal(probe.mock.callCount(), 1)
       const Klass = getProvider('docker-byok')
       assert.ok(Klass === DockerByokSession, 'docker-byok must point at DockerByokSession')
-    } catch (err) {
-      // docker info failed on the CI runner → docker providers were
-      // skipped. That's an expected no-op path; the provider class is
-      // still importable and the lazy registration is idempotent.
-      assert.match(err.message, /Unknown provider/)
-    }
+    } finally { moduleMock.restore() }
   })
 })
 
@@ -3112,6 +3136,82 @@ describe('DockerByokSession — devcontainer.json overlay (#5024)', () => {
     }
   })
 
+  it('start() binds only the project root when a checked subdirectory changes before launch', async () => {
+    const cwd = makeDevcontainerCwd({})
+    const data = join(cwd, 'data')
+    const outside = join(tmpHome, 'other')
+    mkdirSync(data)
+    mkdirSync(outside)
+    writeFileSync(join(cwd, '.devcontainer', 'devcontainer.json'), JSON.stringify({
+      mounts: [`${cwd}:/root-copy:ro`, `${data}:/data`],
+    }))
+    const stub = execFileStub({ run: { stdout: 'CONTAINER_root\n' } })
+    let launches = 0
+    let session
+    try {
+      session = new DockerByokSession({
+        cwd, useDevcontainer: true, _dockerBackend: backendStub(),
+        _execFile(cmd, args, opts, callback) {
+          if (args[0] === 'run') {
+            launches++
+            rmSync(data, { recursive: true })
+            symlinkSync(outside, data, 'dir')
+            assert.equal(realpathSync(data), realpathSync(outside))
+            const sources = args.flatMap((arg, i) => {
+              if (arg === '--mount') return [extractMountSource(args[i + 1])]
+              if (arg === '-v') return [args[i + 1].slice(0, args[i + 1].lastIndexOf(':'))]
+              return []
+            })
+            for (const source of sources) assert.equal(realpathSync(source), realpathSync(cwd))
+            assert.equal(sources.length, 2, 'workspace and root overlay must remain')
+          }
+          stub(cmd, args, opts, callback)
+        },
+      })
+      session._resolveDevContainer()
+      await session._startContainer()
+      assert.equal(launches, 1)
+    } finally {
+      if (session) await session.destroy()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('start() passes only rebuilt project-root bind mounts through --mount', async () => {
+    const cwd = makeDevcontainerCwd({})
+    let session
+    try {
+      mkdirSync(join(cwd, 'data'))
+      symlinkSync(join(cwd, 'data'), join(cwd, 'link'), 'dir')
+      symlinkSync(cwd, join(cwd, 'root-link'), 'dir')
+      writeFileSync(join(cwd, '.devcontainer', 'devcontainer.json'), JSON.stringify({
+        mounts: [
+          `target=/data,source=${cwd}/link,type=bind`,
+          `${cwd}/data:/readonly:ro`,
+          `target=/root-copy,source=${cwd}/root-link,type=bind,consistency=cached,bind-propagation=rprivate`,
+          `${cwd}:/root-readonly:ro`,
+          `readonly,type=bind,source=${cwd},target=/first-readonly`,
+          `ro,type=bind,source=${cwd},target=/first-ro`,
+        ],
+      }))
+      const _execFile = execFileStub({ run: { stdout: 'CONTAINER_mount\n' } })
+      session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
+      await session.start()
+      const args = _execFile.calls.find(c => c.args[0] === 'run').args
+      const mounts = args.flatMap((arg, i) => arg === '--mount' ? [args[i + 1]] : [])
+      assert.deepEqual(mounts, [
+        `type=bind,source=${realpathSync(cwd)},target=/root-copy,consistency=cached,bind-propagation=rprivate`,
+        `type=bind,source=${realpathSync(cwd)},target=/root-readonly,readonly=true`,
+        `type=bind,source=${realpathSync(cwd)},target=/first-readonly,readonly=true`,
+        `type=bind,source=${realpathSync(cwd)},target=/first-ro,readonly=true`,
+      ])
+    } finally {
+      if (session) await session.destroy()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
   it('start() rejects mounts pointing outside cwd', async () => {
     const cwd = makeDevcontainerCwd({
       mounts: [
@@ -3295,7 +3395,7 @@ describe('DockerByokSession — devcontainer fingerprint in pool key (#5080)', (
     // segment, so old pool entries (released before this PR) still hit
     // and non-devcontainer sessions all share one bucket.
     const session = new DockerByokSession({
-      cwd: '/tmp/non-devcontainer-cwd',
+      cwd: tmpHome,
       _execFile: execFileStub(),
       _dockerBackend: backendStub(),
     })
@@ -4325,8 +4425,8 @@ describe('DockerByokSession.sweepStaleEnvDirs (#7373)', () => {
 // ─────────────────────────────────────────────────────────────────────
 
 describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
-  function makeDevcontainerCwd(content, { files = {} } = {}) {
-    const dir = mkdtempSync(join(tmpdir(), 'chroxy-dc-5078-'))
+  function makeDevcontainerCwd(content, files = {}) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-dc-5078-')))
     mkdirSync(join(dir, '.devcontainer'), { recursive: true })
     writeFileSync(join(dir, '.devcontainer', 'devcontainer.json'), JSON.stringify(content))
     for (const [rel, body] of Object.entries(files)) {
@@ -4367,6 +4467,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
       const session = new DockerByokSession({
         cwd,
         useDevcontainer: true,
+        allowDevcontainerBuild: true,
         _execFile,
         _dockerBackend: backendStub(),
       })
@@ -4396,7 +4497,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
       const _execFile = execFileStub({
         info: { stdout: 'ok' }, build: { stdout: '' }, run: { stdout: 'C\n' }, exec: { stdout: '' }, rm: { stdout: '' },
       })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerBuild: true, _execFile, _dockerBackend: backendStub() })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       assert.ok(_execFile.calls.some(c => c.args[0] === 'build'), 'docker build not called for dockerFile')
@@ -4414,7 +4515,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
       const _execFile = execFileStub({
         info: { stdout: 'ok' }, build: { stdout: '' }, run: { stdout: 'C\n' }, exec: { stdout: '' }, rm: { stdout: '' },
       })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerBuild: true, _execFile, _dockerBackend: backendStub() })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       const buildCall = _execFile.calls.find(c => c.args[0] === 'build')
@@ -4435,7 +4536,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
       const _execFile = execFileStub({
         info: { stdout: 'ok' }, build: { stdout: '' }, run: { stdout: 'C\n' }, exec: { stdout: '' }, rm: { stdout: '' },
       })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerBuild: true, _execFile, _dockerBackend: backendStub() })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       const buildCall = _execFile.calls.find(c => c.args[0] === 'build')
@@ -4456,7 +4557,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
       const _execFile = execFileStub({
         info: { stdout: 'ok' }, build: { stdout: '' }, run: { stdout: 'C\n' }, exec: { stdout: '' }, rm: { stdout: '' },
       })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerBuild: true, _execFile, _dockerBackend: backendStub() })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       const buildCall = _execFile.calls.find(c => c.args[0] === 'build')
@@ -4480,7 +4581,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
       const _execFile = execFileStub({
         info: { stdout: 'ok' }, build: { stdout: '' }, run: { stdout: 'C\n' }, exec: { stdout: '' }, rm: { stdout: '' },
       })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerBuild: true, _execFile, _dockerBackend: backendStub() })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       const buildCall = _execFile.calls.find(c => c.args[0] === 'build')
@@ -4499,11 +4600,15 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
       const _execFile = execFileStub({
         info: { stdout: 'ok' }, run: { stdout: 'C\n' }, exec: { stdout: '' }, rm: { stdout: '' },
       })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerBuild: true, _execFile, _dockerBackend: backendStub() })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
+      const errors = []
+      session.on('error', error => errors.push(error))
       await session.start()
+      assert.ok(errors.some(error => /build.*outside.*project/.test(error.message)))
+      assert.equal(session._containerReady, false)
+      assert.ok(!_execFile.calls.some(c => c.args[0] === 'run'), 'run must not happen after an invalid build input')
       assert.ok(!_execFile.calls.some(c => c.args[0] === 'build'), 'build should be refused for escaping context')
-      // Falls back to the default image (no build happened).
       assert.equal(session._image, 'node:22-slim')
       await session.destroy()
     } finally {
@@ -4540,7 +4645,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
         build: { error: new Error('build boom'), stderr: 'no such stage' },
         rm: { stdout: '' },
       })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backendStub() })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerBuild: true, _execFile, _dockerBackend: backendStub() })
       const events = []
       session.on('error', e => events.push(e))
       await session.start()
@@ -4561,7 +4666,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
     try {
       const _execFile = execFileStub({ info: { stdout: 'ok' } })
       const backend = composeBackendStub({ primaryId: 'COMPOSE_dc' })
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backend })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerCompose: true, _execFile, _dockerBackend: backend })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       assert.equal(backend.createCalls.length, 1, 'compose stack not brought up')
@@ -4586,7 +4691,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
     try {
       const _execFile = execFileStub({ info: { stdout: 'ok' } })
       const backend = composeBackendStub()
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backend })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerCompose: true, _execFile, _dockerBackend: backend })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       const call = backend.createCalls[0]
@@ -4612,7 +4717,7 @@ describe('DockerByokSession — devcontainer build / compose (#5078)', () => {
     try {
       const _execFile = execFileStub({ info: { stdout: 'ok' } })
       const backend = composeBackendStub()
-      const session = new DockerByokSession({ cwd, useDevcontainer: true, _execFile, _dockerBackend: backend })
+      const session = new DockerByokSession({ cwd, useDevcontainer: true, allowDevcontainerCompose: true, _execFile, _dockerBackend: backend })
       session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {} }) } }
       await session.start()
       const call = backend.createCalls[0]

@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync, readFileSync } from 'fs'
 import { dirname, join, resolve } from 'path'
 import { tmpdir, homedir } from 'os'
 import { fileURLToPath } from 'url'
@@ -64,12 +64,12 @@ describe('EnvironmentManager.create()', () => {
 
     const env = await manager.create({
       name: 'test-env',
-      cwd: '/home/user/project',
+      cwd: tmpDir,
     })
 
     assert.ok(env.id.startsWith('env-'))
     assert.equal(env.name, 'test-env')
-    assert.equal(env.cwd, '/home/user/project')
+    assert.equal(env.cwd, tmpDir)
     assert.equal(env.containerId, 'abc123container')
     assert.equal(env.status, 'running')
     assert.equal(env.image, 'node:22-slim')
@@ -92,7 +92,7 @@ describe('EnvironmentManager.create()', () => {
 
     const env = await manager.create({
       name: 'custom-env',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       image: 'ubuntu:22.04',
       memoryLimit: '4g',
       cpuLimit: '4',
@@ -115,7 +115,7 @@ describe('EnvironmentManager.create()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    await manager.create({ name: 'persist-test', cwd: '/tmp' })
+    await manager.create({ name: 'persist-test', cwd: tmpdir() })
 
     assert.ok(existsSync(statePath))
     const data = JSON.parse(readFileSync(statePath, 'utf-8'))
@@ -134,7 +134,7 @@ describe('EnvironmentManager.create()', () => {
     const events = []
     manager.on('environment_created', (e) => events.push(e))
 
-    await manager.create({ name: 'event-test', cwd: '/tmp' })
+    await manager.create({ name: 'event-test', cwd: tmpdir() })
 
     assert.equal(events.length, 1)
     assert.equal(events[0].name, 'event-test')
@@ -142,7 +142,7 @@ describe('EnvironmentManager.create()', () => {
 
   it('throws when name is missing', async () => {
     const manager = new EnvironmentManager({ statePath, _execFile: createMockExecFile() })
-    await assert.rejects(() => manager.create({ cwd: '/tmp' }), /name is required/)
+    await assert.rejects(() => manager.create({ cwd: tmpdir() }), /name is required/)
   })
 
   it('throws when cwd is missing', async () => {
@@ -153,7 +153,7 @@ describe('EnvironmentManager.create()', () => {
   it('throws for invalid containerUser', async () => {
     const manager = new EnvironmentManager({ statePath, _execFile: createMockExecFile() })
     await assert.rejects(
-      () => manager.create({ name: 'test', cwd: '/tmp', containerUser: 'BAD USER' }),
+      () => manager.create({ name: 'test', cwd: tmpdir(), containerUser: 'BAD USER' }),
       /Invalid containerUser/
     )
   })
@@ -165,7 +165,7 @@ describe('EnvironmentManager.create()', () => {
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
     await assert.rejects(
-      () => manager.create({ name: 'fail', cwd: '/tmp' }),
+      () => manager.create({ name: 'fail', cwd: tmpdir() }),
       /Docker daemon not running/
     )
   })
@@ -194,7 +194,7 @@ describe('EnvironmentManager.create()', () => {
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
     await assert.rejects(
-      () => manager.create({ name: 'orphan-test', cwd: '/tmp' }),
+      () => manager.create({ name: 'orphan-test', cwd: tmpdir() }),
       /useradd/
     )
     // Environment should NOT be in the registry
@@ -212,7 +212,7 @@ describe('EnvironmentManager.create()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    await manager.create({ name: 'sec-test', cwd: '/tmp' })
+    await manager.create({ name: 'sec-test', cwd: tmpdir() })
 
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     assert.ok(runCall.args.includes('--cap-drop'))
@@ -229,7 +229,7 @@ describe('EnvironmentManager.create()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'name-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'name-test', cwd: tmpdir() })
 
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const nameIdx = runCall.args.indexOf('--name')
@@ -243,7 +243,7 @@ describe('EnvironmentManager.create()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    await manager.create({ name: 'persist', cwd: '/tmp' })
+    await manager.create({ name: 'persist', cwd: tmpdir() })
 
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     assert.ok(!runCall.args.includes('--rm'), 'persistent containers should NOT use --rm')
@@ -298,14 +298,14 @@ describe('EnvironmentManager.create() — workspacePVC passthrough (#4548)', () 
 
     const workspacePVC = { claimName: 'shared-workspace-pvc', mountPath: '/work', readOnly: true }
 
-    // NOTE: cwd: '/tmp' and workspacePVC are passed together here only because
+    // NOTE: cwd: tmpdir() and workspacePVC are passed together here only because
     // the recording stub does no validation — the manager's only requirement is
     // that cwd is a non-empty string. A real K8sBackend would reject this
     // combination via validateWorkspacePVC() (mutual-exclusion). The manager
     // itself has no opinion on coexistence; enforcement lives in the backend.
     await manager.create({
       name: 'pvc-env',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       workspacePVC,
     })
 
@@ -321,7 +321,7 @@ describe('EnvironmentManager.create() — workspacePVC passthrough (#4548)', () 
     const backend = createRecordingBackend()
     const manager = new EnvironmentManager({ statePath, backend })
 
-    await manager.create({ name: 'no-pvc-env', cwd: '/tmp' })
+    await manager.create({ name: 'no-pvc-env', cwd: tmpdir() })
 
     assert.equal(backend.calls.length, 1)
     assert.equal(
@@ -377,7 +377,7 @@ describe('EnvironmentManager.create() — workspacePVCDefault from config (#4556
     const manager = new EnvironmentManager({ statePath, backend, workspacePVCDefault })
 
     // Caller omits workspacePVC — manager should fill it from the configured default.
-    await manager.create({ name: 'cfg-env', cwd: '/tmp' })
+    await manager.create({ name: 'cfg-env', cwd: tmpdir() })
 
     assert.equal(backend.calls.length, 1)
     assert.deepEqual(
@@ -393,7 +393,7 @@ describe('EnvironmentManager.create() — workspacePVCDefault from config (#4556
     const manager = new EnvironmentManager({ statePath, backend, workspacePVCDefault })
 
     const callerPVC = { claimName: 'per-call-override-pvc', mountPath: '/override', readOnly: true }
-    await manager.create({ name: 'override-env', cwd: '/tmp', workspacePVC: callerPVC })
+    await manager.create({ name: 'override-env', cwd: tmpdir(), workspacePVC: callerPVC })
 
     assert.equal(backend.calls.length, 1)
     assert.deepEqual(
@@ -407,7 +407,7 @@ describe('EnvironmentManager.create() — workspacePVCDefault from config (#4556
     const backend = createRecordingBackend()
     const manager = new EnvironmentManager({ statePath, backend })
 
-    await manager.create({ name: 'no-config-no-caller', cwd: '/tmp' })
+    await manager.create({ name: 'no-config-no-caller', cwd: tmpdir() })
 
     assert.equal(backend.calls.length, 1)
     assert.equal(
@@ -436,7 +436,7 @@ describe('EnvironmentManager.destroy()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'to-destroy', cwd: '/tmp' })
+    const env = await manager.create({ name: 'to-destroy', cwd: tmpdir() })
 
     await manager.destroy(env.id)
 
@@ -452,7 +452,7 @@ describe('EnvironmentManager.destroy()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'event-destroy', cwd: '/tmp' })
+    const env = await manager.create({ name: 'event-destroy', cwd: tmpdir() })
 
     const events = []
     manager.on('environment_destroyed', (e) => events.push(e))
@@ -474,7 +474,7 @@ describe('EnvironmentManager.destroy()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'del-persist', cwd: '/tmp' })
+    const env = await manager.create({ name: 'del-persist', cwd: tmpdir() })
 
     await manager.destroy(env.id)
 
@@ -544,7 +544,7 @@ describe('EnvironmentManager.destroy() — create/destroy TOCTOU (#7575)', () =>
     }
 
     manager = new EnvironmentManager({ statePath, backend })
-    const env = await manager.create({ name: 'toctou', cwd: '/tmp' })
+    const env = await manager.create({ name: 'toctou', cwd: tmpdir() })
     envId = env.id
 
     await manager.destroy(envId)
@@ -571,7 +571,7 @@ describe('EnvironmentManager.destroy() — create/destroy TOCTOU (#7575)', () =>
     }
 
     const manager = new EnvironmentManager({ statePath, backend })
-    const env = await manager.create({ name: 'ok', cwd: '/tmp' })
+    const env = await manager.create({ name: 'ok', cwd: tmpdir() })
 
     // A normal (non-racing) create against a running env still works end-to-end.
     const info = manager.getContainerInfo(env.id)
@@ -596,7 +596,7 @@ describe('EnvironmentManager.destroy() — create/destroy TOCTOU (#7575)', () =>
     }
 
     const manager = new EnvironmentManager({ statePath, backend })
-    const env = await manager.create({ name: 'fail-teardown', cwd: '/tmp' })
+    const env = await manager.create({ name: 'fail-teardown', cwd: tmpdir() })
 
     await assert.rejects(() => manager.destroy(env.id), /docker rm failed/)
 
@@ -635,7 +635,7 @@ describe('EnvironmentManager.destroy() — create/destroy TOCTOU (#7575)', () =>
     }
 
     const manager = new EnvironmentManager({ statePath, backend })
-    const env = await manager.create({ name: 'persist-check', cwd: '/tmp' })
+    const env = await manager.create({ name: 'persist-check', cwd: tmpdir() })
 
     await manager.destroy(env.id)
 
@@ -667,8 +667,8 @@ describe('EnvironmentManager.list() and .get()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    await manager.create({ name: 'env-a', cwd: '/tmp' })
-    await manager.create({ name: 'env-b', cwd: '/tmp' })
+    await manager.create({ name: 'env-a', cwd: tmpdir() })
+    await manager.create({ name: 'env-b', cwd: tmpdir() })
 
     const list = manager.list()
     assert.equal(list.length, 2)
@@ -700,7 +700,7 @@ describe('EnvironmentManager.getContainerInfo()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'info-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'info-test', cwd: tmpdir() })
 
     const info = manager.getContainerInfo(env.id)
     assert.equal(info.containerId, 'info-ctr')
@@ -714,7 +714,7 @@ describe('EnvironmentManager.getContainerInfo()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'stopped', cwd: '/tmp' })
+    const env = await manager.create({ name: 'stopped', cwd: tmpdir() })
 
     // Manually set to stopped
     env.status = 'stopped'
@@ -746,7 +746,7 @@ describe('EnvironmentManager session tracking', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'sessions', cwd: '/tmp' })
+    const env = await manager.create({ name: 'sessions', cwd: tmpdir() })
 
     manager.addSession(env.id, 'session-1')
     manager.addSession(env.id, 'session-2')
@@ -762,7 +762,7 @@ describe('EnvironmentManager session tracking', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'dup', cwd: '/tmp' })
+    const env = await manager.create({ name: 'dup', cwd: tmpdir() })
 
     manager.addSession(env.id, 'session-1')
     manager.addSession(env.id, 'session-1')
@@ -796,7 +796,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-reconnect',
         name: 'reconnect-test',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'reconnect-ctr',
         containerUser: 'chroxy',
@@ -830,7 +830,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-stopped',
         name: 'stopped-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'stopped-ctr',
         containerUser: 'chroxy',
@@ -861,7 +861,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-gone',
         name: 'gone-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'gone-ctr',
         containerUser: 'chroxy',
@@ -892,7 +892,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-event',
         name: 'event-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'event-ctr',
         containerUser: 'chroxy',
@@ -943,7 +943,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-cred-gone',
         name: 'cred-gone-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'pod-cred-gone',
         containerUser: 'chroxy',
@@ -998,7 +998,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-cred-ok',
         name: 'cred-ok-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'pod-cred-ok',
         containerUser: 'chroxy',
@@ -1038,7 +1038,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-token-throw',
         name: 'token-throw-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'chroxy-pod-agent:latest',
         containerId: 'pod-token-throw',
         containerUser: 'root',
@@ -1072,7 +1072,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-stopped-result',
         name: 'stopped-result-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'stopped-ctr-result',
         containerUser: 'chroxy',
@@ -1104,7 +1104,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-status-throw',
         name: 'status-throw-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'gone-ctr-result',
         containerUser: 'chroxy',
@@ -1145,7 +1145,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-cred-undef',
         name: 'cred-undef-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'chroxy-pod-agent:latest',
         containerId: 'pod-cred-undef',
         containerUser: 'root',
@@ -1179,7 +1179,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-cred-null',
         name: 'cred-null-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'chroxy-pod-agent:latest',
         containerId: 'pod-cred-null',
         containerUser: 'root',
@@ -1216,7 +1216,7 @@ describe('EnvironmentManager.reconnect()', () => {
       environments: [{
         id: 'env-no-container',
         name: 'no-container-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: null,
         containerUser: 'chroxy',
@@ -1330,7 +1330,7 @@ describe('EnvironmentManager.create() with compose', () => {
     await assert.rejects(
       () => manager.create({
         name: 'fail-compose',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         compose: '/tmp/docker-compose.yml',
       }),
       /No running containers/
@@ -1369,7 +1369,7 @@ describe('EnvironmentManager.create() with compose', () => {
     await assert.rejects(
       () => manager.create({
         name: 'setup-fail',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         compose: '/tmp/compose.yml',
       }),
       /useradd failed/
@@ -1420,7 +1420,7 @@ describe('EnvironmentManager.destroy() with compose', () => {
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
     const env = await manager.create({
       name: 'destroy-compose',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       compose: '/tmp/compose.yml',
     })
 
@@ -1437,7 +1437,7 @@ describe('EnvironmentManager.destroy() with compose', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'plain-env', cwd: '/tmp' })
+    const env = await manager.create({ name: 'plain-env', cwd: tmpdir() })
 
     await manager.destroy(env.id)
 
@@ -1468,7 +1468,7 @@ describe('EnvironmentManager.snapshot()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'snap-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'snap-test', cwd: tmpdir() })
 
     const snap = await manager.snapshot(env.id, { name: 'after-deps' })
 
@@ -1488,7 +1488,7 @@ describe('EnvironmentManager.snapshot()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'persist-snap', cwd: '/tmp' })
+    const env = await manager.create({ name: 'persist-snap', cwd: tmpdir() })
 
     await manager.snapshot(env.id, { name: 'snap-1' })
     await manager.snapshot(env.id, { name: 'snap-2' })
@@ -1509,7 +1509,7 @@ describe('EnvironmentManager.snapshot()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'stopped-snap', cwd: '/tmp' })
+    const env = await manager.create({ name: 'stopped-snap', cwd: tmpdir() })
     env.status = 'stopped'
 
     await assert.rejects(
@@ -1532,7 +1532,7 @@ describe('EnvironmentManager.snapshot()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'noname-snap', cwd: '/tmp' })
+    const env = await manager.create({ name: 'noname-snap', cwd: tmpdir() })
 
     const snap = await manager.snapshot(env.id)
     assert.equal(snap.name, snap.id)
@@ -1557,7 +1557,7 @@ describe('EnvironmentManager.restore()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'restore-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'restore-test', cwd: tmpdir() })
 
     const snap = await manager.snapshot(env.id, { name: 'pre-restore' })
     mockExec.calls.length = 0
@@ -1596,7 +1596,7 @@ describe('EnvironmentManager.restore()', () => {
     mockExec.calls = []
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'ctr-update', cwd: '/tmp' })
+    const env = await manager.create({ name: 'ctr-update', cwd: tmpdir() })
 
     assert.equal(env.containerId, 'original-ctr')
 
@@ -1615,7 +1615,7 @@ describe('EnvironmentManager.restore()', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'unknown-snap', cwd: '/tmp' })
+    const env = await manager.create({ name: 'unknown-snap', cwd: tmpdir() })
 
     await assert.rejects(
       () => manager.restore(env.id, 'snap-nonexistent'),
@@ -1650,7 +1650,7 @@ describe('EnvironmentManager.destroy() snapshot cleanup', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'cleanup-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'cleanup-test', cwd: tmpdir() })
 
     const snap1 = await manager.snapshot(env.id, { name: 'snap-a' })
     const snap2 = await manager.snapshot(env.id, { name: 'snap-b' })
@@ -1671,7 +1671,7 @@ describe('EnvironmentManager.destroy() snapshot cleanup', () => {
     })
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'no-snap', cwd: '/tmp' })
+    const env = await manager.create({ name: 'no-snap', cwd: tmpdir() })
 
     await manager.destroy(env.id)
 
@@ -1695,6 +1695,26 @@ describe('EnvironmentManager.create() with devcontainer', () => {
   afterEach(() => {
     rmSync(tmpDir, { recursive: true, force: true })
   })
+
+  for (const sidecar of [false, true]) {
+    it(`warns when a ${sidecar ? 'sidecar' : 'nested'} build-only devcontainer falls back to the default image`, async (t) => {
+      const projectDir = join(tmpDir, 'project')
+      mkdirSync(join(projectDir, '.devcontainer'), { recursive: true })
+      const path = sidecar ? join(projectDir, '.devcontainer.json') : join(projectDir, '.devcontainer', 'devcontainer.json')
+      writeFileSync(path, JSON.stringify({ build: { dockerfile: 'PRIVATE_BUILD_INPUT' } }))
+      const warn = t.mock.method(console, 'warn', () => {})
+      const mockExec = createMockExecFile({ results: { run: 'build-fallback-ctr\n', exec: '/usr/local\n' } })
+      const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
+      const env = await manager.create({ name: 'build-fallback', cwd: projectDir, devcontainer: true })
+      assert.equal(env.image, 'node:22-slim')
+      const runCall = mockExec.calls.find(c => c.args[0] === 'run')
+      assert.ok(runCall.args.includes('node:22-slim'))
+      const messages = warn.mock.calls.map(call => call.arguments.join(' '))
+      assert.equal(messages.length, 1)
+      assert.ok(messages[0].endsWith(`devcontainer.json ${realpathSync(path)} declares build without image; persistent environments use the default image`))
+      assert.equal(messages[0].includes('PRIVATE_BUILD_INPUT'), false)
+    })
+  }
 
   it('applies image from devcontainer.json', async () => {
     // Create a .devcontainer/devcontainer.json in a temp project dir
@@ -1862,10 +1882,10 @@ describe('DevContainer mount validation', () => {
     rmSync(projectDir, { recursive: true, force: true })
   })
 
-  it('allows mounts with source inside the project directory', async () => {
+  it('allows project-root mounts and omits subdirectory mounts', async () => {
     const { writeFileSync: writeFile } = await import('fs')
     writeFile(join(projectDir, '.devcontainer', 'devcontainer.json'), JSON.stringify({
-      mounts: [`${projectDir}/subdir:/container/path`],
+      mounts: [`${projectDir}:/container/path`, `${projectDir}/subdir:/container/subdir`],
     }))
 
     const mockExec = createMockExecFile({
@@ -1883,15 +1903,15 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
-    assert.ok(volumeArgs.some(v => v.includes(projectDir + '/subdir')), 'should include mount inside project dir')
+    assert.deepEqual(volumeArgs, [`type=bind,source=${realpathSync(projectDir)},target=/container/path`])
   })
 
   it('rejects mounts with source outside the project directory', async () => {
     const { writeFileSync: writeFile } = await import('fs')
     writeFile(join(projectDir, '.devcontainer', 'devcontainer.json'), JSON.stringify({
-      mounts: ['/etc/passwd:/container/etc/passwd', `${projectDir}/subdir:/container/path`],
+      mounts: ['/etc/passwd:/container/etc/passwd', `${projectDir}/subdir:/container/subdir`, `${projectDir}:/container/path`],
     }))
 
     const mockExec = createMockExecFile({
@@ -1908,10 +1928,10 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('/etc/passwd')), 'should NOT include mount outside project dir')
-    assert.ok(volumeArgs.some(v => v.includes(projectDir + '/subdir')), 'should still include valid mount')
+    assert.deepEqual(volumeArgs, [`type=bind,source=${realpathSync(projectDir)},target=/container/path`])
   })
 
   it('rejects mounts targeting home directory sensitive paths', async () => {
@@ -1940,7 +1960,7 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     // None of the sensitive mounts should be passed through
     assert.ok(!volumeArgs.some(v => v.includes('.ssh')), 'should reject .ssh mount')
@@ -1969,7 +1989,7 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('.ssh')), 'should reject tilde .ssh mount')
     assert.ok(!volumeArgs.some(v => v.includes('.config')), 'should reject tilde .config mount')
@@ -1995,9 +2015,9 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
-    assert.ok(!volumeArgs.some(v => v.startsWith('/etc')), 'should reject /etc mount')
+    assert.ok(!volumeArgs.some(v => v.includes('source=/etc')), 'should reject /etc mount')
   })
 
   it('logs rejected mounts with the attempted path', async () => {
@@ -2024,7 +2044,7 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('/etc/shadow')), 'rejected mount should not appear in docker args')
   })
@@ -2035,7 +2055,8 @@ describe('DevContainer mount validation', () => {
       mounts: [
         `${projectDir}/subdir/../../../../etc/passwd:/container/passwd`,
         `source=${projectDir}/sub/../../../etc/shadow,target=/container/shadow,type=bind`,
-        `${projectDir}/subdir:/container/valid`,
+        `${projectDir}/subdir:/container/subdir`,
+        `${projectDir}:/container/valid`,
       ],
     }))
 
@@ -2053,18 +2074,19 @@ describe('DevContainer mount validation', () => {
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const volumeArgs = []
     for (let i = 0; i < runCall.args.length - 1; i++) {
-      if (runCall.args[i] === '-v') volumeArgs.push(runCall.args[i + 1])
+      if (runCall.args[i] === '--mount') volumeArgs.push(runCall.args[i + 1])
     }
     assert.ok(!volumeArgs.some(v => v.includes('/etc/passwd')), 'should reject .. traversal to /etc/passwd')
     assert.ok(!volumeArgs.some(v => v.includes('/etc/shadow')), 'should reject .. traversal in --mount format')
-    assert.ok(volumeArgs.some(v => v.includes(projectDir + '/subdir')), 'should still include valid mount')
+    assert.deepEqual(volumeArgs, [`type=bind,source=${realpathSync(projectDir)},target=/container/valid`])
   })
 
   it('handles docker-style --mount source=,target= format', async () => {
     const { writeFileSync: writeFile } = await import('fs')
     writeFile(join(projectDir, '.devcontainer', 'devcontainer.json'), JSON.stringify({
       mounts: [
-        `source=${projectDir}/subdir,target=/container/path,type=bind`,
+        `source=${projectDir},target=/container/path,type=bind`,
+        `source=${projectDir}/subdir,target=/container/subdir,type=bind`,
         'source=/etc/passwd,target=/container/passwd,type=bind',
       ],
     }))
@@ -2082,7 +2104,8 @@ describe('DevContainer mount validation', () => {
 
     const runCall = mockExec.calls.find(c => c.args[0] === 'run')
     const allArgs = runCall.args.join(' ')
-    assert.ok(allArgs.includes(projectDir + '/subdir'), 'should include valid mount in --mount format')
+    const mounts = runCall.args.flatMap((arg, i) => arg === '--mount' ? [runCall.args[i + 1]] : [])
+    assert.deepEqual(mounts, [`type=bind,source=${realpathSync(projectDir)},target=/container/path`])
     assert.ok(!allArgs.includes('/etc/passwd'), 'should reject invalid mount in --mount format')
   })
 })
@@ -2139,7 +2162,7 @@ describe('EnvironmentManager concurrency guards', () => {
     mockExec.calls = []
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'mutex-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'mutex-test', cwd: tmpdir() })
 
     // Fire snapshot + destroy concurrently on the same environment
     const [/* snapResult */] = await Promise.allSettled([
@@ -2178,8 +2201,8 @@ describe('EnvironmentManager concurrency guards', () => {
     mockExec.calls = []
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const envA = await manager.create({ name: 'env-a', cwd: '/tmp' })
-    const envB = await manager.create({ name: 'env-b', cwd: '/tmp' })
+    const envA = await manager.create({ name: 'env-a', cwd: tmpdir() })
+    const envB = await manager.create({ name: 'env-b', cwd: tmpdir() })
 
     // Two snapshots on different environments should run in parallel
     await Promise.all([
@@ -2206,7 +2229,7 @@ describe('EnvironmentManager concurrency guards', () => {
     mockExec.calls = []
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'err-mutex', cwd: '/tmp' })
+    const env = await manager.create({ name: 'err-mutex', cwd: tmpdir() })
 
     // First snapshot fails
     await assert.rejects(() => manager.snapshot(env.id, { name: 'fail' }), /commit failed/)
@@ -2270,7 +2293,7 @@ describe('EnvironmentManager.restore() atomic behavior', () => {
     mockExec.calls = []
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'atomic-restore', cwd: '/tmp' })
+    const env = await manager.create({ name: 'atomic-restore', cwd: tmpdir() })
     const snap = await manager.snapshot(env.id, { name: 'checkpoint' })
 
     // Clear tracking
@@ -2318,7 +2341,7 @@ describe('EnvironmentManager.restore() atomic behavior', () => {
     mockExec.calls = []
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'fail-restore', cwd: '/tmp' })
+    const env = await manager.create({ name: 'fail-restore', cwd: tmpdir() })
     const snap = await manager.snapshot(env.id, { name: 'checkpoint' })
 
     removedContainers.length = 0
@@ -2366,7 +2389,7 @@ describe('EnvironmentManager.restore() atomic behavior', () => {
     mockExec.calls = []
 
     const manager = new EnvironmentManager({ statePath, _execFile: mockExec })
-    const env = await manager.create({ name: 'inspect-fail-test', cwd: '/tmp' })
+    const env = await manager.create({ name: 'inspect-fail-test', cwd: tmpdir() })
 
     const snap = await manager.snapshot(env.id, { name: 'pre-inspect-fail' })
 
@@ -2468,7 +2491,7 @@ describe('EnvironmentManager.reconcile()', () => {
       environments: [{
         id: 'env-known',
         name: 'known-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'known-ctr',
         containerUser: 'chroxy',
@@ -2567,7 +2590,7 @@ describe('EnvironmentManager.reconcile()', () => {
       environments: [{
         id: 'env-known',
         name: 'known-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: fullId,
         containerUser: 'chroxy',
@@ -2744,7 +2767,7 @@ describe('EnvironmentManager.reconnect() — reconnectAgentToken delegation (#33
       environments: [{
         id: 'env-k8s-1',
         name: 'k8s-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'chroxy-pod-agent:latest',
         containerId: 'chroxy-env-k8s-1',
         containerUser: 'root',
@@ -2779,7 +2802,7 @@ describe('EnvironmentManager.reconnect() — reconnectAgentToken delegation (#33
       environments: [{
         id: 'env-k8s-err',
         name: 'k8s-err',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'chroxy-pod-agent:latest',
         containerId: 'chroxy-env-k8s-err',
         containerUser: 'root',
@@ -2820,7 +2843,7 @@ describe('EnvironmentManager.reconnect() — reconnectAgentToken delegation (#33
       environments: [{
         id: 'env-docker-1',
         name: 'docker-env',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         containerId: 'abc123',
         containerUser: 'chroxy',
