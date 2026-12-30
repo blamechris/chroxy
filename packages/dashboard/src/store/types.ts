@@ -361,6 +361,7 @@ export interface FileContent {
   size: number | null;
   truncated: boolean;
   error: string | null;
+  errorCode?: string;
   // #6502 — the request nonce echoed from the originating `read_file`, used to
   // drop replies from superseded requests. Null when the server didn't echo one.
   requestId: string | null;
@@ -1872,7 +1873,7 @@ export interface ConnectionState {
   mcpResources: MCPResourceItem[] | null;
   // #6473 — a Cmd+P quick-open request the FileBrowserPanel watches: open this
   // path in the viewer. The nonce lets repeated opens of the same path re-fire.
-  fileBrowserPendingOpen: { path: string; line?: number; nonce: number } | null;
+  fileBrowserPendingOpen: { path: string; line?: number; nonce: number; content?: FileContent } | null;
   // #6476 — whole-workspace symbol table for the symbol-search modal (a path===null
   // snapshot). Separate from the per-file `symbols` (#6472) so they don't clobber.
   workspaceSymbols: ServerSymbolsSnapshotMessage | null;
@@ -2321,7 +2322,7 @@ export interface ConnectionState {
   // #6473 — open a file in the FileBrowserPanel viewer (switches to the Files view
   // and signals the panel via fileBrowserPendingOpen). Used by Cmd+P quick-open.
   // #6476 — optional `line` scrolls the viewer to that 1-indexed line after load.
-  openFileInBrowser: (path: string, line?: number) => void;
+  openFileInBrowser: (path: string, line?: number, content?: FileContent) => void;
   // #7363 (part 2) — open a path named in chat: probe-read it first and call
   // `openFileInBrowser` only when the read succeeds; otherwise one warning notice
   // naming `written` (the path as the message wrote it) and the view stays.
@@ -2329,6 +2330,7 @@ export interface ConnectionState {
   // True when a `file_content` reply is a chat-open probe's (consumed here, never
   // handed to the viewer's callback).
   settleChatOpenProbe: (content: FileContent) => boolean;
+  settleChatOpenError: (requestId: unknown) => boolean;
   // #6476 — request the whole-workspace symbol table for the symbol-search modal.
   requestWorkspaceSymbols: () => void;
   // #6475 — resolve a clicked symbol NAME to its definition (go-to-definition).

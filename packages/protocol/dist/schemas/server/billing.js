@@ -125,6 +125,7 @@ export const ServerStdinDroppedTotalsSchema = z.object({
 });
 export const ServerErrorSchema = z.object({
     type: z.literal('server_error'),
+    requestId: z.string().max(200).optional(),
     category: z.string().optional(),
     message: z.string(),
     recoverable: z.boolean(),

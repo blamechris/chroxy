@@ -81,6 +81,12 @@ export declare const ServerDiffResultSchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const ServerFileContentSchema: z.ZodObject<{
     type: z.ZodLiteral<"file_content">;
+    errorCode: z.ZodOptional<z.ZodEnum<{
+        not_found: "not_found";
+        is_directory: "is_directory";
+        outside_project: "outside_project";
+        access_denied: "access_denied";
+    }>>;
     path: z.ZodNullable<z.ZodString>;
     content: z.ZodNullable<z.ZodString>;
     language: z.ZodNullable<z.ZodString>;

@@ -617,11 +617,11 @@ function _isSecureRequest(req) {
  *   { type: 'multi_question_intervention', toolUseId, questionCount, reason, timestamp } — chroxy permission-hook denied a multi-question AskUserQuestion (#4653)
  *   { type: 'server_shutdown', reason, restartEtaMs } — server shutting down (reason: 'restart'|'shutdown')
  *   { type: 'server_status', message, phase?, tunnelMode?, tunnelUrl?, attempt?, maxAttempts? }               — non-error status update (e.g., recovery)
- *   { type: 'server_error', category?, message, recoverable, correlationId?, sessionId? } — server-side error forwarded to app
+ *   { type: 'server_error', category?, message, recoverable, correlationId?, sessionId?, requestId? } — server-side error forwarded to app
  *   { type: 'directory_listing', path, parentPath, entries, error, requestId? } — directory listing response for file browser (requestId echoes the request's, when it carried one)
  *   { type: 'git_repo_check_result', path, isGitRepo, requestId? } — is the New Session dir a git repo (true/false, null = cannot tell) (#8972)
  *   { type: 'file_listing', path, parentPath, entries, error } — file browser listing response
- *   { type: 'file_content', path, content, language, size, truncated, error, requestId? } — file content response
+ *   { type: 'file_content', path, content, language, size, truncated, error, errorCode?, requestId? } — file content response (errorCode names a specially worded refusal, #9749)
  *   { type: 'symbols_snapshot', path, symbols: [{ name, kind, file, line, exported }], truncated, error } — #6471 workspace symbol table (opt-in IDE, features.ide; dashboard-only v1)
  *   { type: 'symbol_location', symbol, file, line, error } — #6475 go-to-definition result (opt-in IDE, features.ide; dashboard-only v1)
  *   { type: 'code_search_results', query, results: [{ file, line, column, text }], truncated, error } — #6474 find-in-project results (opt-in IDE, features.ide; dashboard-only v1)
@@ -681,7 +681,7 @@ function _isSecureRequest(req) {
  *   { type: 'pair_pending', requestId, deviceName, verifyCode, expiresAt } — pairing-approval fan-out (#5510) to HOST-LEVEL (unbound) surfaces only; carries the verify code to COMPARE and the attacker-controlled (schema-capped, plain-text) deviceName. Bound/session-scoped clients never receive it.
  *   { type: 'pair_result', requestId, ok, token?, reason? } — pairing-approval terminal result (#5510) to the requester over its still-open connection. On approve `ok: true` + the unbound (host-authority) session token, delivered exactly once and never logged; on deny/expire/disconnect `ok: false` + reason.
  *   { type: 'pair_resolved', requestId, reason } — pairing-approval retraction (#5510) to host-level surfaces so every banner drops a request that was approved/denied/expired/disconnected elsewhere.
- *   { type: 'rate_limited', message, retryAfterMs }                   — client rate-limited
+ *   { type: 'rate_limited', message, retryAfterMs, requestId? }       — client rate-limited (requestId echoes a refused read_file's, #9749)
  *   { type: 'agent_spawned', sessionId, toolUseId, description, startedAt } — a Task/Agent subagent spawned. #7340: the field list here read `agentId, parentToolId, model` — three names the emitter has never sent (see event-normalizer's `agent_spawned`); corrected alongside the lifecycle fix. `toolUseId` is the spawning tool_use block's id, and is the key `agent_completed` / `agent_event` correlate on.
  *   { type: 'agent_completed', sessionId, toolUseId }    — that subagent reached a terminal state: the provider's own terminal signal (the CLI/SDK `task_notification`, byok's child returning, or a cancel), or turn end, whichever comes first. Turn end completes every tracked subagent EXCEPT one whose backgrounding the provider itself confirmed (#7340) — those outlive their turn deliberately, and `task_notification` is then their only finalizer. The exemption applies on the claude-cli path only, where a persistent child can still deliver it; see `_clearMessageState` in base-session.js.
  *   { type: 'agent_event', sessionId, parentToolUseId, eventType, payload } — Task subagent intermediate wire event re-emit (#5016, transient; eventType is one of `tool_start` / `tool_input_delta` / `tool_result` / `stream_delta`)
@@ -3188,6 +3188,10 @@ export class WsServer {
       return
     }
 
+    // A read rejected before its handler must still be correlated by the viewer.
+    const fileRequest = msg.type === 'read_file' && typeof msg.requestId === 'string' && msg.requestId.length <= 200
+      ? { requestId: msg.requestId } : {}
+
     // Rate limiting — permission/question responses use a relaxed separate limiter (60/min).
     // client.rateLimitKey is the trusted rate-limit identity: CF-Connecting-IP when the
     // connection arrived via the loopback (cloudflared), otherwise the raw socket address.
@@ -3209,7 +3213,7 @@ export class WsServer {
     } else {
       const { allowed, retryAfterMs } = this._rateLimiter.check(client.rateLimitKey)
       if (!allowed) {
-        this._send(ws, { type: 'rate_limited', retryAfterMs, message: 'Too many messages. Please slow down.' })
+        this._send(ws, { type: 'rate_limited', ...fileRequest, retryAfterMs, message: 'Too many messages. Please slow down.' })
         this._sendPreviewRefusal(ws, msg, 'Preview request was not admitted. Wait for the message limit to reset, then request a new preview')
         return
       }
@@ -3251,7 +3255,7 @@ export class WsServer {
     if (!parsed.success) {
       const details = parsed.error.issues.map(i => i.message).join(', ')
       log.warn(`[${correlationId}] Invalid message from ${client.id}: ${details}`)
-      this._send(ws, { type: 'error', code: 'INVALID_MESSAGE', correlationId, message: describeSchemaRejection(parsed.error.issues), details })
+      this._send(ws, { type: 'error', ...fileRequest, code: 'INVALID_MESSAGE', correlationId, message: describeSchemaRejection(parsed.error.issues), details })
       this._sendPreviewRefusal(ws, msg, 'Invalid preview request; check the service port and reconnect to this session')
       return
     }
@@ -3273,7 +3277,7 @@ export class WsServer {
         return
       }
       log.error(`[${correlationId}] Handler error for ${validatedMsg.type}: ${err.message}`)
-      this._send(ws, { type: 'server_error', correlationId, message: err.message, recoverable: true })
+      this._send(ws, { type: 'server_error', ...fileRequest, correlationId, message: err.message, recoverable: true })
     }
   }
 

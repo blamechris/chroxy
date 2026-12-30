@@ -44,7 +44,7 @@ const OTHER_REPO = '/Users/me/Projects/other'
 const COUNTS = { scanned: 412, summarized: 12, fresh: 398, skipped: 2 }
 
 function createMockStore(initial: Partial<ConnectionState>) {
-  let state = initial as ConnectionState
+  let state = { settleChatOpenError: () => false, ...initial } as ConnectionState
   return {
     getState: () => state,
     setState: (s: Partial<ConnectionState> | ((prev: ConnectionState) => Partial<ConnectionState>)) => {

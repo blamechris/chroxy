@@ -1,12 +1,13 @@
 /**
  * #7363 (part 2) — an open from chat asks the server first. Real store, real
- * message handler. The probe read has its own request id, is never the viewer's
- * "latest" read, and its reply never reaches the viewer's callback; the view
- * moves only when the read succeeds.
+ * message handler. The read has its own request id and only becomes the
+ * viewer's latest read on success, when its content is handed off; its reply
+ * never reaches the viewer's callback.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { useConnectionStore } from './connection'
 import { handleMessage, stopHeartbeat } from './message-handler'
+import { FILE_READ_ERRORS } from '@chroxy/protocol'
 import { createEmptyConnectionReadings, createEmptySessionState } from './utils'
 
 type Frame = Record<string, unknown>
@@ -62,7 +63,7 @@ describe('openFileFromChat (#7363 part 2)', () => {
     expect(openSpy).not.toHaveBeenCalled()
     reply(probeId())
     expect(openSpy).toHaveBeenCalledTimes(1)
-    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 12)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 12, expect.objectContaining({ content: 'x', requestId: probeId() }))
     expect(notices()).toEqual([])
   })
 
@@ -77,9 +78,9 @@ describe('openFileFromChat (#7363 part 2)', () => {
 
   describe('a failed read: one warning, the view and the open file untouched', () => {
     it.each([
-      ['File not found', 'Could not open "docs/missing.md": file not found.'],
-      ['Cannot read a directory', 'Could not open "docs/missing.md": it is a folder, not a file.'],
-      ['Access denied: file reading is restricted to the project directory', 'Could not open "docs/missing.md": the server refused it (file reading is restricted to the project directory).'],
+      [FILE_READ_ERRORS.NOT_FOUND, 'Could not open "docs/missing.md": file not found.'],
+      [FILE_READ_ERRORS.DIRECTORY, 'Could not open "docs/missing.md": it is a folder, not a file.'],
+      [FILE_READ_ERRORS.OUTSIDE_PROJECT, 'Could not open "docs/missing.md": the server refused it (file reading is restricted to the project directory).'],
       ['File too large (max 512KB)', 'Could not open "docs/missing.md": File too large (max 512KB).'],
     ])('%s', (serverError, message) => {
       useConnectionStore.setState({
@@ -157,7 +158,7 @@ describe('openFileFromChat (#7363 part 2)', () => {
     expect(openSpy).not.toHaveBeenCalled()
     reply(second)
     expect(openSpy).toHaveBeenCalledTimes(1)
-    expect(openSpy).toHaveBeenCalledWith('/work/app/two.ts', undefined)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/two.ts', undefined, expect.objectContaining({ content: 'x' }))
   })
 
   it('a session switch drops the pending open: its reply opens nothing and says nothing', () => {
@@ -178,7 +179,7 @@ describe('openFileFromChat (#7363 part 2)', () => {
     useConnectionStore.setState({ activeSessionId: 's2' } as never)
     useConnectionStore.setState({ activeSessionId: 's1' } as never)
     reply(id)
-    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 5)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 5, expect.objectContaining({ content: 'x' }))
   })
 
   it('a failure reply after a session switch gives no notice either', () => {
@@ -189,7 +190,7 @@ describe('openFileFromChat (#7363 part 2)', () => {
     expect(notices()).toEqual([])
   })
 
-  it('the probe reply never reaches the viewer callback and never changes lastFileContentRequestId', () => {
+  it('a successful probe becomes the latest read without reaching the viewer callback', () => {
     const viewer = vi.fn()
     useConnectionStore.setState({ _fileContentCallback: viewer, lastFileContentRequestId: '41' } as never)
     get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
@@ -202,7 +203,7 @@ describe('openFileFromChat (#7363 part 2)', () => {
     // control: the viewer's own reply still gets through
     reply('41')
     expect(viewer).toHaveBeenCalledTimes(1)
-    expect(get().lastFileContentRequestId).toBe('41')
+    expect(get().lastFileContentRequestId).toMatch(/^chat-open-/)
   })
 
   it('a superseded probe reply also stays away from the viewer', () => {
@@ -232,5 +233,60 @@ describe('openFileFromChat (#7363 part 2)', () => {
     get().openFileFromChat('/work/app/other.ts', undefined, 'other.ts')
     reply(probeId(), 'File not found')
     expect(notices()).toHaveLength(2)
+  })
+})
+
+
+describe('correlated chat-open refusals (#9749)', () => {
+  it.each(['error', 'session_error', 'rate_limited', 'server_error'])(
+    '%s ends the open immediately with one refusal notice and no timeout', (type) => {
+      vi.useFakeTimers()
+      get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
+      const id = probeId()
+      handleMessage({ type, requestId: id, code: 'INVALID_MESSAGE', message: 'refused /private/path', recoverable: true, retryAfterMs: 1000 }, ctx() as never)
+      expect(notices()).toEqual(['Could not open "a.ts": the server refused it.'])
+      expect(vi.getTimerCount()).toBe(0)
+      vi.advanceTimersByTime(20000)
+      reply(id)
+      expect(notices()).toHaveLength(1)
+      expect(openSpy).not.toHaveBeenCalled()
+    },
+  )
+
+  it('leaves unrelated errors visible and keeps waiting for its own reply', () => {
+    vi.useFakeTimers()
+    get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
+    handleMessage({ type: 'error', requestId: 'other', code: 'OTHER', message: 'Other request failed' }, ctx() as never)
+    expect(notices()).toEqual(['Other request failed'])
+    expect(vi.getTimerCount()).toBe(1)
+    reply(probeId())
+    expect(openSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops superseded refusals and refusals after a session switch', () => {
+    vi.useFakeTimers()
+    get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
+    const first = probeId()
+    get().openFileFromChat('/work/app/b.ts', undefined, 'b.ts')
+    handleMessage({ type: 'error', requestId: first, message: 'refused' }, ctx() as never)
+    expect(notices()).toEqual([])
+    expect(vi.getTimerCount()).toBe(1)
+    useConnectionStore.setState({ activeSessionId: 's2' })
+    handleMessage({ type: 'rate_limited', requestId: probeId(), message: 'slow down', retryAfterMs: 1000 }, ctx() as never)
+    expect(notices()).toEqual([])
+    useConnectionStore.setState({ activeSessionId: 's1' })
+    reply(probeId())
+    expect(openSpy).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['not_found', 'file not found.'],
+    ['is_directory', 'it is a folder, not a file.'],
+    ['outside_project', 'the server refused it (file reading is restricted to the project directory).'],
+    ['access_denied', 'the server refused it.'],
+  ])('uses the server reason code %s independently of its prose', (errorCode, reason) => {
+    get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
+    handleMessage({ type: 'file_content', requestId: probeId(), error: 'Changed server wording', errorCode }, ctx() as never)
+    expect(notices()).toEqual([`Could not open "a.ts": ${reason}`])
   })
 })

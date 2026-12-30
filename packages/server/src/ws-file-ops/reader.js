@@ -3,7 +3,7 @@ import { stat, mkdir, realpath } from 'fs/promises'
 import { stillAuthorized } from '../connection-authority.js'
 import { constants as fsConstants } from 'fs'
 import { resolve, normalize, extname } from 'path'
-import { GET_DIFF_BASE_MAX_LENGTH } from '@chroxy/protocol'
+import { FILE_READ_ERRORS, fileReadErrorCode, GET_DIFF_BASE_MAX_LENGTH } from '@chroxy/protocol'
 import { parseDiff, diffFileHeaderPaths } from '../diff-parser.js'
 import { GIT } from '../git.js'
 import { sessionGitConfigArgs, assertSessionGitConfig, execFileWithGitConfig as execFileAsync } from '../git-hardening.js'
@@ -36,7 +36,7 @@ async function refuseNonRegular(fh) {
 const READ_UNRESOLVABLE_REASONS = {
   EACCES: 'Permission denied',
   EPERM: 'Permission denied',
-  ENOTDIR: 'File not found',
+  ENOTDIR: FILE_READ_ERRORS.NOT_FOUND,
 }
 
 // #8016 — the same, for write_file and append_memory.
@@ -177,9 +177,14 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
   async function readFileContent(ws, requestedPath, sessionCwd, requestId) {
     // Attach the request nonce (when present) to every file_content reply so a
     // superseded read can be dropped client-side without echoed-path matching.
-    const send = requestId === undefined
-      ? (payload) => sendFn(ws, payload)
-      : (payload) => sendFn(ws, { ...payload, requestId })
+    const send = (payload) => {
+      const errorCode = fileReadErrorCode(payload.error)
+      sendFn(ws, {
+        ...payload,
+        ...(errorCode ? { errorCode } : {}),
+        ...(requestId === undefined ? {} : { requestId }),
+      })
+    }
     if (!sessionCwd) {
       send({
         type: 'file_content',
@@ -250,7 +255,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
               language: null,
               size: null,
               truncated: false,
-              error: 'Access denied: file reading is restricted to the project directory',
+              error: FILE_READ_ERRORS.OUTSIDE_PROJECT,
             })
             return
           }
@@ -279,7 +284,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
             language: null,
             size: null,
             truncated: false,
-            error: 'File not found',
+            error: FILE_READ_ERRORS.NOT_FOUND,
           })
           return
         }
@@ -300,7 +305,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
           size: null,
           truncated: false,
           error: await unresolvablePathError(err, absPath, cwdReal, READ_UNRESOLVABLE_REASONS,
-            'Access denied: file reading is restricted to the project directory'),
+            FILE_READ_ERRORS.OUTSIDE_PROJECT),
         })
         return
       }
@@ -314,7 +319,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
           language: null,
           size: null,
           truncated: false,
-          error: 'Access denied: file reading is restricted to the project directory',
+          error: FILE_READ_ERRORS.OUTSIDE_PROJECT,
         })
         return
       }
@@ -346,7 +351,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
           language: null,
           size: null,
           truncated: false,
-          error: 'Cannot read a directory',
+          error: FILE_READ_ERRORS.DIRECTORY,
         })
         return
       }
@@ -404,7 +409,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
               language: null,
               size: null,
               truncated: false,
-              error: 'Access denied: file reading is restricted to the project directory',
+              error: FILE_READ_ERRORS.OUTSIDE_PROJECT,
             })
             return
           }
@@ -466,7 +471,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       })
     } catch (err) {
       log.error(`read_file failed: ${truncateForLog(err.message)}`)
-      const errorMessage = fileOpErrorMessage(err, 'Operation failed', { ENOENT: 'File not found' })
+      const errorMessage = fileOpErrorMessage(err, 'Operation failed', { ENOENT: FILE_READ_ERRORS.NOT_FOUND })
 
       send({
         type: 'file_content',

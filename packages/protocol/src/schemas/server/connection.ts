@@ -349,9 +349,10 @@ export const ServerKeyExchangeOkSchema = z.object({
 })
 
 // #6332: throttle notice (ws-server.js) — the client should back off for
-// `retryAfterMs` before retrying. Identical field set at both emit sites.
+// `retryAfterMs` before retrying. A refused read_file echoes its requestId.
 export const ServerRateLimitedSchema = z.object({
   type: z.literal('rate_limited'),
+  requestId: z.string().max(200).optional(),
   retryAfterMs: z.number(),
   message: z.string(),
 })

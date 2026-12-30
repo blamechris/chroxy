@@ -12,7 +12,7 @@ import { setStore, handleMessage, setConnectionContext } from './message-handler
 import type { ConnectionState } from './types'
 
 function createMockStore(initialState: Partial<ConnectionState>) {
-  let state = initialState as ConnectionState
+  let state = { settleChatOpenError: () => false, ...initialState } as ConnectionState
   return {
     getState: () => state,
     setState: (
