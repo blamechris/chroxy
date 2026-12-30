@@ -10,8 +10,10 @@ import { spawnWithGitConfigSync } from './git-hardening.js'
  * `git rev-parse HEAD` is run at the repo root derived from this file's
  * location, and the answer is accepted only if git says that directory IS the
  * top level of a checkout: a server installed under `node_modules` inside some
- * other project would otherwise report THAT project's HEAD. If git is refused
- * or fails, read only that root's git metadata as bounded text (#10191).
+ * other project would otherwise report THAT project's HEAD. Only when git is
+ * unavailable (including the isolated-session boundary in #10191) do we read
+ * that root's git metadata as bounded text. Definite refusals are terminal;
+ * the text fallback also refuses config that could relocate the working tree.
  * An unresolvable checkout is `null`; this never throws.
  * A writer to this checkout's .git can choose the fallback's 40-hex SHA; the
  * git probe trusts the same mutable metadata, and that writer could change the
@@ -23,10 +25,14 @@ import { fileURLToPath } from 'node:url'
 import { CHROXY_INHERITED_SESSION_ENV, CHROXY_SECRET_DENYLIST, stripInheritedChroxySecrets } from './utils/spawn-env.js'
 import { isPathWithin } from './utils/path-containment.js'
 import { readBoundedFile } from './utils/small-file.js'
+import { ISOLATED_GIT_ERROR } from './session-isolation.js'
 
 const FULL_SHA = /^[0-9a-f]{40}$/
 const METADATA_CAP = 4096
+const CONFIG_CAP = 1024 * 1024
 const PACKED_REFS_CAP = 1024 * 1024
+const GIT_UNAVAILABLE = Symbol('git unavailable')
+const GIT_UNAVAILABLE_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOEXEC', 'ETIMEDOUT'])
 
 /**
  * @param {string} dir - the directory that must be the root of a git checkout
@@ -36,7 +42,10 @@ const PACKED_REFS_CAP = 1024 * 1024
 export function resolveRepoCommit(dir, { spawn = spawnWithGitConfigSync } = {}) {
   // One retry: a CPU spike at restart can time a single attempt out, and a good
   // build that reports `commit: null` is judged unverified and rolled back.
-  return attempt(dir, spawn) ?? attempt(dir, spawn) ?? resolveRepoCommitFromFiles(dir)
+  const first = attempt(dir, spawn)
+  if (first !== GIT_UNAVAILABLE) return first
+  const second = attempt(dir, spawn)
+  return second === GIT_UNAVAILABLE ? resolveRepoCommitFromFiles(dir) : second
 }
 
 // Realpath every existing ancestor even when a loose ref is absent: a missing
@@ -76,8 +85,61 @@ function validRef(ref) {
     ref.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'))
 }
 
+// Trim spaces and tabs with index scans: a regex trim backtracks over long
+// interior blank runs, which a 1 MiB config line would make quadratic.
+function trimBlanks(text) {
+  let start = 0
+  let end = text.length
+  while (start < end && (text[start] === ' ' || text[start] === '\t')) start++
+  while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--
+  return text.slice(start, end)
+}
+
+// Parse a conservative, single-line subset of git config. Continuations and
+// unfamiliar syntax are refused rather than risking a hidden layout setting.
+function hasSafeWorktreeConfig(text, { allowBare = false } = {}) {
+  // Missing config is allowed, as in the existing linked-worktree validation.
+  if (text === null) return true
+  text = text.replace(/^\ufeff/, '')
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]/.test(text) || /\r(?!\n)/.test(text)) return false
+  let section
+  for (const raw of text.split(/\r?\n/)) {
+    const line = trimBlanks(raw)
+    if (!line || /^[#;]/.test(line)) continue
+    if (line.startsWith('[')) {
+      const match = /^\[([a-z0-9-]+(?:\.[a-z0-9.-]+)?)(?:[ \t]+"(?:[^"\\\r\n]|\\["\\])*")?[ \t]*\][ \t]*(?:[#;].*)?$/i.exec(line)
+      if (!match) return false
+      // Both quoted and legacy dotted subsections are treated conservatively.
+      section = match[1].split('.')[0].toLowerCase()
+      if (section === 'include' || section === 'includeif') return false
+      continue
+    }
+    const match = /^([a-z][a-z0-9-]*)[ \t]*(?:=[ \t]*(.*)|(?:[#;].*)?)$/i.exec(line)
+    if (!section || !match || (section === 'core' && match[1].toLowerCase() === 'worktree')) return false
+    let quoted = false
+    let parsedValue = ''
+    const value = match[2] ?? ''
+    for (let i = 0; i < value.length; i++) {
+      const char = value[i]
+      if (char === '\\') {
+        const escaped = { '\\': '\\', '"': '"', n: '\n', t: '\t', b: '\b' }[value[++i]]
+        if (escaped === undefined) return false
+        parsedValue += escaped
+      } else if (char === '"') quoted = !quoted
+      else if (!quoted && (char === '#' || char === ';')) break
+      else if (char === '\r') return false
+      else parsedValue += char
+    }
+    if (quoted) return false
+    // A valueless boolean is true; only explicit false values describe a working tree.
+    if (!allowBare && section === 'core' && match[1].toLowerCase() === 'bare' &&
+        (match[2] === undefined || !/^(?:false|no|off|0|)$/i.test(parsedValue.trim()))) return false
+  }
+  return true
+}
+
 /**
- * Resolve only this checkout root, without executing git or reading config.
+ * Resolve only this checkout root, without executing git or following includes.
  * A linked worktree must have both a reciprocal gitdir pointer and the standard
  * common-dir/worktrees/<id> layout before its shared refs can be read.
  * Reads require bounded regular files; realpath checks containment at read time.
@@ -105,6 +167,12 @@ export function resolveRepoCommitFromFiles(dir) {
       if (!isSameDirectory(dirname(dirname(gitDir)), commonDir) ||
           !isSameDirectory(dirname(gitDir), resolve(commonDir, 'worktrees'))) return null
     } else if (!stat.isDirectory() || stat.isSymbolicLink()) return null
+    // Directory-form gitdirs with a commondir use a different config/ref layout.
+    else if (readGitText(gitDir, 'commondir') !== null) return null
+
+    // A verified linked worktree is non-bare even when its common repository is bare.
+    if (!hasSafeWorktreeConfig(readGitText(commonDir, 'config', CONFIG_CAP), { allowBare: stat.isFile() }) ||
+        !hasSafeWorktreeConfig(readGitText(gitDir, 'config.worktree', CONFIG_CAP))) return null
 
     const head = singleLine(readGitText(gitDir, 'HEAD'))
     if (FULL_SHA.test(head ?? '')) return head
@@ -182,14 +250,29 @@ function attempt(dir, spawn) {
     const r = spawn('git', ['rev-parse', '--show-toplevel', 'HEAD'], {
       cwd: dir, encoding: 'utf8', timeout: 5000, env: buildGitEnv(), stdio: ['ignore', 'pipe', 'ignore'],
     })
-    if (!r || r.error || r.status !== 0 || typeof r.stdout !== 'string') return null
-    const [top, sha, ...extra] = r.stdout.trim().split('\n')
+    if (!r) return null
+    if (r.error) return gitUnavailable(r.error) ? GIT_UNAVAILABLE : null
+    if (r.status === null && r.signal) return GIT_UNAVAILABLE
+    if (r.status !== 0 || typeof r.stdout !== 'string') return null
+    const [top, sha, ...extra] = r.stdout.replace(/\r?\n$/, '').split(/\r?\n/)
     if (extra.length > 0 || !FULL_SHA.test(sha ?? '')) return null
     if (!isSameDirectory(top, dir)) return null
     return sha
-  } catch {
-    return null
+  } catch (err) {
+    return gitUnavailable(err) ? GIT_UNAVAILABLE : null
   }
+}
+
+function gitUnavailable(err) {
+  // #10191's boundary prevents git from running at all. Other wrapper refusals,
+  // nonzero exits and unclassified config-read failures cannot certify a commit.
+  if (typeof err?.message === 'string' && err.message.startsWith(ISOLATED_GIT_ERROR)) return true
+  // The config wrapper preserves the original spawn failure as its cause.
+  const failure = err?.cause ?? err
+  // A filesystem error while preparing config is not a git spawn failure.
+  if (failure?.syscall && !/^spawn(?:Sync)?(?: |$)/.test(failure.syscall)) return false
+  return GIT_UNAVAILABLE_CODES.has(failure?.code) ||
+    (failure?.status === null && Boolean(failure?.signal))
 }
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')

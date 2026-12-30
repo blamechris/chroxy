@@ -72,6 +72,133 @@ describe('daemon commit from text (#10191)', () => {
     assert.equal(resolve(), SHA)
   })
 
+  it('accepts ordinary config and missing config files', () => {
+    put(join(gitDir, 'HEAD'), SHA)
+    assert.equal(resolve(), SHA)
+    put(join(gitDir, 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote "origin"]\n\turl = "https://example.invalid/repo#name" # comment\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n')
+    assert.equal(resolve(), SHA)
+    put(join(gitDir, 'config.worktree'), '[core]\n\tfilemode\n')
+    assert.equal(resolve(), SHA)
+  })
+
+  for (const file of ['config', 'config.worktree']) {
+    it(`accepts a large realistic ${file} with many tracked branches`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      const config = '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\thooksPath = .git/hooks\n[remote "origin"]\n\turl = https://example.invalid/repo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' +
+        Array.from({ length: 1400 }, (_, i) => `[branch "topic-${i}"]\n\tremote = origin\n\tmerge = refs/heads/topic-${i}\n`).join('')
+      assert.ok(Buffer.byteLength(config) > 90 * 1024, 'the fixture exceeds the metadata cap by a realistic margin')
+      put(join(gitDir, file), config)
+      assert.equal(resolve(), SHA)
+    })
+
+    it(`checks a near-cap ${file} line with a long interior blank run in linear time`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      // A backtracking trim takes minutes on this input; the bound only catches that.
+      put(join(gitDir, file), `[core]\n\tbare = false\n[remote "origin"]\n\turl = a${' '.repeat(1000 * 1000)}b\n`)
+      const started = process.hrtime.bigint()
+      assert.equal(resolve(), SHA)
+      assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 5000, 'config validation finished within 5 s')
+    })
+
+    it(`accepts one leading UTF-8 BOM in ${file}`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      put(join(gitDir, file), '\ufeff[core]\n\tbare = false\n')
+      assert.equal(resolve(), SHA)
+      put(join(gitDir, file), '\ufeff[core]\n\tworktree = /elsewhere\n')
+      assert.equal(resolve(), null)
+    })
+
+    for (const bare of ['true', 'YES', 'On', '1', '"TrUe" # comment', 'true ; comment', undefined]) {
+      it(`refuses ${file} core.bare ${bare ?? '(valueless)'} for an ordinary checkout`, () => {
+        put(join(gitDir, 'HEAD'), SHA)
+        put(join(gitDir, file), `[CoRe]\n\tBaRe${bare === undefined ? '' : ` = ${bare}`}\n`)
+        assert.equal(resolve(), null)
+      })
+    }
+
+    it(`accepts ${file} core.bare=false for an ordinary checkout`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      put(join(gitDir, file), '[core]\n\tbare = false\n')
+      assert.equal(resolve(), SHA)
+    })
+  }
+
+  it('accepts a linked worktree whose common repository is bare', () => {
+    const common = worktree()
+    put(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n')
+    put(join(common, 'refs/heads/main'), SHA)
+    put(join(common, 'config'), '[core]\n\tbare = true\n')
+    assert.equal(resolve(), SHA)
+    put(join(gitDir, 'config.worktree'), '[core]\n\tbare = false\n')
+    assert.equal(resolve(), SHA)
+    put(join(gitDir, 'config.worktree'), '[core]\n\tbare = true\n')
+    assert.equal(resolve(), null)
+  })
+
+  for (const absolute of [false, true]) {
+    it(`refuses a directory-form .git with ${absolute ? 'absolute' : 'relative'} commondir`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      assert.equal(resolve(), SHA)
+      const common = join(root, 'common')
+      put(join(common, 'config'), '[core]\n\tbare = false\n')
+      put(join(gitDir, 'commondir'), `${absolute ? common : relative(gitDir, common)}\n`)
+      assert.equal(resolve(), null)
+    })
+  }
+
+  for (const config of [
+    '[core]\nworktree = /elsewhere\n',
+    '[Core]\nWorkTree = /elsewhere\n',
+    '[core ""]\nworktree = /elsewhere\n',
+    '[core "other"]\nworktree = /elsewhere\n',
+    '[CORE.old]\nWORKTREE = /elsewhere\n',
+    '[include]\npath = /elsewhere\n',
+    '[IncludeIf "gitdir:/somewhere/"]\npath = /elsewhere\n',
+    '[include]\n',
+    '[core\nworktree = /elsewhere\n',
+    'worktree = /elsewhere\n',
+    '[core]\ninvalid key = value\n',
+    '[core]\nvalue = "unterminated\n',
+    '[core]\nvalue = bad\\q\n',
+    '[core]\nvalue = continued\\\n[core]\nworktree = /elsewhere\n',
+    '[core]\nvalue = x\0\n',
+    '# oversized' + 'x'.repeat(1024 * 1024),
+  ]) {
+    for (const file of ['config', 'config.worktree']) {
+      it(`refuses unsafe ${file} ${JSON.stringify(config.slice(0, 65))} with valid HEAD`, () => {
+        put(join(gitDir, 'HEAD'), SHA)
+        put(join(gitDir, file), config)
+        assert.equal(resolve(), null)
+        const spawn = () => ({ status: null, error: Object.assign(new Error('missing git'), { code: 'ENOENT' }) })
+        assert.equal(daemonCommit.resolveRepoCommit(repo, { spawn }), null)
+      })
+    }
+  }
+
+  for (const file of ['config', 'config.worktree']) {
+    it(`refuses a non-regular or escaping ${file}`, () => {
+      put(join(gitDir, 'HEAD'), SHA)
+      const target = join(gitDir, file)
+      mkdirSync(target)
+      assert.equal(resolve(), null)
+      rmSync(target, { recursive: true })
+      const outside = join(root, 'outside-config')
+      put(outside, '[core]\nfilemode = true\n')
+      symlinkSync(outside, target)
+      assert.equal(resolve(), null)
+    })
+
+    it(`checks linked-worktree ${file} before accepting its HEAD`, () => {
+      const common = worktree()
+      put(join(gitDir, 'HEAD'), SHA)
+      const target = join(file === 'config' ? common : gitDir, file)
+      put(target, '[core]\nfilemode = true\n')
+      assert.equal(resolve(), SHA)
+      put(target, '[Core]\nWorkTree = /elsewhere\n')
+      assert.equal(resolve(), null)
+    })
+  }
+
   for (const file of ['HEAD', 'refs/heads/main']) {
     it(`returns null promptly for a FIFO at ${file}`, { skip: process.platform === 'win32', timeout: 5000 }, () => {
       if (file !== 'HEAD') {
@@ -241,11 +368,69 @@ console.log(JSON.stringify(resolveRepoCommitFromFiles(process.env.PROBE_REPO)))`
     assert.throws(() => assertHostGitAllowed(repo), /unavailable for isolated sessions/)
   })
 
-  it('falls back when git fails or throws', () => {
+  it('falls back when git cannot run, including a config probe spawn error', () => {
     put(join(gitDir, 'HEAD'), SHA)
-    for (const spawn of [() => ({ status: 1, stdout: '' }), () => { throw new Error('missing') }]) {
+    const missing = Object.assign(new Error('missing git'), { code: 'ENOENT' })
+    const denied = Object.assign(new Error('cannot execute git'), { code: 'EACCES' })
+    for (const spawn of [
+      () => ({ status: null, error: missing }),
+      () => { throw missing },
+      () => { throw denied },
+      () => { throw new Error('Git config could not be read safely; daemon git operations are disabled for this repository', { cause: missing }) },
+      () => ({ status: null, signal: 'SIGTERM' }),
+    ]) {
       assert.equal(daemonCommit.resolveRepoCommit(repo, { spawn }), SHA)
     }
+  })
+
+  it('preserves an actual config-wrapper spawn failure for the fallback', t => {
+    put(join(gitDir, 'HEAD'), SHA)
+    let calls = 0
+    t.mock.method(childProcess, 'execFileSync', () => {
+      calls++
+      throw Object.assign(new Error('missing git'), { code: 'ENOENT' })
+    })
+    syncBuiltinESMExports()
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+    assert.equal(daemonCommit.resolveRepoCommit(repo), SHA)
+    assert.equal(calls, 2, 'both attempts fail before the git config can be read')
+  })
+
+  it('does not retry or fall back after a definite or ambiguous refusal despite valid metadata', () => {
+    put(join(gitDir, 'HEAD'), SHA)
+    assert.equal(resolve(), SHA, 'the on-disk fallback is valid')
+    for (const result of [
+      { status: 0, stdout: `${root}\n${SHA}\n` },
+      { status: 128, stdout: '' },
+      { status: 1, stdout: `${repo}\n${SHA}\n` },
+      { status: 0, stdout: `${repo}\n${SHA}\nextra\n` },
+      { status: 0, stdout: `${repo}\n${SHA}\n\n` },
+      { status: 0, stdout: `${repo}\n${SHA} \n` },
+      { status: 0, stdout: `${repo}\ninvalid\n` },
+      { status: 0, stdout: Buffer.from(`${repo}\n${SHA}\n`) },
+      { status: null, error: new Error('ambiguous failure') },
+      undefined,
+      new Error('This repository\'s local git config contains an unsupported subsection, include, program or repository layout setting; daemon git operations are disabled for it'),
+      new Error('Git config could not be read safely; daemon git operations are disabled for this repository'),
+      new Error('Git config could not be read safely; daemon git operations are disabled for this repository', {
+        cause: Object.assign(new Error('config inaccessible'), { code: 'EACCES', syscall: 'open' }),
+      }),
+    ]) {
+      let calls = 0
+      const spawn = () => { calls++; if (result instanceof Error) throw result; return result }
+      assert.equal(daemonCommit.resolveRepoCommit(repo, { spawn }), null)
+      assert.equal(calls, 1, 'a refusal is terminal')
+    }
+  })
+
+  it('does not fall back if the retry after a timeout refuses the layout', () => {
+    put(join(gitDir, 'HEAD'), SHA)
+    let calls = 0
+    const spawn = () => ++calls === 1
+      ? { status: null, error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) }
+      : { status: 0, stdout: `${root}\n${SHA}\n` }
+    assert.equal(daemonCommit.resolveRepoCommit(repo, { spawn }), null)
+    assert.equal(calls, 2)
   })
 
   it('reports the commit after real saved-session restoration registers the parent', async t => {
