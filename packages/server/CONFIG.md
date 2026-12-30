@@ -1082,8 +1082,10 @@ cannot confirm or deduplicate an ambiguous send.
   eight absolute local directories. This setting is active only with
   `claudeDelivery: "gmail"` and a valid sender and recipient. Each folder is
   scanned at most every 30 seconds. The first successful scan records existing
-  notes without sending mail, preventing a first-run flood. Later scans send
-  each new note once, with receipts under `session-signals/mailbox-notes` that
+  notes without sending mail, preventing a first-run flood. Each later scan queues
+  at most ten new notes per folder, oldest modification time first, then filename;
+  remaining notes wait for later scans without being marked seen. Later scans send
+  each new note at most once, with receipts under `session-signals/mailbox-notes` that
   prevent repeats across restarts. Keep these receipts and baseline markers.
   A watched folder that overlaps relay state is disabled with a warning;
   other delivery continues. Missing or unreadable folders are retried later.
@@ -1094,7 +1096,11 @@ cannot confirm or deduplicate an ambiguous send.
   (`mailbox-note`), `noteId` (filename without `.json`), sanitized `sender` and
   `folder` (watched directory basename), `time` (file modification time in ISO
   format), and `eventId`. Unsafe labels use `Sender withheld` or
-  `Folder withheld`. Subject: `[chroxy-relay] mailbox-note`. These events use
+  `Folder withheld`. Email delivery is at most once: a send interrupted mid-request
+  with unconfirmed Gmail acceptance is not retried, to avoid duplicates. In rare
+  cases a note therefore gets no email. An explicit retryable Gmail rejection
+  keeps the job queued for a later drain.
+  Subject: `[chroxy-relay] mailbox-note`. These events use
   Gmail only, with no push or local agent delivery.
 
 For real Gmail delivery to Claude in Claude Duet on macOS, create a Google

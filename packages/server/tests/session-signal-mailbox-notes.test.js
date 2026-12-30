@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
+import { createGmailSignalSender, GMAIL_SEND_INTERVAL_MS } from '../src/notifications/gmail-session-signal.js'
+import { GMAIL_SEND_SCOPE } from '../src/notifications/gmail-signal-keychain.js'
 import { validateConfig } from '../src/config.js'
 import { startSessionSignalRelay } from '../src/notifications/session-signal-relay.js'
 import { validateSessionSignalRelayConfig } from '../src/notifications/session-signals-config.js'
@@ -63,6 +66,7 @@ function fixture(t) {
   })
   return {
     root, mailbox, directory, sends, warnings, start, tick, note, sessionManager,
+    now: () => now,
     setSender: value => { sender = value },
     urgent: () => sessionManager.emit('session_permission_raised', { sessionId: SESSION_ID, requestId: 'fixture-request' }),
     stop: () => relay.stop(),
@@ -150,6 +154,7 @@ test('separate notes do not coalesce and a rejected send retries after restart',
   f.setSender(async (id, signal) => { f.sends.push({ id, ...signal }); return { outcome: 'accepted' } })
   f.start()
   await setImmediate()
+  await f.tick(5_000)
   assert.deepEqual(f.sends.map(signal => signal.noteId).sort(), [NOTE.slice(0, -5), SECOND_NOTE.slice(0, -5)].sort())
   await f.tick()
   assert.equal(f.sends.length, 2)
@@ -195,6 +200,9 @@ test('an urgent event during note authentication defers the note without droppin
   f.urgent()
   preparing.resolve()
   for (let pass = 0; pass < 3; pass++) await setImmediate()
+  assert.deepEqual(f.sends.map(signal => signal.state ?? signal.eventType), ['needs-chris'])
+  assert.equal(jobs(f).length, 1)
+  await f.tick(5_000)
   assert.deepEqual(f.sends.map(signal => signal.state ?? signal.eventType), ['needs-chris', 'mailbox-note'])
 })
 
@@ -209,6 +217,7 @@ test('folder identities separate equal note names and a retargeted alias gets a 
   f.note()
   f.note(NOTE, other)
   await f.tick()
+  await f.tick(5_000)
   assert.equal(f.sends.length, 2)
   assert.notEqual(f.sends[0].id, f.sends[1].id)
   rmSync(alias)
@@ -293,6 +302,7 @@ test('watcher state overlap disables only that watcher, leaving relay and safe w
   f.note()
   f.urgent()
   await f.tick()
+  await f.tick(5_000)
   assert.deepEqual(f.sends.map(signal => signal.state ?? signal.eventType), ['needs-chris', 'mailbox-note'])
   assert.equal(f.warnings.length, 1)
 })
@@ -334,4 +344,323 @@ test('watchedMailboxDirs validation accepts at most eight absolute paths and rej
     assert.match(validateSessionSignalRelayConfig(config), /watchedMailboxDirs/)
     assert.equal(warnings(config).length, 1)
   }
+})
+
+function mockFs(t, method, implementation, target = fs) {
+  const mock = t.mock.method(target, method, implementation)
+  syncBuiltinESMExports()
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
+  return mock
+}
+
+function jobs(f) {
+  return readdirSync(join(f.directory, 'outbox')).map(file => ({
+    file, job: JSON.parse(readFileSync(join(f.directory, 'outbox', file))),
+  }))
+}
+
+function batchNotes(f, count, dir = f.mailbox) {
+  return Array.from({ length: count }, (_, index) => {
+    // Ages run opposite filename order between pairs; equal ages still sort
+    // by name. Neither a filename-only sort nor enumeration order can pass.
+    const number = count - 1 - 2 * Math.floor(index / 2) + index % 2
+    const file = `sender-${1798611045400 + number}.json`
+    const path = f.note(file, dir)
+    const time = new Date(MTIME.getTime() + Math.floor(index / 2) * 1000)
+    utimesSync(path, time, time)
+    return file.slice(0, -5)
+  })
+}
+
+test('explicit Gmail rejection keeps a note queued until a later drain accepts it', async (t) => {
+  const f = fixture(t)
+  let posts = 0
+  f.setSender(createGmailSignalSender({
+    directory: f.directory, ...GMAIL, now: f.now,
+    keychain: { read: async () => ({ account: GMAIL.gmailSender, clientId: 'fixture-client',
+      clientSecret: 'fixture-secret', refreshToken: 'fixture-refresh' }) },
+    fetchImpl: async url => {
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return Response.json({ access_token: 'fixture-token', token_type: 'Bearer', scope: GMAIL_SEND_SCOPE })
+      }
+      assert.ok(url.startsWith('https://gmail.googleapis.com/'))
+      posts++
+      return posts === 1 ? Response.json({}, { status: 429 }) : Response.json({ id: 'fixture-accepted' })
+    },
+  }))
+  f.start()
+  await setImmediate()
+  f.note()
+  await f.tick()
+  assert.equal(posts, 1)
+  const [queued] = jobs(f)
+  assert.equal(queued.job.payload.noteId, NOTE.slice(0, -5))
+  assert.equal(queued.job.claude, false)
+  assert.ok(queued.job.gmailRetryAt > f.now())
+  await f.tick(5_000)
+  assert.equal(posts, 1)
+  await f.tick(GMAIL_SEND_INTERVAL_MS)
+  assert.equal(posts, 2)
+  assert.deepEqual(jobs(f), [])
+  await f.tick(GMAIL_SEND_INTERVAL_MS)
+  assert.equal(posts, 2)
+})
+
+test('25 notes queue ten per scan by mtime then name without loss or duplicates', async (t) => {
+  const f = fixture(t)
+  f.setSender(async () => ({ outcome: 'credential-unavailable', retryAt: f.now() + 600_000 }))
+  f.start()
+  await setImmediate()
+  const expected = batchNotes(f, 25)
+  const list = fs.readdirSync
+  mockFs(t, 'readdirSync', (path, ...args) => {
+    const files = list(path, ...args)
+    return path === f.mailbox ? files.reverse() : files
+  })
+  for (const count of [10, 20, 25]) {
+    await f.tick()
+    assert.equal(jobs(f).length, count)
+    assert.equal(readdirSync(join(f.directory, 'mailbox-notes')).length, count + 1)
+    assert.deepEqual(jobs(f).sort((a, b) => a.job.queuedAt - b.job.queuedAt).map(({ job }) => job.payload.noteId), expected.slice(0, count))
+  }
+  f.setSender(async (id, signal) => { f.sends.push({ id, ...signal }); return { outcome: 'accepted' } })
+  f.start()
+  await setImmediate()
+  await f.tick(600_000)
+  for (let index = 0; index < 25; index++) await f.tick(5_000)
+  assert.deepEqual(f.sends.map(signal => signal.noteId), expected)
+  assert.equal(new Set(f.sends.map(signal => signal.id)).size, 25)
+  assert.deepEqual(jobs(f), [])
+})
+
+test('needs-chris precedes a large backlog and a used slot leaves note jobs unchanged', async (t) => {
+  const f = fixture(t)
+  const attempts = []
+  f.setSender(async (_id, signal) => {
+    attempts.push(signal.state ?? signal.eventType)
+    return { outcome: 'rate-limited', retryAt: f.now() + 600_000 }
+  })
+  f.start()
+  await setImmediate()
+  batchNotes(f, 25)
+  for (let index = 0; index < 3; index++) await f.tick()
+  assert.equal(jobs(f).length, 25)
+  const noteState = jobs(f).map(({ file }) => [file, readFileSync(join(f.directory, 'outbox', file), 'utf8')])
+  attempts.length = 0
+  const writes = []
+  const open = fs.openSync
+  mockFs(t, 'openSync', (path, flags, ...args) => {
+    if (typeof path === 'string' && path.startsWith(join(f.directory, 'outbox')) && (flags & fs.constants.O_WRONLY)) writes.push(path)
+    return open(path, flags, ...args)
+  })
+  f.urgent()
+  await setImmediate()
+  await setImmediate()
+  assert.deepEqual(attempts, ['needs-chris'])
+  for (const [file, contents] of noteState) {
+    assert.equal(readFileSync(join(f.directory, 'outbox', file), 'utf8'), contents)
+    assert.equal(writes.some(path => path.includes(file)), false)
+  }
+  await f.tick(5_000)
+  const writesBefore = writes.length
+  await f.tick(5_000)
+  assert.equal(writes.length, writesBefore)
+})
+
+test('an unchanged rate-limit result does not flush the pending note again', async (t) => {
+  const f = fixture(t)
+  f.setSender(async () => ({ outcome: 'rate-limited', retryAt: 0 }))
+  f.start()
+  await setImmediate()
+  f.note()
+  await f.tick()
+  const writes = []
+  const open = fs.openSync
+  mockFs(t, 'openSync', (path, flags, ...args) => {
+    if (typeof path === 'string' && (flags & fs.constants.O_WRONLY)) writes.push(path)
+    return open(path, flags, ...args)
+  })
+  await f.tick(5_000)
+  assert.deepEqual(writes, [])
+  assert.equal(jobs(f).length, 1)
+})
+
+test('a baselined folder disappearing and returning preserves its baseline and bounds recovery', async (t) => {
+  const f = fixture(t)
+  f.note()
+  f.start()
+  await setImmediate()
+  const away = join(f.root, 'away')
+  renameSync(f.mailbox, away)
+  await f.tick()
+  const added = batchNotes(f, 25, away)
+  renameSync(away, f.mailbox)
+  for (const count of [10, 20, 25]) {
+    await f.tick()
+    assert.equal(readdirSync(join(f.directory, 'mailbox-notes')).length, count + 2)
+  }
+  for (let index = 0; index < 25; index++) await f.tick(5_000)
+  assert.deepEqual(f.sends.map(signal => signal.noteId), added)
+  assert.equal(new Set(f.sends.map(signal => signal.id)).size, 25)
+})
+
+test('a replacement directory at the watched path cannot inherit its baseline', async (t) => {
+  const f = fixture(t)
+  f.note()
+  f.start()
+  await setImmediate()
+  const receipts = readdirSync(join(f.directory, 'mailbox-notes'))
+  const original = join(f.root, 'original')
+  renameSync(f.mailbox, original)
+  mkdirSync(f.mailbox)
+  f.note(SECOND_NOTE)
+  await f.tick()
+  await f.tick()
+  assert.deepEqual(readdirSync(join(f.directory, 'mailbox-notes')), receipts)
+  assert.deepEqual(f.sends, [])
+  assert.equal(f.warnings.length, 1)
+  rmSync(f.mailbox, { recursive: true })
+  renameSync(original, f.mailbox)
+  f.note(SECOND_NOTE)
+  await f.tick()
+  assert.equal(f.sends.length, 1)
+})
+
+test('an alias changing during enumeration discards all baseline, receipts and jobs', async (t) => {
+  const f = fixture(t)
+  const alias = join(f.root, 'alias')
+  const other = join(f.root, 'other')
+  mkdirSync(other)
+  f.note()
+  f.note(SECOND_NOTE, other)
+  symlinkSync(f.mailbox, alias, 'junction')
+  const list = fs.readdirSync
+  let swap = true
+  mockFs(t, 'readdirSync', (path, ...args) => {
+    const files = list(path, ...args)
+    if (path === alias && swap) {
+      swap = false
+      rmSync(alias)
+      symlinkSync(other, alias, 'junction')
+    }
+    return files
+  })
+  f.start({ watchedMailboxDirs: [alias] })
+  await setImmediate()
+  assert.deepEqual(readdirSync(join(f.directory, 'mailbox-notes')), [])
+  assert.deepEqual(jobs(f), [])
+  assert.equal(f.warnings.length, 1)
+  await f.tick()
+  assert.deepEqual(f.sends, [], 'the other identity gets a separate silent baseline')
+  assert.equal(readdirSync(join(f.directory, 'mailbox-notes')).length, 2)
+})
+
+test('an overlap created during a later scan disables the watcher before progress', async (t) => {
+  const f = fixture(t)
+  const alias = join(f.root, 'alias')
+  symlinkSync(f.mailbox, alias, 'junction')
+  f.start({ watchedMailboxDirs: [alias] })
+  await setImmediate()
+  f.note()
+  const receipts = readdirSync(join(f.directory, 'mailbox-notes'))
+  const list = fs.readdirSync
+  let swap = true
+  const listing = mockFs(t, 'readdirSync', (path, ...args) => {
+    const files = list(path, ...args)
+    if (path === alias && swap) {
+      swap = false
+      rmSync(alias)
+      symlinkSync(join(f.directory, 'outbox'), alias, 'junction')
+    }
+    return files
+  })
+  await f.tick()
+  assert.deepEqual(readdirSync(join(f.directory, 'mailbox-notes')), receipts)
+  assert.deepEqual(jobs(f), [])
+  assert.equal(f.warnings.length, 1)
+  assert.match(f.warnings[0], /watcher disabled.*overlaps relay state/)
+  rmSync(alias)
+  symlinkSync(f.mailbox, alias, 'junction')
+  const calls = listing.mock.callCount()
+  await f.tick()
+  assert.equal(listing.mock.calls.slice(calls).some(call => call.arguments[0] === alias), false)
+  assert.equal(f.warnings.length, 1)
+})
+
+test('a metadata scan failing midway leaves no partial receipts and retries every note', async (t) => {
+  const f = fixture(t)
+  f.start()
+  await setImmediate()
+  f.note()
+  f.note(SECOND_NOTE)
+  const list = fs.readdirSync
+  mockFs(t, 'readdirSync', (path, ...args) => {
+    const files = list(path, ...args)
+    return path === f.mailbox ? files.sort((a, b) => a === NOTE ? -1 : b === NOTE ? 1 : a.localeCompare(b)) : files
+  })
+  const stat = fs.lstatSync
+  let fail = true
+  const arriving = 'sender-1798611045390.json'
+  mockFs(t, 'lstatSync', (path, ...args) => {
+    if (path === join(f.mailbox, NOTE) && fail) f.note(arriving)
+    if (path === join(f.mailbox, SECOND_NOTE) && fail) throw Object.assign(new Error('fixture scan failure'), { code: 'EIO' })
+    return stat(path, ...args)
+  })
+  await f.tick()
+  assert.equal(readdirSync(join(f.directory, 'mailbox-notes')).length, 1)
+  assert.deepEqual(jobs(f), [])
+  assert.deepEqual(f.sends, [])
+  fail = false
+  await f.tick()
+  await f.tick(5_000)
+  await f.tick(5_000)
+  assert.deepEqual(new Set(f.sends.map(signal => signal.noteId)), new Set([NOTE, SECOND_NOTE, arriving].map(file => file.slice(0, -5))))
+})
+
+test('readable notes are never opened through sync, stream or promise read APIs', async (t) => {
+  const f = fixture(t)
+  const paths = new Set([f.note(), join(f.mailbox, SECOND_NOTE)])
+  const accesses = []
+  for (const [target, method] of [[fs, 'readFileSync'], [fs, 'openSync'], [fs, 'createReadStream'],
+    [fs.promises, 'readFile'], [fs.promises, 'open']]) {
+    const original = target[method]
+    mockFs(t, method, (...args) => {
+      if (paths.has(String(args[0]))) accesses.push(method)
+      return original.apply(target, args)
+    }, target)
+  }
+  f.start()
+  await setImmediate()
+  f.note(SECOND_NOTE)
+  await f.tick()
+  f.start()
+  await setImmediate()
+  await f.tick()
+  assert.equal(f.sends.length, 1)
+  assert.deepEqual(accesses, [])
+})
+
+test('directory identity uses exact bigint device and inode values', async (t) => {
+  const f = fixture(t)
+  const resolved = fs.realpathSync.native(f.mailbox)
+  const stat = fs.statSync
+  let ino = 2n ** 60n
+  let samples = 0
+  mockFs(t, 'statSync', (path, options) => {
+    const value = stat(path, options)
+    if (path !== f.mailbox && path !== resolved) return value
+    assert.equal(options.bigint, true)
+    samples++
+    return Object.assign(Object.create(value), { ino, dev: 2n ** 61n })
+  })
+  f.start()
+  await setImmediate()
+  const receipts = readdirSync(join(f.directory, 'mailbox-notes'))
+  f.note()
+  ino += 1n // These adjacent file IDs round to the same Number.
+  await f.tick()
+  assert.ok(samples >= 4)
+  assert.deepEqual(readdirSync(join(f.directory, 'mailbox-notes')), receipts)
+  assert.deepEqual(f.sends, [])
+  assert.equal(f.warnings.length, 1)
 })

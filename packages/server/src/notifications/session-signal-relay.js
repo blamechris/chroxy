@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, readdirSync, realpathSync, unlinkSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { canonicalProjectForCwd } from '@chroxy/protocol/project'
 import { canonicalPath, sameDir } from '../config-dir.js'
@@ -10,6 +10,7 @@ import { createGmailSignalSender, GMAIL_SEND_INTERVAL_MS } from './gmail-session
 
 const DELIVERY_INTERVAL_MS = 5_000
 const MAILBOX_SCAN_INTERVAL_MS = 30_000
+const MAILBOX_NOTES_PER_SCAN = 10
 const MAX_RETRY_MS = 300_000
 const EVENT_FILE = /^[a-f0-9]{64}\.json$/
 const ROUTE_ID = /^[a-f0-9]{64}$/
@@ -211,6 +212,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     path: resolve(path), nextWarningAt: 0, disabled: false,
   })) : []
   const nextMailboxScanAt = new Map()
+  const mailboxDirectoryIds = new Map()
 
   function disableOverlappingWatch(watch) {
     if (!overlapsRelayState(mailboxIdentity(watch.path))) return false
@@ -231,6 +233,14 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
         privateSignalDirectory(mailboxNotes)
         // Creation can reveal an alias on a case-insensitive filesystem.
         if (disableOverlappingWatch(watch)) continue
+        const resolvedDirectory = statSync(identity, { bigint: true })
+        const directoryId = `${resolvedDirectory.dev}:${resolvedDirectory.ino}`
+        const before = statSync(watch.path, { bigint: true })
+        if (!before.isDirectory() || `${before.dev}:${before.ino}` !== directoryId ||
+            (mailboxDirectoryIds.has(identity) && mailboxDirectoryIds.get(identity) !== directoryId)) {
+          throw new Error('Mailbox directory identity changed')
+        }
+        mailboxDirectoryIds.set(identity, directoryId)
         const baseline = join(mailboxNotes, `${routeId(identity)}.baseline.json`)
         const baselining = !existsSync(baseline)
         // Never open a note. Collect metadata before recording a successful
@@ -245,13 +255,23 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
             if (err.code === 'ENOENT') continue
             throw err
           }
-          if (stat.isFile()) notes.push({ file, time: stat.mtime.toISOString() })
+          if (stat.isFile()) notes.push({ file, time: stat.mtime.toISOString(), mtime: stat.mtimeMs })
         }
+        // Resolve and stat again before committing any baseline, receipts or jobs.
+        // The configured path (including any parent symlink) is mutable.
+        const after = statSync(watch.path, { bigint: true })
+        if (disableOverlappingWatch(watch)) continue
+        if (!after.isDirectory() || `${after.dev}:${after.ino}` !== directoryId || mailboxIdentity(watch.path) !== identity) {
+          throw new Error('Mailbox directory identity changed during scan')
+        }
+        let queued = 0
+        notes.sort((a, b) => a.mtime - b.mtime || a.file.localeCompare(b.file))
         for (const { file, time } of notes) {
           const key = `${routeId([identity, file])}.json`
           const receipt = join(mailboxNotes, key)
           if (existsSync(receipt)) continue
           if (!baselining && !existsSync(join(completed, key))) {
+            if (queued >= MAILBOX_NOTES_PER_SCAN) continue
             const noteId = file.slice(0, -5)
             const payload = {
               eventType: 'mailbox-note', noteId,
@@ -259,12 +279,15 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
               folder: signalLabel(basename(watch.path), 'Folder withheld'), time,
             }
             // Publish the durable job BEFORE its seen receipt. A crash between
-            // these writes retries the same exclusive outbox key, losing no mail.
+            // these writes retries the same exclusive outbox key. Email is at
+            // most once: an interrupted, unconfirmed Gmail request is not
+            // retried to avoid duplicates, so a note may receive no email.
             publishSignalFile(join(pending, key), {
               payload, gmail: true, gmailRoute: gmailRouteId, claude: false,
               queuedAt: lastQueuedAt = Math.max(lastQueuedAt + 1, now()),
               attempts: 0, retryAt: 0, gmailRetryAt: 0,
             })
+            queued++
           }
           publishSignalFile(receipt, {})
         }
@@ -588,10 +611,15 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       }
       const candidates = [...activeMail.values()].sort((a, b) =>
         GMAIL_PRIORITY[mailType(a.job)] - GMAIL_PRIORITY[mailType(b.job)] || compareMailAge(a, b))
+      let slotUsed = false
       for (const candidate of candidates) {
         if (stopped) break
+        // Session jobs keep their existing handling; notes wait untouched once
+        // this drain has observed a consumed slot or the shared cooldown.
+        if (slotUsed && mailType(candidate.job) === 'mailbox-note') break
         try {
-          await deliverGmail(candidate)
+          const outcome = await deliverGmail(candidate)
+          if (['accepted', 'rejected', 'unconfirmed', 'rate-limited'].includes(outcome)) slotUsed = true
         } catch {
           logger.warn('Gmail signal outbox entry could not be processed')
         }
@@ -638,7 +666,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     const at = now()
     if (job.gmailRetryAt > at) {
       candidate.waitingForRetry = true
-      return
+      return job.payload.eventType === 'mailbox-note' ? 'rate-limited' : undefined
     }
     if (!canSendMail(candidate, at)) return
     const { payload } = job
@@ -652,17 +680,23 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     const current = readJob(path)
     if (!current || current.claude || current.gmailRoute !== job.gmailRoute) return
     if (!isCurrent(key, current)) return finishJob(key)
-    current.gmailRetryAt = result.retryAt ?? 0
+    const retryAt = result.retryAt ?? 0
+    const wasSettled = current.claude
+    const previousRetryAt = current.gmailRetryAt
+    current.gmailRetryAt = retryAt
     current.claude = candidate.superseded || ['accepted', 'previously-accepted', 'unconfirmed'].includes(result.outcome)
     candidate.waitingForRetry = result.outcome === 'rate-limited' && Number.isFinite(result.retryAt) && result.retryAt > 0
     candidate.job = current
-    saveProgress(key, current)
+    if (current.payload.eventType !== 'mailbox-note' || current.claude !== wasSettled || retryAt !== previousRetryAt) {
+      saveProgress(key, current)
+    }
     if (result.outcome === 'unconfirmed') {
       logger.warn('Gmail signal acceptance could not be confirmed; check its delivery receipt before resending')
     } else if (['credential-unavailable', 'rejected'].includes(result.outcome) && now() >= nextGmailWarningAt) {
       nextGmailWarningAt = now() + GMAIL_SEND_INTERVAL_MS
       logger.warn('Gmail signal delivery is pending a usable send-only grant or Gmail acceptance')
     }
+    return result.outcome
   }
 
   sessionManager.on('session_event', onSessionEvent)
