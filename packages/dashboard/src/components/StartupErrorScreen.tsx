@@ -7,19 +7,20 @@
 
 export interface StartupErrorScreenProps {
   error: string
+  credentialRecoveryRequired?: boolean
   logs: string[] | null
   onRetry: () => void
   onStartServer?: () => void
 }
 
-export function StartupErrorScreen({ error, logs, onRetry, onStartServer }: StartupErrorScreenProps) {
+export function StartupErrorScreen({ error, logs, onRetry, onStartServer, credentialRecoveryRequired = false }: StartupErrorScreenProps) {
   const hasLogs = logs && logs.length > 0
 
   return (
     <div className="startup-error-screen" data-testid="startup-error-screen">
       <div className="startup-error-content">
-        <h2 className="startup-error-title">Server Failed to Start</h2>
-        <p className="startup-error-message">{error}</p>
+        <h2 className="startup-error-title">{credentialRecoveryRequired ? 'Saved Credential No Longer Accepted' : 'Server Failed to Start'}</h2>
+        <p className="startup-error-message" {...(credentialRecoveryRequired ? { role: 'status', 'aria-live': 'polite' as const } : {})}>{error}</p>
 
         {hasLogs && (
           <div className="startup-error-logs" data-testid="startup-error-logs">

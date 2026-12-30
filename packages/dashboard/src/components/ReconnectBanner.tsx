@@ -30,7 +30,7 @@ export interface ReconnectBannerProps {
    */
   maxAttempts: number | null
   message?: string
-  onRetry: () => void
+  onRetry?: () => void
   onStartServer?: () => void
   /**
    * Total restart ETA in milliseconds (from the server's health-check
@@ -205,14 +205,16 @@ export function ReconnectBanner({
           Start Server
         </button>
       )}
-      <button
-        className="btn-retry"
-        data-testid="retry-button"
-        onClick={onRetry}
-        type="button"
-      >
-        Reconnect
-      </button>
+      {onRetry && (
+        <button
+          className="btn-retry"
+          data-testid="retry-button"
+          onClick={onRetry}
+          type="button"
+        >
+          Reconnect
+        </button>
+      )}
     </div>
   )
 }

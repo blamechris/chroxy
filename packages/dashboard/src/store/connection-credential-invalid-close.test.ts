@@ -5,6 +5,7 @@
  * link) only stops auto-reconnect; the notice is what forgets the credential.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { getAuthToken } from '../utils/auth'
 // The literal the server sends (ws-server.js WS_CLOSE_CREDENTIAL_INVALID).
 const WS_CLOSE_CREDENTIAL_INVALID = 4401
 
@@ -20,7 +21,7 @@ Object.defineProperty(globalThis, 'localStorage', {
   },
   writable: true,
 })
-vi.mock('../utils/auth', () => ({ getAuthToken: () => null }))
+vi.mock('../utils/auth', () => ({ getAuthToken: vi.fn(() => null as string | null) }))
 
 class MockWebSocket {
   static OPEN = 1
@@ -32,7 +33,7 @@ class MockWebSocket {
   onclose: ((e?: unknown) => void) | null = null
   onerror: ((e?: unknown) => void) | null = null
   constructor(url: string) { this.url = url; MockWebSocket.instances.push(this) }
-  send() {}
+  send = vi.fn<(data: string) => void>()
   close() { this.readyState = 3 }
 }
 ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = MockWebSocket
@@ -68,6 +69,7 @@ async function connectToA(authenticate = true): Promise<{ socket: MockWebSocket;
 beforeEach(() => {
   vi.useFakeTimers()
   MockWebSocket.instances = []
+  vi.mocked(getAuthToken).mockReturnValue(null)
   resetReconnectAttempt()
   ;(globalThis as unknown as { fetch: unknown }).fetch = vi.fn(okFetch)
   vi.spyOn(Math, 'random').mockReturnValue(0)
@@ -75,7 +77,7 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => {})
   useConnectionStore.setState({
     serverRegistry: [], activeServerId: null, connectionPhase: 'disconnected',
-    wsUrl: null, userDisconnected: false, connectionError: null, savedConnection: null,
+    wsUrl: null, apiToken: null, credentialRecoveryRequired: false, userDisconnected: false, connectionError: null, savedConnection: null,
   })
 })
 
@@ -156,6 +158,9 @@ describe('the credential_invalidated notice', () => {
     expect(s.serverRegistry.find((e) => e.id === serverId)?.token).toBe('')
     expect(s.serverRegistry.find((e) => e.wsUrl === URL_B)?.token).toBe('tok-b')
     expect(s.savedConnection).toBeNull()
+    expect(s.apiToken).toBeNull()
+    expect(getConnectionContext()?.token).toBe('')
+    expect(getConnectionContext()?.savedConnection).toBeNull()
     expect(s.connectionPhase).toBe('disconnected')
     expect(s.connectionError).toMatch(/pair it again/i)
     expect(MockWebSocket.instances.length).toBe(before)
@@ -345,5 +350,95 @@ describe('an auth_fail on a later attempt', () => {
     const next = await laterAttempt()
     frame(next, { type: 'auth_fail', reason: 'rate_limited' })
     expect(useConnectionStore.getState().serverRegistry.find((e) => e.id === serverId)?.token).toBe('tok-a')
+  })
+})
+
+describe('credential recovery lifetime and retry tokens (#9715)', () => {
+  async function retry() {
+    const before = MockWebSocket.instances.length
+    useConnectionStore.getState().retryConnection()
+    await vi.advanceTimersByTimeAsync(0)
+    const next = MockWebSocket.instances[before]!
+    next.onopen?.()
+    return next
+  }
+
+  it('registry retries and subsequent reconnects never send the forgotten token', async () => {
+    await connectToA()
+    encryptedNotice('revoked')
+    const next = await retry()
+    expect(getConnectionContext()?.token).toBe('')
+    expect(next.send.mock.calls.map(args => JSON.parse(args[0]).token).filter(Boolean)).not.toContain('tok-a')
+    next.onerror?.()
+    await vi.advanceTimersByTimeAsync(20_000)
+    const reconnect = MockWebSocket.instances[MockWebSocket.instances.length - 1]!
+    expect(reconnect).not.toBe(next)
+    reconnect.onopen?.()
+    expect(getConnectionContext()?.token).toBe('')
+    expect(reconnect.send.mock.calls.map(args => JSON.parse(args[0]).token).filter(Boolean)).not.toContain('tok-a')
+  })
+
+  it('a direct connection cannot use the forgotten context as a retry target', async () => {
+    useConnectionStore.getState().connect(URL_A, 'tok-direct', { _serverId: null })
+    await vi.advanceTimersByTimeAsync(0)
+    const socket = MockWebSocket.instances[MockWebSocket.instances.length - 1]!
+    socket.onopen?.()
+    frame(socket, { type: 'auth_ok', serverMode: 'cli' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getConnectionContext()?.savedConnection?.token).toBe('tok-direct')
+    encryptedNotice('expired')
+    expect(useConnectionStore.getState().apiToken).toBeNull()
+    expect(getConnectionContext()?.token).toBe('')
+    expect(getConnectionContext()?.savedConnection).toBeNull()
+    // A page token must not turn the now-empty direct target into a local retry.
+    vi.mocked(getAuthToken).mockReturnValue('tok-direct')
+    const connect = vi.spyOn(useConnectionStore.getState(), 'connect')
+    useConnectionStore.getState().retryConnection()
+    expect(connect).not.toHaveBeenCalled()
+  })
+
+  it('keeps recovery through an empty-token retry and clears it when auth succeeds', async () => {
+    await connectToA()
+    encryptedNotice('revoked')
+    const next = await retry()
+    expect(useConnectionStore.getState().credentialRecoveryRequired).toBe(true)
+    frame(next, { type: 'auth_ok', serverMode: 'cli' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useConnectionStore.getState().credentialRecoveryRequired).toBe(false)
+  })
+
+  it('token entry clears recovery and uses the replacement', async () => {
+    const { serverId } = await connectToA()
+    encryptedNotice('revoked')
+    useConnectionStore.getState().updateServer(serverId, { token: 'tok-replacement' })
+    await retry()
+    expect(useConnectionStore.getState().credentialRecoveryRequired).toBe(false)
+    expect(getConnectionContext()?.token).toBe('tok-replacement')
+  })
+
+  it('pairing clears recovery and settles the replacement credential', async () => {
+    await connectToA()
+    encryptedNotice('revoked')
+    vi.advanceTimersByTime(5)
+    useConnectionStore.getState().pairServer('A paired', URL_A, 'fixture-pairing-id')
+    await vi.advanceTimersByTimeAsync(0)
+    const next = MockWebSocket.instances[MockWebSocket.instances.length - 1]!
+    next.onopen?.()
+    frame(next, { type: 'auth_ok', serverMode: 'cli', encryption: 'disabled', capabilities: { pairedCredentialConfirmation: true } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useConnectionStore.getState().credentialRecoveryRequired).toBe(false)
+    frame(next, { type: 'auth_bootstrap', sessionToken: 'tok-paired' })
+    expect(getConnectionContext()?.token).toBe('tok-paired')
+  })
+
+  it('switching servers clears recovery and preserves the other credential', async () => {
+    await connectToA()
+    encryptedNotice('revoked')
+    const other = useConnectionStore.getState().serverRegistry.find(e => e.wsUrl === URL_B)!
+    useConnectionStore.getState().switchServer(other.id)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useConnectionStore.getState().credentialRecoveryRequired).toBe(false)
+    expect(other.token).toBe('tok-b')
+    expect(getConnectionContext()?.token).toBe('tok-b')
   })
 })

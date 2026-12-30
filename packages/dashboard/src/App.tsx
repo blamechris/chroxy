@@ -3048,7 +3048,7 @@ export function App() {
   // the composer's sentence, so the sentence cannot promise a button that is not there.
   // Subscribed (not read through getState): it follows the registry and the active server.
   const retryTargetAvailable = useConnectionStore(selectHasRetryTarget)
-  const showDisconnectedBanner = connectionPhase === 'disconnected' && sessions.length > 0 && retryTargetAvailable
+  const showDisconnectedBanner = connectionPhase === 'disconnected' && sessions.length > 0 && (retryTargetAvailable || credentialRecoveryRequired)
   const showWelcome = isConnected && sessions.length === 0
   // #9715: even without a session/repo, the named pairing and token-entry
   // controls must be reachable. Reuse the sidebar's existing ServerPicker.
@@ -3192,7 +3192,7 @@ export function App() {
         restartEtaMs={connectionPhase === 'server_restarting' ? restartEtaMs : null}
         restartingSince={connectionPhase === 'server_restarting' ? restartingSince : null}
         shutdownReason={connectionPhase === 'server_restarting' ? shutdownReason : null}
-        onRetry={handleRetry}
+        onRetry={showDisconnectedBanner && !retryTargetAvailable ? undefined : handleRetry}
         onStartServer={isTauri() ? handleStartServer : undefined}
       />
 
@@ -3452,6 +3452,7 @@ export function App() {
         {isStartupError && !controlRoomActive && (
           <StartupErrorScreen
             error={connectionError}
+            credentialRecoveryRequired={credentialRecoveryRequired}
             logs={serverStartupLogs}
             onRetry={handleRetry}
             onStartServer={isTauri() ? handleStartServer : undefined}
@@ -3919,7 +3920,7 @@ export function App() {
                     : mcpAttach.pending.length > 0
                       ? 'Fetching an MCP resource — Send is paused until it arrives. Cancel it to send without it.'
                       : undefined)
-                : deriveComposerDisabledReason(connectionPhase, { reconnectOffered: showDisconnectedBanner }) ?? undefined}
+                : deriveComposerDisabledReason(connectionPhase, { reconnectOffered: showDisconnectedBanner && retryTargetAvailable }) ?? undefined}
               // #9708: Stop cannot reach the server while not connected; its own sentence.
               interruptStatus={isConnected ? undefined : deriveStopDisabledReason(connectionPhase) ?? undefined}
               isBusy={busyProps.isBusy}

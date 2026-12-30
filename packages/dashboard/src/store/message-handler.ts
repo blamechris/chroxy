@@ -1002,7 +1002,7 @@ function applySettledCredential(ctx: ConnectionContext, credential: SettledCrede
   ctx.savedConnection = { url: savedUrl, token: credential.token, ...(credential.pin ? { pinnedIdentityKey: credential.pin } : {}) };
   // #9046: an empty token is the `--no-auth` local connect; it must not replace a real saved token for this URL.
   if (credential.token !== '') saveConnection(savedUrl, credential.token);
-  getStore().setState({ connectionPhase: 'connected', socket: ctx.socket, apiToken: credential.token, savedConnection: ctx.savedConnection });
+  getStore().setState({ connectionPhase: 'connected', socket: ctx.socket, apiToken: credential.token, savedConnection: ctx.savedConnection, credentialRecoveryRequired: false });
 }
 
 
@@ -1119,6 +1119,13 @@ function forgetCredential(ctx: ConnectionContext, get: () => ConnectionState): v
   if (ctx.serverId && (!entry || entry.token === ctx.token)) state.updateServer(ctx.serverId, { token: '' });
   const saved = state.savedConnection;
   if (saved && saved.url === ctx.url && saved.token === ctx.token) state.clearSavedConnection();
+  if (state.activeServerId === ctx.serverId && state.wsUrl === ctx.url && state.apiToken === ctx.token) {
+    getStore().setState({ apiToken: null });
+  }
+  // The direct retry target and reconnect callbacks read the live context. Erase
+  // both copies so they cannot fall back to the credential just forgotten.
+  ctx.token = '';
+  ctx.savedConnection = null;
 }
 
 export function setDisconnectedAttemptId(id: number): void {

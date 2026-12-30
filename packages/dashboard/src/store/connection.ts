@@ -1117,7 +1117,7 @@ function retargetToServer(
   setServerScope(serverId);
   const persisted = loadPersistedState();
   get()._resetSessionMemory();
-  set({ activeServerId: serverId, userDisconnected: false });
+  set({ activeServerId: serverId, userDisconnected: false, credentialRecoveryRequired: false });
   if (persisted.activeSessionId) {
     set({ activeSessionId: persisted.activeSessionId });
   }
@@ -1199,6 +1199,9 @@ function resolveRetryTarget(state: Pick<ConnectionState, 'activeServerId' | 'ser
   if (ctx?.serverId === null && ctx.socket === liveSocket && ctx.savedConnection && connectionMatchesEndpoint(ctx.savedConnection, state.wsUrl ?? '')) {
     return { kind: 'direct', ctx: ctx as ConnectionContext & { savedConnection: NonNullable<ConnectionContext['savedConnection']> } };
   }
+  // Forgetting a direct credential also removes its retry target. Do not then
+  // fall through to a page token (which may be the same forgotten credential).
+  if (ctx?.socket === liveSocket && ctx.savedConnection === null) return { kind: 'none' };
   const token = getLocalConnectionToken();
   return token === null ? { kind: 'none' } : { kind: 'local', token };
 }
@@ -3271,6 +3274,13 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       ? registry.find(s => s.id === options._serverId)
       : selected ?? registry.find(s => connectionMatchesEndpoint({ url: s.wsUrl, token: s.token }, url));
     const ownedServerId = ownedEntry?.id ?? null;
+    // A retry with the forgotten credential must keep recovery reachable until
+    // a replacement credential is supplied or authentication succeeds.
+    const keepCredentialRecovery = get().credentialRecoveryRequired
+      && ownedServerId === get().activeServerId
+      && !token && !pairingId
+      && !isDifferentDaemonUrl(get().wsUrl, url);
+
     const ownedSaved = ownedEntry ? { url: ownedEntry.wsUrl, token: ownedEntry.token, pinnedIdentityKey: ownedEntry.pinnedIdentityKey } : get().savedConnection;
     const identityTarget = options?._identityTarget ?? captureConnectionIdentity(url, ownedSaved, getPendingPairingIdentityKey());
     setPendingPairingIdentityKey(null);
@@ -3381,10 +3391,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const retryLadder = uncapped ? UNCAPPED_RETRY_DELAYS : CONNECT_RETRY_DELAYS;
     const phase = isReconnect || _retryCount > 0 ? 'reconnecting' : 'connecting';
     // Only clear connectionError on fresh user-initiated connections (not retries/reconnects)
-    const errorPatch = _retryCount === 0 && !isReconnect ? { connectionError: null } : {};
+    const errorPatch = _retryCount === 0 && !isReconnect && !keepCredentialRecovery ? { connectionError: null } : {};
     // #8331: a new handshake starts from a clean update banner (see EMPTY_DAEMON_UPDATE).
     clearDaemonUpdateWatchdog();
-    set({ socket: null, connectionPhase: phase, connectionRetryCount: _retryCount, reconnectUncapped: uncapped, reconnectRetryAt: null, credentialRecoveryRequired: false, userDisconnected: false, ...EMPTY_DAEMON_UPDATE, ...errorPatch });
+    set({ socket: null, connectionPhase: phase, connectionRetryCount: _retryCount, reconnectUncapped: uncapped, reconnectRetryAt: null, credentialRecoveryRequired: keepCredentialRecovery, userDisconnected: false, ...EMPTY_DAEMON_UPDATE, ...errorPatch });
 
     if (_retryCount > 0) {
       console.log(`[ws] Connection attempt ${_retryCount + 1}/${uncapped ? 'unlimited' : CONNECT_MAX_RETRIES + 1}...`);
@@ -3665,7 +3675,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
           const historyCursors = getHistoryCursors();
           socket.send(JSON.stringify({
             type: 'auth',
-            token,
+            token: socketCtx.token,
             ...common,
             eagerPublicKey: eager.publicKey,
             eagerSalt: eager.salt,
@@ -6985,7 +6995,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       retargetToServer(set, get, serverId);
     } else {
       setServerScope(serverId);
-      set({ activeServerId: serverId });
+      set({ activeServerId: serverId, credentialRecoveryRequired: get().credentialRecoveryRequired && get().activeServerId === serverId });
     }
     get().connect(server.wsUrl, server.token);
   },
