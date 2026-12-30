@@ -167,6 +167,46 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.deepEqual(fleet.getServerStatuses(), [])
   })
 
+  it('#10214 a superseded promotion reports neutral wording when removal durability is unconfirmed', {
+    timeout: 5000,
+    skip: process.platform === 'win32',
+  }, async () => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, initial, fleet, made } = sessionWithStubFleet()
+    let directoryFsyncs = 0
+    session._mcpConfigFsync = (_fd, { isDir }) => {
+      if (isDir) {
+        directoryFsyncs++
+        throw Object.assign(new Error('simulated directory fsync failure'), { code: 'EIO' })
+      }
+    }
+    const { promise: stopped, resolve: markStopped } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial[0].destroy = async () => { markStopped(); await teardown }
+    const removal = session.removeMcpServer('both', 'project')
+    await stopped
+    session._mcpConfigFsync = undefined
+    session._decideMcpSpawnTrust = async () => ({ allowed: true })
+    try {
+      const added = await session.addMcpServer('both', entry('new-project'), 'project')
+      assert.equal(added.ok, true)
+      assert.equal(added.status, 'connected')
+    } finally { release() }
+    const result = await removal
+
+    assert.equal(directoryFsyncs, 1, 'the removal attempted directory fsync and it failed')
+    assert.equal(result.ok, true)
+    assert.equal(result.found, true)
+    assert.equal(made.length, 1, 'only the replacement was started')
+    assert.equal(fleet.clients[0].cfg.command, 'new-project')
+    assert.deepEqual(fleet.getServerStatuses().map((s) => [s.name, s.status]), [['both', 'connected']])
+    assert.ok(result.warning.startsWith('The definition was removed,'), result.warning)
+    assert.ok(!result.warning.includes('no longer running'), 'the replacement is still running')
+    assert.ok(!result.warning.includes('now in effect'), 'the provisional survivor was not promoted')
+    assert.ok(result.warning.includes('STORAGE_ERROR'), 'the storage failure is reported')
+    assert.ok(result.warning.includes('power loss could restore the removed definition'), 'the durability caveat remains')
+  })
+
   it('#9660 disabling during promotion parks the survivor before it can start', async () => {
     writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
     const { session, initial, fleet, made } = sessionWithStubFleet()

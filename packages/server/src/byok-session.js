@@ -1221,9 +1221,11 @@ export class ClaudeByokSession extends BaseSession {
     // force: removing the last configured server still has to publish the now-
     // empty list, or clients keep rendering the row we just deleted.
     this._emitMcpServers({ force: true })
-    const promoted = survivor && this._mcpServerConfigs.find((c) => c.name === name) === survivor &&
+    const current = this._mcpServerConfigs.find((c) => c.name === name)
+    const promoted = survivor && current === survivor &&
       this._mcpFleet?.getServerStatuses().some((s) => s.name === name)
-    return this._removedResult(written, promoted ? 'promoted' : 'removed')
+    const outcome = promoted ? 'promoted' : current && current !== survivor ? 'superseded' : 'removed'
+    return this._removedResult(written, outcome)
   }
 
   /**
@@ -1232,7 +1234,8 @@ export class ClaudeByokSession extends BaseSession {
    * crash-durability is unproven). The wording says what actually happened:
    * the server stopped (`removed`), the shadowed definition took over
    * (`promoted`), or only a shadowed definition went and the live server was
-   * not touched (`shadowed`).
+   * not touched (`shadowed`). A superseded promotion only confirms that the
+   * definition was removed (`superseded`).
    */
   _removedResult(written, outcome = 'removed') {
     if (written.durabilityUnconfirmed) {
@@ -1242,6 +1245,7 @@ export class ClaudeByokSession extends BaseSession {
         removed: 'The server was removed and is no longer running',
         promoted: 'The definition was removed and the definition it shadowed is now in effect',
         shadowed: 'The shadowed definition was removed and the server in effect was not changed',
+        superseded: 'The definition was removed',
       }[outcome]
       const restored = outcome === 'removed' ? 'it' : 'the removed definition'
       return {
