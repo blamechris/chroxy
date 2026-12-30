@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
 import { createGmailSignalKeychain, GMAIL_SEND_SCOPE } from './gmail-signal-keychain.js'
 import { privateSignalDirectory, publishSignalFile, signalLabel } from './session-signal-files.js'
-import { resolveGmailSignalRoute } from './session-signals-config.js'
+import { MAILBOX_NOTE_ID, resolveGmailSignalRoute } from './session-signals-config.js'
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const GMAIL_API_ROOT = 'https://gmail.googleapis.com/gmail/v1/users/'
@@ -41,10 +41,19 @@ function refreshGmailToken(credential, fetchImpl) {
 }
 
 function gmailSignalMessage({ sender, recipient }, eventId, signal, test) {
-  if (!EVENT_ID.test(eventId) || !STATES.has(signal?.state) ||
+  const mailboxNote = signal?.eventType === 'mailbox-note'
+  if (!EVENT_ID.test(eventId) || (!mailboxNote && !STATES.has(signal?.state)) ||
+      (mailboxNote && (typeof signal.noteId !== 'string' || !MAILBOX_NOTE_ID.test(signal.noteId))) ||
       typeof signal.time !== 'string' || !Number.isFinite(Date.parse(signal.time))) return null
   const time = new Date(signal.time)
-  const metadata = {
+  const metadata = mailboxNote ? {
+    eventType: 'mailbox-note',
+    noteId: signal.noteId,
+    sender: signalLabel(signal.sender, 'Sender withheld'),
+    folder: signalLabel(signal.folder, 'Folder withheld'),
+    time: time.toISOString(),
+    eventId,
+  } : {
     sessionName: signalLabel(signal.sessionName, 'Session withheld'),
     project: signalLabel(signal.project, 'Project withheld'),
     eventType: signal.state,
@@ -52,7 +61,7 @@ function gmailSignalMessage({ sender, recipient }, eventId, signal, test) {
     eventId,
   }
   const body = Buffer.from(JSON.stringify(metadata, null, 2) + '\n').toString('base64').match(/.{1,76}/g).join('\r\n')
-  const subject = test ? 'Test' : signal.state
+  const subject = test ? 'Test' : mailboxNote ? 'mailbox-note' : signal.state
   const message = [
     `From: ${sender}`,
     `To: ${recipient}`,

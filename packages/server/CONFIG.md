@@ -1078,6 +1078,30 @@ cannot confirm or deduplicate an ambiguous send.
   during upgrade.
 - **Claude mail stub** writes a subject and JSON body to
   `session-signals/claude-mail` with the subject `[Chroxy Session Signal]`.
+- **Mailbox note emails** opt in with `watchedMailboxDirs`, an array of up to
+  eight absolute local directories. This setting is active only with
+  `claudeDelivery: "gmail"` and a valid sender and recipient. Each folder is
+  scanned at most every 30 seconds. The first successful scan records existing
+  notes without sending mail, preventing a first-run flood. Each later scan queues
+  at most ten new notes per folder, oldest modification time first, then filename;
+  remaining notes wait for later scans without being marked seen. Later scans send
+  each new note at most once, with receipts under `session-signals/mailbox-notes` that
+  prevent repeats across restarts. Keep these receipts and baseline markers.
+  A watched folder that overlaps relay state is disabled with a warning;
+  other delivery continues. Missing or unreadable folders are retried later.
+  Only regular files named `<sender>-<13-digit epoch ms>.json` qualify: the
+  sender must start with an ASCII letter or digit and contain at most 64
+  letters, digits or hyphens. Symlinks and other files are ignored.
+  Note contents are never opened or read. Email contains only `eventType`
+  (`mailbox-note`), `noteId` (filename without `.json`), sanitized `sender` and
+  `folder` (watched directory basename), `time` (file modification time in ISO
+  format), and `eventId`. Unsafe labels use `Sender withheld` or
+  `Folder withheld`. Email delivery is at most once: a send interrupted mid-request
+  with unconfirmed Gmail acceptance is not retried, to avoid duplicates. In rare
+  cases a note therefore gets no email. An explicit retryable Gmail rejection
+  keeps the job queued for a later drain.
+  Subject: `[chroxy-relay] mailbox-note`. These events use
+  Gmail only, with no push or local agent delivery.
 
 For real Gmail delivery to Claude in Claude Duet on macOS, create a Google
 account dedicated to the relay. While signed in to that account, create a
@@ -1134,7 +1158,8 @@ accepts the test, set `enabled` to `true` and `claudeDelivery` to `"gmail"`.
   `shareProjectNames` setting is accepted for config compatibility.
 - At most one Gmail send attempt can start per fixed ten-minute clock window.
   Eligible email goes out in priority order: needs Chris, blocked, then
-  finished. A newer queued notice replaces the older email for the same session.
+  finished, then mailbox notes. A newer queued notice replaces the older email
+  for the same session; separate mailbox notes are retained individually.
   Local mailbox delivery and push keep their own progress.
   Credentials unavailable before a send and explicit Gmail rejections stay
   retryable.

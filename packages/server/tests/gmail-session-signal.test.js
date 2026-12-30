@@ -88,6 +88,47 @@ test('one Gmail POST uses the configured sender and Claude recipient with only t
   assert.equal(readFileSync(join(f.directory, 'gmail', 'receipts', `${EVENT}.json`), 'utf8'), '{"outcome":"accepted"}\n')
 })
 
+test('mailbox-note Gmail message has its own subject and only note metadata', async (t) => {
+  const f = fixture(t, { replies: [200, 200] })
+  const signal = {
+    ...SIGNAL, eventType: 'mailbox-note', noteId: 'codex-indy-1798611045385',
+    sender: 'codex-indy', folder: 'claude-side-projects',
+  }
+  assert.equal((await f.makeSender()(EVENT, signal)).outcome, 'accepted')
+  const mime = Buffer.from(JSON.parse(f.sends()[0].body).raw, 'base64url').toString('utf8')
+  const [headers, body] = mime.split('\r\n\r\n')
+  assert.ok(headers.includes('Subject: [chroxy-relay] mailbox-note'))
+  assert.deepEqual(JSON.parse(Buffer.from(body, 'base64').toString('utf8')), {
+    eventType: 'mailbox-note', noteId: signal.noteId, sender: signal.sender,
+    folder: signal.folder, time: signal.time, eventId: EVENT,
+  })
+  assert.equal((await f.makeSender()('b'.repeat(64), SIGNAL)).outcome, 'rate-limited', 'note mail shares the session send slot')
+  f.advance()
+  assert.equal((await f.makeSender()('b'.repeat(64), SIGNAL)).outcome, 'accepted', 'note mail shares the session send slot')
+})
+
+test('mailbox-note builder rejects bad note IDs before any Gmail request', async (t) => {
+  const f = fixture(t)
+  for (const noteId of [undefined, 123, 'bad', '../codex-indy-1798611045385', 'codex-indy-1798611045385.json',
+    '-1798611045385', `${'a'.repeat(65)}-1798611045385`, 'codex-indy-1798611045385\n']) {
+    const result = await f.makeSender()(EVENT, { eventType: 'mailbox-note', noteId, time: SIGNAL.time })
+    assert.equal(result.outcome, 'credential-unavailable')
+  }
+  assert.equal(f.requests.length, 0)
+})
+
+test('mailbox-note Gmail labels are sanitized with withheld fallbacks', async (t) => {
+  const f = fixture(t)
+  await f.makeSender()(EVENT, {
+    eventType: 'mailbox-note', noteId: 'codex-indy-1798611045385',
+    sender: 'unsafe\nlabel', folder: '/private/path', time: SIGNAL.time,
+  })
+  const mime = Buffer.from(JSON.parse(f.sends()[0].body).raw, 'base64url').toString('utf8')
+  const metadata = JSON.parse(Buffer.from(mime.split('\r\n\r\n')[1], 'base64').toString('utf8'))
+  assert.equal(metadata.sender, 'Sender withheld')
+  assert.equal(metadata.folder, 'Folder withheld')
+})
+
 test('both addresses are required and an invalid recipient cannot reach the Keychain or Google', async (t) => {
   const f = fixture(t)
   for (const override of [
