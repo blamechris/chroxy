@@ -764,8 +764,10 @@ check_state() {
     const fields={}
     for(const k of `id name nameOrigin model bootedModel sdkSessionId conversationId provider agentCommId
       lastReportedCostSessionId scheduledTaskId sessionPreamble promptEvaluatorSkipPattern`.split(/\s+/)) fields[k]=nullable(string)
-    for(const k of `messageCounter createdAt lastActivityAt inputAttemptSeq inputAttemptReservedThrough
+    for(const k of `messageCounter createdAt inputAttemptSeq inputAttemptReservedThrough
       historyLastSeq seqReservedThrough`.split(/\s+/)) fields[k]=count
+    // A session with no recorded activity serializes lastActivityAt as null.
+    fields.lastActivityAt=nullable(count)
     for(const k of `sandbox conversationPersisted turnInFlight promptEvaluator chroxyContextHint
       stdinForwardingDisabled costThresholdNotified`.split(/\s+/)) fields[k]=boolean
     for(const k of `cwd worktreePath worktreeRepoDir permissionMode preferredPermissionMode codexSandbox`.split(/\s+/)) fields[k]=nullable(string)
