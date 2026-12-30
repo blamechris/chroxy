@@ -157,6 +157,20 @@ describe('InputBar picking files', () => {
     expect(within(left[0] as HTMLElement).getByTestId('chip-filename').textContent).toBe('b.txt')
   })
 
+  it('removes the named image while keeping another image and document (#9697)', async () => {
+    render(<Harness />)
+    pick([
+      fileOf('notes.txt', 'text/plain'),
+      fileOf('shot\u202e.png', 'image/png'),
+      fileOf('keep.png', 'image/png'),
+    ])
+    const remove = await screen.findByRole('button', { name: 'Remove shot.png' })
+    fireEvent.click(remove)
+    expect(screen.queryByRole('img', { name: 'shot.png' })).toBeNull()
+    expect(screen.getByRole('img', { name: 'keep.png' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove notes.txt' })).toBeInTheDocument()
+  })
+
   it('removes the right entry when images and documents are mixed', async () => {
     render(<Harness />)
     pick([fileOf('a.txt', 'text/plain'), new File([new Uint8Array([1])], 'p.png', { type: 'image/png' }), fileOf('b.txt', 'text/plain')])
