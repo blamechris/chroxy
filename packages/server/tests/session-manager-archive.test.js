@@ -1,6 +1,6 @@
-import { describe, it, afterEach } from 'node:test'
+import { describe, it, after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
@@ -9,6 +9,11 @@ import { SessionManager as RealSessionManager } from '../src/session-manager.js'
 import { SessionArchive } from '../src/session-archive.js'
 import { registerProvider } from '../src/providers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+
+// Isolated sessions may not open in a folder that contains the test config folder
+// (#10172), and on Linux CI '/tmp' contains it, so sessions here use their own folder.
+const SESSION_CWD = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-session-cwd-')))
+after(() => rmSync(SESSION_CWD, { recursive: true, force: true }))
 
 /**
  * The session archive, wired into SessionManager: every path by which a session
@@ -90,7 +95,7 @@ describe('SessionManager + SessionArchive', () => {
   }
 
   function liveSession(historyLabel = 'hello', { provider = 'test-archive-sm', n = 2 } = {}) {
-    const id = sm.createSession({ cwd: '/tmp', provider })
+    const id = sm.createSession({ cwd: SESSION_CWD, provider })
     sm._history.setHistory(id, Array.from({ length: n }, (_, i) => ({ type: 'message', messageType: 'user_input', content: `${historyLabel}-${i}` })))
     return id
   }
@@ -110,7 +115,7 @@ describe('SessionManager + SessionArchive', () => {
       assert.equal(sessions[0].sessionId, id)
       assert.equal(sessions[0].reason, 'closed')
       assert.equal(sessions[0].name, 'My Session')
-      assert.equal(sessions[0].cwd, '/tmp')
+      assert.equal(sessions[0].cwd, SESSION_CWD)
       assert.equal(sessions[0].provider, 'test-archive-sm')
       assert.equal(sessions[0].historyLength, 3)
       assert.equal(typeof sessions[0].createdAt, 'number', 'createdAt comes from the live entry')
@@ -169,7 +174,7 @@ describe('SessionManager + SessionArchive', () => {
       makeSm()
       const id = liveSession('shell')
       // Swap the provider for a user-shell-class one; the gate is class-based.
-      sm._sessions.get(id).session = new ShellLikeProvider({ cwd: '/tmp' })
+      sm._sessions.get(id).session = new ShellLikeProvider({ cwd: SESSION_CWD })
       sm.destroySession(id)
       await sm.whenArchiveIdle()
       assert.deepEqual(sm.listArchivedSessions().sessions, [])
@@ -178,7 +183,7 @@ describe('SessionManager + SessionArchive', () => {
 
     it('does not archive a session with no history', async () => {
       makeSm()
-      const id = sm.createSession({ cwd: '/tmp', provider: 'test-archive-sm' })
+      const id = sm.createSession({ cwd: SESSION_CWD, provider: 'test-archive-sm' })
       sm.destroySession(id)
       await sm.whenArchiveIdle()
       assert.deepEqual(sm.listArchivedSessions().sessions, [])
@@ -204,7 +209,7 @@ describe('SessionManager + SessionArchive', () => {
 
     it('does not archive a FRESH session whose start() rejected (full teardown, nothing worth keeping)', async () => {
       makeSm()
-      const id = sm.createSession({ cwd: '/tmp', provider: 'test-archive-dead-start' })
+      const id = sm.createSession({ cwd: SESSION_CWD, provider: 'test-archive-dead-start' })
       sm._history.setHistory(id, [{ type: 'message', messageType: 'user_input', content: 'would be archived by the default path' }])
       const failed = []
       sm.on('session_create_failed', (e) => failed.push(e))
@@ -285,7 +290,7 @@ describe('SessionManager + SessionArchive', () => {
         version: 1,
         timestamp: lastActivityAt,
         sessions: [{
-          id: 'a'.repeat(32), name: 'Stale One', cwd: '/tmp', provider: 'codex',
+          id: 'a'.repeat(32), name: 'Stale One', cwd: SESSION_CWD, provider: 'codex',
           lastActivityAt,
           history: history ?? [{ type: 'message', messageType: 'user_input', content: 'hours of work' }, { type: 'response', content: 'done' }],
           ...extra,
@@ -322,7 +327,7 @@ describe('SessionManager + SessionArchive', () => {
       const stateBody = JSON.stringify({
         version: 1,
         timestamp: Date.now(),
-        sessions: [{ id: 'a'.repeat(32), name: 'Stale One', cwd: '/tmp', provider: 'codex', lastActivityAt: first[0].lastActivityAt, history: [{ type: 'message', content: 'hours of work' }, { type: 'response', content: 'done' }] }],
+        sessions: [{ id: 'a'.repeat(32), name: 'Stale One', cwd: SESSION_CWD, provider: 'codex', lastActivityAt: first[0].lastActivityAt, history: [{ type: 'message', content: 'hours of work' }, { type: 'response', content: 'done' }] }],
       })
       // Simulate the crash window: the entry was archived but the state flush that
       // would have dropped it never landed, so the next boot sees it again.
@@ -353,7 +358,7 @@ describe('SessionManager + SessionArchive', () => {
       const body = JSON.stringify({
         version: 1,
         timestamp: lastActivityAt,
-        sessions: [{ id: 'c'.repeat(32), name: 'Off', cwd: '/tmp', lastActivityAt, history: [{ type: 'message', content: 'x' }] }],
+        sessions: [{ id: 'c'.repeat(32), name: 'Off', cwd: SESSION_CWD, lastActivityAt, history: [{ type: 'message', content: 'x' }] }],
       })
       writeFileSync(statePath, body)
       sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true, sessionArchive: { enabled: false } })
@@ -368,7 +373,7 @@ describe('SessionManager + SessionArchive', () => {
       writeFileSync(statePath, JSON.stringify({
         version: 1,
         timestamp: Date.now(),
-        sessions: [{ id: 'b'.repeat(32), name: 'Fresh', cwd: '/tmp', lastActivityAt: Date.now() - HOUR, history: [{ type: 'message', content: 'x' }] }],
+        sessions: [{ id: 'b'.repeat(32), name: 'Fresh', cwd: SESSION_CWD, lastActivityAt: Date.now() - HOUR, history: [{ type: 'message', content: 'x' }] }],
       }))
       sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true, providerType: 'test-archive-sm' })
       sm.restoreState()
@@ -392,7 +397,7 @@ describe('SessionManager + SessionArchive', () => {
 
   describe('failed restores', () => {
     function park(id = 'f'.repeat(32), saved = {}) {
-      const s = { id, name: 'Parked', cwd: '/tmp', provider: 'codex', history: [{ type: 'message', content: 'parked work' }], ...saved }
+      const s = { id, name: 'Parked', cwd: SESSION_CWD, provider: 'codex', history: [{ type: 'message', content: 'parked work' }], ...saved }
       const err = new Error('native locator missing')
       err.code = 'CODEX_NATIVE_LOCATOR_MISSING'
       sm._failedRestores.set(id, { saved: s, error: err })
@@ -494,7 +499,7 @@ describe('SessionManager + SessionArchive', () => {
     }
     const repairArchive = () => rmSync(archiveDir(), { force: true })
     const park = (id, saved = {}) => {
-      const s = { id, name: 'Parked', cwd: '/tmp', provider: 'codex', history: [{ type: 'message', content: 'only copy' }], ...saved }
+      const s = { id, name: 'Parked', cwd: SESSION_CWD, provider: 'codex', history: [{ type: 'message', content: 'only copy' }], ...saved }
       const err = new Error('native locator missing')
       err.code = 'CODEX_NATIVE_LOCATOR_MISSING'
       sm._failedRestores.set(id, { saved: s, error: err })
@@ -560,7 +565,7 @@ describe('SessionManager + SessionArchive', () => {
       const body = JSON.stringify({
         version: 1,
         timestamp: lastActivityAt,
-        sessions: [{ id: 'd'.repeat(32), name: 'Stale', cwd: '/tmp', provider: 'codex', lastActivityAt, history: [{ type: 'message', content: 'only copy' }] }],
+        sessions: [{ id: 'd'.repeat(32), name: 'Stale', cwd: SESSION_CWD, provider: 'codex', lastActivityAt, history: [{ type: 'message', content: 'only copy' }] }],
       })
       writeFileSync(statePath, body)
       if (brokenArchive) breakArchive()
@@ -593,8 +598,8 @@ describe('SessionManager + SessionArchive', () => {
         version: 1,
         timestamp: Date.now(),
         sessions: [
-          { id: 'f'.repeat(32), name: 'Fresh', cwd: '/tmp', lastActivityAt: Date.now() - HOUR, history: [{ type: 'message', content: 'live' }] },
-          { id: STALE_ID, name: 'Stale', cwd: '/tmp', provider: 'codex', lastActivityAt: stale, history: [{ type: 'message', content: 'only copy' }] },
+          { id: 'f'.repeat(32), name: 'Fresh', cwd: SESSION_CWD, lastActivityAt: Date.now() - HOUR, history: [{ type: 'message', content: 'live' }] },
+          { id: STALE_ID, name: 'Stale', cwd: SESSION_CWD, provider: 'codex', lastActivityAt: stale, history: [{ type: 'message', content: 'only copy' }] },
         ],
       }))
       breakArchive()
@@ -660,7 +665,7 @@ describe('SessionManager + SessionArchive', () => {
       writeFileSync(statePath, JSON.stringify({
         version: 1,
         timestamp: lastActivityAt,
-        sessions: [{ id: 'e'.repeat(32), name: 'Stale', cwd: '/tmp', provider: 'codex', lastActivityAt, history: [{ type: 'message', content: 'hours of work' }] }],
+        sessions: [{ id: 'e'.repeat(32), name: 'Stale', cwd: SESSION_CWD, provider: 'codex', lastActivityAt, history: [{ type: 'message', content: 'hours of work' }] }],
       }))
       sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true })
       sm.restoreState()
@@ -684,7 +689,7 @@ describe('SessionManager + SessionArchive', () => {
       writeFileSync(statePath, JSON.stringify({
         version: 1,
         timestamp: lastActivityAt,
-        sessions: [{ id: 'f'.repeat(32), name: 'Stale', cwd: '/tmp', lastActivityAt, history: [{ type: 'message', content: 'x' }] }],
+        sessions: [{ id: 'f'.repeat(32), name: 'Stale', cwd: SESSION_CWD, lastActivityAt, history: [{ type: 'message', content: 'x' }] }],
       }))
       const store = () => new SessionArchive({ dir: join(dir, 'archive'), maxAgeDays: 1, now: () => t })
       sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true, sessionArchiveStore: store() })

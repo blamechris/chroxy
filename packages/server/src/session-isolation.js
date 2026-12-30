@@ -1,5 +1,5 @@
 import { realpathSync, readFileSync, statSync, lstatSync, fstatSync, constants, mkdirSync, openSync, writeFileSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync } from 'node:fs'
-import { resolve, dirname, basename, join, isAbsolute } from 'node:path'
+import { resolve, dirname, basename, join, isAbsolute, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { configPath, configDir, canonicalPath } from './config-dir.js'
 import { createLogger } from './logger.js'
@@ -9,6 +9,7 @@ const log = createLogger('git-isolation')
 const refusalNotices = new Set()
 
 export const ISOLATED_GIT_ERROR = 'Git actions from the dashboard are unavailable for isolated sessions'
+export const ISOLATED_ROOT_CONTAINS_CONFIG = 'ISOLATED_ROOT_CONTAINS_CONFIG'
 
 // POSIX shells close and reopen the quote around a single quote; PowerShell doubles
 // it, and also treats the typographic single quotes as quote characters.
@@ -41,7 +42,9 @@ export function sessionRunsIsolated(entry) {
 }
 
 function canonical(path) {
-  const absolute = resolve(path)
+  // Let the filesystem follow symlinks BEFORE interpreting '..', just as a
+  // provider using this cwd does. resolve()/join() would collapse it too early.
+  const absolute = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`
   try { return realpathSync.native(absolute) } catch (err) {
     if (err.code === 'ENOENT') {
       const parent = dirname(absolute)
@@ -199,21 +202,34 @@ function writeRoots(roots) {
 
 export function rememberSessionGitBoundary(entry, { environmentCwd } = {}) {
   if (!sessionRunsIsolated(entry)) return
+  // Validate every spelling before taking the lock or recording any folder.
+  const folders = new Set()
+  const privateRoots = new Set([resolve(configDir()), canonicalPath(configDir(), realpathSync.native)])
+  for (const path of [entry.cwd, entry.worktreePath, environmentCwd, entry.environmentCwd]) {
+    if (typeof path !== 'string' || !path) continue
+    const absolute = resolve(path)
+    let real = absolute
+    try { real = canonical(path) } catch { /* Keep the path even when it cannot be resolved. */ }
+    // Retain the lexical alias as well as its physical target: host git must
+    // still refuse that spelling after a symlink is removed or repointed.
+    for (const value of new Set([absolute, real])) {
+      if ([...privateRoots].some(root => isPathWithin(root, value))) {
+        const err = new Error(`Cannot open an isolated session in ${JSON.stringify(path)} because it contains the Chroxy config directory. Open the session in the project folder instead.`)
+        err.code = ISOLATED_ROOT_CONTAINS_CONFIG
+        throw err
+      }
+      folders.add(value)
+    }
+  }
   return withRegistryLock(() => {
     const roots = readRoots()
-    for (const path of [entry.cwd, entry.worktreePath, environmentCwd, entry.environmentCwd]) {
-      if (typeof path !== 'string' || !path) continue
-      const absolute = resolve(path)
-      let real = absolute
-      try { real = canonical(path) } catch { /* Keep the path even when it cannot be resolved. */ }
-      for (const value of new Set([absolute, real])) {
-        let stat, layout
-        try { stat = statSync(value, { bigint: true }) } catch { /* Identity is optional. */ }
-        try { layout = gitRepositoryLayout(value) } catch { /* Registration does not require readable git metadata. */ }
-        roots.push({ path: value, commonDir: layout?.commonDir || null, gitDir: layout?.gitDir || null,
-          dev: stat ? String(stat.dev) : null, ino: stat ? String(stat.ino) : null,
-          birthtimeNs: birthtime(stat) })
-      }
+    for (const value of folders) {
+      let stat, layout
+      try { stat = statSync(value, { bigint: true }) } catch { /* Identity is optional. */ }
+      try { layout = gitRepositoryLayout(value) } catch { /* Registration does not require readable git metadata. */ }
+      roots.push({ path: value, commonDir: layout?.commonDir || null, gitDir: layout?.gitDir || null,
+        dev: stat ? String(stat.dev) : null, ino: stat ? String(stat.ino) : null,
+        birthtimeNs: birthtime(stat) })
     }
     writeRoots(compactRoots(roots))
   })
@@ -232,6 +248,17 @@ function matchesIdentity(root, stat) {
     (!birthtime(stat) || root.birthtimeNs === birthtime(stat))
 }
 
+/**
+ * Whether a missing recorded folder is provably the folder being released. Release
+ * is stricter than refusal: without a real inode and a creation time on both sides,
+ * a reused inode could belong to another folder, so the record is kept.
+ */
+export function missingRootIsSameFolder(root, stat) {
+  const born = birthtime(stat)
+  return root.dev != null && root.ino != null && root.ino !== '0' && stat.ino !== 0n && born !== null &&
+    root.birthtimeNs != null && root.dev === String(stat.dev) && root.ino === String(stat.ino) && root.birthtimeNs === born
+}
+
 /** Folder trust releases an exact canonical root; the CLI can release descendants. */
 export function releaseIsolatedRoot(cwd, { descendants = false } = {}) {
   return withRegistryLock(() => {
@@ -240,16 +267,22 @@ export function releaseIsolatedRoot(cwd, { descendants = false } = {}) {
     let identity
     try { identity = statSync(cwd, { bigint: true }) } catch { /* Missing folders can still be released. */ }
     const roots = readRoots()
+    const recordedPaths = new Map(roots.map(root => [root, canonicalPath(root.path, realpathSync.native)]))
     const remaining = roots.filter(root => {
-      const recorded = canonicalPath(root.path)
+      const recorded = recordedPaths.get(root)
+      let recordedIdentity
+      try { recordedIdentity = statSync(root.path, { bigint: true }) } catch { /* Missing folders may still match their saved identity. */ }
+      const sameIdentity = identity && (recordedIdentity
+        ? identity.ino !== 0n && recordedIdentity.ino !== 0n && identity.dev === recordedIdentity.dev && identity.ino === recordedIdentity.ino
+        : rootMissing(root) && missingRootIsSameFolder(root, identity))
       return !paths.some(path => descendants ? isPathWithin(recorded, path) : recorded === path) &&
-        !(descendants && identity && rootMissing(root) && matchesIdentity(root, identity))
+        !sameIdentity
     })
     writeRoots(compactRoots(remaining))
     for (const root of roots) {
       if (!remaining.includes(root)) refusalNotices.delete(`${configPath('isolated-git-roots.json')}:${root.path}`)
     }
-    const ancestor = remaining.find(root => paths.some(path => isPathWithin(path, canonicalPath(root.path))))
+    const ancestor = remaining.find(root => paths.some(path => isPathWithin(path, recordedPaths.get(root))))
     return { removed: roots.length - remaining.length, ancestorCovered: Boolean(ancestor), ancestorPath: ancestor?.path ?? null }
   })
 }
@@ -286,8 +319,8 @@ export function assertHostGitAllowed(cwd) {
   if (typeof cwd !== 'string' || !cwd) throw new Error('Git requires a working directory')
   const paths = [resolve(cwd), canonical(cwd)]
   const roots = readRoots()
-  const privateRoot = canonicalPath(configDir())
-  if (roots.some(root => isPathWithin(privateRoot, canonicalPath(root.path)))) {
+  const privateRoot = canonicalPath(configDir(), realpathSync.native)
+  if (roots.some(root => isPathWithin(privateRoot, canonicalPath(root.path, realpathSync.native)))) {
     throw new Error('The config directory is inside an isolated root; move the config directory outside isolated roots before using host git')
   }
   // A registered path remains unavailable even when its git metadata cannot be read.

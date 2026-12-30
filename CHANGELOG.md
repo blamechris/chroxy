@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `chroxy isolation release --only <path>` releases just that folder's registration and keeps descendants registered. Without `--only`, release still includes registrations beneath the folder (#10172).
+
+### Fixed
+
+- An isolated session opened in a folder that contains the Chroxy configuration directory is refused with a message to open the project folder instead. A saved session in such a folder is shown as a failed restore, and its folder is not registered (#10172).
+
 ## [0.11.17] - 2026-12-30
 
 ### Changed

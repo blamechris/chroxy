@@ -11,14 +11,17 @@ export function registerIsolationCommand(program) {
       process.exitCode = 1
     }
   })
-  isolation.command('release <path>').description('Trust a folder again and release registrations at or beneath it').action(path => {
-    try {
-      const { removed, ancestorPath } = releaseIsolatedRoot(path, { descendants: true })
-      console.log(`Released ${removed} isolated repository registration${removed === 1 ? '' : 's'} for ${path}`)
-      if (ancestorPath) console.log(`An ancestor registration still covers this path: ${ancestorPath}`)
-    } catch (err) {
-      console.error(`isolation release failed: ${err.message}`)
-      process.exitCode = 1
-    }
-  })
+  isolation.command('release <path>')
+    .description('Trust a folder again and release registrations at or beneath it by default')
+    .option('--only', 'Release only this folder, leaving descendants registered')
+    .action((path, options) => {
+      try {
+        const { removed, ancestorPath } = releaseIsolatedRoot(path, { descendants: !options.only })
+        console.log(`Released ${removed} isolated repository registration${removed === 1 ? '' : 's'} for ${path}`)
+        if (ancestorPath) console.log(`An ancestor registration still covers this path: ${ancestorPath}`)
+      } catch (err) {
+        console.error(`isolation release failed: ${err.message}`)
+        process.exitCode = 1
+      }
+    })
 }

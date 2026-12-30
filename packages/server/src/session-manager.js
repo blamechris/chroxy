@@ -5231,10 +5231,13 @@ export class SessionManager extends EventEmitter {
       // cwd, deleted worktree, no native locator), so "the container binding
       // resolves" says nothing about whether it would restore. Re-register it
       // with its persisted error instead of letting the clause below drop it.
+      // Snapshot registration errors must also park stale sessions before they
+      // can be archived, using the current error just as the fresh loop does.
+      const registrationError = registrationErrors.get(saved)
       const parked = this._parkedMarker(saved)
-      if (parked) {
+      if (registrationError || parked) {
         anyFailure = true
-        const err = Object.assign(new Error(parked.message), { code: parked.code })
+        const err = registrationError || Object.assign(new Error(parked.message), { code: parked.code })
         const failedId = this._registerFailedRestore(saved, err, { replay: true })
         this._advanceSessionCounterPast(saved.name)
         log.warn(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)

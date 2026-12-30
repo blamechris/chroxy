@@ -181,9 +181,10 @@ describe('git transport and persistent boundary behavior', () => {
     })
   }
 
-  it('refuses host git when its config directory is inside a registered root', async () => {
+  it('refuses host git when its config directory is inside a legacy registered root', async () => {
     process.env.CHROXY_CONFIG_DIR = join(repo, 'config')
-    remember(repo)
+    // New registrations refuse this folder; existing registries still block host git.
+    saveRoots([{ path: repo, commonDir: null, gitDir: null }])
     const other = join(root, 'other')
     init(other)
     let calls = 0

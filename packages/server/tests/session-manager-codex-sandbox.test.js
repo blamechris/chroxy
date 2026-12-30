@@ -1,6 +1,6 @@
-import { describe, it, before } from 'node:test'
+import { describe, it, after, before } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdtempSync, realpathSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { EventEmitter } from 'events'
@@ -13,6 +13,11 @@ import {
 } from '../src/codex-session.js'
 import { CodexAppServerSession } from '../src/codex-app-server-session.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+
+// Isolated sessions may not open in a folder that contains the test config folder
+// (#10172), and on Linux CI '/tmp' contains it, so sessions here use their own folder.
+const SESSION_CWD = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-session-cwd-')))
+after(() => rmSync(SESSION_CWD, { recursive: true, force: true }))
 
 // #6901: the ACTIVE/resolved codex sandbox mode is surfaced in session_list
 // (SessionInfo.codexSandbox) so a client can DISPLAY the current sandbox for a
@@ -107,7 +112,7 @@ before(async () => {
 
 function makeMgr() {
   const tmpDir = mkdtempSync(join(tmpdir(), 'sm-codex-sandbox-'))
-  const mgr = new SessionManager({ skipPreflight: true, maxSessions: 10, defaultCwd: '/tmp', stateFilePath: join(tmpDir, 'state.json') })
+  const mgr = new SessionManager({ skipPreflight: true, maxSessions: 10, defaultCwd: SESSION_CWD, stateFilePath: join(tmpDir, 'state.json') })
   mgr._tmpDir = tmpDir
   return mgr
 }
@@ -117,7 +122,7 @@ describe('session-list codexSandbox (#6901)', () => {
   it('surfaces the per-session sandbox override for a codex session', () => {
     const mgr = makeMgr()
     try {
-      const id = mgr.createSession({ cwd: '/tmp', provider: 'test-fake-codex', codexSandbox: 'read-only' })
+      const id = mgr.createSession({ cwd: SESSION_CWD, provider: 'test-fake-codex', codexSandbox: 'read-only' })
       const entry = mgr.listSessions().find((s) => s.sessionId === id)
       assert.ok(entry, 'session listed')
       assert.equal(entry.codexSandbox, 'read-only')
@@ -131,7 +136,7 @@ describe('session-list codexSandbox (#6901)', () => {
     delete process.env.CHROXY_CODEX_SANDBOX
     const mgr = makeMgr()
     try {
-      const id = mgr.createSession({ cwd: '/tmp', provider: 'test-fake-codex' })
+      const id = mgr.createSession({ cwd: SESSION_CWD, provider: 'test-fake-codex' })
       const entry = mgr.listSessions().find((s) => s.sessionId === id)
       assert.ok(entry)
       assert.equal(entry.codexSandbox, CODEX_DEFAULT_SANDBOX)
@@ -146,7 +151,7 @@ describe('session-list codexSandbox (#6901)', () => {
   it('omits codexSandbox entirely for a non-codex session', () => {
     const mgr = makeMgr()
     try {
-      const id = mgr.createSession({ cwd: '/tmp', provider: 'test-plain' })
+      const id = mgr.createSession({ cwd: SESSION_CWD, provider: 'test-plain' })
       const entry = mgr.listSessions().find((s) => s.sessionId === id)
       assert.ok(entry)
       assert.equal('codexSandbox' in entry, false, 'no codexSandbox key on a non-codex session')
@@ -158,7 +163,7 @@ describe('session-list codexSandbox (#6901)', () => {
 
 describe('CodexSession/CodexAppServerSession getCodexSandbox() (#6901)', () => {
   it('CodexSession.getCodexSandbox() resolves the per-session override', () => {
-    const s = new CodexSession({ cwd: '/tmp', codexSandbox: 'danger-full-access' })
+    const s = new CodexSession({ cwd: SESSION_CWD, codexSandbox: 'danger-full-access' })
     assert.equal(s.getCodexSandbox(), 'danger-full-access')
   })
 
@@ -166,7 +171,7 @@ describe('CodexSession/CodexAppServerSession getCodexSandbox() (#6901)', () => {
     const prev = process.env.CHROXY_CODEX_SANDBOX
     delete process.env.CHROXY_CODEX_SANDBOX
     try {
-      const s = new CodexSession({ cwd: '/tmp' })
+      const s = new CodexSession({ cwd: SESSION_CWD })
       assert.equal(s.getCodexSandbox(), CODEX_DEFAULT_SANDBOX)
     } finally {
       if (prev === undefined) delete process.env.CHROXY_CODEX_SANDBOX
@@ -191,7 +196,7 @@ describe('getCodexSandbox() is fixed at start, not re-resolved on env change (#6
     const prev = process.env.CHROXY_CODEX_SANDBOX
     process.env.CHROXY_CODEX_SANDBOX = 'read-only'
     try {
-      const s = new CodexSession({ cwd: '/tmp' })
+      const s = new CodexSession({ cwd: SESSION_CWD })
       assert.equal(s.getCodexSandbox(), 'read-only', 'resolved from the env at construction time')
 
       process.env.CHROXY_CODEX_SANDBOX = 'danger-full-access'
@@ -206,7 +211,7 @@ describe('getCodexSandbox() is fixed at start, not re-resolved on env change (#6
   it('CodexSession: a per-session override is likewise fixed at construction', () => {
     const prev = process.env.CHROXY_CODEX_SANDBOX
     try {
-      const s = new CodexSession({ cwd: '/tmp', codexSandbox: 'workspace-write' })
+      const s = new CodexSession({ cwd: SESSION_CWD, codexSandbox: 'workspace-write' })
       assert.equal(s.getCodexSandbox(), 'workspace-write')
 
       process.env.CHROXY_CODEX_SANDBOX = 'read-only' // env changes after the fact
@@ -221,7 +226,7 @@ describe('getCodexSandbox() is fixed at start, not re-resolved on env change (#6
     const prev = process.env.CHROXY_CODEX_SANDBOX
     process.env.CHROXY_CODEX_SANDBOX = 'read-only'
     try {
-      const s = new CodexSession({ cwd: '/tmp' })
+      const s = new CodexSession({ cwd: SESSION_CWD })
       const argsBefore = s._buildArgs('hello')
       assert.ok(argsBefore.includes('read-only'), 'first turn spawns with the construction-time value')
 
@@ -239,7 +244,7 @@ describe('getCodexSandbox() is fixed at start, not re-resolved on env change (#6
     const prev = process.env.CHROXY_CODEX_SANDBOX
     process.env.CHROXY_CODEX_SANDBOX = 'read-only'
     try {
-      const s = new CodexAppServerSession({ cwd: '/tmp' })
+      const s = new CodexAppServerSession({ cwd: SESSION_CWD })
       assert.equal(s._resolvedCodexSandbox, null, 'nothing captured yet — start() has not run')
       assert.equal(s.getCodexSandbox(), 'read-only', 'pre-start falls back to a live resolve')
     } finally {
@@ -261,7 +266,7 @@ describe('getCodexSandbox() is fixed at start, not re-resolved on env change (#6
     const prev = process.env.CHROXY_CODEX_SANDBOX
     process.env.CHROXY_CODEX_SANDBOX = 'read-only'
     const { factory, calls } = stubClientFactory()
-    const s = new CodexAppServerSession({ cwd: '/tmp', clientFactory: factory })
+    const s = new CodexAppServerSession({ cwd: SESSION_CWD, clientFactory: factory })
     try {
       await s.start()
       assert.equal(calls.find(([m]) => m === 'thread/start')[1].sandbox, 'read-only',
@@ -288,7 +293,7 @@ describe('session_info reports the model codex resolved (#7729)', () => {
   it('a thread/start echo of gpt-5.5 reaches listSessions()', async () => {
     const mgr = makeMgr()
     try {
-      const id = mgr.createSession({ cwd: '/tmp', provider: 'test-codex-appserver' })
+      const id = mgr.createSession({ cwd: SESSION_CWD, provider: 'test-codex-appserver' })
       await StubbedCodexAppServer.last.startPromise
       const entry = mgr.listSessions().find((s) => s.sessionId === id)
       assert.ok(entry, 'session listed')
@@ -303,7 +308,7 @@ describe('session_info reports the model codex resolved (#7729)', () => {
     const mgr = makeMgr()
     StubbedCodexAppServer.threadStart = { thread: { id: 'th-none' } }
     try {
-      const id = mgr.createSession({ cwd: '/tmp', provider: 'test-codex-appserver' })
+      const id = mgr.createSession({ cwd: SESSION_CWD, provider: 'test-codex-appserver' })
       await StubbedCodexAppServer.last.startPromise
       const entry = mgr.listSessions().find((s) => s.sessionId === id)
       assert.equal(entry.model, null)
