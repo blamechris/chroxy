@@ -82,6 +82,17 @@ describe('ToolBubble', () => {
     expect(note).not.toHaveTextContent(/doesn't want|refus|denied/i)
   })
 
+  it.each([
+    ['user_stop', 'Stopped.'],
+    ['parent_stop', 'parent session cancellation'],
+    ['session_teardown', 'session teardown'],
+  ])('Task interrupted with %s shows its cause without a failure mark (#9762)', (reason, text) => {
+    render(<ToolBubble {...baseProps} toolName="Task" result="Interrupted before subagent started"
+      terminatedReason={reason} resultIsError isTail />)
+    expect(screen.getByTestId('tool-bubble-terminated-tool-1')).toHaveTextContent(text)
+    expect(screen.queryByTestId('tool-bubble-error-tool-1')).toBeNull()
+  })
+
   it('POSITIVE CONTROL: an ordinary tool shows no terminated note and keeps its result (#7376)', () => {
     render(<ToolBubble {...baseProps} isTail />)
     expect(screen.queryByTestId('tool-bubble-terminated-tool-1')).toBeNull()

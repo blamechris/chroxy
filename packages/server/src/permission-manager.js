@@ -899,7 +899,7 @@ export class PermissionManager extends EventEmitter {
    * @param {{ requirePrompt?: boolean }} [opts] #7320: `requirePrompt` makes this
    *   request always prompt, in every mode and under every allow rule, exactly as a
    *   floored one does (the caller's own fail-closed verdict, never a floor predicate).
-   * @returns {Promise<{behavior: string, updatedInput?: Object, message?: string, updatedPermissions?: Array}>}
+   * @returns {Promise<{behavior: string, updatedInput?: Object, message?: string, updatedPermissions?: Array, cancelledByAbort?: boolean}>}
    */
   handlePermission(toolName, input, signal, permissionMode, suggestions = undefined, sourceToolUseId = undefined, { requirePrompt = false } = {}) {
     if (toolName === 'dev_preview') return Promise.resolve({ behavior: 'deny', message: 'Preview publication requires a client-bound explicit consent request' })
@@ -1065,7 +1065,9 @@ export class PermissionManager extends EventEmitter {
             this._pendingPermissions.delete(requestId)
             this._lastPermissionData.delete(requestId)
             this._clearPermissionTimer(requestId)
-            resolve({ behavior: 'deny', message: 'Request cancelled' })
+            // Keep the settlement cause on the decision: a later abort must
+            // not turn an already resolved user denial into a cancellation.
+            resolve({ behavior: 'deny', message: 'Request cancelled', cancelledByAbort: true })
             this.emit('permission_resolved', {
               requestId,
               decision: 'deny',
@@ -1215,7 +1217,7 @@ export class PermissionManager extends EventEmitter {
             this._clearQuestionTimer()
             this._pendingUserAnswer = null
             this._waitingForAnswer = false
-            resolve({ behavior: 'deny', message: 'Cancelled' })
+            resolve({ behavior: 'deny', message: 'Cancelled', cancelledByAbort: true })
             this.emit('permission_resolved', { toolUseId, reason, resolvedBy: RESOLVED_BY.abort, ...stoppedToolUseField(reason, sourceToolUseId) })
           }
         }, { once: true })

@@ -28,6 +28,9 @@
  *                                permission prompt was still pending (#8363).
  *                                Unlike every other reason the server KNOWS the
  *                                tool never ran: it was never approved.
+ *  - `parent_stop`            -- a parent cancelled this Task subagent (including
+ *                                cancellation of just this activity node).
+ *  - `session_teardown`       -- the session was destroyed (even after a Stop).
  *  - `process_exit`           -- the provider process exited (crash/kill).
  *  - `hard_timeout`           -- the absolute turn cap fired.
  *  - `stream_stall`           -- the provider went silent past the stall window.
@@ -53,6 +56,8 @@ export const TURN_TERMINATION_REASONS = [
     'usage_limit',
     'sink_base_compromised',
     'daemon_restart',
+    'parent_stop',
+    'session_teardown',
 ];
 const REASON_SET = new Set(TURN_TERMINATION_REASONS);
 /** Narrow an arbitrary value to a known {@link TurnTerminationReason}. */
@@ -74,6 +79,8 @@ const CAUSE = {
     model_switch: 'model switch',
     user_stop: 'Stop',
     user_stop_before_run: 'Stop',
+    parent_stop: 'parent session cancellation',
+    session_teardown: 'session teardown',
     process_exit: 'session process exit',
     hard_timeout: 'turn timeout',
     stream_stall: 'stream stall',

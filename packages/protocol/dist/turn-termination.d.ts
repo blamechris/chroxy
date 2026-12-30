@@ -28,6 +28,9 @@
  *                                permission prompt was still pending (#8363).
  *                                Unlike every other reason the server KNOWS the
  *                                tool never ran: it was never approved.
+ *  - `parent_stop`            -- a parent cancelled this Task subagent (including
+ *                                cancellation of just this activity node).
+ *  - `session_teardown`       -- the session was destroyed (even after a Stop).
  *  - `process_exit`           -- the provider process exited (crash/kill).
  *  - `hard_timeout`           -- the absolute turn cap fired.
  *  - `stream_stall`           -- the provider went silent past the stall window.
@@ -40,7 +43,7 @@
  *                                (restore-time history sweep). Unlike the
  *                                others the outcome is genuinely unknown.
  */
-export declare const TURN_TERMINATION_REASONS: readonly ["permission_mode_switch", "model_switch", "user_stop", "user_stop_before_run", "process_exit", "hard_timeout", "stream_stall", "first_output_timeout", "auth_required", "usage_limit", "sink_base_compromised", "daemon_restart"];
+export declare const TURN_TERMINATION_REASONS: readonly ["permission_mode_switch", "model_switch", "user_stop", "user_stop_before_run", "process_exit", "hard_timeout", "stream_stall", "first_output_timeout", "auth_required", "usage_limit", "sink_base_compromised", "daemon_restart", "parent_stop", "session_teardown"];
 export type TurnTerminationReason = (typeof TURN_TERMINATION_REASONS)[number];
 /** Narrow an arbitrary value to a known {@link TurnTerminationReason}. */
 export declare function isTurnTerminationReason(value: unknown): value is TurnTerminationReason;

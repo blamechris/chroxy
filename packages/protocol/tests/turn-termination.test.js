@@ -48,6 +48,19 @@ describe('describeTurnTermination (#7376)', () => {
     assert.ok(d.summary.includes('usage limit'), d.summary)
   })
 
+  for (const [reason, cause] of [
+    ['parent_stop', 'parent session cancellation'],
+    ['session_teardown', 'session teardown'],
+  ]) {
+    it(`${reason} names its cause and is terminated, not a local Stop (#9762)`, () => {
+      assert.ok(isTurnTerminationReason(reason))
+      const d = describeTurnTermination(reason)
+      assert.equal(d.cause, cause)
+      assert.equal(d.label, 'terminated')
+      assert.ok(d.summary.includes(cause), d.summary)
+    })
+  }
+
   it('every known reason is recognised and worded', () => {
     for (const reason of TURN_TERMINATION_REASONS) {
       assert.ok(isTurnTerminationReason(reason), reason)
