@@ -48,6 +48,7 @@ import {
   validateNewMcpServerName,
 } from './byok-mcp-config.js'
 import { MCPFleet, MCP_TOOL_PREFIX, parseMcpToolName } from './byok-mcp-fleet.js'
+import { SessionLockManager } from './session-lock.js'
 import { parseMcpPromptArguments } from './byok-mcp-prompt-args.js'
 import { mcpPromptArgumentMetadata } from '@chroxy/protocol'
 import {
@@ -575,6 +576,7 @@ export class ClaudeByokSession extends BaseSession {
     // #4077: MCPFleet is lazy — created in start() only if servers exist.
     // Held here so destroy() can tear down even if start() never ran.
     this._mcpFleet = null
+    this._mcpRemoveLocks = new SessionLockManager()
     // #5019: when a Task subagent borrows the parent's MCP fleet (the
     // default behaviour for nested tool use — avoids per-spawn MCP
     // child-process startup cost), it points _mcpFleet at the parent's
@@ -1086,14 +1088,26 @@ export class ClaudeByokSession extends BaseSession {
    *
    * Returns `{ ok, found?, error? }`.
    */
-  async removeMcpServer(name, scope = 'user') {
+  async removeMcpServer(name, scope = 'user', { isAuthorized } = {}) {
     const valid = validateMcpServerNameForRemoval(name)
     if (!valid.ok) return { ok: false, error: valid.error }
 
+    // Keep config removal, teardown and promotion atomic with respect to other
+    // removes of this name, without blocking operations on unrelated servers.
+    const release = await this._mcpRemoveLocks.acquire(valid.name)
+    try {
+      assertAuthorized(isAuthorized)
+      return await this._removeMcpServer(valid.name, scope)
+    } finally {
+      release()
+    }
+  }
+
+  async _removeMcpServer(name, scope) {
     let written
     try {
       written = removeMcpServerFromConfig({
-        name: valid.name,
+        name,
         scope,
         cwd: this.cwd,
         configPath: this._mcpConfigPath,
@@ -1113,7 +1127,7 @@ export class ClaudeByokSession extends BaseSession {
     //     resolves for the name (same precedence rule as start()).
     // An entry with no `source` tag is treated as in effect (the legacy shape).
     const removedSource = mcpWriteScopeToSource(scope)
-    const existing = this._mcpServerConfigs.find((c) => c.name === valid.name)
+    const existing = this._mcpServerConfigs.find((c) => c.name === name)
     if (existing && existing.source !== undefined && existing.source !== removedSource) {
       // The shadowed definition went away; the in-effect one keeps running.
       this._emitMcpServers({ force: true })
@@ -1123,28 +1137,28 @@ export class ClaudeByokSession extends BaseSession {
     let survivor = null
     try {
       const rediscovered = discoverMcpServerSpecs(this.cwd, { configPath: this._mcpConfigPath })
-      survivor = rediscovered.servers.find((s) => s.name === valid.name) || null
+      survivor = rediscovered.servers.find((s) => s.name === name) || null
     } catch (err) {
-      log.warn(`BYOK MCP: could not re-read config to promote a shadowed '${valid.name}' after removal: ${err?.message || String(err)}`)
+      log.warn(`BYOK MCP: could not re-read config to promote a shadowed '${name}' after removal: ${err?.message || String(err)}`)
     }
 
     // The promoted definition replaces the old one IN PLACE so the row keeps its
     // position in the list.
-    const idx = this._mcpServerConfigs.findIndex((c) => c.name === valid.name)
+    const idx = this._mcpServerConfigs.findIndex((c) => c.name === name)
     if (survivor) {
       this._mcpServerConfigs = idx === -1
         ? [...this._mcpServerConfigs, survivor]
         : this._mcpServerConfigs.map((c, i) => (i === idx ? survivor : c))
     } else {
-      this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c.name !== valid.name)
+      this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c.name !== name)
     }
     this._refreshMcpServerMetadata()
     // A name the user turned off stays turned off across a promotion: a fresh
     // start applies the persisted disabled set by NAME, so the promoted
     // definition is held parked rather than started behind their back.
-    const keepParked = survivor !== null && this._disabledMcpServers.has(valid.name)
-    if (!keepParked) this._disabledMcpServers.delete(valid.name)
-    if (this._mcpFleet) await this._mcpFleet.removeServer(valid.name)
+    const keepParked = survivor !== null && this._disabledMcpServers.has(name)
+    if (!keepParked) this._disabledMcpServers.delete(name)
+    if (this._mcpFleet) await this._mcpFleet.removeServer(name)
     if (survivor && !this._destroying) {
       try {
         if (this._mcpFleet) {
@@ -1155,7 +1169,7 @@ export class ClaudeByokSession extends BaseSession {
       } catch (err) {
         // The removal is durable and already in effect; a survivor that will not
         // start shows up in its ordinary failed state, never as a failed remove.
-        log.warn(`BYOK MCP: promoted '${valid.name}' (${survivor.source}) failed to start after removal: ${err?.message || String(err)}`)
+        log.warn(`BYOK MCP: promoted '${name}' (${survivor.source}) failed to start after removal: ${err?.message || String(err)}`)
       }
     }
     // force: removing the last configured server still has to publish the now-

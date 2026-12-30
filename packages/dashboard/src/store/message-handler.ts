@@ -5183,6 +5183,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
   // resolves that op directly (#8561: a successful remove can leave the name
   // in the list); the list-derived check below still serves add_mcp_server.
   if (msg.type === 'mcp_servers') {
+    // The ordinary broadcast may already have settled the remove callback and
+    // unmounted its row. Keep this requester-only caveat at panel level.
+    const warning = (msg as { warning?: unknown }).warning;
+    if (typeof warning === 'string' && warning.length > 0) {
+      set({ mcpConfigWarning: { sessionId: resolveSessionId(msg, get().activeSessionId), message: warning } });
+    }
     _resolveMcpServerOpFromStamp((msg as { requestId?: unknown }).requestId);
     _resolveMcpServerOpsFromBroadcast(resolveSessionId(msg, get().activeSessionId), (msg as { servers?: unknown }).servers);
   }
@@ -5326,6 +5332,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // #6999: a fresh auth may present a different (possibly primary)
         // token — don't carry a stale "forbidden" verdict across reconnects.
         mcpConfigForbiddenNonPrimary: false,
+        mcpConfigWarning: null,
       };
       if (ctx.isReconnect) {
         set(connectedState);

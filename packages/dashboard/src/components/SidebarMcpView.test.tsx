@@ -49,6 +49,20 @@ function toggleSrv(name: string, status: string, enabled: boolean): McpServer {
 }
 
 describe('SidebarMcpView (#6820)', () => {
+  it('#9662 keeps the removal warning visible after the removed row disappears', () => {
+    mockStoreState = {
+      ...defaultMockState(),
+      activeSessionId: 's1',
+      mcpConfigWarning: { sessionId: 's1', message: 'Removed, but a power loss could restore it.' },
+    }
+    const { rerender } = render(<SidebarMcpView servers={[]} />)
+    expect(screen.getByRole('status').textContent).toBe('Removed, but a power loss could restore it.')
+    expect(screen.getByTestId('sidebar-mcp-view-empty')).toBeTruthy()
+    mockStoreState.activeSessionId = 's2'
+    rerender(<SidebarMcpView servers={[]} />)
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
   it('renders the empty state when there are no servers', () => {
     render(<SidebarMcpView servers={[]} />)
     expect(screen.getByTestId('sidebar-mcp-view-empty').textContent).toBe('No MCP servers')

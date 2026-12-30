@@ -1712,6 +1712,20 @@ describe('dashboard message-handler dispatch', () => {
   })
 
   describe('add_mcp_server / remove_mcp_server op tracking (#6999)', () => {
+    it('#9662 retains a removal warning even after the broadcast already settled its callback', () => {
+      const cb = vi.fn()
+      armMcpServerOpCallback('remove-warning', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+      handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: [] }, ctx() as any)
+      expect(cb).toHaveBeenCalledWith({ ok: true })
+      const warning = 'Removed, but a power loss could restore it.'
+      handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: [], requestId: 'remove-warning', warning }, ctx() as any)
+      expect((store.getState() as any).mcpConfigWarning).toEqual({ sessionId: 's1', message: warning })
+      // Ordinary status broadcasts do not erase the caveat.
+      handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: [] }, ctx() as any)
+      expect((store.getState() as any).mcpConfigWarning?.message).toBe(warning)
+      expect(cb).toHaveBeenCalledTimes(1)
+    })
+
     afterEach(() => {
       vi.useRealTimers()
     })
@@ -1825,7 +1839,10 @@ describe('dashboard message-handler dispatch', () => {
     })
 
     it('a fresh auth_ok resets mcpConfigForbiddenNonPrimary to false', () => {
-      store = createMockStore(baseState({ mcpConfigForbiddenNonPrimary: true } as any))
+      store = createMockStore(baseState({
+        mcpConfigForbiddenNonPrimary: true,
+        mcpConfigWarning: { sessionId: 's1', message: 'Previous connection warning' },
+      } as any))
       setStore(store)
       handleMessage(
         {
@@ -1840,6 +1857,7 @@ describe('dashboard message-handler dispatch', () => {
       )
       const state = store.getState() as any
       expect(state.mcpConfigForbiddenNonPrimary).toBe(false)
+      expect(state.mcpConfigWarning).toBeNull()
     })
 
     it('resolves ok:false with TIMEOUT after MCP_SERVER_OP_TIMEOUT_MS with no reply — the no-reply path cannot hang forever', () => {

@@ -4115,6 +4115,14 @@ describe('ServerMcpServersSchema scope (#7028)', () => {
     assert.ok(ServerMcpServersSchema.safeParse({ ...frame([]), requestId: 'r'.repeat(128) }).success)
     assert.ok(!ServerMcpServersSchema.safeParse({ ...frame([]), requestId: 'r'.repeat(129) }).success)
   })
+
+  it('preserves a removal durability warning on the acknowledgement (#9662)', async () => {
+    const { ServerMcpServersSchema } = await import('../src/schemas/server/session.ts')
+    const warning = 'Removed, but a power loss could restore it.'
+    const r = ServerMcpServersSchema.parse({ ...frame([]), requestId: 'rm-1', warning })
+    assert.equal(r.warning, warning)
+    assert.ok(!ServerMcpServersSchema.safeParse({ ...frame([]), warning: 1 }).success)
+  })
 })
 
 // Per-folder trust for project settings: trust_folder / untrust_folder carry only the

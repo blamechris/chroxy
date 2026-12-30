@@ -35,7 +35,8 @@
   line-height: 1.4;
 }
 
-.add-mcp-server-forbidden {
+.add-mcp-server-forbidden,
+.mcp-config-warning {
   margin: 0;
   padding: var(--space-1, 4px) var(--space-2, 8px);
   border: 1px solid var(--warning-fg);

@@ -53,6 +53,7 @@ export declare const ServerMcpServersSchema: z.ZodObject<{
     type: z.ZodLiteral<"mcp_servers">;
     sessionId: z.ZodOptional<z.ZodString>;
     requestId: z.ZodOptional<z.ZodString>;
+    warning: z.ZodOptional<z.ZodString>;
     servers: z.ZodArray<z.ZodObject<{
         name: z.ZodString;
         status: z.ZodString;

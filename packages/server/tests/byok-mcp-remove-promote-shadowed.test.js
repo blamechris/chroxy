@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { ClaudeByokSession } from '../src/byok-session.js'
 import { MCPFleet } from '../src/byok-mcp-fleet.js'
 import { settingsHandlers } from '../src/handlers/settings-handlers.js'
+import { addLogListener, removeLogListener } from '../src/logger.js'
 import { nsCtx } from './test-helpers.js'
 
 const MCP_STUB = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'mcp-stub.mjs')
@@ -101,6 +102,64 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
   }
 
   const lastEmitted = (emitted) => emitted[emitted.length - 1].servers
+
+  it('#9660 serializes overlapping removes of the same name through fleet teardown', { timeout: 5000 }, async () => {
+    writeConfig({ user: { both: entry('user-cmd'), other: entry('other-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, fleet, made, initial } = sessionWithStubFleet()
+    const emitted = []
+    session.on('mcp_servers', (d) => emitted.push(d))
+    const { promise: stopped, resolve: markStopped } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial.find((c) => c.name === 'both').destroy = async function () {
+      markStopped()
+      await teardown
+      this.destroyed = true
+    }
+
+    const projectRemoval = session.removeMcpServer('both', 'project')
+    await stopped
+    const userRemoval = session.removeMcpServer('both', 'user')
+    // An unrelated name must not wait behind this name's teardown.
+    let otherFinished = false
+    const otherRemoval = session.removeMcpServer('other', 'user').then((r) => { otherFinished = true; return r })
+    // Let the second call reach its first await before releasing the first.
+    await new Promise((resolve) => setImmediate(resolve))
+    const unrelatedWasNotBlocked = otherFinished
+    release()
+    const results = await Promise.all([projectRemoval, userRemoval, otherRemoval])
+
+    assert.equal(unrelatedWasNotBlocked, true, 'an unrelated name is not serialized behind the teardown')
+    assert.ok(results.every((r) => r.ok && r.found))
+    assert.deepEqual(fleet.getServerStatuses(), [], 'no stale client or config in the fleet')
+    assert.equal(fleet.clients.length, 0)
+    assert.deepEqual(lastEmitted(emitted), [], 'no row remains in the published list')
+    assert.deepEqual(session._mcpServerConfigs, [])
+    assert.ok(made.every((c) => c.destroyed), 'any promoted client was subsequently removed')
+    const disk = JSON.parse(readFileSync(configPath, 'utf8'))
+    assert.deepEqual(disk.mcpServers, {})
+    assert.deepEqual(disk.projects[projectCwd].mcpServers, {})
+  })
+
+  it('#9660 rechecks queued removal authority and releases the lock after refusal', async () => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, initial, fleet } = sessionWithStubFleet()
+    const { promise: stopped, resolve: markStopped } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial[0].destroy = async () => { markStopped(); await teardown }
+    const first = session.removeMcpServer('both', 'project')
+    await stopped
+    let authorized = true
+    const refused = assert.rejects(
+      session.removeMcpServer('both', 'user', { isAuthorized: () => authorized }),
+      { code: 'CONNECTION_AUTHORITY_REVOKED' },
+    )
+    authorized = false
+    release()
+    await Promise.all([first, refused])
+    assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).mcpServers.both.command, 'user-cmd')
+    assert.equal((await session.removeMcpServer('both', 'user')).found, true)
+    assert.deepEqual(fleet.getServerStatuses(), [], 'a subsequent authorized call still completes')
+  })
 
   it('removing the in-effect project definition promotes the user one: payload, config and fleet', async () => {
     writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
@@ -227,6 +286,39 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
       assert.equal(rows.length, 1)
       assert.equal(rows[0].scope, 'project')
       assert.deepEqual(sent[0].servers, before[before.length - 1].servers, 'the list equals the one the session just emitted')
+    })
+
+    it('#9662 reports a directory fsync durability warning to the operator and requesting client', {
+      skip: process.platform === 'win32',
+    }, async () => {
+      const marker = 'fixture-value-must-stay-in-config'
+      writeConfig({ user: { both: entry('user-cmd', { env: { FIXTURE: marker } }) } })
+      const session = new ClaudeByokSession({
+        cwd: projectCwd,
+        mcpConfigPath: configPath,
+        _mcpConfigFsync: (_fd, { isDir }) => {
+          if (isDir) throw new Error('eio')
+        },
+      })
+      const logs = []
+      const listener = (e) => logs.push(e)
+      addLogListener(listener)
+      let sent
+      try {
+        sent = await drive(session, 'user')
+      } finally {
+        removeLogListener(listener)
+      }
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].type, 'mcp_servers', 'a successful remove stays successful')
+      assert.equal(sent[0].requestId, 'rm-real-1')
+      assert.deepEqual(sent[0].servers, [])
+      assert.ok(/power loss could restore/.test(sent[0].warning), 'the client receives the durability caveat')
+      const warns = logs.filter((e) => e.level === 'warn' && e.message.includes(sent[0].warning))
+      assert.equal(warns.length, 1, 'the operator receives the same warning exactly once')
+      assert.equal(warns[0].sessionId, 'sess-1')
+      assert.ok(!JSON.stringify({ sent, logs }).includes(marker), 'no config value leaks')
+      assert.equal('warning' in session.getMcpServersSnapshot(), false, 'warning is a requester notice, not cached state')
     })
   })
 

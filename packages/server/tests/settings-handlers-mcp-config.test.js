@@ -342,7 +342,9 @@ describe('handleRemoveMcpServer (#6974)', () => {
     const ctx = makeCtx({ 'sess-1': { session } })
     await removeHandler(WS, { ...PRIMARY }, VALID_REMOVE, ctx)
 
-    assert.deepEqual(session.removeMcpServer.mock.calls[0].arguments, ['my-server', 'user'])
+    const [name, scope, opts] = session.removeMcpServer.mock.calls[0].arguments
+    assert.deepEqual([name, scope], ['my-server', 'user'])
+    assert.equal(opts.isAuthorized(), true)
     assert.equal(ctx.sessions.sessionManager.serializeState.mock.callCount(), 1, 'parked-set change flushed')
     assert.equal(ctx.transport.send.mock.callCount(), 0)
   })
@@ -398,6 +400,17 @@ describe('handleRemoveMcpServer — request-stamped acknowledgement (#8561)', ()
   })
   const stamped = (ctx) => ctx.transport.send.mock.calls.map((c) => c.arguments[1]).filter((m) => m.type === 'mcp_servers')
   const REQ = { ...VALID_REMOVE, requestId: 'rm-1', sessionId: 'sess-1' }
+
+  it('#9662 sends a durability notice even when the request has no requestId', async () => {
+    const warning = 'Removed, but a power loss could restore it.'
+    const session = withSnapshot([], {
+      removeMcpServer: mock.fn(async () => ({ ok: true, found: true, warning })),
+    })
+    const ctx = makeCtx({ 'sess-1': { session } })
+    await removeHandler(WS, { ...PRIMARY }, VALID_REMOVE, ctx)
+    assert.deepEqual(stamped(ctx), [{ type: 'mcp_servers', sessionId: 'sess-1', servers: [], warning }])
+    assert.equal(ctx.transport.broadcast.mock.callCount(), 0, 'the caveat is only sent to the requester')
+  })
 
   it('sends the requesting socket exactly one stamped list when the name is still in it', async () => {
     const session = withSnapshot(ROWS)
