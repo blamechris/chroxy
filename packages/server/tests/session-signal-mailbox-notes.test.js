@@ -327,7 +327,9 @@ test('newly created watcher state reveals case aliases before scanning', async (
   await setImmediate()
   assert.equal(f.warnings.length, 1)
   assert.match(f.warnings[0], /watcher disabled.*overlaps relay state/)
-  assert.deepEqual(readdirSync(join(f.directory, 'mailbox-notes')), [])
+  // Windows reports the overlap before the receipt folder is created.
+  const receipts = join(f.directory, 'mailbox-notes')
+  assert.deepEqual(existsSync(receipts) ? readdirSync(receipts) : [], [])
 })
 
 test('watchedMailboxDirs validation accepts at most eight absolute paths and rejects invalid settings', (t) => {
@@ -648,7 +650,11 @@ test('directory identity uses exact bigint device and inode values', async (t) =
   let samples = 0
   mockFs(t, 'statSync', (path, options) => {
     const value = stat(path, options)
-    if (path !== f.mailbox && path !== resolved) return value
+    // Windows may pass another spelling of the folder (short 8.3 name or case).
+    let target = null
+    try { target = fs.realpathSync.native(path) } catch { /* not the mailbox */ }
+    const same = target !== null && (process.platform === 'win32' ? target.toLowerCase() === resolved.toLowerCase() : target === resolved)
+    if (!same || !value.isDirectory()) return value
     assert.equal(options.bigint, true)
     samples++
     return Object.assign(Object.create(value), { ino, dev: 2n ** 61n })
