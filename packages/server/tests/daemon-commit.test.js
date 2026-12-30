@@ -85,10 +85,10 @@ describe('daemon commit from text (#10191)', () => {
       const output = childProcess.execFileSync(process.execPath, [
         '--import', './tests/_setup.mjs', '--input-type=module', '-e',
         `import { resolveRepoCommitFromFiles } from ${JSON.stringify(new URL('../src/daemon-commit.js', import.meta.url).href)}
-console.log(JSON.stringify(resolveRepoCommitFromFiles(process.argv[1])))`, repo,
+console.log(JSON.stringify(resolveRepoCommitFromFiles(process.env.PROBE_REPO)))`,
       ], {
         // TMPDIR under the fixture root: a killed child cannot clean up its own test home.
-        env: { ...process.env, HOME: root, CHROXY_CONFIG_DIR: join(root, 'config'), TMPDIR: root },
+        env: { ...process.env, HOME: root, CHROXY_CONFIG_DIR: join(root, 'config'), TMPDIR: root, PROBE_REPO: repo },
         timeout: 2000, killSignal: 'SIGKILL', encoding: 'utf8',
       })
       assert.equal(output.trim(), 'null')
