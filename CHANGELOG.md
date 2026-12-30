@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Conversations held open by another app open read-only from the dashboard's sidebar context menu and conversation search, instead of offering a Resume that is always refused (#9651).
 - After the server invalidates a saved credential, the dashboard names the actions that work (Have a code? to pair again, or Add server → Auth token) and keeps those controls reachable, with or without sessions, until recovery succeeds. The forgotten credential is no longer kept in memory or reused by a retry (#9715).
 - In BYOK sessions, overlapping removes, adds and disables of one MCP server name no longer leave a server running that no config defines. A removal that cannot be confirmed durable now shows a warning in the MCP panel and the server log (#9660, #9662).
+- The dashboard's permission-mode shortcut and menu now show each change's notice only when the daemon confirms that request. Rapid presses no longer lose or mix up notices, a refusal clears only its own notice, and a failed send no longer moves on to another mode (#9737).
+- Diagnostics no longer report a never-used session as active since its creation: `lastActivityAt` is empty until there is activity, `createdAt` is reported separately, and creation time is kept across restarts (#9724).
+- A server test no longer fails intermittently when a queued-message state write races its temporary-directory cleanup (#10216).
 
 ## [0.11.17] - 2026-12-30
 
