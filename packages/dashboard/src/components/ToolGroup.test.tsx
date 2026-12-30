@@ -31,6 +31,27 @@ function thinking(id: string): ChatMessage {
 }
 
 describe('ToolGroup', () => {
+  it.each([
+    ['stdout: line-one\n[aborted, exit=killed, signal=SIGTERM, ~2600ms]', true],
+    ['Interrupted by user before execution', false],
+    ['Request cancelled', false],
+  ])('shows stopped output but hides placeholder %j (#9783)', (result, visible) => {
+    render(<ToolGroup isActive messages={[tool('stopped', 'Bash', {
+      toolResult: result as string,
+      toolResultTerminatedReason: 'user_stop',
+      toolResultIsError: true,
+    })]} />)
+    fireEvent.click(screen.getByTestId('tool-group-entry-row-stopped'))
+    const detail = screen.getByTestId('tool-group-entry-detail-stopped')
+    expect(detail).toHaveTextContent('Stopped. Check whether it took effect before retrying.')
+    expect(detail.textContent?.includes(result as string)).toBe(visible)
+    if (visible) {
+      const note = screen.getByTestId('tool-group-entry-terminated-note-stopped')
+      const results = detail.querySelectorAll('pre')
+      expect(note.compareDocumentPosition(results[results.length - 1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+  })
+
   it('renders the summary with tool-type breakdown', () => {
     const messages = [
       tool('1', 'Bash'),

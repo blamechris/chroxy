@@ -20,6 +20,22 @@
  *   - anything else falls back to a sensible string (never throws)
  */
 
+import { describeTurnTermination } from '@chroxy/protocol'
+
+/** #9783: Stop can leave real output. Hide only the exact no-output results,
+ * including the old synthesized note kept in saved history. Other termination
+ * reasons keep their existing note-only presentation. */
+export function getStoppedToolOutput(result: string | undefined, reason: unknown): string | undefined {
+  if (reason !== 'user_stop' || !result?.trim()) return undefined
+  const text = result.trim()
+  if (text === 'Interrupted by user before execution' || text === 'Request cancelled'
+    || text === describeTurnTermination('user_stop').summary
+    || text === 'Stopped before this tool returned a result. Check whether it took effect before retrying.') {
+    return undefined
+  }
+  return result
+}
+
 function streamsToText(obj: Record<string, unknown>): string | null {
   const hasStdout = typeof obj.stdout === 'string'
   const hasStderr = typeof obj.stderr === 'string'

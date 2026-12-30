@@ -19,6 +19,7 @@ import {
   formatToolBreakdown,
   formatToolName,
   describeTurnTermination,
+  getStoppedToolOutput,
 } from '@chroxy/store-core';
 
 function ActivityEntry({
@@ -83,14 +84,15 @@ function ActivityEntry({
     (message.toolResultImages?.length ?? 0) > 0;
   const imageCount = message.toolResultImages?.length || 0;
   // #7376: a tool cut off because its TURN was terminated underneath it
-  // (permission-mode switch, Stop, crash, watchdog) never reported a result. It
+  // (permission-mode switch, Stop, crash, watchdog) may not report a full result. It
   // is not "the command failed", so it gets its own amber state instead of the
-  // red alert icon, and its (server-synthesized) result text is replaced by a
-  // "check whether it took effect before retrying" sentence. Wins over `toolResultIsError`, which the
+  // red alert icon. Keep any output from a stopped call below the note when
+  // expanded (#9783). Wins over `toolResultIsError`, which the
   // server also sets on these synthetic results.
   const termination = hasResult && message.toolResultTerminatedReason
     ? describeTurnTermination(message.toolResultTerminatedReason)
     : null;
+  const stoppedOutput = getStoppedToolOutput(message.toolResult, message.toolResultTerminatedReason);
 
   // Use the shared formatter so per-row labels match the header breakdown
   // produced by `summarizeToolCounts` (e.g. "GitHub: List Repos" appears
@@ -153,6 +155,9 @@ function ActivityEntry({
       </View>
       {expanded && (
         <>
+          {termination && stoppedOutput !== undefined && (
+            <Text selectable style={styles.activityEntryExpanded}>{termination.summary}</Text>
+          )}
           {(() => {
             if (todoParsed) return <TodoList parsed={todoParsed} />
             if (webParsed) return <WebToolResultView parsed={webParsed} />
@@ -164,7 +169,7 @@ function ActivityEntry({
             // badge said 'N images'. Render an explicit placeholder so the
             // user sees what's there. Inline image rendering can land later
             // — the placeholder is the minimum signal.
-            const resultText = termination ? termination.summary : hasResult ? (message.toolResult || '') : (message.content || '')
+            const resultText = termination ? (stoppedOutput ?? termination.summary) : hasResult ? (message.toolResult || '') : (message.content || '')
             if (resultText.length > 0) {
               return (
                 <Text selectable style={styles.activityEntryExpanded}>

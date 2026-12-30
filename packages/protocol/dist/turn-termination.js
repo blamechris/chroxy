@@ -4,8 +4,8 @@
  * A tool call can be cut off because the TURN it belonged to was ended
  * underneath it -- a permission-mode switch respawned the provider child, the
  * user pressed Stop, the child crashed, a watchdog fired, the daemon restarted.
- * Those are not "the command ran and failed": the command never reported a
- * result, and whether it took effect is unknown -- the right next step is to
+ * Those are not "the command ran and failed": a stopped command may report
+ * partial output, and whether it took effect is unknown -- the right next step is to
  * check, then retry if needed. The server stamps the synthetic
  * `tool_result` it fabricates for such a tool with `terminatedReason`, and the
  * clients render a distinct state instead of the failure styling.
@@ -91,8 +91,8 @@ const CAUSE = {
  * was delivered. So the wording never asserts "did not run" and never tells
  * the user to blindly retry (the one exception is `user_stop_before_run`: a
  * prompt still pending when Stop was pressed means the tool was never approved,
- * so that reason alone says it did not run). Everywhere else it says no result
- * arrived and to check first.
+ * so that reason alone says it did not run). A Stop may carry partial output;
+ * its note makes no claim about a result. Every reason asks the user to check first.
  */
 const CHECK = 'Check whether it took effect before retrying.';
 /**
@@ -110,7 +110,7 @@ export function describeTurnTermination(reason) {
     }
     const cause = CAUSE[reason];
     if (reason === 'user_stop') {
-        return { cause, label: 'stopped', summary: `Stopped before this tool returned a result. ${CHECK}` };
+        return { cause, label: 'stopped', summary: `Stopped. ${CHECK}` };
     }
     if (reason === 'user_stop_before_run') {
         // #8363: the prompt was still pending when Stop was pressed, so the tool was
