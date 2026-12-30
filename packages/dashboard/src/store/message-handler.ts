@@ -3556,7 +3556,7 @@ function handleServerError(msg: Record<string, unknown>, get: MsgGet, set: MsgSe
     // #9336: a sessionless informational error must not end a live turn.
     if (serverErrorEndsTurn(serverError, { tagged: errTagged, streamingMessageId: errTarget.streamingMessageId, turnStarted: pendingTurnHasStarted(errTarget.messages, errTarget.pendingClientMessageId) })) {
       updateSession(errTargetId, (ss) => ({
-        messages: filterThinking([...ss.messages, errorMsg]),
+        messages: filterThinking(finalizeThinkingStreams([...ss.messages, errorMsg])),
         streamingMessageId: null,
         // #6302 — clear the pending-turn owner with the sentinel (parity with the
         // app's server_error clear) so a stale owner can't mis-gate a reconcile.
@@ -5977,9 +5977,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // and are filed as #7555.
         const flatMirrorStale =
           sid === get().activeSessionId && get().isIdle !== desiredIsIdle;
-        updateSession(sid, (ss) =>
-          ss.isIdle === desiredIsIdle && !flatMirrorStale ? {} : { isIdle: desiredIsIdle }
-        );
+        updateSession(sid, (ss) => {
+          const messages = desiredIsIdle ? finalizeThinkingStreams(ss.messages) : ss.messages;
+          return ss.isIdle === desiredIsIdle && !flatMirrorStale && messages === ss.messages
+            ? {} : { isIdle: desiredIsIdle, messages };
+        });
       }
       // Sync conversationId from session list into session states
       for (const [sid, cid] of conversationIdPatches) {
@@ -6350,7 +6352,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (parsed.category === 'crash' && parsed.sessionPatch) {
         const crashedId = parsed.sessionPatch.sessionId;
         if (crashedId && get().sessionStates[crashedId]) {
-          updateSession(crashedId, () => ({ health: 'crashed' as const }));
+          updateSession(crashedId, (ss) => ({
+            health: 'crashed' as const,
+            messages: finalizeThinkingStreams([...ss.messages]),
+          }));
           pushSessionNotification(crashedId, 'error', 'Session crashed');
         }
       } else if (parsed.category === 'create_failed') {

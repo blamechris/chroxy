@@ -182,7 +182,7 @@ import {
 } from './handlers'
 // #6449 slice 1 — shared raw-output parse for the terminal-mirror cases. The
 // './handlers' barrel doesn't re-export stream.ts, so import it directly.
-import { handleRawOutput, handleToolInputBackfill } from './handlers/stream'
+import { finalizeThinkingStreams, handleRawOutput, handleToolInputBackfill } from './handlers/stream'
 // #7420 — the replay window / live-arrival ledger the `user_question` case
 // writes into and `history_replay_end`'s sweep reads.
 // #7457/#7508 — `replayDedupCache` bounds the re-delivery supersede to the view
@@ -1311,7 +1311,7 @@ function dispatchAgentBusy<S extends DispatchSessionBase>(
  * ({ isIdle, streamingMessageId: null, activeTools: [] }). The no-session FALLBACK
  * (the dashboard mirrors the patch into flat state; the app no-ops) is preserved
  * per-client via the optional {@link ClientStoreAdapter.applyNoSessionFallback} hook
- * — no behaviour change on either client.
+ * Open thinking bubbles also close at this boundary (#9822).
  */
 function dispatchAgentIdle<S extends DispatchSessionBase>(
   msg: DispatchMessageMap['agent_idle'],
@@ -1329,9 +1329,11 @@ function dispatchAgentIdle<S extends DispatchSessionBase>(
         const { streamingMessageId: _kept, ...rest } = idlePatch
         return rest as unknown as Partial<S>
       }
+      const retired = retirePendingPlaceholder(ss)
       return {
         ...(idlePatch as unknown as Partial<S>),
-        ...(retirePendingPlaceholder(ss) as unknown as Partial<S> | null),
+        ...(retired as unknown as Partial<S> | null),
+        messages: finalizeThinkingStreams(retired?.messages ?? ss.messages),
       }
     })
   } else {
@@ -1359,8 +1361,9 @@ function dispatchAgentIdle<S extends DispatchSessionBase>(
  *    `agent_idle`: the dashboard never mirrored this ping into flat state for an
  *    unseeded session, and its flat `isIdle` for the ACTIVE session still updates
  *    through its own `updateSession` mirror;
- *  - the `ss.isIdle === desired ? {} : …` short-circuit, which both clients'
- *    `updateSession` treats as "no write, no re-render".
+ *  - a no-op short-circuit when neither the idle state nor open thinking
+ *    bubbles change, which both clients' `updateSession` treats as "no write,
+ *    no re-render".
  */
 function dispatchSessionActivity<S extends DispatchSessionBase>(
   msg: DispatchMessageMap['session_activity'],
@@ -1370,9 +1373,12 @@ function dispatchSessionActivity<S extends DispatchSessionBase>(
   if (!parsed) return
   if (!adapter.hasSession(parsed.sessionId)) return
   if (parsed.isIdle) noteTurnEnded(parsed.sessionId) // #8965: an idle resync, outside any replay window
-  adapter.updateSession(parsed.sessionId, (ss) =>
-    (ss.isIdle === parsed.isIdle ? {} : { isIdle: parsed.isIdle }) as Partial<S>,
-  )
+  adapter.updateSession(parsed.sessionId, (ss) => {
+    const messages = parsed.isIdle ? finalizeThinkingStreams(ss.messages) : ss.messages
+    return (ss.isIdle === parsed.isIdle && messages === ss.messages
+      ? {}
+      : { isIdle: parsed.isIdle, messages }) as Partial<S>
+  })
 }
 
 /**
@@ -2100,6 +2106,8 @@ function dispatchSessionStopped<S extends DispatchSessionBase>(
       return {
         ...patch,
         ...retired,
+        // #9822 — an agent can exit without closing its thinking stream or emitting a result.
+        messages: finalizeThinkingStreams(retired?.messages ?? ss.messages),
         ...(marked !== ss.queuedMessages ? { queuedMessages: marked } : {}),
       } as unknown as Partial<S>
     })

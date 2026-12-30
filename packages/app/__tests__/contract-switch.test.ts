@@ -196,6 +196,7 @@ function normalize(messages: unknown[]): Array<Record<string, unknown>> {
     id: m.id,
     type: m.type,
     content: m.content,
+    thinkingStreaming: m.thinkingStreaming,
     tool: m.tool,
     toolUseId: m.toolUseId,
     // #6325: the partial-JSON accumulator (tool_input_delta) — included so a

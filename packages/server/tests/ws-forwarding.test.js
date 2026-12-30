@@ -282,6 +282,49 @@ describe('setupForwarding', () => {
   })
 
   describe('normalizer flush wiring', () => {
+    it('flushes buffered thinking before an error and idle snapshot without a response stream_end (#9822)', async () => {
+      const frames = []
+      const ctx = makeCtx({
+        broadcast: mock.fn(msg => frames.push(msg)),
+        broadcastToSession: mock.fn((sessionId, msg) => frames.push({ ...msg, sessionId })),
+      })
+      ctx.sessionManager.listSessions = mock.fn(() => [{ sessionId: 'sess-1', isBusy: false }])
+      setupForwarding(ctx)
+      try {
+        for (const delta of ['think ', 'harder']) {
+          ctx.sessionManager.emit('session_event', {
+            sessionId: 'sess-1', event: 'stream_delta',
+            data: { messageId: 'm1-thinking-0', delta, thinking: true },
+          })
+        }
+        assert.equal(frames.length, 0, 'thinking is still buffered')
+        // Another session must keep its own coalescing window.
+        ctx.normalizer.bufferDelta('sess-2', 'm2-thinking-0', 'other', undefined, true)
+        ctx.sessionManager.emit('session_event', {
+          sessionId: 'sess-1', event: 'error', data: { message: 'Query failed' },
+        })
+        assert.deepEqual(frames.map(m => m.type), ['stream_delta', 'message'])
+        assert.equal(frames[0].delta, 'think harder')
+        assert.equal(frames[0].thinking, true)
+        assert.equal(frames[0].messageId, 'm1-thinking-0')
+        assert.equal(frames[0].sessionId, 'sess-1')
+        assert.equal(frames[1].messageType, 'error')
+        // The snapshot is queued on a microtask; observe it before the other
+        // session's real coalescing timer gets a chance to run.
+        await Promise.resolve()
+        const snapshot = frames.find(m => m.type === 'session_list')
+        assert.ok(snapshot, 'the turn-end snapshot is sent')
+        assert.equal(snapshot.sessions[0].isBusy, false)
+        assert.deepEqual(frames.map(m => m.type), ['stream_delta', 'message', 'session_list'])
+        assert.equal(ctx.normalizer.flushSession('sess-1').length, 0, 'no late delta remains for the failed turn')
+        assert.equal(ctx.normalizer.flushSession('sess-2')[0].delta, 'other')
+        ctx.normalizer._flushDeltas()
+        assert.equal(frames.length, 3, 'the timer cannot redeliver the flushed text')
+      } finally {
+        ctx.normalizer.destroy()
+      }
+    })
+
     it('wires onFlush to broadcastToSession for session deltas', () => {
       const ctx = makeCtx()
       setupForwarding(ctx)

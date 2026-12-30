@@ -42,6 +42,32 @@ afterEach(async () => {
   useConnectionStore.setState({ sessionStates: {}, activeSessionId: null, serverErrors: [] })
 })
 
+describe('turn-ending errors close thinking blocks (#9822)', () => {
+  it.each([
+    { type: 'server_error', category: 'session', message: 'Process exited', recoverable: true },
+    { type: 'session_error', category: 'crash', message: 'Process exited' },
+  ])('$type settles only the named session, preserving its reasoning', async (error) => {
+    const thinking = { id: 't1', type: 'thinking' as const, content: 'Unfinished reasoning', timestamp: 1, thinkingStreaming: true }
+    const { handle, ss, useConnectionStore } = await setup({
+      ...midStream,
+      messages: [thinking],
+    })
+    const state = useConnectionStore.getState()
+    useConnectionStore.setState({
+      activeSessionId: 's2',
+      sessionStates: { ...state.sessionStates, s2: { ...ss('s2'), messages: [{ ...thinking, id: 't2' }] } },
+    })
+
+    handle({ ...error, sessionId: 's1' })
+
+    expect(ss('s1').messages.find((m) => m.id === 't1')).toMatchObject({
+      content: 'Unfinished reasoning', thinkingStreaming: false,
+    })
+    expect(ss('s2').messages[0]).toMatchObject({ thinkingStreaming: true })
+    expect(thinking.thinkingStreaming).toBe(true)
+  })
+})
+
 describe('sessionless server_error keeps a live turn (#9336)', () => {
   it('a tunnel error mid-turn only appends the error row', async () => {
     const { handle, ss, errRows, useConnectionStore } = await setup(midStream)

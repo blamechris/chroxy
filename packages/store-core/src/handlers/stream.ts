@@ -2084,7 +2084,9 @@ export function handleThinkingDelta(
       updated[idx] = {
         ...existing,
         content: next,
-        thinkingStreaming: true,
+        // A terminal event may beat a buffered delta. Keep the text, but a
+        // finished bubble stays finished; a new block has its own message id.
+        thinkingStreaming: existing.thinkingStreaming !== false,
         ...(truncated ? { thinkingTruncated: true } : null),
       }
       return updated

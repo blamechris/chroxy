@@ -1066,6 +1066,28 @@ export const DISPATCH_FIXTURES: ContractFixture[] = [
     message: { type: 'session_stopped', sessionId: 's1', code: 0 },
     expect: { sessions: { s1: { stoppedCode: 0 } } },
   },
+  {
+    name: 'agent exit closes an orphaned thinking block in both clients (#9822)',
+    type: 'session_stopped',
+    init: {
+      activeSessionId: 's1',
+      sessions: {
+        s1: {
+          messages: [{ id: 't1', type: 'thinking', content: 'Reasoning', timestamp: 1, thinkingStreaming: true }],
+        },
+        s2: {
+          messages: [{ id: 't2', type: 'thinking', content: 'Other turn', timestamp: 2, thinkingStreaming: true }],
+        },
+      },
+    },
+    message: { type: 'session_stopped', sessionId: 's1', code: 0 },
+    expect: {
+      sessions: {
+        s1: { messages: [{ id: 't1', content: 'Reasoning', thinkingStreaming: false }] },
+        s2: { messages: [{ id: 't2', content: 'Other turn', thinkingStreaming: true }] },
+      },
+    },
+  },
 
   // 4g. multi-client cases (#5618 Batch 4). The clients diverged only in where
   // presence state lives (app multi-client store vs dashboard flat) — hidden
@@ -3577,6 +3599,64 @@ export const SWITCH_FIXTURES: ContractFixture[] = [
     },
     expect: { sessions: { s1: { conversationId: 'conv-NEW' } } },
   },
+  {
+    name: 'an error followed only by an idle snapshot closes thinking in both clients (#9822)',
+    type: 'session_list',
+    init: {
+      activeSessionId: 's1',
+      sessions: {
+        s1: { isIdle: true, messages: [{ id: 't1', type: 'thinking', content: 'Reasoning', timestamp: 1, thinkingStreaming: true }] },
+        s2: { messages: [{ id: 't2', type: 'thinking', content: 'Other turn', timestamp: 1, thinkingStreaming: true }] },
+        s3: { messages: [{ id: 't3', type: 'thinking', content: 'Unknown state', timestamp: 1, thinkingStreaming: true }] },
+      },
+    },
+    prelude: [{ type: 'message', messageType: 'error', sessionId: 's1', content: 'Turn failed', timestamp: 2 }],
+    message: {
+      type: 'session_list',
+      sessions: [createFailedListEntry('s1'), { ...createFailedListEntry('s2'), isBusy: true }, { ...createFailedListEntry('s3'), isBusy: undefined }],
+    },
+    expect: {
+      sessions: {
+        s1: { messages: [{ id: 't1', content: 'Reasoning', thinkingStreaming: false }, { type: 'error', content: 'Turn failed' }] },
+        s2: { messages: [{ id: 't2', thinkingStreaming: true }] },
+        s3: { messages: [{ id: 't3', thinkingStreaming: true }] },
+      },
+    },
+  },
+  ...[false, true].map((freshBlock): ContractFixture => ({
+    name: freshBlock
+      ? 'a fresh thinking block streams after a failed turn and its late delta (#9822)'
+      : 'a late thinking delta after error and idle snapshot appends without reopening (#9822)',
+    type: 'stream_delta',
+    init: { activeSessionId: 's1', sessions: { s1: { isIdle: false } } },
+    prelude: [
+      { type: 'stream_start', sessionId: 's1', messageId: 'turn-1-thinking-0', thinking: true },
+      { type: 'stream_delta', sessionId: 's1', messageId: 'turn-1-thinking-0', thinking: true, delta: 'Reasoning' },
+      { type: 'message', messageType: 'error', sessionId: 's1', content: 'Turn failed', timestamp: 2 },
+      { type: 'session_list', sessions: [createFailedListEntry('s1')] },
+      ...(freshBlock ? [
+        { type: 'stream_delta', sessionId: 's1', messageId: 'turn-1-thinking-0', thinking: true, delta: ' arrived late' },
+        { type: 'agent_busy', sessionId: 's1' },
+        { type: 'stream_start', sessionId: 's1', messageId: 'turn-2-thinking-0', thinking: true },
+      ] : []),
+    ],
+    message: {
+      type: 'stream_delta', sessionId: 's1', thinking: true,
+      messageId: freshBlock ? 'turn-2-thinking-0' : 'turn-1-thinking-0',
+      delta: freshBlock ? 'Fresh reasoning' : ' arrived late',
+    },
+    expect: {
+      sessions: {
+        s1: {
+          messages: [
+            { id: 'turn-1-thinking-0', content: 'Reasoning arrived late', thinkingStreaming: false },
+            { type: 'error', content: 'Turn failed' },
+            ...(freshBlock ? [{ id: 'turn-2-thinking-0', content: 'Fresh reasoning', thinkingStreaming: true }] : []),
+          ],
+        },
+      },
+    },
+  })),
   {
     // #6325 (drain #6314): a session_warning legitimately DIVERGES. The dashboard
     // pushes a `system` warning bubble into the target session's messages; the app
