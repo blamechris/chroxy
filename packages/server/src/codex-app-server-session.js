@@ -3061,8 +3061,17 @@ export class CodexAppServerSession extends BaseSession {
     if (this._activeTurn) this._failTurn(message)
     else this.emit('error', { message, recoverable: true })
     // Readiness is terminal after exit: report the failed turn before cancelling
-    // follow-ups that the guarded drain can no longer dispatch.
-    this.clearOutgoingQueue({ reason: 'cancelled' })
+    // follow-ups that the guarded drain can no longer dispatch. Include items
+    // shifted by an earlier terminal error: destroy may run before their tick.
+    const cleared = this.clearOutgoingQueue({ reason: 'cancelled', includeDeferred: true })
+    if (this._starting && cleared > 0) {
+      // The exit owns this clear, so start()'s later catch has no held items
+      // left to announce. Emit its notice now, while listeners are still live.
+      this.emit('error', {
+        message: `Message not sent: the Codex app-server failed to start (${message})`,
+        recoverable: false,
+      })
+    }
   }
 
   // ------------------------------------------------------------------

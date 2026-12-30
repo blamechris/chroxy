@@ -865,6 +865,9 @@ export class BaseSession extends EventEmitter {
     // deferred send (process.nextTick) has not begun yet. A counter, not a
     // boolean, so two shifts landing before the tick cannot clear each other.
     this._dequeuesInFlight = 0
+    // Items still waiting for their next-tick callback. A terminal provider exit
+    // can opt into cancelling these synchronously, before destroy removes listeners.
+    this._deferredDequeues = new Set()
     // #10098: true only while the deferred dispatch of a dequeued item runs its (synchronous)
     // admission in `sendMessage`, so that send is not mistaken for new input queued behind it.
     this._dispatchingDequeued = false
@@ -1742,6 +1745,7 @@ export class BaseSession extends EventEmitter {
     item.sendOptions = item.sendOptions?.[DEQUEUED_SEND_OPTIONS] ?? item.sendOptions
     // #8281: the item is off the queue but not yet sent; see `hasDequeueInFlight`.
     this._dequeuesInFlight++
+    this._deferredDequeues.add(item)
     // #10104: a Stop between here and the dispatch below changes this; see `_queueStopGen`.
     const stopGen = this._queueStopGen
     const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
@@ -1756,6 +1760,8 @@ export class BaseSession extends EventEmitter {
     // _emitInterruptedTurnResult then emit `result`), so a client never sees the
     // dequeue ahead of the result that triggered it.
     process.nextTick(() => {
+      // A terminal clear may already have settled this item and released its count.
+      if (!this._deferredDequeues.delete(item)) return
       // #8281: the deferred send begins here. #10098: the window stays open through the
       // `message_dequeued` event below (a synchronous listener sending input must queue behind
       // this item) and closes exactly once, on every exit: destroyed, refused, thrown, sent.
@@ -2062,17 +2068,26 @@ export class BaseSession extends EventEmitter {
    * (#10063), and each `queueLength` reported here still counts it, so a client
    * that holds it as queued does not drop it before its own event arrives.
    *
-   * @param {{ emit?: boolean, reason?: string }} [opts]
-   * @returns {number} how many messages were cleared from the queue (a shifted
-   *   item cancelled at its dispatch is not counted).
+   * `includeDeferred` lets a provider with a terminal exit settle shifted items
+   * synchronously too, before destroy can suppress their next-tick callbacks.
+   * Other callers retain their existing deferred-dispatch / Stop behavior.
+   *
+   * @param {{ emit?: boolean, reason?: string, includeDeferred?: boolean }} [opts]
+   * @returns {number} how many messages were cleared (including shifted items
+   *   only when `includeDeferred` is true).
    */
-  clearOutgoingQueue({ emit = true, reason = 'interrupted' } = {}) {
+  clearOutgoingQueue({ emit = true, reason = 'interrupted', includeDeferred = false } = {}) {
     if (emit && reason === 'interrupted') this._queueStopGen++
     // Teardown also owns flushed entries still awaiting provider preparation,
     // including when there is no live queue left to clear.
     if (!emit) this._queuedFollowUpText.clear()
-    if (this._outgoingQueue.length === 0) return 0
-    const cleared = this._outgoingQueue.splice(0)
+    const deferred = includeDeferred ? [...this._deferredDequeues] : []
+    if (includeDeferred) {
+      this._deferredDequeues.clear()
+      this._dequeuesInFlight -= deferred.length
+    }
+    const cleared = [...deferred, ...this._outgoingQueue.splice(0)]
+    if (cleared.length === 0) return 0
     if (!emit) {
       this._queuedClientMessageIds.length = 0
     } else {
@@ -2095,7 +2110,7 @@ export class BaseSession extends EventEmitter {
       // them early. An item already announced as flushed whose window is still open (a Stop
       // from inside its own `message_dequeued` listener) is counted too: a count above the
       // client's never trims, so that is harmless.
-      const shifted = reason === 'interrupted' ? this._dequeuesInFlight : 0
+      const shifted = reason === 'interrupted' || includeDeferred ? this._dequeuesInFlight : 0
       cleared.forEach((item, i) => {
         const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
           ? item.sendOptions.clientMessageId
