@@ -697,6 +697,10 @@ describe('queued follow-ups', () => {
           { prompt: 'live', attachments: undefined, sendOptions: { isAuthorized: () => true } },
         ]
         s._destroying = false
+        // A ready, idle session: Codex drains its queue only then (#9781).
+        s._processReady = true
+        s._isBusy = false
+        s._dequeuesInFlight = 0
         s._log = { info() {}, warn() {} }
         s.emit = () => true
         s.sendMessage = (p) => { sent.push(p) }
