@@ -575,6 +575,8 @@ export class ClaudeByokSession extends BaseSession {
     // #4077: MCPFleet is lazy — created in start() only if servers exist.
     // Held here so destroy() can tear down even if start() never ran.
     this._mcpFleet = null
+    this._mcpServersEmitTimer = null
+    this._onMcpClientState = () => this._scheduleMcpServersEmit()
     // #5019: when a Task subagent borrows the parent's MCP fleet (the
     // default behaviour for nested tool use — avoids per-spawn MCP
     // child-process startup cost), it points _mcpFleet at the parent's
@@ -697,6 +699,7 @@ export class ClaudeByokSession extends BaseSession {
     fleetOpts.disabledServers = [...this._disabledMcpServers]
     const fleet = new MCPFleet(this._mcpServerConfigs, fleetOpts)
     this._mcpFleet = fleet
+    fleet.on('state', this._onMcpClientState)
     await fleet.start()
     return fleet
   }
@@ -792,6 +795,10 @@ export class ClaudeByokSession extends BaseSession {
    * configured → nothing to publish.
    */
   _emitMcpServers({ force = false } = {}) {
+    if (this._destroying) return
+    // An explicit ready/toggle/config broadcast also satisfies a queued update.
+    clearTimeout(this._mcpServersEmitTimer)
+    this._mcpServersEmitTimer = null
     // #6974: `force` exists for the remove path. The zero-config early return
     // is right on the ready path (nothing configured → nothing to publish), but
     // removing the LAST configured server also lands on zero — and skipping the
@@ -802,6 +809,17 @@ export class ClaudeByokSession extends BaseSession {
     } catch (err) {
       log.warn(`BYOK MCP: mcp_servers emit failed: ${err?.message || err}`)
     }
+  }
+
+  _scheduleMcpServersEmit() {
+    // Startup publishes its own snapshot. After the cap, trust/handshake/restart
+    // transitions must keep subscribers current without one broadcast per client.
+    if (this._destroying || !this._processReady || this._mcpServersEmitTimer !== null) return
+    this._mcpServersEmitTimer = setTimeout(() => {
+      this._mcpServersEmitTimer = null
+      this._emitMcpServers()
+    }, 25)
+    this._mcpServersEmitTimer.unref?.()
   }
 
   _syncDisabledMcpServersFromFleet() {
@@ -3479,6 +3497,9 @@ export class ClaudeByokSession extends BaseSession {
   async destroy() {
     if (this._destroying) return
     this._destroying = true
+    clearTimeout(this._mcpServersEmitTimer)
+    this._mcpServersEmitTimer = null
+    this._mcpFleet?.off?.('state', this._onMcpClientState)
     this.interrupt()
     // Mirror sdk-session.js:1272-1300 teardown: PermissionManager owns
     // its own destroy (which calls clearAll() and any internal timer

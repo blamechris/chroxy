@@ -11,6 +11,7 @@
  * the next turn's tool list.
  */
 
+import { EventEmitter } from 'node:events'
 import { createMcpClient, MCP_STATES, DEFAULT_TOOL_CALL_TIMEOUT_MS } from './byok-mcp-client.js'
 import {
   loadTrustStore,
@@ -96,8 +97,9 @@ export function mcpStateToStatus(state) {
   }
 }
 
-export class MCPFleet {
+export class MCPFleet extends EventEmitter {
   constructor(configs, opts = {}) {
+    super()
     // #4457: build a per-client trust gate when a PermissionManager is
     // available. The gate consults the on-disk trust store first (zero
     // user friction for tuples already trusted in a prior session); on
@@ -198,7 +200,10 @@ export class MCPFleet {
         })
       }
     }
-    return createMcpClient(cfg, clientOpts)
+    const client = createMcpClient(cfg, clientOpts)
+    // Include clients created later by add/re-enable, as well as startup clients.
+    client.on('state', change => this.emit('state', { name: cfg.name, ...change }))
+    return client
   }
 
   get clients() { return this._clients }
