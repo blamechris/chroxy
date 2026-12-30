@@ -50,22 +50,32 @@ describe('tool card layout', () => {
     try { await browser?.close() } finally { await vite?.close() }
   })
 
-  for (const width of [320, 800, 1440]) {
-    for (const scenario of ['short-result', 'long-preview', 'long-expanded', 'running-input', 'grouped-control']) {
+  for (const width of [320, 390, 800, 1280, 1440]) {
+    for (const scenario of ['short-result', 'long-preview', 'long-expanded', 'running-input', 'grouped-control', 'failed-result', 'failed-collapsed']) {
       test(`${scenario} keeps all text inside its tool card at ${width}px`, async () => {
         const page = await browser.newPage({ viewport: { width, height: 1000 } })
         try {
           page.setDefaultTimeout(10000)
           await page.goto(url)
-          const fixtureCase = scenario === 'long-expanded' ? 'long-preview' : scenario
+          const fixtureCase = scenario === 'long-expanded' ? 'long-preview' : scenario === 'failed-collapsed' ? 'failed-result' : scenario
           const section = page.locator(`[data-case="${fixtureCase}"]`)
+          await section.waitFor({ state: 'visible' })
           await section.locator('pre').first().waitFor({ state: 'visible' })
           if (scenario === 'long-expanded') await page.getByTestId('tool-result-expand-long').click()
+          if (fixtureCase === 'failed-result') {
+            assert.equal(await section.locator('.tool-bubble').getAttribute('data-error'), 'true', 'Fixture must exercise a failed tool')
+            const marker = section.getByTestId('tool-bubble-error-failed')
+            assert.equal(await marker.innerText(), '✕', 'Failed header must carry its non-colour mark')
+            if (scenario === 'failed-collapsed') {
+              await section.getByTestId('tool-bubble-failed').press('Enter')
+              assert.equal(await section.locator('.tool-bubble').getAttribute('aria-expanded'), 'false')
+            }
+          }
           const measurements = await section.evaluate(section => {
             const card = section.querySelector('.tool-bubble, .tool-group')
             if (!card) throw new Error('Fixture must render a tool card (.tool-bubble or .tool-group)')
             const bounds = card.getBoundingClientRect()
-            const content = [...section.querySelectorAll('.tool-bubble pre, .tool-input, .tool-group-entry-detail-content')]
+            const content = [...section.querySelectorAll('.tool-bubble pre, .tool-input, .tool-name, .tool-bubble-error-marker, .tool-group-entry-detail-content')]
             return {
               cardRight: bounds.right,
               pageWidth: document.documentElement.clientWidth,
@@ -80,6 +90,14 @@ describe('tool card layout', () => {
                   scrollWidth: element.scrollWidth,
                   clientWidth: element.clientWidth,
                   block: element.tagName === 'PRE',
+                  // Compare against each header element's own box too: an
+                  // overflow:hidden/ellipsis-only fix must not pass as wrapping.
+                  headerClipped: element.matches('.tool-name, .tool-bubble-error-marker')
+                    && [...range.getClientRects()].some(rect => {
+                      const ownBounds = element.getBoundingClientRect()
+                      return rect.left < ownBounds.left - 1 || rect.right > ownBounds.right + 1
+                        || rect.top < ownBounds.top - 1 || rect.bottom > ownBounds.bottom + 1
+                    }),
                 }
               }),
             }
@@ -88,6 +106,7 @@ describe('tool card layout', () => {
           assert.ok(measurements.content.some(item => item.textLength >= 300), 'Fixture must exercise long output')
           assert.ok(measurements.cardRight <= measurements.pageWidth + 1, 'Card exceeds the viewport')
           assert.ok(measurements.content.every(item => !item.textOutside), 'Text escapes the card boundary')
+          assert.ok(measurements.content.every(item => !item.headerClipped), 'Tool name or failure mark is clipped')
           assert.ok(measurements.content.every(item => !item.block || item.scrollWidth <= item.clientWidth + 1), 'Preformatted output must wrap inside its own box')
           if (process.env.TOOL_LAYOUT_SCREENSHOTS && width === 800) {
             await mkdir(process.env.TOOL_LAYOUT_SCREENSHOTS, { recursive: true })

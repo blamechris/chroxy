@@ -4934,7 +4934,8 @@ button.sidebar-token-view-session-row:hover {
 
 /* #9744 — a failed result on a lone tool bubble, the same red the grouped
    entry uses. --accent-red on --bg-tool-bubble (dark) measures 5.4:1. */
-.tool-bubble--error {
+.tool-bubble--error,
+.child-agent-tool--error {
   background: linear-gradient(var(--accent-red-light), var(--accent-red-light)), var(--bg-tool-bubble);
   border-left: 2px solid var(--accent-red, #d6685f);
 }

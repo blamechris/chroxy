@@ -60,15 +60,15 @@
  *   - An "Allow for Session" affordance — session-scoped rules are a
  *     parent-session concept; the child's permission is a transient
  *     per-dispatch decision, so the nested row offers Allow / Deny only.
- *   - Errors from the child are surfaced via the parent's Task
+ *   - Errors ending the child are surfaced via the parent's Task
  *     tool_result `is_error: true` content (the byok-session.js
  *     fold), so a child error renders in the parent bubble's normal
- *     result section — no special chip here.
+ *     result section. Individual failed child tools are marked on their rows.
  */
 
 import { useMemo, useState } from 'react'
 import type { ChildAgentEvent } from '@chroxy/store-core'
-import { formatToolName, getInputSummary, getPartialSummary } from '@chroxy/store-core'
+import { formatToolName, getInputSummary, getPartialSummary, wasTurnTerminated } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
 
 interface ChildAgentEventListProps {
@@ -96,6 +96,8 @@ interface ChildToolRow {
   serverName?: string
   /** Whether this row has a resolved tool_result. */
   hasResult: boolean
+  /** Failed result, excluding synthetic results from a terminated turn. */
+  resultIsError?: boolean
 }
 
 /**
@@ -216,6 +218,7 @@ function reduceEvents(events: ChildAgentEvent[]): {
       }
       row.result = result
       row.hasResult = true
+      row.resultIsError = p.isError === true && !wasTurnTerminated(p.terminatedReason)
     } else if (ev.type === 'stream_delta') {
       const delta = typeof p.delta === 'string' ? p.delta : null
       if (delta) {
@@ -321,8 +324,9 @@ export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEvent
         return (
           <div
             key={row.toolUseId}
-            className={`child-agent-tool${isExpanded ? ' expanded' : ''}`}
+            className={`child-agent-tool${isExpanded ? ' expanded' : ''}${row.resultIsError ? ' child-agent-tool--error' : ''}`}
             data-testid={`child-agent-tool-${row.toolUseId}`}
+            data-error={row.resultIsError ? 'true' : undefined}
             role="button"
             tabIndex={0}
             aria-expanded={isExpanded}
@@ -344,6 +348,18 @@ export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEvent
                 data-testid={`child-agent-tool-pulse-${row.toolUseId}`}
                 aria-hidden="true"
               />
+            )}
+            {row.resultIsError && (
+              <>
+                <span
+                  className="tool-bubble-error-marker"
+                  data-testid={`child-agent-tool-error-${row.toolUseId}`}
+                  aria-hidden="true"
+                >
+                  ✕
+                </span>
+                <span className="sr-only">tool failed</span>{' '}
+              </>
             )}
             <span className="child-agent-tool-name">{formatToolName(row.toolName, row.serverName)}</span>
             {summary && (
