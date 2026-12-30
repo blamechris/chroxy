@@ -29,12 +29,15 @@ function indentOf(line) {
   return line.length - line.trimStart().length
 }
 
-function unquote(value) {
+function unquote(value, { flowScalar = false } = {}) {
   const first = value[0]
   if ((first === '"' || first === "'") && value.length >= 2 && value[value.length - 1] === first) {
     const inner = value.slice(1, -1)
-    if (first === '"') return inner.replace(/\\(["nt])/g, (_m, c) => (c === '"' ? '"' : ' '))
-    return inner
+    if (first === '"') {
+      const escapes = flowScalar ? /\\(["\\nt])/g : /\\(["nt])/g
+      return inner.replace(escapes, (_m, c) => (c === 'n' || c === 't' ? ' ' : c))
+    }
+    return flowScalar ? inner.replace(/''/g, "'") : inner
   }
   return value
 }
@@ -123,6 +126,10 @@ function scanSplit(text) {
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
     if (quote) {
+      // YAML double quotes escape the next character; single quotes double themselves.
+      // Consume pairs so an even run of backslashes still permits a closing quote.
+      if (quote === '"' && c === '\\') { i++; continue }
+      if (quote === "'" && c === "'" && text[i + 1] === "'") { i++; continue }
       if (c === quote) quote = null
       continue
     }
@@ -143,22 +150,33 @@ function splitParts(text) {
 }
 
 /**
- * Split a tools list on commas that are not inside balanced parentheses (so
- * `Bash(a, b)` stays one entry) or inside a quoted item. Each item is unquoted once; an
- * item that was wholly quoted is split ONE more level (`["Read, Write"]` is two tools)
- * and its pieces are unquoted once and kept as they are. Not well-formed text falls
- * back to a plain comma split, so no tool name is lost. No recursion: linear in the
- * length of the text however the quotes nest.
+ * Decode one tool scalar, discarding blanks and lone quotes from malformed-input
+ * recovery. Quotes inside a properly quoted scalar are content, not more syntax.
  */
-function splitList(text) {
+function toolItem(value) {
+  const trimmed = value.trim()
+  if (trimmed === '"' || trimmed === "'") return ''
+  return unquote(trimmed, { flowScalar: true }).trim()
+}
+
+/**
+ * Split a tools list on commas that are not inside balanced parentheses (so
+ * `Bash(a, b)` stays one entry) or inside a quoted item. Flow-list items follow
+ * YAML's flow-scalar quote rules: unquote once, keeping inner quotes and commas.
+ * Only a wholly quoted tools scalar is split one more level (`"Read, Write"`
+ * is two tools). Malformed text falls back to a plain comma split, omitting lone
+ * quote fragments. No recursion: linear in the text length however quotes nest.
+ */
+function splitList(text, { scalar = false } = {}) {
   const items = []
-  for (const part of splitParts(text)) {
+  const parts = splitParts(text)
+  for (const part of parts) {
     const trimmed = part.trim()
-    const inner = unquote(trimmed).trim()
-    if (inner.length < trimmed.length && inner !== trimmed) {
-      // Wholly quoted: one more level, pieces unquoted once and not looked into again.
+    const inner = toolItem(trimmed)
+    if (scalar && parts.length === 1 && inner.length < trimmed.length && inner !== trimmed) {
+      // A quoted tools scalar holds a comma list; list items never take this path.
       for (const piece of splitParts(inner)) {
-        const item = unquote(piece.trim()).trim()
+        const item = toolItem(piece)
         if (item !== '') items.push(item)
       }
     } else if (inner !== '') {
@@ -187,7 +205,7 @@ function headerTools(header) {
       if (indentOf(next) === 0) break
       const trimmed = next.trim()
       if (!trimmed.startsWith('-')) continue
-      const item = unquote(trimmed.slice(1).trim()).trim()
+      const item = toolItem(trimmed.slice(1))
       if (item !== '') items.push(item)
     }
   } else {
@@ -195,7 +213,7 @@ function headerTools(header) {
       // A flow list: each item is unquoted on its own.
       items = splitList(raw.slice(1, -1))
     } else {
-      items = splitList(raw)
+      items = splitList(raw, { scalar: true })
     }
   }
   return items.length > 0 ? items : undefined

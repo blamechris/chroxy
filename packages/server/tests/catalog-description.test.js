@@ -93,16 +93,30 @@ describe('parseAgentFile (#6777)', () => {
     ['parenthesised commas in a flow list', '[Bash(a, b), "Read"]', ['Bash(a, b)', 'Read']],
     ['empty flow list', '[]', undefined],
     ['a single item', 'Read', ['Read']],
-    ['a quoted item holding a comma (flow list)', '["Read, Write"]', ['Read', 'Write']],
-    ['a quoted item holding a comma (single quotes)', "['Read, Write']", ['Read', 'Write']],
-    ['a quoted comma item next to another', '["a, b", "c"]', ['a', 'b', 'c']],
+    // Flow items follow YAML scalar rules: one unquote, no reparsing of their content.
+    ['a quoted item holding a comma (flow list)', '["Read, Write"]', ['Read, Write']],
+    ['a quoted item holding a comma (single quotes)', "['Read, Write']", ['Read, Write']],
+    ['a quoted comma item next to another', '["a, b", "c"]', ['a, b', 'c']],
     ['a quoted item holding a parenthesised comma', '["Bash(a, b)", "Read"]', ['Bash(a, b)', 'Read']],
     ['an unclosed parenthesis falls back to a plain split', 'Bash(a, Read', ['Bash(a', 'Read']],
     ['an unclosed quote loses no tool name', '["Read, Write]', ['"Read', 'Write']],
     ['unbracketed double-quoted items', '"Read", "Write"', ['Read', 'Write']],
     ['unbracketed single-quoted items', "'Read', 'Write'", ['Read', 'Write']],
-    // One level of unquoting only: the inner quoted text is one item, not looked into again.
-    ['a quoted item holding a quoted comma list', '["\'Read, Write\'"]', ['Read, Write']],
+    ['nested single quotes are literal content', '["\'Read, Write\'"]', ["'Read, Write'"]],
+    ['nested double quotes are literal content', `['"Read, Write"']`, ['"Read, Write"']],
+    ['an escaped double quote does not close a scalar', String.raw`"a\"b, c", d`, ['a"b, c', 'd']],
+    ['an escaped double quote in a flow list', String.raw`["a\"b, c", d]`, ['a"b, c', 'd']],
+    ['an escaped backslash before a closing quote', String.raw`["a\\", c]`, ['a\\', 'c']],
+    ['an escaped backslash then an escaped quote', String.raw`["a\\\"b, c", d]`, ['a\\"b, c', 'd']],
+    ['doubled single quotes escape a quote', "['a'', b', c]", ["a', b", 'c']],
+    ['backslashes are literal inside single quotes', String.raw`['a\', c]`, ['a\\', 'c']],
+    // Malformed input keeps the plain-comma recovery, but quote-only fragments are junk.
+    ['a stray double quote is omitted', '"a","', ['a']],
+    ['a stray single quote is omitted', "'a','", ['a']],
+    ['a stray quote in a flow list is omitted', '["a", "]', ['a']],
+    ['only stray quotes has no tools', `", '`, undefined],
+    ['blank and empty flow scalars are omitted', `["", ' ', , Read, "\\t"]`, ['Read']],
+    ['blank quoted scalar has no tools', '"  "', undefined],
   ]
   it('tools list: hostile long inputs neither throw nor take long', () => {
     const N = 64000
@@ -124,13 +138,16 @@ describe('parseAgentFile (#6777)', () => {
       if (value === LONG_BLANK_THEN_QUOTES) {
         assert.ok(Array.isArray(tools) && tools.length === 2 && tools[0] === 'x' && tools[1] === 'a"'.repeat(170000), 'the long input gives x, then the run as one item')
       }
+      assert.ok(tools === undefined || tools.every(t => t.trim() !== ''), 'no empty or blank tools')
     }
     assert.ok(Date.now() - t0 < 5000, 'the long-input group finishes within 5 seconds')
   })
 
   for (const [name, value, expected] of splitCases) {
     it(`tools list: ${name}`, () => {
-      assert.deepEqual(parseAgentFile(hdr('tools: ' + value)).tools, expected)
+      const tools = parseAgentFile(hdr('tools: ' + value)).tools
+      assert.deepEqual(tools, expected)
+      assert.ok(tools === undefined || tools.every(t => t.trim() !== ''), 'no empty or blank tools')
     })
   }
 
