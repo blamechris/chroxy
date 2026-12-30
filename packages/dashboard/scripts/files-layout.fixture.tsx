@@ -50,7 +50,7 @@ useConnectionStore.setState({
   retryConnection: noop,
   connectionPhase: 'connected',
   socket: null,
-  viewMode: 'files',
+  viewMode: params.get('view') === 'git' ? 'git' : 'files',
   serverCapabilities: { ide: true },
   activeSessionId: 's1',
   sessions: [{ sessionId: 's1', name: 'Test', cwd: ROOT, type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null }],

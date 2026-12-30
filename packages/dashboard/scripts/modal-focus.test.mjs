@@ -230,6 +230,62 @@ describe('modal focus trap and focus return (#9766)', () => {
     assert.deepEqual(errors, [], 'the fixture page raised no error')
   }))
 
+  for (const [id, opener] of [['agent-detail-body', '#agent-opener'], ['folder-trust-summary-scroll', '[data-testid="folder-trust-review"]']]) {
+    test(`${id}: keyboard focus has the shared solid ring, 3:1 contrast and no clipping (#9777)`, () => inCasePage(VIEWPORT, async (page, errors) => {
+      await page.locator(opener).focus()
+      await page.keyboard.press('Enter')
+      const region = page.getByTestId(id)
+      await region.waitFor()
+      for (let n = 0; n < 12 && !(await region.evaluate(el => el === document.activeElement && el.matches(':focus-visible'))); n++) {
+        await page.keyboard.press('Tab')
+      }
+      assert.equal(await region.evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true, 'Tab reaches the scroll region with :focus-visible')
+      const themes = await page.evaluate(() => window.__themes)
+      assert.ok(themes.includes('default') && themes.length > 1, 'the real theme roster is loaded')
+      for (const theme of themes) {
+        await page.evaluate(id => window.__setTheme(id), theme)
+        const ring = await region.evaluate(el => {
+          const cs = getComputedStyle(el)
+          const probe = document.createElement('span')
+          probe.style.color = 'var(--border-focus)'
+          el.append(probe)
+          const expectedColor = getComputedStyle(probe).color
+          probe.remove()
+          const r = el.getBoundingClientRect()
+          const extent = parseFloat(cs.outlineOffset) + parseFloat(cs.outlineWidth)
+          let bg = el
+          while (getComputedStyle(bg).backgroundColor === 'rgba(0, 0, 0, 0)') bg = bg.parentElement
+          const lum = css => {
+            const rgb = Array.from(css.matchAll(/[\d.]+/g), m => Number(m[0])).slice(0, 3)
+            const linear = rgb.map(c => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4 })
+            return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722
+          }
+          const a = lum(cs.outlineColor), b = lum(getComputedStyle(bg).backgroundColor)
+          const clips = []
+          for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+            const p = parent.getBoundingClientRect(), s = getComputedStyle(parent)
+            if ((s.overflowX !== 'visible' && (r.left - extent < p.left || r.right + extent > p.right)) ||
+                (s.overflowY !== 'visible' && (r.top - extent < p.top || r.bottom + extent > p.bottom))) clips.push(parent.className)
+          }
+          return { style: cs.outlineStyle, width: parseFloat(cs.outlineWidth), extent, clips,
+            color: cs.outlineColor, expectedColor,
+            contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), scrolls: el.scrollHeight > el.clientHeight }
+        })
+        assert.ok(ring.scrolls, 'the region really overflows')
+        assert.equal(ring.style, 'solid', `${theme}: the shared solid ring (${JSON.stringify(ring)})`)
+        assert.ok(ring.width >= 2, `${theme}: at least the shared 2px ring`)
+        assert.equal(ring.color, ring.expectedColor, `${theme}: the shared focus colour`)
+        assert.ok(ring.contrast >= 3, `${theme}: contrast ${ring.contrast.toFixed(2)}:1`)
+        assert.ok(ring.extent <= 0, `${theme}: the ring is inside the scrolling box`)
+        assert.deepEqual(ring.clips, [], `${theme}: no clipping ancestor cuts the ring`)
+        if (theme === 'default' && process.env.LAYOUT_SCREENSHOT_DIR) {
+          await page.screenshot({ path: join(process.env.LAYOUT_SCREENSHOT_DIR, `${id}-${engineName || 'chromium'}.png`) })
+        }
+      }
+      assert.deepEqual(errors, [], 'the fixture page raised no error')
+    }))
+  }
+
   for (const [name, key, step] of [['Tab', 'Tab', 1], ['Shift+Tab', 'Shift+Tab', -1]]) {
     test(`from every stop, ${name} pressed more times than there are stops never leaves the dialog and walks the stops in order`, () => inCasePage(VIEWPORT, async (page, errors) => {
       await openWithMouse(page)

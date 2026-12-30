@@ -12010,6 +12010,7 @@ button.sidebar-token-view-session-row:hover {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+  container: git-panel / inline-size;
 }
 
 .git-toolbar {
@@ -12070,6 +12071,37 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .git-refresh-btn:hover { background: var(--bg-card); }
+
+/* #9796: the sidebar can leave a phone-width window with less than 240px
+   for Git. Let both toolbar groups wrap within the panel, keeping every
+   control whole. Wide panels retain the existing single-row toolbar. */
+@container git-panel (max-width: 480px) {
+  .git-toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .git-tabs,
+  .git-toolbar-right {
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .git-tab,
+  .git-refresh-btn {
+    min-width: 44px;
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+
+  .git-branch-badge {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
 
 .git-loading, .git-error, .git-empty {
   padding: 16px;
@@ -17047,11 +17079,16 @@ a.session-ci-chip__pr:focus-visible {
   cursor: pointer;
 }
 
-.agent-detail-button:focus-visible,
-.agent-detail-body:focus-visible,
-.folder-trust-summary-scroll:focus-visible {
+.agent-detail-button:focus-visible {
   outline: 1px dotted var(--text-muted);
   outline-offset: 2px;
+}
+
+.agent-detail-body:focus-visible,
+.folder-trust-summary-scroll:focus-visible {
+  /* Keep the global ring's width and colour, drawn inside the scroll box
+     so neither its overflow nor a clipping dialog ancestor cuts it off. */
+  outline-offset: -2px;
 }
 
 .sidebar-agents-view-desc {
