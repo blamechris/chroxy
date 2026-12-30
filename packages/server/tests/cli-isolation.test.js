@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, existsSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { rememberSessionGitBoundary, listIsolatedRoots, assertHostGitAllowed } from '../src/session-isolation.js'
+import { rememberSessionGitBoundary, listIsolatedRoots, assertHostGitAllowed, missingRootIsSameFolder } from '../src/session-isolation.js'
 import { runCli } from './cli/__helpers/spawn-cli.js'
 
 describe('isolation release CLI (#10172)', () => {
@@ -64,6 +64,22 @@ describe('isolation release CLI (#10172)', () => {
     assert.equal(result.code, 0, result.stderr)
     assert.deepEqual(listIsolatedRoots().map(record => record.path), [child])
     assert.throws(() => assertHostGitAllowed(join(moved, 'child')), /isolated sessions/)
+  })
+
+  // A missing record is released by identity only with proof it is the same folder:
+  // a real inode and a matching creation time on both sides. Otherwise a reused inode
+  // could belong to another folder, so the record is kept (host git stays refused).
+  // Filesystems that report inode 0 or no creation time cannot be produced on a
+  // developer volume, so the rule is checked against synthetic stat values.
+  it('releases a missing registration by identity only with a real inode and matching creation time', () => {
+    const record = { dev: '7', ino: '42', birthtimeNs: '1000' }
+    const stat = { dev: 7n, ino: 42n, birthtimeNs: 1000n }
+    assert.equal(missingRootIsSameFolder(record, stat), true, 'full identity match')
+    assert.equal(missingRootIsSameFolder(record, { ...stat, birthtimeNs: 0n }), false, 'folder without a creation time')
+    assert.equal(missingRootIsSameFolder({ ...record, birthtimeNs: null }, stat), false, 'record without a creation time')
+    assert.equal(missingRootIsSameFolder({ ...record, ino: '0' }, { ...stat, ino: 0n }), false, 'inode 0 on both sides')
+    assert.equal(missingRootIsSameFolder(record, { ...stat, birthtimeNs: 2000n }), false, 'different creation time')
+    assert.equal(missingRootIsSameFolder(record, { ...stat, dev: 8n }), false, 'different device')
   })
 
   it('explains exact release and the recursive default in help', async () => {

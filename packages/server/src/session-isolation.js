@@ -248,6 +248,17 @@ function matchesIdentity(root, stat) {
     (!birthtime(stat) || root.birthtimeNs === birthtime(stat))
 }
 
+/**
+ * Whether a missing recorded folder is provably the folder being released. Release
+ * is stricter than refusal: without a real inode and a creation time on both sides,
+ * a reused inode could belong to another folder, so the record is kept.
+ */
+export function missingRootIsSameFolder(root, stat) {
+  const born = birthtime(stat)
+  return root.dev != null && root.ino != null && root.ino !== '0' && stat.ino !== 0n && born !== null &&
+    root.birthtimeNs != null && root.dev === String(stat.dev) && root.ino === String(stat.ino) && root.birthtimeNs === born
+}
+
 /** Folder trust releases an exact canonical root; the CLI can release descendants. */
 export function releaseIsolatedRoot(cwd, { descendants = false } = {}) {
   return withRegistryLock(() => {
@@ -263,7 +274,7 @@ export function releaseIsolatedRoot(cwd, { descendants = false } = {}) {
       try { recordedIdentity = statSync(root.path, { bigint: true }) } catch { /* Missing folders may still match their saved identity. */ }
       const sameIdentity = identity && (recordedIdentity
         ? identity.ino !== 0n && recordedIdentity.ino !== 0n && identity.dev === recordedIdentity.dev && identity.ino === recordedIdentity.ino
-        : rootMissing(root) && matchesIdentity(root, identity))
+        : rootMissing(root) && missingRootIsSameFolder(root, identity))
       return !paths.some(path => descendants ? isPathWithin(recorded, path) : recorded === path) &&
         !sameIdentity
     })
