@@ -133,12 +133,14 @@ vi.mock('./components/CreateSessionModal', () => ({
     // else-branch) are directly assertable from the modal's DOM.
     isCreating?: boolean
     serverError?: string
+    onClearError?: () => void
     onClose?: () => void
     initialCwd?: string
   }) =>
     props.open ? (
       <div data-testid="create-session-modal-mock" data-cwd={props.initialCwd}>
         <button type="button" data-testid="create-session-modal-cancel" onClick={props.onClose} />
+        <button type="button" data-testid="create-session-modal-edit" onClick={props.onClearError} />
         <button
           type="button"
           data-testid="create-session-modal-confirm"
@@ -248,6 +250,7 @@ vi.mock('./store/connection', async () => {
     permissionModesByProvider: {},
     serverErrors: [],
     createFailures: [],
+    createConfirmedIds: [],
     connectionRetryCount: 0,
     terminalRawBuffer: '',
     // #5206 — mirror the real default (session-close confirmation on).
@@ -4421,6 +4424,36 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
 
     expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
     expect(screen.getByTestId('create-session-modal-error').textContent).toBe('Working directory not allowed')
+  })
+
+  it('clears the parent refusal on a field edit (#9787)', () => {
+    stateOverrides = freshConnectedState(() => false)
+    render(<App />)
+    openCreateViaWelcome()
+    fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+    expect(screen.getByTestId('create-session-modal-error')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('create-session-modal-edit'))
+    expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+  })
+
+  it('closes for its confirmed create after an id-less error stopped the spinner (#9787)', () => {
+    stateOverrides = freshConnectedState(() => 'dialog-create' as unknown as boolean)
+    const { rerender } = render(<App />)
+    openCreateViaWelcome()
+    fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+    stateOverrides = { ...stateOverrides, createFailures: [{ ids: ['dialog-create'], message: 'Daemon-wide error' }] }
+    rerender(<App />)
+    expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Daemon-wide error')
+    expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
+
+    // Another caller's confirmed create must not dismiss this dialog.
+    stateOverrides = { ...stateOverrides, activeSessionId: 'other', createConfirmedIds: ['other-create'] }
+    rerender(<App />)
+    expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
+
+    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedIds: ['other-create', 'dialog-create'] }
+    rerender(<App />)
+    expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
   })
 
   it('(b) shows the Connection lost error and does NOT latch the spinner when Create is clicked on a closed socket', () => {

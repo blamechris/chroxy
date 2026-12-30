@@ -1258,6 +1258,7 @@ describe('#7470 roster coverage: every session-keyed collection is classified an
     // reply), never by a session id: a create has no session until it succeeds.
     createRecentIds: 'string[] of the last few create_session request ids this client sent (#9740); not a session id; cleared by the shared in-flight roster at both full-reset sites and on socket drop; disconnect behaviour checked in create-session-failure.test.ts',
     createInFlight: 'string[] of create_session request ids the daemon has not answered yet (#9740); not a session id; cleared by the shared in-flight roster at both full-reset sites and on socket drop; disconnect behaviour checked in create-session-failure.test.ts',
+    createConfirmedIds: 'string[] of echoed create request ids (#9787); no session ids; bounded by the recent-create window and cleared by the shared in-flight roster on disconnect and full reset',
     createFailures: 'CreateFailure[] ({ ids, message }, #9740): the create request ids a refusal is about plus its text; no sessionId on the element; cleared by the shared in-flight roster at both full-reset sites and on socket drop; disconnect behaviour checked in create-session-failure.test.ts',
     // Session archive: keyed by the server-generated archiveId of an ENDED
     // session's record. Not a live session id, so `removedIds` has nothing to

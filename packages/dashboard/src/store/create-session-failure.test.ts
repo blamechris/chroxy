@@ -17,7 +17,7 @@ async function setup() {
     url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket,
   })
   useConnectionStore.setState({
-    socket, serverErrors: [], createRecentIds: [], createInFlight: [], createFailures: [],
+    socket, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedIds: [], createFailures: [],
   })
   const state = () => useConnectionStore.getState()
   /** Send a create; return the id it carried on the wire (and the id the store returned). */
@@ -38,7 +38,7 @@ afterEach(async () => {
   const { _testMessageHandler } = await import('./message-handler')
   _testMessageHandler.clearContext()
   useConnectionStore.setState({
-    socket: null, serverErrors: [], createRecentIds: [], createInFlight: [], createFailures: [],
+    socket: null, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedIds: [], createFailures: [],
   })
 })
 
@@ -141,6 +141,24 @@ describe('create dialog failure source (#9740)', () => {
     expect(state().createInFlight).toEqual([])
     handle({ type: 'session_error', message: 'Unrelated daemon-wide error' })
     expect(dialogSees(id)).toBeNull()
+  })
+
+  it('records the echoed confirmation even after an id-less error (#9787)', async () => {
+    const { handle, state, create } = await setup()
+    const id = create()
+    handle({ type: 'server_error', message: 'Daemon-wide error', recoverable: true })
+    expect(state().createInFlight).toEqual([])
+    handle({ type: 'session_switched', sessionId: 'created', requestId: 'unrelated' })
+    expect(state().createConfirmedIds ?? []).not.toContain(id)
+    handle({ type: 'session_switched', sessionId: 'created', requestId: id })
+    expect(state().createConfirmedIds).toContain(id)
+    for (let i = 0; i < 8; i++) create()
+    expect(state().createConfirmedIds).toEqual([])
+    const next = create()
+    handle({ type: 'session_switched', sessionId: 'next', requestId: next })
+    expect(state().createConfirmedIds).toEqual([next])
+    state().disconnect()
+    expect(state().createConfirmedIds).toEqual([])
   })
 
   it('disconnect clears the tracking', async () => {

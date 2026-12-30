@@ -59,6 +59,7 @@ export interface CreateSessionModalProps {
   knownCwds?: string[]
   existingNames?: string[]
   serverError?: string
+  onClearError?: () => void
   isCreating?: boolean
 }
 
@@ -368,7 +369,7 @@ function nextGitCheckRequestId(): string {
   return `gitcheck-${gitCheckPrefix}-${++gitCheckSeq}`
 }
 
-export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownCwds = EMPTY_STRINGS, existingNames = EMPTY_STRINGS, serverError, isCreating }: CreateSessionModalProps) {
+export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownCwds = EMPTY_STRINGS, existingNames = EMPTY_STRINGS, serverError, onClearError, isCreating }: CreateSessionModalProps) {
   const defaultProvider = useConnectionStore(s => s.defaultProvider)
   const defaultProviderSource = useConnectionStore(s => s.defaultProviderSource)
   const defaultModel = useConnectionStore(s => s.defaultModel)
@@ -779,6 +780,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   }, [onCreate, provider, connectionId, defaultModel, modelsByProvider, advancedChoices, selectedProviderUnready, connectionMissing, selectedProviderAutoBlocked, pickedPermissionUnselectable, projectNaming, nameManuallyEdited])
 
   const selectSuggestion = useCallback((path: string) => {
+    onClearError?.()
     setCwd(path)
     cwdValRef.current = path
     setShowSuggestions(false)
@@ -788,7 +790,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
       setName(generated)
       nameValRef.current = generated
     }
-  }, [nameManuallyEdited, suggestName])
+  }, [nameManuallyEdited, suggestName, onClearError])
 
   const applyBrowseListing = useCallback((listing: DirectoryListing, requestedPath: string) => {
     const responsePath = listing.path || listing.parentPath || ''
@@ -890,6 +892,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   }, [browsing])
 
   const handleBrowseSelect = useCallback((path: string) => {
+    onClearError?.()
     setCwd(path)
     cwdValRef.current = path
     setBrowsing(false)
@@ -900,7 +903,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
       setName(generated)
       nameValRef.current = generated
     }
-  }, [nameManuallyEdited, suggestName, setDirectoryListingCallback, cancelBrowseRequest])
+  }, [nameManuallyEdited, suggestName, setDirectoryListingCallback, cancelBrowseRequest, onClearError])
 
   const handleBrowseCancel = useCallback(() => {
     setBrowsing(false)
@@ -988,6 +991,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           nameValRef.current = val
           setNameManuallyEdited(true)
           setNameError('')
+          onClearError?.()
         }}
         onKeyDown={handleNameKeyDown}
         autoComplete="off"
@@ -1022,6 +1026,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 onChange={e => {
                   const val = e.target.value
                   setCwd(val)
+                  onClearError?.()
                   cwdValRef.current = val
                   setShowSuggestions(true)
                   setSelectedSuggestion(-1)
@@ -1152,7 +1157,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
             id="provider-select"
             title={PROVIDER_LABELS[provider] || provider}
             value={provider}
-            onChange={e => setProvider(e.target.value)}
+            onChange={e => { setProvider(e.target.value); onClearError?.() }}
             aria-label="Select provider"
           >
             {provider === '' && <option value="" disabled>Choose a provider</option>}

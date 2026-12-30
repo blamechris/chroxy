@@ -10,6 +10,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { useState } from 'react'
 
 vi.mock('../hooks/usePathAutocomplete', () => ({
   usePathAutocomplete: () => ({ suggestions: [] }),
@@ -35,7 +36,7 @@ vi.mock('../store/connection', () => ({
           readiness: { state: 'ready', reasonCode: null, message: 'Ready', recoveryAction: null },
           provenance: { source: 'configured', observedAt: '2026-09-13T00:00:00.000Z', expiresAt: null },
         }],
-      }],
+      }, { name: 'codex' }],
       requestDirectoryListing: () => {},
       setDirectoryListingCallback: () => {},
       defaultCwd: null,
@@ -116,15 +117,18 @@ describe('CreateSessionModal submit behavior (#1456)', () => {
     expect(screen.getByRole('button', { name: /creating/i })).toBeInTheDocument()
   })
 
-  it('clears serverError when user types in name field', () => {
-    const { rerender } = render(<CreateSessionModal {...baseProps} serverError="Some error" />)
-
+  it.each([
+    ['Session name', 'Corrected name'],
+    ['Working directory', '/tmp/corrected'],
+    ['Select provider', 'codex'],
+  ])('clears a refusal when %s is edited (#9787)', (label, value) => {
+    function Harness() {
+      const [error, setError] = useState<string | undefined>('Some error')
+      return <CreateSessionModal {...baseProps} serverError={error} onClearError={() => setError(undefined)} />
+    }
+    render(<Harness />)
     expect(screen.getByText('Some error')).toBeInTheDocument()
-
-    // After user changes name, parent should clear the error via onClearError
-    // But the error display itself is controlled by the prop
-    rerender(<CreateSessionModal {...baseProps} serverError={undefined} />)
-
+    fireEvent.change(screen.getByLabelText(label), { target: { value } })
     expect(screen.queryByText('Some error')).not.toBeInTheDocument()
   })
 })
