@@ -5922,7 +5922,7 @@ export class SessionManager extends EventEmitter {
   _rememberConversationMode(entry) {
     const { session } = entry
     if (entry._isRestore && session.constructor.nativeResumeDriver === NATIVE_RESUME_DRIVER &&
-        session.providerRuntimeCapabilities?.nativeResume !== true) return
+        session.nativeRestoreVerified !== true) return
     const { resumeSessionId } = session
     const permissionMode = permissionModeToSave(entry)
     if (!resumeSessionId || (entry.rememberedMode?.conversationId === resumeSessionId && entry.rememberedMode.mode === permissionMode)) return

@@ -13,6 +13,10 @@ export const isNativeResumeVersionVerified = v => typeof v === 'string' && NATIV
 export const NATIVE_RESUME_DRIVER = 'codex-app-server-v1'
 // Auto-style modes (they approve for the person) stay unsupported for native restore (#8744).
 export const NATIVE_RESUME_PERMISSION_MODES = Object.freeze(['approve', 'plan', 'acceptEdits'])
+// Runtime capability and restore admission share the mutable eligibility checks.
+export function canResumeNatively(locator, permissionMode) {
+  return !!locator && locator.settingsVerified === true && NATIVE_RESUME_PERMISSION_MODES.includes(permissionMode)
+}
 // `subject` (optional) says which thing an ambiguous code is about; set only where passed.
 export function nativeRestoreError(code, message, subject) {
   const err = new Error(`Codex native restore: ${message}`)
@@ -133,7 +137,7 @@ export function validateLocator(saved, permissionMode, servingVersion, { allowSa
   if ((!safeFallback && saved.permissionMode !== permissionMode) || !NATIVE_RESUME_PERMISSION_MODES.includes(permissionMode) || saved.approvalPolicy !== 'on-request' || saved.approvalsReviewer !== 'user') fail('PERMISSION_MISMATCH', 'saved approval authority cannot be retained')
   if (!validNativePolicy(saved.sandboxPolicy) || sandboxMode(saved.sandboxPolicy) !== saved.sandboxMode) fail('POLICY_UNKNOWN', 'saved sandbox policy is unknown')
   if (!object(saved.model) || !text(saved.model.observed) || !text(saved.model.provider) || !(saved.model.requested === null || text(saved.model.requested)) || !object(saved.effort) || !(saved.effort.observed === null || text(saved.effort.observed)) || !(saved.effort.requested === null || text(saved.effort.requested))) fail('SETTINGS_UNKNOWN', 'saved model or reasoning effort is unknown')
-  if (saved.settingsVerified !== true) fail('SETTINGS_UNKNOWN', 'a model or effort change was not observed by the native runtime before shutdown')
+  if (!canResumeNatively(saved, permissionMode)) fail('SETTINGS_UNKNOWN', 'a model or effort change was not observed by the native runtime before shutdown')
   if (typeof saved.skillsPrepended !== 'boolean' || !Array.isArray(saved.writeBindings)) fail('LOCATOR_INVALID', 'saved native admission or write ownership is incomplete')
   if (saved.threadTotals !== null && (!object(saved.threadTotals) || Object.values(saved.threadTotals).some(v => !Number.isSafeInteger(v) || v < 0))) fail('LOCATOR_INVALID', 'saved native usage baseline is invalid')
   return saved
