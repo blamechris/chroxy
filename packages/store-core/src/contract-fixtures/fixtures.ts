@@ -3623,6 +3623,40 @@ export const SWITCH_FIXTURES: ContractFixture[] = [
       },
     },
   },
+  ...[false, true].map((freshBlock): ContractFixture => ({
+    name: freshBlock
+      ? 'a fresh thinking block streams after a failed turn and its late delta (#9822)'
+      : 'a late thinking delta after error and idle snapshot appends without reopening (#9822)',
+    type: 'stream_delta',
+    init: { activeSessionId: 's1', sessions: { s1: { isIdle: false } } },
+    prelude: [
+      { type: 'stream_start', sessionId: 's1', messageId: 'turn-1-thinking-0', thinking: true },
+      { type: 'stream_delta', sessionId: 's1', messageId: 'turn-1-thinking-0', thinking: true, delta: 'Reasoning' },
+      { type: 'message', messageType: 'error', sessionId: 's1', content: 'Turn failed', timestamp: 2 },
+      { type: 'session_list', sessions: [createFailedListEntry('s1')] },
+      ...(freshBlock ? [
+        { type: 'stream_delta', sessionId: 's1', messageId: 'turn-1-thinking-0', thinking: true, delta: ' arrived late' },
+        { type: 'agent_busy', sessionId: 's1' },
+        { type: 'stream_start', sessionId: 's1', messageId: 'turn-2-thinking-0', thinking: true },
+      ] : []),
+    ],
+    message: {
+      type: 'stream_delta', sessionId: 's1', thinking: true,
+      messageId: freshBlock ? 'turn-2-thinking-0' : 'turn-1-thinking-0',
+      delta: freshBlock ? 'Fresh reasoning' : ' arrived late',
+    },
+    expect: {
+      sessions: {
+        s1: {
+          messages: [
+            { id: 'turn-1-thinking-0', content: 'Reasoning arrived late', thinkingStreaming: false },
+            { type: 'error', content: 'Turn failed' },
+            ...(freshBlock ? [{ id: 'turn-2-thinking-0', content: 'Fresh reasoning', thinkingStreaming: true }] : []),
+          ],
+        },
+      },
+    },
+  })),
   {
     // #6325 (drain #6314): a session_warning legitimately DIVERGES. The dashboard
     // pushes a `system` warning bubble into the target session's messages; the app

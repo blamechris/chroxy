@@ -883,7 +883,12 @@ Object.assign(EVENT_MAP, {
     return out
   },
 
-  error: (data) => ({ messages: [{ msg: buildErrorWire(data) }] }),
+  error: (data, ctx) => ({
+    messages: [{ msg: buildErrorWire(data) }],
+    // A thinking-only failure has no response stream_end to flush its deltas.
+    // Use the same pre-broadcast flush so text precedes the error and idle list.
+    sideEffects: [{ type: 'flush_deltas', sessionId: ctx.sessionId }],
+  }),
 
 
   // #4756: user-initiated Stop confirmation. CliSession emits `stopped`
