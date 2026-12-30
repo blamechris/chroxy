@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The daemon's MCP client stops reading a server response at 10 MiB, before parsing it. An oversized HTTP response fails only its own call; a stdio or legacy SSE connection closes and reports the limit, and in-flight requests are rejected at once (#9840).
 - Credential redaction masks a credential glued directly to another one, and a JWT directly after a letter or underscore. Everything masked before is still masked (#9812, #9813).
 - An isolated session opened in a folder that contains the Chroxy configuration directory is refused with a message to open the project folder instead. A saved session in such a folder is shown as a failed restore, and its folder is not registered (#10172).
+- The agent Details dialog reads a tools list's quoted entries the way YAML does: each is unquoted once, escaped quotes stay part of the name, nested quotes are kept, and a stray quote no longer adds a blank or quote-wrapped entry. A wholly quoted entry such as `"Read, Write"` now shows as one entry (#9765).
+- A Codex session's native-resume capability follows its current permission mode and whether its model and effort settings are verified, and connected clients get the updated value when a mode change flips it. A restored session switched to Auto still has that mode remembered (#9756).
+- Thinking blocks no longer stay open after a turn is stopped, errors, exits or goes idle without a result. Reasoning text is kept, and reasoning that arrives late is added without reopening the block (#9822).
 
 ## [0.11.17] - 2026-12-30
 
