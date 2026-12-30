@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, existsSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { rememberSessionGitBoundary, listIsolatedRoots, assertHostGitAllowed } from '../src/session-isolation.js'
@@ -40,6 +40,30 @@ describe('isolation release CLI (#10172)', () => {
     assert.ok(result.stdout.includes('Released 2 isolated repository registrations'), result.stdout)
     assert.deepEqual(listIsolatedRoots(), [])
     assert.doesNotThrow(() => assertHostGitAllowed(project))
+  })
+
+  for (const only of [true, false]) {
+    it(`releases case-variant registrations with ${only ? '--only while keeping descendants' : 'the recursive default'}`, { skip: process.platform === 'win32' && 'POSIX case-insensitive volume probe' }, async t => {
+      const variant = join(root, 'PROJECT')
+      if (!existsSync(variant)) return t.skip('Temporary volume is case-sensitive (PROJECT does not resolve to project)')
+      rememberSessionGitBoundary({ cwd: variant, sandbox: true })
+      assert.ok(listIsolatedRoots().some(record => record.path === variant), 'case-variant spelling was recorded')
+
+      const result = await cli(only ? ['--only', project] : [project])
+      assert.equal(result.code, 0, result.stderr)
+      assert.deepEqual(listIsolatedRoots().map(record => record.path), only ? [child] : [])
+      if (only) assert.throws(() => assertHostGitAllowed(child), /isolated sessions/)
+      else assert.doesNotThrow(() => assertHostGitAllowed(project))
+    })
+  }
+
+  it('releases only a renamed folder by directory identity and keeps descendants', async () => {
+    const moved = join(root, 'moved-project')
+    renameSync(project, moved)
+    const result = await cli(['--only', moved])
+    assert.equal(result.code, 0, result.stderr)
+    assert.deepEqual(listIsolatedRoots().map(record => record.path), [child])
+    assert.throws(() => assertHostGitAllowed(join(moved, 'child')), /isolated sessions/)
   })
 
   it('explains exact release and the recursive default in help', async () => {
