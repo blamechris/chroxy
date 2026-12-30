@@ -42,7 +42,7 @@ function isDevServerOwnSocket(raw) {
   return u.hostname === new URL(appUrl).hostname && ports.has(u.port) && u.pathname === '/' && /^\?token=[A-Za-z0-9_-]+$/.test(u.search)
 }
 
-async function openFiles(width, height, spaced) {
+async function openFiles(width, height, spaced, query = '') {
   const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
@@ -56,9 +56,9 @@ async function openFiles(width, height, spaced) {
     return route.abort('blockedbyclient')
   })
   await context.routeWebSocket(/.*/, (ws) => { if (!isDevServerOwnSocket(ws.url())) blocked.push(`websocket ${ws.url()}`); return ws.close() })
-  await page.goto(appUrl)
+  await page.goto(appUrl + query)
   if (spaced) await page.addStyleTag({ content: ':root { letter-spacing: 0.6px; }' })
-  await page.locator('.file-viewer-content .file-viewer-line').first().waitFor({ state: 'attached' })
+  await page.locator(query.includes('view=git') ? '.git-branch-badge' : '.file-viewer-content .file-viewer-line').first().waitFor({ state: 'attached' })
   await page.waitForFunction(() => document.fonts.status === 'loaded')
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   return { context, page, errors, blocked }
@@ -157,6 +157,61 @@ describe('IDE Files view layout (#9743, #9733)', () => {
   after(async () => {
     try { await browser?.close() } finally { await vite?.close() }
   })
+
+  // #9796: use the same real App/sidebar and store replies for the Git view.
+  for (const width of [390, 320, 1280]) {
+    for (const branch of ['fix/narrow', `fix/${'long-branch-name-'.repeat(12)}`]) {
+      test(`Git toolbar: ${width}px with ${branch.length > 40 ? 'a long' : 'a short'} branch stays reachable`, async () => {
+        const { context, page, errors, blocked } = await openFiles(width, 900, false, `?view=git&branch=${encodeURIComponent(branch)}`)
+        try {
+          const m = await page.locator('.git-toolbar').evaluate(el => {
+            const r = el.getBoundingClientRect()
+            const cs = getComputedStyle(el)
+            return {
+              width: r.width, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+              wrap: cs.flexWrap, padding: cs.padding,
+              sidebar: document.querySelector('.sidebar').getBoundingClientRect().width,
+              controls: [...el.querySelectorAll('button')].map(button => {
+                const b = button.getBoundingClientRect()
+                // Stay inside the rounded corners rather than probing their transparent pixels.
+                const points = [[b.left + 4, b.top + 4], [b.right - 4, b.top + 4], [b.left + 4, b.bottom - 4], [b.right - 4, b.bottom - 4]]
+                return { name: button.textContent.trim(), width: b.width, height: b.height,
+                  inside: b.left >= r.left && b.right <= r.right && b.top >= r.top && b.bottom <= r.bottom,
+                  reachable: points.every(([x, y]) => button.contains(document.elementFromPoint(x, y))) }
+              }),
+            }
+          })
+          assert.ok(m.sidebar > 0 && m.sidebar < width, 'the real sidebar is open')
+          assert.deepEqual(m.controls.map(c => c.name), ['Changes', 'Branches', 'Create PR', 'Refresh'])
+          if (width < 500) {
+            assert.ok(m.scrollWidth <= m.clientWidth + 1, `toolbar overflow: ${m.scrollWidth} > ${m.clientWidth}`)
+            for (const c of m.controls) {
+              assert.ok(c.inside && c.reachable, `${c.name} is fully inside the toolbar and takes a press near all four corners: ${JSON.stringify(c)}`)
+              assert.ok(c.width >= 44 && c.height >= 44, `${c.name}: ${c.width}x${c.height}, at least 44x44`)
+            }
+            // Exercise the actual handlers, including opening and closing the PR form.
+            await page.getByRole('button', { name: 'Branches', exact: true }).click()
+            assert.ok(await page.locator('.git-tab.active').textContent() === 'Branches')
+            await page.getByRole('button', { name: 'Changes', exact: true }).click()
+            await page.getByTestId('git-create-pr-open-btn').click()
+            await page.getByTestId('git-pr-form').waitFor()
+            await page.getByTestId('git-create-pr-open-btn').click()
+            await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+          } else {
+            assert.equal(m.wrap, 'nowrap', 'desktop keeps its single-row layout')
+            assert.equal(m.padding, '8px 16px', 'desktop keeps its spacing')
+          }
+          if (process.env.LAYOUT_SCREENSHOT_DIR && branch === 'fix/narrow') {
+            await page.screenshot({ path: `${process.env.LAYOUT_SCREENSHOT_DIR}/git-${engineName || 'chromium'}-${width}.png` })
+          }
+          assert.deepEqual(errors, [], 'no page error')
+          assert.deepEqual(blocked, [], 'nothing left the fixture origin')
+        } finally {
+          await context.close()
+        }
+      })
+    }
+  }
 
   for (const spaced of [false, true]) {
     const tag = spaced ? ' with letter spacing' : ''

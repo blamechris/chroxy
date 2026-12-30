@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The dashboard's Git toolbar wraps with 44px controls in narrow panels, and keyboard-scrollable dialog regions use the shared focus ring inside their bounds (#9796, #9777).
 - Isolated session registrations under heavy concurrency wait up to 5 seconds (was 1 second) before giving up on a busy registry lock (#10171).
 - BYOK MCP prompt commands that take no arguments refuse trailing text with an explanation; prompt failures log once, at WARN for bad arguments and ERROR for MCP server failures (#9771, #9769).
 - An isolated session opened in a folder that contains the Chroxy configuration directory is refused with a message to open the project folder instead. A saved session in such a folder is shown as a failed restore, and its folder is not registered (#10172).
