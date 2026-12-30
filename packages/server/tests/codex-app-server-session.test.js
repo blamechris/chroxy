@@ -295,13 +295,16 @@ describe('CodexAppServerSession — app-server → Chroxy event mapping', () => 
 
 describe('CodexAppServerSession — lifecycle guards', () => {
   it('sendMessage while busy enqueues instead of starting a turn', async () => {
-    const { s, cleanup } = mkSession()
-    let queued = null
-    s.on('message_queued', (p) => (queued = p))
-    s._isBusy = true
-    await s.sendMessage('hello')
-    assert.ok(queued, 'busy send was queued')
-    cleanup()
+    const { s, cleanup, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO })
+    try {
+      await s.start()
+      let queued = null
+      s.on('message_queued', (p) => (queued = p))
+      s._isBusy = true
+      await s.sendMessage('hello')
+      assert.ok(queued, 'busy send on a ready session was queued')
+      assert.equal(calls.some(([method]) => method === 'turn/start'), false)
+    } finally { await s.destroy(); cleanup() }
   })
 
   it('sendMessage before start() emits a not-started error', async () => {
@@ -2535,6 +2538,61 @@ describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
       assert.deepEqual(events.filter(([event]) => event === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason]), [['a', 'flush'], ['b', 'flush'], ['c', 'flush']])
       assert.equal(events.filter(([event]) => event === 'error').length, 0)
     } finally { await s.destroy(); cleanup() }
+  })
+
+  for (const busyAt of ['before readiness', 'during deferred drain']) {
+    it(`#9781 keeps held input FIFO when a native turn starts ${busyAt}`, async () => {
+      let resolveThread
+      const thread = new Promise(resolve => { resolveThread = resolve })
+      const { s, cleanup, client, calls } = mkStartedSession({}, { 'thread/start': thread })
+      const events = capture(s, ['message_queued', 'message_dequeued'])
+      const nativeStarted = () => client.emit('notification', { method: 'turn/started', params: { turn: { id: 'native-live' } } })
+      if (busyAt === 'during deferred drain') s.on('ready', nativeStarted)
+      try {
+        const starting = s.start()
+        await new Promise(resolve => setImmediate(resolve))
+        await s.sendMessage('A', [], { clientMessageId: 'a' })
+        await s.sendMessage('B', [], { clientMessageId: 'b' })
+        if (busyAt === 'before readiness') nativeStarted()
+        resolveThread(THREAD_START_ECHO)
+        await starting
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(calls.some(([method]) => method === 'turn/start'), false, 'the native turn owns dispatch until completion')
+        assert.deepEqual(s._outgoingQueue.map(item => item.prompt), ['A', 'B'], 'the drain must not rotate the busy queue')
+        if (busyAt === 'before readiness') {
+          assert.equal(events.filter(([event]) => event === 'message_dequeued').length, 0, 'busy readiness must not shift held input')
+        }
+        for (const id of ['native-live', 'queued-a', 'queued-b']) {
+          client.emit('notification', { method: 'turn/completed', params: { turn: { id, status: 'completed' } } })
+          await new Promise(resolve => setImmediate(resolve))
+        }
+        assert.deepEqual(calls.filter(([method]) => method === 'turn/start').map(([, params]) => params.input[0].text), ['A', 'B'])
+        assert.deepEqual(events.filter(([event, payload]) => event === 'message_dequeued' && payload.reason === 'flush').slice(-2).map(([, payload]) => payload.clientMessageId), ['a', 'b'])
+      } finally { await s.destroy(); cleanup() }
+    })
+  }
+
+  it('#9781 destroy after the thread/start reply resolves cannot restore readiness', async () => {
+    let resolveThread
+    const thread = new Promise(resolve => { resolveThread = resolve })
+    const { s, cleanup, calls } = mkStartedSession({}, { 'thread/start': thread })
+    // destroy() removes listeners, so count emissions at the method boundary too.
+    const emit = mock.method(s, 'emit')
+    try {
+      const starting = s.start()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.ok(calls.some(([method]) => method === 'thread/start'))
+      await s.sendMessage('held', [], { clientMessageId: 'held' })
+      resolveThread(THREAD_START_ECHO)
+      await s.destroy()
+      await starting
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(s._processReady, false)
+      assert.equal(s.providerRuntimeCapabilities.inputReady, false)
+      assert.equal(emit.mock.calls.some(call => call.arguments[0] === 'ready'), false)
+      assert.equal(calls.some(([method]) => method === 'turn/start'), false)
+      assert.equal(s._outgoingQueue.length, 0)
+    } finally { emit.mock.restore(); await s.destroy(); cleanup() }
   })
 
   for (const phase of ['initialize', 'thread/start']) {

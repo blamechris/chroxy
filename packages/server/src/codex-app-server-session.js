@@ -691,9 +691,11 @@ export class CodexAppServerSession extends BaseSession {
       if (labeled) throw new Error(labeled)
       throw err
     }
+    if (this._destroying) return
     this._captureHandshake(init)
     this._noteNewerBundledClient()
     const actualAuthRoute = await this._verifyConnectionAuthRoute()
+    if (this._destroying) return
     this._observedAuthRoute = actualAuthRoute || null
     // A takeover sends no fallback model (it would switch the thread's model).
     if (!this._nativeRestore && !this._takeoverThreadId) this._avoidRejectedDefaultModel()
@@ -704,6 +706,7 @@ export class CodexAppServerSession extends BaseSession {
         : this._takeoverThreadId ? this._buildTakeoverParams(sandbox)
           : this._buildThreadParams(sandbox),
     )
+    if (this._destroying) return
     if (this._nativeRestore) this._verifyNativeResume(started, init)
     if (this._takeoverThreadId) this._verifyTakeover(started, sandbox)
     if (typeof started?.thread?.id !== 'string' || !started.thread.id) throw nativeRestoreError('THREAD_INVALID', 'native thread identity was missing')
@@ -1419,6 +1422,23 @@ export class CodexAppServerSession extends BaseSession {
   async sendMessage(prompt, attachments, sendOptions = {}) {
     // #10098: consumed first, so a send nested in this one is judged as ordinary input.
     const own = this._takeDequeueDispatch()
+    // A native turn can become busy before thread/resume answers. Only fresh
+    // starts hold early input; restores and takeovers still refuse it here.
+    if ((!this._processReady || !this._client) && !(this._starting && !this._destroying)) {
+      this.emit('error', { message: 'Codex app-server session is not started' })
+      reportInputAdmission(sendOptions, {
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+        reason: 'not_runnable', message: 'The provider session is not started.',
+      })
+      return
+    }
+    // A native notification can open a turn after the drain shifts an item but
+    // before its deferred send. Return that older item to the front, not the tail.
+    if (own && this._isBusy) {
+      this._requeueDequeuedFirst({ prompt, attachments, sendOptions })
+      reportInputAdmission(sendOptions, { status: 'queued', delivery: 'queued' })
+      return
+    }
     if (this._isBusy || this._mustWaitForDequeue(own) || (this._starting && !this._destroying)) {
       const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       reportInputAdmission(sendOptions, queued
@@ -1427,14 +1447,6 @@ export class CodexAppServerSession extends BaseSession {
             status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
             reason: 'queue_full', message: 'The provider input queue is full; retry after queued work advances.',
           })
-      return
-    }
-    if (!this._processReady || !this._client) {
-      this.emit('error', { message: 'Codex app-server session is not started' })
-      reportInputAdmission(sendOptions, {
-        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'not_runnable', message: 'The provider session is not started.',
-      })
       return
     }
     const messageId = this._openTurn()
@@ -2519,7 +2531,9 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   _maybeDequeue() {
-    if (this._outgoingQueue.length && !this._destroying) this.dequeueNextOutgoing()
+    if (this._processReady && !this._isBusy && !this.hasDequeueInFlight && !this._destroying && this._outgoingQueue.length) {
+      this.dequeueNextOutgoing()
+    }
   }
 
   // Basic result-timeout so a wedged turn can't hang busy forever. Reset on

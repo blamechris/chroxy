@@ -111,6 +111,50 @@ describe('Codex native restart contract', () => {
       await s.destroy()
     } finally { f.cleanup() }
   })
+  for (const kind of ['restore', 'takeover']) {
+    it(`#9781 refuses A then B after turn/started during ${kind} resume and preserves later FIFO`, async () => {
+      const f = fixture()
+      let s, release
+      try {
+        const locator = await saved(f)
+        f.gate(new Promise(resolve => { release = resolve }))
+        s = f.session(kind === 'restore'
+          ? { nativeResume: locator, isRestore: true }
+          : { takeoverThreadId: locator.threadId })
+        const errors = [], queued = [], dequeued = [], admissions = []
+        s.on('error', error => errors.push(error))
+        s.on('message_queued', event => queued.push(event))
+        s.on('message_dequeued', event => dequeued.push(event))
+        const starting = s.start()
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(rpc(f).map(([method]) => method), ['thread/resume'])
+        const client = f.clients.at(-1)
+        client.emit('notification', { method: 'turn/started', params: { threadId: locator.threadId, turn: { id: 'native-live' } } })
+        assert.equal(s._isBusy, true, 'native turn started before the resume response')
+        for (const prompt of ['A', 'B']) {
+          await s.sendMessage(prompt, [], { onInputAdmission: admission => admissions.push(admission) })
+        }
+        release()
+        await starting
+        await new Promise(resolve => setImmediate(resolve))
+        client.emit('notification', { method: 'turn/completed', params: { threadId: locator.threadId, turn: { id: 'native-live', status: 'completed' } } })
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(admissions, ['A', 'B'].map(() => ({
+          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+          reason: 'not_runnable', message: 'The provider session is not started.',
+        })))
+        assert.equal(errors.length, 2)
+        assert.equal(queued.length, 0)
+        assert.equal(dequeued.length, 0)
+        assert.equal(rpc(f).some(([method]) => method === 'turn/start'), false, 'refused input is never replayed')
+        await s.sendMessage('later A')
+        await s.sendMessage('later B')
+        client.emit('notification', { method: 'turn/completed', params: { turn: { id: 'turn-next', status: 'completed' } } })
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(rpc(f).filter(([method]) => method === 'turn/start').map(([, params]) => params.input[0].text), ['later A', 'later B'])
+      } finally { release?.(); await s?.destroy(); f.cleanup() }
+    })
+  }
   it('retains skills admission and native cumulative usage baseline', async () => {
     const f = fixture()
     try {
