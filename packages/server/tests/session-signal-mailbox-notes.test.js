@@ -28,7 +28,11 @@ function fixture(t) {
   sessionManager.getSession = () => ({ cwd: root })
   const sends = []
   const warnings = []
-  let now = Date.now()
+  // A fixed start on a Gmail send-window boundary (10 min), so a rejected
+  // send's retry deadline never falls within a test's short ticks (#10194).
+  // It is after every note's MTIME, so urgent events stay newer than notes and
+  // the priority tests cannot pass on age order alone.
+  let now = Date.parse('2026-12-29T13:00:00.000Z')
   let relay
   let sender = async (id, signal) => { sends.push({ id, ...signal }); return { outcome: 'accepted' } }
   t.mock.timers.enable({ apis: ['setInterval'] })
@@ -164,7 +168,7 @@ test('needs-chris takes the available Gmail slot before a pending mailbox note',
   const f = fixture(t)
   const order = []
   f.setSender(async (_id, signal) => {
-    if (order.length) return { outcome: 'rate-limited', retryAt: Date.now() + 600_000 }
+    if (order.length) return { outcome: 'rate-limited', retryAt: f.now() + 600_000 }
     order.push(signal.state ?? signal.eventType)
     return { outcome: 'accepted' }
   })
