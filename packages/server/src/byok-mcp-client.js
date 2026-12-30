@@ -63,6 +63,9 @@ export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 30_000
 // Match the MCP SDK's 10 MiB stdio buffer cap. Applies before JSON parsing to
 // every call, including handshake listings; not a per-caller attachment limit.
+// Equality is accepted: stdio counts raw bytes before LF (including any CR),
+// HTTP JSON counts the entire decoded body, and SSE counts raw event fields
+// and their line endings (LF/CR/CRLF), excluding the final blank-line terminator.
 export const MCP_RESPONSE_MAX_BYTES = 10 * 1024 * 1024
 
 function responseLimitError() {
@@ -625,8 +628,22 @@ async function* iterateStream(stream) {
 
 /** Bound each SSE event, not the lifetime of a persistent legacy stream. */
 async function* readSseEvents(body) {
-  let parts = []
+  // Grow geometrically up to the cap: short lines must not retain a Buffer
+  // view and array entry apiece. Growth briefly retains at most two buffers.
+  let buffer = Buffer.alloc(0)
   let bytes = 0
+  const append = (data, start, end) => {
+    const nextBytes = bytes + end - start
+    if (nextBytes > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
+    if (nextBytes > buffer.length) {
+      const capacity = Math.min(MCP_RESPONSE_MAX_BYTES, Math.max(64 * 1024, buffer.length * 2, nextBytes))
+      const next = Buffer.allocUnsafe(capacity)
+      buffer.copy(next, 0, 0, bytes)
+      buffer = next
+    }
+    data.copy(buffer, bytes, start, end)
+    bytes = nextBytes
+  }
   let lineBytes = 0
   let afterCR = false
   let firstEvent = true
@@ -639,8 +656,7 @@ async function* readSseEvents(body) {
         afterCR = false
         if (data[start] === 10) {
           if (bytes > 0) {
-            if (++bytes > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
-            parts.push(data.subarray(start, start + 1))
+            append(data, start, start + 1)
           }
           start++
           continue
@@ -649,24 +665,21 @@ async function* readSseEvents(body) {
       let stop = start
       while (stop < data.length && data[stop] !== 13 && data[stop] !== 10) stop++
       const size = stop - start
-      if (bytes + size > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
-      if (size) parts.push(data.subarray(start, stop))
-      bytes += size
+      if (size) append(data, start, stop)
       lineBytes += size
       if (stop === data.length) break
       afterCR = data[stop] === 13
       if (lineBytes === 0) {
-        let event = Buffer.concat(parts, bytes).toString('utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+        let event = buffer.toString('utf8', 0, bytes).replace(/\r\n/g, '\n').replace(/\r/g, '\n')
         // SSE ignores one BOM at the start of the stream, as TextDecoder did
         // before framing moved to raw bytes. Later BOMs remain payload bytes.
         if (firstEvent) event = event.replace(/^\uFEFF/, '')
         firstEvent = false
         yield event
-        parts = []
+        buffer = Buffer.alloc(0)
         bytes = 0
       } else {
-        if (++bytes > MCP_RESPONSE_MAX_BYTES) throw responseLimitError()
-        parts.push(data.subarray(stop, stop + 1))
+        append(data, stop, stop + 1)
         lineBytes = 0
       }
       start = stop + 1
@@ -1361,6 +1374,11 @@ export class MCPRemoteClient extends EventEmitter {
         this._endpointReject?.(err)
         if (this._endpointTimer) { clearTimeout(this._endpointTimer); this._endpointTimer = null }
         this._rejectAllPending(err)
+        // A response can overflow before any POST receives HTTP headers.
+        // Abort every transport operation with the same error so those callers
+        // leave fetch promptly and retain the limit error, rather than AbortError.
+        for (const c of this._controllers) { try { c.abort(err) } catch { /* already settled */ } }
+        this._controllers.clear()
         this._toDead()
       }
     } finally {
@@ -1438,9 +1456,9 @@ export class MCPRemoteClient extends EventEmitter {
       await this._checkStatus(res, method)
       await this._discardBody(res)
     } catch (err) {
-      this._pending.delete(id)
+      dropWait()
       detach()
-      throw err
+      throw controller.signal.aborted ? controller.signal.reason : err
     } finally {
       clearTimeout(postTimer)
       this._controllers.delete(controller)
