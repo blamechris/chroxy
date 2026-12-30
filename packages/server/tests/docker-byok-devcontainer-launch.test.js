@@ -35,7 +35,7 @@ function dockerStub(onRun = () => {}) {
 
 function sourcesOf(args) {
   return args.flatMap((arg, i) => {
-    if (arg === '-v') return [args[i + 1].split(':')[0]]
+    if (arg === '-v') return [args[i + 1].slice(0, args[i + 1].lastIndexOf(':'))]
     if (arg === '--mount') return [extractMountSource(args[i + 1])]
     return []
   })

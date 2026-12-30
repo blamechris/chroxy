@@ -64,7 +64,7 @@ describe('DockerBackend.createEnvironment()', () => {
           assert.equal(realpathSync(data), realpathSync(outside))
           const sources = args.flatMap((arg, i) => {
             if (arg === '--mount') return [extractMountSource(args[i + 1])]
-            if (arg === '-v') return [args[i + 1].split(':')[0]]
+            if (arg === '-v') return [args[i + 1].slice(0, args[i + 1].lastIndexOf(':'))]
             return []
           })
           for (const source of sources) assert.equal(realpathSync(source), realpathSync(cwd))
@@ -194,7 +194,7 @@ describe('DockerBackend.createEnvironment()', () => {
 
     await backend.createEnvironment({
       envId: 'env-abc123',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       image: 'node:22-slim',
       memoryLimit: '2g',
       cpuLimit: '2',
@@ -215,7 +215,7 @@ describe('DockerBackend.createEnvironment()', () => {
 
     await backend.createEnvironment({
       envId: 'env-ports',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       image: 'node:22-slim',
       memoryLimit: '2g',
       cpuLimit: '2',
@@ -254,7 +254,7 @@ describe('DockerBackend.createEnvironment()', () => {
     const backend = new DockerBackend({ _execFile: mockExec })
     await backend.createEnvironment({
       envId: 'env-post',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       image: 'node:22-slim',
       memoryLimit: '2g',
       cpuLimit: '2',
@@ -290,7 +290,7 @@ describe('DockerBackend.createEnvironment()', () => {
     await assert.rejects(
       () => backend.createEnvironment({
         envId: 'env-fail',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         image: 'node:22-slim',
         memoryLimit: '2g',
         cpuLimit: '2',
@@ -310,7 +310,7 @@ describe('DockerBackend.createEnvironment()', () => {
 
     const result = await backend.createEnvironment({
       envId: 'env-cli',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       image: 'node:22-slim',
       memoryLimit: '2g',
       cpuLimit: '2',
@@ -336,7 +336,7 @@ describe('DockerBackend.createEnvironment()', () => {
     const backend = new DockerBackend({ _execFile: mockExec })
     const result = await backend.createEnvironment({
       envId: 'env-fallback',
-      cwd: '/tmp',
+      cwd: tmpdir(),
       image: 'node:22-slim',
       memoryLimit: '2g',
       cpuLimit: '2',
@@ -598,7 +598,7 @@ describe('DockerBackend.createComposeEnvironment()', () => {
     await assert.rejects(
       () => backend.createComposeEnvironment({
         envId: 'env-fail-compose',
-        cwd: '/tmp',
+        cwd: tmpdir(),
         composeFile: '/tmp/docker-compose.yml',
         composeProject: 'chroxy-env-fail',
         containerUser: 'chroxy',
@@ -650,7 +650,7 @@ describe('DockerBackend.destroyComposeEnvironment()', () => {
     await backend.destroyComposeEnvironment({
       composeFile: '/tmp/docker-compose.yml',
       composeProject: 'chroxy-test-project',
-      cwd: '/tmp',
+      cwd: tmpdir(),
     })
 
     const downCall = mockExec.calls.find(c => c.args[0] === 'compose' && c.args.includes('down'))
@@ -688,7 +688,7 @@ describe('DockerBackend.destroyComposeEnvironment()', () => {
     await assert.doesNotReject(() => backend.destroyComposeEnvironment({
       composeFile: '/tmp/docker-compose.yml',
       composeProject: 'chroxy-test',
-      cwd: '/tmp',
+      cwd: tmpdir(),
     }))
   })
 })

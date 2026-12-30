@@ -3131,7 +3131,7 @@ describe('DockerByokSession — devcontainer.json overlay (#5024)', () => {
             assert.equal(realpathSync(data), realpathSync(outside))
             const sources = args.flatMap((arg, i) => {
               if (arg === '--mount') return [extractMountSource(args[i + 1])]
-              if (arg === '-v') return [args[i + 1].split(':')[0]]
+              if (arg === '-v') return [args[i + 1].slice(0, args[i + 1].lastIndexOf(':'))]
               return []
             })
             for (const source of sources) assert.equal(realpathSync(source), realpathSync(cwd))

@@ -232,7 +232,7 @@ describe('parseDevContainer()', () => {
         openSync(...args) { const fd = seam.openSync(...args); opened.push(fd); return fd },
         fstatSync(fd) {
           const stat = fs.fstatSync(fd)
-          if (fd === opened[1]) stat[field]++
+          if (fd === opened[1]) stat[field] = stat[field] === 1 ? 2 : 1
           return stat
         },
         readSync(...args) { reads++; return fs.readSync(...args) },
@@ -278,7 +278,7 @@ describe('parseDevContainer()', () => {
       }
       const options = { logger: captureLogger, _fs, _platform: platform }
       assert.equal(parseDevContainer(tmpDir, options).image, 'node:22')
-      const changed = { ..._fs, fstatSync(fd) { const stat = fs.fstatSync(fd); stat.ino++; return stat } }
+      const changed = { ..._fs, fstatSync(fd) { const stat = fs.fstatSync(fd); stat.ino = stat.ino === 1 ? 2 : 1; return stat } }
       assert.deepEqual(parseDevContainer(tmpDir, { ...options, _fs: changed }), {})
       assert.deepEqual(warnings, [`devcontainer.json ${path} could not confirm location (ignored)`])
       assert.equal(procLookups, 0)
@@ -394,7 +394,7 @@ describe('parseDevContainer()', () => {
         ...fs,
         fstatSync(fd) {
           const stat = fs.fstatSync(fd)
-          stat[field] += 1
+          stat[field] = stat[field] === 1 ? 2 : 1
           return stat
         },
         readFileSync(...args) { reads.push(args[0]); return fs.readFileSync(...args) },
@@ -452,7 +452,7 @@ describe('parseDevContainer()', () => {
         openSync(...args) { opened = true; return fs.openSync(...args) },
         statSync(...args) {
           const stat = fs.statSync(...args)
-          if (opened) stat[field] += 1
+          if (opened) stat[field] = stat[field] === 1 ? 2 : 1
           return stat
         },
         readFileSync(...args) { reads.push(args[0]); return fs.readFileSync(...args) },
@@ -843,7 +843,8 @@ describe('validateMounts()', () => {
   })
 
   it('accepts Docker CSV quoted fields and quotes rebuilt comma and quote values', () => {
-    const source = join(tmpDir, 'data,"set')
+    // Windows file names cannot hold a double quote.
+    const source = join(tmpDir, process.platform === 'win32' ? 'data,set' : 'data,"set')
     mkdirSync(source)
     const field = `source=${source}`.replaceAll('"', '""')
     assert.deepEqual(validateMounts([

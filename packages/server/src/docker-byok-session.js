@@ -328,6 +328,11 @@ export function remapToContainerPath(filePath, hostCwd) {
   // root so prefix-matching works on Windows hosts too. Trailing
   // slashes get stripped so `cwd === '/Users/foo'` and the file
   // `/Users/foo` itself map to '/workspace' rather than '/workspace/'.
+  // Windows host paths use backslashes; compare them in POSIX form.
+  if (process.platform === 'win32') {
+    filePath = filePath.replaceAll('\\', '/')
+    hostCwd = hostCwd.replaceAll('\\', '/')
+  }
   const normHostCwd = hostCwd.replace(/\/+$/, '')
   if (isAbsolute(filePath)) {
     if (filePath === normHostCwd) return CONTAINER_WORKSPACE
