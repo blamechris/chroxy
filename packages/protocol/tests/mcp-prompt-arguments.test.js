@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeMcpPromptArguments, formatMcpPromptArguments } from '../src/mcp-prompt-arguments.ts'
+import { normalizeMcpPromptArguments, formatMcpPromptArguments, mcpPromptArgumentMetadata } from '../src/mcp-prompt-arguments.ts'
 
 describe('MCP prompt picker arguments (#9770)', () => {
   it('omits invalid declarations, strips extra fields and merges duplicate required flags', () => {
@@ -23,6 +23,19 @@ describe('MCP prompt picker arguments (#9770)', () => {
     assert.ok(hint.length < 400)
     assert.equal(formatMcpPromptArguments(args.slice(0, 8)).includes('more'), false)
     assert.equal(formatMcpPromptArguments([{ name: 'x'.repeat(40) }]), `Arguments: ${'x'.repeat(40)}`)
+  })
+
+  it('bounds the wire copy and preserves totals and colliding clipped names across both payload builders', () => {
+    const raw = Array.from({ length: 2000 }, (_, i) => ({ name: `${'x'.repeat(500)}${i}`, required: i === 0 }))
+    const metadata = mcpPromptArgumentMetadata(raw)
+    assert.equal(metadata.arguments.length, 8)
+    assert.equal(metadata.argumentCount, 2000)
+    assert.ok(metadata.arguments.every((a) => a.name.length === 43))
+    assert.deepEqual(mcpPromptArgumentMetadata(metadata.arguments, metadata.argumentCount), metadata)
+    const hint = formatMcpPromptArguments(metadata.arguments, metadata.argumentCount)
+    assert.ok(hint.endsWith(', and 1992 more'))
+    assert.equal(hint.split('...').length - 1, 8)
+    assert.equal(raw[0].name.length, 501, 'full invocation declarations stay untouched')
   })
 
   it('uses the refusal formatter for control and hidden characters', () => {

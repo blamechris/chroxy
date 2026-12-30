@@ -30,6 +30,15 @@ describe('SlashCommandPicker', () => {
     expect(row).not.toHaveTextContent('arg5')
   })
 
+  it('shows the true remaining count from bounded server metadata', () => {
+    render(<SlashCommandPicker commands={[{
+      name: 'mcp__stub__review', description: '', source: 'mcp',
+      arguments: Array.from({ length: 8 }, (_, i) => ({ name: `arg${i}`, required: false })),
+      argumentCount: 2000,
+    }]} filter="" onSelect={vi.fn()} onClose={vi.fn()} />)
+    expect(screen.getByRole('option')).toHaveTextContent('arg7, and 1992 more')
+  })
+
   it('keeps older and zero-argument MCP commands free of an argument hint', () => {
     render(<SlashCommandPicker commands={[
       { name: 'mcp__stub__old', description: '', source: 'mcp' },

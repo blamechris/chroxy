@@ -18,7 +18,7 @@
  */
 export const PROTOCOL_VERSION = 2
 
-export { normalizeMcpPromptArguments, clipMcpPromptName, listMcpPromptArgumentNames, formatMcpPromptArguments } from './mcp-prompt-arguments.js'
+export { MCP_PROMPT_ARGUMENT_LIMITS, mcpPromptArgumentMetadata, normalizeMcpPromptArguments, clipMcpPromptName, listMcpPromptArgumentNames, formatMcpPromptArguments } from './mcp-prompt-arguments.js'
 export type { McpPromptArgument } from './mcp-prompt-arguments.js'
 
 /**

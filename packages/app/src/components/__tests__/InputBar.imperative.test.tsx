@@ -351,6 +351,18 @@ describe('InputBar slash-command grouping (chat redesign #6391)', () => {
     expect(textsInOrder(tree).some((t) => t.startsWith('Arguments:'))).toBe(false);
   });
 
+  it('uses the total count supplied with clipped MCP picker metadata', () => {
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(<InputBar {...baseProps} onChangeText={noop} inputText="/" slashCommands={[{
+        name: 'mcp__stub__review', source: 'mcp', description: '',
+        arguments: Array.from({ length: 8 }, (_, i) => ({ name: `arg${i}`, required: false })),
+        argumentCount: 2000,
+      }]} />);
+    });
+    expect(textsInOrder(tree)).toContain('Arguments: arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, and 1992 more');
+  });
+
   // Intentionally out of source order to prove the picker sorts/groups them.
   const slashCommands = [
     { name: 'zeta-user', description: 'u', source: 'user' as const },

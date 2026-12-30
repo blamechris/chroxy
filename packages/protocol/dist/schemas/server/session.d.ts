@@ -1547,6 +1547,7 @@ export declare const ServerAuthBootstrapSchema: z.ZodObject<{
             name: z.ZodString;
             required: z.ZodBoolean;
         }, z.core.$strip>>>;
+        argumentCount: z.ZodOptional<z.ZodNumber>;
     }, z.core.$strip>>>;
     agents: z.ZodDefault<z.ZodArray<z.ZodObject<{
         name: z.ZodString;

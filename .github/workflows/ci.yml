@@ -2384,6 +2384,8 @@ jobs:
           set -o pipefail
           node packages/dashboard/scripts/tool-layout.test.mjs | tee /tmp/chroxy-tool-layout.tap
           node scripts/lib/assert-test-count.mjs --min 15 cat /tmp/chroxy-tool-layout.tap > /dev/null
+          node packages/dashboard/scripts/slash-picker.smoke.mjs | tee /tmp/chroxy-slash-picker.tap
+          node scripts/lib/assert-test-count.mjs --min 4 cat /tmp/chroxy-slash-picker.tap > /dev/null
 
       - name: Verify queued controls hit areas
         # #10095 — the real ChatView's queued Edit / Cancel and the not-sent Edit pressed at their

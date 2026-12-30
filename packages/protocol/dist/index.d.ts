@@ -16,7 +16,7 @@
  *        v2+ in the auth handshake.
  */
 export declare const PROTOCOL_VERSION = 2;
-export { normalizeMcpPromptArguments, clipMcpPromptName, listMcpPromptArgumentNames, formatMcpPromptArguments } from './mcp-prompt-arguments.js';
+export { MCP_PROMPT_ARGUMENT_LIMITS, mcpPromptArgumentMetadata, normalizeMcpPromptArguments, clipMcpPromptName, listMcpPromptArgumentNames, formatMcpPromptArguments } from './mcp-prompt-arguments.js';
 export type { McpPromptArgument } from './mcp-prompt-arguments.js';
 /**
  * The prefix of a `directory_listing` refusal ("this path is outside what Browse

@@ -12,7 +12,7 @@ import { realpathOfDeepestAncestor, unresolvablePathError, fileOpErrorMessage } 
 import { truncateForLog } from './reader.js'
 import { isGitRepo } from '../utils/git-repo.js'
 import { validateCwdAllowed } from '../handler-utils.js'
-import { DIRECTORY_LISTING_DENIED_PREFIX, AGENT_DETAIL_LIMITS, normalizeMcpPromptArguments } from '@chroxy/protocol'
+import { DIRECTORY_LISTING_DENIED_PREFIX, AGENT_DETAIL_LIMITS, mcpPromptArgumentMetadata } from '@chroxy/protocol'
 import { descriptionFromHead, parseAgentFile } from './catalog-description.js'
 import { buildAgentDetailReply } from './agent-detail-reply.js'
 
@@ -701,7 +701,7 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
           name: p.name,
           description: typeof p.description === 'string' ? p.description : '',
           source: 'mcp',
-          arguments: normalizeMcpPromptArguments(p.arguments),
+          ...mcpPromptArgumentMetadata(p.arguments, p.argumentCount),
         })
       }
     }

@@ -6965,6 +6965,7 @@ button.sidebar-token-view-session-row:hover {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
+  /* Every picker row is a touch target, including rows without argument hints. */
   min-height: 44px;
   cursor: pointer;
   transition: background 0.1s;

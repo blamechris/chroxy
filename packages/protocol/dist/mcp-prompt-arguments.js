@@ -1,3 +1,5 @@
+// Eight visible names, each with at most 40 characters plus the clipping suffix.
+export const MCP_PROMPT_ARGUMENT_LIMITS = { count: 8, name: 43 };
 /** Keep only names and required flags, matching the invocation parser's declarations. */
 export function normalizeMcpPromptArguments(raw) {
     const byName = new Map();
@@ -35,10 +37,28 @@ export function listMcpPromptArgumentNames(names, sep, render = (n, _i) => n) {
     const shown = names.slice(0, 8).map((n, i) => render(clipMcpPromptName(n), i)).join(sep);
     return names.length > 8 ? `${shown}${sep}and ${names.length - 8} more` : shown;
 }
+/** Picker-only copy. Never use this clipped metadata to invoke a prompt. */
+export function mcpPromptArgumentMetadata(raw, argumentCount) {
+    // A supplied total identifies an already-normalized wire copy. Preserve its
+    // entries: different full names may have identical clipped display names.
+    const hasTotal = Number.isSafeInteger(argumentCount) && argumentCount >= 0;
+    const args = hasTotal
+        ? (Array.isArray(raw) ? raw : []).filter((a) => typeof a?.name === 'string' && a.name.trim())
+        : normalizeMcpPromptArguments(raw);
+    return {
+        arguments: args.slice(0, MCP_PROMPT_ARGUMENT_LIMITS.count).map((a) => ({
+            name: clipMcpPromptName(a.name), required: a.required === true,
+        })),
+        argumentCount: Math.max(args.length, hasTotal ? argumentCount : 0),
+    };
+}
 /** An empty string for old daemons / prompts without declared arguments. */
-export function formatMcpPromptArguments(raw) {
-    const args = normalizeMcpPromptArguments(raw);
+export function formatMcpPromptArguments(raw, argumentCount) {
+    const metadata = mcpPromptArgumentMetadata(raw, argumentCount);
+    const args = metadata.arguments;
     if (!args.length)
         return '';
-    return `Arguments: ${listMcpPromptArgumentNames(args.map((a) => a.name), ', ', (name, i) => `${name}${args[i].required ? ' (required)' : ''}`)}`;
+    const shown = args.map((a) => `${a.name}${a.required ? ' (required)' : ''}`).join(', ');
+    const remaining = metadata.argumentCount - args.length;
+    return `Arguments: ${shown}${remaining > 0 ? `, and ${remaining} more` : ''}`;
 }

@@ -68,7 +68,7 @@ export function SlashCommandPicker({
           // produces clean Built-in / Project / User sections without reordering
           // here — the flat index `i` stays the keyboard-nav index.
           const showHeader = i === 0 || filtered[i - 1]!.source !== cmd.source
-          const argumentHint = cmd.source === 'mcp' ? formatMcpPromptArguments(cmd.arguments) : ''
+          const argumentHint = cmd.source === 'mcp' ? formatMcpPromptArguments(cmd.arguments, cmd.argumentCount) : ''
           return (
             <Fragment key={cmd.name}>
               {showHeader && (

@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod'
+import { MCP_PROMPT_ARGUMENT_LIMITS } from '../../mcp-prompt-arguments.ts'
 import { DeclaredStatusSchema, DecisionActivityStateSchema } from '../declared-status.ts'
 
 export const ServerSessionStatusSchema = z.object({
@@ -974,7 +975,8 @@ export const ServerAuthBootstrapSchema = z.object({
     name: z.string(),
     description: z.string().optional(),
     source: z.string().optional(),
-    arguments: z.array(z.object({ name: z.string(), required: z.boolean() })).optional(),
+    arguments: z.array(z.object({ name: z.string().max(MCP_PROMPT_ARGUMENT_LIMITS.name), required: z.boolean() })).max(MCP_PROMPT_ARGUMENT_LIMITS.count).optional(),
+    argumentCount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   })).default([]),
   agents: z.array(z.object({
     name: z.string(),

@@ -47,6 +47,8 @@ export interface SlashCommand {
   source: 'builtin' | 'project' | 'user' | 'mcp';
   /** MCP prompt declarations; omitted by older daemons and non-MCP commands. */
   arguments?: import('@chroxy/protocol').McpPromptArgument[];
+  /** Total distinct declarations before the picker metadata was clipped. */
+  argumentCount?: number;
 }
 
 export interface CustomAgent {
