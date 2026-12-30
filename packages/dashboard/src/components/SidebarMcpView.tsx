@@ -47,7 +47,7 @@
  * type: success is simply the row appearing/disappearing from this same list
  * on the next `mcp_servers` broadcast.
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useConnectionStore } from '../store/connection'
 import type { McpServer } from '@chroxy/store-core'
 import type { McpConfigScope, McpServerOpResult } from '../store/types'
@@ -132,6 +132,15 @@ function McpServerRow({ server, onToggle, onSubmitAuthCode, onRemove, removeDisa
   // button stays disabled until it is made (#6999).
   const [removeScope, setRemoveScope] = useState<McpConfigScope | ''>('')
   const [removeError, setRemoveError] = useState<string | null>(null)
+  const removeGeneration = useRef(0)
+  useEffect(() => {
+    // A promotion can be published before the request's stamped ack arrives.
+    // Retire the old strip and its callback; reopening uses the current scope.
+    removeGeneration.current++
+    setRemoveStep('idle')
+    setRemoveError(null)
+    setRemoveScope(server.scope ?? '')
+  }, [server.scope])
   const connected = server.status === 'connected'
   const enabled = isServerEnabled(server)
   const needsAuth = server.status === 'oauth-required'
@@ -147,9 +156,11 @@ function McpServerRow({ server, onToggle, onSubmitAuthCode, onRemove, removeDisa
 
   const confirmRemove = () => {
     if (removeScope === '') return // guarded by the disabled button; belt-and-braces
+    const generation = ++removeGeneration.current
     setRemoveStep('removing')
     setRemoveError(null)
     onRemove(server.name, removeScope, (result) => {
+      if (generation !== removeGeneration.current) return
       if (result.ok) {
         // The removal landed. The row may still be listed (#8561: the server
         // promoted a definition from another scope, or the removed definition

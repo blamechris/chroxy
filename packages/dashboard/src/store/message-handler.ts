@@ -239,6 +239,7 @@ import {
   FOLDER_TRUST_FALLBACK_ERROR,
 } from '@chroxy/store-core'
 import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS, StartupRestoreReportSchema, turnCompletionNoticeText } from '@chroxy/protocol'
+import { MAX_SANE_DURATION_MS } from '@chroxy/protocol/schemas'
 import { findConversation } from '../utils/findConversation';
 import { transcriptUnsupportedMessage } from '../lib/conversation-provider'
 import { clearTakeoverTimer } from './takeover-timer';
@@ -635,7 +636,8 @@ export function _testTrustGrantPendingSize(): number {
 //      as a session patch — so this never races the patch application.
 //   3. neither arrives within MCP_SERVER_OP_TIMEOUT_MS → a bounded timeout,
 //      mirroring the git one-shot pattern (#6953/#6954) so a hung request
-//      can't leave a submit button's spinner stuck forever.
+//      can't leave a submit button's spinner stuck forever. A matching MCP
+//      trust prompt extends this deadline through its remaining time (#9663).
 //   4. the socket drops → clearPendingMcpServerOps fast-rejects every armed
 //      op, mirroring clearGitOneshotCallbacks / clearPendingTrustGrants.
 //
@@ -649,12 +651,18 @@ interface PendingMcpServerOp {
   name: string;
   sessionId: string | null;
   callback: (result: McpServerOpResult) => void;
+  trustDeadlines: Map<string, number>;
 }
 
 const _pendingMcpServerOps = new Map<string, PendingMcpServerOp>();
 const _mcpServerOpTimers = new Map<string, ReturnType<typeof setTimeout>>();
 export const MCP_SERVER_OP_PENDING_CAP = 8;
 export const MCP_SERVER_OP_TIMEOUT_MS = 15_000;
+// permission-manager.js uses a private five-minute DEFAULT_TIMEOUT_MS. Match
+// that default when older servers omit the optional remainingMs field.
+const MCP_TRUST_WAIT_FALLBACK_MS = 300_000;
+// Stay strictly below the signed-32-bit timer limit, including the reply window.
+const MCP_SERVER_OP_MAX_TIMER_DELAY_MS = 2 ** 31 - 2;
 export const MCP_SERVER_OP_TIMEOUT_MESSAGE =
   'No response from the daemon — check the server list below; the request may still complete.';
 export const MCP_SERVER_OP_EVICTED_MESSAGE =
@@ -665,6 +673,39 @@ function _clearMcpServerOpTimer(requestId: string): void {
   if (timer !== undefined) {
     clearTimeout(timer);
     _mcpServerOpTimers.delete(requestId);
+  }
+}
+
+function _armMcpServerOpTimer(requestId: string): void {
+  _clearMcpServerOpTimer(requestId);
+  const pending = _pendingMcpServerOps.get(requestId);
+  if (!pending) return;
+  // The daemon is answering while it waits for consent. Keep the operation
+  // alive until the prompt expires, plus a normal reply window. A lost
+  // permission_resolved frame must still leave a bounded timeout.
+  const now = Date.now();
+  const deadline = Math.max(now, ...pending.trustDeadlines.values());
+  const delay = Math.min(deadline - now + MCP_SERVER_OP_TIMEOUT_MS, MCP_SERVER_OP_MAX_TIMER_DELAY_MS);
+  _mcpServerOpTimers.set(requestId, setTimeout(() => {
+    _resolvePendingMcpServerOp(requestId, { ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE });
+  }, delay));
+}
+
+function _updateMcpServerOpTrustWait(msg: Record<string, unknown>, sessionId: string | null): void {
+  if (typeof msg.requestId !== 'string') return;
+  for (const [requestId, pending] of _pendingMcpServerOps) {
+    if (pending.sessionId !== sessionId) continue;
+    if (msg.type === 'permission_request' && msg.tool === 'mcp_spawn') {
+      const input = msg.input as { mcpServer?: { name?: unknown } } | null;
+      if (input?.mcpServer?.name !== pending.name) continue;
+      const remainingMs = typeof msg.remainingMs === 'number' && Number.isFinite(msg.remainingMs) && msg.remainingMs >= 0
+        ? Math.min(msg.remainingMs, MAX_SANE_DURATION_MS)
+        : MCP_TRUST_WAIT_FALLBACK_MS;
+      pending.trustDeadlines.set(msg.requestId, Date.now() + remainingMs);
+      _armMcpServerOpTimer(requestId);
+    } else if ((msg.type === 'permission_resolved' || msg.type === 'permission_expired') && pending.trustDeadlines.delete(msg.requestId)) {
+      _armMcpServerOpTimer(requestId);
+    }
   }
 }
 
@@ -702,15 +743,8 @@ export function armMcpServerOpCallback(
       message: MCP_SERVER_OP_EVICTED_MESSAGE,
     });
   }
-  _pendingMcpServerOps.set(requestId, { ...entry, callback });
-  const timer = setTimeout(() => {
-    _mcpServerOpTimers.delete(requestId);
-    const pending = _pendingMcpServerOps.get(requestId);
-    if (!pending) return;
-    _pendingMcpServerOps.delete(requestId);
-    pending.callback({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE });
-  }, MCP_SERVER_OP_TIMEOUT_MS);
-  _mcpServerOpTimers.set(requestId, timer);
+  _pendingMcpServerOps.set(requestId, { ...entry, callback, trustDeadlines: new Map() });
+  _armMcpServerOpTimer(requestId);
 }
 
 /**
@@ -5180,6 +5214,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         return patch;
       });
     }
+  }
+
+  if (msg.type === 'permission_request' || msg.type === 'permission_resolved' || msg.type === 'permission_expired') {
+    _updateMcpServerOpTrustWait(msg, resolveSessionId(msg, get().activeSessionId));
   }
 
   // #6999 — add_mcp_server / remove_mcp_server have no dedicated result type;
