@@ -635,7 +635,8 @@ export function _testTrustGrantPendingSize(): number {
 //      as a session patch — so this never races the patch application.
 //   3. neither arrives within MCP_SERVER_OP_TIMEOUT_MS → a bounded timeout,
 //      mirroring the git one-shot pattern (#6953/#6954) so a hung request
-//      can't leave a submit button's spinner stuck forever.
+//      can't leave a submit button's spinner stuck forever. A matching MCP
+//      trust prompt extends this deadline through its remaining time (#9663).
 //   4. the socket drops → clearPendingMcpServerOps fast-rejects every armed
 //      op, mirroring clearGitOneshotCallbacks / clearPendingTrustGrants.
 //
@@ -649,6 +650,7 @@ interface PendingMcpServerOp {
   name: string;
   sessionId: string | null;
   callback: (result: McpServerOpResult) => void;
+  trustDeadlines: Map<string, number>;
 }
 
 const _pendingMcpServerOps = new Map<string, PendingMcpServerOp>();
@@ -665,6 +667,35 @@ function _clearMcpServerOpTimer(requestId: string): void {
   if (timer !== undefined) {
     clearTimeout(timer);
     _mcpServerOpTimers.delete(requestId);
+  }
+}
+
+function _armMcpServerOpTimer(requestId: string): void {
+  _clearMcpServerOpTimer(requestId);
+  const pending = _pendingMcpServerOps.get(requestId);
+  if (!pending) return;
+  // The daemon is answering while it waits for consent. Keep the operation
+  // alive until the prompt expires, plus a normal reply window. A lost
+  // permission_resolved frame must still leave a bounded timeout.
+  const deadline = Math.max(Date.now(), ...pending.trustDeadlines.values());
+  _mcpServerOpTimers.set(requestId, setTimeout(() => {
+    _resolvePendingMcpServerOp(requestId, { ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE });
+  }, deadline - Date.now() + MCP_SERVER_OP_TIMEOUT_MS));
+}
+
+function _updateMcpServerOpTrustWait(msg: Record<string, unknown>, sessionId: string | null): void {
+  if (typeof msg.requestId !== 'string') return;
+  for (const [requestId, pending] of _pendingMcpServerOps) {
+    if (pending.sessionId !== sessionId) continue;
+    if (msg.type === 'permission_request' && msg.tool === 'mcp_spawn') {
+      const input = msg.input as { mcpServer?: { name?: unknown } } | null;
+      if (input?.mcpServer?.name !== pending.name ||
+          typeof msg.remainingMs !== 'number' || !Number.isFinite(msg.remainingMs) || msg.remainingMs < 0) continue;
+      pending.trustDeadlines.set(msg.requestId, Date.now() + msg.remainingMs);
+      _armMcpServerOpTimer(requestId);
+    } else if (msg.type === 'permission_resolved' && pending.trustDeadlines.delete(msg.requestId)) {
+      _armMcpServerOpTimer(requestId);
+    }
   }
 }
 
@@ -702,15 +733,8 @@ export function armMcpServerOpCallback(
       message: MCP_SERVER_OP_EVICTED_MESSAGE,
     });
   }
-  _pendingMcpServerOps.set(requestId, { ...entry, callback });
-  const timer = setTimeout(() => {
-    _mcpServerOpTimers.delete(requestId);
-    const pending = _pendingMcpServerOps.get(requestId);
-    if (!pending) return;
-    _pendingMcpServerOps.delete(requestId);
-    pending.callback({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE });
-  }, MCP_SERVER_OP_TIMEOUT_MS);
-  _mcpServerOpTimers.set(requestId, timer);
+  _pendingMcpServerOps.set(requestId, { ...entry, callback, trustDeadlines: new Map() });
+  _armMcpServerOpTimer(requestId);
 }
 
 /**
@@ -5180,6 +5204,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         return patch;
       });
     }
+  }
+
+  if (msg.type === 'permission_request' || msg.type === 'permission_resolved') {
+    _updateMcpServerOpTrustWait(msg, resolveSessionId(msg, get().activeSessionId));
   }
 
   // #6999 — add_mcp_server / remove_mcp_server have no dedicated result type;

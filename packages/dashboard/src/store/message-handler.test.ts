@@ -1712,6 +1712,91 @@ describe('dashboard message-handler dispatch', () => {
   })
 
   describe('add_mcp_server / remove_mcp_server op tracking (#6999)', () => {
+    describe('#9663 trust prompt wait', () => {
+      beforeEach(() => {
+        store = createMockStore(baseState({
+          activeSessionId: 's1', sessionNotifications: [],
+          sessionStates: { s1: createEmptySessionState(), s2: createEmptySessionState() },
+        }))
+        setStore(store)
+      })
+
+      const prompt = (extra = {}) => ({
+        type: 'permission_request', sessionId: 's1', requestId: 'trust-1',
+        tool: 'mcp_spawn', input: { mcpServer: { name: 'filesystem' } },
+        description: 'Trust filesystem', remainingMs: 120_000, ...extra,
+      })
+
+      it.each(['add', 'remove'] as const)('accepts a %s acknowledgement after Allow at 25 seconds', (op) => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('slow-op', { op, name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage(prompt(), ctx() as any)
+        vi.advanceTimersByTime(25_000)
+        expect(cb).not.toHaveBeenCalled()
+        expect(_testMcpServerOpPendingSize()).toBe(1)
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'trust-1', decision: 'allow' }, ctx() as any)
+        handleMessage({
+          type: 'mcp_servers', sessionId: 's1', requestId: 'slow-op',
+          servers: [{ name: 'filesystem', status: 'connected', scope: 'user' }],
+        }, ctx() as any)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: true })
+        vi.advanceTimersByTime(150_000)
+        expect(cb).toHaveBeenCalledTimes(1)
+      })
+
+      it.each([
+        { sessionId: 's2' },
+        { input: { mcpServer: { name: 'other' } } },
+        { tool: 'Bash' },
+      ])('does not extend the deadline for an unrelated prompt: %j', (extra) => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage(prompt(extra), ctx() as any)
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+      })
+
+      it('gives the daemon 15 seconds to reply after the matching prompt resolves', () => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage(prompt(), ctx() as any)
+        vi.advanceTimersByTime(25_000)
+        handleMessage({ type: 'permission_resolved', sessionId: 's2', requestId: 'trust-1', decision: 'deny' }, ctx() as any)
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).not.toHaveBeenCalled()
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'trust-1', decision: 'deny' }, ctx() as any)
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS - 1)
+        expect(cb).not.toHaveBeenCalled()
+        vi.advanceTimersByTime(1)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+      })
+
+      it('is bounded by the prompt deadline plus the reply timeout if resolution is lost', () => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('op', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage(prompt(), ctx() as any)
+        vi.advanceTimersByTime(120_000 + MCP_SERVER_OP_TIMEOUT_MS - 1)
+        expect(cb).not.toHaveBeenCalled()
+        vi.advanceTimersByTime(1)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+      })
+
+      it('still rejects immediately on disconnect while trust is pending', () => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('op', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage(prompt(), ctx() as any)
+        clearPendingMcpServerOps()
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'DISCONNECTED', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+        vi.advanceTimersByTime(150_000)
+        expect(cb).toHaveBeenCalledTimes(1)
+      })
+    })
+
     it('#9662 retains a removal warning even after the broadcast already settled its callback', () => {
       const cb = vi.fn()
       armMcpServerOpCallback('remove-warning', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)

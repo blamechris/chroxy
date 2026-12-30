@@ -356,6 +356,25 @@ describe('SidebarMcpView remove action (#6999)', () => {
     expect((screen.getByTestId('sidebar-mcp-view-remove-scope-both') as HTMLSelectElement).value).toBe('user')
   })
 
+  it('#9663 closes a stale strip on promotion before the acknowledgement arrives', () => {
+    const { rerender } = render(<SidebarMcpView servers={[{ ...srv('both', 'connected'), scope: 'project' }]} />)
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-both'))
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-confirm-btn-both'))
+    const callback = mockRemoveMcpServer.mock.calls[0]![2] as (r: { ok: boolean; message?: string }) => void
+    act(() => callback({ ok: false, message: 'No response from the daemon' }))
+    rerender(<SidebarMcpView servers={[{ ...srv('both', 'connected'), scope: 'user' }]} />)
+    expect(screen.queryByTestId('sidebar-mcp-view-remove-confirm-both')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-both'))
+    expect((screen.getByTestId('sidebar-mcp-view-remove-scope-both') as HTMLSelectElement).value).toBe('user')
+    expect(screen.getByTestId('sidebar-mcp-view-remove-hint-both').textContent).toContain('user scope only')
+    // A response for the old project removal must not reopen its stale strip.
+    act(() => callback({ ok: false, message: 'old request' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-confirm-btn-both'))
+    expect(mockRemoveMcpServer).toHaveBeenLastCalledWith('both', 'user', expect.any(Function))
+  })
+
   it('a failed removal on a surviving row keeps the strip open with the error (#8561)', () => {
     render(<SidebarMcpView servers={[{ ...srv('both', 'connected'), scope: 'project' }]} />)
     fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-both'))
