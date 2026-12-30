@@ -27,7 +27,11 @@ function isHiding(code) {
 }
 export function clipMcpPromptName(s, max = 40) {
     const clipped = s.length > max;
-    const head = clipped ? s.slice(0, max) : s;
+    let head = clipped ? s.slice(0, max) : s;
+    // Keep the wire size cap without splitting an astral character at the boundary.
+    const last = head.charCodeAt(head.length - 1);
+    if (clipped && last >= 0xd800 && last <= 0xdbff)
+        head = head.slice(0, -1);
     let out = '';
     for (let i = 0; i < head.length; i += 1)
         out += isHiding(head.charCodeAt(i)) ? '?' : head[i];

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeMcpPromptArguments, formatMcpPromptArguments, mcpPromptArgumentMetadata } from '../src/mcp-prompt-arguments.ts'
+import { normalizeMcpPromptArguments, formatMcpPromptArguments, mcpPromptArgumentMetadata, clipMcpPromptName, listMcpPromptArgumentNames } from '../src/mcp-prompt-arguments.ts'
 
 describe('MCP prompt picker arguments (#9770)', () => {
   it('omits invalid declarations, strips extra fields and merges duplicate required flags', () => {
@@ -40,5 +40,31 @@ describe('MCP prompt picker arguments (#9770)', () => {
 
   it('uses the refusal formatter for control and hidden characters', () => {
     assert.equal(formatMcpPromptArguments([{ name: 'file\n\u202e\u200b' }]), 'Arguments: file???')
+  })
+
+  it('keeps astral characters whole at the clipping boundary (#10198)', () => {
+    assert.equal(clipMcpPromptName(`${'x'.repeat(38)}😀`), `${'x'.repeat(38)}😀`)
+    assert.equal(clipMcpPromptName(`${'x'.repeat(38)}😀tail`), `${'x'.repeat(38)}😀...`)
+    assert.equal(clipMcpPromptName(`${'x'.repeat(39)}😀tail`), `${'x'.repeat(39)}...`)
+    assert.equal(clipMcpPromptName(`${'x'.repeat(40)}😀tail`), `${'x'.repeat(40)}...`)
+    assert.equal(clipMcpPromptName('x😀tail', 2), 'x...')
+  })
+
+  it('shares intact clipping across picker text, wire metadata and refusal names (#10198)', () => {
+    const name = `${'x'.repeat(39)}😀tail`
+    const clipped = `${'x'.repeat(39)}...`
+    const raw = [{ name, required: true }]
+    assert.deepEqual(mcpPromptArgumentMetadata(raw), {
+      arguments: [{ name: clipped, required: true }], argumentCount: 1,
+    })
+    assert.equal(formatMcpPromptArguments(raw), `Arguments: ${clipped} (required)`)
+    assert.equal(listMcpPromptArgumentNames([name], ', '), clipped)
+    assert.equal(raw[0].name, name, 'full invocation declarations stay untouched')
+  })
+
+  it('preserves ordinary refusal names byte-for-byte', () => {
+    const names = ['file', 'focus', 'x'.repeat(40), 'y'.repeat(41), 'café', '文件', 'line\n', 'last', 'omitted']
+    const expected = `file, focus, ${'x'.repeat(40)}, ${'y'.repeat(40)}..., café, 文件, line?, last, and 1 more`
+    assert.equal(listMcpPromptArgumentNames(names, ', '), expected)
   })
 })
