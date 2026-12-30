@@ -692,6 +692,93 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
+      for (const [decision, status] of [['allow', 'connected'], ['deny', 'failed']]) {
+        it(`#9661: ${decision} after the startup cap refreshes mcp_servers to ${status}`, async (t) => {
+          const session = createSession(t, {
+            cwd: tmpHome,
+            mcpConfigPath: writeStubConfig(),
+            mcpStartCapMs: 25,
+          })
+          session._client = {}
+          const emitted = []
+          const prompts = []
+          session.on('mcp_servers', data => emitted.push(data))
+          session._permissions.on('permission_request', data => prompts.push(data))
+
+          // Keep the real trust prompt unanswered until fleet.start() hits its cap.
+          await session.start()
+          assert.equal(prompts.length, 1)
+          assert.equal(prompts[0].tool, 'mcp_spawn')
+          assert.equal(emitted.length, 1)
+          assert.equal(emitted[0].servers[0].status, 'connecting')
+          session._permissions.respondToPermission(prompts[0].requestId, decision)
+
+          await waitFor(() => session._mcpFleet.clients[0].state === (
+            decision === 'allow' ? MCP_STATES.READY : MCP_STATES.DEAD
+          ), { label: 'MCP client to settle after the trust decision' })
+          await waitFor(() => emitted.at(-1).servers[0].status === status, {
+            label: `mcp_servers to report ${status} after the trust decision`,
+          })
+        })
+      }
+
+      it('#9661: coalesces a burst of client state changes into one current snapshot', async (t) => {
+        const configPath = writeStubConfig()
+        writeFileSync(configPath, JSON.stringify({
+          mcpServers: {
+            first: { command: process.execPath, args: [MCP_STUB] },
+            second: { command: process.execPath, args: [MCP_STUB] },
+          },
+        }))
+        t.mock.method(MCPClient.prototype, 'start', async function () {
+          this._setState(MCP_STATES.STARTING)
+        })
+        t.mock.timers.enable({ apis: ['setTimeout'] })
+        const session = createSession(t, { cwd: tmpHome, mcpConfigPath: configPath })
+        session._client = {}
+        const emitted = []
+        session.on('mcp_servers', data => emitted.push(data))
+        await session.start()
+        assert.equal(emitted.length, 1)
+        const [first, second] = session._mcpFleet.clients
+        first._setState(MCP_STATES.RESTARTING)
+        first._setState(MCP_STATES.READY)
+        second._setState(MCP_STATES.READY)
+        assert.equal(emitted.length, 1, 'state callbacks must not broadcast separately')
+        t.mock.timers.tick(100)
+        assert.equal(emitted.length, 2, 'one broadcast for the whole burst')
+        assert.deepEqual(emitted.at(-1).servers.map(s => s.status), ['connected', 'connected'])
+
+        // A later burst must schedule a fresh snapshot, including a failed client.
+        first._setState(MCP_STATES.RESTARTING)
+        second._setState(MCP_STATES.DEAD)
+        t.mock.timers.tick(100)
+        assert.equal(emitted.length, 3)
+        assert.deepEqual(emitted.at(-1).servers.map(s => s.status), ['connecting', 'failed'])
+      })
+
+      it('#9661: destroy cancels a queued broadcast and detaches the fleet listener', async (t) => {
+        t.mock.method(MCPClient.prototype, 'start', async function () {
+          this._setState(MCP_STATES.STARTING)
+        })
+        t.mock.timers.enable({ apis: ['setTimeout'] })
+        const session = createSession(t, { cwd: tmpHome, mcpConfigPath: writeStubConfig() })
+        session._client = {}
+        await session.start()
+        const fleet = session._mcpFleet
+        const client = fleet.clients[0]
+        const emit = t.mock.method(session, 'emit')
+        client._setState(MCP_STATES.READY)
+        // Observe emit itself: removeAllListeners() alone could hide a late emit.
+        const destroying = session.destroy()
+        t.mock.timers.tick(100)
+        await destroying
+        client.emit('state', { prev: MCP_STATES.READY, next: MCP_STATES.DEAD })
+        t.mock.timers.tick(100)
+        assert.equal(emit.mock.calls.filter(call => call.arguments[0] === 'mcp_servers').length, 0)
+        assert.equal(fleet.listenerCount('state'), 0, 'destroy must release its subscription')
+      })
+
       it('disable parks the server — tools drop, re-emits status disabled, persists the set', async (t) => {
         preTrustStub()
         const configPath = writeStubConfig()
