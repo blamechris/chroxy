@@ -1832,6 +1832,10 @@ jobs:
       - name: Run bump-version.sh tests
         run: bash scripts/__tests__/bump-version.test.sh
 
+      - name: Run publish-siblings.sh tests
+        # Resume and registry propagation checks use a local npm stub; no registry access.
+        run: bash scripts/__tests__/publish-siblings.test.sh
+
       - name: Run docker-entrypoint.sh tests
         # #7239 — the entrypoint hardcoded $HOME/.chroxy while the daemon
         # honours CHROXY_CONFIG_DIR, so a relocated container wrote config to
