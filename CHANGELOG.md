@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `chroxy isolation release --only <path>` releases just that folder's registration and keeps descendants registered. Without `--only`, release still includes registrations beneath the folder (#10172).
+- The dashboard and mobile slash pickers show the arguments an MCP prompt declares, marking required ones, with long names clipped and long lists ending in "and N more". Choosing such a prompt leaves the command and a space in the composer (#9770).
 
 ### Fixed
 
