@@ -5223,6 +5223,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     return;
   }
 
+  if (['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type) &&
+      get().settleChatOpenError(msg.requestId)) return;
+
   if (runDispatch(_dispatchTable, msg, _dispatchAdapter)) return;
 
   // Dispatch to the handler map next — extracted, self-contained cases.
@@ -7383,7 +7386,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     }
 
     case 'file_content': {
-      const payload = sharedFileContent(msg);
+      const payload = { ...sharedFileContent(msg), ...(typeof msg.errorCode === 'string' ? { errorCode: msg.errorCode } : {}) };
       // #7363 (part 2) — a chat-open probe's reply never reaches the viewer.
       if (get().settleChatOpenProbe(payload)) break;
       const fileContentCb = get()._fileContentCallback;

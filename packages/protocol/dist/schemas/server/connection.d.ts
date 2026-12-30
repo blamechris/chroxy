@@ -228,6 +228,7 @@ export declare const ServerKeyExchangeOkSchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const ServerRateLimitedSchema: z.ZodObject<{
     type: z.ZodLiteral<"rate_limited">;
+    requestId: z.ZodOptional<z.ZodString>;
     retryAfterMs: z.ZodNumber;
     message: z.ZodString;
 }, z.core.$strip>;

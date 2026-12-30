@@ -91,12 +91,14 @@ export const ServerDiffResultSchema = z.object({
 })
 
 // `read_file` response. The 7 core keys are always present (present-and-nullable,
-// not optional); `requestId` (#6502) is the one optional field — echoed back only
+// not optional); `errorCode` identifies specially worded refusals (#9749).
+// `requestId` (#6502) is echoed back only
 // when the originating `read_file` carried a nonce, so the dashboard can drop a
 // superseded reply. For images, `content` is a base64 data URL and `language` is
 // the literal 'image'; `content` is sliced to 100KB with `truncated` true past that.
 export const ServerFileContentSchema = z.object({
   type: z.literal('file_content'),
+  errorCode: z.enum(['not_found', 'is_directory', 'outside_project', 'access_denied']).optional(),
   path: z.string().nullable(),
   content: z.string().nullable(),
   language: z.string().nullable(),

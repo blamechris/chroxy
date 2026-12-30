@@ -91,6 +91,7 @@ export declare const ServerStdinDroppedTotalsSchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const ServerErrorSchema: z.ZodObject<{
     type: z.ZodLiteral<"server_error">;
+    requestId: z.ZodOptional<z.ZodString>;
     category: z.ZodOptional<z.ZodString>;
     message: z.ZodString;
     recoverable: z.ZodBoolean;

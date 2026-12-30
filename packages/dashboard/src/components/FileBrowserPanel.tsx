@@ -263,6 +263,10 @@ export function FileBrowserPanel() {
   const symbolsLoading = useConnectionStore(s => s.symbolsLoading)
   const ideEnabled = useConnectionStore(s => s.serverCapabilities.ide === true)
   const fileBrowserPendingOpen = useConnectionStore(s => s.fileBrowserPendingOpen)
+  // Keep the mount's handoff through StrictMode's effect replay. A later real
+  // remount must restore with a fresh read instead of replaying old content.
+  const initialChatOpen = useRef(fileBrowserPendingOpen?.content && fileBrowserPendingOpen !== lastActedPendingOpen
+    ? fileBrowserPendingOpen : null)
   // #7314 — follow mode: the toggle's state, and the manual-navigation pause.
   const followEnabled = useFollowModeStore(s => s.enabled)
   const followPaused = useFollowModeStore(s => s.paused)
@@ -286,6 +290,7 @@ export function FileBrowserPanel() {
 
   // Restore selected file from session state (persists across tab switches)
   const activeSessionId = useConnectionStore(s => s.activeSessionId)
+  const initialChatOpenSession = useRef(activeSessionId)
   const savedFilePath = useConnectionStore(s =>
     activeSessionId ? s.sessionStates[activeSessionId]?.selectedFilePath ?? null : null
   )
@@ -465,6 +470,8 @@ export function FileBrowserPanel() {
 
   // Load directory listing when session changes (including follow mode switches)
   useEffect(() => {
+    // A mount handoff is valid only until the panel changes session.
+    if (activeSessionId !== initialChatOpenSession.current) initialChatOpen.current = null
     // Reset local state for the new session
     setDirChildren(new Map())
     setExpandedDirs(new Set())
@@ -493,9 +500,22 @@ export function FileBrowserPanel() {
     requestGitStatus()
 
     // Restore previously selected file content
+    // A fresh chat open already carries the server's read. The pending-open
+    // effect below applies it, including when the Files view first mounts.
+    const pending = state.fileBrowserPendingOpen
     if (restoredPath) {
-      setFileLoading(true)
-      requestFileContent(restoredPath)
+      const content = pending?.path === restoredPath && (pending !== lastActedPendingOpen || pending === initialChatOpen.current)
+        ? pending.content : undefined
+      setFileLoading(!content)
+      if (content) {
+        setFileContent(content.content)
+        setFileLanguage(content.language)
+        setFileSize(content.size)
+        setFileTruncated(content.truncated)
+        setFileError(content.error)
+      } else {
+        requestFileContent(restoredPath)
+      }
     }
   }, [activeSessionId, requestFileListing, requestGitStatus, requestFileContent])
 
@@ -532,13 +552,19 @@ export function FileBrowserPanel() {
     })
   }, [dirChildren, loadingDirs, requestFileListing, rootPath])
 
-  const handleFileClick = useCallback((path: string) => {
+  const handleFileClick = useCallback((path: string, content?: FileContent) => {
     followOpenRef.current = null
     setSelectedFile(path)
-    setFileLoading(true)
-    setFileError(null)
-    setFileContent(null)
-    requestFileContent(path)
+    setFileLoading(!content)
+    setFileError(content?.error ?? null)
+    setFileContent(content?.content ?? null)
+    if (content) {
+      setFileLanguage(content.language)
+      setFileSize(content.size)
+      setFileTruncated(content.truncated)
+    } else {
+      requestFileContent(path)
+    }
   }, [requestFileContent])
 
   // #6475 / #6477 — modifier+click a token in the viewer: cmd/ctrl+click jumps to
@@ -578,7 +604,7 @@ export function FileBrowserPanel() {
     // palette all arrive here: the person navigated, so follow pauses.
     pauseFollow()
     lastActedPendingOpen = fileBrowserPendingOpen
-    handleFileClick(fileBrowserPendingOpen.path)
+    handleFileClick(fileBrowserPendingOpen.path, fileBrowserPendingOpen.content)
     // #6476 — remember the jump-to line; the scroll fires once content renders.
     pendingScrollLine.current = fileBrowserPendingOpen.line ?? null
   }, [fileBrowserPendingOpen, handleFileClick, pauseFollow])

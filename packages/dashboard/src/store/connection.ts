@@ -1,3 +1,4 @@
+import { fileReadErrorCode } from '@chroxy/protocol';
 import { isWireMessage, reconnectConnectionIdentity, captureConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint, type ConnectionIdentityTarget } from '@chroxy/store-core';
 /**
  * Connection store — Zustand store managing WebSocket connection,
@@ -67,6 +68,7 @@ import { armTakeoverTimer, clearTakeoverTimer } from './takeover-timer';
 // Import what we need internally
 import type {
   ChatMessage,
+  FileContent,
   ConnectionContext,
   ConnectionState,
   InputSettings,
@@ -653,8 +655,8 @@ let fileContentRequestNonce = 0;
 
 // #7363 (part 2) — the ONE open from chat that is waiting for its probe read.
 // The probe uses its own id space (never a number, so it cannot equal a
-// viewer id), is never recorded as `lastFileContentRequestId`, and its reply is
-// consumed before the panel's callback is called.
+// viewer id). A successful read becomes `lastFileContentRequestId` when its
+// content is handed off; its reply is consumed before the panel's callback.
 const CHAT_OPEN_ID_PREFIX = 'chat-open-';
 const CHAT_OPEN_TIMEOUT_MS = 8000;
 let chatOpenNonce = 0;
@@ -681,15 +683,16 @@ function noticeOnce(state: { serverErrors: { message: string }[]; addServerError
 }
 
 /** The person-readable reason for a refused chat open; never an absolute path the message did not contain. */
-function chatOpenFailureMessage(written: string, serverError: string | null): string {
+function chatOpenFailureMessage(written: string, serverError: string | null, errorCode?: string): string {
   const shown = `"${written}"`;
   const reason = serverError ?? '';
-  if (reason === 'File not found') return `Could not open ${shown}: file not found.`;
-  if (reason === 'Cannot read a directory') return `Could not open ${shown}: it is a folder, not a file.`;
+  const code = errorCode ?? fileReadErrorCode(serverError);
+  if (code === 'not_found') return `Could not open ${shown}: file not found.`;
+  if (code === 'is_directory') return `Could not open ${shown}: it is a folder, not a file.`;
   // The project-directory sentence only when the server said exactly that; any
   // other refusal (the config directory, ...) is "refused" and nothing more.
-  if (reason.startsWith('Access denied: file reading is restricted')) return `Could not open ${shown}: the server refused it (file reading is restricted to the project directory).`;
-  if (reason.startsWith('Access denied')) return `Could not open ${shown}: the server refused it.`;
+  if (code === 'outside_project') return `Could not open ${shown}: the server refused it (file reading is restricted to the project directory).`;
+  if (code === 'access_denied') return `Could not open ${shown}: the server refused it.`;
   // Any other server text is used only when it names no path.
   if (reason && !/[\\/]/.test(reason) && reason.length <= 120) return `Could not open ${shown}: ${reason}.`;
   return `Could not open ${shown}: the server could not read it.`;
@@ -5971,17 +5974,31 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // A reply that arrives after a session switch opens nothing under the other session's folder.
     if (get().activeSessionId !== pending.sessionId) return true;
     if (content.error) {
-      noticeOnce(get(), chatOpenFailureMessage(pending.written, content.error));
+      noticeOnce(get(), chatOpenFailureMessage(pending.written, content.error, content.errorCode));
       return true;
     }
-    get().openFileInBrowser(pending.path, pending.line);
+    set({ lastFileContentRequestId: id });
+    get().openFileInBrowser(pending.path, pending.line, content);
+    return true;
+  },
+
+  // Correlated refusals are consumed before the generic error/toast handlers.
+  // Late and superseded replies are consumed too, just like file_content.
+  settleChatOpenError: (requestId) => {
+    if (typeof requestId !== 'string' || !requestId.startsWith(CHAT_OPEN_ID_PREFIX)) return false;
+    const pending = pendingChatOpen;
+    if (!pending || pending.id !== requestId) return true;
+    clearPendingChatOpen();
+    if (get().activeSessionId === pending.sessionId) {
+      noticeOnce(get(), `Could not open "${pending.written}": the server refused it.`);
+    }
     return true;
   },
 
   // #6473 — open a file in the FileBrowserPanel viewer. Persist the selection,
   // switch to the Files view, and bump fileBrowserPendingOpen so the panel opens
   // it even when the view is already mounted. Used by Cmd+P quick-open.
-  openFileInBrowser: (path: string, line?: number) => {
+  openFileInBrowser: (path: string, line?: number, content?: FileContent) => {
     const { activeSessionId, sessionStates, setViewMode } = get();
     if (activeSessionId && sessionStates[activeSessionId]) {
       set({
@@ -5991,7 +6008,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         },
       });
     }
-    set((s) => ({ fileBrowserPendingOpen: { path, line, nonce: (s.fileBrowserPendingOpen?.nonce ?? 0) + 1 } }));
+    set((s) => ({ fileBrowserPendingOpen: { path, line, ...(content ? { content } : {}), nonce: (s.fileBrowserPendingOpen?.nonce ?? 0) + 1 } }));
     setViewMode('files');
   },
 

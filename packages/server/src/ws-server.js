@@ -3188,6 +3188,10 @@ export class WsServer {
       return
     }
 
+    // A read rejected before its handler must still be correlated by the viewer.
+    const fileRequest = msg.type === 'read_file' && typeof msg.requestId === 'string' && msg.requestId.length <= 200
+      ? { requestId: msg.requestId } : {}
+
     // Rate limiting — permission/question responses use a relaxed separate limiter (60/min).
     // client.rateLimitKey is the trusted rate-limit identity: CF-Connecting-IP when the
     // connection arrived via the loopback (cloudflared), otherwise the raw socket address.
@@ -3209,7 +3213,7 @@ export class WsServer {
     } else {
       const { allowed, retryAfterMs } = this._rateLimiter.check(client.rateLimitKey)
       if (!allowed) {
-        this._send(ws, { type: 'rate_limited', retryAfterMs, message: 'Too many messages. Please slow down.' })
+        this._send(ws, { type: 'rate_limited', ...fileRequest, retryAfterMs, message: 'Too many messages. Please slow down.' })
         this._sendPreviewRefusal(ws, msg, 'Preview request was not admitted. Wait for the message limit to reset, then request a new preview')
         return
       }
@@ -3251,7 +3255,7 @@ export class WsServer {
     if (!parsed.success) {
       const details = parsed.error.issues.map(i => i.message).join(', ')
       log.warn(`[${correlationId}] Invalid message from ${client.id}: ${details}`)
-      this._send(ws, { type: 'error', code: 'INVALID_MESSAGE', correlationId, message: describeSchemaRejection(parsed.error.issues), details })
+      this._send(ws, { type: 'error', ...fileRequest, code: 'INVALID_MESSAGE', correlationId, message: describeSchemaRejection(parsed.error.issues), details })
       this._sendPreviewRefusal(ws, msg, 'Invalid preview request; check the service port and reconnect to this session')
       return
     }
@@ -3273,7 +3277,7 @@ export class WsServer {
         return
       }
       log.error(`[${correlationId}] Handler error for ${validatedMsg.type}: ${err.message}`)
-      this._send(ws, { type: 'server_error', correlationId, message: err.message, recoverable: true })
+      this._send(ws, { type: 'server_error', ...fileRequest, correlationId, message: err.message, recoverable: true })
     }
   }
 

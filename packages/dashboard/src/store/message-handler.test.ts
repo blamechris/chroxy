@@ -184,6 +184,7 @@ function baseState(overrides: Partial<ConnectionState> = {}): Partial<Connection
     slashCommands: [],
     connectedClients: [],
     serverErrors,
+    settleChatOpenError: () => false,
     addServerError: (e: unknown, action?: unknown, severity?: unknown) => {
       serverErrors.push(e)
       serverErrorActions.push(action)

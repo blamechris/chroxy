@@ -181,3 +181,4 @@ export * from "./replay-timing.js";
 // #9516: the folder-trust warnings that mean a review is incomplete: the daemon builds
 // them and the clients' warning split matches them, from this one module.
 export * from "./folder-trust-warnings.js";
+export * from "./file-read-errors.js";
