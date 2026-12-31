@@ -1092,6 +1092,7 @@ export class ClaudeByokSession extends BaseSession {
       try {
         await fleet.removeServer(valid.name)
       } catch (err) {
+        if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(valid.name, fleet)
         this._emitMcpServers()
         return {
           ok: false,
@@ -1130,6 +1131,18 @@ export class ClaudeByokSession extends BaseSession {
     const result = { ok: true, status }
     if (written.warning) result.warning = written.warning
     return result
+  }
+
+  async _deferMcpServerAttachment(name, fleet) {
+    // The config write already committed. Retain only the current winner; a
+    // remove, newer add, toggle or session teardown may have landed while waiting.
+    const cfg = this._mcpServerConfigs.find((c) => c.name === name)
+    if (!cfg || this._destroying || this._mcpFleet !== fleet) return
+    await fleet.addServer(cfg, {
+      parked: this._disabledMcpServers.has(name) || fleet.disabledServers.includes(name),
+      index: this._mcpServerConfigs.indexOf(cfg),
+      deferUntilStopped: true,
+    })
   }
 
   /**
@@ -1210,9 +1223,11 @@ export class ClaudeByokSession extends BaseSession {
     if (survivor && this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
     if (!survivor) this._disabledMcpServers.delete(name)
     if (this._mcpFleet) {
+      const fleet = this._mcpFleet
       try {
-        await this._mcpFleet.removeServer(name)
+        await fleet.removeServer(name)
       } catch (err) {
+        if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(name, fleet)
         this._emitMcpServers({ force: true })
         return {
           ok: false,

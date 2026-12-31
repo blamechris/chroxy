@@ -25,6 +25,7 @@ import { mcpSourceToWriteScope } from './byok-mcp-config.js'
 
 export const FLEET_KILL_GRACE_MS = 2000
 export const DEFAULT_FLEET_REMOVE_TIMEOUT_MS = 5000
+const SHUTDOWN_BLOCKED_STATUS = 'blocked: previous client is still shutting down'
 
 // #4456: wall-clock cap on fleet.start() to bound the worst-case session-
 // start latency on a misconfigured MCP server. The fleet awaits each
@@ -162,6 +163,7 @@ export class MCPFleet extends EventEmitter {
     // A deadline bounds callers, but does not prove the old process exited.
     // Keep timed-out names blocked until their actual shutdown settles.
     this._removalFailures = new Map()
+    this._destroyed = false
     this._removeTimeoutMs = Number.isFinite(opts.removeTimeoutMs) && opts.removeTimeoutMs > 0
       ? opts.removeTimeoutMs
       : DEFAULT_FLEET_REMOVE_TIMEOUT_MS
@@ -246,6 +248,11 @@ export class MCPFleet extends EventEmitter {
       if (this._disabled.has(cfg.name)) {
         return { name: cfg.name, status: 'disabled', enabled: false, canToggle: true, ...scoped }
       }
+      if (this._removalFailures.has(cfg.name)) {
+        return {
+          name: cfg.name, status: SHUTDOWN_BLOCKED_STATUS, enabled: true, canToggle: true, ...scoped,
+        }
+      }
       const client = this._clients.find((c) => c.name === cfg.name)
       // #6822: a remote server awaiting OAuth reports `oauth-required` + the
       // browser authorization URL (never a token/secret), so the client can
@@ -302,6 +309,15 @@ export class MCPFleet extends EventEmitter {
   async setEnabled(name, enabled) {
     const cfg = this._configs.find((c) => c.name === name)
     if (!cfg) return { found: false, changed: false, status: null }
+
+    // A deferred replacement has a config but no client. Toggles only change
+    // its intent until the predecessor has actually stopped.
+    if (this._removalFailures.has(name)) {
+      const wasDisabled = this._disabled.has(name)
+      if (enabled) this._disabled.delete(name)
+      else this._disabled.add(name)
+      return { found: true, changed: wasDisabled === enabled, status: enabled ? SHUTDOWN_BLOCKED_STATUS : 'disabled' }
+    }
 
     // #6824 review follow-up: churn guard. If a park/unpark for THIS server is
     // already awaiting, ignore the new toggle (changed: false) — interleaving a
@@ -383,12 +399,14 @@ export class MCPFleet extends EventEmitter {
    * already in the fleet (the caller has already refused the config write, so
    * this is the belt to that braces).
    */
-  async addServer(cfg, { parked = false, index } = {}) {
+  async addServer(cfg, { parked = false, index, deferUntilStopped = false } = {}) {
     if (!cfg || typeof cfg.name !== 'string' || cfg.name.length === 0) {
       return { added: false, status: null }
     }
+    if (this._destroyed) return { added: false, status: null }
     if (this._removing.has(cfg.name)) await this._removing.get(cfg.name)
-    if (this._removalFailures.has(cfg.name)) throw this._removalFailures.get(cfg.name)
+    if (this._destroyed) return { added: false, status: null }
+    if (this._removalFailures.has(cfg.name) && !deferUntilStopped) throw this._removalFailures.get(cfg.name)
     if (this._configs.some((c) => c.name === cfg.name)) {
       return { added: false, status: null }
     }
@@ -411,6 +429,13 @@ export class MCPFleet extends EventEmitter {
     // "I want this on". Clear any stale parked entry left by a same-named
     // server that was removed earlier in this session.
     this._disabled.delete(cfg.name)
+    // Retain a visible winning config without constructing a second client.
+    // If shutdown never settles, this row stays blocked for the fleet's life.
+    if (this._removalFailures.has(cfg.name)) return { added: true, status: SHUTDOWN_BLOCKED_STATUS }
+    return { added: true, status: await this._startClient(cfg) }
+  }
+
+  async _startClient(cfg) {
     const client = this._makeClient(cfg)
     this._clients.push(client)
     try {
@@ -418,7 +443,7 @@ export class MCPFleet extends EventEmitter {
     } catch (err) {
       ;(this._opts.log || console).warn?.(`MCP fleet: start of ${cfg.name} on add threw: ${err?.message || err}`)
     }
-    return { added: true, status: mcpStateToStatus(client.state) }
+    return mcpStateToStatus(client.state)
   }
 
   /**
@@ -433,14 +458,16 @@ export class MCPFleet extends EventEmitter {
    * Returns `{ removed }` — `removed: false` when the name was not configured.
    */
   async removeServer(name) {
-    if (this._removalFailures.has(name)) throw this._removalFailures.get(name)
     const idx = this._configs.findIndex((c) => c.name === name)
     if (idx === -1) {
+      if (this._removalFailures.has(name)) throw this._removalFailures.get(name)
       await this._removing.get(name)
       return { removed: false }
     }
     this._configs.splice(idx, 1)
     this._disabled.delete(name)
+    // Removing a blocked definition also cancels its deferred attachment.
+    if (this._removalFailures.has(name)) throw this._removalFailures.get(name)
     const clientIdx = this._clients.findIndex((c) => c.name === name)
     if (clientIdx !== -1) {
       const [client] = this._clients.splice(clientIdx, 1)
@@ -453,7 +480,18 @@ export class MCPFleet extends EventEmitter {
         ;(this._opts.log || console).warn?.(`MCP fleet: destroy of ${name} on remove threw: ${err?.message || err}`)
       }).finally(() => {
         clearTimeout(timer)
-        if (this._removalFailures.get(name) === timeoutError) this._removalFailures.delete(name)
+        if (this._removalFailures.get(name) === timeoutError) {
+          this._removalFailures.delete(name)
+          const cfg = this._configs.find((c) => c.name === name)
+          if (!this._destroyed && cfg && !this._disabled.has(name) &&
+              !this._clients.some((c) => c.name === name)) {
+            // _startClient installs synchronously before yielding, so a concurrent
+            // mutation sees (and can stop) this client through the ordinary path.
+            void this._startClient(cfg).then(() => this.emit('state', { name })).catch((err) => {
+              ;(this._opts.log || console).warn?.(`MCP fleet: deferred attachment of ${name} threw: ${err?.message || err}`)
+            })
+          }
+        }
       })
       const stopping = Promise.race([
         shutdown,
@@ -653,6 +691,7 @@ export class MCPFleet extends EventEmitter {
   }
 
   async destroy() {
+    this._destroyed = true
     await Promise.race([
       Promise.all(this._clients.map((c) => c.destroy())),
       new Promise((resolve) => setTimeout(resolve, FLEET_KILL_GRACE_MS + 500)),

@@ -104,6 +104,70 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
 
   const lastEmitted = (emitted) => emitted[emitted.length - 1].servers
 
+  for (const replacement of ['re-add', 'promotion']) {
+    for (const observation of ['visible row', 'automatic recovery']) {
+      it(`#10252 timeout ${replacement} preserves ${observation}`, { timeout: 5000 }, async (t) => {
+        writeConfig({
+          user: { both: entry('user-cmd') },
+          local: replacement === 'promotion' ? { both: entry('local-cmd') } : {},
+        })
+        const { session, fleet, initial, made } = sessionWithStubFleet({ removeTimeoutMs: 30 })
+        session._decideMcpSpawnTrust = async () => ({ allowed: true })
+        session._processReady = true
+        t.after(() => clearTimeout(session._mcpServersEmitTimer))
+        fleet.on('state', session._onMcpClientState)
+        const emitted = []
+        session.on('mcp_servers', (payload) => emitted.push(payload))
+        const { promise: stopping, resolve: markStopping } = Promise.withResolvers()
+        const { promise: teardown, resolve: release } = Promise.withResolvers()
+        let stopped = false
+        initial[0].destroy = async () => { markStopping(); await teardown; stopped = true }
+        const makeClient = fleet._makeClient
+        fleet._makeClient = (cfg) => {
+          assert.equal(stopped, true, 'a replacement cannot be built before its predecessor stops')
+          return makeClient(cfg)
+        }
+        const removal = session.removeMcpServer('both', replacement === 'promotion' ? 'project' : 'user')
+        await stopping
+        const adding = replacement === 're-add'
+          ? session.addMcpServer('both', entry('replacement'), 'user')
+          : null
+        // Keep the loop alive while awaiting the fleet's deliberately unref'd deadline.
+        const keepAlive = setTimeout(() => {}, 1000)
+        try {
+          const result = await (adding || removal)
+          await removal
+          assert.equal(result.code, 'MCP_SHUTDOWN_TIMEOUT')
+          assert.equal(made.length, 0, 'timeout does not allow overlapping clients')
+          assert.equal(session._mcpServerConfigs[0].command,
+            replacement === 'promotion' ? 'user-cmd' : 'replacement')
+          if (observation === 'visible row') {
+            const row = session.getMcpServersSnapshot().servers.find((s) => s.name === 'both')
+            assert.ok(row, 'the persisted winner must remain visible during shutdown')
+            assert.match(row.status, /^blocked: previous client is still shutting down$/)
+            assert.equal(row.enabled, true)
+            assert.deepEqual(lastEmitted(emitted), [row], 'the blocked row is broadcast')
+          }
+        } finally {
+          clearTimeout(keepAlive)
+          release()
+          await Promise.all([removal, adding])
+          // Flush shutdown continuations; leave the recovery broadcast armed
+          // until it is observed below (the test's after hook clears its timer).
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+        if (observation === 'automatic recovery') {
+          await waitFor(() => made.length === 1, 'the winner to attach after shutdown', 300)
+          assert.equal(made[0].started, true)
+          assert.equal(made[0].cfg, session._mcpServerConfigs[0], 'only the current winner attaches')
+          assert.equal(fleet.getServerStatuses()[0].status, 'connected')
+          await waitFor(() => lastEmitted(emitted)[0]?.status === 'connected', 'the recovery broadcast', 300)
+          assert.equal('error' in lastEmitted(emitted)[0], false)
+        }
+      })
+    }
+  }
+
   it('#10252 a stuck shutdown fails replacements within a deadline without starting another client', { timeout: 5000 }, async (t) => {
     writeConfig({ user: { both: entry('old-cmd') } })
     const { session, fleet, initial, made } = sessionWithStubFleet({ removeTimeoutMs: 30 })
@@ -154,9 +218,79 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     }
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(fleet._removalFailures.size, 0, 'the block clears once the actual shutdown completes')
-    assert.equal((await fleet.addServer(session._mcpServerConfigs[0])).status, 'connected')
-    assert.equal(made.length, 1, 'a replacement can start after confirmed shutdown')
+    assert.equal(fleet.getServerStatuses()[0].status, 'connected')
+    assert.equal(made.length, 1, 'the replacement starts automatically after confirmed shutdown')
+    assert.equal(made[0].cfg.command, 'project-replacement', 'the latest winning definition attaches')
   })
+
+  for (const replacement of ['re-add', 'promotion']) {
+    for (const action of ['remove', 'disable', 'enable', 'replace', 'destroy']) {
+      it(`#10252 ${action} controls a blocked ${replacement}`, { timeout: 5000 }, async () => {
+        writeConfig({
+          user: { both: entry('user-cmd') },
+          local: replacement === 'promotion' ? { both: entry('local-cmd') } : {},
+        })
+        const { session, fleet, initial, made } = sessionWithStubFleet({ removeTimeoutMs: 30 })
+        session._decideMcpSpawnTrust = async () => ({ allowed: true })
+        const { promise: stopping, resolve: markStopping } = Promise.withResolvers()
+        const { promise: teardown, resolve: release } = Promise.withResolvers()
+        initial[0].destroy = async () => { markStopping(); await teardown }
+        const removal = session.removeMcpServer('both', replacement === 'promotion' ? 'project' : 'user')
+        await stopping
+        const adding = replacement === 're-add'
+          ? session.addMcpServer('both', entry('replacement'), 'user') : null
+        const keepAlive = setTimeout(() => {}, 1000)
+        try {
+          assert.equal((await (adding || removal)).code, 'MCP_SHUTDOWN_TIMEOUT')
+          await removal
+          if (action === 'remove') {
+            await session.removeMcpServer('both', 'user')
+            assert.deepEqual(fleet.getServerStatuses(), [], 'remove drops the pending row')
+            assert.deepEqual(session._mcpServerConfigs, [])
+            assert.equal(readFileSync(configPath, 'utf8').includes('"both"'), false)
+          } else if (action === 'disable' || action === 'enable') {
+            assert.deepEqual(await session.setMcpServerEnabled('both', false),
+              { found: true, changed: true, status: 'disabled' })
+            assert.equal(fleet.getServerStatuses()[0].enabled, false)
+            assert.deepEqual(session.getDisabledMcpServers(), ['both'])
+            if (action === 'enable') {
+              const enabled = await session.setMcpServerEnabled('both', true)
+              assert.equal(enabled.changed, true)
+              assert.match(enabled.status, /^blocked: previous client is still shutting down$/)
+              assert.equal((await session.setMcpServerEnabled('both', true)).changed, false)
+              assert.deepEqual(session.getDisabledMcpServers(), [])
+            }
+          } else if (action === 'replace') {
+            assert.equal((await session.addMcpServer('both', entry('latest'), 'project')).code,
+              'MCP_SHUTDOWN_TIMEOUT')
+            assert.equal(fleet.getServerStatuses()[0].scope, 'project')
+          } else {
+            await session.destroy()
+          }
+          assert.equal(made.length, 0, 'controls cannot start a client while shutdown is blocked')
+        } finally {
+          clearTimeout(keepAlive)
+          release()
+          await Promise.all([removal, adding])
+        }
+        await waitFor(() => fleet._removalFailures.size === 0, 'the old shutdown to settle', 300)
+        if (['remove', 'disable', 'destroy'].includes(action)) {
+          assert.equal(made.length, 0, 'removed, parked or destroyed fleets cannot attach')
+          if (action === 'disable') {
+            assert.equal(fleet.getServerStatuses()[0].status, 'disabled')
+            await session.setMcpServerEnabled('both', true)
+            assert.equal(made.length, 1, 'a parked winner can be enabled after shutdown')
+            assert.equal(fleet.getServerStatuses()[0].status, 'connected')
+          }
+        } else {
+          assert.equal(made.length, 1, 'exactly one current winner attaches')
+          assert.equal(made[0].cfg, session._mcpServerConfigs[0])
+          assert.equal(fleet.getServerStatuses()[0].status, 'connected')
+          if (action === 'replace') assert.equal(made[0].cfg.command, 'latest')
+        }
+      })
+    }
+  }
 
   it('#10252 completed shutdown clears its timer without deleting a newer pending entry', async (t) => {
     writeConfig({ user: { both: entry('old-cmd') } })
