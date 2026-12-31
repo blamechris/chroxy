@@ -489,7 +489,7 @@ describe('store lock: never two holders', () => {
     assert.equal(await until(() => leftovers().length === 0, 10_000), true, 'the background release removed it')
   })
 
-  it('a stale lock that cannot be reclaimed does not freeze the event loop: it waits, ticks, and fails at the deadline', async () => {
+  it('a stale lock that cannot be reclaimed does not freeze the event loop: it waits, ticks, and fails at the deadline', { timeout: 10_000 }, async () => {
     placeJudged('2147483646\nstalelock\n0\n')
     writeFileSync(guardFor('stalelock'), `${process.ppid}\nholder\n`) // a live reclaimer
     const realNow = Date.now
@@ -498,7 +498,9 @@ describe('store lock: never two holders', () => {
     let tick
     const events = []
     setLockWaitForTest(300)
-    Date.now = () => now
+    // Each read moves the clock 1 ms, so a retry loop that busy-waits on Date.now still reaches
+    // its next attempt (and fails the order check) rather than spinning forever.
+    Date.now = () => (now += 1)
     setLockLinkForTest((from, to) => {
       attempts += 1
       events.push(`attempt ${attempts}`)
