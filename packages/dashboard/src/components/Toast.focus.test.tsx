@@ -137,7 +137,7 @@ describe('toast keyboard dismissal focus (#9751)', () => {
       />
     )
     render(<Wrapper />)
-    const go = screen.getAllByRole('button', { name: 'Go' })[0]
+    const go = screen.getAllByRole('button', { name: 'Go' })[0]!
     activateViaKeyboard(go)
     expect(screen.queryByTestId('toast-a')).toBeNull()
     expect(document.activeElement).toBe(screen.getByTestId('opener'))
@@ -145,7 +145,7 @@ describe('toast keyboard dismissal focus (#9751)', () => {
 
   it('an action button activated by keyboard hands focus on when it moved none', () => {
     render(<Harness initial={['a', 'b']} withAction={{ label: 'Go', onClick: () => {} }} />)
-    activateViaKeyboard(screen.getAllByRole('button', { name: 'Go' })[0])
+    activateViaKeyboard(screen.getAllByRole('button', { name: 'Go' })[0]!)
     expect(document.activeElement).toBe(screen.getByTestId('toast-close-b'))
   })
 })
@@ -169,5 +169,13 @@ describe('context menu vs toast stack and modals (#9751)', () => {
     expect(onDismiss).not.toHaveBeenCalled()
     rerender(<><SessionContextMenu x={0} y={0} items={items} onDismiss={onDismiss} /><ModalStub /></>)
     expect(onDismiss).toHaveBeenCalled()
+  })
+
+  it('stays open when it was opened from inside an already-open modal', () => {
+    const onDismiss = vi.fn()
+    const items = [{ id: 'x', label: 'X', onClick: vi.fn() }]
+    const { rerender } = render(<ModalStub />)
+    rerender(<><ModalStub /><SessionContextMenu x={0} y={0} items={items} onDismiss={onDismiss} /></>)
+    expect(onDismiss).not.toHaveBeenCalled()
   })
 })

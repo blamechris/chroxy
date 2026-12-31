@@ -79,10 +79,13 @@ export function SessionContextMenu({
   // entry, per WAI-ARIA Authoring Practices for the menu role.
   const [focusedIndex, setFocusedIndex] = useState(0)
   // #9751: the menu sits above the toast stack (2001 > 2000) but must never
-  // sit above a modal, so it closes as soon as one opens (Cmd+N, ? ...).
+  // sit above a modal opened after it (Cmd+N, ? ...), so it closes when one
+  // opens. A menu opened from inside a modal (e.g. the transcript viewer)
+  // belongs to that modal and stays.
   const modalOpen = useAnyModalOverlayOpen()
+  const modalOpenAtMount = useRef(modalOpen)
   useEffect(() => {
-    if (modalOpen) onDismiss()
+    if (modalOpen && !modalOpenAtMount.current) onDismiss()
   }, [modalOpen, onDismiss])
   const visibleItems = items.filter(i => typeof i.onClick === 'function')
 
