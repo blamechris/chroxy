@@ -1914,8 +1914,9 @@ export class ClaudeByokSession extends BaseSession {
         messageId,
         lastStopReason,
         toolRoundCapReached,
-        interrupted: stoppedInToolPhase,
-        stopRequested: stoppedInToolPhase, // #9241: the tool-phase abort IS the Stop
+        // A compatible provider may finish without throwing after cancellation.
+        interrupted: stoppedInToolPhase || this._abortController?.signal?.aborted === true,
+        stopRequested: this._abortController?.signal?.aborted === true && !this._abortIsTeardownOrCascade(),
         turnStartedAt,
         turnUsage,
         turnCost,
@@ -2538,6 +2539,10 @@ export class ClaudeByokSession extends BaseSession {
     let childCost = 0
     const childUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     let childError = null
+    // First fatal, non-ABORT error the child reported. Recorded at emit time so it
+    // survives child.destroy() removing the listeners before the error lands.
+    let childProviderError = null
+    let childTerminatedReason
     let resolveDone
     // True once `done` settled from the child's own result/stream_end.
     let doneSettled = false
@@ -2558,6 +2563,14 @@ export class ClaudeByokSession extends BaseSession {
       try { return await destroyChild() } finally { resolveDone() }
     }
 
+    const emitChild = child.emit.bind(child)
+    child.emit = (name, ...args) => {
+      if (name === 'error' && args[0]?.code !== 'ABORT' && args[0]?.fatal !== false && !childProviderError) {
+        childProviderError = args[0]?.message || 'subagent failed'
+      }
+      return emitChild(name, ...args)
+    }
+
     child.on('stream_delta', (e) => {
       if (typeof e?.delta === 'string') textChunks.push(e.delta)
       // #5016: forward the child's stream_delta to the parent so the
@@ -2565,6 +2578,9 @@ export class ClaudeByokSession extends BaseSession {
       this._emitAgentEvent(toolUseId, 'stream_delta', e)
     })
     child.on('result', (e) => {
+      if (e?.interrupted || e?.turnOutcome === 'stopped') {
+        childTerminatedReason = e.terminatedReason || child._toolAbortReason()
+      }
       const u = e?.usage || {}
       childUsage.input_tokens = Number(u.input_tokens) || 0
       childUsage.output_tokens = Number(u.output_tokens) || 0
@@ -2574,6 +2590,7 @@ export class ClaudeByokSession extends BaseSession {
       resolveDone()
     })
     child.on('error', (e) => {
+      if (e?.code === 'ABORT') childTerminatedReason = e.terminatedReason || child._toolAbortReason()
       // First error wins — capture the message but DON'T resolve yet,
       // wait for the eventual stream_end so usage still folds in.
       if (!childError) childError = e?.message || 'subagent failed'
@@ -2726,20 +2743,20 @@ export class ClaudeByokSession extends BaseSession {
     this._subagentUsageThisTurn.cache_creation_input_tokens += childUsage.cache_creation_input_tokens
     this._subagentCostThisTurn += childCost
 
-    if (destroyedMidTurn && !childError) {
-      // Destruction (parent teardown, cascade, Stop) cut the child short: report
-      // an interrupted Task, not a success, and keep whatever it had produced.
-      const partial = textChunks.join('').trim()
-      // A parent abort keeps its own reason; a child destroyed on its own is a
-      // teardown, never a user interruption.
-      const parentAborted = signal?.aborted === true || this._abortIsTeardownOrCascade()
-      const interrupted = this._interruptedTaskResult('finished', parentAborted ? undefined : 'session_teardown')
+    const summary = textChunks.join('').trim()
+    if (destroyedMidTurn || childTerminatedReason || signal?.aborted) {
+      // One wording for every cancellation, whether or not the child was
+      // destroyed early. The parent's own Stop/teardown takes precedence over
+      // the parent_stop the child observes in a cascade; a child destroyed on
+      // its own is a teardown, never a user interruption.
+      const terminatedReason = signal?.aborted ? this._toolAbortReason()
+        : destroyedMidTurn ? (this._abortIsTeardownOrCascade() ? this._toolAbortReason() : 'session_teardown')
+          : childTerminatedReason
+      const providerError = childProviderError
       return {
-        content: partial
-          ? `${interrupted.content}\n\nPartial output:\n${partial}`
-          : interrupted.content,
+        content: `Subagent terminated (${terminatedReason}).${summary ? `\n\nPartial assistant output:\n${summary}` : ''}${providerError ? `\n\nProvider error: ${providerError}` : ''}`,
         isError: true,
-        terminatedReason: interrupted.terminatedReason,
+        terminatedReason,
       }
     }
     if (childError) {
@@ -2748,7 +2765,6 @@ export class ClaudeByokSession extends BaseSession {
       // retry / re-prompt / abandon.
       return { content: `Subagent failed: ${childError}`, isError: true }
     }
-    const summary = textChunks.join('').trim()
     if (!summary) {
       return {
         content: 'Subagent finished without producing any output text.',
@@ -3174,7 +3190,7 @@ export class ClaudeByokSession extends BaseSession {
       // (A different key on purpose: `stopReason` is the raw Anthropic string.)
       ...turnOutcomeField(outcomeFromByokTurn({ stopReason: lastStopReason, toolRoundCapReached, interrupted })),
       // #7072: terminal but not successful (`interrupted` reaches clients, #10061).
-      ...(interrupted ? { interrupted: true } : {}),
+      ...(interrupted ? { interrupted: true, terminatedReason: this._toolAbortReason() } : {}),
       ...(stopRequested ? { stopRequested: true } : {}), // #9241 (internal; stripped by BaseSession.emit)
       duration: Date.now() - turnStartedAt,
       usage: turnUsage,
@@ -3398,10 +3414,12 @@ export class ClaudeByokSession extends BaseSession {
     // Optional / undefined-safe: pre-#5020 call sites pass nothing and
     // the fields are simply absent on the event payload.
     if (this._isAbortError(err)) {
+      const terminatedReason = this._toolAbortReason()
       this.emit('error', {
         messageId,
-        message: 'Interrupted by user',
+        message: `Interrupted by ${terminatedReason === 'user_stop' ? 'user' : terminatedReason === 'parent_stop' ? 'parent session' : 'session teardown'}`,
         code: 'ABORT',
+        terminatedReason,
         ...(partials ? { usage: partials.usage, cost: partials.cost, modelUsage: partials.modelUsage ?? null } : {}),
       })
       return

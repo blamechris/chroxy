@@ -163,7 +163,7 @@ describe('Task child torn down after streaming text (#10250)', () => {
     assert.equal(events.length, 1)
     assert.equal(events[0].isError, true)
     assert.equal(events[0].terminatedReason, 'session_teardown')
-    assert.match(events[0].result, /session teardown/)
+    assert.match(events[0].result, /session_teardown/)
     assert.doesNotMatch(events[0].result, /by user/)
     assert.match(events[0].result, /partial answer/)
   })
