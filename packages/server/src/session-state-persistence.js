@@ -540,14 +540,13 @@ export class SessionStatePersistence {
    * / read-only-home conditions. (The write itself is still atomic — see
    * serializeState — so a failure leaves the prior good file intact; the risk
    * being signalled is the lost mutation, not corruption.)
-   * @param {() => void} serializeFn
-   * @returns {boolean} true if the write succeeded, false if it threw.
+   * @param {() => object|null|void} serializeFn - Returns null when the write is skipped.
+   * @returns {boolean} false if the write was skipped or threw, true otherwise.
    */
   flushPersist(serializeFn) {
     this.cancelPersist()
     try {
-      serializeFn()
-      return true
+      return serializeFn() !== null
     } catch (err) {
       log.error(`Failed to flush session state: ${err?.stack || err}`)
       return false
