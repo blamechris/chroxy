@@ -2540,6 +2540,15 @@ export class ClaudeByokSession extends BaseSession {
     let childError = null
     let resolveDone
     const done = new Promise((r) => { resolveDone = r })
+    // #10250: child.destroy() ends with removeAllListeners(), which can run
+    // (parent teardown, or a cancel of this node) before the child's interrupted
+    // turn emits its result/stream_end. Those events then reach no listener and
+    // `done` would never settle, hanging this Task. A destroyed child will never
+    // report again, so destroying it settles `done` too.
+    const destroyChild = child.destroy.bind(child)
+    child.destroy = async () => {
+      try { return await destroyChild() } finally { resolveDone() }
+    }
 
     child.on('stream_delta', (e) => {
       if (typeof e?.delta === 'string') textChunks.push(e.delta)
