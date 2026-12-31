@@ -1685,17 +1685,6 @@ export function App() {
     }
   }, [connectionPhase, isCreatingSession, setDialogCreateId])
 
-  // Release the pin if no response arrives, or the App itself is unmounted.
-  useEffect(() => {
-    if (!isCreatingSession) return
-    const timer = setTimeout(() => {
-      setDialogCreateId(null)
-      setIsCreatingSession(false)
-      setSessionCreateError('Session creation timed out — try again')
-    }, 30_000)
-    return () => clearTimeout(timer)
-  }, [isCreatingSession, setDialogCreateId])
-
   useEffect(() => () => setDialogCreateId(null), [setDialogCreateId])
 
   // #4770: chat-message pipeline (filter system events + group activity

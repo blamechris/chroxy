@@ -4200,7 +4200,7 @@ describe('App', () => {
       return screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
     }
 
-    it('keeps the dialog create tracked after eight other creates and stages its echoed session seed', async () => {
+    it.each([0, 60_000])('keeps the dialog create tracked after eight other creates and stages its echoed session seed (%i ms before confirmation)', async (delay) => {
       const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
       const { _testMessageHandler } = await import('./store/message-handler')
       const socket = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket
@@ -4214,6 +4214,7 @@ describe('App', () => {
         ...connectedState(), createSession: store.getState().createSession,
         setDialogCreateId: store.getState().setDialogCreateId, sendInput,
       }
+      vi.useFakeTimers()
       const { rerender, unmount } = render(<App />)
       try {
         stashSeedViaInvestigate()
@@ -4221,7 +4222,10 @@ describe('App', () => {
         const dialogId = store.getState().createDialogId!
         expect(dialogId).toEqual(expect.any(String))
         for (let i = 0; i < 8; i++) store.getState().createSession({ name: `Palette ${i}` })
+        act(() => { vi.advanceTimersByTime(delay) })
+        expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
         expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+        expect(store.getState().createDialogId).toBe(dialogId)
         _testMessageHandler.handle({ type: 'session_switched', sessionId: 's-new', requestId: dialogId })
         stateOverrides = {
           ...stateOverrides, activeSessionId: 's-new',
@@ -4230,6 +4234,7 @@ describe('App', () => {
         }
         rerender(<App />)
         expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
         expect(viewSessionComposer().value).toBe(REASON)
         expect(store.getState().createConfirmedSessions[dialogId]).toBe('s-new')
         expect(store.getState().createDialogId).toBeNull()
@@ -4238,6 +4243,7 @@ describe('App', () => {
         unmount()
         _testMessageHandler.clearContext()
         store.setState({ socket: null, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [] })
+        vi.useRealTimers()
       }
     })
 
@@ -4439,7 +4445,7 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
   }
 
-  it.each(['refusal', 'timeout', 'phase change', 'close', 'unmount'])('releases the dialog create pin on %s', async (settlement) => {
+  it.each(['refusal', 'phase change', 'close', 'unmount'])('releases the dialog create pin on %s', async (settlement) => {
     const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
     const store = actual.useConnectionStore
     store.setState({
@@ -4450,7 +4456,6 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
       ...freshConnectedState(() => true), createSession: store.getState().createSession,
       setDialogCreateId: store.getState().setDialogCreateId,
     }
-    if (settlement === 'timeout') vi.useFakeTimers()
     const { rerender, unmount } = render(<App />)
     try {
       openCreateViaWelcome()
@@ -4461,9 +4466,6 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
         stateOverrides = { ...stateOverrides, createFailures: [{ ids: [dialogId], message: 'Refused' }] }
         rerender(<App />)
         expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Refused')
-      } else if (settlement === 'timeout') {
-        act(() => { vi.advanceTimersByTime(30_000) })
-        expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Session creation timed out')
       } else if (settlement === 'phase change') {
         stateOverrides = { ...stateOverrides, connectionPhase: 'reconnecting' }
         rerender(<App />)
