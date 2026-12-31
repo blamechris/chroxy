@@ -5258,6 +5258,16 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     return;
   }
 
+  const newThreadPending = get().failedRestoreNewThreadPending;
+  if (newThreadPending && msg.requestId === newThreadPending.requestId && ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type)) {
+    set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: {
+      sourceSessionId: newThreadPending.sessionId, ok: false,
+      code: typeof msg.code === 'string' ? msg.code : msg.type,
+      message: typeof msg.message === 'string' ? msg.message : 'Could not start a new thread.',
+    } });
+    return;
+  }
+
   const failedRestorePending = get().failedRestoreActionPending;
   const recoveryError = ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type);
   const actionError = failedRestorePending && msg.requestId === failedRestorePending.requestId && recoveryError;
@@ -8184,6 +8194,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         folderTrustPending: pending,
         folderTrustError: reply.ok === true ? errors : { ...errors, [settled]: reply.error || FOLDER_TRUST_FALLBACK_ERROR },
       });
+      break;
+    }
+    case 'failed_restore_new_thread_result': {
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreNewThreadResult']> & { requestId?: string };
+      const pending = get().failedRestoreNewThreadPending;
+      if (!pending || reply.requestId !== pending.requestId || reply.sourceSessionId !== pending.sessionId) break;
+      set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: reply });
+      if (reply.ok && reply.sessionId) get().switchSession(reply.sessionId, { allowUnlisted: true, allowStarting: true });
       break;
     }
     case 'failed_restore_action_result': {

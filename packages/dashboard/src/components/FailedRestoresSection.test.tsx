@@ -18,6 +18,9 @@ import type { ServerFailedRestoresListMessage } from '@chroxy/protocol'
 import type { FailedRestoreHistoryView } from '../store/types'
 
 const state = {
+  failedRestoreNewThreadPending: null as { sessionId: string } | null,
+  failedRestoreNewThreadResult: null as { sourceSessionId: string; ok: boolean; message?: string } | null,
+  sendFailedRestoreNewThread: vi.fn(() => true),
   serverCapabilities: {} as Record<string, boolean>,
   failedRestoreActionPending: null as unknown,
   failedRestoreActionAmbiguous: false,
@@ -45,6 +48,8 @@ import { FailedRestoresSection } from './FailedRestoresSection'
 // This repo's RTL has no auto-cleanup — a leaked tree fails the NEXT file.
 afterEach(() => {
   cleanup()
+  state.failedRestoreNewThreadPending = null;
+  state.failedRestoreNewThreadResult = null;
   state.serverCapabilities = {};
   state.failedRestoreActionPending = null;
   state.failedRestoreActionAmbiguous = false;
@@ -420,3 +425,59 @@ it('sends the displayed row generation when another client has already retried i
     targets: [{ sessionId: otherClientFailure.sessionId, failureId: 'displayed-generation' }],
   })
 })
+
+
+describe('failed restore new thread', () => {
+  function show() {
+    state.failedRestores = snapshot();
+    state.serverCapabilities = { failedRestoreNewThreadV1: true };
+    return render(<FailedRestoresSection />);
+  }
+  it('hides the control without the capability', () => {
+    state.failedRestores = snapshot();
+    state.serverCapabilities = { failedRestoreActions: true };
+    render(<FailedRestoresSection />);
+    expect(screen.queryByRole('button', { name: 'Start a new thread' })).toBeNull();
+  });
+  for (const includeTranscript of [false, true]) {
+    it(`confirms with transcript ${includeTranscript}, default off`, () => {
+      show();
+      fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+      expect(screen.getByText(/same folder, with the same provider and model/)).toBeTruthy();
+      expect(screen.getByText(/failed entry stays in the list/)).toBeTruthy();
+      const checkbox = screen.getByRole('checkbox', { name: "Send the old conversation's transcript with my first message" }) as HTMLInputElement;
+      expect(checkbox.checked).toBe(false);
+      if (includeTranscript) fireEvent.click(checkbox);
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm new thread' }));
+      expect(state.sendFailedRestoreNewThread).toHaveBeenCalledWith(A, 'displayed-generation', includeTranscript);
+      expect(screen.queryByRole('checkbox')).toBeNull();
+    });
+  }
+  it('disables the action during a pending request and shows a refusal inline', () => {
+    state.failedRestoreNewThreadPending = { sessionId: A };
+    const view = show();
+    expect((screen.getByRole('button', { name: 'Start a new thread' }) as HTMLButtonElement).disabled).toBe(true);
+    state.failedRestoreNewThreadPending = null;
+    state.failedRestoreNewThreadResult = { sourceSessionId: A, ok: false, message: 'The directory no longer exists.' };
+    view.rerender(<FailedRestoresSection />);
+    expect(screen.getByRole('alert').textContent).toContain('The directory no longer exists.');
+  });
+  it('closes a stale confirmation when the failure generation changes', () => {
+    const view = show();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    fireEvent.click(screen.getByRole('checkbox'));
+    state.failedRestores = snapshot();
+    state.failedRestores.restores![0]!.failureId = 'replacement-generation';
+    view.rerender(<FailedRestoresSection />);
+    expect(screen.queryByRole('button', { name: 'Confirm new thread' })).toBeNull();
+    expect(state.sendFailedRestoreNewThread).not.toHaveBeenCalled();
+  });
+  it('cancel and reopen resets transcript consent', () => {
+    show();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+  });
+});

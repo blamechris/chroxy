@@ -100,7 +100,7 @@ const ROSTER_EXPECTED = [
   'simulatorStatusLoading', 'emulatorStatusLoading', 'wslStatusLoading',
   'integrationStatusLoading', 'skillsInventoryLoading', 'mailboxStatusLoading',
   'externalSessionsLoading', 'repoEventsLoading', 'githubWebhookConfigLoading',
-  'orchestrationRunsLoading', 'failedRestoresLoading', 'failedRestoreActionPending',
+  'orchestrationRunsLoading', 'failedRestoresLoading', 'failedRestoreActionPending', 'failedRestoreNewThreadPending',
   // Session archive: the list spinner and the delete-in-flight markers.
   'archivedSessionsLoading', 'deletingArchiveIds', 'deletingAllArchives', 'restoringArchiveIds', 'sessionArchivePolicySaving',
   'sessionPrStatusLoading', 'sessionPrThreadsLoading', 'sessionPrStatusRequestedAt',
@@ -316,7 +316,7 @@ describe.each([
   beforeEach(async () => { await run() })
 
   it.each(MARKER_ROSTER)('%s is empty afterwards', (field) => {
-    expect(['failedRestoreActionPending', 'createDialogId'].includes(field) ? read(field) === null : isEmpty(read(field)), `${field} survived`).toBe(true)
+    expect(['failedRestoreActionPending', 'failedRestoreNewThreadPending', 'createDialogId'].includes(field) ? read(field) === null : isEmpty(read(field)), `${field} survived`).toBe(true)
   })
 })
 

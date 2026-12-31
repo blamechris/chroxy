@@ -575,6 +575,18 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
     code: z.string().optional(),
     message: z.string().optional(),
 });
+/** Reply to an explicit failed-restore successor request; the predecessor stays parked. */
+export const ServerFailedRestoreNewThreadResultSchema = z.object({
+    type: z.literal('failed_restore_new_thread_result'),
+    requestId: z.string().min(1).max(200).optional(),
+    ok: z.boolean(),
+    sourceSessionId: z.string(),
+    sessionId: z.string().optional(),
+    seed: z.object({ messagesIncluded: z.number().int().nonnegative(), messagesTotal: z.number().int().nonnegative(), bytes: z.number().int().nonnegative() }).strict().optional(),
+    code: z.string().optional(),
+    message: z.string().optional(),
+    refused: z.boolean().optional(),
+}).strict();
 /**
  * #9927: the reply to `failed_restore_action`.
  *

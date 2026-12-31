@@ -1372,6 +1372,7 @@ export class SessionManager extends EventEmitter {
     this._continuationSeeds = new Map()
     this._sessionCounter = 0   // monotonically incrementing; used for auto-naming
     this._locks = new SessionLockManager()
+    this._failedRestoreNewThreads = new Map()
 
     // Failed-restore tracking (#2954 — Guardian FM-01): sessions whose on-disk
     // state could not be re-hydrated (e.g. missing API key env var). We keep
@@ -6311,64 +6312,9 @@ export class SessionManager extends EventEmitter {
           return fail(err?.code || 'ARCHIVE_RESTORE_FAILED', err?.message || String(err))
         }
       } else {
-        let containerBinding
         try {
-          containerBinding = this._resolveRestoredContainerBinding(saved)
+          awaitStart = this._startSuccessorThread(saved, { ...meta, includeTranscript: true, origin: 'archive', allowAuto, settleTimeoutMs })
         } catch (err) {
-          return fail(err?.code || 'ENVIRONMENT_UNAVAILABLE', err?.message || String(err))
-        }
-        const seed = buildContinuationSeed(saved.history, { omittedOldest: meta.omittedOldest })
-        const baseName = typeof saved.name === 'string' && saved.name.trim() ? saved.name.trim() : 'Archived session'
-        let newId
-        try {
-          newId = this.createSession({
-            // Named by the create plan, at its last step (a refused create spends no number).
-            successorOf: { name: baseName, cwd: saved.cwd },
-            cwd: saved.cwd,
-            model: saved.model || undefined,
-            // #7855: a model read back from a saved record is a replay, not a request
-            // someone just made; a since-retired id degrades to the default (#3403).
-            modelSource: 'replay',
-            provider: saved.provider || undefined,
-            allowAuto,
-            connectionId: typeof saved.agentConnection?.id === 'string' && saved.agentConnection.provenance?.source === 'configured'
-              ? saved.agentConnection.id
-              : undefined,
-            restoredAgentConnection: saved.agentConnection?.provenance?.source === 'configured'
-              ? saved.agentConnection
-              : undefined,
-            ...containerBinding,
-            // One flush below, after the seed and the opening line exist.
-            skipPersist: true,
-          })
-          if (seed) {
-            this._continuationSeeds.set(newId, {
-              seed: { ...seed, name: sanitizeSeedText(baseName).slice(0, 256), archivedAt: typeof meta.archivedAt === 'number' ? meta.archivedAt : null },
-              claimed: false,
-              claimedAt: 0,
-              token: null,
-            })
-          }
-          const omitted = seed ? seed.messagesTotal - seed.messagesIncluded : 0
-          this._recordHistory(newId, 'message', {
-            type: 'system',
-            content: seed
-              ? `Continued as a NEW thread from the archived session "${baseName}". The model does not have that conversation natively: ` +
-                `a transcript of ${seed.messagesIncluded} of ${seed.messagesTotal} messages${omitted > 0 ? ` (the ${omitted} oldest left out)` : ''} ` +
-                'will be sent with your first message. Tool calls, file contents and approvals from it are not included.'
-              : `Continued as a NEW thread from the archived session "${baseName}". It had no conversation text to carry over, so the model starts with no earlier context.`,
-            timestamp: Date.now(),
-          })
-          this._flushPersistOrWarn(newId)
-          awaitStart = {
-            restoredId: newId,
-            settled: this._awaitStartSettled(newId, settleTimeoutMs),
-            saved,
-            seed: seed ? { messagesIncluded: seed.messagesIncluded, messagesTotal: seed.messagesTotal, bytes: seed.bytes } : null,
-          }
-        } catch (err) {
-          if (newId && this._sessions.has(newId)) this.destroySession(newId, { archive: false })
-          log.error(`Continue-as-new-thread failed for ${JSON.stringify(String(saved.name))}: ${err?.message || err}`)
           return fail(err?.code || 'ARCHIVE_RESTORE_FAILED', err?.message || String(err))
         }
       }
@@ -6389,6 +6335,131 @@ export class SessionManager extends EventEmitter {
     if (mode === 'native' && !outcome.pending) this._recordSettledRestoreActivity(restoredId)
     log.info(`Archive ${mode === 'native' ? 'restored' : 'continued as a new thread'}: ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'})`)
     return { ok: true, mode, sessionId: restoredId, ...(awaitStart.seed ? { seed: awaitStart.seed } : {}) }
+  }
+
+  /** Shared new-thread create recipe; never replays the predecessor's authority. */
+  _startSuccessorThread(saved, { omittedOldest, archivedAt, includeTranscript, origin, allowAuto, settleTimeoutMs }) {
+    let containerBinding
+    try {
+      containerBinding = this._resolveRestoredContainerBinding(saved)
+    } catch (err) {
+      if (!err.code) err.code = 'ENVIRONMENT_UNAVAILABLE'
+      throw err
+    }
+    const seed = includeTranscript ? buildContinuationSeed(saved.history, { omittedOldest }) : null
+    const baseName = typeof saved.name === 'string' && saved.name.trim() ? saved.name.trim() : (origin === 'archive' ? 'Archived session' : 'Failed restore')
+    let newId
+    try {
+      newId = this.createSession({
+        // Named by the create plan, at its last step (a refused create spends no number).
+        successorOf: { name: baseName, cwd: saved.cwd },
+        cwd: saved.cwd,
+        // A failed restore's explicit null selects the provider default. Keep archive defaulting unchanged.
+        model: origin === 'archive' ? saved.model || undefined : saved.model,
+        // #7855: a model read back from a saved record is a replay, not a request
+        // someone just made; a since-retired id degrades to the default (#3403).
+        modelSource: 'replay',
+        provider: saved.provider || undefined,
+        allowAuto,
+        connectionId: typeof saved.agentConnection?.id === 'string' && saved.agentConnection.provenance?.source === 'configured'
+          ? saved.agentConnection.id
+          : undefined,
+        restoredAgentConnection: saved.agentConnection?.provenance?.source === 'configured'
+          ? saved.agentConnection
+          : undefined,
+        ...containerBinding,
+        // One flush below, after the seed and the opening line exist.
+        skipPersist: true,
+      })
+      if (seed) {
+        this._continuationSeeds.set(newId, {
+          seed: { ...seed, name: sanitizeSeedText(baseName).slice(0, 256), archivedAt: typeof archivedAt === 'number' ? archivedAt : null },
+          claimed: false,
+          claimedAt: 0,
+          token: null,
+        })
+      }
+      const source = origin === 'archive' ? 'archived session' : 'failed restore'
+      const omitted = seed ? seed.messagesTotal - seed.messagesIncluded : 0
+      this._recordHistory(newId, 'message', {
+        type: 'system',
+        content: seed
+          ? `Continued as a NEW thread from the ${source} "${baseName}". The model does not have that conversation natively: ` +
+            `a transcript of ${seed.messagesIncluded} of ${seed.messagesTotal} messages${omitted > 0 ? ` (the ${omitted} oldest left out)` : ''} ` +
+            'will be sent with your first message. Tool calls, file contents and approvals from it are not included.'
+          : origin === 'failed_restore' && !includeTranscript
+          ? `Started fresh as a NEW thread from the failed restore "${baseName}". This session carries no earlier conversation and the model starts with no earlier context.`
+          : `Continued as a NEW thread from the ${source} "${baseName}". It had no conversation text to carry over, so the model starts with no earlier context.`,
+        timestamp: Date.now(),
+      })
+      this._flushPersistOrWarn(newId)
+      return {
+        restoredId: newId,
+        settled: this._awaitStartSettled(newId, settleTimeoutMs),
+        saved,
+        seed: seed ? { messagesIncluded: seed.messagesIncluded, messagesTotal: seed.messagesTotal, bytes: seed.bytes } : null,
+      }
+    } catch (err) {
+      if (newId && this._sessions.has(newId)) this.destroySession(newId, { archive: false })
+      log.error(`Continue-as-new-thread failed for ${JSON.stringify(String(saved.name))}: ${err?.message || err}`)
+      throw err
+    }
+  }
+
+  /** Keep the failed predecessor intact. A second create is refused until start settles. */
+  async startNewThreadFromFailedRestore({ sessionId, failureId, includeTranscript = false }, {
+    isAuthorized, settleTimeoutMs = RETRY_RESTORE_SETTLE_TIMEOUT_MS, allowAuto = true,
+  } = {}) {
+    const fail = (code, message) => ({ ok: false, code, message })
+    const notFound = () => fail('FAILED_RESTORE_NOT_FOUND', 'No usable failed-restore entry with that session and failure id')
+    const getTarget = () => {
+      const parked = this._failedRestores.get(sessionId)
+      return parked && failureId && parked.failureId === failureId && parked.saved &&
+        typeof parked.saved === 'object' && !Array.isArray(parked.saved) ? parked : null
+    }
+    assertAuthorized(isAuthorized)
+    // A stale target stays NOT_FOUND even while another request holds the lock.
+    if (!getTarget()) return notFound()
+    if (this._locks.isLocked(sessionId)) return fail('FAILED_RESTORE_NEW_THREAD_BUSY', 'This failed restore is busy. Wait for the current action to finish.')
+    const release = await this._locks.acquire(sessionId)
+    try {
+      assertAuthorized(isAuthorized)
+      const parked = getTarget()
+      if (!parked) return notFound()
+      if (typeof includeTranscript !== 'boolean') {
+        return fail('FAILED_RESTORE_NEW_THREAD_INVALID', 'includeTranscript must be a boolean')
+      }
+      const { saved } = parked
+      const providerName = saved.provider || this._providerType
+      let ProviderClass = null
+      try { ProviderClass = getProvider(providerName) } catch { /* refused below */ }
+      const refusal = this._archiveCommonRefusal(ProviderClass, providerName, saved.cwd)
+      if (refusal) return fail(refusal.code, refusal.message)
+      // This separate map never mutates the parked record, including after a settle timeout.
+      const prior = this._failedRestoreNewThreads.get(sessionId)
+      if (prior && this._sessions.get(prior)?._starting) {
+        return fail('FAILED_RESTORE_NEW_THREAD_BUSY', 'A new thread from this failed restore is still starting. Wait for it to finish.')
+      }
+      this._failedRestoreNewThreads.delete(sessionId)
+      let started
+      try {
+        started = this._startSuccessorThread(saved, { includeTranscript, origin: 'failed_restore', allowAuto, settleTimeoutMs })
+      } catch (err) {
+        return fail(err?.code || 'ARCHIVE_RESTORE_FAILED', err?.message || String(err))
+      }
+      this._failedRestoreNewThreads.set(sessionId, started.restoredId)
+      const entry = this._sessions.get(started.restoredId)
+      const clear = () => {
+        if (this._failedRestoreNewThreads.get(sessionId) === started.restoredId) this._failedRestoreNewThreads.delete(sessionId)
+      }
+      if (entry?._startSettled) void entry._startSettled.then(clear)
+      else clear()
+      const outcome = await started.settled
+      if (!outcome.ok) return fail(outcome.error?.code || 'START_FAILED', outcome.error?.message || String(outcome.error))
+      return { ok: true, sessionId: started.restoredId, sourceSessionId: sessionId, ...(started.seed ? { seed: started.seed } : {}) }
+    } finally {
+      release()
+    }
   }
 
   /**

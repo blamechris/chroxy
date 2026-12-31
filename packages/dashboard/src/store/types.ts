@@ -2015,6 +2015,9 @@ export interface ConnectionState {
   failedRestores: ServerFailedRestoresListMessage | null;
   /** #7625: a `list_failed_restores` is in flight (survey-tab loading flag). */
   failedRestoresLoading: boolean;
+  failedRestoreNewThreadPending: { sessionId: string; failureId: string; requestId: string } | null;
+  failedRestoreNewThreadResult: { sourceSessionId: string; ok: boolean; sessionId?: string; code?: string; message?: string } | null;
+  sendFailedRestoreNewThread: (sessionId: string, failureId: string, includeTranscript: boolean) => boolean;
   failedRestoreActionAmbiguous: boolean;
   failedRestoresRetryAt: number;
   failedRestoreActionPending: FailedRestoreActionPending | null;
