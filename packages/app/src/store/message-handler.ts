@@ -25,7 +25,7 @@ import {
 } from '../utils/crypto';
 import { registerForPushNotifications } from '../notifications';
 import { stripAnsi, filterThinking, nextMessageId } from './utils';
-import { appendServerError } from '../utils/restoreFailureNotices';
+import { appendServerError, isRestoreFailureSummary } from '../utils/restoreFailureNotices';
 import {
   resolveSessionId,
   handleUserInput as sharedUserInput,
@@ -411,6 +411,8 @@ interface MessageHandlerContext extends EncryptionContext {
   // provider / slash-command / agent lists, so the connect-time list_* request
   // round trip is skipped (in BOTH the eager and discrete key-exchange paths).
   serverWillBootstrap: boolean;
+  /** The first valid roster after auth starts a fresh restore-notice snapshot. */
+  awaitingRestoreFailureRefresh: boolean;
 }
 
 function createDefaultContext(): MessageHandlerContext {
@@ -447,6 +449,7 @@ function createDefaultContext(): MessageHandlerContext {
     lastLatencyLogAt: 0,
     messageQueue: [],
     serverWillBootstrap: false,
+    awaitingRestoreFailureRefresh: false,
   };
   ctx.heartbeat = createHeartbeatController({
     wsSend,
@@ -1721,6 +1724,9 @@ const _dispatchAdapter: ClientStoreAdapter<SessionState> = {
       ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
       ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
     };
+    // #10322: a summary from this connection replaces the old snapshot itself, so a
+    // later roster must not treat it as stale (e.g. after a rejected first roster).
+    if (isRestoreFailureSummary(serverError)) _ctx.awaitingRestoreFailureRefresh = false;
     getStore().setState((state: ConnectionState) => ({
       serverErrors: appendServerError(state.serverErrors, serverError),
     }));
@@ -2597,6 +2603,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         break;
       }
       ctx.authReceived = true;
+      _ctx.awaitingRestoreFailureRefresh = true;
       // #9940 — record what this connection requires, so isEncryptionReadyForSend
       // can tell "plaintext is expected" from "the handshake is still in flight".
       _ctx.encryptionRequired = auth.encryption === 'required';
@@ -2868,6 +2875,18 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         initialActiveId,
       );
       if (!patches) break;
+      if (_ctx.awaitingRestoreFailureRefresh) {
+        _ctx.awaitingRestoreFailureRefresh = false;
+        // #10322: sendPostAuthInfo sends session_list BEFORE its restore notices
+        // (one summary, one individual, or nothing). Retire the old coded snapshot
+        // here, even with no active session/history replay. Later lists and live
+        // failures are not refresh boundaries. Device acknowledgements stay intact.
+        // Touch the stores only when a summary is present (no new state otherwise).
+        const withoutSummaries = (errors: ServerError[] | undefined) =>
+          errors?.some(isRestoreFailureSummary) ? { serverErrors: errors.filter((e) => !isRestoreFailureSummary(e)) } : {};
+        set((state) => withoutSummaries(state.serverErrors));
+        useNotificationStore.setState((state) => withoutSummaries(state.serverErrors));
+      }
       const {
         sessionList,
         removedIds,
