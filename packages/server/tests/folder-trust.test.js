@@ -227,11 +227,19 @@ describe('scanFolderSettings: what is considered', () => {
     git('init', '-q')
     git('commit', '-q', '--allow-empty', '-m', 'x')
     git('worktree', 'add', '-q', '-b', 'copy', copy)
-    const pointer = readFileSync(join(copy, '.git'), 'utf8')
+    // On Windows git hides this file, and a hidden file cannot be overwritten in place.
+    const repoint = (dir, from, to) => {
+      const file = join(dir, '.git')
+      const before = readFileSync(file, 'utf8')
+      const after = before.replace(from, to)
+      assert.notEqual(after, before)
+      rmSync(file)
+      writeFileSync(file, after)
+    }
     assert.equal(scanFolderSettings(copy).hardIncomplete, !settled())
     // The same main folder reached through a link with a plain name.
     symlinkSync(mainDir, join(root, 'main-link'))
-    writeFileSync(join(copy, '.git'), pointer.replace(/cafe?[^/]*/, 'main-link'))
+    repoint(copy, /cafe?[^/]*/, 'main-link')
     assert.equal(scanFolderSettings(copy).hardIncomplete, !settled())
     // And a main folder with a plain name reached through a link without one.
     const plain = join(root, 'plain')
@@ -241,7 +249,7 @@ describe('scanFolderSettings: what is considered', () => {
     execFileSync('git', ['worktree', 'add', '-q', '-b', 'other', other], { cwd: plain, stdio: 'pipe' })
     assert.equal(scanFolderSettings(other).hardIncomplete, false)
     symlinkSync(plain, join(root, `${DECOMPOSED}-link`))
-    writeFileSync(join(other, '.git'), readFileSync(join(other, '.git'), 'utf8').replace('/plain/', `/${DECOMPOSED}-link/`))
+    repoint(other, '/plain/', `/${DECOMPOSED}-link/`)
     assert.equal(scanFolderSettings(other).hardIncomplete, !settled())
   })
 
