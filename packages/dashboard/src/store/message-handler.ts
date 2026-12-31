@@ -8164,6 +8164,16 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       });
       break;
     }
+    case 'failed_restore_action_result': {
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreActionResult']> & { action?: string; sessionId?: string };
+      const pending = get().failedRestoreActionPending;
+      set({ failedRestoreActionPending: null, failedRestoreActionResult: reply });
+      get().requestFailedRestores();
+      if (pending?.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && (reply.remaining ?? 0) > 0) {
+        get().sendFailedRestoreAction('discard', { all: true });
+      }
+      break;
+    }
     case 'retry_failed_restore_result': {
       // #7625. The roster is server truth, so rather than patch it locally we
       // re-ask; a successful retry ALSO triggers a session_list broadcast, and

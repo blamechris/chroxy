@@ -5197,7 +5197,12 @@ export class SessionManager extends EventEmitter {
         // new sessions created during this boot don't collide with the name
         // still occupying disk state.
         this._advanceSessionCounterPast(saved.name)
-        log.error(`Failed to restore session ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'}): ${err.message}`)
+        const parked = this._parkedMarker(saved)
+        const current = this._failedRestoreMarker(err)
+        const unchanged = parked && parked.code === current.code && parked.message === current.message
+        const message = `Failed to restore session ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'}): ${err.message}`
+        if (unchanged) log.debug(message)
+        else log.warn(message)
         this._emitFailedRestore(failedId)
       }
     }
@@ -5250,7 +5255,12 @@ export class SessionManager extends EventEmitter {
         const err = registrationError || Object.assign(new Error(parked.message), { code: parked.code })
         const failedId = this._registerFailedRestore(saved, err, { replay: true })
         this._advanceSessionCounterPast(saved.name)
-        log.warn(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)
+        const unchanged = parked && !registrationError && parked.code === err.code && parked.message === err.message
+        if (unchanged) {
+          log.debug(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)
+        } else {
+          log.warn(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)
+        }
         this._emitFailedRestore(failedId)
         continue
       }
@@ -5273,6 +5283,16 @@ export class SessionManager extends EventEmitter {
         log.warn(`Stale session ${JSON.stringify(String(saved.name))} cannot be restored and was kept for review: ${err.message}`)
         this._emitFailedRestore(failedId)
       }
+    }
+
+    const replayedCodes = new Map()
+    for (const { error, replayed } of this._failedRestores.values()) {
+      if (!replayed) continue
+      const code = error?.code || 'RESTORE_FAILED'
+      replayedCodes.set(code, (replayedCodes.get(code) || 0) + 1)
+    }
+    if (replayedCodes.size > 0) {
+      log.info(`Startup failed restores: ${[...replayedCodes].sort(([a], [b]) => a.localeCompare(b)).map(([code, count]) => `${code}=${count}`).join(', ')}`)
     }
 
     // #7627 — a boot with nothing restored AND nothing registered must return
@@ -5594,9 +5614,10 @@ export class SessionManager extends EventEmitter {
       if (last !== null && Number.isFinite(last) && now - last > TTL_MS) {
         // Archive BEFORE the entry is dropped (and before the flush that removes
         // it from disk), so a crash leaves a duplicate the archive dedupes. If the
-        // archive write FAILED the entry stays: #2954 promises its history is
+        // archive write failed or was skipped, an entry with history stays: #2954 promises it is
         // preserved, and this is the only copy. It is retried on the next boot.
-        if (this._archiveSaved(saved, 'failed_restore_expired') === 'failed') {
+        const outcome = this._archiveSaved(saved, 'failed_restore_expired')
+        if (savedHasHistory(saved) && outcome !== 'archived' && outcome !== 'duplicate') {
           log.warn(`Kept stale failed-restore ${JSON.stringify(String(saved?.name || sessionId))}: it could not be archived first (retried next boot)`)
           continue
         }
@@ -5819,9 +5840,9 @@ export class SessionManager extends EventEmitter {
    * Archive a saved session entry SYNCHRONOUSLY and report the outcome. NEVER
    * throws. The callers that are about to DROP the only copy of a session (the
    * failed-restore TTL prune, a discarded failed restore, a stale boot entry)
-   * use the status: on 'failed' they keep the source where they have a choice.
-   * A discard (`_discardParked`) is stricter: it keeps an entry with history on
-   * anything but 'archived' or 'duplicate'.
+   * use the status. TTL pruning and discard keep an entry with history on
+   * anything but 'archived' or 'duplicate', because a skipped archive holds no
+   * copy. Stale boot entries apply their existing retention policy.
    * @param {object} saved - a serialized session entry
    * @param {string} reason
    * @returns {'archived'|'duplicate'|'skipped'|'failed'}

@@ -18,6 +18,10 @@ import type { ServerFailedRestoresListMessage } from '@chroxy/protocol'
 import type { FailedRestoreHistoryView } from '../store/types'
 
 const state = {
+  serverCapabilities: {} as Record<string, boolean>,
+  failedRestoreActionPending: null as unknown,
+  failedRestoreActionResult: null as Record<string, unknown> | null,
+  sendFailedRestoreAction: vi.fn(() => true),
   failedRestores: null as ServerFailedRestoresListMessage | null,
   failedRestoresLoading: false,
   connectionPhase: 'connected' as string,
@@ -40,6 +44,9 @@ import { FailedRestoresSection } from './FailedRestoresSection'
 // This repo's RTL has no auto-cleanup — a leaked tree fails the NEXT file.
 afterEach(() => {
   cleanup()
+  state.serverCapabilities = {};
+  state.failedRestoreActionPending = null;
+  state.failedRestoreActionResult = null;
   state.failedRestores = null
   state.failedRestoresLoading = false
   state.connectionPhase = 'connected'
@@ -314,5 +321,75 @@ describe('FailedRestoresSection — View history (#8860)', () => {
     expect(screen.getByTestId(`failed-restore-history-error-${A}`).textContent).toBe('boom')
     fireEvent.click(screen.getByTestId(`failed-restore-history-more-${A}`))
     expect(state.requestFailedRestoreHistory).toHaveBeenCalledWith(A, true)
+  })
+})
+
+
+describe('#9956 recovery actions', () => {
+  it('gates Archive and Acknowledge on server support', () => {
+    state.failedRestores = snapshot()
+    const view = render(<FailedRestoresSection />)
+    expect(screen.queryByRole('button', { name: 'Archive Nightly agent' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Acknowledge Nightly agent' })).toBeNull()
+    state.serverCapabilities = { failedRestoreActions: true }
+    view.rerender(<FailedRestoresSection />)
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Nightly agent' }))
+    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('discard', { sessionId: A })
+    fireEvent.click(screen.getByRole('button', { name: 'Acknowledge Nightly agent' }))
+    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { sessionId: A })
+  })
+
+  it('shows acknowledgement and disables Acknowledge while retaining history', () => {
+    state.serverCapabilities = { failedRestoreActions: true }
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.acknowledged = true
+    render(<FailedRestoresSection />)
+    expect(screen.getByText('Acknowledged')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
+    expect(screen.getByTestId(`failed-restore-history-toggle-${A}`)).toBeEnabled()
+  })
+
+  it('disables missing-locator Retry with an accessible explanation, confirms bulk archive and supports cancel', () => {
+    state.serverCapabilities = { failedRestoreActions: true }
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.errorCode = 'CODEX_NATIVE_LOCATOR_MISSING'
+    render(<FailedRestoresSection />)
+    const retry = screen.getByTestId(`failed-restore-retry-${A}`)
+    expect(retry).toBeDisabled()
+    expect(document.getElementById(retry.getAttribute('aria-describedby')!)?.textContent).toContain('no native resume locator')
+    fireEvent.click(retry)
+    expect(state.sendRetryFailedRestore).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Archive all unrecoverable' }))
+    expect(state.sendFailedRestoreAction).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('button', { name: 'Confirm archive all' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Archive all unrecoverable' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm archive all' }))
+    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('discard', { all: true })
+  })
+
+  for (const code of ['FAILED_RESTORE_ARCHIVE_SKIPPED', 'FAILED_RESTORE_ARCHIVE_FAILED', 'FAILED_RESTORE_WORKTREE_KEPT', 'FAILED_RESTORE_PERSIST_FAILED']) {
+    it(`explains kept entries and ${code}`, () => {
+      state.serverCapabilities = { failedRestoreActions: true }
+      state.failedRestores = snapshot()
+      state.failedRestoreActionResult = { action: 'discard', ok: false, count: 1, kept: 2, code }
+      render(<FailedRestoresSection />)
+      expect(screen.getByRole('status').textContent).toContain('2 kept parked')
+      expect(screen.getByRole('status').textContent).toContain(code)
+      expect(screen.getByRole('status').textContent).not.toContain('undefined')
+    })
+  }
+
+  it('disables recovery actions offline and while an action is pending', () => {
+    state.serverCapabilities = { failedRestoreActions: true }
+    state.failedRestores = snapshot()
+    state.connectionPhase = 'disconnected'
+    const view = render(<FailedRestoresSection />)
+    expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
+    state.connectionPhase = 'connected'
+    state.failedRestoreActionPending = { action: 'discard', all: true }
+    view.rerender(<FailedRestoresSection />)
+    expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
   })
 })

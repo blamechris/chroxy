@@ -4007,6 +4007,25 @@ describe('App', () => {
     }
   })
 
+  for (const supported of [false, true]) {
+    it(`#9956 startup dismiss acknowledges all only when supported: ${supported}`, () => {
+      const sendFailedRestoreAction = vi.fn(() => true)
+      stateOverrides = {
+        connectionPhase: 'connected',
+        sessions: [],
+        serverCapabilities: supported ? { failedRestoreActions: true } : {},
+        startupRestoreReport: { id: (supported ? 'd' : 'e').repeat(32), archivedInactive: 0, failedRestore: 37, unavailableDirectory: 2 },
+        sendFailedRestoreAction,
+      }
+      render(<App />)
+      fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
+      if (supported) expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { all: true })
+      else expect(sendFailedRestoreAction).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+      localStorage.removeItem('chroxy.startupRestore.dismissed')
+    })
+  }
+
   it('opens the existing recovery views from a startup report and keeps the restored tab (#9863)', () => {
     const requestArchivedSessions = vi.fn()
     const requestFailedRestores = vi.fn()

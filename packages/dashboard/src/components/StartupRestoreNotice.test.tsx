@@ -26,3 +26,20 @@ it('keeps a dismissed startup report quiet on reconnect and after a reload', () 
   afterReload.rerender(<StartupRestoreNotice report={{ ...report, id: 'c'.repeat(32) }} onOpen={open} />)
   expect(screen.getByTestId('startup-restore-notice')).toBeVisible()
 })
+
+
+it('acknowledges all on supported dismiss, and keeps the notice if it cannot send', () => {
+  const acknowledge = vi.fn(() => false)
+  render(<StartupRestoreNotice report={report} onOpen={vi.fn()} onAcknowledge={acknowledge} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(acknowledge).toHaveBeenCalledOnce()
+  expect(screen.getByTestId('startup-restore-notice')).toBeVisible()
+  acknowledge.mockReturnValue(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+})
+
+it('hides a refreshed report with no remaining failures or archives', () => {
+  render(<StartupRestoreNotice report={{ ...report, failedRestore: 0, archivedInactive: 0, unavailableDirectory: 0 }} onOpen={vi.fn()} />)
+  expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+})

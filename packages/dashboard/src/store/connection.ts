@@ -1406,6 +1406,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   environments: [],
   environmentDestroyRefusals: {},
   // #7625: null = never asked; a snapshot with restores: [] = asked, nothing failed.
+  failedRestoreActionPending: null,
+  failedRestoreActionResult: null,
   failedRestores: null,
   failedRestoresLoading: false,
   retryingRestoreIds: new Set<string>(),
@@ -2415,9 +2417,16 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     return false;
   },
 
-  // #7625: retry one parked failed restore. Mirrors sendByokPoolAction — mark
-  // the target pending and DROP its previous inline result, so a stale outcome
-  // cannot sit next to the spinner for the attempt now in flight.
+  // The action protocol has no request id: serialize actions on this socket.
+  sendFailedRestoreAction: (action, target): boolean => {
+    const { socket, serverCapabilities, failedRestoreActionPending } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreActions !== true || failedRestoreActionPending) return false;
+    set({ failedRestoreActionPending: { action, ...target }, failedRestoreActionResult: null });
+    wsSend(socket, { type: 'failed_restore_action', action, ...target });
+    return true;
+  },
+
+  // #7625: retry one parked failed restore; clear its previous inline result.
   sendRetryFailedRestore: (sessionId: string): boolean => {
     const { socket } = get();
     if (!sessionId) return false;
@@ -3982,6 +3991,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -4238,6 +4248,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `disconnect()` literal calls the pair "BOTH full-reset sites". The
       // transcript viewer is the same shape of omission: an overlay of a
       // conversation pulled from the old daemon, nulled by the other two.
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -4481,6 +4492,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,

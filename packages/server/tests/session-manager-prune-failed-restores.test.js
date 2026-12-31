@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { EventEmitter } from 'node:events'
+import { addLogListener, removeLogListener } from '../src/logger.js'
 import { SessionManager } from '../src/session-manager.js'
 import { registerProvider } from '../src/providers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
@@ -78,6 +79,17 @@ describe('SessionManager._pruneStaleFailedRestores (swarm-audit leak fix)', () =
     assert.equal(pruned, 1)
     assert.equal(sm._failedRestores.has('wt'), true, 'worktree-backed entry kept regardless of age')
     assert.equal(sm._failedRestores.has('plain'), false, 'plain stale entry still pruned')
+  })
+
+  it('#9956 keeps skipped and failed archives; prunes only confirmed history copies', () => {
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-prune-copy-'))
+    sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
+    for (const outcome of ['skipped', 'failed', 'archived', 'duplicate']) {
+      sm._failedRestores.set(outcome, { saved: { id: outcome, name: outcome, lastActivityAt: Date.now() - 40 * 86400000, history: [{ content: 'preserved' }] }, error: new Error('parked') })
+    }
+    sm._archiveSaved = saved => saved.id
+    assert.equal(sm._pruneStaleFailedRestores(), 2)
+    assert.deepEqual([...sm._failedRestores.keys()], ['skipped', 'failed'])
   })
 
   it('is a no-op on an empty failed-restore set', () => {
@@ -511,4 +523,69 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
       assert.deepEqual(sm.getFailedRestores(), [])
     })
   }
+})
+
+
+describe('#9956 parked replay startup logging', () => {
+  it('replays the 31+2+2+2 fixture quietly on boot two, keeping new/changed failures and explicit retries loud', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-replay-9956-'))
+    const stateFilePath = join(dir, 'state.json')
+    const codes = [
+      ...Array(31).fill('CODEX_NATIVE_LOCATOR_MISSING'),
+      ...Array(2).fill('CODEX_NATIVE_PERMISSION_MISMATCH'),
+      ...Array(2).fill('ISOLATED_ROOT_CONTAINS_CONFIG'),
+      ...Array(2).fill('INVALID_DIRECTORY'),
+    ]
+    const sessions = codes.map((code, i) => ({
+      id: i.toString(16).padStart(32, '0'), name: `Session ${i + 1}`, provider: 'codex', cwd: SESSION_CWD,
+      lastActivityAt: Date.now() - (i % 2 ? 1 : 25) * 3600000, history: [{ type: 'message', content: 'preserved' }],
+      fixtureCode: code,
+    }))
+    writeFileSync(stateFilePath, JSON.stringify({ version: 1, sessions }))
+    const logs = []
+    const listener = entry => { if (entry.component === 'session-manager') logs.push(entry) }
+    addLogListener(listener)
+    let sm
+    try {
+      sm = new SessionManager({ stateFilePath })
+      const refuse = saved => { throw Object.assign(new Error('fixture refusal'), { code: saved.fixtureCode }) }
+      sm._resolveRestoredContainerBinding = refuse
+      sm._attemptRestoreOne = refuse
+      sm.restoreState()
+      assert.equal(sm.getFailedRestores().length, 37)
+      assert.equal(logs.filter(e => e.level === 'warn' && (e.message.includes('kept for review') || e.message.startsWith('Failed to restore session'))).length, 37, 'first observation stays loud')
+      assert.equal(logs.filter(e => e.level === 'info' && e.message.startsWith('Startup failed restores:')).length, 1, 'first boot also emits one aggregate')
+      sm._flushPersist()
+      sm.destroyAll()
+      logs.length = 0
+      sm = new SessionManager({ stateFilePath })
+      sm._attemptRestoreOne = refuse
+      sm.restoreState()
+      assert.equal(sm.getFailedRestores().length, 37)
+      assert.equal(logs.filter(e => ['warn', 'error'].includes(e.level)).length, 0, 'unchanged parked entries do not warn or error on either restore path')
+      const summary = logs.filter(e => e.level === 'info' && e.message.startsWith('Startup failed restores:'))
+      assert.equal(summary.length, 1)
+      for (const [code, count] of [['CODEX_NATIVE_LOCATOR_MISSING', 31], ['CODEX_NATIVE_PERMISSION_MISMATCH', 2], ['ISOLATED_ROOT_CONTAINS_CONFIG', 2], ['INVALID_DIRECTORY', 2]]) {
+        assert.ok(summary[0].message.includes(`${code}=${count}`))
+      }
+      // A new message for a recent parked failure must stay loud at startup.
+      sm.destroyAll()
+      logs.length = 0
+      sm = new SessionManager({ stateFilePath })
+      sm._attemptRestoreOne = saved => {
+        throw Object.assign(new Error(saved.id === sessions[1].id ? 'changed startup refusal' : 'fixture refusal'), { code: saved.fixtureCode })
+      }
+      sm.restoreState()
+      const changedWarnings = logs.filter(e => ['warn', 'error'].includes(e.level))
+      assert.equal(changedWarnings.length, 1, 'only the changed startup failure stays loud')
+      assert.ok(changedWarnings[0].message.includes('changed startup refusal'))
+      sm._attemptRestoreOne = () => { throw Object.assign(new Error('changed failure'), { code: 'INVALID_DIRECTORY' }) }
+      assert.equal((await sm.retryFailedRestore(sessions[0].id)).ok, false)
+      assert.ok(logs.some(e => ['warn', 'error'].includes(e.level) && e.message.includes('Retry failed to restore')))
+    } finally {
+      removeLogListener(listener)
+      sm?.destroyAll()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

@@ -10,6 +10,7 @@
  * session-handlers.js (#7625 / #8860).
  */
 import { isBoundClient } from '../environments/authority.js'
+import { canReceiveStartupRestoreReport } from '../ws-history.js'
 import { createLogger } from '../logger.js'
 
 const log = createLogger('ws')
@@ -67,12 +68,27 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
     return
   }
   const sm = ctx.sessions.sessionManager
+  const previousReport = sm.getStartupRestoreReport?.()
   const target = all ? { all: true } : { sessionId }
   const result = action === 'acknowledge'
     ? (typeof sm.acknowledgeFailedRestores === 'function' ? sm.acknowledgeFailedRestores(target) : { ok: false, count: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
     : (typeof sm.discardFailedRestores === 'function' ? sm.discardFailedRestores(target) : { ok: false, count: 0, kept: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
   log.info(`Failed restore ${action} (${all ? 'all' : 'one'}): ${result.count} changed${result.kept ? `, ${result.kept} kept` : ''}${result.remaining ? `, ${result.remaining} remaining` : ''}${result.ok ? '' : ` (${result.code})`}`)
   reply(result)
+  if (result.ok || result.count > 0) {
+    const restores = sm.getFailedRestores?.() ?? []
+    // An explicit zero report clears a sibling's previous startup notice.
+    const report = sm.getStartupRestoreReport?.() ?? (previousReport && {
+      ...previousReport, failedRestore: 0, unavailableDirectory: 0,
+    })
+    for (const [socket, peer] of ctx.transport.clients ?? []) {
+      if (!peer.authenticated || socket.readyState !== 1 || isBoundClient(peer)) continue
+      ctx.transport.send(socket, { type: 'failed_restores_list', generatedAt: new Date().toISOString(), restores })
+      if (report && canReceiveStartupRestoreReport(peer)) {
+        ctx.transport.send(socket, { type: 'session_list', sessions: sm.listSessions(), startupRestoreReport: report })
+      }
+    }
+  }
 }
 
 export const failedRestoreHandlers = {

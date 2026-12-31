@@ -158,3 +158,35 @@ describe('#9927 failed_restore_action end to end', () => {
     assert.equal(page.entries[0].content, 'fixture')
   })
 })
+
+
+describe('#9956 failed restore sibling refresh', () => {
+  for (const action of ['acknowledge', 'discard']) {
+    it(`${action} refreshes every unbound connected client and clears the last failure report`, () => {
+      const { ctx } = stubCtx()
+      const origin = { readyState: 1 }
+      const sibling = { readyState: 1 }
+      const bound = { readyState: 1 }
+      const principal = { readyState: 1 }
+      const unauth = { readyState: 1 }
+      const closed = { readyState: 3 }
+      const capable = { authenticated: true, clientCapabilities: new Set(['startup_restore_report_v1']) }
+      ctx.transport.clients = new Map([[origin, capable], [sibling, capable], [bound, { ...capable, boundSessionId: 'bound' }], [principal, principalClient()], [unauth, { authenticated: false }], [closed, capable]])
+      const received = new Map([...ctx.transport.clients.keys()].map(ws => [ws, []]))
+      ctx.transport.send = (ws, msg) => received.get(ws).push(msg)
+      let acted = false
+      const report = { id: '1'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0 }
+      const sm = ctx.sessions.sessionManager
+      sm.getStartupRestoreReport = () => acted ? undefined : report
+      sm.getFailedRestores = () => action === 'discard' ? [] : [{ sessionId: 'parked', acknowledged: true }]
+      sm.listSessions = () => []
+      sm[action === 'discard' ? 'discardFailedRestores' : 'acknowledgeFailedRestores'] = () => { acted = true; return { ok: true, count: 1 } }
+      handle(origin, hostClient(), { type: 'failed_restore_action', action, all: true }, ctx)
+      assert.deepEqual(received.get(sibling).map(m => m.type), ['failed_restores_list', 'session_list'])
+      assert.deepEqual(received.get(sibling)[0].restores, sm.getFailedRestores())
+      assert.equal(received.get(sibling)[1].startupRestoreReport.failedRestore, 0)
+      assert.equal(received.get(origin).length, 3, 'caller also gets server truth after its result')
+      for (const ws of [bound, principal, unauth, closed]) assert.equal(received.get(ws).length, 0)
+    })
+  }
+})
