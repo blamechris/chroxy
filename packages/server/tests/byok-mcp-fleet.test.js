@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync as rmSyncFs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { recordTimerArms } from './test-helpers.js'
 import { MCPFleet, FLEET_KILL_GRACE_MS, DEFAULT_FLEET_START_CAP_MS, parseMcpToolName, mcpStateToStatus } from '../src/byok-mcp-fleet.js'
-import { MCP_STATES } from '../src/byok-mcp-client.js'
+import { MCP_STATES, MCPRemoteClient } from '../src/byok-mcp-client.js'
 import { PermissionManager } from '../src/permission-manager.js'
 import { withTrustStoreLock } from '../src/byok-mcp-trust.js'
 
@@ -59,6 +59,53 @@ describe('MCPFleet', () => {
   })
 
   describe('beginShutdown() attachment eligibility (#10252)', () => {
+    for (const path of ['addServer', 'setEnabled']) {
+      for (const destroyPermissions of [false, true]) {
+        it(`drops ${path} MCP trust after shutdown during DNS resolution (permissions destroyed: ${destroyPermissions}) (#10252)`, async (t) => {
+          // Keep the independent endpoint preflight off real DNS.
+          t.mock.method(MCPRemoteClient.prototype, '_refuseMetadataTarget', async () => null)
+          const lookupStarted = Promise.withResolvers()
+          const lookup = Promise.withResolvers()
+          const permissions = new PermissionManager({
+            log: silentLog(),
+            mcpTrustLookup: () => {
+              lookupStarted.resolve()
+              return lookup.promise
+            },
+          })
+          t.after(() => permissions.destroy())
+          const emit = t.mock.method(permissions, 'emit')
+          const remote = { name: 'remote', url: 'https://mcp.example.com/mcp' }
+          const fleet = makeFleet(path === 'setEnabled' ? [remote] : [], {
+            log: silentLog(), permissionManager: permissions,
+            trustStorePath: join(trustDir, 'remote.json'),
+            disabledServers: path === 'setEnabled' ? ['remote'] : [],
+          })
+          const changing = path === 'addServer'
+            ? fleet.addServer(remote)
+            : fleet.setEnabled('remote', true)
+          let result = 'unsettled'
+          changing.then((value) => { result = value })
+          await lookupStarted.promise
+          fleet.beginShutdown()
+          if (destroyPermissions) permissions.destroy()
+          await fleet.destroy()
+          lookup.resolve([{ address: '93.184.216.34', family: 4 }])
+          await new Promise((resolve) => setImmediate(resolve))
+          assert.deepEqual({
+            pending: permissions._pendingPermissions.size,
+            timers: permissions._permissionTimers.size,
+            prompts: emit.mock.calls.filter(({ arguments: args }) => args[0] === 'permission_request').length,
+            settled: result !== 'unsettled',
+          }, { pending: 0, timers: 0, prompts: 0, settled: true })
+          assert.deepEqual(result, path === 'addServer'
+            ? { added: false, status: null }
+            : { found: true, changed: false, status: null })
+          await changing
+        })
+      }
+    }
+
     for (const path of ['start', 'add', 'parked add', 'enable']) {
       it(`refuses ${path} after shutdown begins`, async (t) => {
         const permissions = new PermissionManager({ log: silentLog() })

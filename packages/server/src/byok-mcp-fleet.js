@@ -210,7 +210,9 @@ export class MCPFleet extends EventEmitter {
           const trustReq = isRemote
             ? { name: cfg.name, url: cfg.url, headerKeys: Object.keys(cfg.headers || {}).sort(), source: cfg.source }
             : { name: cfg.name, command: cfg.command, args: cfg.args, envKeys: Object.keys(cfg.env || {}).sort(), source: cfg.source }
-          const allowed = await this._permissionManager.requestMcpTrust(trustReq)
+          const allowed = await this._permissionManager.requestMcpTrust(trustReq, {
+            isCancelled: () => this._closing,
+          })
           if (allowed) recordTrust(cfg, this._resolvedTrustPath)
           return allowed
         })
@@ -381,6 +383,7 @@ export class MCPFleet extends EventEmitter {
         // 'failed' status still surfaces on the next snapshot.
         ;(this._opts.log || console).warn?.(`MCP fleet: start of ${name} on enable threw: ${err?.message || err}`)
       }
+      if (this._closing) return { found: true, changed: false, status: null }
       return { found: true, changed: true, status: mcpStateToStatus(client.state) }
     } finally {
       this._toggling.delete(name)
@@ -442,7 +445,9 @@ export class MCPFleet extends EventEmitter {
     // Retain a visible winning config without constructing a second client.
     // If shutdown never settles, this row stays blocked for the fleet's life.
     if (this._removalFailures.has(cfg.name)) return { added: true, status: SHUTDOWN_BLOCKED_STATUS }
-    return { added: true, status: await this._startClient(cfg) }
+    const status = await this._startClient(cfg)
+    if (this._closing) return { added: false, status: null }
+    return { added: true, status }
   }
 
   async _startClient(cfg) {

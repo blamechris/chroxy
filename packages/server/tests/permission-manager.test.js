@@ -1391,6 +1391,57 @@ describe('PermissionManager', () => {
   })
 
   describe('requestMcpTrust (#4457)', () => {
+    it('drops MCP trust after destroy during DNS resolution (#10252)', async (t) => {
+      const lookupStarted = Promise.withResolvers()
+      const lookup = Promise.withResolvers()
+      const manager = createManager({ mcpTrustLookup: () => {
+        lookupStarted.resolve()
+        return lookup.promise
+      } })
+      t.after(() => manager.destroy())
+      // Spy on emit itself: destroy removes permission_request listeners.
+      const emit = t.mock.method(manager, 'emit')
+      const request = manager.requestMcpTrust({ name: 'remote', url: 'https://mcp.example.com/mcp' })
+      let result = 'unsettled'
+      request.then((allowed) => { result = allowed })
+      await lookupStarted.promise
+      manager.destroy()
+      lookup.resolve([{ address: '93.184.216.34', family: 4 }])
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual({
+        pending: manager._pendingPermissions.size,
+        timers: manager._permissionTimers.size,
+        prompts: emit.mock.calls.filter(({ arguments: args }) => args[0] === 'permission_request').length,
+        result,
+      }, { pending: 0, timers: 0, prompts: 0, result: false })
+      assert.equal(await request, false)
+    })
+
+    for (const server of [
+      { name: 'stdio', command: 'true' },
+      { name: 'remote', url: 'https://mcp.example.com/mcp' },
+    ]) {
+      it(`refuses ${server.name} MCP trust when already destroyed (#10252)`, async (t) => {
+        const lookup = t.mock.fn(async () => [])
+        const manager = createManager({ mcpTrustLookup: lookup })
+        t.after(() => manager.destroy())
+        manager.destroy()
+        const emit = t.mock.method(manager, 'emit')
+        let result = 'unsettled'
+        const request = manager.requestMcpTrust(server)
+        request.then((allowed) => { result = allowed })
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.deepEqual({
+          pending: manager._pendingPermissions.size,
+          timers: manager._permissionTimers.size,
+          prompts: emit.mock.calls.filter(({ arguments: args }) => args[0] === 'permission_request').length,
+          lookups: lookup.mock.callCount(),
+          result,
+        }, { pending: 0, timers: 0, prompts: 0, lookups: 0, result: false })
+        assert.equal(await request, false)
+      })
+    }
+
     it('emits permission_request with tool=mcp_spawn and server detail', () => {
       const events = []
       pm.on('permission_request', (e) => events.push(e))
