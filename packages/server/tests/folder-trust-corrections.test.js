@@ -404,6 +404,23 @@ it('an NFC import is compared; one in another spelling refuses, whichever file e
   put(main, 'CLAUDE.md', '@caf\u00e9.md @cafe\u0301.md')
   assert.ok(scanCopySet(main).copyRefusals.length > 0, 'normalized key collision refuses')
 })
+for (const [what, link, file] of [['settings file', '.claude/settings.json', '{}'], ['rules folder', '.claude/rules', null]]) {
+  it(`a linked ${what} with a second target of the same name refuses a copy`, async () => {
+    const names = ['cafe\u0301', 'caf\u00e9']
+    const target = (dir, name) => put(dir, file ? `cfg/${name}` : `cfg/${name}/r.md`, file ?? 'text')
+    for (const dir of [main, work]) {
+      target(dir, names[0])
+      fs.rmSync(join(dir, link), { recursive: true, force: true })
+      fs.symlinkSync(`../cfg/${names[0]}`, join(dir, link))
+    }
+    await approve()
+    assert.equal(getFolderTrustState(work).via, 'copy')
+    target(work, names[1])
+    // One folder entry means this filesystem has a single file for both spellings.
+    const separate = fs.readdirSync(join(work, 'cfg')).length === 2
+    assert.equal(getFolderTrustState(work).status, separate ? 'untrusted' : 'trusted')
+  })
+}
 it('a checkout whose own path is not NFC refuses a copy', () => {
   const dir = join(root, 'cafe\u0301')
   put(dir, 'CLAUDE.md', 'plain')

@@ -7,6 +7,7 @@ import { copyIO, contained } from './folder-trust-copy-io.js'
 import { proveWorktree } from './folder-trust-worktree.js'
 import { parseCopyIndex, MAX_INDEX_BYTES } from './folder-trust-index.js'
 import { classifyCopyDocument, copyPolicy } from './folder-trust-copy-policy.js'
+import { hasOtherSpelling } from './folder-trust.js'
 import { claudeConfigDir } from './utils/claude-config-dir.js'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
@@ -175,6 +176,7 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     if (inClaude && actual.isFile() && omittedFile(basename(path), parts)) return
     if (name === '.claude-plugin' || name === 'plugin.json' || (inClaude && name === 'workflows')) refused('runs_commands', path)
     if (st.isSymbolicLink()) {
+      if (hasOtherSpelling(real)) refused('unverifiable', path)
       // A copy link binds its repo-relative target AND loaded bytes. Outside links never qualify.
       if (!contained(root, real) || relativeKey(root, real).split('/').some((c) => fold(c) === '.git')) throw new Error('link outside comparison')
       if (stack.has(real)) throw new Error('link cycle')
