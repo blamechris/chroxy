@@ -19,6 +19,7 @@
 import { useEffect, useRef } from 'react'
 import { useAnyModalOverlayOpen } from '../hooks/useModalOverlay'
 import type { ServerErrorAction } from '@chroxy/store-core'
+import { focusComposer } from '../utils/focus-composer'
 
 const AUTO_DISMISS_MS = 5000
 
@@ -103,6 +104,39 @@ interface TimerState {
 
 export function Toast({ items, onDismiss }: ToastProps) {
   const timersRef = useRef<Map<string, TimerState>>(new Map())
+  const containerRef = useRef<HTMLDivElement>(null)
+  // #9751: the element focus came from when it entered the stack, so a
+  // keyboard dismissal of the last toast can hand focus back to it.
+  const returnFocusRef = useRef<HTMLElement | null>(null)
+  // Only a keyboard activation (Enter/Space) moves focus on dismissal. Chrome
+  // focuses a button on mouse click, so a pointer dismissal must leave focus
+  // alone or the sibling's timer would stay paused by 'focus'.
+  const keyboardActivationRef = useRef(false)
+
+  // #9751: dismissing the toast that holds focus must not drop focus to <body>.
+  // Move it first: to the next toast's close button (else the previous one's),
+  // else back to where it was before the stack, else the composer.
+  const dismissKeepingFocus = (id: string) => {
+    const container = containerRef.current
+    const byKeyboard = keyboardActivationRef.current
+    keyboardActivationRef.current = false
+    const toastEl = container?.querySelector<HTMLElement>(`[data-testid="toast-${id}"]`)
+    if (byKeyboard && container && toastEl?.contains(document.activeElement)) {
+      const closes = Array.from(container.querySelectorAll<HTMLElement>('.toast-close'))
+      const own = toastEl.querySelector<HTMLElement>('.toast-close')
+      const at = own ? closes.indexOf(own) : -1
+      const sibling = closes[at + 1] ?? (at > 0 ? closes[at - 1] : undefined)
+      const opener = returnFocusRef.current
+      if (sibling) {
+        sibling.focus()
+      } else {
+        // A disabled, inert or hidden opener silently refuses focus.
+        if (opener?.isConnected && !container.contains(opener)) opener.focus()
+        if (!opener || document.activeElement !== opener) focusComposer()
+      }
+    }
+    onDismiss(id)
+  }
 
   const startTimer = (id: string, duration: number) => {
     const timer = setTimeout(() => {
@@ -221,8 +255,14 @@ export function Toast({ items, onDismiss }: ToastProps) {
 
   return (
     <div
+      ref={containerRef}
       className={modalOpen ? 'toast-container toast-container-behind-modal' : 'toast-container'}
       data-testid="toast-container"
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') keyboardActivationRef.current = true
+      }}
+      onPointerDown={() => { keyboardActivationRef.current = false }}
+      onMouseDown={() => { keyboardActivationRef.current = false }}
     >
       {items.map(item => (
         <div
@@ -255,6 +295,14 @@ export function Toast({ items, onDismiss }: ToastProps) {
             // mostly cosmetic, but mirrors the relatedTarget-aware blur
             // for symmetry.
             if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+            const from = e.relatedTarget as HTMLElement | null
+            // Every entry from outside the whole stack resets the return target:
+            // the opener if it is a real element, else none (never stale). A move
+            // between sibling toasts keeps the saved opener.
+            if (!containerRef.current?.contains(from)) {
+              const validFrom = from && from !== document.body && from !== document.documentElement
+              returnFocusRef.current = validFrom ? from : null
+            }
             pauseTimer(item.id, 'focus')
           }}
           onBlur={(e) => {
@@ -309,7 +357,7 @@ export function Toast({ items, onDismiss }: ToastProps) {
                 } catch (err) {
                   console.error('[toast] action handler threw:', err)
                 }
-                onDismiss(item.id)
+                dismissKeepingFocus(item.id)
               }}
               type="button"
             >
@@ -324,7 +372,7 @@ export function Toast({ items, onDismiss }: ToastProps) {
             aria-label="Close notification"
             onClick={() => {
               clearActiveTimer(item.id)
-              onDismiss(item.id)
+              dismissKeepingFocus(item.id)
             }}
             type="button"
           >
