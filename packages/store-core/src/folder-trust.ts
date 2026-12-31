@@ -444,6 +444,11 @@ const COPY_REFUSAL_WORDS: Record<string, string> = {
 
 /** An instruction or rules file whose import or header could not be checked says so by what it is. */
 function refusalWords(reason: string, path: string | undefined): string {
+  // The checkout itself (no file extension) whose path is not in standard Unicode (NFC) form: Claude would
+  // open another spelling of it, which cannot be compared.
+  if (reason === 'unverifiable' && path && path.normalize('NFC') !== path && !/\.[A-Za-z0-9]+$/.test(path)) {
+    return 'is a folder whose name Chroxy cannot check, because its Unicode spelling is not the standard one'
+  }
   if (reason === 'unverifiable' && path && /\.md$/i.test(path)) return 'has content that Chroxy cannot check, such as an import'
   return COPY_REFUSAL_WORDS[reason] ?? 'cannot be shared with worktrees'
 }

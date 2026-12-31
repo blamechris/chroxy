@@ -519,6 +519,17 @@ describe('copy refusals and direct worktrees', () => {
     expect(folderTrustCopyRunsCommands(of([]))).toBe(false)
     expect(folderTrustCopyRunsCommands({ status: 'untrusted', appliesFrom: 'next_turn' })).toBe(false)
   })
+  it('says a folder whose own path is not in standard Unicode form is that folder', () => {
+    const decomposed = '/p/Caf\u0065\u0301'
+    const c = folderTrustCopyCoverage({ status: 'untrusted', appliesFrom: 'next_turn', copySummary: { counts: {}, copyRefusals: [
+      { reason: 'unverifiable', path: decomposed }, { reason: 'unverifiable', path: `${decomposed}/CLAUDE.md` }, { reason: 'unverifiable', path: '/p/Caf\u00e9' },
+    ] } }, 'self')
+    expect(c?.refusals).toEqual([
+      `${decomposed} is a folder whose name Chroxy cannot check, because its Unicode spelling is not the standard one`,
+      `${decomposed}/CLAUDE.md has content that Chroxy cannot check, such as an import`,
+      '/p/Caf\u00e9 has a setting that Chroxy cannot check',
+    ])
+  })
   it('names an instruction file whose import could not be checked, and a settings file separately', () => {
     const c = folderTrustCopyCoverage({ status: 'untrusted', appliesFrom: 'next_turn', copySummary: { counts: {}, copyRefusals: [
       { reason: 'unverifiable', path: '/p/CLAUDE.md' }, { reason: 'unverifiable', path: '/p/.mcp.json' },
