@@ -394,28 +394,138 @@ describe('native settings runtime-info updates (#10208)', () => {
       assert.deepEqual(updates.map(update => update.available), [false, true])
     } finally { releaseFirst?.(); releaseSecond?.(); await s?.destroy(); f.cleanup() }
   })
-  for (const ending of ['terminal error', 'timeout', 'stream stall', 'Stop']) it(`re-observes changed settings after an admitted turn ends with ${ending} (#10245)`, async () => {
+  const changedTurn = async f => {
+    const s = f.session(); s.on('error', () => {})
+    await s.start()
+    const client = f.clients.at(-1), updates = []
+    s.on('provider_runtime_info_changed', () => updates.push(s.providerRuntimeCapabilities.nativeResume))
+    assert.equal(s.setModel('gpt-changed'), true)
+    return { s, client, updates, reads: () => f.calls.filter(([method]) => method === 'thread/read').length }
+  }
+  const nativeError = turnId => ({ method: 'error', params: { threadId: 'native-original', turnId, error: { message: 'native failure' }, willRetry: false } })
+  const completed = id => ({ method: 'turn/completed', params: { threadId: 'native-original', turn: { id, status: 'completed' } } })
+  const changedEcho = f => ({ ...f.echo, thread: { ...f.echo.thread, model: 'gpt-changed' } })
+  it('re-observes changed settings after codex ends an admitted turn with an error (#10245)', async () => {
     const f = fixture(); let s
     try {
-      s = f.session(); s.on('error', () => {})
-      await s.start()
-      const client = f.clients.at(-1), updates = []
-      s.on('provider_runtime_info_changed', () => updates.push(s.providerRuntimeCapabilities.nativeResume))
-      assert.equal(s.setModel('gpt-changed'), true)
+      const turn = await changedTurn(f); s = turn.s
       await s.sendMessage('change model then fail')
-      assert.equal(s._activeTurn.turnId, 'turn-next')
-      f.response({ ...f.echo, thread: { ...f.echo.thread, model: 'gpt-changed' } })
-      if (ending === 'terminal error') {
-        client.emit('notification', { method: 'error', params: { threadId: 'native-original', turnId: 'turn-next', error: { message: 'native failure' }, willRetry: false } })
-      } else {
-        if (ending === 'Stop') await s.interrupt()
-        s._failTurn('turn ended', ending === 'stream stall' ? { code: 'stream_stall' } : {})
-      }
+      f.response(changedEcho(f))
+      turn.client.emit('notification', nativeError('turn-next'))
       await settle()
-      assert.equal(f.calls.filter(([method]) => method === 'thread/read').length, 1)
-      assert.equal(s.nativeResumeState.settingsVerified, true)
+      assert.equal(turn.reads(), 1)
       assert.equal(s.nativeResumeState.model.observed, 'gpt-changed')
-      assert.deepEqual(updates, [false, true])
+      assert.deepEqual(turn.updates, [false, true])
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  for (const end of ['completed', 'error']) it(`waits for codex to end a turn the daemon gave up on before reading settings: ${end} (#10245)`, async () => {
+    const f = fixture(); let s
+    try {
+      const turn = await changedTurn(f); s = turn.s
+      await s.sendMessage('change model then time out')
+      s._failTurn('Codex turn timed out with no result')
+      await settle()
+      assert.equal(turn.reads(), 0, 'codex may still be running the turn')
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+      f.response(changedEcho(f))
+      turn.client.emit('notification', end === 'completed' ? completed('turn-next') : nativeError('turn-next'))
+      await settle()
+      assert.equal(turn.reads(), 1)
+      assert.equal(s.nativeResumeState.model.observed, 'gpt-changed')
+      assert.deepEqual(turn.updates, [false, true])
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  it('does not verify settings after a refusal while an earlier unacknowledged turn may still apply its own (#10245)', async () => {
+    const f = fixture(); let s, release, pending
+    try {
+      const turn = await changedTurn(f); s = turn.s
+      const request = turn.client.request; let turns = 0
+      turn.client.request = async (method, params) => {
+        if (method !== 'turn/start') return request(method, params)
+        if (++turns === 1) return new Promise(resolve => { release = () => resolve({ turn: { id: 'turn-late' } }) })
+        throw Object.assign(new Error('native turn refused'), { jsonRpcCode: -32602 })
+      }
+      pending = s.sendMessage('turn A is never acknowledged in time')
+      await settle()
+      s._failTurn('Codex turn timed out with no result')
+      await s.sendMessage('turn B is refused')
+      await settle()
+      assert.equal(turns, 2)
+      assert.equal(turn.reads(), 0, "B's refusal says nothing about A")
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+      release(); await pending
+      f.response(changedEcho(f))
+      turn.client.emit('notification', completed('turn-late'))
+      await settle()
+      assert.equal(turn.reads(), 1, "A's late id identifies its end")
+      assert.equal(s.nativeResumeState.model.observed, 'gpt-changed')
+      assert.deepEqual(turn.updates, [false, true])
+    } finally { release?.(); await pending?.catch(() => {}); await s?.destroy(); f.cleanup() }
+  })
+  for (const acknowledged of [false, true]) it(`does not verify settings when an earlier turn's late error fails ${acknowledged ? 'an acknowledged' : 'an unacknowledged'} turn (#10245)`, async () => {
+    const f = fixture(); let s, release, pending
+    try {
+      const turn = await changedTurn(f); s = turn.s
+      const request = turn.client.request; let turns = 0
+      turn.client.request = async (method, params) => {
+        if (method !== 'turn/start') return request(method, params)
+        if (++turns === 1) return { turn: { id: 'turn-a' } }
+        if (acknowledged) return { turn: { id: 'turn-b' } }
+        return new Promise(resolve => { release = () => resolve({ turn: { id: 'turn-b' } }) })
+      }
+      await s.sendMessage('turn A')
+      s._failTurn('Codex turn timed out with no result')
+      pending = s.sendMessage('turn B')
+      await settle()
+      turn.client.emit('notification', nativeError('turn-a'))
+      await settle()
+      release?.(); await pending
+      assert.equal(s.nativeResumeState.settingsVerified, false, 'B may still be running')
+      assert.equal(turn.reads(), 0)
+      f.response(changedEcho(f))
+      turn.client.emit('notification', { method: 'turn/started', params: { threadId: 'native-original', turn: { id: 'turn-b' } } })
+      turn.client.emit('notification', completed('turn-b'))
+      await settle()
+      assert.equal(turn.reads(), 1)
+      assert.equal(s.nativeResumeState.model.observed, 'gpt-changed')
+    } finally { release?.(); await pending?.catch(() => {}); await s?.destroy(); f.cleanup() }
+  })
+  it('reads settings again after a refusal once a later turn completed past an abandoned one (#10245)', async () => {
+    const f = fixture(); let s
+    try {
+      const turn = await changedTurn(f); s = turn.s
+      const request = turn.client.request; let turns = 0
+      turn.client.request = async (method, params) => {
+        if (method !== 'turn/start') return request(method, params)
+        if (++turns === 1) throw new Error('acknowledgement lost')
+        if (turns === 2) return { turn: { id: 'turn-b' } }
+        throw Object.assign(new Error('native turn refused'), { jsonRpcCode: -32602 })
+      }
+      await s.sendMessage('turn A has no known outcome')
+      await s.sendMessage('turn B completes')
+      f.response({ ...f.echo, thread: { id: 'native-original' } })
+      turn.client.emit('notification', completed('turn-b'))
+      await settle()
+      assert.equal(turn.reads(), 1)
+      assert.equal(s.nativeResumeState.settingsVerified, false, 'the read named no settings')
+      f.response(changedEcho(f))
+      await s.sendMessage('turn C is refused')
+      await settle()
+      assert.equal(turn.reads(), 2)
+      assert.equal(s.nativeResumeState.model.observed, 'gpt-changed')
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  it('does not read settings while a turn sent from an error listener is running (#10245)', async () => {
+    const f = fixture(); let s
+    try {
+      const turn = await changedTurn(f); s = turn.s
+      await s.sendMessage('turn A fails')
+      s.once('error', () => { s.sendMessage('turn B from the listener') })
+      turn.client.emit('notification', { method: 'turn/completed', params: { threadId: 'native-original', turn: { id: 'turn-next', status: 'failed', error: { message: 'native failure' } } } })
+      await settle()
+      assert.ok(s._activeTurn, 'turn B is running')
+      assert.equal(turn.reads(), 0)
+      assert.equal(s.nativeResumeState.settingsVerified, false)
     } finally { await s?.destroy(); f.cleanup() }
   })
   for (const ending of ['terminal error', 'lost acknowledgement', 'timeout']) it(`observes only a known outcome before turn/start acknowledgement: ${ending} (#10245)`, async () => {
