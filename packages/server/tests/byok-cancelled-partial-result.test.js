@@ -140,7 +140,7 @@ describe('Task never promotes a cancelled child\'s partial reply to success (#10
 
   // Runs a Task whose child streams PARTIAL, is cut by `cut(parent, child)`, then
   // hits `failure` from the pending stream.
-  async function runCutThenFail(t, { cut, failure, early }) {
+  async function runCutThenFail(t, { cut, failure }) {
     const parent = sessionFor(t)
     const events = capture(parent)
     parent._isBusy = true
