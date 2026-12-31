@@ -97,15 +97,18 @@ describe('scheduled (timer) write path', () => {
 })
 
 describe('explicit flush (scope change) path', () => {
-  it('reports unavailable storage once when a scope change flushes', () => {
+  it.each([
+    ['full', quotaError, CACHE_FULL_NOTICE],
+    ['unavailable', securityError, CACHE_UNAVAILABLE_NOTICE],
+  ] as const)('reports %s storage once when a scope change flushes', (_kind, makeError, notice) => {
     setServerScope('srv_A')
-    setItem.mockImplementation(() => { throw securityError() })
+    setItem.mockImplementation(() => { throw makeError() })
     persistSessionMessages('s1', msg('a'))
     persistSessionList([{ sessionId: 's1' } as never])
     expect(() => setServerScope('srv_B')).not.toThrow()
     persistSessionMessages('s1', msg('b'))
     expect(() => flushPendingWrites()).not.toThrow()
-    expect(notices).toEqual([CACHE_UNAVAILABLE_NOTICE])
+    expect(notices).toEqual([notice])
   })
 })
 
