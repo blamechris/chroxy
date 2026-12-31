@@ -81,7 +81,7 @@ import { getLocalConnectionToken } from './utils/local-auth'
 import { SessionBar, type SessionTabData, type SessionStatus } from './components/SessionBar'
 import { formatTranscript } from './lib/transcript'
 import { extractRowSearchText } from './lib/transcriptSearch'
-import { runQueuedEdit } from './lib/edit-queued'
+import { runQueuedEdit, rememberTextOnlySend } from './lib/edit-queued'
 import { runCiPrefill } from './lib/ci-prefill'
 import { buildTerminalExcerpt } from './lib/terminal-excerpt'
 import type { SendSelectionResult } from './components/MultiTerminalView'
@@ -2118,6 +2118,11 @@ export function App() {
     }
   }, [activeSessionId])
 
+  // Refs #6907: ids this client sent with no files. Edit (cancel-and-reopen) restores
+  // text only, so any queued message outside this set — files, a peer's, replayed —
+  // is offered Cancel but not Edit.
+  const textOnlySendIdsRef = useRef<Set<string>>(new Set())
+
   // #6628 — edit a still-queued follow-up before it flushes. Cancel-and-reopen:
   // cancel the queued entry FIRST (its own optimistic-drop clears the bubble +
   // badge), then reopen the message text in the composer so the user can amend
@@ -2138,6 +2143,12 @@ export function App() {
       runQueuedEdit(id, text, {
         getDraft: () =>
           (activeSessionId ? inputDraftsRef.current.get(activeSessionId) : '') ?? '',
+        // Refs #6907: a composer holding only files or pasted blocks is occupied too.
+        composerHasAttachments: () =>
+          fileAttachmentsRef.current.length > 0
+          || imageAttachmentsRef.current.length > 0
+          || (activeSessionId ? (pastedTextBlocksRef.current.get(activeSessionId)?.length ?? 0) > 0 : false),
+        canEditQueued: (mid) => textOnlySendIdsRef.current.has(mid),
         // sendCancelQueued returns `false` on a closed socket (fail-closed, the
         // entry is NOT dropped) or `'sent'` otherwise — normalize to the
         // helper's boolean contract where `false` means fail-closed.
@@ -2595,12 +2606,18 @@ export function App() {
       allFiles.length > 0 ? allFiles : undefined,
     )
     const clientMessageId = nextMessageId('user')
+    // Recorded before the send so the optimistic bubble renders with Edit decided.
+    const textOnly = wire.length === 0 && previews.length === 0
+    if (textOnly) rememberTextOnlySend(textOnlySendIdsRef.current, clientMessageId)
     const sendResult = sendInput(
       expanded,
       wire.length > 0 ? wire : undefined,
       { clientMessageId, ...(previews.length > 0 ? { previewAttachments: previews } : {}) },
     )
-    if (sendResult === false) return false
+    if (sendResult === false) {
+      textOnlySendIdsRef.current.delete(clientMessageId)
+      return false
+    }
     if (sid) {
       if (pendingComposerSubmissionsRef.current.size >= 128) {
         const oldest = pendingComposerSubmissionsRef.current.keys().next().value
@@ -3679,6 +3696,7 @@ export function App() {
                         onCancelQueued={onCancelQueued}
                         queuedMessages={queuedMessages}
                         onEditQueued={onEditQueued}
+                        queuedEditableIds={textOnlySendIdsRef.current}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
                         workingLabel={workingLabel}
@@ -3744,6 +3762,7 @@ export function App() {
                         onCancelQueued={onCancelQueued}
                         queuedMessages={queuedMessages}
                         onEditQueued={onEditQueued}
+                        queuedEditableIds={textOnlySendIdsRef.current}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
                         workingLabel={workingLabel}

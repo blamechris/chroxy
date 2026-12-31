@@ -31,6 +31,7 @@ import { AuthRequiredChip } from '../AuthRequiredChip';
 import { MultiQuestionForm } from './MultiQuestionForm';
 import type { MultiQuestionAnswersMap } from './MultiQuestionForm';
 import type { PermissionEditedInput } from '@chroxy/store-core';
+import { EDIT_QUEUED_UNAVAILABLE_NOTICE } from '../../utils/edit-queued';
 
 /**
  * #4755 — single-question Other / freeform answer payload (mobile parity
@@ -135,7 +136,7 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
   );
 }
 
-function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onEditQueued, onRestoreNotSent, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
+function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onEditQueued, editQueuedUnavailable, onRestoreNotSent, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
   message: ChatMessage;
   /**
    * #5938 — true when this `user_input` bubble was sent mid-turn and is sitting
@@ -149,6 +150,8 @@ function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onE
   /** #6628 — edit this queued follow-up before it flushes: reopens its text in
    *  the composer and cancels the queued entry. Receives the id and its text. */
   onEditQueued?: (id: string, text: string) => void;
+  /** Refs #6907 — Edit is withheld (the message has files, or this client cannot tell); say so, keep Cancel. */
+  editQueuedUnavailable?: boolean;
   /** #10088 — a not-sent message's text goes back in the composer (when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void;
   // #6543 (feature B): `editedInput` carries the operator's per-hunk narrowing
@@ -701,6 +704,9 @@ function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onE
               <Text style={styles.queuedEdit}>Edit</Text>
             </TouchableOpacity>
           )}
+          {isUser && editQueuedUnavailable && !onEditQueued && (
+            <Text style={styles.queuedLabel} testID={`msg-queued-edit-unavailable-${message.id}`}>{EDIT_QUEUED_UNAVAILABLE_NOTICE}</Text>
+          )}
           {onCancelQueued && (
             <TouchableOpacity
               onPress={() => onCancelQueued(message.id)}
@@ -997,6 +1003,7 @@ export const MessageBubble = React.memo(MessageBubbleImpl, (prev, next) => {
     prev.queuePosition === next.queuePosition &&
     (prev.onCancelQueued == null) === (next.onCancelQueued == null) &&
     (prev.onEditQueued == null) === (next.onEditQueued == null) &&
+    prev.editQueuedUnavailable === next.editQueuedUnavailable &&
     (prev.onRestoreNotSent == null) === (next.onRestoreNotSent == null) &&
     (prev.onRetryStreamStall == null) === (next.onRetryStreamStall == null)
   );

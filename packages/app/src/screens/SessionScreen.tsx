@@ -91,7 +91,7 @@ import { useDictationComposer } from '../hooks/useDictationComposer';
 import { useAndroidSessionNotification } from '../hooks/useAndroidSessionNotification';
 import { pickFromCamera, pickFromGallery, pickDocument, toWireAttachments, MAX_ATTACHMENTS } from '../utils/attachments';
 import type { Attachment } from '../utils/attachments';
-import { runQueuedEdit } from '../utils/edit-queued';
+import { runQueuedEdit, rememberTextOnlySend } from '../utils/edit-queued';
 import { formatPasteMarker, expandPasteMarkers, parseMemoryAppend } from '@chroxy/store-core';
 import { PastedTextModal } from '../components/PastedTextModal';
 import { disconnectWithQueueGuard } from '../store/disconnectWithQueueGuard';
@@ -869,9 +869,17 @@ export function SessionScreen() {
   //     strand a queued message the cancel never reached. The already-flushing
   //     race is handled like plain cancel: the server no-ops and the badge (with
   //     these controls) is gone once `message_dequeued` lands.
+  // Refs #6907: ids this client sent with no files. Edit (cancel-and-reopen) restores
+  // text only, so any queued message outside this set (files, a peer's, replayed) is
+  // offered Cancel but not Edit.
+  const textOnlySendIdsRef = useRef<Set<string>>(new Set());
+  const [textOnlySendIds, setTextOnlySendIds] = useState<ReadonlySet<string>>(() => new Set());
   const handleEditQueued = useCallback((id: string, text: string) => {
     runQueuedEdit(id, text, {
       getDraft: () => inputRef.current?.getValue() ?? '',
+      // Refs #6907: a composer holding only files or pasted blocks is occupied too.
+      composerHasAttachments: () => pendingAttachmentsRef.current.length > 0 || pastedTextBlocksRef.current.length > 0,
+      canEditQueued: (mid) => textOnlySendIdsRef.current.has(mid),
       // sendCancelQueued returns `false` on a closed socket (fail-closed, the
       // entry is NOT dropped) or `'sent'` otherwise — normalize to the helper's
       // boolean contract where `false` means fail-closed.
@@ -1044,6 +1052,10 @@ export function SessionScreen() {
     // and (via server adoption) the history record. Lets reconnect replay
     // dedup by id against the existing optimistic copy (issue #2902).
     const clientMessageId = nextMessageId('user');
+    if (!hasAttachments) {
+      rememberTextOnlySend(textOnlySendIdsRef.current, clientMessageId);
+      setTextOnlySendIds(new Set(textOnlySendIdsRef.current));
+    }
 
     // Build wire attachments (with base64 data) for the server
     const wire = hasAttachments ? toWireAttachments(pendingAttachments) : undefined;
@@ -1053,6 +1065,7 @@ export function SessionScreen() {
     const isVoice = consumeUsedVoice();
     const result = sendInput(hasTerminal ? (text || '') + '\r' : (text || ''), wire, { isVoice, clientMessageId });
     if (result === false) {
+      textOnlySendIdsRef.current.delete(clientMessageId);
       if (isVoice) restoreUsedVoice();
       return false;
     }
@@ -2209,6 +2222,7 @@ export function SessionScreen() {
                   onCancelQueued={handleCancelQueued}
                   queuedMessages={queuedMessages}
                   onEditQueued={handleEditQueued}
+                  queuedEditableIds={textOnlySendIds}
                   onRestoreNotSent={handleRestoreNotSent}
                   restorableNotSentIds={restorableNotSentIds}
                   isPlanPending={isPlanPending}
@@ -2251,6 +2265,7 @@ export function SessionScreen() {
               onCancelQueued={handleCancelQueued}
               queuedMessages={queuedMessages}
               onEditQueued={handleEditQueued}
+              queuedEditableIds={textOnlySendIds}
               onRestoreNotSent={handleRestoreNotSent}
               restorableNotSentIds={restorableNotSentIds}
               isPlanPending={isPlanPending}

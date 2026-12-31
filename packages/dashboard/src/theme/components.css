@@ -4056,6 +4056,13 @@ button.sidebar-token-view-session-row:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* Refs #6907 — shown in place of Edit when the queued message has files or is unknown. */
+.msg-queued-edit-unavailable {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
 /* #6628 — edit a still-queued follow-up: reopens its text in the composer and
    cancels the queued entry. Sits left of the ✕ cancel control. */
 .msg-queued-edit {
