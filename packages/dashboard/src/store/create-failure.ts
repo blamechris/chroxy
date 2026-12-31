@@ -19,7 +19,7 @@
  * Client-side notices never pass through here.
  */
 
-/** How many recent create ids, unanswered creates and refusals are kept. */
+/** Keep eight recent creates, plus at most one pinned dialog create. */
 export const CREATE_WINDOW = 8
 
 export interface CreateFailure {
@@ -29,46 +29,52 @@ export interface CreateFailure {
 }
 
 export interface CreateTrackingState {
+  createDialogId: string | null
   createRecentIds: string[]
   createInFlight: string[]
-  createConfirmedIds: string[]
+  createConfirmedSessions: Record<string, string>
   createFailures: CreateFailure[]
 }
 
 /** The tracking fields of a store state; a partial state (a test double) reads as empty. */
 function tracked(state: Partial<CreateTrackingState>): CreateTrackingState {
   return {
+    createDialogId: state.createDialogId ?? null,
     createRecentIds: state.createRecentIds ?? [],
     createInFlight: state.createInFlight ?? [],
-    createConfirmedIds: state.createConfirmedIds ?? [],
+    createConfirmedSessions: state.createConfirmedSessions ?? {},
     createFailures: state.createFailures ?? [],
   }
 }
 
-const keep = <T,>(list: T[]): T[] => list.slice(-CREATE_WINDOW)
+const keepWithDialog = <T,>(list: T[], isDialog: (entry: T) => boolean): T[] => [
+  ...list.filter(isDialog).slice(-1),
+  ...list.filter((entry) => !isDialog(entry)).slice(-CREATE_WINDOW),
+]
 
 /** State after a create with `id` went on the wire. */
 export function afterCreateSent(current: Partial<CreateTrackingState>, id: string): CreateTrackingState {
   const state = tracked(current)
-  const createRecentIds = keep([...state.createRecentIds, id])
+  const createRecentIds = keepWithDialog([...state.createRecentIds, id], (entry) => entry === state.createDialogId)
   return {
+    createDialogId: state.createDialogId,
     createRecentIds,
-    createInFlight: keep([...state.createInFlight, id]),
-    createConfirmedIds: state.createConfirmedIds.filter((x) => createRecentIds.includes(x)),
+    createInFlight: [...state.createInFlight, id].filter((entry) => createRecentIds.includes(entry)),
+    createConfirmedSessions: Object.fromEntries(Object.entries(state.createConfirmedSessions).filter(([requestId]) => createRecentIds.includes(requestId))),
     // Refusals about creates that have aged out of the window are dropped.
     createFailures: state.createFailures.filter((f) => f.ids.some((x) => createRecentIds.includes(x))),
   }
 }
 
-/** State after the daemon confirmed the create with `id` (its `session_switched` echoed it). */
-export function afterCreateConfirmed(current: Partial<CreateTrackingState>, id: string): Partial<CreateTrackingState> | null {
+/** State after the daemon confirmed the create with `id` and named its session (its `session_switched` echoed it). */
+export function afterCreateConfirmed(current: Partial<CreateTrackingState>, id: string, sessionId: string): Partial<CreateTrackingState> | null {
   const state = tracked(current)
   // An id-less daemon error may already have ended "in flight". The echoed
   // success still confirms this client's create, independently of that error.
   if (!state.createRecentIds.includes(id)) return null
   return {
     createInFlight: state.createInFlight.filter((x) => x !== id),
-    createConfirmedIds: keep([...state.createConfirmedIds.filter((x) => x !== id), id]),
+    createConfirmedSessions: { ...state.createConfirmedSessions, [id]: sessionId },
   }
 }
 
@@ -91,7 +97,7 @@ export function afterRefusalFrame(
     if (typeof id !== 'string' || !state.createRecentIds.includes(id)) return null
     return {
       createInFlight: state.createInFlight.filter((x) => x !== id),
-      createFailures: keep([...state.createFailures, { ids: [id], message }]),
+      createFailures: keepWithDialog([...state.createFailures, { ids: [id], message }], (failure) => failure.ids.includes(state.createDialogId ?? '')),
     }
   }
   // About an existing session, not a create.
@@ -99,7 +105,7 @@ export function afterRefusalFrame(
   if (state.createInFlight.length === 0) return null
   return {
     createInFlight: [],
-    createFailures: keep([...state.createFailures, { ids: [...state.createInFlight], message }]),
+    createFailures: keepWithDialog([...state.createFailures, { ids: [...state.createInFlight], message }], (failure) => failure.ids.includes(state.createDialogId ?? '')),
   }
 }
 

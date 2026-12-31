@@ -2772,12 +2772,6 @@ function noteCreateRefusal(get: MsgGet, set: MsgSet, msg: Record<string, unknown
 }
 
 function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
-  // #9740: the daemon echoes a create's id on the switch that confirms it, which
-  // ends that create's "in flight" (a later id-less error is not its failure).
-  if (typeof msg.requestId === 'string') {
-    const confirmed = afterCreateConfirmed(get(), msg.requestId);
-    if (confirmed) set(confirmed);
-  }
   const switched = sharedSessionSwitched(msg);
   if (!switched) return;
   const { newSessionId: sessionId, conversationId: switchConvId } = switched;
@@ -2828,6 +2822,9 @@ function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: M
     }
     const ss = sessionStates[sessionId];
     return {
+      // A create is confirmed only by its echoed request id and valid session id.
+      // Publish alongside the active session, after its preset seed is available.
+      ...(typeof msg.requestId === 'string' ? afterCreateConfirmed(state, msg.requestId, sessionId) : null),
       activeSessionId: sessionId,
       ...(activeChanges ? createEmptySessionPanels() : {}),
       sessionStates,

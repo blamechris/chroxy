@@ -1495,9 +1495,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connectionQuality: null,
   logEntries: [],
   serverErrors: [],
+  createDialogId: null,
   createRecentIds: [],
   createInFlight: [],
-  createConfirmedIds: [],
+  createConfirmedSessions: {},
   createFailures: [],
   infoNotifications: [],
   sessionNotifications: [],
@@ -6528,13 +6529,18 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // falls through to the SessionManager default (which respects
       // `chroxy start --dangerously-skip-permissions` via #4209).
       if (typeof skipPermissions === 'boolean') msg.skipPermissions = skipPermissions;
-      wsSend(socket, msg);
+      if (!wsSend(socket, msg)) {
+        console.warn('[chroxy] createSession: send failed — create request not sent');
+        return null;
+      }
       set(afterCreateSent(get(), requestId));
       return requestId;
     }
     console.warn('[chroxy] createSession: socket not open — create request not sent');
     return null;
   },
+
+  setDialogCreateId: (id) => set({ createDialogId: id }),
 
   // #6006 — operator panic button. Ask the server to immediately revoke the
   // current API token: it severs live user-shells and forces every connection
