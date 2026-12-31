@@ -1086,14 +1086,28 @@ export class ClaudeByokSession extends BaseSession {
       const fleet = this._mcpFleet
       if (existingIdx !== -1) {
         if (fleet.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
+      }
+      // Even a newly configured name can have a detached predecessor whose
+      // removal is still shutting down. Join it before validating/attaching.
+      try {
         await fleet.removeServer(valid.name)
+      } catch (err) {
+        if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(valid.name, fleet)
+        this._emitMcpServers()
+        return {
+          ok: false,
+          code: err.code,
+          error: `MCP config was saved, but the server could not be attached: ${err?.message || String(err)}`,
+          ...(written.warning ? { warning: written.warning } : {}),
+        }
       }
       // Teardown yielded: removal, another add, or session destruction may have
       // superseded this definition. Only attach if it is still the winner.
       if (!this._destroying && this._mcpFleet === fleet &&
           this._mcpServerConfigs.find((c) => c.name === valid.name) === persistedCfg) {
-        const parked = existingIdx !== -1 && this._disabledMcpServers.has(valid.name)
-        const result = await fleet.addServer(persistedCfg, { parked, index: existingIdx })
+        const parked = this._disabledMcpServers.has(valid.name)
+        const index = this._mcpServerConfigs.indexOf(persistedCfg)
+        const result = await fleet.addServer(persistedCfg, { parked, index })
         if (result.status) status = result.status
       }
     } else if (this._processReady) {
@@ -1117,6 +1131,18 @@ export class ClaudeByokSession extends BaseSession {
     const result = { ok: true, status }
     if (written.warning) result.warning = written.warning
     return result
+  }
+
+  async _deferMcpServerAttachment(name, fleet) {
+    // The config write already committed. Retain only the current winner; a
+    // remove, newer add, toggle or session teardown may have landed while waiting.
+    const cfg = this._mcpServerConfigs.find((c) => c.name === name)
+    if (!cfg || this._destroying || this._mcpFleet !== fleet) return
+    await fleet.addServer(cfg, {
+      parked: this._disabledMcpServers.has(name) || fleet.disabledServers.includes(name),
+      index: this._mcpServerConfigs.indexOf(cfg),
+      deferUntilStopped: true,
+    })
   }
 
   /**
@@ -1196,7 +1222,21 @@ export class ClaudeByokSession extends BaseSession {
     // teardown, without having synced the session's persisted set yet.
     if (survivor && this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
     if (!survivor) this._disabledMcpServers.delete(name)
-    if (this._mcpFleet) await this._mcpFleet.removeServer(name)
+    if (this._mcpFleet) {
+      const fleet = this._mcpFleet
+      try {
+        await fleet.removeServer(name)
+      } catch (err) {
+        if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(name, fleet)
+        this._emitMcpServers({ force: true })
+        return {
+          ok: false,
+          found: true,
+          code: err.code,
+          error: `MCP definition was removed, but shutdown could not be confirmed: ${err?.message || String(err)}`,
+        }
+      }
+    }
     // Teardown yielded: another remove may have deleted the survivor, an add
     // may have replaced it, or destroy() may have detached the whole fleet.
     // Revalidate immediately before attaching, with no await between the check
@@ -3615,6 +3655,8 @@ export class ClaudeByokSession extends BaseSession {
   async destroy() {
     if (this._destroying) return
     this._destroying = true
+    // Borrowed fleets stay open for their owner and sibling sessions.
+    if (this._ownsMcpFleet) this._mcpFleet?.beginShutdown?.()
     clearTimeout(this._mcpServersEmitTimer)
     this._mcpServersEmitTimer = null
     this._mcpFleet?.off?.('state', this._onMcpClientState)

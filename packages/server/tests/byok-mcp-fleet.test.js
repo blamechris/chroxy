@@ -6,7 +6,9 @@ import { mkdtempSync, rmSync as rmSyncFs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { recordTimerArms } from './test-helpers.js'
 import { MCPFleet, FLEET_KILL_GRACE_MS, DEFAULT_FLEET_START_CAP_MS, parseMcpToolName, mcpStateToStatus } from '../src/byok-mcp-fleet.js'
-import { MCP_STATES } from '../src/byok-mcp-client.js'
+import { MCP_STATES, MCPRemoteClient } from '../src/byok-mcp-client.js'
+import { PermissionManager } from '../src/permission-manager.js'
+import { withTrustStoreLock } from '../src/byok-mcp-trust.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const STUB = join(__dirname, 'fixtures', 'mcp-stub.mjs')
@@ -54,6 +56,125 @@ describe('MCPFleet', () => {
     } finally {
       rmSyncFs(trustDir, { recursive: true, force: true })
     }
+  })
+
+  describe('beginShutdown() attachment eligibility (#10252)', () => {
+    for (const path of ['addServer', 'setEnabled']) {
+      for (const destroyPermissions of [false, true]) {
+        it(`drops ${path} MCP trust after shutdown during DNS resolution (permissions destroyed: ${destroyPermissions}) (#10252)`, async (t) => {
+          // Keep the independent endpoint preflight off real DNS.
+          t.mock.method(MCPRemoteClient.prototype, '_refuseMetadataTarget', async () => null)
+          const lookupStarted = Promise.withResolvers()
+          const lookup = Promise.withResolvers()
+          const permissions = new PermissionManager({
+            log: silentLog(),
+            mcpTrustLookup: () => {
+              lookupStarted.resolve()
+              return lookup.promise
+            },
+          })
+          t.after(() => permissions.destroy())
+          const emit = t.mock.method(permissions, 'emit')
+          const remote = { name: 'remote', url: 'https://mcp.example.com/mcp' }
+          const fleet = makeFleet(path === 'setEnabled' ? [remote] : [], {
+            log: silentLog(), permissionManager: permissions,
+            trustStorePath: join(trustDir, 'remote.json'),
+            disabledServers: path === 'setEnabled' ? ['remote'] : [],
+          })
+          const changing = path === 'addServer'
+            ? fleet.addServer(remote)
+            : fleet.setEnabled('remote', true)
+          let result = 'unsettled'
+          changing.then((value) => { result = value })
+          await lookupStarted.promise
+          fleet.beginShutdown()
+          if (destroyPermissions) permissions.destroy()
+          await fleet.destroy()
+          lookup.resolve([{ address: '93.184.216.34', family: 4 }])
+          await new Promise((resolve) => setImmediate(resolve))
+          assert.deepEqual({
+            pending: permissions._pendingPermissions.size,
+            timers: permissions._permissionTimers.size,
+            prompts: emit.mock.calls.filter(({ arguments: args }) => args[0] === 'permission_request').length,
+            settled: result !== 'unsettled',
+          }, { pending: 0, timers: 0, prompts: 0, settled: true })
+          assert.deepEqual(result, path === 'addServer'
+            ? { added: false, status: null }
+            : { found: true, changed: false, status: null })
+          await changing
+        })
+      }
+    }
+
+    for (const path of ['start', 'add', 'parked add', 'enable']) {
+      it(`refuses ${path} after shutdown begins`, async (t) => {
+        const permissions = new PermissionManager({ log: silentLog() })
+        t.after(() => permissions.destroy())
+        const fleet = makeFleet([cfg('alpha')], {
+          log: silentLog(),
+          permissionManager: permissions,
+          trustStorePath: join(trustDir, 'closed.json'),
+          disabledServers: path === 'enable' ? ['alpha'] : [],
+        })
+        const makeClient = t.mock.method(fleet, '_makeClient')
+        const starts = fleet.clients.map((client) => t.mock.method(client, 'start'))
+        const before = fleet.clients.slice()
+        fleet.beginShutdown()
+        fleet.beginShutdown()
+        if (path === 'start') await fleet.start()
+        else if (path === 'enable') {
+          assert.equal((await fleet.setEnabled('alpha', true)).changed, false)
+          assert.deepEqual(fleet.disabledServers, ['alpha'])
+        } else {
+          assert.equal((await fleet.addServer(cfg('beta'), { parked: path === 'parked add' })).added, false)
+          assert.deepEqual(fleet.getServerStatuses().map((row) => row.name), ['alpha'])
+        }
+        assert.equal(makeClient.mock.callCount(), 0, 'no client is constructed')
+        assert.ok(starts.every((start) => start.mock.callCount() === 0), 'no client is started')
+        assert.deepEqual(fleet.clients, before)
+        assert.equal(permissions._pendingPermissions.size, 0)
+        assert.equal(permissions._permissionTimers.size, 0)
+      })
+    }
+
+    it('rechecks an add waiting for predecessor shutdown', async (t) => {
+      const fleet = makeFleet([cfg('alpha')], { log: silentLog() })
+      const predecessor = fleet.clients[0]
+      const destroy = predecessor.destroy.bind(predecessor)
+      const { promise, resolve } = Promise.withResolvers()
+      t.mock.method(predecessor, 'destroy', async () => { await promise; await destroy() })
+      const makeClient = t.mock.method(fleet, '_makeClient')
+      const removal = fleet.removeServer('alpha')
+      const adding = fleet.addServer(cfg('alpha'))
+      fleet.beginShutdown()
+      resolve()
+      await removal
+      assert.deepEqual(await adding, { added: false, status: null })
+      assert.equal(makeClient.mock.callCount(), 0)
+      assert.equal(fleet.clients.length, 0)
+      assert.deepEqual(fleet.getServerStatuses(), [])
+    })
+
+    it('does not prompt when a queued trust gate acquires its lock after shutdown', async (t) => {
+      const permissions = new PermissionManager({ log: silentLog() })
+      t.after(() => permissions.destroy())
+      const trustStorePath = join(trustDir, 'queued.json')
+      const { promise, resolve } = Promise.withResolvers()
+      const holding = withTrustStoreLock(trustStorePath, () => promise)
+      const fleet = makeFleet([cfg('alpha')], {
+        log: silentLog(), permissionManager: permissions, trustStorePath,
+      })
+      const request = t.mock.method(permissions, 'requestMcpTrust')
+      const starting = fleet.start()
+      fleet.beginShutdown()
+      permissions.destroy()
+      resolve()
+      await holding
+      await starting
+      assert.equal(request.mock.callCount(), 0)
+      assert.equal(permissions._pendingPermissions.size, 0)
+      assert.equal(permissions._permissionTimers.size, 0)
+    })
   })
 
   it('aggregates tools from multiple ready servers with mcp__<server>__<tool> namespace', async () => {

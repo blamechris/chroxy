@@ -592,6 +592,7 @@ export class PermissionManager extends EventEmitter {
     // project rule is written (a rule is keyed by project + tool, so it would
     // also apply to every other provider's session in that cwd). Default on.
     this._persistAllowAlways = persistAllowAlways !== false
+    this._destroyed = false
     this._timeoutMs = timeoutMs || DEFAULT_TIMEOUT_MS
     this._log = log || console
     // #6834 — injectable DNS resolver for the MCP-trust prompt's resolved-address
@@ -1760,9 +1761,11 @@ export class PermissionManager extends EventEmitter {
    * field it treats as optional.
    *
    * @param {{ name: string, command?: string, args?: string[], envKeys?: string[], url?: string, headerKeys?: string[], source?: string }} server
+   * @param {{ isCancelled?: () => boolean }} [options] Caller cancellation checked before prompt registration.
    * @returns {Promise<boolean>}
    */
-  async requestMcpTrust(server) {
+  async requestMcpTrust(server, { isCancelled } = {}) {
+    if (this._destroyed) return false
     const isRemote = typeof server.url === 'string' && server.url.length > 0
     const safeUrl = isRemote ? redactMcpUrl(server.url) : ''
     const source = MCP_SERVER_SOURCE_VALUES.includes(server.source) ? server.source : undefined
@@ -1778,6 +1781,7 @@ export class PermissionManager extends EventEmitter {
     const resolved = isRemote
       ? await resolveTrustAddress(safeUrl, { lookup: this._mcpTrustLookup || undefined })
       : null
+    if (this._destroyed || isCancelled?.()) return false
     return new Promise((resolve) => {
       const requestId = `mcp-trust-${this._idNonce}-${++this._permissionCounter}-${Date.now()}`
       const argv0 = Array.isArray(server.args) && server.args.length > 0 ? server.args[0] : ''
@@ -1882,6 +1886,7 @@ export class PermissionManager extends EventEmitter {
    * Clean up all resources.
    */
   destroy() {
+    this._destroyed = true
     this.clearAll()
     this.removeAllListeners()
   }
