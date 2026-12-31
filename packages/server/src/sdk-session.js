@@ -540,6 +540,34 @@ export class SdkSession extends BaseSession {
     return false
   }
 
+  // #10086: cleanup follows the provisional claim, but a terminal event cannot
+  // be discarded until that claim is admitted. Settle synchronously on refusal,
+  // before a queued send can claim the session; admission retires the old event.
+  _settleTurnTerminal(turnSeq, finish) {
+    if (this._destroying || this._turnSeq !== turnSeq || !this._hasStartingClaim()) {
+      return finish()
+    }
+    return new Promise((resolve, reject) => {
+      this._pendingTurnTerminals.add({ turnSeq, finish, resolve, reject })
+    })
+  }
+
+  _flushTurnTerminals() {
+    const finishing = []
+    for (const pending of this._pendingTurnTerminals) {
+      if (!this._destroying && this._turnSeq === pending.turnSeq && this._hasStartingClaim()) continue
+      this._pendingTurnTerminals.delete(pending)
+      try {
+        const finished = pending.finish()
+        pending.resolve(finished)
+        finishing.push(finished)
+      } catch (err) {
+        pending.reject(err)
+      }
+    }
+    if (finishing.length) return Promise.allSettled(finishing)
+  }
+
   /**
    * #9808: ask for ONE daemon-authored turn telling the model what the turn's end
    * stopped. Called once the turn has fully ended; every bound is checked here and
@@ -940,6 +968,7 @@ export class SdkSession extends BaseSession {
     // verification resolves; `interrupt()` marks them. Never one shared token: two
     // sends can verify at once (an older turn's teardown lets busy go meanwhile).
     this._pendingDecisions = new Set()
+    this._pendingTurnTerminals = new Set()
     // #10071: a Stop's `stopped` that a stopped send left unsent because another send
     // could still start then (one that claimed after the Stop). The last such send to
     // end without a turn sends it; an admission drops it (that turn started after the
@@ -1341,9 +1370,11 @@ export class SdkSession extends BaseSession {
     // nothing would otherwise clear before it leaked into the next turn's error path.
     // Only while this claim still holds it: a later claim keeps its ownership.
     const releaseClaim = () => {
-      if (this._claimOwner !== claimSeq) return
-      this._claimOwner = this._turnSeq
-      if (this._liveTurnIds.size === 0) this._clearIntentionalStop()
+      if (this._claimOwner === claimSeq) {
+        this._claimOwner = this._turnSeq
+        if (this._liveTurnIds.size === 0) this._clearIntentionalStop()
+      }
+      return this._flushTurnTerminals()
     }
     // The project-settings decision for this turn, taken before any query state is
     // set up. A folder with no trust record is decided at once; a trusted one is
@@ -1383,11 +1414,14 @@ export class SdkSession extends BaseSession {
     // releases them when it ends without a turn, or keeps them as its turn. Otherwise
     // this claim releases them, as the end of a turn does, and its caller sends a
     // Stop's owed `stopped` (`_owedStopNotice`). Returns whether it released them.
-    const endWithoutTurn = () => {
+    const endWithoutTurn = async () => {
       const anotherStarting = this._hasStartingClaim()
-      if (!anotherStarting) this._isBusy = false
-      releaseClaim()
-      if (anotherStarting) return false
+      // Keep busy and the queue while the old turn settles a held terminal
+      // (container-error classification may await). A new claim/admission made
+      // by a terminal listener owns its own busy state when we resume.
+      await releaseClaim()
+      if (anotherStarting || this._hasStartingClaim() || this._turnSeq !== turnSeqAtClaim) return false
+      this._isBusy = false
       this._permissions.clearUserStopInFlight()
       return true
     }
@@ -1395,7 +1429,7 @@ export class SdkSession extends BaseSession {
       // Stopped before the query started: the turn does not run. A Stop marks every
       // send then verifying; when another send can still start, the `stopped` is owed
       // and the last one to end without a turn reports it, once (#9241).
-      if (endWithoutTurn()) {
+      if (await endWithoutTurn()) {
         this._owedStopNotice = false
         this.emit('stopped', { stopRequested: true })
         // A send that arrived during the verification was queued: deliver it now, as the
@@ -1415,7 +1449,7 @@ export class SdkSession extends BaseSession {
     // #9242: the verification above is an await; re-ask admission before any turn state
     // or the query exists. Refused: no dispatch; follow-ups that queued meanwhile go on.
     if (!this._admitPreparedSend(sendOptions)) {
-      const released = endWithoutTurn()
+      const released = await endWithoutTurn()
       reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
       if (released && this._owedStopNotice) {
         // #10071: the last claim standing after a Stop ends without a turn: the Stop
@@ -1428,6 +1462,10 @@ export class SdkSession extends BaseSession {
     }
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
+    // #10086: traffic from the old query during folder verification is not
+    // output or an in-flight tool of this newly admitted turn.
+    this._turnOutputSeen = false
+    this._inFlightToolStarts.clear()
     // #10071: ...and owes no earlier Stop a `stopped`: this send claimed after that Stop
     // (it was not marked), so reporting it now would end this turn on the clients.
     this._owedStopNotice = false
@@ -1454,6 +1492,7 @@ export class SdkSession extends BaseSession {
     // superseded until that check resolved, and its result would be dropped as late.
     this._claimOwner = claimSeq
     const turnSeq = this._turnSeq
+    this._flushTurnTerminals()
     // The session's resume locator belongs to the newest query. Keep this
     // query's own identity even if it initializes or finishes after a timeout.
     let querySessionId = this._sdkSessionId
@@ -2157,16 +2196,6 @@ export class SdkSession extends BaseSession {
         reportTurnShells(shellOnlyResults)
         reapTurnShells()
 
-        // #10075: a superseded turn's stream was already ended for the client
-        // (its hard timeout emitted `stream_end`); one now would end the
-        // successor's stream on the client.
-        if (streamState.hasStreamStarted && !stalled() && !supersededByNewerTurn()) {
-          const outcome = outcomeFromSdkResult(msg)
-          emitGuarded('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
-          // Ended: a stall firing during the awaits below must not end it again.
-          streamState.hasStreamStarted = false
-        }
-
         // Correct any static context-window guess using the SDK's
         // authoritative per-model values. Only cache + broadcast when
         // a value actually changed to avoid thrashy writes / UI churn.
@@ -2217,6 +2246,18 @@ export class SdkSession extends BaseSession {
         // turn would own; a superseded turn reports without one.
         const contextUsageSnapshot = (heldPath || superseded || stalled()) ? null : await this._getContextUsageSnapshot()
 
+        await this._settleTurnTerminal(turnSeq, () => {
+        if (this._destroying) return
+        // #10075: a superseded turn's stream was already ended for the client
+        // (its hard timeout emitted `stream_end`); one now would end the
+        // successor's stream on the client.
+        if (streamState.hasStreamStarted && !stalled() && !successorAdmitted()) {
+          const outcome = outcomeFromSdkResult(msg)
+          emitGuarded('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
+          // Ended: a stall firing during the awaits below must not end it again.
+          streamState.hasStreamStarted = false
+        }
+
         // The stall may have fired during the snapshot: from here on this turn
         // is either still ours to end, or it is over and only reports spend.
         const endedByStall = stalled()
@@ -2226,7 +2267,7 @@ export class SdkSession extends BaseSession {
         // event" ordering. `_planAllowedPrompts` is only non-null once
         // ExitPlanMode's tool_use block has been parsed (see
         // _handleToolUseBlock's 'exit_plan' branch above).
-        if (!endedByStall && !supersededByNewerTurn() && this._inPlanMode && this._planAllowedPrompts !== null) {
+        if (!endedByStall && !successorAdmitted() && this._inPlanMode && this._planAllowedPrompts !== null) {
           emitGuarded('plan_ready', { allowedPrompts: this._planAllowedPrompts })
           this._inPlanMode = false
           this._planAllowedPrompts = null
@@ -2240,9 +2281,9 @@ export class SdkSession extends BaseSession {
         // the session now: BaseSession would word it with that turn's Stop
         // flags (`endedByStop`) and count it as that turn's terminal result,
         // and a client would take it as that turn's end. Decided here, with no
-        // await between the check and the emit below, so a successor that
-        // claims the session at any earlier point is seen.
-        if (endedByStall || supersededByNewerTurn()) {
+        // await between the check and the emit below. A provisional claim has
+        // resolved before this disposition runs; only admission retires it.
+        if (endedByStall || successorAdmitted()) {
           // The provider billed this turn, so its cost and usage are still
           // reported, on an event that is not a turn end. The synthetic stall
           // result carried `cost: null`, so nothing was counted for the turn
@@ -2318,7 +2359,9 @@ export class SdkSession extends BaseSession {
         // (the `background_task_ended_with_turn` error above) instead of
         // leaving the loss silent. Exempting on this path needs the query
         // kept alive past `result`, which is a much larger change.
-        if (!supersededByNewerTurn() && !stalled()) this._clearMessageState({ completion: 'normal' }) // #7376
+        if (!successorAdmitted() && !stalled()) this._clearMessageState({ completion: 'normal' }) // #7376
+
+        })
 
         // #8300: the prompt is answered — release the streaming input so the
         // SDK closes the CLI's stdin and the process exits once idle. With
@@ -2911,26 +2954,32 @@ export class SdkSession extends BaseSession {
       if (timerFinish) {
         try { await timerFinish } catch { /* logged where it was started */ }
       }
+      // Capture the cause before classification can await: a later Stop did
+      // not cause an error that had already arrived.
+      const wasIntentionalStop = !successorAdmitted() && this._intentionalStop
+      const userStopEndedTurn = this._permissions.isUserStopInFlight()
+      // Retain the terminal disposition before classification can await. A
+      // refusal waits for it before releasing busy or queued successors.
+      await this._settleTurnTerminal(turnSeq, async () => {
+      if (this._destroying) return
+      const containerGone = (!stalled() && !successorAdmitted()
+        && !wasIntentionalStop && !spawnRefused && !(closedAfterResult && isQueryCloseError(err)))
+        ? await this._classifyContainerFailure(err) : null
       // #10059: a stall already ended this turn for the client (stream_end,
       // synthetic result, error). Its query's teardown error is not reported.
       // #10083: not for a superseded turn: its stream already ended for the
       // client (hard timeout), and this one would end the successor's.
-      if (streamState.hasStreamStarted && !supersededByNewerTurn()) {
+      if (streamState.hasStreamStarted && !successorAdmitted()) {
         emitGuarded('stream_end', { messageId })
       }
       // #4881: capture-and-clear before any branch so the flag never leaks
       // past this turn even when _destroying short-circuits the emits below.
       // Mirrors CliSession._handleChildClose (#4602).
       // A superseded turn leaves the Stop flag to the turn it belongs to.
-      const wasIntentionalStop = supersededByNewerTurn() ? false : this._consumeIntentionalStop()
-      // #8430: whether the USER's Stop is what ended this turn is decided NOW, with
-      // `wasIntentionalStop`. The failure handling below can await (container
-      // classification), and a Stop that lands during that await did not end a turn
-      // that had already failed.
-      const userStopEndedTurn = this._permissions.isUserStopInFlight()
+      if (!successorAdmitted() && wasIntentionalStop) this._consumeIntentionalStop()
       if (wasIntentionalStop) endedByUserStop = true
       if (!this._destroying && !stalled()) {
-        if (supersededByNewerTurn()) {
+        if (successorAdmitted()) {
           // #10083: a superseded turn is over for the client (its hard timeout
           // ended it); a late `error` would surface in the successor's turn, so
           // none is emitted. Its admission verdict is bookkeeping, not a turn
@@ -2974,17 +3023,9 @@ export class SdkSession extends BaseSession {
           // shape instead of a second hand-rolled copy.
           this._refuseTurnBeforeDispatch(err, sendOptions, this._log || log)
         } else {
-          // #7599: let a containerized subclass classify this turn failure as a
-          // vanished container (a distinct, recoverable state) before the
-          // generic query-error surface. Base returns null; DockerSdkSession
-          // probes the container and returns a CONTAINER_VANISHED payload.
-          const containerGone = await this._classifyContainerFailure(err)
-          // #7599: _classifyContainerFailure can await a real `docker exec` probe
-          // (up to 10s). A destroy() landing in that window has already torn the
-          // session down and removed its listeners, so emitting here would fire
-          // on a dead EventEmitter (Node throws on an unhandled 'error'). Re-check
-          // teardown after the await before surfacing anything.
-          if (this._destroying || supersededByNewerTurn()) {
+          // Classification ran before settlement. Re-check teardown and admission
+          // before surfacing its payload.
+          if (this._destroying || successorAdmitted()) {
             // fall through to _clearMessageState below; destroy() owns the UX
             // (#10083: a successor that claimed the session during the await owns it)
             if (!this._destroying) (this._log || log).debug(`Superseded turn's query error not surfaced: ${err?.message || err}`)
@@ -3029,7 +3070,7 @@ export class SdkSession extends BaseSession {
       // and a CLI process that exited under the query leaves them cut off by the
       // exit; neither is a failed command. Any other throw has no considered
       // cause and keeps the generic sweep.
-      if (!supersededByNewerTurn() && !stalled()) {
+      if (!successorAdmitted() && !stalled()) {
         this._clearMessageState({
           ...(wasIntentionalStop
             ? { terminatedReason: 'user_stop' }
@@ -3037,6 +3078,7 @@ export class SdkSession extends BaseSession {
           userStop: userStopEndedTurn,
         })
       }
+      })
     } finally {
       // #10059: the query is over, so a stall marker for this turn has nothing left to guard.
       // #10059: the marker is dropped by the last statement of this block.
@@ -4616,6 +4658,7 @@ export class SdkSession extends BaseSession {
    */
   destroy() {
     this._destroying = true
+    this._flushTurnTerminals()
     this._deniedToolMessages.clear() // #8936
     if (this._drainingTurn) this._endDrain(this._drainingTurn)
     // #5936: tear down the shared outgoing queue silently — no message_dequeued

@@ -1,0 +1,258 @@
+import { describe, it, mock } from 'node:test'
+import assert from 'node:assert/strict'
+
+// Park B at the real send precondition, after its busy claim but before admission.
+const realSources = await import('../src/claude-setting-sources.js')
+let verify
+let holdVerification = false
+mock.module('../src/claude-setting-sources.js', {
+  namedExports: {
+    ...realSources,
+    projectSettingsDecidedWithoutScan: () => holdVerification ? null : false,
+    projectSettingsAllowedAsync: () => new Promise((resolve) => { verify = resolve }),
+  },
+})
+const { SdkSession } = await import('../src/sdk-session.js')
+
+function gate() {
+  let release
+  const promise = new Promise((resolve) => { release = resolve })
+  return { promise, release }
+}
+
+async function until(condition) {
+  const deadline = Date.now() + 2000
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('fixture did not reach its checkpoint')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+// Let a released generator reach its terminal handling without requiring its
+// send promise to finish: a fix may hold that handling for B's verdict.
+const settle = async () => {
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+}
+const init = { type: 'system', subtype: 'init', session_id: 'sdk-claim', model: 'claude-x', tools: [] }
+const delta = { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'A traffic' } } }
+const lateTool = {
+  type: 'stream_event',
+  event: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'a-late-tool', name: 'Read', input: {} } },
+}
+const result = (cost, stopped = false) => ({
+  type: 'result', subtype: stopped ? 'error_during_execution' : 'success',
+  session_id: 'sdk-claim', is_error: stopped, num_turns: 1, duration_ms: 5,
+  ...(stopped ? { terminal_reason: 'aborted_streaming' } : { stop_reason: 'end_turn' }),
+  total_cost_usd: cost, usage: { input_tokens: 10, output_tokens: 5 },
+})
+
+describe('terminal ownership while a successor verifies its folder (#10086)', () => {
+  for (const terminal of ['result', 'throw']) {
+    for (const verdict of ['refused', 'admitted']) {
+      for (const order of ['A first', 'verdict first']) {
+        it(`${terminal}, B ${verdict}, ${order}`, async (t) => {
+          holdVerification = false
+          verify = null
+          const session = new SdkSession({ cwd: '/tmp' })
+          session._fetchSupportedModels = () => {}
+          const traffic = gate()
+          const endA = gate()
+          const endB = gate()
+          let calls = 0
+          let terminalReached = false
+          session._callQuery = () => {
+            const index = calls++
+            const gen = (async function* () {
+              yield init
+              if (index === 0) {
+                yield delta
+                await traffic.promise
+                yield delta
+                yield lateTool
+                await endA.promise
+                terminalReached = true
+                if (terminal === 'throw') throw new Error('A claim-window failure')
+                yield result(0.03)
+              } else {
+                await endB.promise // B has no output before its Stop.
+                yield result(0.04, true)
+              }
+            })()
+            return { [Symbol.asyncIterator]: () => gen, interrupt: async () => {}, close: () => {} }
+          }
+          const events = []
+          for (const name of ['stream_start', 'stream_end', 'result', 'late_turn_cost', 'error', 'stopped', 'tool_start', 'tool_result']) {
+            session.on(name, (data) => events.push({ name, ...data }))
+          }
+          let aDone
+          let bDone
+          t.after(async () => {
+            session.destroy()
+            verify?.(false)
+            traffic.release()
+            endA.release()
+            endB.release()
+            await Promise.all([aDone, bDone])
+          })
+          aDone = session.sendMessage('A')
+          await until(() => events.some((e) => e.name === 'stream_start'))
+          const aId = session._currentMessageId
+          session._handleHardTimeout(aId, true)
+          assert.equal(session._isBusy, false, 'A hard timeout releases busy without a result')
+          assert.equal(events.filter((e) => e.name === 'result').length, 0)
+          const afterTimeout = events.length
+
+          holdVerification = true
+          const admit = session._admitPreparedSend.bind(session)
+          session._admitPreparedSend = (options) => verdict === 'admitted' && admit(options)
+          bDone = session.sendMessage('B')
+          await until(() => verify !== null)
+          assert.notEqual(session._claimOwner, session._turnSeq, 'B only holds a provisional claim')
+          session.sendMessage('C')
+          assert.equal(session._outgoingQueue.length, 1)
+          traffic.release()
+          await until(() => events.some((e) => e.name === 'tool_start' && e.toolUseId === 'a-late-tool'))
+          assert.equal(session._turnOutputSeen, true, 'A traffic reached output tracking during the claim')
+
+          if (order === 'A first') {
+            endA.release()
+            await until(() => terminalReached)
+            await settle()
+            assert.equal(events.slice(afterTimeout).filter((e) => ['result', 'late_turn_cost', 'stream_end', 'error'].includes(e.name)).length, 0,
+              'terminal disposition waits for the provisional claim to resolve')
+          }
+          assert.equal(calls, 1, 'no early C or B query during verification')
+          assert.equal(session._outgoingQueue.length, 1, 'C stays queued until the verdict')
+          session.clearOutgoingQueue() // C is only a cleanup-ownership sentinel.
+          verify(false) // Folder settings are disallowed; admission is decided separately.
+          await until(() => verdict === 'admitted' ? calls === 2 : !session._isBusy)
+
+          if (verdict === 'admitted') {
+            const bId = session._currentMessageId
+            assert.notEqual(bId, aId)
+            const outputAtAdmission = session._turnOutputSeen
+            const toolsAtAdmission = [...session._inFlightToolStarts.keys()]
+            session.markStopRequested()
+            await session.interrupt()
+            endA.release()
+            await aDone
+            const beforeBEnd = events.slice(afterTimeout)
+            assert.equal(beforeBEnd.filter((e) => e.name === 'result').length, 0, "A cannot consume B's live notice")
+            assert.equal(beforeBEnd.filter((e) => e.name === 'stream_end' || e.name === 'error').length, 0, "A cannot end or report an error into B")
+            assert.equal(session._isBusy, true)
+            assert.equal(session._currentMessageId, bId)
+            assert.equal(session._turnResultEmitted, false)
+            assert.equal(session._stopMarkerArmed, true, "A leaves B's Stop marker armed")
+            assert.equal(session._stopRequestedThisTurn, true, "A leaves B's Stop request intact")
+            assert.equal(outputAtAdmission, false, 'B starts tracking output at admission')
+            assert.deepEqual(toolsAtAdmission, [], 'A tool starts do not carry into B')
+            endB.release()
+            await bDone
+            const results = events.slice(afterTimeout).filter((e) => e.name === 'result')
+            assert.equal(results.length, 1, 'one live notice, from B alone')
+            assert.equal(results[0].declarationTurnId, bId)
+            assert.equal(results[0].turnOutcome, 'stopped_before_output')
+            assert.equal(results[0].endedByStop, undefined, 'A cannot turn B into a Stop after output')
+            assert.equal(events.filter((e) => e.name === 'stopped').length, 1)
+          } else {
+            endA.release()
+            await Promise.all([aDone, bDone])
+            const ended = events.slice(afterTimeout)
+            if (terminal === 'result') {
+              const results = ended.filter((e) => e.name === 'result')
+              assert.equal(results.length, 1, 'A gets exactly one client-visible result after refusal')
+              assert.equal(results[0].declarationTurnId, aId)
+              assert.equal(results[0].cost, 0.03)
+              assert.equal(ended.filter((e) => e.name === 'late_turn_cost').length, 0)
+            } else {
+              assert.equal(ended.filter((e) => e.name === 'stream_end').length, 1, 'A gets its terminal stream_end after refusal')
+              const errors = ended.filter((e) => e.name === 'error')
+              assert.equal(errors.length, 1, 'A gets exactly one terminal error after refusal')
+              assert.equal(errors[0].declarationTurnId, aId)
+              assert.ok(errors[0].message.includes('A claim-window failure'))
+              assert.equal(ended.filter((e) => e.name === 'result').length, 0)
+            }
+          }
+          const billed = events.filter((e) => (e.name === 'result' || e.name === 'late_turn_cost') && e.cost === 0.03)
+          assert.equal(billed.length, terminal === 'result' ? 1 : 0, 'A provider spend is counted exactly once; throws invent no spend')
+        })
+      }
+    }
+  }
+})
+
+it('a refused claim waits for A\'s slow error classification before releasing queued C', async (t) => {
+  holdVerification = false
+  verify = null
+  const session = new SdkSession({ cwd: '/tmp' })
+  session._fetchSupportedModels = () => {}
+  const endA = gate()
+  const classification = gate()
+  const endC = gate()
+  let calls = 0
+  let threw = false
+  let classifying = false
+  const trace = []
+  session._classifyContainerFailure = async () => {
+    classifying = true
+    await classification.promise
+    return null
+  }
+  session._callQuery = () => {
+    const index = calls++
+    trace.push(index === 0 ? 'A query' : 'C query')
+    return (async function* () {
+      yield init
+      if (index === 0) {
+        yield delta
+        await endA.promise
+        threw = true
+        throw new Error('A slow-classified failure')
+      }
+      await endC.promise
+      yield result(0.04)
+    })()
+  }
+  session.on('error', (e) => trace.push(e.message))
+  let aDone
+  let bDone
+  t.after(async () => {
+    session.destroy()
+    verify?.(false)
+    endA.release()
+    classification.release()
+    endC.release()
+    await Promise.all([aDone, bDone])
+  })
+  aDone = session.sendMessage('A')
+  await until(() => session._turnOutputSeen)
+  session._handleHardTimeout(session._currentMessageId, true)
+  holdVerification = true
+  const admit = session._admitPreparedSend.bind(session)
+  let refuseB = true
+  session._admitPreparedSend = (options) => {
+    if (!refuseB) return admit(options)
+    refuseB = false
+    return false
+  }
+  bDone = session.sendMessage('B')
+  await until(() => verify !== null)
+  session.sendMessage('C')
+  endA.release()
+  await until(() => threw)
+  await settle()
+  holdVerification = false // C can admit immediately once it leaves the queue.
+  verify(false)
+  await until(() => classifying || calls === 2)
+  await settle()
+  assert.equal(calls, 1, 'C cannot overtake A\'s pending terminal classification after B refuses')
+  assert.equal(session._isBusy, true, 'busy protects the terminal disposition until classification completes')
+  classification.release()
+  await Promise.all([aDone, bDone])
+  await until(() => calls === 2)
+  assert.ok(trace.indexOf('A slow-classified failure') < trace.indexOf('C query'), 'A reports its failure before C starts')
+  assert.equal(trace.filter((e) => e === 'A slow-classified failure').length, 1)
+  endC.release()
+  await until(() => session._liveTurnIds.size === 0)
+})
