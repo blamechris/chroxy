@@ -986,8 +986,16 @@ export class CodexAppServerSession extends BaseSession {
       if (!(thread.reasoningEffort === null || this._readModelId(thread.reasoningEffort))) return
       this.bootedModel = thread.model
       this._bootedReasoningEffort = thread.reasoningEffort
-      this._setNativeSettingsUnverified(false)
-      this._nativeResumePersist?.()
+      // Serialize verified settings before announcing resume availability.
+      // A failed or missing writer must leave the live capability unverified.
+      let persisted = false
+      this._nativeSettingsUnverified = false
+      try {
+        persisted = this._nativeResumePersist?.() === true
+      } finally {
+        this._nativeSettingsUnverified = true
+      }
+      if (persisted) this._setNativeSettingsUnverified(false)
     } catch { /* retain unverified state rather than invent a settings echo */ }
   }
 
