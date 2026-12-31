@@ -260,3 +260,155 @@ describe('Task never promotes a cancelled child\'s partial reply to success (#10
     assert.equal(events.find((e) => e.name === 'tool_result').payload.terminatedReason, undefined)
   })
 })
+
+
+// Exercise the real child turn; only the provider stream and tool IO are fake.
+function configureTask(parent, configureChild = () => {}) {
+  const register = parent._subagentSessions.set.bind(parent._subagentSessions)
+  parent._subagentSessions.set = (id, child) => {
+    configureChild(child)
+    return register(id, child)
+  }
+}
+
+function executeTask(parent) {
+  return parent._executeToolBlock({
+    block: { type: 'tool_use', id: 'task', name: 'Task', input: { prompt: 'work' } },
+    messageId: 'parent', decision: { behavior: 'allow' },
+  })
+}
+
+function taskResults(events) {
+  return events.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === 'task')
+}
+
+describe('A: Task non-fatal warnings (#10267)', () => {
+  it('returns the summary after the real tool-round cap warning', { timeout: 3000 }, async (t) => {
+    const parent = sessionFor(t)
+    const events = capture(parent)
+    const childEvents = []
+    configureTask(parent, (child) => {
+      child.on('error', (e) => childEvents.push(e))
+      child._dispatchBuiltinTool = async () => ({ content: 'tool completed', isError: false })
+    })
+    let calls = 0
+    parent._client = { messages: { stream: ({ tools }) => {
+      calls++
+      const summary = !tools?.length
+      const content = summary ? [{ type: 'text', text: 'Completed summary.' }]
+        : [{ type: 'tool_use', id: `read-${calls}`, name: 'Read', input: { file_path: '/tmp/example.txt' } }]
+      return {
+        async *[Symbol.asyncIterator]() {
+          if (summary) yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Completed summary.' } }
+        },
+        async finalMessage() { return { stop_reason: summary ? 'end_turn' : 'tool_use', content, usage: USAGE } },
+      }
+    } } }
+    const result = await executeTask(parent)
+    assert.equal(calls, 26, '25 tool rounds and one summary round')
+    assert.equal(childEvents.length, 1)
+    assert.equal(childEvents[0].code, 'MAX_TOOL_ROUNDS_REACHED')
+    assert.equal(childEvents[0].fatal, false)
+    assert.equal(taskResults(events).length, 1)
+    assert.equal(result.content, 'Completed summary.')
+    assert.equal(result.is_error, false)
+    assert.equal(taskResults(events)[0].payload.isError, false)
+  })
+
+  it('a non-fatal warning does not mask a subsequent fatal error', { timeout: 2000 }, async (t) => {
+    const parent = sessionFor(t)
+    configureTask(parent, (child) => {
+      child.on('stream_delta', () => child.emit('error', {
+        message: 'tool-round warning', code: 'MAX_TOOL_ROUNDS_REACHED', fatal: false,
+      }))
+    })
+    parent._client = { messages: { stream: () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: PARTIAL } }
+        throw Object.assign(new Error('provider temporarily unavailable'), { status: 500 })
+      },
+      async finalMessage() { throw new Error('failed stream must not finish') },
+    }) } }
+    const result = await executeTask(parent)
+    assert.equal(result.is_error, true)
+    assert.equal(result.content, 'Subagent failed: provider temporarily unavailable')
+  })
+})
+
+describe('B: Task summaries exclude thinking', () => {
+  for (const interrupted of [true, false]) {
+    for (const answer of [PARTIAL, '']) {
+      it(`${interrupted ? 'interrupted' : 'completed'} child with ${answer ? 'thinking and text' : 'only thinking'}`, { timeout: 2000 }, async (t) => {
+        const parent = sessionFor(t)
+        const events = capture(parent)
+        let child
+        configureTask(parent, (value) => { child = value })
+        const thought = 'thinking-only fixture'
+        parent._client = { messages: { stream: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }
+            yield { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: thought } }
+            yield { type: 'content_block_stop', index: 0 }
+            if (answer) yield { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: answer } }
+            if (interrupted) { child.interrupt(); throw new APIUserAbortError() }
+          },
+          async finalMessage() {
+            return { stop_reason: 'end_turn', content: [
+              { type: 'thinking', thinking: thought, signature: 'fixture' },
+              ...(answer ? [{ type: 'text', text: answer }] : []),
+            ], usage: USAGE }
+          },
+        }) } }
+        const result = await executeTask(parent)
+        assert.equal(taskResults(events).length, 1)
+        assert.ok(events.some((e) => e.name === 'agent_event' && e.payload.type === 'stream_delta'
+          && e.payload.payload.thinking === true && e.payload.payload.delta === thought), 'thinking still reaches its own UI stream')
+        const expected = interrupted
+          ? `Subagent terminated (user_stop).${answer ? `\n\nPartial assistant output:\n${answer}` : ''}`
+          : answer || 'Subagent finished without producing any output text.'
+        assert.equal(result.content, expected, 'only assistant answer text enters the Task result')
+        assert.equal(result.is_error, interrupted || !answer)
+        assert.equal(taskResults(events)[0].payload.result, expected)
+      })
+    }
+  }
+})
+
+describe('C: Task cancellation during a tool unwinds normally', () => {
+  for (const path of ['parent Stop', 'per-Task cancelActivity', 'child Stop']) {
+    it(path, { timeout: 2000 }, async (t) => {
+      const parent = sessionFor(t)
+      const events = capture(parent)
+      parent._isBusy = true
+      parent._abortController = new AbortController()
+      const childResults = []
+      configureTask(parent, (child) => {
+        let destroyed = false
+        const destroy = child.destroy.bind(child)
+        child.destroy = async () => { destroyed = true; return destroy() }
+        child.on('result', (e) => {
+          assert.equal(destroyed, false, 'child emits its result before cleanup destroys it')
+          childResults.push(e)
+        })
+        child._dispatchBuiltinTool = async () => {
+          if (path === 'parent Stop') parent.interrupt()
+          else if (path === 'per-Task cancelActivity') assert.deepEqual(await parent.cancelActivity('task'), { ok: true })
+          else child.interrupt()
+          return { content: 'Tool unwound normally', isError: false }
+        }
+      })
+      parent._client = { messages: { stream: () => stream('tools') } }
+      const result = await executeTask(parent)
+      assert.equal(childResults.length, 1, 'normal sendMessage return with one result event')
+      assert.equal(childResults[0].interrupted, true)
+      const reason = path === 'per-Task cancelActivity' ? 'parent_stop' : 'user_stop'
+      assert.equal(taskResults(events).length, 1, 'exactly one Task result')
+      assert.equal(taskResults(events)[0].payload.terminatedReason, reason)
+      assert.equal(taskResults(events)[0].payload.isError, true)
+      assert.equal(result.is_error, true)
+      assert.equal(result.content, `Subagent terminated (${reason}).\n\nPartial assistant output:\n${PARTIAL}`)
+      assert.equal(parent._subagentSessions.size, 0)
+      assert.equal(parent._activeAgents.size, 0)
+    })
+  }
+})

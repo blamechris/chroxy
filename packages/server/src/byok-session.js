@@ -2572,7 +2572,7 @@ export class ClaudeByokSession extends BaseSession {
     }
 
     child.on('stream_delta', (e) => {
-      if (typeof e?.delta === 'string') textChunks.push(e.delta)
+      if (!e?.thinking && typeof e?.delta === 'string') textChunks.push(e.delta)
       // #5016: forward the child's stream_delta to the parent so the
       // dashboard can render its assistant text as a nested sub-bubble.
       this._emitAgentEvent(toolUseId, 'stream_delta', e)
@@ -2591,9 +2591,9 @@ export class ClaudeByokSession extends BaseSession {
     })
     child.on('error', (e) => {
       if (e?.code === 'ABORT') childTerminatedReason = e.terminatedReason || child._toolAbortReason()
-      // First error wins — capture the message but DON'T resolve yet,
-      // wait for the eventual stream_end so usage still folds in.
-      if (!childError) childError = e?.message || 'subagent failed'
+      // First fatal error wins — non-fatal warnings can precede a successful
+      // summary. Wait for stream_end so usage still folds in.
+      if (e?.fatal !== false && !childError) childError = e?.message || 'subagent failed'
     })
     child.on('stream_end', (e) => {
       // A thinking block's own stream_end closes that block, not the turn.
