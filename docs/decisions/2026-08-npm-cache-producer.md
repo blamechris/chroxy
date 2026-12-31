@@ -185,4 +185,12 @@ all events, matching the release image. It declares `cache: npm` with the same
 for the persistent self-hosted pool. Pushes to `main` can therefore produce the
 Windows cache that PRs read; PR writes still stay in their isolated ref scope.
 The earlier Windows cache observations above describe the pre-move routing.
-`Desktop Rust Tests (Windows)` stays self-hosted and same-repo only.
+At this point, `Desktop Rust Tests (Windows)` remained self-hosted and same-repo only.
+
+### 2026-12-30: Windows desktop Rust CI moves to hosted Windows
+
+`Desktop Rust Tests (Windows)` now runs on a fresh GitHub-hosted `windows-latest`
+VM, retaining its same-repo/push gate. It restores no cargo cache: a restored
+cache broke the hosted macOS Tauri build in #10275. Both Windows jobs now select
+their hosted image directly, so the unused `runner-target.outputs.winrunner`
+output and its self-hosted Windows routing have been removed.

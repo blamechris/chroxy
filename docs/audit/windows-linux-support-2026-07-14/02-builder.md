@@ -53,7 +53,7 @@ Live smoke tests: `node src/cli.js --help` → clean; `node src/cli.js doctor` �
 ### CI hardening
 - **`.github/workflows/ci.yml:748-784` — `desktop-tests` runs `cargo test` on the self-hosted macOS runner only.** [S, ~2h] Add a `windows-latest` `cargo check --target x86_64-pc-windows-msvc` to per-PR CI.
 
-  Update (2026-12-30): `desktop-tests` now runs on GitHub-hosted `macos-15` for every event, including fork PRs. `desktop-tests-windows` runs `cargo test --locked` on self-hosted `chroxy-win` for same-repo events only; the statement above records the audit-time gap.
+  Update (2026-12-30): `desktop-tests` now runs on GitHub-hosted `macos-15` for every event, including fork PRs. `desktop-tests-windows` runs `cargo test --locked` on a fresh GitHub-hosted `windows-latest` VM for same-repo events only, without a cargo cache; the statement above records the audit-time gap.
 
 ## 3. Build/toolchain requirements for a Windows installer
 

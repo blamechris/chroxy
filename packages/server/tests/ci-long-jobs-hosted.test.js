@@ -34,7 +34,7 @@ const LONG_JOBS = ['server-tests', 'dashboard-tests', 'scripts-tests']
 const STANDARD_HOSTED_LABELS = new Set(['ubuntu-24.04', 'ubuntu-latest', 'windows-latest', 'macos-latest', 'macos-15'])
 
 // runner-target outputs that jobs consume as `runs-on`, in ci.yml ONLY.
-const ROUTED_OUTPUTS = ['runner', 'winrunner']
+const ROUTED_OUTPUTS = ['runner']
 const routedExpression = name => `\${{ fromJSON(needs.runner-target.outputs.${name}) }}`
 
 // The ONE spelling of a resolve-step output write this file can read.
@@ -264,13 +264,61 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
       'TAP artifacts must use runner-local temporary paths')
   })
 
-  it('Desktop Rust Tests (Windows) stays self-hosted and same-repo only', () => {
+  it('Desktop Rust Tests (Windows) runs on standard windows-latest and stays same-repo only', () => {
     const job = ciJobs.find(j => j.id === 'desktop-tests-windows')
     assert.ok(job, 'expected Windows desktop job')
-    assert.equal(jobLevelRunsOn(job.body), '[self-hosted, Windows, X64, chroxy-win]')
+    assert.equal(jobLevelRunsOn(job.body), 'windows-latest')
     assert.deepEqual(code(job.body).filter(l => /^ {4}if:/.test(l)), [
       "    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository",
     ])
+  })
+
+  it('Desktop Rust Tests (Windows) keeps its cold-build budget, shell and commands', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests-windows')
+    assert.ok(job, 'expected Windows desktop job')
+    assert.deepEqual(code(job.body).filter(l => /^ {4}timeout-minutes:/.test(l)), [
+      '    timeout-minutes: 25',
+    ])
+    assert.equal(jobShell(job.body), 'powershell')
+    assert.ok(code(job.body).some(l => l.trim() === 'working-directory: packages/desktop/src-tauri'))
+    assert.ok(code(job.body).some(l => l.trim() === 'run: cargo test --locked'))
+    assert.ok(code(job.body).some(l => l.trim() === 'run: New-Item -ItemType Directory -Force -Path server-bundle, ../dist | Out-Null'))
+  })
+
+  it('Desktop Rust Tests (Windows) discards checkout credentials and keeps read-only SHA-pinned actions', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests-windows')
+    const checkout = job?.steps.find(s => code(s).some(l => l.includes('actions/checkout@')))
+    assert.ok(checkout, 'expected Windows desktop checkout')
+    assert.equal(stepInput(checkout, 'persist-credentials'), 'false')
+    assert.ok(code(job.body).filter(l => /uses:/.test(l)).every(l => /@[a-f0-9]{40}(?:\s|$)/.test(l)),
+      'Windows desktop actions must stay SHA-pinned')
+    assert.ok(!code(job.body).some(l => /\bsecrets\s*[.\[]/.test(l)), 'Windows desktop must not use secrets')
+    assert.ok(/^permissions:\n  contents: read\n/m.test(workflows.find(w => w.name === 'ci.yml').text),
+      'CI must keep workflow-level contents: read')
+  })
+
+  it('Desktop Rust Tests (Windows) starts without a cargo cache', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests-windows')
+    assert.ok(job, 'expected Windows desktop job')
+    assert.deepEqual(job.steps.filter(s => code(s).some(l => /uses:.*(?:actions\/cache(?:\/[^@\s]+)?|rust-cache)@/.test(l))).map(s => s[0]), [],
+      'start cold: a restored cargo cache broke the hosted macOS Tauri build in #10275')
+  })
+
+  it('no workflow retains winrunner or routes to a self-hosted Windows runner', () => {
+    const offenders = []
+    for (const { file, job } of allJobs) {
+      const lines = code(job.body)
+      if (lines.some(l => /\b(?:winrunner|chroxy-win)\b/.test(l)) ||
+          (/\bself-hosted\b/i.test(job.runsOn) && /\bWindows\b/i.test(job.runsOn))) {
+        offenders.push(`${file}: ${job.id}`)
+      }
+    }
+    for (const { name, raw } of [...trusted, ...fork]) {
+      if (/\bself-hosted\b/i.test(raw) && /\bWindows\b/i.test(raw)) {
+        offenders.push(`ci.yml: runner-target output ${name}`)
+      }
+    }
+    assert.deepEqual(offenders, [], `retired Windows routing remains: ${offenders.join(', ')}`)
   })
 
   it('runner-target no longer exposes a longrunner output', () => {

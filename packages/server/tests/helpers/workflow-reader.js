@@ -60,7 +60,6 @@ export const ROUTED_RUNNER_OUTPUTS = [
   // (The three long Linux jobs used to route through a `longrunner` output — the
   // #7471 X64 pin. They are GitHub-hosted for every event now and do not route;
   // ci-long-jobs-hosted.test.js holds them there.)
-  'needs.runner-target.outputs.winrunner',
 ]
 
 /**

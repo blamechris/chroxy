@@ -322,19 +322,16 @@ export function serverTestInvocations(workflows) {
  * used to fall back to "match on name alone", which is the exact loophole
  * this field exists to close, just moved one level down into the fallback
  * path instead of removed). ci.yml's real Windows job runs on the literal
- * `runs-on: windows-latest` (GitHub-hosted since #10016). The `winrunner`
- * spelling is still accepted because `runner-target` keeps that output for a
- * Windows job that routes through it (`runs-on: ${{
- * fromJSON(needs.runner-target.outputs.winrunner) }}`, resolved at run time,
- * which a static YAML read cannot evaluate), and `chroxy-win` for a job that
- * names the self-hosted pool directly. Matched against `cleanRunsOn()`'s comment-stripped value, so a
+ * `runs-on: windows-latest` (GitHub-hosted since #10016). The exemption pins
+ * that hosted image; retired self-hosted Windows routing is not accepted.
+ * Matched against `cleanRunsOn()`'s comment-stripped value, so a
  * comment claiming (or denying) Windows cannot forge — or defeat — the match.
  */
 export const RIPGREP_EXEMPT = [
   {
     workflow: 'ci.yml',
     job: 'Server Windows Tests',
-    runsOn: /winrunner|windows-latest|chroxy-win|\bWindows\b/,
+    runsOn: /^\s*runs-on:\s*windows-latest$/,
     reason:
       'runs the derived Windows test set via scripts/run-windows-tests.mjs, not `npm test`; both ' +
       'rg-dependent files self-skip on win32 (POSIX_ONLY in grep-argv-injection.test.js, the ' +
@@ -455,6 +452,16 @@ describe('every workflow job that runs the server test suite installs ripgrep fi
  * uses for `partitionGaps`.
  */
 describe('ripgrepGaps reports each defect it exists to find (#8160)', () => {
+  it('does not exempt retired Windows runner labels or outputs', () => {
+    for (const runsOn of [
+      'runs-on: [self-hosted, Windows, X64, chroxy-win]',
+      'runs-on: ${{ fromJSON(needs.runner-target.outputs.winrunner) }}',
+    ]) {
+      const invocations = [{ workflow: 'ci.yml', job: 'Server Windows Tests', hasRipgrepBefore: false, runsOn }]
+      assert.deepEqual(ripgrepGaps(invocations).missing, ['Server Windows Tests (ci.yml)'])
+    }
+  })
+
   it('CONTROL: ripgrep-first + a documented exemption reports nothing', () => {
     const invocations = [
       { workflow: 'ci.yml', job: 'Server Tests', kind: 'npm-test', hasRipgrepBefore: true },
@@ -462,11 +469,11 @@ describe('ripgrepGaps reports each defect it exists to find (#8160)', () => {
         workflow: 'ci.yml',
         job: 'Server Windows Tests',
         kind: 'windows-derived-runner',
-        runsOn: 'runs-on: ${{ fromJSON(needs.runner-target.outputs.winrunner) }}',
+        runsOn: 'runs-on: windows-latest',
         hasRipgrepBefore: false,
       },
     ]
-    const exempt = [{ workflow: 'ci.yml', job: 'Server Windows Tests', runsOn: /winrunner/, reason: 'test fixture' }]
+    const exempt = [{ workflow: 'ci.yml', job: 'Server Windows Tests', runsOn: /^\s*runs-on:\s*windows-latest$/, reason: 'test fixture' }]
     assert.deepEqual(ripgrepGaps(invocations, exempt), { missing: [], staleExemptions: [] })
   })
 
