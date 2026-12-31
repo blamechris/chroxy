@@ -262,10 +262,11 @@ export function FileBrowserPanel() {
   const symbolsSnapshot = useConnectionStore(s => s.symbols)
   const symbolsLoading = useConnectionStore(s => s.symbolsLoading)
   const ideEnabled = useConnectionStore(s => s.serverCapabilities.ide === true)
+  const activeSessionId = useConnectionStore(s => s.activeSessionId)
   const fileBrowserPendingOpen = useConnectionStore(s => s.fileBrowserPendingOpen)
   // Keep the mount's handoff through StrictMode's effect replay. A later real
   // remount must restore with a fresh read instead of replaying old content.
-  const initialChatOpen = useRef(fileBrowserPendingOpen?.content && fileBrowserPendingOpen !== lastActedPendingOpen
+  const initialChatOpen = useRef(fileBrowserPendingOpen?.sessionId === activeSessionId && fileBrowserPendingOpen?.content && fileBrowserPendingOpen !== lastActedPendingOpen
     ? fileBrowserPendingOpen : null)
   // #7314 — follow mode: the toggle's state, and the manual-navigation pause.
   const followEnabled = useFollowModeStore(s => s.enabled)
@@ -289,7 +290,6 @@ export function FileBrowserPanel() {
   const [error, setError] = useState<string | null>(null)
 
   // Restore selected file from session state (persists across tab switches)
-  const activeSessionId = useConnectionStore(s => s.activeSessionId)
   const initialChatOpenSession = useRef(activeSessionId)
   const savedFilePath = useConnectionStore(s =>
     activeSessionId ? s.sessionStates[activeSessionId]?.selectedFilePath ?? null : null
@@ -504,7 +504,7 @@ export function FileBrowserPanel() {
     // effect below applies it, including when the Files view first mounts.
     const pending = state.fileBrowserPendingOpen
     if (restoredPath) {
-      const content = pending?.path === restoredPath && (pending !== lastActedPendingOpen || pending === initialChatOpen.current)
+      const content = pending?.sessionId === sid && pending?.path === restoredPath && (pending !== lastActedPendingOpen || pending === initialChatOpen.current)
         ? pending.content : undefined
       setFileLoading(!content)
       if (content) {
@@ -595,7 +595,9 @@ export function FileBrowserPanel() {
   // path so it persists the selection, loads content, and triggers the symbols
   // request. Keyed on the nonce object so repeated opens of the same path fire.
   useEffect(() => {
-    if (!fileBrowserPendingOpen) return
+    // The reply can settle in A before React mounts or updates the panel in B.
+    // Neither its path nor its content may become B's selection.
+    if (!fileBrowserPendingOpen || fileBrowserPendingOpen.sessionId !== activeSessionId) return
     // #7314 — a pending open this panel already acted on (the person left the
     // Files view and came back) is not applied again: the open file is whatever
     // the session last showed, which Follow may have moved on since.
@@ -607,7 +609,7 @@ export function FileBrowserPanel() {
     handleFileClick(fileBrowserPendingOpen.path, fileBrowserPendingOpen.content)
     // #6476 — remember the jump-to line; the scroll fires once content renders.
     pendingScrollLine.current = fileBrowserPendingOpen.line ?? null
-  }, [fileBrowserPendingOpen, handleFileClick, pauseFollow])
+  }, [fileBrowserPendingOpen, activeSessionId, handleFileClick, pauseFollow])
 
   const handleCloseFile = useCallback(() => {
     pauseFollow()
