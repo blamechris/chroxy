@@ -31,6 +31,14 @@ export {
 
 const execFileAsync = execFileWithGitConfig
 const MAX_SOURCE_BYTES = 256 * 1024
+// Python str regex whitespace, as used by fleet-check. Unlike JS \s, this
+// includes U+001F and excludes U+FEFF.
+const PYTHON_WHITESPACE = String.raw`[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`
+const PUBLIC_RULE_BOUNDARY = new RegExp(String.raw`^${PYTHON_WHITESPACE}*<!--${PYTHON_WHITESPACE}*(floor|default)${PYTHON_WHITESPACE}*:${PYTHON_WHITESPACE}*([a-z0-9][a-z0-9._-]*)${PYTHON_WHITESPACE}*-->${PYTHON_WHITESPACE}*$`)
+const AMBIGUOUS_RULE_BOUNDARY = new RegExp(String.raw`^${PYTHON_WHITESPACE}*<!--${PYTHON_WHITESPACE}*(floor|default)\b`, 'i')
+// Cc and Z cover Python whitespace; also ignore JS whitespace and format
+// characters at the edges and inside private openers. Over-stripping is safe.
+const PRIVATE_OPENER_IGNORABLE = /[\s\p{Cc}\p{Cf}\p{Z}]/gu
 
 function fail(message) {
   throw new Error(`Instruction policy: ${message}`)
@@ -206,14 +214,14 @@ export function stripMachineLocalBlocks(text) {
   for (let index = 0; index < lines.length; index += 2) {
     const rawLine = lines[index]
     const line = index === 0 && rawLine.startsWith('\uFEFF') ? rawLine.slice(1) : rawLine
-    if (/^\s*<!--\s*default\s*:\s*machine-local\s*-->\s*$/i.test(line)) {
+    if (/^<!--[^>]*?default[^>]*?:[^>]*?machine-local[^>]*?-->$/i.test(line.replace(PRIVATE_OPENER_IGNORABLE, ''))) {
       machineLocal = true
     } else if (machineLocal) {
       // Exiting private text requires fleet-check's exact, unbounded ID grammar.
-      const marker = line.match(/^\s*<!--\s*(floor|default)\s*:\s*([a-z0-9][a-z0-9._-]*)\s*-->\s*$/)
+      const marker = line.match(PUBLIC_RULE_BOUNDARY)
       if (marker && marker[2] !== 'machine-local') {
         machineLocal = false
-      } else if (/^\s*<!--\s*(floor|default)\b/i.test(line)) {
+      } else if (AMBIGUOUS_RULE_BOUNDARY.test(line)) {
         fail(`source 'machine:fleet' has ambiguous rule marker on line ${index / 2 + 1}`)
       }
     }

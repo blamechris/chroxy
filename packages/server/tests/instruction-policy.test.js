@@ -43,6 +43,13 @@ const machineLocalOpeners = [
   '\t<!--\tdefault\t:\tmachine-local\t-->\t',
   '<!--DeFaUlT:MaChInE-LoCaL-->',
   '\uFEFF<!--default:machine-local-->',
+  '\u001f<!--default:machine-local-->',
+  '\u200b<!--default:machine-local-->\u200b',
+  '\u00a0<!--default:machine-local-->\u00a0',
+  '\u2060<!--de\u200cfa\u200dult:\uFEFFmachine-local-->\u2060',
+  '\u0000<!--default:machine-local-->\u0000',
+  // A broader opener deliberately strips marker-like suffixes too.
+  '<!--default:machine-local-other-->',
 ]
 const logicalLineSeparators = ['\r\n', '\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029']
 const ambiguousPrivateMarkers = [
@@ -53,6 +60,7 @@ const ambiguousPrivateMarkers = [
   '<!--default:after--> trailing prose',
   '<!--floor:machine-local-->',
   '<!--floor:-->',
+  '\u001f<!--default:Example-->',
 ]
 
 async function waitForSessionReady(manager, sessionId) {
@@ -110,7 +118,6 @@ describe('stripMachineLocalBlocks', () => {
       'Mention <!--default:machine-local--> in prose.',
       '<!--default:machine-local--> trailing prose',
       '<!--floor:machine-local-->',
-      '<!--default:machine-local-other-->',
     ].join('\n')
     assert.equal(stripMachineLocalBlocks(text), text)
   })
@@ -152,6 +159,14 @@ describe('stripMachineLocalBlocks', () => {
     for (const marker of [' <!--floor:x-->', '\t<!-- default : public.rule-1 -->\t', `<!--default:${'x'.repeat(129)}-->`]) {
       const after = `${marker}\nPUBLIC AFTER`
       assert.equal(stripMachineLocalBlocks(`<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`), after)
+    }
+  })
+
+  it('uses Python whitespace for public boundaries and keeps BOM-prefixed boundaries private', () => {
+    const after = '\u001f<!--floor:public-->\nPUBLIC AFTER\n'
+    assert.equal(stripMachineLocalBlocks(`<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`), after)
+    for (const prefix of ['\uFEFF', '\u200b']) {
+      assert.equal(stripMachineLocalBlocks(`<!--default:machine-local-->\nP1\n${prefix}<!--default:public-->\nP2\n`), '')
     }
   })
 
@@ -540,6 +555,31 @@ describe('BYOK instruction discovery', () => {
         assert.ok(projection.text.endsWith(after))
         assert.ok(!projection.text.includes('PRIVATE FIXTURE'))
       }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('keeps BOM-prefixed public boundaries private through discovery and compilation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-bom-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      writeFileSync(machine, '<!--default:machine-local-->\nP1\n\uFEFF<!--default:public-->\nP2\n')
+      assert.deepEqual(await discoverByokInstructionSources(opts), [])
+      assert.equal(await loadByokInstructionPolicy(opts), null)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('retains a Python-whitespace-prefixed public floor through discovery and compilation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-public-python-ws-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      const after = '\u001f<!--floor:public-->\nPUBLIC AFTER\n'
+      writeFileSync(machine, `<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`)
+      assert.deepEqual(await discoverByokInstructionSources(opts), [{ id: 'machine:fleet', text: after }])
+      const projection = await loadByokInstructionPolicy(opts)
+      assert.ok(projection.text.endsWith(after))
+      assert.ok(!projection.text.includes('PRIVATE FIXTURE'))
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
