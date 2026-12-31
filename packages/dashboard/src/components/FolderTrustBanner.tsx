@@ -48,7 +48,7 @@ import {
   folderTrustMainGoneText,
   folderTrustReviewText,
   folderTrustReviewFiles,
-  folderTrustCopyRefusalNote,
+  folderTrustCopyCoverage,
   type FolderTrustReviewTarget,
   type FolderTrustRequestOptions,
 } from '@chroxy/store-core'
@@ -94,12 +94,30 @@ const BUTTON_STYLE: CSSProperties = {
   fontSize: '0.85em',
 }
 
+// In the wrapping banner the row gap spaces the buttons, not a left margin, and a long label wraps.
+const CHIP_BUTTON_STYLE: CSSProperties = { ...BUTTON_STYLE, marginLeft: 0, maxWidth: '100%', overflowWrap: 'anywhere' }
+
 // display: list-item keeps the browser's disclosure triangle (flex would remove it); the
 // 44px floor comes from minHeight plus a matching line height.
 const DETAILS_TOGGLE_STYLE: CSSProperties = { display: 'list-item', cursor: 'pointer', minHeight: 44, lineHeight: '44px' }
 
 const LIST_STYLE: CSSProperties = { margin: '4px 0 12px', paddingLeft: 20, overflowWrap: 'anywhere' }
 const CODE_STYLE: CSSProperties = { fontFamily: 'monospace', fontSize: '0.9em' }
+
+/** What the copy digest covers: the compared set by group, and what keeps worktrees from sharing the approval. */
+function CopyCoverage({ coverage }: { coverage: NonNullable<ReturnType<typeof folderTrustCopyCoverage>> }) {
+  return (
+    <section data-testid="folder-trust-copy-coverage">
+      {coverage.counts && <p data-testid="folder-trust-copy-counts">{coverage.counts}</p>}
+      {coverage.refusals.length > 0 && (
+        <ul style={LIST_STYLE} data-testid="folder-trust-copy-refusal-list">
+          {coverage.refusals.map((r, i) => <li key={i} data-testid="folder-trust-copy-refusal">{r}</li>)}
+        </ul>
+      )}
+      {coverage.note && <p data-testid="folder-trust-copy-refusals">{coverage.note}</p>}
+    </section>
+  )
+}
 
 /** The files that make a worktree differ from (or main differ from its approval), with a count of the rest. */
 function CopyFiles({ files }: { files: NonNullable<ReturnType<typeof folderTrustReviewFiles>> }) {
@@ -232,10 +250,10 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
 
   if (status === 'trusted') {
     return (
-      <div className="stream-stall-chip" data-testid="folder-trust-trusted" role="status">
+      <div className="stream-stall-chip folder-trust-chip" data-testid="folder-trust-trusted" role="status">
         <span className="stream-stall-chip-text" data-testid={copyTrusted ? 'folder-trust-copy-trusted' : undefined}>{copyTrusted ?? 'Project settings for this folder are trusted.'}</span>
         {copyTrusted && entry.copyOf && (
-          <code data-testid="folder-trust-copy-path" style={{ display: 'block', ...CODE_STYLE, overflowWrap: 'anywhere' }}>{entry.copyOf}</code>
+          <code className="folder-trust-chip-path" data-testid="folder-trust-copy-path" style={CODE_STYLE}>{entry.copyOf}</code>
         )}
         {copyLabels ? (
           <>
@@ -245,7 +263,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
               disabled={pending}
               data-testid="folder-trust-untrust-copy"
               aria-label="Stop trusting this worktree's project settings"
-              style={BUTTON_STYLE}
+              style={CHIP_BUTTON_STYLE}
             >
               {copyLabels.worktree}
             </button>
@@ -255,7 +273,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
               disabled={pending}
               data-testid="folder-trust-untrust-main"
               aria-label={copyLabels.mainAria}
-              style={BUTTON_STYLE}
+              style={CHIP_BUTTON_STYLE}
             >
               {copyLabels.main}
             </button>
@@ -267,14 +285,14 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             disabled={pending}
             data-testid="folder-trust-untrust"
             aria-label="Stop trusting this folder's project settings"
-            style={BUTTON_STYLE}
+            style={CHIP_BUTTON_STYLE}
           >
             Stop trusting
           </button>
         )}
-        {applies && <span data-testid="folder-trust-applies" style={{ marginLeft: 8, fontSize: '0.8em', opacity: 0.75 }}>{applies}</span>}
-        {notice && <span data-testid="folder-trust-notice" style={{ display: 'block', marginTop: 4, overflowWrap: 'anywhere', whiteSpace: 'pre-line' }}>{notice}</span>}
-        {error && <span data-testid="folder-trust-error" role="alert" style={{ display: 'block', marginTop: 4 }}>{error}</span>}
+        {applies && <span className="folder-trust-chip-note" data-testid="folder-trust-applies" style={{ fontSize: '0.8em', opacity: 0.75 }}>{applies}</span>}
+        {notice && <span className="folder-trust-chip-note" data-testid="folder-trust-notice" style={{ whiteSpace: 'pre-line' }}>{notice}</span>}
+        {error && <span data-testid="folder-trust-error" role="alert" className="folder-trust-chip-note">{error}</span>}
       </div>
     )
   }
@@ -300,7 +318,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   const changed = review !== null && folderTrustReviewChanged(review.entry, target, entry)
   const text = review && !mainGone ? folderTrustReviewText(review.entry, target, folderPath) : null
   const reviewFiles = review && !mainGone ? folderTrustReviewFiles(review.entry, target, folderPath) : null
-  const refusalNote = review && canTrust ? folderTrustCopyRefusalNote(shown, target) : null
+  const coverage = review && canTrust ? folderTrustCopyCoverage(shown, target) : null
   const approve = () => {
     if (!review) return
     const approval = folderTrustApprovalOf(review.entry, target)
@@ -312,20 +330,20 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
 
   return (
     <>
-      <div className="stream-stall-chip" data-testid="folder-trust-banner" role="status">
+      <div className="stream-stall-chip folder-trust-chip" data-testid="folder-trust-banner" role="status">
         <span className="stream-stall-chip-text" data-testid={copyNotice ? 'folder-trust-copy-notice' : undefined} style={{ overflowWrap: 'anywhere' }}>{copyNotice?.text ?? "This folder's project settings are not loaded."}</span>
         {entry.launchedWithProject === true && (
-          <span data-testid="folder-trust-still-loaded" style={{ display: 'block', fontSize: '0.8em', opacity: 0.85 }}>
+          <span className="folder-trust-chip-note" data-testid="folder-trust-still-loaded" style={{ fontSize: '0.8em', opacity: 0.85 }}>
             Project settings stay loaded in this running session until it restarts.
           </span>
         )}
-        {notice && <span data-testid="folder-trust-notice" style={{ display: 'block', fontSize: '0.8em', overflowWrap: 'anywhere', whiteSpace: 'pre-line' }}>{notice}</span>}
+        {notice && <span className="folder-trust-chip-note" data-testid="folder-trust-notice" style={{ fontSize: '0.8em', whiteSpace: 'pre-line' }}>{notice}</span>}
         <button
           type="button"
           onClick={() => setReview({ entry, target: 'self' })}
           data-testid="folder-trust-review"
           aria-label={reviewable ? "Review this folder's project settings" : "See why this folder's project settings cannot be trusted from here"}
-          style={BUTTON_STYLE}
+          style={CHIP_BUTTON_STYLE}
         >
           {reviewable ? 'Review' : 'See why'}
         </button>
@@ -335,7 +353,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           {mainGone && review ? (
             <>
               <p data-testid="folder-trust-main-gone" role="alert" style={{ overflowWrap: 'anywhere' }}>{folderTrustMainGoneText(review.entry.copyOf ? review.entry : entry, folderPath)}</p>
-              <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }}>
                 <button type="button" onClick={() => setReview(null)} data-testid="folder-trust-cancel" style={BUTTON_STYLE}>
                   Close
                 </button>
@@ -388,6 +406,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           )}
           {canTrust ? (
             <div className="folder-trust-summary-scroll" data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE} tabIndex={0} role="region" aria-label="What was found">
+              {coverage && <CopyCoverage coverage={coverage} />}
               <SummaryList entry={shown} />
             </div>
           ) : shown.summary && (
@@ -398,12 +417,11 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
               </div>
             </details>
           )}
-          {refusalNote && <p data-testid="folder-trust-copy-refusals">{refusalNote}</p>}
           {canTrust && !changed && <p data-testid="folder-trust-warning">{text?.warning}</p>}
           {!canTrust && <p data-testid="folder-trust-readonly">This folder's settings cannot be trusted from here.</p>}
           {canTrust && folderTrustAppliesFromText(shown.appliesFrom) && <p data-testid="folder-trust-applies">{folderTrustAppliesFromText(shown.appliesFrom)}</p>}
           {error && <p data-testid="folder-trust-error" role="alert">{error}</p>}
-          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" onClick={() => setReview(null)} data-testid="folder-trust-cancel" style={BUTTON_STYLE}>
               Cancel
             </button>

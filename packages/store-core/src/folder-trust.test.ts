@@ -27,6 +27,8 @@ import {
   folderTrustDirectWorktreesText,
   folderTrustCopyUntrustLabels,
   folderTrustMainGoneText,
+  folderTrustCopyCoverage,
+  folderTrustStackActions,
   folderTrustNoticeFromReply,
   folderTrustNoticeAfterFrame,
   type FolderTrustEntry,
@@ -311,7 +313,7 @@ describe('folderTrustCopyNotice, by reason', () => {
   })
   it('policy_old says to approve main again once', () => {
     const n = folderTrustCopyNotice(worktree('policy_old'))
-    expect(n?.text).toBe('Not trusted: chroxy was approved before worktrees could share it. Approve chroxy again once to include its worktrees.')
+    expect(n?.text).toBe("Not trusted: chroxy's approval does not cover worktrees yet. Approve chroxy again once to include them.")
     expect(n?.mainAction).toEqual({ label: 'Approve chroxy again' })
   })
   it('main_untrusted offers reviewing main', () => {
@@ -351,7 +353,8 @@ describe('dead ends and short names', () => {
     expect(gone?.mainAction).toBeNull()
     expect(gone?.text.endsWith(' Open a session in chroxy to approve it.')).toBe(true)
     const unapprovable = folderTrustCopyNotice(worktree(reason, { mainReview: mainReview({ summary: summary({ untrustable: true }) }) as FolderTrustEntry['mainReview'] }))
-    expect(unapprovable?.text.endsWith(' Open a session in chroxy to approve it.')).toBe(true)
+    expect(unapprovable?.text.endsWith(' chroxy could not be reviewed completely, so it cannot be approved from here.')).toBe(true)
+    expect(unapprovable?.text).not.toContain('Open a session in')
     expect(folderTrustCopyNotice(worktree(reason))?.text).not.toContain('Open a session in')
   })
   it('other reasons never say it', () => {
@@ -371,8 +374,8 @@ describe('dead ends and short names', () => {
     expect(folderTrustCopyNotice(worktree('approval_stale', { copyOf: '/a/work/app' }), '/b/app')?.mainAction?.label).toBe('Approve work/app again')
   })
   it('says plainly that main can no longer be reviewed', () => {
-    expect(folderTrustMainGoneText(worktree('approval_stale'))).toBe('chroxy can no longer be reviewed from here. Open a session in chroxy to approve it.')
-    expect(folderTrustMainGoneText({ status: 'untrusted', appliesFrom: 'next_turn' })).toBe('The main folder can no longer be reviewed from here.')
+    expect(folderTrustMainGoneText(worktree('approval_stale'))).toBe("chroxy's state changed, so it can't be approved from here now. Close this and look again.")
+    expect(folderTrustMainGoneText({ status: 'untrusted', appliesFrom: 'next_turn' })).toBe("The main folder's state changed, so it can't be approved from here now. Close this and look again.")
   })
 })
 
@@ -514,5 +517,53 @@ describe('copy refusals and direct worktrees', () => {
     expect(folderTrustDirectWorktreesText([])).toBeNull()
     expect(folderTrustDirectWorktreesText(['/w/a'])).toBe('1 worktree keeps its own approval:\n/w/a')
     expect(folderTrustDirectWorktreesText(['/w/a', '/w/b', '/w/c', '/w/d', '/w/e'])).toBe('5 worktrees keep their own approval:\n/w/a\n/w/b\n/w/c\nand 2 more')
+  })
+})
+
+describe('what the copy digest covers', () => {
+  const plain = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => ({ status: 'untrusted', appliesFrom: 'next_turn', ...over })
+  const counts = { claude: 3, instructions: 1, mcp: 0, imports: 2 }
+  it('counts the compared set by group in plain words', () => {
+    expect(folderTrustCopyCoverage(plain({ copySummary: { counts, copyRefusals: [] } }), 'self')).toEqual({
+      counts: 'Its worktrees are compared on 3 Claude files, 1 instruction file, 0 MCP files, 2 imports.', refusals: [], note: null,
+    })
+  })
+  it('lists each refusal with its path, plus the approval note', () => {
+    const c = folderTrustCopyCoverage(plain({ copySummary: { counts, copyRefusals: [
+      { reason: 'runs_commands', path: '/p/.claude/settings.json' }, { reason: 'unverifiable', path: '/p/.mcp.json' }, { reason: 'scan_error' }, { reason: 'novel', path: '/p/x' },
+    ] } }), 'self')
+    expect(c?.refusals).toEqual([
+      '/p/.claude/settings.json runs commands (hooks, plugins or MCP servers)',
+      '/p/.mcp.json has a setting that Chroxy cannot check',
+      'This folder could not be checked',
+      '/p/x cannot be shared with worktrees',
+    ])
+    expect(c?.note).toBe('Its worktrees will still need their own approval.')
+  })
+  it('ignores unknown groups, and says nothing for an older server or a worktree\'s own review', () => {
+    expect(folderTrustCopyCoverage(plain({ copySummary: { counts: { other: 4 }, copyRefusals: [] } }), 'self')?.counts).toBeNull()
+    expect(folderTrustCopyCoverage(plain(), 'self')).toBeNull()
+    expect(folderTrustCopyCoverage(worktree('copy_differs', { copySummary: { counts, copyRefusals: [] } }), 'self')).toBeNull()
+  })
+  it('main\'s review shows it too', () => {
+    const w = folderTrustMainReviewEntry(worktree('approval_stale', { mainReview: mainReview({ copySummary: { counts, copyRefusals: [] } }) as FolderTrustEntry['mainReview'] }))
+    expect(folderTrustCopyCoverage(w as FolderTrustEntry, 'main')?.counts).toContain('3 Claude files')
+  })
+})
+
+describe('main\'s approval promise', () => {
+  const stale = (copyRefusals: { reason: string }[]) => worktree('approval_stale', { mainReview: mainReview({ copySummary: { counts: {}, copyRefusals } }) as FolderTrustEntry['mainReview'] })
+  it('promises matching worktrees only when none is refused', () => {
+    expect(folderTrustReviewText(stale([]), 'main').warning).toBe('Approving chroxy lets these settings run, along with the code they point to. Its matching worktrees are then trusted too.')
+    expect(folderTrustReviewText(stale([{ reason: 'runs_commands' }]), 'main').warning).toBe('Approving chroxy lets these settings run, along with the code they point to.')
+  })
+})
+
+describe('folderTrustStackActions', () => {
+  it('keeps a short pair in a row and stacks three or long labels', () => {
+    expect(folderTrustStackActions(['Cancel', 'Trust this folder'])).toBe(false)
+    expect(folderTrustStackActions(['Cancel', 'Stop trusting'])).toBe(false)
+    expect(folderTrustStackActions(['Cancel', 'Approve chroxy again', 'Trust this worktree'])).toBe(true)
+    expect(folderTrustStackActions(['Cancel', 'Stop trusting this worktree'])).toBe(true)
   })
 })

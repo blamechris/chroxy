@@ -290,7 +290,7 @@ export function folderTrustCopyNotice(entry: FolderTrustEntry, ownPath?: string)
       mainAction = approve(`Approve ${main} again`)
       break
     case 'policy_old':
-      text = `Not trusted: ${main} was approved before worktrees could share it. Approve ${main} again once to include its worktrees.`
+      text = `Not trusted: ${main}'s approval does not cover worktrees yet. Approve ${main} again once to include them.`
       mainAction = approve(`Approve ${main} again`)
       break
     case 'main_untrusted':
@@ -310,9 +310,11 @@ export function folderTrustCopyNotice(entry: FolderTrustEntry, ownPath?: string)
     default:
       text = 'Not trusted: this worktree could not be checked.'
   }
-  // The text tells the owner to approve main: when that action is missing, say where it can be done.
+  // The text tells the owner to approve main: when that action is missing, say why and where it can be done.
   if (mainAction === null && (reason === 'approval_stale' || reason === 'policy_old' || reason === 'main_untrusted')) {
-    text += ` Open a session in ${main} to approve it.`
+    text += mainReview?.summary?.untrustable
+      ? ` ${main} could not be reviewed completely, so it cannot be approved from here.`
+      : ` Open a session in ${main} to approve it.`
   }
   return { reason, text, main, mainPath, trustLabel, mainAction }
 }
@@ -356,9 +358,8 @@ export function folderTrustReviewEntry(entry: FolderTrustEntry, target: FolderTr
 
 /** What to say when main's review is no longer there to approve. */
 export function folderTrustMainGoneText(entry: FolderTrustEntry, ownPath?: string): string {
-  if (!entry.copyOf) return 'The main folder can no longer be reviewed from here.'
-  const main = folderTrustPathLabel(entry.copyOf, ownPath)
-  return `${main} can no longer be reviewed from here. Open a session in ${main} to approve it.`
+  const main = entry.copyOf ? folderTrustPathLabel(entry.copyOf, ownPath) : 'The main folder'
+  return `${main}'s state changed, so it can't be approved from here now. Close this and look again.`
 }
 
 /**
@@ -406,10 +407,12 @@ export function folderTrustReviewText(
   const notice = folderTrustCopyNotice(entry, ownPath)
   if (target === 'main' && notice) {
     const again = notice.reason === 'approval_stale' || notice.reason === 'policy_old'
+    // Promise matching worktrees only when none of them is refused for what it contains.
+    const refused = (entry.mainReview?.copySummary?.copyRefusals?.length ?? 0) > 0
     return {
       title: `Trust ${notice.main}'s project settings?`,
       confirmLabel: again ? `Approve ${notice.main} again` : `Approve ${notice.main}`,
-      warning: `Approving ${notice.main} lets these settings run, along with the code they point to. Its matching worktrees are then trusted too.`,
+      warning: `Approving ${notice.main} lets these settings run, along with the code they point to.${refused ? '' : ' Its matching worktrees are then trusted too.'}`,
     }
   }
   if (notice) {
@@ -434,6 +437,46 @@ export function folderTrustCopyRefusalNote(review: FolderTrustEntry, target: Fol
   if (target === 'self' && review.copyOf) return null
   const refusals = review.copySummary?.copyRefusals
   return Array.isArray(refusals) && refusals.length > 0 ? 'Its worktrees will still need their own approval.' : null
+}
+
+const COPY_GROUP_NOUNS: ReadonlyArray<readonly [string, string, string]> = [
+  ['claude', 'Claude file', 'Claude files'],
+  ['instructions', 'instruction file', 'instruction files'],
+  ['mcp', 'MCP file', 'MCP files'],
+  ['imports', 'import', 'imports'],
+]
+
+const COPY_REFUSAL_WORDS: Record<string, string> = {
+  runs_commands: 'runs commands (hooks, plugins or MCP servers)',
+  unverifiable: 'has a setting that Chroxy cannot check',
+  scan_error: 'could not be checked',
+}
+
+/**
+ * What the copy digest of a review covers, in plain words, or null (nothing from an older server, and
+ * nothing in a worktree's own review). `counts` is the compared set by group; `refusals` has one line
+ * per reason with its path; `note` says those worktrees still need their own approval.
+ */
+export function folderTrustCopyCoverage(
+  review: FolderTrustEntry,
+  target: FolderTrustReviewTarget,
+): { counts: string | null; refusals: string[]; note: string | null } | null {
+  if (target === 'self' && review.copyOf) return null
+  const summary = review.copySummary
+  if (!summary) return null
+  const parts = COPY_GROUP_NOUNS.flatMap(([key, one, many]) => {
+    const n = summary.counts?.[key]
+    return typeof n === 'number' ? [`${n} ${n === 1 ? one : many}`] : []
+  })
+  const refusals = (Array.isArray(summary.copyRefusals) ? summary.copyRefusals : []).map((r) => {
+    const why = COPY_REFUSAL_WORDS[r.reason] ?? 'cannot be shared with worktrees'
+    return r.path ? `${r.path} ${why}` : `This folder ${why}`
+  })
+  return {
+    counts: parts.length > 0 ? `Its worktrees are compared on ${parts.join(', ')}.` : null,
+    refusals,
+    note: refusals.length > 0 ? 'Its worktrees will still need their own approval.' : null,
+  }
 }
 
 const DIRECT_WORKTREES_SHOWN = 3
@@ -479,4 +522,9 @@ export function folderTrustCopyUntrustLabels(entry: FolderTrustEntry, ownPath?: 
   if (folderTrustCopyTrustedText(entry) === null || !entry.copyOf) return null
   const main = folderTrustPathLabel(entry.copyOf, ownPath)
   return { worktree: 'Stop trusting this worktree', main: `Stop trusting ${main}`, mainAria: `Stop trusting ${main}, main folder ${entry.copyOf}` }
+}
+
+/** Whether a dialog's action buttons should stack (full width, text wrapping) instead of sharing a row. */
+export function folderTrustStackActions(labels: readonly string[]): boolean {
+  return labels.length > 2 || labels.some((l) => l.length > 18)
 }

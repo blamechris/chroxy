@@ -3854,6 +3854,34 @@ button.sidebar-token-view-session-row:hover {
 .stream-stall-chip-text {
   white-space: nowrap;
 }
+/* Folder-trust banners keep the chip look but wrap: long text, a full main path and several
+   buttons must fit a narrow window. Scoped here so no other chip changes. */
+.stream-stall-chip.folder-trust-chip {
+  display: flex;
+  flex-wrap: wrap;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  row-gap: 6px;
+}
+.folder-trust-chip .stream-stall-chip-text {
+  white-space: normal;
+  min-width: 0;
+  flex: 1 1 14em;
+  overflow-wrap: anywhere;
+}
+.folder-trust-chip .folder-trust-chip-path,
+.folder-trust-chip .folder-trust-chip-note {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.folder-trust-chip .folder-trust-chip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .stream-stall-chip-retry,
 .stream-stall-chip-view-logs {
   background: transparent;

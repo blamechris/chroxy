@@ -629,7 +629,7 @@ describe('FolderTrustBanner worktrees', () => {
 
     it('policy_old asks to approve main again once', () => {
       const m = mount({ entry: wt('policy_old') });
-      expect(m.text('folder-trust-copy-notice')).toContain('Approve chroxy again once to include its worktrees.');
+      expect(m.text('folder-trust-copy-notice')).toContain('Approve chroxy again once to include them.');
       m.press('folder-trust-review');
       expect(m.text('folder-trust-review-main')).toBe('Approve chroxy again');
     });
@@ -794,7 +794,7 @@ describe('FolderTrustBanner worktrees: main can no longer be reviewed (blocker)'
     return { m, base };
   };
   const expectGone = (m: ReturnType<typeof mount>) => {
-    expect(m.text('folder-trust-main-gone')).toBe('chroxy can no longer be reviewed from here. Open a session in chroxy to approve it.');
+    expect(m.text('folder-trust-main-gone')).toBe("chroxy's state changed, so it can't be approved from here now. Close this and look again.");
     expect(m.find('folder-trust-confirm')).toBeNull();
     expect(m.find('folder-trust-reload')).toBeNull();
     expect(m.find('folder-trust-summary')).toBeNull();
@@ -852,5 +852,80 @@ describe('FolderTrustBanner worktrees: main can no longer be reviewed (blocker)'
     expect(m.find('folder-trust-dialog')).not.toBeNull();
     m.rerender({ entry: untrusted(), sessionId: 's2' });
     expect(m.find('folder-trust-dialog')).toBeNull();
+  });
+});
+
+describe('FolderTrustBanner worktrees: coverage, stacking and reload of main', () => {
+  const MAIN = '/Users/me/Projects/chroxy';
+  const counts = { claude: 3, instructions: 1, mcp: 0, imports: 2 };
+  const refused = { counts, copyRefusals: [{ reason: 'runs_commands', path: '/p/.claude/settings.json' }] };
+  const mainReview = (over: Record<string, unknown> = {}) => ({
+    path: MAIN, digest: 'd'.repeat(64), copyDigest: 'e'.repeat(64), summary: summary(), copySummary: { counts: {}, copyRefusals: [] }, ...over,
+  }) as NonNullable<FolderTrustEntry['mainReview']>;
+  const wt = (reason: string, over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => untrusted({
+    copyDigest: 'c'.repeat(64), copyOf: MAIN, mainReview: mainReview(),
+    copyMismatch: { reason, files: [], count: 0 } as FolderTrustEntry['copyMismatch'],
+    ...over,
+  });
+  const flat = (n: ReactTestInstance | null): Record<string, unknown> => StyleSheet.flatten(n?.props.style) as Record<string, unknown>;
+  const buttonsRow = (m: ReturnType<typeof mount>, id: string) => m.find(id)!.parent!;
+
+  it('shows the compared set and each refusal with its path in a plain folder\'s review', () => {
+    const m = mount({ entry: untrusted({ copyDigest: 'c'.repeat(64), copySummary: refused }) });
+    m.press('folder-trust-review');
+    expect(m.text('folder-trust-copy-counts')).toBe('Its worktrees are compared on 3 Claude files, 1 instruction file, 0 MCP files, 2 imports.');
+    expect(m.text('folder-trust-copy-refusal')).toBe('\u2022 /p/.claude/settings.json runs commands (hooks, plugins or MCP servers)');
+    expect(m.text('folder-trust-copy-refusals')).toBe('Its worktrees will still need their own approval.');
+  });
+
+  it('shows nothing about copies from an older server', () => {
+    const m = mount({ entry: untrusted() });
+    m.press('folder-trust-review');
+    expect(m.find('folder-trust-copy-coverage')).toBeNull();
+  });
+
+  it('main\'s review promises matching worktrees only without refusals', () => {
+    for (const [copySummary, promised] of [[{ counts, copyRefusals: [] }, true], [refused, false]] as const) {
+      const m = mount({ entry: wt('approval_stale', { mainReview: mainReview({ copySummary }) }) });
+      m.press('folder-trust-review');
+      m.press('folder-trust-review-main');
+      expect(m.text('folder-trust-warning').includes('matching worktrees are then trusted too')).toBe(promised);
+    }
+  });
+
+  it('Reload after main\'s pair changed, then confirm, sends main\'s NEW pair with target main', () => {
+    const base = wt('approval_stale');
+    const m = mount({ entry: base });
+    m.press('folder-trust-review');
+    m.press('folder-trust-review-main');
+    m.rerender({ entry: { ...base, mainReview: mainReview({ digest: '1'.repeat(64), copyDigest: '2'.repeat(64) }) } });
+    expect(m.find('folder-trust-confirm')!.props.disabled).toBe(true);
+    m.press('folder-trust-reload');
+    m.press('folder-trust-confirm');
+    expect(m.onTrust.mock.calls).toEqual([['1'.repeat(64), { copyDigest: '2'.repeat(64), target: 'main' }]]);
+  });
+
+  it('an unreviewable main says so instead of sending the owner elsewhere', () => {
+    const m = mount({ entry: wt('approval_stale', { mainReview: mainReview({ summary: summary({ untrustable: true }) }) }) });
+    expect(m.text('folder-trust-copy-notice')).toContain('chroxy could not be reviewed completely, so it cannot be approved from here.');
+  });
+
+  it('stacks the three actions of a worktree review and of a trusted worktree; keeps the plain pair in a row', () => {
+    const stacked = mount({ entry: wt('approval_stale') });
+    stacked.press('folder-trust-review');
+    expect(flat(buttonsRow(stacked, 'folder-trust-confirm')).flexDirection).toBe('column');
+    expect(flat(buttonsRow(stacked, 'folder-trust-confirm')).alignItems).toBe('stretch');
+
+    const trustedCopy: FolderTrustEntry = { status: 'trusted', appliesFrom: 'restart', via: 'copy', copyOf: MAIN };
+    const t = mount({ entry: trustedCopy, openRequest: 0 });
+    t.rerender({ entry: trustedCopy, openRequest: 1 });
+    expect(flat(buttonsRow(t, 'folder-trust-untrust-copy')).flexDirection).toBe('column');
+
+    const plain = mount({ entry: untrusted() });
+    plain.press('folder-trust-review');
+    expect(flat(buttonsRow(plain, 'folder-trust-confirm')).flexDirection).toBe('row');
+    const plainTrusted = mount({ entry: { status: 'trusted', appliesFrom: 'restart' }, openRequest: 0 });
+    plainTrusted.rerender({ entry: { status: 'trusted', appliesFrom: 'restart' }, openRequest: 1 });
+    expect(flat(buttonsRow(plainTrusted, 'folder-trust-untrust')).flexDirection).toBe('row');
   });
 });

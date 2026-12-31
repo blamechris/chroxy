@@ -56,7 +56,8 @@ import {
   folderTrustMainGoneText,
   folderTrustReviewText,
   folderTrustReviewFiles,
-  folderTrustCopyRefusalNote,
+  folderTrustCopyCoverage,
+  folderTrustStackActions,
   type FolderTrustEntry,
   type FolderTrustRequestOptions,
   type FolderTrustReviewTarget,
@@ -121,6 +122,19 @@ export function folderTrustStrip({
 }
 
 const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
+
+/** What the copy digest covers: the compared set by group, and what keeps worktrees from sharing the approval. */
+function CopyCoverage({ coverage }: { coverage: NonNullable<ReturnType<typeof folderTrustCopyCoverage>> }) {
+  return (
+    <View style={styles.section} testID="folder-trust-copy-coverage">
+      {coverage.counts && <Text style={styles.body} testID="folder-trust-copy-counts">{coverage.counts}</Text>}
+      {coverage.refusals.map((r, i) => (
+        <Text key={i} style={[styles.body, styles.code]} testID="folder-trust-copy-refusal">{`\u2022 ${r}`}</Text>
+      ))}
+      {coverage.note && <Text style={styles.body} testID="folder-trust-copy-refusals">{coverage.note}</Text>}
+    </View>
+  );
+}
 
 /** The files that make a worktree differ from main (or main differ from its approval), with a count of the rest. */
 function CopyFiles({ files }: { files: NonNullable<ReturnType<typeof folderTrustReviewFiles>> }) {
@@ -376,7 +390,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             {applies && <Text style={styles.note} testID="folder-trust-applies">{applies}</Text>}
             {notice && <Text style={styles.note} testID="folder-trust-notice">{notice}</Text>}
             {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
-            <View style={styles.buttons}>
+            <View style={[styles.buttons, folderTrustStackActions(copyLabels ? ['Cancel', copyLabels.worktree, copyLabels.main] : ['Cancel', 'Stop trusting']) && styles.buttonsStacked]}>
               <TouchableOpacity
                 style={styles.secondaryButton}
                 onPress={() => setTrustedOpen(false)}
@@ -453,7 +467,8 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   const shownApplies = canTrust ? folderTrustAppliesFromText(shown.appliesFrom) : null;
   const text = review && !mainGone ? folderTrustReviewText(review.entry, target, folderPath) : null;
   const reviewFiles = review && !mainGone ? folderTrustReviewFiles(review.entry, target, folderPath) : null;
-  const refusalNote = review && canTrust ? folderTrustCopyRefusalNote(shown, target) : null;
+  const coverage = review && canTrust ? folderTrustCopyCoverage(shown, target) : null;
+  const reviewStacked = folderTrustStackActions(['Cancel', ...(target === 'self' && copyNotice?.mainAction ? [copyNotice.mainAction.label] : []), ...(canTrust && text ? [text.confirmLabel] : [])]);
   const approve = () => {
     if (!review) return;
     const approval = folderTrustApprovalOf(review.entry, target);
@@ -541,6 +556,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
         {canTrust ? (
           <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-summary-scroll">
             {review && <CopyReviewHead notice={copyNotice} target={target} files={reviewFiles} />}
+            {coverage && <CopyCoverage coverage={coverage} />}
             <SummaryList entry={shown} />
           </ScrollView>
         ) : (
@@ -597,7 +613,6 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           </ScrollView>
         )}
         <View style={styles.footer}>
-          {refusalNote && <Text style={styles.body} testID="folder-trust-copy-refusals">{refusalNote}</Text>}
           {canTrust && !changed && (
             <Text style={styles.warning} testID="folder-trust-warning">
               {text?.warning}
@@ -611,7 +626,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           {shownApplies && <Text style={styles.note} testID="folder-trust-applies">{shownApplies}</Text>}
           {notice && <Text style={styles.note} testID="folder-trust-notice-dialog">{notice}</Text>}
           {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
-          <View style={styles.buttons}>
+          <View style={[styles.buttons, reviewStacked && styles.buttonsStacked]}>
             <TouchableOpacity
               style={styles.secondaryButton}
               onPress={() => setReview(null)}
@@ -785,6 +800,11 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
     gap: 8,
     paddingTop: 4,
+  },
+  // Three actions, or a long label, do not fit one row on a phone: one full-width button per line.
+  buttonsStacked: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
   },
   primaryButton: {
     minHeight: 48,
