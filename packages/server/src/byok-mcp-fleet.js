@@ -154,6 +154,10 @@ export class MCPFleet extends EventEmitter {
     // for the same server arriving mid-flight is churn and is ignored (see
     // setEnabled) rather than interleaving destroy/start on one client.
     this._toggling = new Set()
+    // A removed client is detached before destroy() settles. Retain its
+    // shutdown so another mutation of the same name cannot start a replacement
+    // while that process is still alive.
+    this._removing = new Map()
     this._clients = configs
       .filter((cfg) => !this._disabled.has(cfg.name))
       .map((cfg) => this._makeClient(cfg))
@@ -421,16 +425,24 @@ export class MCPFleet extends EventEmitter {
    */
   async removeServer(name) {
     const idx = this._configs.findIndex((c) => c.name === name)
-    if (idx === -1) return { removed: false }
+    if (idx === -1) {
+      await this._removing.get(name)
+      return { removed: false }
+    }
     this._configs.splice(idx, 1)
     this._disabled.delete(name)
     const clientIdx = this._clients.findIndex((c) => c.name === name)
     if (clientIdx !== -1) {
       const [client] = this._clients.splice(clientIdx, 1)
-      try {
-        await client.destroy()
-      } catch (err) {
+      // Register before calling destroy(), which can emit synchronous events.
+      const stopping = Promise.resolve().then(() => client.destroy()).catch((err) => {
         ;(this._opts.log || console).warn?.(`MCP fleet: destroy of ${name} on remove threw: ${err?.message || err}`)
+      })
+      this._removing.set(name, stopping)
+      try {
+        await stopping
+      } finally {
+        this._removing.delete(name)
       }
     }
     return { removed: true }

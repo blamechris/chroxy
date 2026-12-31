@@ -1086,8 +1086,10 @@ export class ClaudeByokSession extends BaseSession {
       const fleet = this._mcpFleet
       if (existingIdx !== -1) {
         if (fleet.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
-        await fleet.removeServer(valid.name)
       }
+      // Even a newly configured name can have a detached predecessor whose
+      // removal is still shutting down. Join it before validating/attaching.
+      await fleet.removeServer(valid.name)
       // Teardown yielded: removal, another add, or session destruction may have
       // superseded this definition. Only attach if it is still the winner.
       if (!this._destroying && this._mcpFleet === fleet &&
