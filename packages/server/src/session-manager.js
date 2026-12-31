@@ -5102,6 +5102,9 @@ export class SessionManager extends EventEmitter {
       // entry by createSession, so the next serialize records it as handled and a
       // second restart adds nothing.
       this._restoringHistory = (this._restoringHistory || 0) + 1
+      // #10323: a failed attempt is retried, so the live notice waits until seeding succeeds;
+      // history records it now, and a retry then emits one live notice, not one per attempt.
+      let pendingLiveNotice = null
       try {
         this._history.restoreSeqReservation(sessionId, saved.seqReservedThrough)
         // Record AFTER saved history is installed so seeding cannot erase the notice.
@@ -5109,7 +5112,7 @@ export class SessionManager extends EventEmitter {
         // Recreation ends the incident: a later disappearance must warn again.
         // No live entry (a stubbed createSession) means nothing to announce on; keep any debt.
         if (restoredEntry && (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true)) {
-          if (!alreadyAnnounced) this._noteMissingWorkspace(sessionId, restoredEntry)
+          if (!alreadyAnnounced) pendingLiveNotice = this._noteMissingWorkspace(sessionId, restoredEntry, { deferEmit: true })
         }
         if (saved.turnInFlight === true) {
           this._history.recordInterruptedTurn(sessionId)
@@ -5144,6 +5147,7 @@ export class SessionManager extends EventEmitter {
         delete restoredEntry._worktreeLossWarned
         delete restoredEntry._recreatedMissingWorktree
       }
+      if (pendingLiveNotice) this._emitMissingWorkspace(sessionId, pendingLiveNotice)
     } catch (err) {
       // The TAIL threw, after createSession() already returned — so a live but
       // half-seeded session exists and must not be left behind.
@@ -7885,7 +7889,8 @@ export class SessionManager extends EventEmitter {
     }
   }
 
-  _noteMissingWorkspace(sessionId, entry) {
+  /** Record the notice; emit it live now, or with `deferEmit` return it for the caller to emit. */
+  _noteMissingWorkspace(sessionId, entry, { deferEmit = false } = {}) {
     const data = {
       type: 'system',
       subtype: 'missing_workspace',
@@ -7896,6 +7901,12 @@ export class SessionManager extends EventEmitter {
     this._recordHistory(sessionId, 'message', data)
     entry._worktreeLossWarned = entry.worktreePath
     log.warn(`Workspace missing for session ${sessionId}: ${entry.worktreePath}`)
+    if (deferEmit) return data
+    this._emitMissingWorkspace(sessionId, data)
+    return data
+  }
+
+  _emitMissingWorkspace(sessionId, data) {
     try {
       this.emit('session_event', { sessionId, event: 'message', data })
     } catch (err) {

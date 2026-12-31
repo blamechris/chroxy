@@ -285,6 +285,44 @@ describe('deleted session worktree warning (#8857)', () => {
     })
   }
 
+  it('#10323 sends the missing-workspace live notice once across a retried restore', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const dir = mgr.getSession(id).worktreePath
+    const notices = (history) => history.filter((m) => m.subtype === 'missing_workspace')
+    const followUp = { id: 'unsent-10323', text: 'still waiting to be sent' }
+    mgr.recordUserInput(id, followUp.text, followUp.id)
+    mgr.getSession(id).session.getQueuedFollowUps = () => [followUp]
+    mgr.destroyAll()
+    deleteDir(dir)
+
+    mgr = new SessionManager({ skipPreflight: true, maxSessions: 5,
+      stateFilePath: join(repo, 'session-state.json'), providerType: 'stub-worktree-gone',
+      defaultCwd: repo, sweepOrphanWorktrees: false })
+    mgr._worktreeBase = join(repo, 'worktrees')
+    const realMark = mgr._history.markRestoredFollowUpNotSent.bind(mgr._history)
+    let injected = false
+    mgr._history.markRestoredFollowUpNotSent = (...args) => {
+      if (!injected) {
+        injected = true
+        throw new Error('simulated follow-up reconciliation failure')
+      }
+      return realMark(...args)
+    }
+    const liveIds = []
+    mgr.on('session_event', ({ event, data }) => {
+      if (event === 'message' && data?.subtype === 'missing_workspace') liveIds.push(data.messageId)
+    })
+
+    mgr.restoreState()
+    assert.equal(injected, true, 'the reconciliation failure really fired')
+    assert.equal((await mgr.retryFailedRestore(id)).ok, true)
+    const history = notices(mgr.getHistory(id))
+    assert.equal(history.length, 1, 'history keeps one notice')
+    assert.equal(new Set(liveIds).size, 1, `one distinct live notice id across both attempts, saw ${liveIds.length}`)
+    assert.equal(liveIds.length, 1, 'the notice is emitted live once')
+    assert.equal(liveIds[0], history[0].messageId, 'live and history agree on the id')
+  })
+
   for (const failure of ['constructor', 'sync start']) {
     for (const restart of [false, true]) {
       it(`#9791 rearms a parked snapshot after ${failure} for a second disappearance${restart ? ' across restart' : ''}`, async () => {
