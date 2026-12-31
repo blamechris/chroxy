@@ -5658,8 +5658,8 @@ export class SessionManager extends EventEmitter {
 
   /** A successor must not borrow a directory a parked predecessor can remove. @private */
   _failedRestoreWorktreeBacked(saved) {
+    // Only the root override is read once it is set; no copy of the parent env.
     return !!saved?.worktreePath || !!chroxyWorktreeTopDir(saved?.cwd, {
-      ...process.env,
       CHROXY_WORKTREES_ROOT: resolve(this._worktreeBase || defaultWorktreeBase()),
     })
   }
