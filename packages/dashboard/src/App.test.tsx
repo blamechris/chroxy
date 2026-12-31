@@ -251,6 +251,7 @@ vi.mock('./store/connection', async () => {
     serverErrors: [],
     createFailures: [],
     createConfirmedSessions: {},
+    setDialogCreateId: vi.fn(),
     connectionRetryCount: 0,
     terminalRawBuffer: '',
     // #5206 — mirror the real default (session-close confirmation on).
@@ -4199,6 +4200,47 @@ describe('App', () => {
       return screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
     }
 
+    it('keeps the dialog create tracked after eight other creates and stages its echoed session seed', async () => {
+      const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+      const { _testMessageHandler } = await import('./store/message-handler')
+      const socket = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket
+      const store = actual.useConnectionStore
+      store.setState({
+        socket, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+      })
+      _testMessageHandler.setContext({ url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket })
+      const sendInput = vi.fn()
+      stateOverrides = {
+        ...connectedState(), createSession: store.getState().createSession,
+        setDialogCreateId: store.getState().setDialogCreateId, sendInput,
+      }
+      const { rerender, unmount } = render(<App />)
+      try {
+        stashSeedViaInvestigate()
+        fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+        const dialogId = store.getState().createDialogId!
+        expect(dialogId).toEqual(expect.any(String))
+        for (let i = 0; i < 8; i++) store.getState().createSession({ name: `Palette ${i}` })
+        expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+        _testMessageHandler.handle({ type: 'session_switched', sessionId: 's-new', requestId: dialogId })
+        stateOverrides = {
+          ...stateOverrides, activeSessionId: 's-new',
+          createConfirmedSessions: store.getState().createConfirmedSessions,
+          sessions: [...oneSessionWithCwd, { ...oneSessionWithCwd[0], sessionId: 's-new', name: 'New' }],
+        }
+        rerender(<App />)
+        expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+        expect(viewSessionComposer().value).toBe(REASON)
+        expect(store.getState().createConfirmedSessions[dialogId]).toBe('s-new')
+        expect(store.getState().createDialogId).toBeNull()
+        expect(sendInput).not.toHaveBeenCalled()
+      } finally {
+        unmount()
+        _testMessageHandler.clearContext()
+        store.setState({ socket: null, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [] })
+      }
+    })
+
     it.each([null, 'Repository template'])('#10238 leaves an unrelated switch alone, then stages the own create seed (%s)', (preset) => {
       const sendInput = vi.fn()
       const takePendingServerSeed = vi.fn((id: string) => id === 's-new' ? preset : 'Wrong-session preset')
@@ -4396,6 +4438,49 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     fireEvent.click(screen.getByTestId('welcome-new-session'))
     expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
   }
+
+  it.each(['refusal', 'timeout', 'phase change', 'close', 'unmount'])('releases the dialog create pin on %s', async (settlement) => {
+    const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+    const store = actual.useConnectionStore
+    store.setState({
+      socket: { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket,
+      createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+    })
+    stateOverrides = {
+      ...freshConnectedState(() => true), createSession: store.getState().createSession,
+      setDialogCreateId: store.getState().setDialogCreateId,
+    }
+    if (settlement === 'timeout') vi.useFakeTimers()
+    const { rerender, unmount } = render(<App />)
+    try {
+      openCreateViaWelcome()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      const dialogId = store.getState().createDialogId!
+      expect(dialogId).toEqual(expect.any(String))
+      if (settlement === 'refusal') {
+        stateOverrides = { ...stateOverrides, createFailures: [{ ids: [dialogId], message: 'Refused' }] }
+        rerender(<App />)
+        expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Refused')
+      } else if (settlement === 'timeout') {
+        act(() => { vi.advanceTimersByTime(30_000) })
+        expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Session creation timed out')
+      } else if (settlement === 'phase change') {
+        stateOverrides = { ...stateOverrides, connectionPhase: 'reconnecting' }
+        rerender(<App />)
+        expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Connection lost')
+      } else if (settlement === 'close') {
+        fireEvent.click(screen.getByTestId('create-session-modal-cancel'))
+        expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+      } else {
+        unmount()
+      }
+      expect(store.getState().createDialogId).toBeNull()
+    } finally {
+      unmount()
+      vi.useRealTimers()
+      store.setState({ socket: null, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [] })
+    }
+  })
 
   it('forwards the selected session creation options exactly once', () => {
     createSessionModalData.current = {

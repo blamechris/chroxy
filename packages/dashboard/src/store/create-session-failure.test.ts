@@ -17,7 +17,7 @@ async function setup() {
     url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket,
   })
   useConnectionStore.setState({
-    socket, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+    socket, serverErrors: [], createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
   })
   const state = () => useConnectionStore.getState()
   /** Send a create; return the id it carried on the wire (and the id the store returned). */
@@ -38,7 +38,7 @@ afterEach(async () => {
   const { _testMessageHandler } = await import('./message-handler')
   _testMessageHandler.clearContext()
   useConnectionStore.setState({
-    socket: null, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+    socket: null, serverErrors: [], createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
   })
 })
 
@@ -179,6 +179,41 @@ describe('create dialog failure source (#9740)', () => {
     expect(state().createInFlight).toEqual([])
   })
 
+  it('bounds tracking to eight other creates plus one dialog pin, then releases it', async () => {
+    const { handle, state, create } = await setup()
+    const dialog = create()
+    state().setDialogCreateId(dialog)
+    const others = Array.from({ length: 32 }, () => create())
+    expect(state().createRecentIds).toEqual([dialog, ...others.slice(-8)])
+    expect(state().createInFlight).toEqual([dialog, ...others.slice(-8)])
+    handle({ type: 'session_switched', sessionId: 'dialog-session', requestId: dialog })
+    // Keep a batched confirmation until React consumes it, even across more sends.
+    for (let i = 0; i < 8; i++) create()
+    expect(state().createConfirmedSessions[dialog]).toBe('dialog-session')
+    state().setDialogCreateId(null)
+    create()
+    expect(state().createRecentIds).toHaveLength(8)
+    expect(state().createRecentIds).not.toContain(dialog)
+    expect(state().createConfirmedSessions).toEqual({})
+  })
+
+  it('retains the pinned dialog refusal until shown, despite eight other refusals', async () => {
+    const { handle, state, create, dialogSees } = await setup()
+    const dialog = create()
+    state().setDialogCreateId(dialog)
+    for (let i = 0; i < 8; i++) create()
+    handle({ type: 'session_error', requestId: dialog, message: 'Dialog refused' })
+    for (let i = 0; i < 8; i++) {
+      const other = create()
+      handle({ type: 'session_error', requestId: other, message: 'Other refused' })
+    }
+    expect(dialogSees(dialog)).toBe('Dialog refused')
+    expect(state().createFailures).toHaveLength(9)
+    state().setDialogCreateId(null)
+    create()
+    expect(dialogSees(dialog)).toBeNull()
+  })
+
   it('records the echoed confirmation even after an id-less error (#9787)', async () => {
     const { handle, state, create } = await setup()
     const id = create()
@@ -199,8 +234,9 @@ describe('create dialog failure source (#9740)', () => {
 
   it('disconnect clears the tracking', async () => {
     const { state, create } = await setup()
-    create()
+    state().setDialogCreateId(create())
     state().disconnect()
+    expect(state().createDialogId).toBeNull()
     expect(state().createInFlight).toEqual([])
     expect(state().createRecentIds).toEqual([])
     expect(state().createFailures).toEqual([])

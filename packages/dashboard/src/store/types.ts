@@ -1748,6 +1748,9 @@ export interface ConnectionState {
   // attributed to those creates (see create-failure.ts for the rule). A create
   // newer than the window drops refusals about creates older than it, and
   // disconnect clears all tracking, including confirmed ids.
+  // One outstanding New Session dialog create is retained beyond the recent window.
+  createDialogId: string | null;
+  setDialogCreateId: (id: string | null) => void;
   createRecentIds: string[];
   createInFlight: string[];
   // Echoed create request id → returned session id; retained even after an error ended the spinner.

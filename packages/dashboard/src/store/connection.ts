@@ -1495,6 +1495,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connectionQuality: null,
   logEntries: [],
   serverErrors: [],
+  createDialogId: null,
   createRecentIds: [],
   createInFlight: [],
   createConfirmedSessions: {},
@@ -6538,6 +6539,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     console.warn('[chroxy] createSession: socket not open — create request not sent');
     return null;
   },
+
+  setDialogCreateId: (id) => set({ createDialogId: id }),
 
   // #6006 — operator panic button. Ask the server to immediately revoke the
   // current API token: it severs live user-shells and forces every connection
