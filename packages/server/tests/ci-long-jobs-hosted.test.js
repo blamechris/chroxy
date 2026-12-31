@@ -124,6 +124,19 @@ function classifyJson(raw) {
   return labels.every(l => typeof l === 'string') ? classifyLabels(labels) : { kind: 'unknown' }
 }
 
+// Job-level `permissions:` lines (the key plus its nested scopes). A job that
+// declares none inherits the workflow-level `contents: read`.
+function jobPermissionLines(body) {
+  const lines = code(body)
+  const out = []
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^ {4}permissions:/.test(lines[i])) continue
+    out.push(lines[i])
+    for (let j = i + 1; j < lines.length && /^ {6,}\S/.test(lines[j]); j++) out.push(lines[j])
+  }
+  return out
+}
+
 describe('long Linux jobs run on standard GitHub-hosted runners', () => {
   let workflows
   let ciJobs
@@ -295,6 +308,18 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     assert.ok(!code(job.body).some(l => /\bsecrets\s*[.\[]/.test(l)), 'Windows desktop must not use secrets')
     assert.ok(/^permissions:\n  contents: read\n/m.test(workflows.find(w => w.name === 'ci.yml').text),
       'CI must keep workflow-level contents: read')
+    assert.deepEqual(jobPermissionLines(job.body), [],
+      'Windows desktop must inherit the read-only workflow permissions, not override them')
+  })
+
+  it('the job-level permissions guard catches a widening override (negative control)', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests-windows')
+    assert.ok(job, 'expected Windows desktop job')
+    const at = job.body.findIndex(l => /^ {4}timeout-minutes:/.test(l))
+    assert.ok(at > 0, 'fixture mutation must apply')
+    const widened = [...job.body.slice(0, at), '    permissions:', '      contents: write', ...job.body.slice(at)]
+    assert.deepEqual(jobPermissionLines(widened), ['    permissions:', '      contents: write'])
+    assert.deepEqual(jobPermissionLines(['    permissions: write-all', '    steps:']), ['    permissions: write-all'])
   })
 
   it('Desktop Rust Tests (Windows) starts without a cargo cache', () => {
