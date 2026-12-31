@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzip, gunzipSync, gzip, gzipSync } from 'node:zlib'
 import { createLogger } from './logger.js'
-import { isWindows, writeFileRestricted } from './platform.js'
+import { confirmRenameDurable, fsyncForDurability, isWindows, writeFileRestricted } from './platform.js'
 import { pageHistory } from './history-page.js'
 import { SessionMessageHistory } from './session-message-history.js'
 import { SESSION_ARCHIVE_MAX_ENTRIES, savedHasHistory } from './session-archive-limits.js'
@@ -373,6 +373,8 @@ export class SessionArchive {
     /** snapshots taken by enqueue() that are not in the index yet */
     this._pending = []
     this._pumping = null
+    this._unconfirmedWrites = new Set()
+    this._confirmedWrites = new Set()
   }
 
   /** @returns {{ enabled: boolean, maxEntries: number, maxAgeDays: number, maxMegabytes: number }} */
@@ -421,16 +423,19 @@ export class SessionArchive {
    *
    * @param {object} saved - a serialized session entry (SessionManager._serializeSessionEntry)
    * @param {string} [reason='closed']
-   * @returns {{ status: 'archived'|'duplicate'|'skipped'|'failed', meta?: object }}
+   * @param {{ preserveExisting?: boolean }} options - parked moves may never evict another record
+   * @returns {{ status: 'archived'|'duplicate'|'skipped'|'failed'|'archive_full', meta?: object }}
    */
-  archiveOutcome(saved, reason = 'closed') {
+  archiveOutcome(saved, reason = 'closed', { preserveExisting = false } = {}) {
     try {
-      const prepared = this._prepare(saved, reason)
+      const prepared = this._prepare(saved, reason, { preserveExisting })
       if (!prepared.job) return prepared
       const job = prepared.job
       const gz = gzipSync(job.json, GZIP_OPTS)
       job.done = true
-      const meta = this._commit(job, gz, { durable: true })
+      if (preserveExisting && !this._fitsWithoutEviction(job, gz)) return { status: 'archive_full' }
+      const meta = this._commit(job, gz, { durable: true, preserveExisting })
+      if (preserveExisting && meta && this._unconfirmedWrites.has(meta.archiveId)) return { status: 'failed' }
       return meta ? { status: 'archived', meta } : { status: 'skipped' }
     } catch (err) {
       log.warn(`Failed to archive session: ${err?.message || err}`)
@@ -445,14 +450,24 @@ export class SessionArchive {
    */
   hasRetainedSnapshot(saved) {
     try {
-      this._ensureLoaded()
-      this._sweep()
+      this._ensureLoaded({ preserveExisting: true })
       const probe = metaFrom(saved, { archiveId: '0'.repeat(32), reason: 'closed', archivedAt: this._now(), bytes: 0 })
       if (!probe) return false
       const candidate = { sessionId: probe.sessionId, lastActivityAt: probe.lastActivityAt, length: probe.historyLength }
       return this._index.some(row => {
         if (!snapshotCovers({ sessionId: row.sessionId, lastActivityAt: row.lastActivityAt, length: rowSourceLength(row) }, candidate)) return false
+        if (this._unconfirmedWrites.has(row.archiveId) || this._now() - row.archivedAt > this._maxAgeDays * DAY_MS) return false
         const retained = this._deriveMeta(row.archiveId)
+        if (retained && !this._confirmedWrites.has(row.archiveId)) {
+          // Records from an earlier process (or rebuilt index) need a fresh
+          // durability confirmation before they can replace a parked source.
+          fsyncForDurability(this._recordPath(row.archiveId), { strict: true })
+          const verdict = confirmRenameDurable(this._recordPath(row.archiveId), {
+            durable: true, fsync: (target, options) => fsyncForDurability(target, { ...options, strict: true }),
+          })
+          if (verdict.durabilityUnconfirmed) return false
+          this._confirmedWrites.add(row.archiveId)
+        }
         return retained !== null && snapshotCovers({ sessionId: retained.sessionId, lastActivityAt: retained.lastActivityAt, length: rowSourceLength(retained) }, candidate)
       })
     } catch (err) {
@@ -692,9 +707,9 @@ export class SessionArchive {
    * load, retention, the skip rules, the dedupe, and the size-bounded JSON.
    * @returns {{ status: string } | { job: object }}
    */
-  _prepare(saved, reason) {
-    this._ensureLoaded()
-    this._sweep() // the off switch stops new writes; it must not stop old data ageing out
+  _prepare(saved, reason, { preserveExisting = false } = {}) {
+    this._ensureLoaded({ preserveExisting })
+    if (!preserveExisting) this._sweep() // the off switch stops new writes; it must not stop old data ageing out
     if (!this._enabled) return { status: 'skipped' }
     if (!savedHasHistory(saved)) return { status: 'skipped' }
     const archivedAt = this._now()
@@ -730,13 +745,22 @@ export class SessionArchive {
       || this._pending.some((job) => snapshotCovers(job.candidate, candidate))
   }
 
+  // A parked move cannot make space by removing ANY existing archive record.
+  _fitsWithoutEviction(job, gz) {
+    const now = this._now()
+    return now - job.meta.archivedAt <= this._maxAgeDays * DAY_MS
+      && this._index.every(row => now - row.archivedAt <= this._maxAgeDays * DAY_MS)
+      && this._index.length + 1 <= this._maxEntries
+      && this._index.reduce((bytes, row) => bytes + row.bytes, gz.length) <= this._maxMegabytes * MIB
+  }
+
   /**
    * Write a prepared job's compressed record and index it. THROWS on a failed
    * write (after removing the temp file the failed write may have left).
    * @returns {object|null} the roster row; null (nothing written, NOTHING
    *   evicted) when the record alone exceeds the user's byte cap
    */
-  _commit(job, gz, { durable = false } = {}) {
+  _commit(job, gz, { durable = false, preserveExisting = false } = {}) {
     if (gz.length > this._maxMegabytes * MIB) {
       log.warn(`Not archiving session ${job.meta.sessionId}: its ${gz.length}-byte record alone exceeds the sessionArchive.maxMegabytes cap (${this._maxMegabytes})`)
       return null
@@ -749,15 +773,22 @@ export class SessionArchive {
     }
     const path = this._recordPath(job.archiveId)
     try {
-      this._writeFile(path, gz, { tmpSuffix: this._tmpSuffix, durable })
+      // Mark before writing: a throw may occur after the rename, leaving a
+      // readable file whose durability was never confirmed.
+      this._unconfirmedWrites.add(job.archiveId)
+      const verdict = this._writeFile(path, gz, { tmpSuffix: this._tmpSuffix, durable })
+      if (durable && !verdict?.durabilityUnconfirmed) {
+        this._unconfirmedWrites.delete(job.archiveId)
+        this._confirmedWrites.add(job.archiveId)
+      }
     } catch (err) {
       this._unlinkTemp(path)
       throw err
     }
     const meta = { ...job.meta, bytes: gz.length }
     this._index.push(meta)
-    this._enforceRetention(job.archiveId)
-    this._writeIndex({ durable })
+    if (!preserveExisting) this._enforceRetention(job.archiveId)
+    if (!this._writeIndex({ durable, requireConfirmed: preserveExisting })) this._unconfirmedWrites.add(job.archiveId)
     return { ...meta }
   }
 
@@ -870,6 +901,8 @@ export class SessionArchive {
   }
 
   _invalidate(archiveId) {
+    this._unconfirmedWrites.delete(archiveId)
+    this._confirmedWrites.delete(archiveId)
     if (this._cache?.archiveId === archiveId) this._cache = null
   }
 
@@ -912,7 +945,7 @@ export class SessionArchive {
    * callers that depend on one check the result.
    * @returns {boolean} false when the write failed (its temp file is removed)
    */
-  _writeIndex({ durable = false, create = false } = {}) {
+  _writeIndex({ durable = false, create = false, requireConfirmed = false } = {}) {
     if (!existsSync(this._dir)) {
       if (!create) return true
       try { mkdirSync(this._dir, { recursive: true, mode: 0o700 }) } catch (err) {
@@ -922,8 +955,8 @@ export class SessionArchive {
     }
     const path = join(this._dir, INDEX_FILE)
     try {
-      this._writeFile(path, JSON.stringify({ version: FORMAT_VERSION, entries: this._index, tombstones: this._tombstones }), { tmpSuffix: this._tmpSuffix, durable })
-      return true
+      const verdict = this._writeFile(path, JSON.stringify({ version: FORMAT_VERSION, entries: this._index, tombstones: this._tombstones }), { tmpSuffix: this._tmpSuffix, durable })
+      return !requireConfirmed || !verdict?.durabilityUnconfirmed
     } catch (err) {
       this._unlinkTemp(path)
       log.warn(`Failed to write the session archive index: ${err?.message || err}`)
@@ -937,7 +970,7 @@ export class SessionArchive {
    * THROWS, leaving the archive unloaded so the next call retries, instead of
    * caching an empty index that the next write would persist over real data.
    */
-  _ensureLoaded() {
+  _ensureLoaded({ preserveExisting = false } = {}) {
     if (this._index) return
     if (!this._dirValid) {
       this._index = []
@@ -1013,7 +1046,7 @@ export class SessionArchive {
       if (!adopted) continue
       const candidate = { sessionId: adopted.sessionId, lastActivityAt: adopted.lastActivityAt, length: rowSourceLength(adopted) }
       if (tombstones.some((t) => snapshotCovers(tombstoneAsSnapshot(t), candidate))) {
-        this._unlinkRecord(archiveId)
+        if (!preserveExisting) this._unlinkRecord(archiveId)
         continue
       }
       reconciled.push(adopted)
@@ -1021,7 +1054,7 @@ export class SessionArchive {
     }
     this._index = reconciled
     this._tombstones = tombstones
-    this._enforceRetention()
+    if (!preserveExisting) this._enforceRetention()
     // An empty directory with no index is simply empty: do not create a file.
     if (dirty && (indexExisted || this._index.length > 0)) this._writeIndex()
   }

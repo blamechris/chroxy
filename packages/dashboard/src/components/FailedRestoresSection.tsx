@@ -47,8 +47,9 @@ function relativeAge(errorCode: string): string {
 
 export function FailedRestoresSection() {
   const [confirmArchiveAll, setConfirmArchiveAll] = useState(false);
-  const { supported, actionPending, actionResult, snapshot, loading, connected, retrying, results, histories } = useConnectionStore(
+  const { supported, ambiguous, actionPending, actionResult, snapshot, loading, connected, retrying, results, histories } = useConnectionStore(
     useShallow((s) => ({
+      ambiguous: s.failedRestoreActionAmbiguous,
       supported: s.serverCapabilities?.failedRestoreActions === true,
       actionPending: s.failedRestoreActionPending,
       actionResult: s.failedRestoreActionResult,
@@ -70,7 +71,7 @@ export function FailedRestoresSection() {
   const closeFailedRestoreHistory = useConnectionStore((s) => s.closeFailedRestoreHistory);
 
   const sendAction = useConnectionStore((s) => s.sendFailedRestoreAction);
-  const actionDisabled = !connected || !!actionPending;
+  const actionDisabled = !connected || !!actionPending || ambiguous;
   const refreshDisabled = loading || !connected;
 
   return (
@@ -104,8 +105,10 @@ export function FailedRestoresSection() {
         <p role="status" className="fr-empty">
           {actionResult.count} {actionResult.action === 'acknowledge' ? 'acknowledged' : 'archived'}.
           {!!actionResult.failed && ` ${actionResult.failed} failed request(s).`}
+          {actionResult.reason === 'archive_full' && ' The archive is full; remaining entries stay parked.'}
           {!!actionResult.kept && ` ${actionResult.kept} kept parked; their preserved history and worktrees remain available.`}
           {actionResult.code && ` ${actionResult.code}: ${actionResult.message ?? ({
+            FAILED_RESTORE_ARCHIVE_FULL: 'The archive is full. Remaining entries stay parked.',
             FAILED_RESTORE_ARCHIVE_SKIPPED: 'Archiving is disabled or the history exceeds the archive size limit. Enable archiving or increase the limit, then archive the row again.',
             FAILED_RESTORE_ARCHIVE_FAILED: 'The archive could not be written. Check storage and try the row again.',
             FAILED_RESTORE_WORKTREE_KEPT: 'The worktree must remain protected, so this entry stays parked.',
@@ -168,7 +171,7 @@ export function FailedRestoresSection() {
                     type="button"
                     className="fr-retry-btn"
                     onClick={() => sendRetryFailedRestore(r.sessionId)}
-                    disabled={busy || !connected || !!actionPending || r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING'}
+                    disabled={busy || !connected || !!actionPending || ambiguous || r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING'}
                     aria-describedby={r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING' ? `fr-retry-reason-${r.sessionId}` : undefined}
                     data-testid={`failed-restore-retry-${r.sessionId}`}
                   >

@@ -1375,10 +1375,13 @@ export declare const FailedRestoreActionSchema: z.ZodObject<{
         discard: "discard";
     }>;
     sessionId: z.ZodOptional<z.ZodString>;
-    ids: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    targets: z.ZodOptional<z.ZodArray<z.ZodObject<{
+        sessionId: z.ZodString;
+        failureId: z.ZodString;
+    }, z.core.$strict>>>;
     all: z.ZodOptional<z.ZodBoolean>;
     requestId: z.ZodOptional<z.ZodString>;
-}, z.core.$strip>;
+}, z.core.$strict>;
 export declare const ListArchivedSessionsSchema: z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
 }, z.core.$strip>;
@@ -2409,10 +2412,13 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
         discard: "discard";
     }>;
     sessionId: z.ZodOptional<z.ZodString>;
-    ids: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    targets: z.ZodOptional<z.ZodArray<z.ZodObject<{
+        sessionId: z.ZodString;
+        failureId: z.ZodString;
+    }, z.core.$strict>>>;
     all: z.ZodOptional<z.ZodBoolean>;
     requestId: z.ZodOptional<z.ZodString>;
-}, z.core.$strip>, z.ZodObject<{
+}, z.core.$strict>, z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"get_archived_session_history">;

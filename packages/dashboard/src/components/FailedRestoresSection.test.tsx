@@ -20,6 +20,7 @@ import type { FailedRestoreHistoryView } from '../store/types'
 const state = {
   serverCapabilities: {} as Record<string, boolean>,
   failedRestoreActionPending: null as unknown,
+  failedRestoreActionAmbiguous: false,
   failedRestoreActionResult: null as Record<string, unknown> | null,
   sendFailedRestoreAction: vi.fn(() => true),
   failedRestores: null as ServerFailedRestoresListMessage | null,
@@ -46,6 +47,7 @@ afterEach(() => {
   cleanup()
   state.serverCapabilities = {};
   state.failedRestoreActionPending = null;
+  state.failedRestoreActionAmbiguous = false;
   state.failedRestoreActionResult = null;
   state.failedRestores = null
   state.failedRestoresLoading = false
@@ -392,4 +394,16 @@ describe('#9956 recovery actions', () => {
     expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
   })
+})
+
+it('explains that the archive is full and disables actions until ambiguity is cleared', () => {
+  state.serverCapabilities = { failedRestoreActions: true }
+  state.failedRestores = snapshot()
+  state.failedRestoreActionResult = { action: 'discard', ok: false, count: 25, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' }
+  const view = render(<FailedRestoresSection />)
+  expect(screen.getByRole('status')).toHaveTextContent('archive is full')
+  state.failedRestoreActionAmbiguous = true
+  view.rerender(<FailedRestoresSection />)
+  expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
 })

@@ -380,7 +380,6 @@ export declare const StartupRestoreReportSchema: z.ZodObject<{
     id: z.ZodString;
     archivedInactive: z.ZodNumber;
     failedRestore: z.ZodNumber;
-    failedRestoreIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
     unavailableDirectory: z.ZodNumber;
 }, z.core.$strict>;
 export type StartupRestoreReport = z.infer<typeof StartupRestoreReportSchema>;
@@ -548,7 +547,6 @@ export declare const ServerSessionListSchema: z.ZodObject<{
         id: z.ZodString;
         archivedInactive: z.ZodNumber;
         failedRestore: z.ZodNumber;
-        failedRestoreIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
         unavailableDirectory: z.ZodNumber;
     }, z.core.$strict>>;
 }, z.core.$strip>;
@@ -927,6 +925,7 @@ export declare const ServerFailedRestoresListSchema: z.ZodObject<{
     code: z.ZodOptional<z.ZodString>;
     restores: z.ZodArray<z.ZodObject<{
         sessionId: z.ZodString;
+        failureId: z.ZodOptional<z.ZodString>;
         name: z.ZodString;
         provider: z.ZodString;
         agentConnection: z.ZodOptional<z.ZodObject<{
@@ -1064,6 +1063,7 @@ export declare const ServerFailedRestoreActionResultSchema: z.ZodObject<{
     ok: z.ZodBoolean;
     count: z.ZodNumber;
     kept: z.ZodOptional<z.ZodNumber>;
+    reason: z.ZodOptional<z.ZodLiteral<"archive_full">>;
     remaining: z.ZodOptional<z.ZodNumber>;
     refused: z.ZodOptional<z.ZodBoolean>;
     code: z.ZodOptional<z.ZodString>;

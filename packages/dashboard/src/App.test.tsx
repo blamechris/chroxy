@@ -4014,12 +4014,13 @@ describe('App', () => {
         connectionPhase: 'connected',
         sessions: [],
         serverCapabilities: supported ? { failedRestoreActions: true } : {},
-        startupRestoreReport: { id: (supported ? 'd' : 'e').repeat(32), archivedInactive: 0, failedRestore: 37, unavailableDirectory: 2, failedRestoreIds: ['displayed-id'] },
+        startupRestoreReport: { id: (supported ? 'd' : 'e').repeat(32), archivedInactive: 0, failedRestore: 37, unavailableDirectory: 2 },
+        failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'displayed-id', failureId: 'displayed-generation' }] },
         sendFailedRestoreAction,
       }
       render(<App />)
       fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
-      if (supported) expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { ids: ['displayed-id'] })
+      if (supported) expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: 'displayed-id', failureId: 'displayed-generation' }] })
       else expect(sendFailedRestoreAction).not.toHaveBeenCalled()
       expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
       localStorage.removeItem('chroxy.startupRestore.dismissed')
@@ -4028,13 +4029,13 @@ describe('App', () => {
 
   it('dismisses only the displayed startup identities when another failed restore arrives', () => {
     const sendFailedRestoreAction = vi.fn(() => true)
-    const displayed = { id: 'f'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0, failedRestoreIds: ['first-failure'] }
-    stateOverrides = { connectionPhase: 'connected', sessions: [], serverCapabilities: { failedRestoreActions: true }, startupRestoreReport: displayed, sendFailedRestoreAction }
+    const displayed = { id: 'f'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0 }
+    stateOverrides = { connectionPhase: 'connected', sessions: [], serverCapabilities: { failedRestoreActions: true }, startupRestoreReport: displayed, failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'first-failure', failureId: 'old-generation' }] }, sendFailedRestoreAction }
     const view = render(<App />)
-    stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: new Date().toISOString(), restores: [{ sessionId: 'first-failure' }, { sessionId: 'unseen-failure' }] } }
+    stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: new Date().toISOString(), restores: [{ sessionId: 'first-failure', failureId: 'new-generation' }, { sessionId: 'unseen-failure', failureId: 'unseen' }] } }
     view.rerender(<App />)
     fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
-    expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { ids: ['first-failure'] })
+    expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: 'first-failure', failureId: 'old-generation' }] })
     localStorage.removeItem('chroxy.startupRestore.dismissed')
   })
 

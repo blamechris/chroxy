@@ -192,34 +192,40 @@ describe('#9956 failed restore sibling refresh', () => {
   }
 })
 
-describe('displayed failed-restore acknowledgement (C)', () => {
-  it('acknowledges only the ids in the displayed report when another failure arrives before dismissal', () => {
+describe('displayed failure generation acknowledgement', () => {
+  it('acknowledges only the displayed generation, even if the same session re-fails', () => {
     const dir = mkdtempSync(join(tmpdir(), 'chroxy-dismiss-snapshot-'))
     const sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
     try {
       const first = 'a'.repeat(32)
       const second = 'b'.repeat(32)
-      const park = id => sm._failedRestores.set(id, { saved: { id, name: id, provider: 'codex', history: [] }, failureId: id, replayed: true, error: new Error('fixture') })
+      const park = (id, failureId = id) => sm._failedRestores.set(id, { saved: { id, name: id, provider: 'codex', history: [] }, failureId, replayed: true, error: new Error('fixture') })
       park(first)
-      const displayed = sm.getStartupRestoreReport()
-      assert.deepEqual(displayed.failedRestoreIds, [first])
       park(second)
+      const targets = sm.getFailedRestores().map(({ sessionId, failureId }) => ({ sessionId, failureId }))
+      assert.equal('failedRestoreIds' in sm.getStartupRestoreReport(), false)
+      park(first, 'new-generation')
       const sent = []
-      const msg = { type: 'failed_restore_action', action: 'acknowledge', ids: displayed.failedRestoreIds, requestId: 'dismiss-snapshot' }
+      const msg = { type: 'failed_restore_action', action: 'acknowledge', targets, requestId: 'dismiss-snapshot' }
       assert.equal(FailedRestoreActionSchema.safeParse(msg).success, true)
       handle({}, hostClient(), msg, { transport: { send: (_ws, m) => sent.push(m) }, sessions: { sessionManager: sm } })
       assert.equal(ServerFailedRestoreActionResultSchema.parse(sent[0]).requestId, 'dismiss-snapshot')
       assert.equal(sent[0].count, 1)
-      assert.deepEqual(sm.getFailedRestores().map(r => [r.sessionId, r.acknowledged]), [[first, true], [second, false]])
-      assert.deepEqual(sm.getStartupRestoreReport().failedRestoreIds, [second])
+      assert.deepEqual(sm.getFailedRestores().map(r => [r.sessionId, r.acknowledged]), [[first, false], [second, true]])
     } finally {
       sm.destroyAll()
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  it('validates the ids target and rejects mixed targets or discard ids before acting', () => {
-    for (const extra of [{ ids: ['a'], sessionId: 'b' }, { ids: ['a'], all: true }, { ids: [''] }, { ids: ['a'.repeat(257)] }, { ids: 'a' }]) {
+  it('caps targets at 200 in schema and handler and rejects invalid combinations', () => {
+    const target = { sessionId: 'a', failureId: 'generation' }
+    const valid = { type: 'failed_restore_action', action: 'acknowledge', targets: Array(200).fill(target) }
+    assert.equal(FailedRestoreActionSchema.safeParse(valid).success, true)
+    const accepted = stubCtx()
+    handle({}, hostClient(), valid, accepted.ctx)
+    assert.equal(accepted.calls.length, 1)
+    for (const extra of [{ targets: Array(201).fill(target) }, { targets: [target], sessionId: 'b' }, { targets: [target], all: true }, { targets: [] }, { targets: [{ sessionId: 'a' }] }, { targets: [{ ...target, failureId: '' }] }, { targets: [{ ...target, sessionId: 'a'.repeat(257) }] }, { targets: 'a' }, { ids: [] }]) {
       const msg = { type: 'failed_restore_action', action: 'acknowledge', ...extra }
       assert.equal(FailedRestoreActionSchema.safeParse(msg).success, false)
       const { ctx, calls, sent } = stubCtx()
@@ -227,7 +233,7 @@ describe('displayed failed-restore acknowledgement (C)', () => {
       assert.deepEqual(calls, [])
       assert.equal(sent[0].code, 'FAILED_RESTORE_ACTION_INVALID')
     }
-    const msg = { type: 'failed_restore_action', action: 'discard', ids: ['a'] }
+    const msg = { type: 'failed_restore_action', action: 'discard', targets: [target] }
     assert.equal(FailedRestoreActionSchema.safeParse(msg).success, false)
     const { ctx, calls } = stubCtx()
     handle({}, hostClient(), msg, ctx)

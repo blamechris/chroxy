@@ -342,6 +342,7 @@ export function App() {
   const daemonUpdate = useConnectionStore(s => s.daemonUpdate)
   const failedRestoreActionsSupported = useConnectionStore(s => s.serverCapabilities?.failedRestoreActions === true)
   const sendFailedRestoreAction = useConnectionStore(s => s.sendFailedRestoreAction)
+  const failedRestoreRoster = useConnectionStore(s => s.failedRestores)
   const startupRestoreReport = useConnectionStore(s => s.startupRestoreReport)
   const daemonUpdateAction = useConnectionStore(s => s.daemonUpdateAction)
   const daemonUpdateConfirm = useConnectionStore(s => s.daemonUpdateConfirm)
@@ -3258,7 +3259,9 @@ export function App() {
           </div>
         )}
 
-        <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} onAcknowledge={failedRestoreActionsSupported && startupRestoreReport?.failedRestoreIds ? () => sendFailedRestoreAction('acknowledge', { ids: startupRestoreReport.failedRestoreIds! }) : undefined} />
+        <StartupRestoreNotice key={startupRestoreReport?.id} report={startupRestoreReport} onOpen={openControlRoomAt}
+          targets={(failedRestoreRoster?.restores ?? []).flatMap(row => row.failureId && !row.acknowledged ? [{ sessionId: row.sessionId, failureId: row.failureId }] : [])}
+          onAcknowledge={failedRestoreActionsSupported ? targets => sendFailedRestoreAction('acknowledge', { targets }) : undefined} />
 
         {/* #5821 — billing-canary warnings (silent metered default; claude-tui
             reclassification tripwire) during the 2026-06-15 credit window. */}

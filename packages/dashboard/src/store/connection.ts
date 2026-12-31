@@ -1406,6 +1406,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   environments: [],
   environmentDestroyRefusals: {},
   // #7625: null = never asked; a snapshot with restores: [] = asked, nothing failed.
+  failedRestoreActionAmbiguous: false,
+  failedRestoresRetryAt: 0,
   failedRestoreActionPending: null,
   failedRestoreActionResult: null,
   failedRestores: null,
@@ -2408,22 +2410,29 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // #7625: the failed-restore roster. Same survey shape as
   // requestByokPoolStatus — flip the loading flag, send, let the reply clear it.
   requestFailedRestores: (): boolean => {
-    const { socket } = get();
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      set({ failedRestoresLoading: true });
-      wsSend(socket, { type: 'list_failed_restores' });
-      return true;
+    const { socket, failedRestoresRetryAt } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || Date.now() < failedRestoresRetryAt) {
+      set({ failedRestoresLoading: false });
+      return false;
     }
-    return false;
+    set({ failedRestoresLoading: true });
+    if (!wsSend(socket, { type: 'list_failed_restores' })) {
+      set({ failedRestoresLoading: false });
+      return false;
+    }
+    return true;
   },
 
-  // Serialize recovery actions, correlating errors and late replies by request id.
+  // Serialize recovery actions and batch generation-scoped acknowledgements.
   sendFailedRestoreAction: (action, target, totals): boolean => {
-    const { socket, serverCapabilities, failedRestoreActionPending } = get();
-    if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreActions !== true || failedRestoreActionPending) return false;
+    const { socket, serverCapabilities, failedRestoreActionPending, failedRestoreActionAmbiguous } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreActions !== true || failedRestoreActionPending || failedRestoreActionAmbiguous) return false;
+    const targets = 'targets' in target ? target.targets : undefined;
+    if (targets && (!targets.length || action !== 'acknowledge')) return false;
+    const batch = targets ? { targets: targets.slice(0, 200) } : target;
     const requestId = `failed-restore-${nextMessageId()}`;
-    set({ failedRestoreActionPending: { action, sessionId: 'sessionId' in target ? target.sessionId : undefined, all: 'all' in target ? target.all : undefined, requestId, totals }, ...(totals ? {} : { failedRestoreActionResult: null }) });
-    if (!wsSend(socket, { type: 'failed_restore_action', action, ...target, requestId })) {
+    set({ failedRestoreActionPending: { action, sessionId: 'sessionId' in target ? target.sessionId : undefined, all: 'all' in target ? target.all : undefined, requestId, targets: targets?.slice(0, 200), remainingTargets: targets?.slice(200), totals }, ...(totals ? {} : { failedRestoreActionResult: null }) });
+    if (!wsSend(socket, { type: 'failed_restore_action', action, ...batch, requestId })) {
       set({ failedRestoreActionPending: null });
       get().requestFailedRestores();
       return false;
@@ -7270,8 +7279,23 @@ useConnectionStore.subscribe((state, previous) => {
     if (useConnectionStore.getState().failedRestoreActionPending !== pending) return;
     useConnectionStore.setState({
       failedRestoreActionPending: null,
+      failedRestoreActionAmbiguous: useConnectionStore.getState().serverCapabilities.failedRestoreActionRequestIdV1 !== true,
       failedRestoreActionResult: { action: pending.action, ok: false, count: pending.totals?.count ?? 0, kept: pending.totals?.kept ?? 0, failed: (pending.totals?.failed ?? 0) + 1, code: 'FAILED_RESTORE_ACTION_TIMEOUT', message: 'The recovery action timed out. Refresh and try again.' },
     });
     useConnectionStore.getState().requestFailedRestores();
+  }, 30_000);
+});
+
+// Roster reads also settle when the send succeeds but no reply arrives.
+let failedRestoreRosterTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.socket !== previous.socket) {
+    useConnectionStore.setState({ failedRestoresRetryAt: 0, failedRestoreActionAmbiguous: false, failedRestoresLoading: false });
+  }
+  if (state.failedRestoresLoading === previous.failedRestoresLoading) return;
+  if (failedRestoreRosterTimer !== null) clearTimeout(failedRestoreRosterTimer);
+  failedRestoreRosterTimer = null;
+  if (state.failedRestoresLoading) failedRestoreRosterTimer = setTimeout(() => {
+    useConnectionStore.setState({ failedRestoresLoading: false });
   }, 30_000);
 });

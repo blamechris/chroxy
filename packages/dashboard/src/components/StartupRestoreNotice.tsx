@@ -17,13 +17,15 @@ function readDismissed(): string[] {
 
 export type RecoveryTab = 'archived-sessions' | 'failed-restores'
 
-export function StartupRestoreNotice({ report, onOpen, onAcknowledge }: {
+export function StartupRestoreNotice({ report, onOpen, onAcknowledge, targets = [] }: {
   report?: StartupRestoreReport | null
   onOpen: (tab: RecoveryTab) => void
-  onAcknowledge?: () => boolean
+  targets?: Array<{ sessionId: string; failureId: string }>
+  onAcknowledge?: (targets: Array<{ sessionId: string; failureId: string }>) => boolean
 }) {
+  const [displayedTargets] = useState(() => targets.map(target => ({ ...target })))
   const [dismissed, setDismissed] = useState(readDismissed)
-  if (!report || (!report.archivedInactive && !report.failedRestore && !report.unavailableDirectory) || dismissed.includes(report.id)) return null
+  if (!report || (!report.archivedInactive && !report.failedRestore) || dismissed.includes(report.id)) return null
   const { archivedInactive, failedRestore, unavailableDirectory } = report
   const messages = []
   if (archivedInactive) {
@@ -39,7 +41,7 @@ export function StartupRestoreNotice({ report, onOpen, onAcknowledge }: {
   }
 
   function dismiss(id: string) {
-    if (onAcknowledge && !onAcknowledge()) return
+    if (displayedTargets.length && onAcknowledge && !onAcknowledge(displayedTargets)) return
     const next = [...new Set([...readDismissed(), ...dismissed, id])].slice(-MAX_DISMISSED)
     setDismissed(next)
     try {

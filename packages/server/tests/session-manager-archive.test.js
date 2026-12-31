@@ -271,7 +271,7 @@ describe('SessionManager + SessionArchive', () => {
       assert.deepEqual(sm.listArchivedSessions().sessions.map(session => session.name), ['Inactive tab'])
       assert.deepEqual(sm.getFailedRestores().map(session => session.name), ['Missing directory'])
       const report = sm.getStartupRestoreReport()
-      assert.deepEqual(report, { id: report.id, archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1, failedRestoreIds: ['c'.repeat(32)] })
+      assert.deepEqual(report, { id: report.id, archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 })
       assert.equal(sm.getStartupRestoreReport().id, report.id)
 
       sm.getSession('d'.repeat(32)).session._failStart(new Error('provider start failed'))
@@ -279,7 +279,7 @@ describe('SessionManager + SessionArchive', () => {
       assert.deepEqual(sm.listSessions().map(session => session.name), ['Recent control'])
       const updated = sm.getStartupRestoreReport()
       assert.notEqual(updated.id, report.id)
-      assert.deepEqual(updated, { id: updated.id, archivedInactive: 1, failedRestore: 2, unavailableDirectory: 1, failedRestoreIds: ['c'.repeat(32), 'd'.repeat(32)] })
+      assert.deepEqual(updated, { id: updated.id, archivedInactive: 1, failedRestore: 2, unavailableDirectory: 1 })
     })
 
     function boot({ ageMs, extra = {}, history }) {

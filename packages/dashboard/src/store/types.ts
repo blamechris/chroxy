@@ -32,6 +32,10 @@ import type { PermissionModeChangeResult } from '../lib/permission-mode-cycle'
 import type { SessionDefaultSource, SessionDefaultsNotice } from './session-defaults'
 import type { PermissionEditedInput } from '@chroxy/store-core'
 
+// One in-flight operation, cleared by the shared marker roster on socket drop.
+// Its queued generation targets describe parked records, never live sessions.
+export type FailedRestoreActionPending = { action: 'acknowledge' | 'discard'; sessionId?: string; all?: true; requestId: string; targets?: Array<{ sessionId: string; failureId: string }>; remainingTargets?: Array<{ sessionId: string; failureId: string }>; totals?: { count: number; kept: number; failed: number } };
+
 // Re-export shared protocol types from store-core
 export type {
   MessageAttachment,
@@ -2008,8 +2012,10 @@ export interface ConnectionState {
   failedRestores: ServerFailedRestoresListMessage | null;
   /** #7625: a `list_failed_restores` is in flight (survey-tab loading flag). */
   failedRestoresLoading: boolean;
-  failedRestoreActionPending: { action: 'acknowledge' | 'discard'; sessionId?: string; all?: true; requestId: string; totals?: { count: number; kept: number; failed: number } } | null;
-  failedRestoreActionResult: { action?: 'acknowledge' | 'discard'; ok: boolean; count: number; kept?: number; failed?: number; remaining?: number; code?: string; message?: string } | null;
+  failedRestoreActionAmbiguous: boolean;
+  failedRestoresRetryAt: number;
+  failedRestoreActionPending: FailedRestoreActionPending | null;
+  failedRestoreActionResult: { action?: 'acknowledge' | 'discard'; ok: boolean; count: number; kept?: number; failed?: number; remaining?: number; reason?: 'archive_full'; code?: string; message?: string } | null;
   /** #7625: sessionIds with a retry in flight, mirroring byokPoolActioningIds. */
   retryingRestoreIds: Set<string>;
   /** #7625: last retry outcome per sessionId, mirroring byokPoolActionResults. */
@@ -2774,7 +2780,7 @@ export interface ConnectionState {
   requestByokPoolStatus: () => boolean;
   /** #7625: ask the daemon for the parked failed-restore roster. */
   requestFailedRestores: () => boolean;
-  sendFailedRestoreAction: (action: 'acknowledge' | 'discard', target: { sessionId: string } | { ids: string[] } | { all: true }, totals?: { count: number; kept: number; failed: number }) => boolean;
+  sendFailedRestoreAction: (action: 'acknowledge' | 'discard', target: { sessionId: string } | { targets: Array<{ sessionId: string; failureId: string }> } | { all: true }, totals?: { count: number; kept: number; failed: number }) => boolean;
   /** #7625: retry one parked failed restore. */
   sendRetryFailedRestore: (sessionId: string) => boolean;
   /**
