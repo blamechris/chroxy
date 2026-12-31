@@ -49,6 +49,7 @@ import {
   folderTrustReviewText,
   folderTrustReviewFiles,
   folderTrustCopyCoverage,
+  folderTrustCopyRunsCommands,
   type FolderTrustReviewTarget,
   type FolderTrustRequestOptions,
 } from '@chroxy/store-core'
@@ -140,7 +141,7 @@ function SummaryList({ entry }: { entry: FolderTrustEntry }) {
   const warnings = folderTrustSplitWarnings(summary).notes
   return (
     <div data-testid="folder-trust-summary">
-      {!summary.hasCommandBearingFiles && (
+      {!summary.hasCommandBearingFiles && !folderTrustCopyRunsCommands(entry) && (
         <p data-testid="folder-trust-no-commands">
           {summary.untrustable
             // An incomplete review may have missed a file: do not claim the folder holds no commands,

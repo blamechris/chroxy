@@ -57,6 +57,7 @@ import {
   folderTrustReviewText,
   folderTrustReviewFiles,
   folderTrustCopyCoverage,
+  folderTrustCopyRunsCommands,
   folderTrustStackActions,
   type FolderTrustEntry,
   type FolderTrustRequestOptions,
@@ -157,7 +158,7 @@ function SummaryList({ entry }: { entry: FolderTrustEntry }) {
   const warnings = folderTrustSplitWarnings(summary).notes;
   return (
     <View testID="folder-trust-summary">
-      {!summary.hasCommandBearingFiles && (
+      {!summary.hasCommandBearingFiles && !folderTrustCopyRunsCommands(entry) && (
         <Text style={styles.body} testID="folder-trust-no-commands">
           {summary.untrustable
             // An incomplete review may have missed a file: do not claim the folder holds no commands,

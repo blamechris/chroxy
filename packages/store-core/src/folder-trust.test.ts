@@ -23,7 +23,7 @@ import {
   folderTrustReviewChanged,
   folderTrustApprovalOf,
   folderTrustReviewText,
-  folderTrustCopyRefusalNote,
+  folderTrustCopyRunsCommands,
   folderTrustDirectWorktreesText,
   folderTrustCopyUntrustLabels,
   folderTrustMainGoneText,
@@ -503,14 +503,30 @@ describe('folderTrustReviewChanged', () => {
 describe('copy refusals and direct worktrees', () => {
   it('says worktrees still need approval when the copy summary has refusals', () => {
     const review: FolderTrustEntry = { status: 'untrusted', appliesFrom: 'next_turn', copySummary: copySummary([{ reason: 'hooks' }]) }
-    expect(folderTrustCopyRefusalNote(review, 'self')).toBe('Its worktrees will still need their own approval.')
-    expect(folderTrustCopyRefusalNote({ ...review, copySummary: copySummary() }, 'self')).toBeNull()
-    expect(folderTrustCopyRefusalNote({ status: 'untrusted', appliesFrom: 'next_turn' }, 'self')).toBeNull()
+    expect(folderTrustCopyCoverage(review, 'self')?.note).toBe('Its worktrees will still need their own approval.')
+    expect(folderTrustCopyCoverage({ ...review, copySummary: copySummary() }, 'self')?.note).toBeNull()
+    expect(folderTrustCopyCoverage({ status: 'untrusted', appliesFrom: 'next_turn' }, 'self')).toBeNull()
   })
   it('is not shown in a worktree\'s own review, but is in main\'s review', () => {
     const w = worktree('copy_differs', { copySummary: copySummary([{ reason: 'hooks' }]) })
-    expect(folderTrustCopyRefusalNote(w, 'self')).toBeNull()
-    expect(folderTrustCopyRefusalNote(folderTrustMainReviewEntry(worktree('x', { mainReview: mainReview({ copySummary: copySummary([{ reason: 'mcp' }]) }) as FolderTrustEntry['mainReview'] })) as FolderTrustEntry, 'main')).not.toBeNull()
+    expect(folderTrustCopyCoverage(w, 'self')).toBeNull()
+    expect(folderTrustCopyCoverage(folderTrustMainReviewEntry(worktree('x', { mainReview: mainReview({ copySummary: copySummary([{ reason: 'mcp' }]) }) as FolderTrustEntry['mainReview'] })) as FolderTrustEntry, 'main')?.note).not.toBeNull()
+  })
+  it('knows when the refusals include commands', () => {
+    const of = (reasons: string[]): FolderTrustEntry => ({ status: 'untrusted', appliesFrom: 'next_turn', copySummary: copySummary(reasons.map((reason) => ({ reason }))) })
+    expect(folderTrustCopyRunsCommands(of(['unverifiable', 'runs_commands']))).toBe(true)
+    expect(folderTrustCopyRunsCommands(of(['unverifiable']))).toBe(false)
+    expect(folderTrustCopyRunsCommands(of([]))).toBe(false)
+    expect(folderTrustCopyRunsCommands({ status: 'untrusted', appliesFrom: 'next_turn' })).toBe(false)
+  })
+  it('names an instruction file whose import could not be checked, and a settings file separately', () => {
+    const c = folderTrustCopyCoverage({ status: 'untrusted', appliesFrom: 'next_turn', copySummary: { counts: {}, copyRefusals: [
+      { reason: 'unverifiable', path: '/p/CLAUDE.md' }, { reason: 'unverifiable', path: '/p/.mcp.json' },
+    ] } }, 'self')
+    expect(c?.refusals).toEqual([
+      '/p/CLAUDE.md has content that Chroxy cannot check, such as an import',
+      '/p/.mcp.json has a setting that Chroxy cannot check',
+    ])
   })
   it('lists the worktrees that keep their own approval', () => {
     expect(folderTrustDirectWorktreesText(undefined)).toBeNull()

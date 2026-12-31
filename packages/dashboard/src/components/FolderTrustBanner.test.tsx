@@ -790,3 +790,32 @@ describe('<FolderTrustBanner> coverage, wrapping and reload of main', () => {
     expect(screen.getByTestId('folder-trust-banner').className).toContain('folder-trust-chip')
   })
 })
+
+describe('<FolderTrustBanner> "No commands found" beside command refusals', () => {
+  const quiet = { ...untrusted, summary: { ...summary, hasCommandBearingFiles: false, mcpServers: [], hooks: [], statusLine: [], enabledPlugins: [] } } as FolderTrustEntry
+  const withRefusals = (copyRefusals: { reason: string; path?: string }[]) => ({ ...quiet, copyDigest: COPY, copySummary: { counts: {}, copyRefusals } }) as FolderTrustEntry
+  it('is hidden when the refusals include runs_commands, in a plain folder\'s review and in main\'s', () => {
+    render(<FolderTrustBanner {...props({ entry: withRefusals([{ reason: 'runs_commands', path: '/p/.claude/settings.json' }]) })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.queryByTestId('folder-trust-no-commands')).toBeNull()
+    cleanup()
+    const stale = wt('approval_stale', { summary: quiet.summary, mainReview: mainReview({ summary: quiet.summary, copySummary: { counts: {}, copyRefusals: [{ reason: 'runs_commands', path: '/p/x' }] } }) })
+    render(<FolderTrustBanner {...props({ entry: stale })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    fireEvent.click(screen.getByTestId('folder-trust-review-main'))
+    expect(screen.queryByTestId('folder-trust-no-commands')).toBeNull()
+  })
+  it('is shown without such refusals (also with an unverifiable one)', () => {
+    for (const refusals of [[], [{ reason: 'unverifiable', path: '/p/CLAUDE.md' }]]) {
+      const { unmount } = render(<FolderTrustBanner {...props({ entry: withRefusals(refusals) })} />)
+      fireEvent.click(screen.getByTestId('folder-trust-review'))
+      expect(screen.getByTestId('folder-trust-no-commands')).toBeInTheDocument()
+      unmount()
+    }
+  })
+  it('names the instruction file whose import could not be checked', () => {
+    render(<FolderTrustBanner {...props({ entry: withRefusals([{ reason: 'unverifiable', path: '/p/CLAUDE.md' }]) })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.getByTestId('folder-trust-copy-refusal')).toHaveTextContent('/p/CLAUDE.md has content that Chroxy cannot check, such as an import')
+  })
+})

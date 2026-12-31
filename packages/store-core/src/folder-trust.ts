@@ -429,16 +429,6 @@ export function folderTrustReviewText(
   }
 }
 
-/**
- * One line for a review of a folder whose worktrees cannot all share its approval (commands or
- * settings that cannot be checked), or null. Not for a worktree's own review.
- */
-export function folderTrustCopyRefusalNote(review: FolderTrustEntry, target: FolderTrustReviewTarget): string | null {
-  if (target === 'self' && review.copyOf) return null
-  const refusals = review.copySummary?.copyRefusals
-  return Array.isArray(refusals) && refusals.length > 0 ? 'Its worktrees will still need their own approval.' : null
-}
-
 const COPY_GROUP_NOUNS: ReadonlyArray<readonly [string, string, string]> = [
   ['claude', 'Claude file', 'Claude files'],
   ['instructions', 'instruction file', 'instruction files'],
@@ -450,6 +440,21 @@ const COPY_REFUSAL_WORDS: Record<string, string> = {
   runs_commands: 'runs commands (hooks, plugins or MCP servers)',
   unverifiable: 'has a setting that Chroxy cannot check',
   scan_error: 'could not be checked',
+}
+
+/** An instruction or rules file whose import or header could not be checked says so by what it is. */
+function refusalWords(reason: string, path: string | undefined): string {
+  if (reason === 'unverifiable' && path && /\.md$/i.test(path)) return 'has content that Chroxy cannot check, such as an import'
+  return COPY_REFUSAL_WORDS[reason] ?? 'cannot be shared with worktrees'
+}
+
+/**
+ * Whether the review's worktree refusals include commands. The summary's "No commands found" must not
+ * be shown beside that: a repo that runs commands for its worktrees is not one with no commands.
+ */
+export function folderTrustCopyRunsCommands(review: FolderTrustEntry): boolean {
+  const refusals = review.copySummary?.copyRefusals
+  return Array.isArray(refusals) && refusals.some((r) => r.reason === 'runs_commands')
 }
 
 /**
@@ -469,7 +474,7 @@ export function folderTrustCopyCoverage(
     return typeof n === 'number' ? [`${n} ${n === 1 ? one : many}`] : []
   })
   const refusals = (Array.isArray(summary.copyRefusals) ? summary.copyRefusals : []).map((r) => {
-    const why = COPY_REFUSAL_WORDS[r.reason] ?? 'cannot be shared with worktrees'
+    const why = refusalWords(r.reason, r.path)
     return r.path ? `${r.path} ${why}` : `This folder ${why}`
   })
   return {

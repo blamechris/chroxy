@@ -1435,7 +1435,7 @@ export {
   folderTrustReviewChanged,
   folderTrustApprovalOf,
   folderTrustReviewText,
-  folderTrustCopyRefusalNote,
+  folderTrustCopyRunsCommands,
   folderTrustCopyCoverage,
   folderTrustStackActions,
   folderTrustDirectWorktreesText,

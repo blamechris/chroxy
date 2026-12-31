@@ -929,3 +929,35 @@ describe('FolderTrustBanner worktrees: coverage, stacking and reload of main', (
     expect(flat(buttonsRow(plainTrusted, 'folder-trust-untrust')).flexDirection).toBe('row');
   });
 });
+
+describe('FolderTrustBanner "No commands found" beside command refusals', () => {
+  const quiet = untrusted({ summary: summary({ hasCommandBearingFiles: false, mcpServers: [], hooks: [], statusLine: [], enabledPlugins: [] }) });
+  const withRefusals = (copyRefusals: { reason: string; path?: string }[]): FolderTrustEntry => ({ ...quiet, copyDigest: 'c'.repeat(64), copySummary: { counts: {}, copyRefusals } });
+  it('is hidden when the refusals include runs_commands, in a plain folder\'s review and in main\'s', () => {
+    const m = mount({ entry: withRefusals([{ reason: 'runs_commands', path: '/p/.claude/settings.json' }]) });
+    m.press('folder-trust-review');
+    expect(m.find('folder-trust-no-commands')).toBeNull();
+    const MAIN = '/Users/me/Projects/chroxy';
+    const stale = untrusted({
+      summary: quiet.summary, copyDigest: 'c'.repeat(64), copyOf: MAIN,
+      copyMismatch: { reason: 'approval_stale', files: [], count: 0 } as FolderTrustEntry['copyMismatch'],
+      mainReview: { path: MAIN, digest: 'd'.repeat(64), copyDigest: 'e'.repeat(64), summary: quiet.summary, copySummary: { counts: {}, copyRefusals: [{ reason: 'runs_commands', path: '/p/x' }] } } as NonNullable<FolderTrustEntry['mainReview']>,
+    });
+    const w = mount({ entry: stale });
+    w.press('folder-trust-review');
+    w.press('folder-trust-review-main');
+    expect(w.find('folder-trust-no-commands')).toBeNull();
+  });
+  it('is shown without such refusals (also with an unverifiable one)', () => {
+    for (const refusals of [[], [{ reason: 'unverifiable', path: '/p/CLAUDE.md' }]]) {
+      const m = mount({ entry: withRefusals(refusals) });
+      m.press('folder-trust-review');
+      expect(m.find('folder-trust-no-commands')).not.toBeNull();
+    }
+  });
+  it('names the instruction file whose import could not be checked', () => {
+    const m = mount({ entry: withRefusals([{ reason: 'unverifiable', path: '/p/CLAUDE.md' }]) });
+    m.press('folder-trust-review');
+    expect(m.text('folder-trust-copy-refusal')).toBe('\u2022 /p/CLAUDE.md has content that Chroxy cannot check, such as an import');
+  });
+});
