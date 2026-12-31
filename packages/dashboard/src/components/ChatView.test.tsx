@@ -632,6 +632,19 @@ describe('ChatView', () => {
       expect(onEditQueued).not.toHaveBeenCalled()
     })
 
+    it('withholds Edit from a queued message that shows attachments even if its id is marked editable (Refs #6907)', () => {
+      const withFiles = {
+        ...userMsg,
+        attachments: [{ id: 'a1', type: 'document' as const, uri: 'file:///x.pdf', name: 'x.pdf', mediaType: 'application/pdf', size: 1 }],
+      }
+      render(
+        <ChatView messages={[withFiles]} isStreaming queuedIds={new Set(['uin-1'])}
+          queuedEditableIds={new Set(['uin-1'])} onEditQueued={() => {}} onCancelQueued={() => {}} />,
+      )
+      expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-edit-unavailable-uin-1')).toBeInTheDocument()
+    })
+
     it('an unknown queued message (not in the editable set, no previews) is treated as unsafe to edit', () => {
       render(<ChatView messages={[userMsg]} isStreaming queuedIds={new Set(['uin-1'])} onEditQueued={() => {}} onCancelQueued={() => {}} />)
       expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()

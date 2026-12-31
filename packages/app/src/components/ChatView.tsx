@@ -716,8 +716,8 @@ function ChatViewForSession({
               queued={queuedIds?.has(msg.id) ?? false}
               queuePosition={queuePositions.get(msg.id)}
               onCancelQueued={onCancelQueued}
-              onEditQueued={queuedEditableIds?.has(msg.id) ? onEditQueued : undefined}
-              editQueuedUnavailable={!!onEditQueued && !queuedEditableIds?.has(msg.id)}
+              onEditQueued={queuedEditableIds?.has(msg.id) && !msg.attachments?.length ? onEditQueued : undefined}
+              editQueuedUnavailable={!!onEditQueued && !(queuedEditableIds?.has(msg.id) && !msg.attachments?.length)}
               onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
               onSelectOption={onSelectOption}
               onSubmitMultiQuestion={onSubmitMultiQuestion}

@@ -1066,6 +1066,7 @@ export function SessionScreen() {
     const result = sendInput(hasTerminal ? (text || '') + '\r' : (text || ''), wire, { isVoice, clientMessageId });
     if (result === false) {
       textOnlySendIdsRef.current.delete(clientMessageId);
+      setTextOnlySendIds(new Set(textOnlySendIdsRef.current));
       if (isVoice) restoreUsedVoice();
       return false;
     }

@@ -1694,8 +1694,8 @@ function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreamin
                   notSent={msg.type === 'user_input' && msg.notSent !== undefined}
                   queuePosition={queuePositions?.get(msg.id)}
                   onCancelQueued={onCancelQueued}
-                  onEditQueued={queuedEditableIds?.has(msg.id) ? onEditQueued : undefined}
-                  editQueuedUnavailable={!!onEditQueued && !queuedEditableIds?.has(msg.id)}
+                  onEditQueued={queuedEditableIds?.has(msg.id) && !msg.attachments?.length ? onEditQueued : undefined}
+                  editQueuedUnavailable={!!onEditQueued && !(queuedEditableIds?.has(msg.id) && !msg.attachments?.length)}
                   onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
                 />
               </MessageRowShell>
