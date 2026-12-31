@@ -7,7 +7,7 @@ import { copyIO, contained } from './folder-trust-copy-io.js'
 import { proveWorktree } from './folder-trust-worktree.js'
 import { parseCopyIndex, MAX_INDEX_BYTES } from './folder-trust-index.js'
 import { classifyCopyDocument, copyPolicy } from './folder-trust-copy-policy.js'
-import { hasOtherSpelling } from './folder-trust.js'
+import { hasUnsettledName, UNKNOWN_TEXT } from './folder-trust.js'
 import { claudeConfigDir } from './utils/claude-config-dir.js'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
@@ -136,18 +136,19 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     // link too, so neither reading of a linked file or folder goes unchecked.
     const bases = [...new Set([dirname(physical), dirname(path)])]
     for (const run of runs) for (const token of copyImportCandidates(run)) {
-      if (token === '~') importFile(homedir())
-      else if (token.startsWith('~/')) importFile(resolve(homedir(), token.slice(2)))
-      else for (const base of bases) importFile(resolve(base, token))
+      if (token === '~') importFile(homedir(), '')
+      else if (token.startsWith('~/')) importFile(homedir(), token.slice(2))
+      else for (const base of bases) importFile(base, token)
     }
-    function importFile(target) {
+    function importFile(base, token) {
       io.check()
-      // Claude opens the NFC spelling, which on Linux can be another file than the one named.
-      const opened = target.normalize('NFC')
-      if (opened !== target && !(absent(target) && absent(opened))) return refused('unverifiable', path)
+      const target = resolve(base, token)
+      // Claude may open another spelling than the one written, even where this one is absent.
+      if (token !== token.normalize('NFC') || UNKNOWN_TEXT.test(token) || hasUnsettledName(base)) return refused('unverifiable', path)
       if (absent(target) || statSync(target).isDirectory()) return // only existing files count
       if (hops >= 4) throw new Error('import depth')
       const real = io.real(target)
+      if (hasUnsettledName(real)) return refused('unverifiable', path)
       if (next.has(real)) throw new Error('import cycle')
       const id = `${path}\0${target}\0${hops}`
       if (followedImports.has(id)) return
@@ -176,7 +177,7 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     if (inClaude && actual.isFile() && omittedFile(basename(path), parts)) return
     if (name === '.claude-plugin' || name === 'plugin.json' || (inClaude && name === 'workflows')) refused('runs_commands', path)
     if (st.isSymbolicLink()) {
-      if (hasOtherSpelling(real, path)) refused('unverifiable', path)
+      if (hasUnsettledName(real)) refused('unverifiable', path)
       // A copy link binds its repo-relative target AND loaded bytes. Outside links never qualify.
       if (!contained(root, real) || relativeKey(root, real).split('/').some((c) => fold(c) === '.git')) throw new Error('link outside comparison')
       if (stack.has(real)) throw new Error('link cycle')
@@ -219,8 +220,7 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
   try {
     root = io.real(cwd)
     mainRoot = io.real(main)
-    // Claude would open files under the NFC spelling of this folder.
-    if (root !== root.normalize('NFC')) refused('unverifiable', root)
+    if (hasUnsettledName(root)) refused('unverifiable', root)
     userPath = resolve(claudeConfigDir())
     try { userDir = realpathSync.native(claudeConfigDir()) } catch { userDir = resolve(claudeConfigDir()) }
     indexAt(root)

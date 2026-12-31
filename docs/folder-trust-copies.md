@@ -16,10 +16,13 @@ are compared. Escaped spaces, absolute and home-relative paths are covered; bare
 means home. Text a prefix cannot cover refuses copy trust and names the file: a
 backslash not before a space or tab, a comment opening inside the text, a run over
 1,024 characters, or more than 50,000 candidates in one file. This also bounds time
-and memory. Claude opens the NFC spelling of an import, which on Linux can be another
-file, so an existing import whose full path is not NFC refuses too, as does a checkout
-folder whose own path is not NFC. Ambiguous normalized keys refuse copy trust rather
-than silently discarding a loaded file.
+and memory. A name that programs may read differently also refuses: an accent in
+decomposed form (except where the filesystem gives both forms one entry, as macOS
+does), text that did not decode, or characters this Unicode version does not know.
+This covers the checkout folder, links and their targets, and imports. An import
+written in decomposed form always refuses, even on macOS or when the file is missing.
+Ambiguous normalized keys refuse copy trust rather than silently discarding a loaded
+file.
 A relative import is compared both beside the link and beside the real file, since
 Claude uses the latter. A folder holding a non-ASCII name refuses copy trust when
 the filesystem opens one of Claude's fixed names there under another spelling.

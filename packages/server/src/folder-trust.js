@@ -123,13 +123,16 @@ export function resolveRealPath(p) {
   }
 }
 
+/** Text that did not decode, or characters this Unicode version does not know. */
+export const UNKNOWN_TEXT = /[\ufffd\p{Cn}\p{Cs}]/u
+
 /**
  * Whether a real path has a name that programs may read differently: text that did not
  * decode, a character this Unicode version does not know, or a part that is not in its
  * composed (NFC) form, unless this filesystem gives both forms the same entry (macOS).
  */
 export function hasUnsettledName(real) {
-  if (/[\ufffd\p{Cn}\p{Cs}]/u.test(real)) return true
+  if (UNKNOWN_TEXT.test(real)) return true
   if (real === real.normalize('NFC')) return false
   const entryAt = (path) => {
     try {

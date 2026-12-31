@@ -390,44 +390,59 @@ it('item 5: bare tilde, absolute imports, CRLF and Unicode whitespace use existi
   assert.deepEqual(scan.copyRefusals, [])
   for (const path of [join(root, 'absolute'), 'one', 'two', 'three']) assert.ok(scan.copySet.entries.some((e) => e.path === path), `compared ${path}`)
 })
-it('an NFC import is compared; one in another spelling refuses, whichever file exists', () => {
-  put(main, 'caf\u00e9.md', 'included')
-  put(main, 'CLAUDE.md', '@caf\u00e9.md')
+// macOS gives both forms of an accented name one entry; Linux keeps two files.
+const oneEntry = () => {
+  put(root, 'probe-é', 'x')
+  return fs.existsSync(join(root, 'probe-é'))
+}
+const unverifiable = () => [{ reason: 'unverifiable', path: join(main, 'CLAUDE.md') }]
+it('an import is compared only when its name can be read one way', () => {
+  put(main, 'café.md', 'included')
+  put(main, 'CLAUDE.md', '@café.md')
   const scan = scanCopySet(main)
   assert.deepEqual(scan.copyRefusals, [])
-  assert.ok(scan.copySet.entries.some((e) => e.path.normalize('NFC') === 'caf\u00e9.md'))
-  // Claude opens the NFC file for this import. On Linux that is not the file it names.
-  put(main, 'CLAUDE.md', '@cafe\u0301.md')
-  assert.deepEqual(scanCopySet(main).copyRefusals, [{ reason: 'unverifiable', path: join(main, 'CLAUDE.md') }])
-  fs.rmSync(join(main, 'caf\u00e9.md'))
-  assert.deepEqual(scanCopySet(main).copyRefusals, [], 'a missing file loads nothing')
-  put(main, 'cafe\u0301.md', 'included')
-  assert.equal(scanCopySet(main).copyRefusals[0]?.reason, 'unverifiable')
-  put(main, 'caf\u00e9.md', 'included')
+  assert.ok(scan.copySet.entries.some((e) => e.path.normalize('NFC') === 'café.md'))
+  put(main, 'CLAUDE.md', '@café.md')
+  assert.deepEqual(scanCopySet(main).copyRefusals, unverifiable())
+  fs.rmSync(join(main, 'café.md'))
+  for (const name of ['café.md', 'café\u{16D67}\u{16D67}.md', 'x\u{2FE0}.md', 'x�.md']) {
+    put(main, 'CLAUDE.md', `@${name}`)
+    assert.deepEqual(scanCopySet(main).copyRefusals, unverifiable(), `missing ${JSON.stringify(name)}`)
+  }
+})
+it('an import from or through a folder with an unsettled name refuses', () => {
+  put(main, 'café/a.md', '@./missing.md')
+  put(main, 'café/b.md', 'text')
+  fs.symlinkSync('café', join(main, 'link'))
+  put(main, 'CLAUDE.md', '@link/b.md')
+  assert.equal(scanCopySet(main).copyRefusals[0]?.reason, oneEntry() ? undefined : 'unverifiable')
+  fs.rmSync(join(main, 'link'))
+  put(main, 'CLAUDE.md', 'plain')
+  put(main, 'café/CLAUDE.md', '@./missing.md')
+  assert.equal(scanCopySet(main).copyRefusals[0]?.reason, oneEntry() ? undefined : 'unverifiable')
+  fs.rmSync(join(main, 'cafe\u0301'), { recursive: true })
+  put(root, 'cafe\u0301/c.md', 'text')
+  fs.symlinkSync('cafe\u0301', join(root, 'outside'))
+  put(main, 'CLAUDE.md', `@${join(root, 'outside/c.md')}`)
+  assert.equal(scanCopySet(main).copyRefusals[0]?.reason, oneEntry() ? undefined : 'unverifiable')
+})
+it('both forms of one import refuse', () => {
+  put(main, 'café.md', 'included')
   put(main, 'CLAUDE.md', '@caf\u00e9.md @cafe\u0301.md')
   assert.ok(scanCopySet(main).copyRefusals.length > 0, 'normalized key collision refuses')
 })
 for (const [what, link, file] of [['settings file', '.claude/settings.json', '{}'], ['rules folder', '.claude/rules', null]]) {
-  it(`a linked ${what} with a second target of the same name refuses a copy`, async () => {
-    const names = ['cafe\u0301', 'caf\u00e9']
-    const target = (dir, name) => put(dir, file ? `cfg/${name}` : `cfg/${name}/r.md`, file ?? 'text')
-    for (const dir of [main, work]) {
-      target(dir, names[0])
-      fs.rmSync(join(dir, link), { recursive: true, force: true })
-      fs.symlinkSync(`../cfg/${names[0]}`, join(dir, link))
-    }
-    await approve()
-    assert.equal(getFolderTrustState(work).via, 'copy')
-    target(work, names[1])
-    // One folder entry means this filesystem has a single file for both spellings.
-    const separate = fs.readdirSync(join(work, 'cfg')).length === 2
-    assert.equal(getFolderTrustState(work).status, separate ? 'untrusted' : 'trusted')
+  it(`a linked ${what} needs a target with a settled name`, () => {
+    put(main, file ? 'cfg/café' : 'cfg/café/r.md', file ?? 'text')
+    fs.rmSync(join(main, link), { recursive: true, force: true })
+    fs.symlinkSync('../cfg/café', join(main, link))
+    assert.equal(scanCopySet(main).copyRefusals.length > 0, !oneEntry())
   })
 }
-it('a checkout whose own path is not NFC refuses a copy', () => {
-  const dir = join(root, 'cafe\u0301')
+it('a checkout needs a settled name', () => {
+  const dir = join(root, 'café')
   put(dir, 'CLAUDE.md', 'plain')
-  assert.deepEqual(scanCopySet(fs.realpathSync.native(dir)).copyRefusals.map((r) => r.reason), ['unverifiable'])
+  assert.deepEqual(scanCopySet(fs.realpathSync.native(dir)).copyRefusals.map((r) => r.reason), oneEntry() ? [] : ['unverifiable'])
 })
 it('item 5: legacy escaped-tab candidates remain included', () => {
   assert.ok(importCandidates('@a\\\tb.md').includes('a\tb.md'))
