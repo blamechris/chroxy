@@ -13,6 +13,7 @@ import {
   inspectInstructionSource,
   loadByokInstructionPolicy,
   readRegularInstructionFile,
+  stripMachineLocalBlocks,
 } from '../src/instruction-policy.js'
 import { openNoFollow } from '../src/ws-file-ops/open-nofollow.js'
 import {
@@ -34,6 +35,31 @@ import { withEnv } from './test-helpers.js'
 
 const marked = (id, text = 'required text') =>
   `<!-- chroxy-required-rule:start ${id} -->\n${text}\n<!-- chroxy-required-rule:end ${id} -->`
+
+const machineLocalOpeners = [
+  '<!--default:machine-local-->',
+  ' <!--default:machine-local-->',
+  '<!-- default : machine-local -->',
+  '\t<!--\tdefault\t:\tmachine-local\t-->\t',
+  '<!--DeFaUlT:MaChInE-LoCaL-->',
+  '\uFEFF<!--default:machine-local-->',
+  '\u001f<!--default:machine-local-->',
+  '\u200b<!--default:machine-local-->\u200b',
+  '\u00a0<!--default:machine-local-->\u00a0',
+  '\u2060<!--de\u200cfa\u200dult:\uFEFFmachine-local-->\u2060',
+  '\u0000<!--default:machine-local-->\u0000',
+]
+const logicalLineSeparators = ['\r\n', '\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029']
+const ambiguousPrivateMarkers = [
+  '<!--default:example/path-->',
+  '<!--default:Example-->',
+  '<!--default:example:path-->',
+  ' <!-- DEFAULT:after -->',
+  '<!--default:after--> trailing prose',
+  '<!--floor:machine-local-->',
+  '<!--floor:-->',
+  '\u001f<!--default:Example-->',
+]
 
 async function waitForSessionReady(manager, sessionId) {
   const session = manager.getSession(sessionId).session
@@ -57,6 +83,109 @@ async function waitForSessionReady(manager, sessionId) {
     manager.off('session_create_failed', onFailed)
   }
 }
+
+describe('stripMachineLocalBlocks', () => {
+  it('removes a final private block and preserves public rules and every floor byte for byte', () => {
+    const publicText = [
+      '# Synthetic fleet',
+      '<!--default:public-->', 'Public café policy  ',
+      '<!--floor:no-agent-attribution-->', 'Synthetic floor one',
+      '<!--floor:explicit-path-staging-->', 'Synthetic floor two',
+      '<!--floor:worktree-by-default-->', 'Synthetic floor three',
+      '<!--floor:no-secrets-in-committed-files-->', 'Synthetic floor four',
+      '<!--floor:seed-written-outside-any-worktree-->', 'Synthetic floor five', '',
+    ].join('\n')
+    assert.equal(stripMachineLocalBlocks(`${publicText}<!--default:machine-local-->\nPRIVATE FIXTURE`), publicText)
+  })
+
+  it('keeps the default rule following a private block', () => {
+    const before = '<!--default:before-->\nPUBLIC BEFORE\n'
+    const after = '<!--default:after-->\nPUBLIC AFTER\n'
+    assert.equal(stripMachineLocalBlocks(`${before}<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`), before + after)
+  })
+
+  it('removes every private block and resumes at a floor rule', () => {
+    const floor = '<!--floor:public-floor-->\nPUBLIC FLOOR\n'
+    const text = `<!--default:machine-local-->\nPRIVATE ONE\n${floor}<!--default:machine-local-->\nPRIVATE TWO\n`
+    assert.equal(stripMachineLocalBlocks(text), floor)
+  })
+
+  it('requires a whole token line rather than a prose mention or partial match', () => {
+    const text = [
+      'The machine-local block is private.',
+      'Mention <!--default:machine-local--> in prose.',
+      '<!--default:machine-local--> trailing prose',
+      '<!--floor:machine-local-->',
+    ].join('\n')
+    assert.equal(stripMachineLocalBlocks(text), text)
+  })
+
+  it('recognizes whitespace, case, and BOM variants of the private opener', () => {
+    for (const opener of machineLocalOpeners) {
+      assert.equal(stripMachineLocalBlocks(`${opener}\nPRIVATE FIXTURE`), '', JSON.stringify(opener))
+    }
+  })
+
+  it('uses Python logical lines and preserves mixed public separators and a public BOM', () => {
+    const before = '\uFEFF# Public café\r\nPUBLIC BEFORE\u2029'
+    const after = ' <!--floor:x-->\rPUBLIC AFTER\n'
+    for (const separator of logicalLineSeparators) {
+      const text = `${before}<!--default:machine-local-->${separator}PRIVATE FIXTURE${separator}${after}`
+      assert.equal(stripMachineLocalBlocks(text), before + after, JSON.stringify(separator))
+      assert.equal(stripMachineLocalBlocks(`\uFEFF# Public${separator}PUBLIC ONLY${separator}`), `\uFEFF# Public${separator}PUBLIC ONLY${separator}`)
+    }
+  })
+
+  it('continues a private block at lenient repeat openers', () => {
+    for (const opener of machineLocalOpeners) {
+      assert.equal(stripMachineLocalBlocks(`<!--default:machine-local-->\nPRIVATE ONE\n${opener}\nPRIVATE TWO`), '')
+    }
+  })
+
+  it('fails closed on ambiguous private boundaries without including file text in the error', () => {
+    for (const marker of ambiguousPrivateMarkers) {
+      for (const separator of logicalLineSeparators) {
+        assert.throws(
+          () => stripMachineLocalBlocks(`# Public${separator}<!--default:machine-local-->${separator}PRIVATE FIXTURE${separator}${marker}${separator}STILL PRIVATE`),
+          { name: 'Error', message: "Instruction policy: source 'machine:fleet' has ambiguous rule marker on line 4" },
+        )
+      }
+    }
+  })
+
+  it('closes only at strict public boundaries, without imposing the compiler ID length limit', () => {
+    for (const marker of [' <!--floor:x-->', '\t<!-- default : public.rule-1 -->\t', `<!--default:${'x'.repeat(129)}-->`]) {
+      const after = `${marker}\nPUBLIC AFTER`
+      assert.equal(stripMachineLocalBlocks(`<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`), after)
+    }
+  })
+
+  it('uses Python whitespace for public boundaries and keeps BOM-prefixed boundaries private', () => {
+    const after = '\u001f<!--floor:public-->\nPUBLIC AFTER\n'
+    assert.equal(stripMachineLocalBlocks(`<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`), after)
+    for (const prefix of ['\uFEFF', '\u200b']) {
+      assert.equal(stripMachineLocalBlocks(`<!--default:machine-local-->\nP1\n${prefix}<!--default:public-->\nP2\n`), '')
+    }
+  })
+
+  it('does not end a private block at a token embedded in prose', () => {
+    const text = '<!--default:machine-local-->\nPRIVATE\nMention <!--default:public--> in prose.\nSTILL PRIVATE'
+    assert.equal(stripMachineLocalBlocks(text), '')
+  })
+
+  it('leaves text with no private block identical, including CRLF and an empty input', () => {
+    for (const text of ['', 'plain text', '<!--default:public-->\r\nPUBLIC  \r\n']) {
+      assert.equal(stripMachineLocalBlocks(text), text)
+    }
+  })
+
+  it('accepts trailing whitespace and CRLF without changing retained bytes', () => {
+    const before = '# Public\r\n'
+    const after = '<!--default:after--> \t\r\nPUBLIC AFTER\r\n'
+    assert.equal(stripMachineLocalBlocks(`${before}<!--default:machine-local--> \t\r\nPRIVATE\r\n${after}`), before + after)
+    assert.equal(stripMachineLocalBlocks('<!--default:machine-local-->\t'), '')
+  })
+})
 
 describe('instruction policy compiler', () => {
   it('keeps hashed identities distinct from readable hash-shaped path literals', () => {
@@ -376,6 +505,135 @@ describe('BYOK instruction discovery', () => {
       const projection = await loadByokInstructionPolicy({ cwd: nested, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root })
       assert.ok(projection.text.indexOf('machine') < projection.text.indexOf('root-rule'))
       assert.ok(projection.text.indexOf('root-rule') < projection.text.indexOf('nested'))
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('omits machine-local text from the machine source and prompt while leaving project text unchanged', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-machine-local-'))
+    try {
+      const home = join(root, 'home')
+      const project = join(root, 'project')
+      mkdirSync(join(home, '.fleet'), { recursive: true })
+      mkdirSync(project)
+      const machine = join(home, '.fleet', 'AGENTS.md')
+      const publicText = '<!--default:public-->\nPUBLIC FIXTURE\n'
+      const projectText = '<!--default:machine-local-->\nPROJECT FIXTURE\n'
+      writeFileSync(machine, `${publicText}<!--default:machine-local-->\nMACHINE PRIVATE FIXTURE\n`)
+      writeFileSync(join(project, 'AGENTS.md'), projectText)
+      const opts = { cwd: project, machinePath: machine, machineRoot: home, resolveRepoRoot: async () => project }
+      const sources = await discoverByokInstructionSources(opts)
+      assert.deepEqual(sources, [
+        { id: 'machine:fleet', text: publicText },
+        { id: 'project:AGENTS.md', text: projectText },
+      ])
+      const projection = await loadByokInstructionPolicy(opts)
+      assert.ok(!projection.text.includes('MACHINE PRIVATE FIXTURE'))
+      assert.ok(projection.text.includes(publicText))
+      assert.ok(projection.text.includes(projectText))
+
+      for (const text of [' \n\t', ' \n<!--default:machine-local-->\nMACHINE PRIVATE FIXTURE']) {
+        writeFileSync(machine, text)
+        assert.deepEqual(await discoverByokInstructionSources(opts), [{ id: 'project:AGENTS.md', text: projectText }])
+      }
+      rmSync(join(project, 'AGENTS.md'))
+      assert.equal(await loadByokInstructionPolicy(opts), null)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('strips private opener variants through discovery and compilation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-openers-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      const after = ' <!--floor:x-->\nPUBLIC FLOOR\n'
+      for (const opener of machineLocalOpeners) {
+        writeFileSync(machine, `${opener}\nPRIVATE FIXTURE\n${after}`)
+        assert.deepEqual(await discoverByokInstructionSources(opts), [{ id: 'machine:fleet', text: after }])
+        const projection = await loadByokInstructionPolicy(opts)
+        assert.ok(projection.text.endsWith(after))
+        assert.ok(!projection.text.includes('PRIVATE FIXTURE'))
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('keeps BOM-prefixed public boundaries private through discovery and compilation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-bom-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      writeFileSync(machine, '<!--default:machine-local-->\nP1\n\uFEFF<!--default:public-->\nP2\n')
+      assert.deepEqual(await discoverByokInstructionSources(opts), [])
+      assert.equal(await loadByokInstructionPolicy(opts), null)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('retains a Python-whitespace-prefixed public floor through discovery and compilation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-public-python-ws-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      const after = '\u001f<!--floor:public-->\nPUBLIC AFTER\n'
+      writeFileSync(machine, `<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`)
+      assert.deepEqual(await discoverByokInstructionSources(opts), [{ id: 'machine:fleet', text: after }])
+      const projection = await loadByokInstructionPolicy(opts)
+      assert.ok(projection.text.endsWith(after))
+      assert.ok(!projection.text.includes('PRIVATE FIXTURE'))
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('strips private blocks after a preamble for every logical line separator', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-lines-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      for (const separator of logicalLineSeparators) {
+        const before = `\uFEFF# Public café${separator}`
+        writeFileSync(machine, `${before}<!--default:machine-local-->${separator}PRIVATE FIXTURE${separator}`)
+        assert.deepEqual(await discoverByokInstructionSources(opts), [{ id: 'machine:fleet', text: before }])
+        const projection = await loadByokInstructionPolicy(opts)
+        assert.ok(projection.text.endsWith(before))
+        assert.ok(!projection.text.includes('PRIVATE FIXTURE'))
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('rejects ambiguous private boundaries in discovery and compilation with source and line only', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-boundaries-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      for (const marker of ambiguousPrivateMarkers) {
+        writeFileSync(machine, `# Public\r<!--default:machine-local-->\u2028PRIVATE FIXTURE\n${marker}\nSTILL PRIVATE`)
+        const expected = { name: 'Error', message: "Instruction policy: source 'machine:fleet' has ambiguous rule marker on line 4" }
+        await assert.rejects(discoverByokInstructionSources(opts), expected)
+        await assert.rejects(loadByokInstructionPolicy(opts), expected)
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('retains long public boundaries so the compiler explicitly rejects its unsupported ID length', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-long-id-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      const opts = { cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }
+      const after = `<!--default:${'x'.repeat(129)}-->\nPUBLIC AFTER\n`
+      writeFileSync(machine, `<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`)
+      assert.deepEqual(await discoverByokInstructionSources(opts), [{ id: 'machine:fleet', text: after }])
+      await assert.rejects(loadByokInstructionPolicy(opts), {
+        name: 'Error', message: "Instruction policy: source 'machine:fleet' has malformed rule marker on line 1",
+      })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('still counts raw machine bytes against the discovery budget before stripping', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-budget-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      writeFileSync(machine, `<!--default:machine-local-->\n${'x'.repeat(100 * 1024)}`)
+      await assert.rejects(
+        discoverByokInstructionSources({ cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }),
+        /discovered instruction files exceed .* bytes before compilation/,
+      )
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
@@ -802,4 +1060,13 @@ describe('BYOK startup consumer', () => {
       assert.equal(used, false)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
+})
+
+it('public rule ids that only contain the reserved id are kept', () => {
+  for (const id of ['machine-local-other', 'public-machine-local-policy', 'machine-local-guidance']) {
+    const publicText = `# Root\n<!--default:${id}-->\nSYNTHETIC_PUBLIC_MUST_SURVIVE\n`
+    assert.equal(stripMachineLocalBlocks(`${publicText}<!--default:machine-local-->\nSYNTHETIC_PRIVATE\n`), publicText)
+    const after = `<!--default:${id}-->\nSYNTHETIC_PUBLIC_AFTER\n`
+    assert.equal(stripMachineLocalBlocks(`# Root\n<!--default:machine-local-->\nSYNTHETIC_PRIVATE\n${after}`), `# Root\n${after}`)
+  }
 })
