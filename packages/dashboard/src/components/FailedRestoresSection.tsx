@@ -161,6 +161,7 @@ export function FailedRestoresSection() {
                     </span>
                   ) : null}
                 </div>
+                {r.automaticArchiveReason === 'archive_full' && <p role="note" className="fr-empty">Automatic archiving reached its limit. This restore stayed parked.</p>}
                 {result && !result.ok ? (
                   <p className="fr-result-error" data-testid={`failed-restore-result-${r.sessionId}`}>
                     {result.code === 'FAILED_RESTORE_NOT_FOUND'

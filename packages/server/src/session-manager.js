@@ -4438,14 +4438,19 @@ export class SessionManager extends EventEmitter {
     // out, and dropped it when its container binding resolved. The marker is
     // what lets `restoreState` keep it parked until Retry, Dismiss or the
     // failed-restore TTL. An older file has no marker and behaves as before.
-    // #9927 — `acknowledged` rides in the same marker, keyed to its failureId on
-    // load. An older build ignores the extra field and drops it on its next write,
-    // so a rollback only re-announces the failure; it never fails to read the file.
-    for (const [sessionId, { saved, error, failureId, acknowledged }] of this._failedRestores) {
+    // `acknowledged` and `automaticArchiveReason` ride in the same marker,
+    // keyed to its failureId on load. An older build ignores the extra fields
+    // and drops them on its next write,
+    // so a rollback only loses the notice metadata; it never fails to read the file.
+    for (const [sessionId, { saved, error, failureId, acknowledged, automaticArchiveReason }] of this._failedRestores) {
       state.sessions.push({
         ...saved,
         id: sessionId,
-        failedRestore: { ...this._failedRestoreMarker(error), failureId, ...(acknowledged ? { acknowledged: true } : {}) },
+        failedRestore: {
+          ...this._failedRestoreMarker(error), failureId,
+          ...(acknowledged ? { acknowledged: true } : {}),
+          ...(automaticArchiveReason === 'archive_full' ? { automaticArchiveReason } : {}),
+        },
       })
     }
 
@@ -5479,12 +5484,14 @@ export class SessionManager extends EventEmitter {
     // #9927 — an acknowledgement belongs to ONE failure. It survives a restart only
     // with the failureId it was given for; a fresh failure (new id) is announced.
     const acknowledged = reusedFailureId && saved.failedRestore?.acknowledged === true
+    const automaticArchiveReason = reusedFailureId && saved.failedRestore?.automaticArchiveReason === 'archive_full'
+      ? 'archive_full' : undefined
     if (replay && !this._failedRestores.has(sessionId)) {
       // A boot start can fail after the first dashboard already dismissed
       // the report. That failure must be shown as new evidence.
       this._startupRestoreReportId = randomBytes(16).toString('hex')
     }
-    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay, acknowledged })
+    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay, acknowledged, ...(automaticArchiveReason ? { automaticArchiveReason } : {}) })
     return sessionId
   }
 
@@ -5618,6 +5625,9 @@ export class SessionManager extends EventEmitter {
       if (last !== null && Number.isFinite(last) && now - last > TTL_MS) {
         const archiveReady = withPendingFollowUpsMarked(saved)
         const { status: outcome, archiveId } = this._archiveParkedCopy(saved, 'failed_restore_expired', archiveReady)
+        // Evidence belongs only to this attempted failure, never the rows after a capacity/busy stop.
+        if (outcome === 'archive_full') entry.automaticArchiveReason = 'archive_full'
+        else delete entry.automaticArchiveReason
         if (outcome !== 'retained') {
           log.warn(`Kept stale failed-restore ${JSON.stringify(String(saved?.name || sessionId))}: it could not be archived first (${outcome}; retried next boot)`)
           if (outcome === 'archive_full' || outcome === 'archive_busy') break
@@ -5646,12 +5656,16 @@ export class SessionManager extends EventEmitter {
    * UI uses this to show a "needs attention" state with a retry affordance.
    * #9927: each row also says whether that failure was `acknowledged`, so a
    * roster can show which entries no longer announce themselves on connect.
-   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged, fromStartup, worktreeBacked }>}
+   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged, automaticArchiveReason?, fromStartup, worktreeBacked }>}
    */
   getFailedRestores() {
     const list = []
     for (const [sessionId, entry] of this._failedRestores) {
-      list.push({ ...this._failedRestoreRow(sessionId, entry), failureId: entry.failureId, acknowledged: entry.acknowledged === true, fromStartup: entry.replayed === true })
+      list.push({
+        ...this._failedRestoreRow(sessionId, entry), failureId: entry.failureId,
+        acknowledged: entry.acknowledged === true, fromStartup: entry.replayed === true,
+        ...(entry.automaticArchiveReason === 'archive_full' ? { automaticArchiveReason: entry.automaticArchiveReason } : {}),
+      })
     }
     return list
   }
@@ -5871,6 +5885,11 @@ export class SessionManager extends EventEmitter {
   _discardParked(sessionId, { archiveReady = withPendingFollowUpsMarked(this._failedRestores.get(sessionId)?.saved), deferRemoval = false } = {}) {
     const entry = this._failedRestores.get(sessionId)
     const { status: outcome, archiveId } = this._archiveParkedCopy(entry?.saved, 'failed_restore_dismissed', archiveReady)
+    // An explicit discard never sets an automatic reason, but newer evidence can clear it.
+    if (entry?.automaticArchiveReason && outcome !== 'archive_full') {
+      delete entry.automaticArchiveReason
+      this._schedulePersist()
+    }
     if (outcome !== 'retained') {
       if (entry && outcome !== 'archive_full' && outcome !== 'archive_busy') entry.archiveAttempt = { failureId: entry.failureId, outcome }
       log.warn(`Failed restore ${sessionId} was NOT discarded: its history could not be archived first (${outcome})`)

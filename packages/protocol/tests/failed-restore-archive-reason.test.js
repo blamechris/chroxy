@@ -37,3 +37,14 @@ it('round-trips optional worktree ownership on failed-restore roster entries', (
   }
   assert.equal(ServerFailedRestoresListSchema.safeParse(roster([{ ...row, worktreeBacked: 'true' }])).success, false)
 })
+
+it('accepts optional automatic capacity evidence and omits it for older roster entries', () => {
+  const row = { sessionId: 'parked', name: 'Parked', provider: 'codex', errorCode: 'RESTORE_FAILED', errorMessage: 'fixture' }
+  const roster = entry => ({ type: 'failed_restores_list', generatedAt: 'now', restores: [entry] })
+  const withReason = { ...row, automaticArchiveReason: 'archive_full' }
+  assert.deepEqual(ServerFailedRestoresListSchema.parse(roster(withReason)).restores, [withReason])
+  assert.deepEqual(ServerFailedRestoresListSchema.parse(roster(row)).restores, [row])
+  for (const automaticArchiveReason of ['archive_busy', 'archive_record_too_large', 'failed', 'unknown', null]) {
+    assert.equal(ServerFailedRestoresListSchema.safeParse(roster({ ...row, automaticArchiveReason })).success, false)
+  }
+})

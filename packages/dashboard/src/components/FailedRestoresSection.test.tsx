@@ -502,3 +502,40 @@ describe('failed restore new thread', () => {
     expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
   });
 });
+
+describe('automatic archive capacity note (#10293)', () => {
+  const note = 'Automatic archiving reached its limit. This restore stayed parked.'
+
+  it('shows a quiet accessible row note only with confirmed automatic archive_full evidence', () => {
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.automaticArchiveReason = 'archive_full'
+    render(<FailedRestoresSection />)
+    expect(screen.getByRole('note')).toHaveTextContent(note)
+    expect(screen.getByRole('note')).toHaveClass('fr-empty')
+    expect(screen.getByRole('note').closest('li')).toBe(screen.getByTestId(`failed-restore-${A}`))
+    expect(screen.getByRole('note')).toBeVisible()
+  })
+
+  for (const value of [undefined, 'archive_busy', 'archive_record_too_large', 'failed', 'unknown']) {
+    it(`does not infer a capacity note from ${value} or a bulk archive_full reply`, () => {
+      state.serverCapabilities = { failedRestoreActions: true }
+      state.failedRestores = snapshot()
+      // Non-enum values can only come from an older/unvalidated wire payload.
+      Object.assign(state.failedRestores.restores[0]!, { automaticArchiveReason: value })
+      state.failedRestoreActionResult = { action: 'discard', ok: false, count: 0, kept: 100, reason: 'archive_full' }
+      render(<FailedRestoresSection />)
+      expect(screen.queryByText(note)).toBeNull()
+      expect(screen.queryByRole('note')).toBeNull()
+    })
+  }
+
+  it('removes the note when a refreshed row has no automatic capacity evidence', () => {
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.automaticArchiveReason = 'archive_full'
+    const view = render(<FailedRestoresSection />)
+    expect(screen.getByRole('note')).toHaveTextContent(note)
+    state.failedRestores = snapshot()
+    view.rerender(<FailedRestoresSection />)
+    expect(screen.queryByText(note)).toBeNull()
+  })
+})
