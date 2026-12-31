@@ -6043,6 +6043,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // switch to the Files view, and bump fileBrowserPendingOpen so the panel opens
   // it even when the view is already mounted. Used by Cmd+P quick-open.
   openFileInBrowser: (path: string, line?: number, content?: FileContent) => {
+    // #9750 — an explicit open is the latest intent: a chat-open probe still in
+    // flight must not settle later and override it. (A probe's own success
+    // clears itself before it calls here, so this is a no-op for that path.)
+    clearPendingChatOpen();
     const { activeSessionId, sessionStates, setViewMode } = get();
     if (activeSessionId && sessionStates[activeSessionId]) {
       set({
