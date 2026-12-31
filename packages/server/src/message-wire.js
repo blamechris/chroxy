@@ -197,6 +197,8 @@ export function buildMessageWire(data) {
   // Keep the positional warning on both live and recorded/replayed envelopes.
   if (data.type === 'system' && data.subtype === 'missing_workspace') {
     msg.subtype = data.subtype
+    // This notice needs a stable id to deduplicate live delivery against history replay;
+    // other message producers keep their existing client-side id handling.
     if (typeof data.messageId === 'string') msg.messageId = data.messageId
   }
   // #6845: forward the MCP-prompt expansion marker (the honesty surface for a
