@@ -4866,6 +4866,7 @@ export class SessionManager extends EventEmitter {
     // Flushing per-session here would overwrite the on-disk file with
     // empty history for all not-yet-processed sessions, erasing the
     // data we're trying to restore.
+    let alreadyAnnounced = false
     const sessionId = this.createSession({
       // #4983 — reuse the persisted ID so dashboard's localStorage-
       // cached activeSessionId still resolves after a daemon restart.
@@ -4908,11 +4909,16 @@ export class SessionManager extends EventEmitter {
       restoreWorktreeRepoDir: typeof saved.worktreeRepoDir === 'string' && saved.worktreeRepoDir.length > 0
         ? saved.worktreeRepoDir
         : undefined,
-      // A failed constructor/start keeps the recreated checkout. Park this bit with
-      // the original snapshot so a retry (or restart) still owes the notice even
-      // though the directory now exists. A live notice already paid this debt.
+      // Recreation ends the incident even if provider construction/start fails.
+      // Rearm the parked snapshot now; suppress an already delivered notice only
+      // for this attempt. Otherwise keep the debt until history can record it.
       onMissingWorktreeRecreated: () => {
-        if (saved.worktreeLossWarned !== true) saved.worktreeLossNoticeOwed = true
+        if (saved.worktreeLossWarned === true) {
+          alreadyAnnounced = true
+          delete saved.worktreeLossWarned
+        } else {
+          saved.worktreeLossNoticeOwed = true
+        }
       },
       // #4664: restore per-session toggle/string settings via the
       // shared registry. Each registry entry's `acceptFromConstructor`
@@ -5097,7 +5103,7 @@ export class SessionManager extends EventEmitter {
         // A live notice already recorded for this disappearance needs no second one.
         // Recreation ends the incident: a later disappearance must warn again.
         if (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true) {
-          if (saved.worktreeLossWarned !== true) this._noteMissingWorkspace(sessionId, restoredEntry)
+          if (!alreadyAnnounced) this._noteMissingWorkspace(sessionId, restoredEntry)
           delete saved.worktreeLossNoticeOwed
           delete restoredEntry._worktreeLossWarned
           delete restoredEntry._recreatedMissingWorktree

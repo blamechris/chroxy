@@ -230,6 +230,60 @@ describe('deleted session worktree warning (#8857)', () => {
     }
   }
 
+  for (const failure of ['constructor', 'sync start']) {
+    for (const restart of [false, true]) {
+      it(`#9791 rearms a parked snapshot after ${failure} for a second disappearance${restart ? ' across restart' : ''}`, async () => {
+        const id = mgr.createSession({ cwd: repo, worktree: true })
+        const dir = mgr.getSession(id).worktreePath
+        deleteDir(dir)
+        await turnEdge(id)
+        const notices = (history) => history.filter((m) => m.subtype === 'missing_workspace')
+        assert.equal(notices(mgr.getHistory(id)).length, 1, 'the first disappearance was announced live')
+        mgr.destroyAll()
+
+        const restore = () => {
+          mgr = new SessionManager({ skipPreflight: true, maxSessions: 5,
+            stateFilePath: join(repo, 'session-state.json'), providerType: 'stub-worktree-gone',
+            defaultCwd: repo, sweepOrphanWorktrees: false })
+          mgr._worktreeBase = join(repo, 'worktrees')
+          mgr.restoreState()
+        }
+        restoreFailure = failure
+        restore()
+        assert.equal(mgr.getSession(id), null, 'the provider failure parked the session')
+        assert.ok(existsSync(join(dir, '.git')), 'recreation succeeded before the provider failed')
+        const parked = mgr._failedRestores.get(id).saved
+        assert.equal(notices(parked.history).length, 1, 'the failed restore preserves the live notice')
+        mgr.serializeState()
+
+        // A new loss while parked must be announced even without a live turn in between.
+        deleteDir(dir)
+        let delivered = 0
+        if (restart) {
+          mgr.destroyAll()
+          restore()
+          assert.equal(mgr.getSession(id), null, 'the restarted daemon still parks the failing provider')
+          assert.ok(existsSync(join(dir, '.git')), 'boot recreated the second missing checkout')
+        }
+        mgr.on('session_event', ({ event, data }) => {
+          if (event === 'message' && data?.subtype === 'missing_workspace') delivered++
+        })
+        restoreFailure = null
+        assert.equal((await mgr.retryFailedRestore(id)).ok, true)
+        const history = notices(mgr.getHistory(id))
+        assert.equal(history.length, 2, 'each disappearance gets its own notice')
+        assert.notEqual(history[0].messageId, history[1].messageId)
+        assert.equal(delivered, 1, 'retry delivers only the second disappearance notice')
+        const saved = mgr.serializeState().sessions.find((s) => s.id === id)
+        assert.equal(saved.worktreeLossWarned, false, 'the recreated checkout is rearmed')
+        assert.equal(saved.worktreeLossNoticeOwed, undefined, 'recording clears the notice debt')
+        mgr.destroyAll()
+        restore()
+        assert.equal(notices(mgr.getHistory(id)).length, 2, 'another restart adds no duplicate')
+      })
+    }
+  }
+
   it('#9791 does not repeat a live notice on restore, then warns for a new disappearance', async () => {
     const id = mgr.createSession({ cwd: repo, worktree: true })
     const dir = mgr.getSession(id).worktreePath
