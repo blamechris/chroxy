@@ -1278,6 +1278,8 @@ function withStoreLock(storePath, fn) {
 // ── Cache (display only) ─────────────────────────────────────────────────
 
 const scanCache = new Map()
+// Scans without a copy review, for the status line only. Never shown as a review.
+const directCache = new Map()
 let cacheGeneration = 0
 
 /** Drop every cached scan. Called on any trust change so it takes effect at once. */
@@ -1285,6 +1287,7 @@ export function invalidateFolderTrustCache() {
   cacheGeneration += 1
   inflight.clear()
   scanCache.clear()
+  directCache.clear()
 }
 
 const freshHit = (realPath) => {
@@ -1425,7 +1428,7 @@ function scanInWorker(lane, cwd, limits) {
 }
 
 /** What a display caller sees for a scan that timed out: not reviewable, never trusted. */
-function incompleteScan(cwd, why, timedOut = true) {
+export function incompleteScan(cwd, why, timedOut = true) {
   const files = []
   return {
     realPath: resolveRealPath(cwd).path,
@@ -1563,7 +1566,8 @@ export function isFolderTrusted(cwd, opts) {
 export async function trustFolder(cwd, expectedDigest, expectedCopyDigest) {
   if (typeof cwd !== 'string' || cwd === '') return { ok: false, status: 'untrusted', code: 'FOLDER_TRUST_NOT_APPLIED', error: 'no folder' }
   return withStoreLock(folderTrustStorePath(), async () => {
-    const scan = scanFolderTrust(cwd, DISPLAY_LIMITS)
+    // The copy walks are needed only to save or check a copy approval.
+    const scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: expectedCopyDigest === undefined ? 'direct' : 'display' })
     const base = resolveFolderTrust(cwd, { scan })
     if (scan.hardIncomplete) {
       return { ok: false, ...base, status: 'untrusted', code: 'FOLDER_TRUST_UNTRUSTABLE', error: 'This folder could not be fully reviewed' }
@@ -1640,8 +1644,14 @@ export function readTrustedProjectSettings(cwd) {
   if (rp.error) return null
   const record = loadFolderTrustRecords().find((r) => r.v === 2 && r.path === rp.path)
   if (!record) return null
-  const state = getFolderTrustState(cwd, { cached: true })
-  if (state.status !== 'trusted') return null
+  // Runs on the main thread, and only a direct approval counts here: no copy walk.
+  const kept = directCache.get(rp.path)
+  let scan = freshHit(rp.path) ?? (kept && Date.now() - kept.at <= SCAN_CACHE_TTL_MS ? kept.scan : null)
+  if (!scan) {
+    scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: 'direct' })
+    directCache.set(rp.path, { at: Date.now(), scan })
+  }
+  if (resolveFolderTrust(cwd, { purpose: 'statusline', scan }).status !== 'trusted') return null
   const target = join(rp.path, '.claude', 'settings.json')
   const want = record.files.find((f) => f.path === target)?.sha256
   if (!want) return null

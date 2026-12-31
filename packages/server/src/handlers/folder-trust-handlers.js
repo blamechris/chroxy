@@ -14,7 +14,7 @@
 import { sendError } from '../handler-utils.js'
 import { isBoundClient } from '../environments/authority.js'
 import { sessionLogger } from '../logger.js'
-import { trustFolder, untrustFolder, getFolderTrustStatusForReply, loadFolderTrustRecords } from '../folder-trust.js'
+import { trustFolder, untrustFolder, getFolderTrustStatusForReply, loadFolderTrustRecords, resolveRealPath } from '../folder-trust.js'
 import { proveWorktree } from '../folder-trust-worktree.js'
 import { broadcastFolderTrustState } from '../folder-trust-wire.js'
 
@@ -53,7 +53,7 @@ function makeHandler(op, apply, logVerb) {
       const proof = proveWorktree(cwd)
       if (!proof) {
         sendError(ws, requestId, 'FOLDER_TRUST_NOT_APPLIED', 'This folder is not a verified worktree', { sessionId }, ctx)
-        await broadcastFolderTrustState(ctx, cwd)
+        await broadcastFolderTrustState(ctx, resolveRealPath(cwd).path)
         return
       }
       target = proof.main

@@ -63,7 +63,11 @@ export function denyRecordState(record) {
   const backPath = join(admin, 'gitdir')
   let st
   try { st = lstatSync(backPath, { bigint: true }) } catch (error) {
-    return { admin, obsolete: error.code === 'ENOENT' || error.code === 'ENOTDIR' }
+    // Gone means removed only while main's own repository is there to say so: main may be
+    // moved, or on a volume that is not mounted right now.
+    let mainPresent = false
+    try { mainPresent = lstatSync(join(dirname(dirname(admin)), 'HEAD')).isFile() } catch { /* unknown: keep */ }
+    return { admin, obsolete: mainPresent && (error.code === 'ENOENT' || error.code === 'ENOTDIR') }
   }
   if (!st.isFile()) return { admin, obsolete: false }
   if (`${admin}:${st.dev}:${st.ino}:${st.birthtimeNs}` === record.worktreeId) return { admin, obsolete: false }

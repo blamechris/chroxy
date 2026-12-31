@@ -1,5 +1,6 @@
 /** Shared trust decision. D3: a launch check, not a monitor of later file reads. */
-import { scanFolderSettings, loadFolderTrustRecords, resolveRealPath } from './folder-trust.js'
+import { FOLDER_TRUST_WARNING_PREFIX } from '@chroxy/protocol'
+import { scanFolderSettings, incompleteScan, loadFolderTrustRecords, resolveRealPath } from './folder-trust.js'
 import { copyIO } from './folder-trust-copy-io.js'
 import { proveWorktree, mightBeWorktree, hasWorktreeDeny } from './folder-trust-worktree.js'
 import { scanCopySet, compareCopySet } from './folder-trust-copy-walk.js'
@@ -22,32 +23,44 @@ const mismatch = (reason, details = {}) => ({ status: 'untrusted', copyMismatch:
 // timeout. It is independent of the unchanged direct scanner's launch budget.
 export const COPY_SCAN_BUDGET_MS = 2000
 
-/** Runs inside the scan worker (or bounded in-thread fallback). No process runs here. */
+/** Why a copy cannot be trusted, from the approval store and the worktree proof alone. */
+function refuseWithoutScan(records, path, proof) {
+  if (hasWorktreeDeny(records, path, proof)) return mismatch('denied')
+  if (records.some((r) => r.v === 2 && r.path === path)) return null
+  if (!proof) return mismatch('not_a_worktree')
+  const approved = records.find((r) => r.v === 2 && r.path === proof.main)
+  if (!approved) return mismatch('main_untrusted')
+  const sibling = records.find((r) => r.kind === 'copyset' && r.path === proof.main)
+  if (!sibling || sibling.copyPolicy !== copyPolicy) return mismatch('policy_old')
+  return sibling.directDigest === approved.digest ? null : mismatch('approval_stale')
+}
+
+/** Runs inside the scan worker (or bounded in-thread fallback). No process runs here.
+ * `purpose`: `display` always builds the review; `launch` walks only when that decides;
+ * `direct` never walks and answers for a direct approval only. */
 export function scanFolderTrust(cwd, limits = {}, { platform = process.platform, purpose = 'display', walk = scanCopySet } = {}) {
   const records = loadFolderTrustRecords()
-  const scan = scanFolderSettings(cwd, limits)
+  const path = resolveRealPath(cwd).path
   const copyLimits = { ...limits, nestedBudgetMs: Math.min(limits.nestedBudgetMs ?? COPY_SCAN_BUDGET_MS, COPY_SCAN_BUDGET_MS) }
-  const io = copyIO(copyLimits)
-  const proof = proveWorktree(cwd, { io, platform })
+  const proof = proveWorktree(cwd, { io: copyIO(copyLimits), platform })
+  const direct = records.find((r) => r.v === 2 && r.path === path)
+  let decision = refuseWithoutScan(records, path, proof)
+  // A launch already refused needs no look at the folder's contents, whatever their size.
+  const skip = purpose === 'launch' && decision
+  const scan = skip ? incompleteScan(cwd, FOLDER_TRUST_WARNING_PREFIX.notTrusted, false) : scanFolderSettings(cwd, limits)
   scan.proof = proof
   scan.recordsKey = recordsKey(records)
-  const denied = hasWorktreeDeny(records, scan.realPath, proof)
-  const direct = records.find((r) => r.v === 2 && r.path === scan.realPath)
-  const approved = proof && records.find((r) => r.v === 2 && r.path === proof.main)
-  const sibling = proof && records.find((r) => r.kind === 'copyset' && r.path === proof.main)
-  let decision
-  if (denied) decision = mismatch('denied')
-  else if (direct) decision = { status: !scan.hardIncomplete && direct.digest === scan.digest ? 'trusted' : 'untrusted', via: 'direct' }
-  else if (!proof) decision = mismatch('not_a_worktree')
-  else if (scan.hardIncomplete) decision = mismatch('scan_error')
-  else if (!approved) decision = mismatch('main_untrusted')
-  else if (!sibling || sibling.copyPolicy !== copyPolicy) decision = mismatch('policy_old')
-  else if (sibling.directDigest !== approved.digest) decision = mismatch('approval_stale')
+  if (!decision && direct) decision = { status: !scan.hardIncomplete && direct.digest === scan.digest ? 'trusted' : 'untrusted', via: 'direct' }
+  else if (!decision && (scan.hardIncomplete || purpose === 'direct')) decision = mismatch('scan_error')
 
-  // Launch needs no review and never pays for copy eligibility after a decision.
-  // Display/trust still collect the review, but that cannot alter a direct result.
-  if (purpose !== 'launch' || !decision) {
+  // Display still collects the review, but that cannot alter a direct result.
+  if (purpose === 'display' || !decision) {
+    const approved = proof && records.find((r) => r.v === 2 && r.path === proof.main)
+    const sibling = proof && records.find((r) => r.kind === 'copyset' && r.path === proof.main)
     try {
+      // The proof is repeated in this snapshot, which is verified again after the walks.
+      const io = copyIO(copyLimits)
+      if (proveWorktree(cwd, { io, platform })?.worktreeId !== proof?.worktreeId) throw new Error('worktree changed')
       const mainScan = proof ? scanFolderSettings(proof.main, copyLimits) : null
       io.check()
       const liveMain = proof ? walk(proof.main, { io, platform }) : null

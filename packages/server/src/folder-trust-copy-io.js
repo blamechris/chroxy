@@ -1,6 +1,6 @@
 /** Copy-only IO, sharing the direct scanner's nonblocking reader and budgets. */
 import { lstatSync, statSync, realpathSync } from 'node:fs'
-import { relative, isAbsolute, sep } from 'node:path'
+import { basename, join, relative, isAbsolute, sep } from 'node:path'
 import { newScan, readRegular, listDir, MAX_NESTED_DEPTH } from './folder-trust.js'
 
 export const contained = (root, path) => {
@@ -58,20 +58,24 @@ export function copyIO(limits = {}) {
       observe(path)
       return result.entries
     },
-    location: (path, accepts) => {
-      // Ancestors also contain unrelated user activity. Bind their identity and the
-      // relevant names, not the mtime of every unrelated sibling in /tmp or HOME.
+    location: (path, names) => {
+      // Folders above a checkout can hold tens of thousands of unrelated entries, so ask
+      // for each name directly: that is also how Claude opens them, and it leaves spelling
+      // to the filesystem. Bind the folder's identity and which of the names it has.
       const read = () => {
         check()
         const st = lstatSync(path, { bigint: true })
-        const result = listDir(path, scan.nested, deadline)
-        if (!st.isDirectory() || !result.entries) throw new Error('ancestor unreadable')
-        const entries = result.entries.filter((e) => accepts(e.name))
-        return { key: `${st.dev}:${st.ino}:${entries.map((e) => e.name).join('\0')}`, entries }
+        if (!st.isDirectory()) throw new Error('ancestor unreadable')
+        const found = names.filter((name) => lstatSync(join(path, name), { throwIfNoEntry: false }))
+        return { key: `${st.dev}:${st.ino}:${found.join('\0')}`, found }
       }
       const result = read()
       locations.set(path, () => { if (read().key !== result.key) throw new Error('ancestor changed') })
-      return result.entries
+      // The name as the folder spells it, so a file has one key however it is reached.
+      return result.found.map((name) => {
+        const child = join(path, name)
+        return lstatSync(child).isSymbolicLink() ? name : basename(realpathSync.native(child))
+      })
     },
     verify: () => {
       for (const path of snapshots.keys()) observe(path)

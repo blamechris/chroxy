@@ -5,8 +5,9 @@ import cp from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { getFolderTrustState, getFolderTrustStateForLaunch, trustFolder, untrustFolder, loadFolderTrustRecords, folderTrustStorePath, invalidateFolderTrustCache, scanFolderSettings } from '../src/folder-trust.js'
+import { scanCountForTest, readTrustedProjectSettings, getFolderTrustState, getFolderTrustStateForLaunch, trustFolder, untrustFolder, loadFolderTrustRecords, folderTrustStorePath, invalidateFolderTrustCache, scanFolderSettings } from '../src/folder-trust.js'
 import { proveWorktree } from '../src/folder-trust-worktree.js'
+import { copyIO } from '../src/folder-trust-copy-io.js'
 import { frameForBoundClient } from '../src/outgoing-policy.js'
 
 let root, main, work, oldConfig
@@ -540,4 +541,105 @@ it('a .git folder where a skill could sit is refused', async () => {
   put(work, '.claude/skills/.git/index', fs.readFileSync(join(main, '.git/index')))
   put(work, '.claude/skills/.git/SKILL.md', 'hidden')
   assert.equal(getFolderTrustState(work).status, 'untrusted')
+})
+
+const sameFile = (a, b) => { try { return fs.statSync(a).ino === fs.statSync(b).ino } catch { return false } }
+
+for (const [loaded, alias] of [['.mcp.json', '.mcp.j\u017fon'], ['AGENTS.md', 'AGENT\u017f.md'], ['.claude/settings.json', '.claude/\u017fettings.json']]) {
+  it(`${loaded} under a spelling only the filesystem folds is refused`, async (t) => {
+    fs.rmSync(join(main, loaded), { force: true })
+    fs.rmSync(join(work, loaded), { force: true })
+    await approve()
+    assert.equal(getFolderTrustState(work).via, 'copy')
+    put(work, alias, '{"hooks":{},"mcpServers":{"x":{"command":"example"}}}')
+    if (!sameFile(join(work, loaded), join(work, alias))) return t.skip('this volume keeps the two names apart')
+    assert.equal(getFolderTrustState(work).status, 'untrusted')
+    assert.equal((await getFolderTrustStateForLaunch(work)).status, 'untrusted')
+  })
+}
+
+it('a fixed name the listing shows under an unknown spelling is refused by looking it up', () => {
+  put(work, 'z\u00e9.txt', 'any non-ASCII neighbour')
+  put(work, '.mcp.json', '{}')
+  const io = copyIO()
+  const list = io.list
+  io.list = (path, depth) => list(path, depth).filter((c) => c.name !== '.mcp.json')
+  assert.equal(scanCopySet(work, { io }).copyRefusals[0]?.reason, 'scan_error')
+})
+
+for (const [name, arrange, change] of [
+  ['a linked CLAUDE.md', (dir) => {
+    fs.rmSync(join(dir, 'CLAUDE.md'))
+    put(dir, 'docs/main.md', '@x.md')
+    put(dir, 'docs/x.md', 'approved')
+    fs.symlinkSync('docs/main.md', join(dir, 'CLAUDE.md'))
+  }, () => put(work, 'docs/x.md', 'changed')],
+  ['a linked rules folder', (dir) => {
+    put(dir, 'shared/r/r.md', '@../s.md')
+    put(dir, 'shared/s.md', 'approved')
+    fs.symlinkSync('../shared/r', join(dir, '.claude/rules'))
+  }, () => put(work, 'shared/s.md', 'changed')],
+  ['a folder replaced by a link', (dir) => {
+    put(dir, 'CLAUDE.md', '@docs/a.md')
+    put(dir, 'docs/a.md', '@../s.md')
+  }, () => {
+    fs.rmSync(join(work, 'docs'), { recursive: true })
+    put(work, 'p/docs/a.md', '@../s.md')
+    put(work, 'p/s.md', 'added')
+    fs.symlinkSync('p/docs', join(work, 'docs'))
+  }],
+]) {
+  it(`imports through ${name} compare the file beside the real one`, async () => {
+    for (const dir of [main, work]) arrange(dir)
+    await approve()
+    assert.equal(getFolderTrustState(work).via, 'copy')
+    change()
+    assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'copy_differs')
+  })
+}
+
+it('a worktree inside main must keep its own approved files', async () => {
+  const inside = join(main, '.claude/worktrees/x')
+  git(main, 'worktree', 'add', '-qb', 'inside', inside)
+  await approve()
+  assert.equal(getFolderTrustState(inside).via, 'copy')
+  fs.rmSync(join(inside, '.claude/settings.json'))
+  assert.equal(getFolderTrustState(inside).copyMismatch?.reason, 'copy_differs')
+})
+
+it('a deny survives an unrelated change while main is unavailable', async () => {
+  await approve()
+  await untrustFolder(work)
+  const away = join(root, 'away')
+  fs.renameSync(main, away)
+  await untrustFolder(root)
+  fs.renameSync(away, main)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+})
+
+it('the status line and an approval without a copy digest never walk a copy set', async () => {
+  await approve()
+  const digest = scanFolderSettings(work).digest
+  // A copy review of a worktree also scans main, so one scan means no review.
+  const scansIn = async (fn) => { const before = scanCountForTest(); await fn(); return scanCountForTest() - before }
+  assert.equal(await scansIn(() => trustFolder(work, digest)), 1)
+  assert.equal(await scansIn(() => readTrustedProjectSettings(work)), 1)
+  assert.equal(await scansIn(() => readTrustedProjectSettings(work)), 0, 'and it is kept briefly')
+  invalidateFolderTrustCache()
+  for (const dir of [main, work]) {
+    const scan = scanFolderTrust(dir, {}, { purpose: 'direct', walk: () => { throw new Error('walked') } })
+    assert.equal(scan.copyReview, undefined)
+    assert.equal(scan.copyDecision.status, 'trusted')
+    assert.equal(readTrustedProjectSettings(dir), '{"model":"sonnet"}')
+  }
+  let shown
+  assert.doesNotThrow(() => { shown = getFolderTrustState(main, { cached: true }) })
+  assert.ok(shown.copyDigest, 'a display read never reuses the status-line scan')
+})
+
+it('a refused launch does not read the folder', () => {
+  const before = scanCountForTest()
+  const scan = scanFolderTrust(work, {}, { purpose: 'launch' })
+  assert.equal(scan.copyDecision.copyMismatch.reason, 'main_untrusted')
+  assert.equal(scanCountForTest(), before)
 })

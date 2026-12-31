@@ -13,9 +13,21 @@ const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const instructions = new Set(['claude.md', 'claude.local.md', 'agents.md'])
 // Files Claude never loads with the user and project sources. Only a FILE directly in
 // `.claude` (or a `.DS_Store` file) is skipped: a skill folder may carry any of these names.
-const omittedFile = (name, parts) => name === '.ds_store' || (parts.length === 1 && ['settings.local.json', 'scheduled_tasks.lock'].includes(name))
+const omittedFile = (rawName, parts) => rawName === '.DS_Store' || (parts.length === 1 && ['settings.local.json', 'scheduled_tasks.lock'].includes(rawName))
 const slash = (p) => p.split(sep).join('/')
-const fold = (p) => p.normalize('NFC').toLowerCase()
+// Upper then lower: a case-insensitive volume opens `.mcp.j\u017fon` (long s) as `.mcp.json`.
+const fold = (p) => p.normalize('NFC').toUpperCase().toLowerCase()
+// Names Claude opens by path. Folding above cannot copy every filesystem's own rules, so
+// a folder holding any non-ASCII name is also asked for each of these directly.
+const loadedNames = ['.claude', '.mcp.json', 'CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md']
+const loadedInClaude = [...loadedNames, 'settings.json', 'rules', 'skills', 'agents', 'commands', 'workflows', 'output-styles', '.claude-plugin', 'plugin.json']
+const refuseHiddenAlias = (dir, children, inClaude) => {
+  if (children.every((c) => /^[\x20-\x7e]*$/.test(c.name))) return
+  const listed = new Set(children.map((c) => fold(c.name)))
+  for (const name of inClaude ? loadedInClaude : loadedNames) {
+    if (!listed.has(fold(name)) && !absent(join(dir, name))) throw new Error('loaded file under another name')
+  }
+}
 const absent = (p) => {
   try {
     lstatSync(p)
@@ -100,8 +112,12 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     const physical = io.real(path)
     if (chain.has(physical)) throw new Error('import cycle')
     const next = new Set([...chain, physical])
-    for (const token of copyImportTokens(text)) {
-      const target = token === '~' ? homedir() : token.startsWith('~/') ? resolve(homedir(), token.slice(2)) : resolve(dirname(path), token)
+    // Claude resolves a relative import beside the REAL file. Compare the one beside the
+    // link too, so neither reading of a linked file or folder goes unchecked.
+    const bases = [...new Set([dirname(physical), dirname(path)])]
+    const targets = copyImportTokens(text).flatMap((token) => token === '~' ? [homedir()]
+      : token.startsWith('~/') ? [resolve(homedir(), token.slice(2))] : bases.map((base) => resolve(base, token)))
+    for (const target of new Set(targets)) {
       if (absent(target)) continue
       if (hops >= 4) throw new Error('import depth')
       const st = io.observe(target)
@@ -126,12 +142,13 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     const inClaude = context.inClaude || name === '.claude'
     const selected = context.selected || inClaude || instructions.has(name) || name === '.mcp.json'
     if (name === '.git') {
+      if (basename(path) !== '.git') throw new Error('ambiguous repository folder')
       // Repository data, unless it is a folder where a skill or rule could sit.
       if (parts.length > 1 && inClaude && !st.isFile()) throw new Error('repository folder inside Claude files')
       return
     }
     const actual = io.observe(real)
-    if (inClaude && actual.isFile() && omittedFile(name, parts)) return
+    if (inClaude && actual.isFile() && omittedFile(basename(path), parts)) return
     if (name === '.claude-plugin' || name === 'plugin.json' || (inClaude && name === 'workflows')) refused('runs_commands', path)
     if (st.isSymbolicLink()) {
       // A copy link binds its repo-relative target AND loaded bytes. Outside links never qualify.
@@ -148,11 +165,13 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
         }
         if (isCopy && proof) throw new Error('nested worktree')
       }
-      if (name === 'node_modules' && !inClaude) return
+      if (basename(path) === 'node_modules' && !inClaude) return
       indexAt(path)
       if (st.isSymbolicLink() && selected) put(path, hash(`dirlink:${relativeKey(root, real)}`), 'claude', context.ns, relativeKey(root, real))
       const next = new Set([...stack, real])
-      for (const child of io.list(path, depth)) visit(join(path, child.name), { ...context, inClaude, claudeParts: inClaude ? parts : [], selected: context.selected, instruction: false }, next, depth + 1)
+      const children = io.list(path, depth)
+      refuseHiddenAlias(path, children, inClaude)
+      for (const child of children) visit(join(path, child.name), { ...context, inClaude, claudeParts: inClaude ? parts : [], selected: context.selected, instruction: false }, next, depth + 1)
       if (st.isSymbolicLink() && selected && real !== path) visit(real, { ...context, inClaude, selected: true }, stack, depth)
       return
     }
@@ -181,23 +200,20 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     // Ancestors are locations, not recursive repository walks. Their whole .claude trees
     // and instruction/MCP files are compared. A main ancestor maps into its approved rel set.
     for (let dir = dirname(root); ; dir = dirname(dir)) {
-      for (const child of io.location(dir, (n) => ['.claude', '.mcp.json'].includes(fold(n)) || instructions.has(fold(n)))) {
-        const name = fold(child.name)
-        if (name === '.claude' || name === '.mcp.json' || instructions.has(name)) {
-          const path = join(dir, child.name)
-          // An ancestor .claude can contain W; proof skips W only in the main walk.
-          if (contained(path, root)) {
-            if (!contained(mainRoot, path)) throw new Error('ancestor tree contains checkout')
-            if (!ancestorMainSet) continue // supplied by the resolver after the live M scan
-            const prefix = relativeKey(mainRoot, path)
-            for (const entry of ancestorMainSet.entries) {
-              if (entry.ns === 'rel' && contained(join(mainRoot, prefix), join(mainRoot, entry.path))) {
-                put(join(mainRoot, entry.path), entry.sha256, 'claude', 'anc', entry.linkTarget)
-              }
-            }
-            continue
-          }
+      for (const name of io.location(dir, loadedNames)) {
+        const path = join(dir, name)
+        // An ancestor .claude can contain W; proof skips W only in the main walk.
+        if (!contained(path, root)) {
           visit(path, {}, new Set(), 0)
+          continue
+        }
+        if (!contained(mainRoot, path)) throw new Error('ancestor tree contains checkout')
+        if (!ancestorMainSet) continue // supplied by the resolver after the live M scan
+        const prefix = relativeKey(mainRoot, path)
+        for (const entry of ancestorMainSet.entries) {
+          if (entry.ns === 'rel' && contained(join(mainRoot, prefix), join(mainRoot, entry.path))) {
+            put(join(mainRoot, entry.path), entry.sha256, 'claude', 'anc', entry.linkTarget)
+          }
         }
       }
       if (dirname(dir) === dir) break
@@ -216,7 +232,8 @@ export function compareCopySet(actual, approved, { exact = false } = {}) {
   for (const entry of actual.entries) {
     const key = `${entry.ns === 'anc' ? 'rel' : entry.ns}:${entry.path}`
     const want = expected.get(key)
-    seen.add(key)
+    // An ancestor's file is main's own: it does not stand in for the worktree's copy.
+    if (entry.ns !== 'anc') seen.add(key)
     if (!want) differences.push({ ns: entry.ns, path: entry.path, change: 'added' })
     else if (entry.sha256 !== want.sha256 || entry.linkTarget !== want.linkTarget) differences.push({ ns: entry.ns, path: entry.path, change: 'changed' })
   }

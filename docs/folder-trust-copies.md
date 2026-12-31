@@ -15,6 +15,10 @@ and matches starting mid-word. Escaped spaces, JavaScript whitespace, absolute
 and home-relative paths are covered; bare `~` means home. Only existing files
 are compared. Unicode spellings are retained; ambiguous normalized keys refuse
 copy trust rather than silently discarding a loaded file.
+A relative import is compared both beside the link and beside the real file, since
+Claude uses the latter. A folder holding a non-ASCII name refuses copy trust when
+the filesystem opens one of Claude's fixed names there under another spelling.
+A nested worktree must still hold its own copy of every approved file.
 Symlinks bind both their relative target and loaded contents. The walk skips `.git`
 and, outside `.claude`, untracked `node_modules`. A `.git` folder below a `.claude`
 subfolder refuses copy trust; tracked dependencies make the copy ineligible.
@@ -43,7 +47,7 @@ new direct approval, including after a move.
 
 Loading retains every well-formed deny. A failed, timed-out or racing worktree
 proof never removes one. Locked writes may prune an admin back-link confirmed
-absent (`ENOENT`/`ENOTDIR`) or positively replaced. Other errors retain the deny;
+absent (`ENOENT`/`ENOTDIR`) while main's own repository is present, or positively replaced. Other errors retain the deny;
 an uncertain deny at the same path means untrusted. Denies follow the main-owned
 admin slot across `git worktree move`. Repair may replace the back-link inode:
 if it still names the same folder or proves the same admin slot, the deny remains.
@@ -55,7 +59,8 @@ untrust `scope: copy|main`. The main path is derived by the server, never accept
 from a client. Omitted scope behaves like `copy`: it removes direct approval and
 saves a deny. A proved worktree is denied by identity, so the deny follows a move and
 ends with the worktree. Any other folder, including a worktree that cannot be proved
-at that moment, is denied by path until it is trusted again; that deny does not follow
+at that moment, is denied by path until it is trusted again (recreating a removed
+worktree under the same name also keeps the deny); that deny does not follow
 a move. Untrusting main preserves direct worktree approvals. Main changes
 notify dependent sessions on success and failure. Cached dependencies retain at
 most 1,024 sessions and are pruned against the live session list on broadcast.
@@ -63,13 +68,14 @@ Bound clients receive the session's
 trust status and when it applies, and nothing about the review or approval.
 
 Copy launch verification uses one fresh worker request, never the display cache.
-Launch checks deny, direct approval, then copy preconditions. Direct launch uses
+Launch checks deny, direct approval, then copy preconditions, and scans nothing
+when those already refuse. Direct launch uses
 only the existing direct scan, without a copy walk. A worktree with no approved
 main or matching current-policy sibling also skips copy walks. Eligible copy
 walks and verification share a two-second budget, below the five-second worker
 timeout. Display and approval still build the review, but a copy failure cannot
 change direct status, digest or summary; no partial failed review is approvable.
-The status line requires a direct record and uses user settings in an inherited
+The status line requires a direct record, never walks a copy set, and uses user settings in an inherited
 copy. Web tasks do not inherit copy trust until cloud settings behavior has been
 verified. Docker providers use the host working path for their trust decision.
 No launch includes the `local` settings source.
