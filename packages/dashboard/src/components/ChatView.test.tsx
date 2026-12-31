@@ -606,10 +606,50 @@ describe('ChatView', () => {
     // cancel the queued entry.
     it('renders an edit button that calls onEditQueued with the id and message text', () => {
       const onEditQueued = vi.fn()
-      render(<ChatView messages={[userMsg]} isStreaming queuedIds={new Set(['uin-1'])} onEditQueued={onEditQueued} />)
+      render(<ChatView messages={[userMsg]} isStreaming queuedIds={new Set(['uin-1'])} queuedEditableIds={new Set(['uin-1'])} onEditQueued={onEditQueued} />)
       fireEvent.click(screen.getByTestId('msg-queued-edit-uin-1'))
       expect(onEditQueued).toHaveBeenCalledTimes(1)
       expect(onEditQueued).toHaveBeenCalledWith('uin-1', 'follow-up')
+    })
+
+    // Refs #6907 — Edit restores text only, so a queued message that is not
+    // positively known to be text-only (files, a peer's, replayed) gets no Edit.
+    it('a queued message with files has no Edit, an explanation, and Cancel still works', () => {
+      const withFiles = {
+        ...userMsg,
+        attachments: [{ id: 'a1', type: 'document' as const, uri: 'file:///x.pdf', name: 'x.pdf', mediaType: 'application/pdf', size: 1 }],
+      }
+      const onEditQueued = vi.fn()
+      const onCancelQueued = vi.fn()
+      render(
+        <ChatView messages={[withFiles]} isStreaming queuedIds={new Set(['uin-1'])}
+          queuedEditableIds={new Set()} onEditQueued={onEditQueued} onCancelQueued={onCancelQueued} />,
+      )
+      expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-edit-unavailable-uin-1')).toHaveTextContent('Edit unavailable. Cancel to resend.')
+      fireEvent.click(screen.getByTestId('msg-queued-cancel-uin-1'))
+      expect(onCancelQueued).toHaveBeenCalledWith('uin-1')
+      expect(onEditQueued).not.toHaveBeenCalled()
+    })
+
+    it('withholds Edit from a queued message that shows attachments even if its id is marked editable (Refs #6907)', () => {
+      const withFiles = {
+        ...userMsg,
+        attachments: [{ id: 'a1', type: 'document' as const, uri: 'file:///x.pdf', name: 'x.pdf', mediaType: 'application/pdf', size: 1 }],
+      }
+      render(
+        <ChatView messages={[withFiles]} isStreaming queuedIds={new Set(['uin-1'])}
+          queuedEditableIds={new Set(['uin-1'])} onEditQueued={() => {}} onCancelQueued={() => {}} />,
+      )
+      expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-edit-unavailable-uin-1')).toBeInTheDocument()
+    })
+
+    it('an unknown queued message (not in the editable set, no previews) is treated as unsafe to edit', () => {
+      render(<ChatView messages={[userMsg]} isStreaming queuedIds={new Set(['uin-1'])} onEditQueued={() => {}} onCancelQueued={() => {}} />)
+      expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-edit-unavailable-uin-1')).toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-cancel-uin-1')).toBeInTheDocument()
     })
 
     it('omits the edit button when no onEditQueued is supplied', () => {
@@ -2240,7 +2280,7 @@ describe('daemon queue rows', () => {
         { clientMessageId: 'srv-wake', text: 'internal nudge', queuedAt: 2, status: 'confirmed', origin: 'daemon' },
         { clientMessageId: 'uin-1', text: 'mine', queuedAt: 1, status: 'confirmed', origin: 'user' },
       ]}
-      onCancelQueued={onCancelQueued} onEditQueued={vi.fn()}
+      onCancelQueued={onCancelQueued} onEditQueued={vi.fn()} queuedEditableIds={new Set(['uin-1'])}
     />)
     expect(screen.getByText('Daemon wake').closest('.msg-row-system')).not.toBeNull()
     expect(container.querySelector('[data-testid="msg-srv-wake"] .msg.user')).toBeNull()

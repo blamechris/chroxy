@@ -1,4 +1,4 @@
-import { runQueuedEdit, EDIT_QUEUED_BUSY_NOTICE, type EditQueuedEffects } from '../edit-queued';
+import { runQueuedEdit, EDIT_QUEUED_BUSY_NOTICE, EDIT_QUEUED_UNAVAILABLE_NOTICE, rememberTextOnlySend, type EditQueuedEffects } from '../edit-queued';
 
 // Handler-level coverage for the #6628 "Edit a queued follow-up" decision logic
 // (the review blocker: the naive handler clobbered a non-empty draft and could
@@ -7,6 +7,8 @@ import { runQueuedEdit, EDIT_QUEUED_BUSY_NOTICE, type EditQueuedEffects } from '
 function makeEffects(overrides: Partial<EditQueuedEffects> = {}) {
   const fx = {
     getDraft: jest.fn(() => ''),
+    composerHasAttachments: jest.fn(() => false),
+    canEditQueued: jest.fn(() => true),
     cancelQueued: jest.fn(() => true),
     reopenComposer: jest.fn(),
     notify: jest.fn(),
@@ -62,5 +64,53 @@ describe('runQueuedEdit (#6628)', () => {
     expect(fx.reopenComposer).not.toHaveBeenCalled();
     expect(fx.focusComposer).not.toHaveBeenCalled();
     expect(fx.notify).not.toHaveBeenCalled();
+  });
+});
+
+describe('runQueuedEdit data-loss guard (Refs #6907)', () => {
+  it('attachment-only composer: no cancel, no composer change, busy notice', () => {
+    const fx = makeEffects({ getDraft: jest.fn(() => ''), composerHasAttachments: jest.fn(() => true) });
+    runQueuedEdit('cmid-1', 'A text', fx);
+
+    expect(fx.cancelQueued).not.toHaveBeenCalled();
+    expect(fx.reopenComposer).not.toHaveBeenCalled();
+    expect(fx.focusComposer).not.toHaveBeenCalled();
+    expect(fx.notify).toHaveBeenCalledWith(EDIT_QUEUED_BUSY_NOTICE);
+  });
+
+  it('queued entry with files (not known text-only): no cancel, notice, composer untouched', () => {
+    const fx = makeEffects({ canEditQueued: jest.fn(() => false) });
+    runQueuedEdit('cmid-1', 'A text', fx);
+
+    expect(fx.canEditQueued).toHaveBeenCalledWith('cmid-1');
+    expect(fx.cancelQueued).not.toHaveBeenCalled();
+    expect(fx.reopenComposer).not.toHaveBeenCalled();
+    expect(fx.notify).toHaveBeenCalledWith(EDIT_QUEUED_UNAVAILABLE_NOTICE);
+  });
+
+  it('text-only entry with an empty composer still edits (control)', () => {
+    const fx = makeEffects();
+    runQueuedEdit('cmid-1', 'A text', fx);
+
+    expect(fx.cancelQueued).toHaveBeenCalledWith('cmid-1');
+    expect(fx.reopenComposer).toHaveBeenCalledWith('A text');
+    expect(fx.notify).not.toHaveBeenCalled();
+  });
+});
+
+describe('rememberTextOnlySend (Refs #6907)', () => {
+  it('an id never recorded is unknown, so not editable', () => {
+    const ids = new Set<string>();
+    rememberTextOnlySend(ids, 'a');
+    expect(ids.has('a')).toBe(true);
+    expect(ids.has('replayed-peer-item')).toBe(false);
+  });
+
+  it('stays bounded, dropping the oldest', () => {
+    const ids = new Set<string>();
+    for (let i = 0; i < 300; i++) rememberTextOnlySend(ids, `m${i}`);
+    expect(ids.size).toBe(256);
+    expect(ids.has('m0')).toBe(false);
+    expect(ids.has('m299')).toBe(true);
   });
 });

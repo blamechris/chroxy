@@ -15,7 +15,10 @@
  *   - The queued message is never stranded.
  *
  * Branches:
- *   - Non-empty draft → notify + bail. The queued entry is left intact and the
+ *   - Queued entry not known to be text-only (it carries files, or this client
+ *     cannot tell — a peer's or replayed item) → notify + bail. Cancel-and-reopen
+ *     restores only the text, so editing it would lose its files (Refs #6907).
+ *   - Composer occupied — text OR any attachment/paste → notify + bail. The queued entry is left intact and the
  *     draft is untouched (no silent clobber, nothing stranded).
  *   - cancelQueued() === false (closed socket — fail-closed, entry NOT dropped)
  *     → bail. Composer untouched, queued entry preserved.
@@ -30,6 +33,13 @@
 export interface EditQueuedEffects {
   /** Current composer draft text (untrimmed). */
   getDraft: () => string
+  /** True when the composer holds any file, image or pasted-text block. */
+  composerHasAttachments: () => boolean
+  /**
+   * True only when this client positively knows the queued entry is text-only.
+   * Unknown (peer/replayed item, missing preview) must return false.
+   */
+  canEditQueued: (id: string) => boolean
   /**
    * Cancel the queued entry by id. Returns `false` on a closed socket WITHOUT
    * dropping the entry (fail-closed), `true` otherwise.
@@ -46,15 +56,40 @@ export interface EditQueuedEffects {
 export const EDIT_QUEUED_BUSY_NOTICE =
   'Finish or clear your current message before editing the queued one.'
 
+/** Shown instead of Edit when the queued message cannot be safely reopened. */
+export const EDIT_QUEUED_UNAVAILABLE_NOTICE = 'Edit unavailable. Cancel to resend.'
+
+/** Max remembered text-only sends; the oldest are dropped first. */
+const TEXT_ONLY_SENDS_MAX = 256
+
+/**
+ * Remember that this client sent `id` with no files, so Edit may be offered.
+ * Absence from the set means "unknown", which is treated as unsafe to edit.
+ */
+export function rememberTextOnlySend(ids: Set<string>, id: string): void {
+  ids.add(id)
+  while (ids.size > TEXT_ONLY_SENDS_MAX) {
+    const oldest = ids.values().next().value
+    if (oldest === undefined) break
+    ids.delete(oldest)
+  }
+}
+
 /**
  * Decide + apply what editing a still-queued follow-up should do, given the
  * composer's current draft. Pure control flow over injected effects so both
  * clients (and their unit tests) share one implementation.
  */
 export function runQueuedEdit(id: string, text: string, fx: EditQueuedEffects): void {
+  // Guard: only a positively text-only entry can be reopened without losing
+  // data; Cancel stays available through the normal control.
+  if (!fx.canEditQueued(id)) {
+    fx.notify(EDIT_QUEUED_UNAVAILABLE_NOTICE)
+    return
+  }
   // Guard: never clobber an in-progress draft. Leave the queued entry intact
   // (do NOT cancel) so nothing is stranded, and tell the user why.
-  if (fx.getDraft().trim().length > 0) {
+  if (fx.getDraft().trim().length > 0 || fx.composerHasAttachments()) {
     fx.notify(EDIT_QUEUED_BUSY_NOTICE)
     return
   }

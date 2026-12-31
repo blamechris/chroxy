@@ -99,6 +99,9 @@ export interface ChatViewProps {
   /** #6628 — edit a still-queued follow-up: reopen its text in the composer and
    *  cancel the queued entry. Receives the message id and its current text. */
   onEditQueued?: (id: string, text: string) => void;
+  /** Refs #6907 — queued messages this client positively knows are text-only. Edit restores text
+   *  alone, so every other queued message (files, a peer's, replayed) gets Cancel but no Edit. */
+  queuedEditableIds?: ReadonlySet<string>;
   /** #10088 — put a not-sent message's text back in the composer (only when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void;
   /** #10088 — the not-sent bubbles this client may offer Edit on (its own queued sends turned away retry-safe). */
@@ -237,6 +240,7 @@ function ChatViewForSession({
   queuedMessages,
   onCancelQueued,
   onEditQueued,
+  queuedEditableIds,
   onRestoreNotSent,
   restorableNotSentIds,
   isPlanPending,
@@ -712,7 +716,8 @@ function ChatViewForSession({
               queued={queuedIds?.has(msg.id) ?? false}
               queuePosition={queuePositions.get(msg.id)}
               onCancelQueued={onCancelQueued}
-              onEditQueued={onEditQueued}
+              onEditQueued={queuedEditableIds?.has(msg.id) && !msg.attachments?.length ? onEditQueued : undefined}
+              editQueuedUnavailable={!!onEditQueued && !(queuedEditableIds?.has(msg.id) && !msg.attachments?.length)}
               onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
               onSelectOption={onSelectOption}
               onSubmitMultiQuestion={onSubmitMultiQuestion}
@@ -762,6 +767,7 @@ function ChatViewForSession({
       queuePositions,
       onCancelQueued,
       onEditQueued,
+      queuedEditableIds,
       onRestoreNotSent,
       restorableNotSentIds,
       chatTailMessageId,
