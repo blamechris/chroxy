@@ -8,6 +8,7 @@ import { z } from 'zod';
 export declare const ServerErrorEnvelopeSchema: z.ZodObject<{
     type: z.ZodLiteral<"error">;
     requestId: z.ZodOptional<z.ZodNullable<z.ZodString>>;
+    sessionId: z.ZodOptional<z.ZodString>;
     code: z.ZodOptional<z.ZodString>;
     message: z.ZodString;
     fatal: z.ZodOptional<z.ZodBoolean>;

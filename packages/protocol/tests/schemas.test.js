@@ -2242,6 +2242,18 @@ describe('@chroxy/protocol schemas', () => {
   // optional, narrowed enum) surfaces here before silently breaking typed
   // consumers.
   describe('ServerErrorEnvelopeMessage type alias (#4192)', () => {
+    it('accepts an optional sessionId and validates it as a string', async () => {
+      const { ServerErrorEnvelopeSchema } = await import('../src/schemas/server.ts')
+      const envelope = { type: 'error', requestId: null, message: 'operation failed' }
+      const global = ServerErrorEnvelopeSchema.parse(envelope)
+      assert.equal(Object.hasOwn(global, 'sessionId'), false)
+      const scoped = ServerErrorEnvelopeSchema.parse({ ...envelope, sessionId: 'session-a' })
+      assert.equal(scoped.sessionId, 'session-a')
+      for (const sessionId of [null, 42, {}, []]) {
+        assert.equal(ServerErrorEnvelopeSchema.safeParse({ ...envelope, sessionId }).success, false)
+      }
+    })
+
     it('exports a type alias importable as TS-only re-export', async () => {
       // The export is type-only and erased at runtime, so we verify the
       // schema this alias is derived from is present and importable.

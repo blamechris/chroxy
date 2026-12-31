@@ -32,6 +32,7 @@ import { CumulativeUsageSchema } from './session.ts'
 export const ServerErrorEnvelopeSchema = z.object({
   type: z.literal('error'),
   requestId: z.string().nullable().optional(),
+  sessionId: z.string().optional(),
   code: z.string().optional(),
   message: z.string(),
   fatal: z.boolean().optional(),
