@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The dashboard's New Session dialog immediately offers a retry when its create request could not be sent, instead of waiting on a request that never reached the server.
 - MCP trust, tool permission and user question requests no longer arm a timeout after a synchronous prompt listener destroys the permission manager or settles the request. Cancellation during the prompt event also skips the timeout (#10297).
 - BYOK sessions no longer receive the machine-local block of `~/.fleet/AGENTS.md` (#10286).
 - On the BYOK provider, a sub-agent Task that completes after a non-fatal warning (such as reaching the tool-round cap) returns its summary instead of "Subagent failed", and a sub-agent's thinking text is no longer included in the Task result or partial output sent to the parent model (#10267, #10270).

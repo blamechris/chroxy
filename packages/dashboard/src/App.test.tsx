@@ -4391,6 +4391,33 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(Object.prototype.hasOwnProperty.call(options, 'environmentId')).toBe(false)
   })
 
+  it('#10239 shows Connection lost immediately when the real OPEN socket send throws, and allows retry', async () => {
+    const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+    const send = vi.fn<() => void>(() => { throw new Error('socket is closing') })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    actual.useConnectionStore.setState({
+      socket: { readyState: WebSocket.OPEN, send } as unknown as WebSocket,
+      createRecentIds: [], createInFlight: [], createConfirmedIds: [], createFailures: [],
+    })
+    try {
+      stateOverrides = { ...freshConnectedState(() => true), createSession: actual.useConnectionStore.getState().createSession }
+      render(<App />)
+      openCreateViaWelcome()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Connection lost — try again')
+      expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
+      expect(actual.useConnectionStore.getState().createInFlight).toEqual([])
+      send.mockImplementation(() => {})
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+      expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+      expect(actual.useConnectionStore.getState().createInFlight).toHaveLength(1)
+    } finally {
+      actual.useConnectionStore.setState({ socket: null })
+      warn.mockRestore()
+    }
+  })
+
   it('(a) clears the spinner and surfaces a retryable error when the socket drops mid-create', () => {
     stateOverrides = freshConnectedState(() => true)
     const { rerender } = render(<App />)

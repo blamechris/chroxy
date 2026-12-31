@@ -6528,7 +6528,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // falls through to the SessionManager default (which respects
       // `chroxy start --dangerously-skip-permissions` via #4209).
       if (typeof skipPermissions === 'boolean') msg.skipPermissions = skipPermissions;
-      wsSend(socket, msg);
+      if (!wsSend(socket, msg)) {
+        console.warn('[chroxy] createSession: send failed — create request not sent');
+        return null;
+      }
       set(afterCreateSent(get(), requestId));
       return requestId;
     }

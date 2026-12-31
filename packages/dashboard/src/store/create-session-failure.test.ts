@@ -30,7 +30,7 @@ async function setup() {
   }
   /** What the dialog's effect decides for the create `id`, from the real store state. */
   const dialogSees = (id: string) => findCreateFailure(state().createFailures, id)
-  return { handle: _testMessageHandler.handle, state, create, dialogSees }
+  return { handle: _testMessageHandler.handle, state, create, dialogSees, send }
 }
 
 afterEach(async () => {
@@ -52,6 +52,27 @@ const refusals: Array<[string, Record<string, unknown>, string]> = [
 ]
 
 describe('create dialog failure source (#9740)', () => {
+  it('#10239 records nothing when an OPEN socket throws, then tracks a successful retry', async () => {
+    const { state, send, create } = await setup()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const before = {
+        createRecentIds: state().createRecentIds,
+        createInFlight: state().createInFlight,
+        createConfirmedIds: state().createConfirmedIds,
+        createFailures: state().createFailures,
+      }
+      send.mockImplementationOnce(() => { throw new Error('socket is closing') })
+      expect(state().createSession({ name: 'demo' })).toBeNull()
+      expect(state()).toMatchObject(before)
+      expect(state().createInFlight).toEqual([])
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/createSession:.*create request not sent/))
+      const id = create()
+      expect(state().createRecentIds).toEqual([id])
+      expect(state().createInFlight).toEqual([id])
+    } finally { warn.mockRestore() }
+  })
+
   it('sends a correlation id the server accepts', async () => {
     const { create } = await setup()
     expect(/^[A-Za-z0-9_-]{1,128}$/.test(create())).toBe(true)
