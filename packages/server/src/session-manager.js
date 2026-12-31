@@ -5614,19 +5614,19 @@ export class SessionManager extends EventEmitter {
         : (typeof saved?.createdAt === 'number' && saved.createdAt > 0 ? saved.createdAt : null)
       if (last !== null && Number.isFinite(last) && now - last > TTL_MS) {
         const archiveReady = withPendingFollowUpsMarked(saved)
-        const outcome = this._archiveParkedCopy(saved, 'failed_restore_expired', archiveReady)
+        const { status: outcome, archiveId } = this._archiveParkedCopy(saved, 'failed_restore_expired', archiveReady)
         if (outcome !== 'retained') {
           log.warn(`Kept stale failed-restore ${JSON.stringify(String(saved?.name || sessionId))}: it could not be archived first (${outcome}; retried next boot)`)
-          if (outcome === 'archive_full') break
+          if (outcome === 'archive_full' || outcome === 'archive_busy') break
           continue
         }
-        candidates.push({ sessionId, archiveReady, last })
+        candidates.push({ sessionId, archiveReady, archiveId, last })
       }
     }
     // A later archive can evict an earlier one in this very prune. Only drop
     // sources whose copies survived ALL writes and retention in this operation.
-    for (const { sessionId, archiveReady, last } of candidates) {
-      if (!this._hasRetainedParkedCopy(archiveReady)) {
+    for (const { sessionId, archiveReady, archiveId, last } of candidates) {
+      if (!this._hasRetainedParkedCopy(archiveReady, archiveId)) {
         log.warn(`Kept stale failed-restore ${sessionId}: no readable copy remains after archive retention`)
         continue
       }
@@ -5749,8 +5749,7 @@ export class SessionManager extends EventEmitter {
    * reported (`ok: false`, FAILED_RESTORE_PERSIST_FAILED, `count` = entries
    * archived and dropped) and a debounced write is scheduled to retry. Until a
    * write succeeds the old state file still lists those entries, so a restart
-   * may park them again; discarding again then finds the archived copy
-   * (`duplicate`) and drops them without a second record.
+   * may park them again; discarding again writes and verifies a fresh copy.
    * @param {{ sessionId?: string, all?: boolean }} target - one entry, or every unrecoverable one
    * @returns {{ ok: boolean, count: number, kept: number, remaining?: number, code?: string, message?: string }}
    */
@@ -5768,6 +5767,8 @@ export class SessionManager extends EventEmitter {
     let archiveSkipped = 0
     let archiveFull = 0
     let archiveTooLarge = 0
+    let archiveBusy = 0
+    let archiveMismatch = 0
     let attempted = 0
     let remaining = 0
     const startedAt = this._discardClock()
@@ -5780,7 +5781,8 @@ export class SessionManager extends EventEmitter {
       }
       if (all === true && entry.archiveAttempt?.failureId === entry.failureId) {
         // Already tried and kept for an archive reason: not worth another gzip.
-        if (entry.archiveAttempt.outcome === 'archive_record_too_large') archiveTooLarge++
+        if (entry.archiveAttempt.outcome === 'archive_copy_mismatch') archiveMismatch++
+        else if (entry.archiveAttempt.outcome === 'archive_record_too_large') archiveTooLarge++
         else if (entry.archiveAttempt.outcome === 'skipped') archiveSkipped++
         else archiveFailed++
         continue
@@ -5791,34 +5793,42 @@ export class SessionManager extends EventEmitter {
       }
       attempted++
       const archiveReady = withPendingFollowUpsMarked(entry.saved)
-      const outcome = this._discardParked(id, { archiveReady, deferRemoval: true })
-      if (outcome === 'discarded') candidates.push({ id, entry, archiveReady })
+      const { status: outcome, archiveId } = this._discardParked(id, { archiveReady, deferRemoval: true })
+      if (outcome === 'discarded') candidates.push({ id, entry, archiveReady, archiveId })
       else if (outcome === 'archive_full') {
         archiveFull = targets.length - index
         break
-      } else if (outcome === 'archive_record_too_large') archiveTooLarge++
+      } else if (outcome === 'archive_busy') {
+        archiveBusy = targets.length - index
+        break
+      } else if (outcome === 'archive_copy_mismatch') archiveMismatch++
+      else if (outcome === 'archive_record_too_large') archiveTooLarge++
       else if (outcome === 'skipped') archiveSkipped++
       else archiveFailed++
     }
     // Parked writes refuse eviction. Recheck all readable, durable copies
     // after the last write before removing any of their sources.
-    for (const { id, entry, archiveReady } of candidates) {
-      if (this._hasRetainedParkedCopy(archiveReady)) {
+    for (const { id, entry, archiveReady, archiveId } of candidates) {
+      if (this._hasRetainedParkedCopy(archiveReady, archiveId)) {
         this._failedRestores.delete(id)
         count++
       } else {
-        entry.archiveAttempt = { failureId: entry.failureId, outcome: 'skipped' }
-        archiveSkipped++
+        entry.archiveAttempt = { failureId: entry.failureId, outcome: 'archive_copy_mismatch' }
+        archiveMismatch++
       }
     }
-    const kept = worktreeKept + archiveFailed + archiveSkipped + archiveFull + archiveTooLarge
-    const base = { count, kept, ...(archiveFull > 0 ? { reason: 'archive_full' } : archiveTooLarge > 0 ? { reason: 'archive_record_too_large' } : {}), ...(all === true ? { remaining } : {}) }
+    const kept = worktreeKept + archiveFailed + archiveSkipped + archiveFull + archiveTooLarge + archiveBusy + archiveMismatch
+    const reason = archiveFull > 0 ? 'archive_full' : archiveBusy > 0 ? 'archive_busy' : archiveMismatch > 0 ? 'archive_copy_mismatch' : archiveTooLarge > 0 ? 'archive_record_too_large' : undefined
+    const base = { count, kept, ...(reason ? { reason } : {}), ...(all === true ? { remaining } : {}) }
     if (count > 0 && !this._flushPersist()) {
       this._schedulePersist()
       return { ok: false, ...base, code: 'FAILED_RESTORE_PERSIST_FAILED', message: `${count} failed restore(s) were archived and removed, but the session state file could not be written: they may reappear after a restart (their history is in the session archive, so discarding them again is safe)` }
     }
     if (archiveFull > 0) {
       return { ok: false, ...base, reason: 'archive_full', code: 'FAILED_RESTORE_ARCHIVE_FULL', message: 'The archive is full; remaining failed restores were kept parked.' }
+    }
+    if (archiveBusy > 0 || archiveMismatch > 0) {
+      return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_FAILED', message: archiveBusy > 0 ? 'The archive has pending writes; failed restores were kept parked.' : 'The archive copy did not match the source history; failed restores were kept parked.' }
     }
     if (archiveFailed > 0) {
       return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_FAILED', message: `${archiveFailed + archiveSkipped} failed restore(s) were kept: their history could not be archived first (the archive write failed${archiveSkipped > 0 ? ', or nothing could be written' : ''})` }
@@ -5844,31 +5854,34 @@ export class SessionManager extends EventEmitter {
    * queued write, missing record or copy evicted by retention never permits a
    * drop. Bulk callers defer removal and recheck after their final write.
    * @private
-   * @returns {'discarded'|'skipped'|'failed'|'archive_full'|'archive_record_too_large'}
+   * @returns {{ status: string, archiveId?: string }}
    */
   _discardParked(sessionId, { archiveReady = withPendingFollowUpsMarked(this._failedRestores.get(sessionId)?.saved), deferRemoval = false } = {}) {
     const entry = this._failedRestores.get(sessionId)
-    const outcome = this._archiveParkedCopy(entry?.saved, 'failed_restore_dismissed', archiveReady)
+    const { status: outcome, archiveId } = this._archiveParkedCopy(entry?.saved, 'failed_restore_dismissed', archiveReady)
     if (outcome !== 'retained') {
-      if (entry && outcome !== 'archive_full') entry.archiveAttempt = { failureId: entry.failureId, outcome }
+      if (entry && outcome !== 'archive_full' && outcome !== 'archive_busy') entry.archiveAttempt = { failureId: entry.failureId, outcome }
       log.warn(`Failed restore ${sessionId} was NOT discarded: its history could not be archived first (${outcome})`)
-      return outcome
+      return { status: outcome }
     }
     if (!deferRemoval) this._failedRestores.delete(sessionId)
-    return 'discarded'
+    return { status: 'discarded', archiveId }
   }
 
   /** No history needs no copy; otherwise require a readable retained record. */
-  _hasRetainedParkedCopy(archiveReady) {
-    return !savedHasHistory(archiveReady) || this._sessionArchive.hasRetainedSnapshot?.(archiveReady) === true
+  _hasRetainedParkedCopy(archiveReady, archiveId) {
+    return !savedHasHistory(archiveReady) || (!!archiveId && this._sessionArchive.hasRetainedSnapshot?.(archiveReady, archiveId) === true)
   }
 
   /** Archive once, using the SAME prepared payload for write and keep decision. */
   _archiveParkedCopy(saved, reason, archiveReady) {
-    const outcome = this._archiveSaved(saved, reason, archiveReady, { preserveExisting: true })
-    if (!savedHasHistory(archiveReady)) return 'retained'
-    if (outcome === 'failed' || outcome === 'archive_full' || outcome === 'archive_record_too_large') return outcome
-    return this._hasRetainedParkedCopy(archiveReady) ? 'retained' : 'skipped'
+    const outcome = this._archiveSavedOutcome(saved, reason, archiveReady, { preserveExisting: true })
+    if (!savedHasHistory(archiveReady) && outcome.status !== 'archive_busy') return { status: 'retained' }
+    if (outcome.status !== 'archived') return outcome
+    const archiveId = outcome.meta?.archiveId
+    return this._hasRetainedParkedCopy(archiveReady, archiveId)
+      ? { status: 'retained', archiveId }
+      : { status: 'archive_copy_mismatch' }
   }
 
   /** Clock for the bulk-discard time budget; a test overrides it. @private */
@@ -5892,6 +5905,10 @@ export class SessionManager extends EventEmitter {
    * @returns {'archived'|'duplicate'|'skipped'|'failed'|'archive_full'|'archive_record_too_large'}
    */
   _archiveSaved(saved, reason, archiveReady = withPendingFollowUpsMarked(saved), options) {
+    return this._archiveSavedOutcome(saved, reason, archiveReady, options).status
+  }
+
+  _archiveSavedOutcome(saved, reason, archiveReady = withPendingFollowUpsMarked(saved), options) {
     try {
       const mode = ALLOWED_PERMISSION_MODE_IDS.has(saved?.preferredPermissionMode) ? saved.preferredPermissionMode : saved?.permissionMode
       this._conversationPermissionModes.save(permissionTranscriptSource(saved?.provider), saved?.sdkSessionId, mode, { ifMissing: true })
@@ -5899,11 +5916,11 @@ export class SessionManager extends EventEmitter {
       log.warn(`Could not retain the saved conversation permission mode (${err?.code || 'error'})`)
     }
     try {
-      const status = this._sessionArchive.archiveOutcome(archiveReady, reason, options)?.status
-      return status === 'archived' || status === 'duplicate' || status === 'skipped' || status === 'archive_full' || status === 'archive_record_too_large' ? status : 'failed'
+      const outcome = this._sessionArchive.archiveOutcome(archiveReady, reason, options)
+      return ['archived', 'duplicate', 'skipped', 'failed', 'archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large'].includes(outcome?.status) ? outcome : { status: 'failed' }
     } catch (err) {
       log.warn(`Session archive failed (${reason}): ${getErrorMessage(err, 'unknown error')}`)
-      return 'failed'
+      return { status: 'failed' }
     }
   }
 

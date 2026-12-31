@@ -8205,7 +8205,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       };
       set({ failedRestoreActionPending: null, failedRestoreActionResult: { ...reply, ...totals } });
       get().requestFailedRestores();
-      if (pending.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && !reply.kept && reply.reason !== 'archive_full' && (reply.remaining ?? 0) > 0) {
+      if (pending.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && !reply.code && !['archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large'].includes(reply.reason ?? '') && (reply.remaining ?? 0) > 0) {
         get().sendFailedRestoreAction('discard', { all: true }, totals);
       } else if (pending.action === 'acknowledge' && pending.remainingTargets?.length && reply.ok) {
         get().sendFailedRestoreAction('acknowledge', { targets: pending.remainingTargets }, totals);

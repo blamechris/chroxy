@@ -4016,9 +4016,11 @@ describe('App', () => {
         serverCapabilities: supported ? { failedRestoreActions: true } : {},
         startupRestoreReport: { id: (supported ? 'd' : 'e').repeat(32), archivedInactive: 0, failedRestore: 37, unavailableDirectory: 2 },
         failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'displayed-id', failureId: 'displayed-generation' }] },
-        sendFailedRestoreAction,
+        sendFailedRestoreAction, requestFailedRestores: vi.fn(() => true),
       }
-      render(<App />)
+      const view = render(<App />)
+      stateOverrides = { ...stateOverrides, failedRestores: { ...stateOverrides.failedRestores! } }
+      view.rerender(<App />)
       fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
       if (supported) expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: 'displayed-id', failureId: 'displayed-generation' }] })
       else expect(sendFailedRestoreAction).not.toHaveBeenCalled()
@@ -4050,8 +4052,10 @@ describe('App', () => {
   it('dismisses only the displayed startup identities when another failed restore arrives', () => {
     const sendFailedRestoreAction = vi.fn(() => true)
     const displayed = { id: 'f'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0 }
-    stateOverrides = { connectionPhase: 'connected', sessions: [], serverCapabilities: { failedRestoreActions: true }, startupRestoreReport: displayed, failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'first-failure', failureId: 'old-generation' }] }, sendFailedRestoreAction }
+    stateOverrides = { connectionPhase: 'connected', sessions: [], serverCapabilities: { failedRestoreActions: true }, startupRestoreReport: displayed, failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'first-failure', failureId: 'old-generation' }] }, sendFailedRestoreAction, requestFailedRestores: vi.fn(() => true) }
     const view = render(<App />)
+    stateOverrides = { ...stateOverrides, failedRestores: { ...stateOverrides.failedRestores! } }
+    view.rerender(<App />)
     stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: new Date().toISOString(), restores: [{ sessionId: 'first-failure', failureId: 'new-generation' }, { sessionId: 'unseen-failure', failureId: 'unseen' }] } }
     view.rerender(<App />)
     fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))

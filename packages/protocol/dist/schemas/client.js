@@ -1697,7 +1697,7 @@ export const FailedRestoreActionSchema = z.object({
     targets: z.array(z.object({ sessionId: z.string().min(1).max(256), failureId: z.string().min(1).max(256) }).strict()).min(1).max(200).optional(),
     all: z.boolean().optional(),
     requestId: z.string().min(1).max(200).optional(),
-}).strict().refine((m) => Number(m.sessionId !== undefined) + Number(m.targets !== undefined) + Number(m.all === true) === 1 &&
+}).strip().refine((m) => Number(m.sessionId !== undefined) + Number(m.targets !== undefined) + Number(m.all === true) === 1 &&
     (m.targets === undefined || m.action === 'acknowledge'), { message: 'failed_restore_action requires exactly one of sessionId, targets (acknowledge only), or all: true' });
 // Provider-neutral session archive (the generalisation of #8860's failed-restore
 // reader to EVERY ended session). The history chroxy holds for a session that

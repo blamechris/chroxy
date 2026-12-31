@@ -3261,7 +3261,7 @@ export function App() {
         )}
 
         <StartupRestoreNotice key={startupRestoreReport?.id} report={startupRestoreReport} onOpen={openControlRoomAt}
-          targets={failedRestoreRoster && !failedRestoreRoster.refused ? failedRestoreRoster.restores.flatMap(row => row.failureId && !row.acknowledged ? [{ sessionId: row.sessionId, failureId: row.failureId }] : []) : null}
+          roster={failedRestoreRoster}
           onRequestTargets={requestStartupFailedRestores}
           onAcknowledge={failedRestoreActionsSupported ? targets => sendFailedRestoreAction('acknowledge', { targets }) : undefined} />
 

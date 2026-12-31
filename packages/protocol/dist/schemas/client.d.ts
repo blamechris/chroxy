@@ -1381,7 +1381,7 @@ export declare const FailedRestoreActionSchema: z.ZodObject<{
     }, z.core.$strict>>>;
     all: z.ZodOptional<z.ZodBoolean>;
     requestId: z.ZodOptional<z.ZodString>;
-}, z.core.$strict>;
+}, z.core.$strip>;
 export declare const ListArchivedSessionsSchema: z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
 }, z.core.$strip>;
@@ -2418,7 +2418,7 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     }, z.core.$strict>>>;
     all: z.ZodOptional<z.ZodBoolean>;
     requestId: z.ZodOptional<z.ZodString>;
-}, z.core.$strict>, z.ZodObject<{
+}, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"get_archived_session_history">;

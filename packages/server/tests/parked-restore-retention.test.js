@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import { SessionManager } from '../src/session-manager.js'
 import { writeFileRestricted } from '../src/platform.js'
 import { SessionArchive } from '../src/session-archive.js'
@@ -73,7 +74,7 @@ for (const method of ['discard', 'prune']) {
 
   describe(`${method} retained archive copies (B)`, () => {
     for (const missing of ['tombstone', 'pending', 'missing file', 'corrupt file']) {
-      it(`keeps history when duplicate means ${missing}`, () => {
+      it(`writes a separate copy when ordinary dedupe means ${missing}, unless busy`, async () => {
         const archive = setup()
         const saved = park()
         if (missing === 'pending') {
@@ -86,13 +87,18 @@ for (const method of ['discard', 'prune']) {
         }
         assert.equal(archive.archiveOutcome(saved).status, 'duplicate', 'dedupe alone is insufficient')
         const result = remove(method, saved)
-        assert.equal(method === 'prune' ? result : result.count, 0, 'no retained readable copy')
-        if (method === 'discard') {
+        const busy = missing === 'pending'
+        assert.equal(method === 'prune' ? result : result.count, busy ? 0 : 1)
+        if (method === 'discard' && busy) {
           assert.equal(result.kept, 1)
-          assert.equal(result.code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
+          assert.equal(result.reason, 'archive_busy')
         }
-        assert.equal(sm._failedRestores.has(saved.id), true)
-        assert.equal(sm.getFailedRestoreHistory(saved.id).entries[0].content, 'preserved 1')
+        assert.equal(sm._failedRestores.has(saved.id), busy)
+        if (!busy) {
+          const row = archive.list().find(row => archive.hasRetainedSnapshot(saved, row.archiveId))
+          assert.ok(row, 'a new complete strictly confirmed copy exists')
+          assert.equal((await archive.getHistoryPage(row.archiveId)).entries[0].content, 'preserved 1')
+        }
       })
     }
 
@@ -151,15 +157,11 @@ for (const method of ['discard', 'prune']) {
 }
 
 // Boot must exercise persistence's staleSessions split, not just the TTL helper.
-for (const status of ['failed', 'skipped', 'tombstone']) {
+for (const status of ['failed', 'skipped']) {
   it(`boot TTL keeps an already parked source when archiving is ${status}`, () => {
     const archive = setup({ enabled: status !== 'skipped' })
     const saved = park()
     if (status === 'failed') archive._writeFile = () => { throw new Error('fixture write failure') }
-    if (status === 'tombstone') {
-      const { meta } = archive.archiveOutcome(saved)
-      archive.delete(meta.archiveId)
-    }
     sm._failedRestores.clear()
     sm.restoreState()
     assert.equal(sm._failedRestores.has(saved.id), true, 'boot must keep the only history copy')
@@ -214,6 +216,7 @@ for (const method of ['discard', 'prune', 'boot']) {
         // A throw after rename can leave an orphan. Only an explicit strict
         // re-confirmation of that adopted copy can make it eligible again.
         archive._index = null
+        archive._writeFile = writeFileRestricted
         const retry = sm.discardFailedRestores({ sessionId: saved.id })
         assert.equal(retry.count, 1)
         assert.equal(archive.hasRetainedSnapshot(saved), true)
@@ -324,7 +327,7 @@ for (const code of ['EINVAL', 'ENOTSUP', 'EPERM']) {
   }
 }
 
-it('an explicit retry strictly re-confirms an unconfirmed complete copy before dropping the source', { skip: process.platform === 'win32' }, t => {
+it('an explicit retry writes a fresh strictly confirmed complete copy before dropping the source', { skip: process.platform === 'win32' }, t => {
   const archive = setup()
   const saved = park()
   let rejectSync = true
@@ -343,14 +346,15 @@ it('an explicit retry strictly re-confirms an unconfirmed complete copy before d
     assert.equal(archive._unconfirmedWrites.has(row.archiveId), true)
     const beforeRetry = calls
     assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
-    assert.ok(calls > beforeRetry, 'a retry really re-confirms durability')
+    assert.ok(calls > beforeRetry, 'a retry really attempts strict durability')
     assert.equal(archive._unconfirmedWrites.has(row.archiveId), true)
     rejectSync = false
     const beforeSuccess = calls
     assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 1)
-    assert.ok(calls >= beforeSuccess + 2, 'retry syncs the existing file and directory')
-    assert.equal(archive._unconfirmedWrites.has(row.archiveId), false)
-    assert.equal(archive.hasRetainedSnapshot(saved), true)
+    assert.ok(calls >= beforeSuccess + 2, 'retry syncs a new file and directory')
+    assert.equal(archive._unconfirmedWrites.has(row.archiveId), true, 'failed copy is never reused')
+    assert.equal(archive._index.length, 3, 'each retry writes its own record')
+    assert.equal(archive.hasRetainedSnapshot(saved, archive._index.at(-1).archiveId), true)
     assert.equal(sm._failedRestores.has(saved.id), false)
   } finally {
     t.mock.restoreAll()
@@ -403,8 +407,7 @@ it('an existing ordinary copy needs a strictly durable index before a parked mov
   let calls = 0
   const realFsync = fs.fsyncSync
   t.mock.method(fs, 'fsyncSync', fd => {
-    // Reconfirmation syncs the existing record and directory before writing
-    // and syncing the index temp file through the real writer.
+    // The fresh record and directory must sync before the new index temp file.
     if (++calls === (process.platform === 'win32' ? 2 : 3)) throw Object.assign(new Error('fixture index sync'), { code: 'EINVAL' })
     return realFsync(fd)
   })
@@ -419,4 +422,96 @@ it('an existing ordinary copy needs a strictly durable index before a parked mov
     t.mock.restoreAll()
     syncBuiltinESMExports()
   }
+})
+
+for (const method of ['discard', 'bulk', 'prune', 'boot']) {
+  it(`${method} writes its own complete copy despite a newer front-trimmed archive`, async () => {
+    const archive = setup()
+    const older = { type: 'message', messageType: 'user_input', content: 'oldest source message' }
+    const shared = { type: 'message', messageType: 'user_input', content: 'overlapping message' }
+    const saved = park(1, { history: [older, shared] })
+    const newer = archive.archiveOutcome({ ...saved, lastActivityAt: saved.lastActivityAt + 1,
+      history: [shared, { ...shared, content: 'newer message' }] }).meta
+    if (method === 'boot') { sm._failedRestores.clear(); sm.restoreState() }
+    else if (method === 'bulk') sm.discardFailedRestores({ all: true })
+    else remove(method, saved)
+    assert.equal(sm._failedRestores.has(saved.id), false)
+    const copies = archive.list().filter(row => row.archiveId !== newer.archiveId)
+    assert.equal(copies.length, 1, 'a distinct source copy is required')
+    assert.deepEqual((await archive.getHistoryPage(copies[0].archiveId)).entries, saved.history)
+  })
+
+  it(`${method} keeps the source on a history hash mismatch at read-back`, () => {
+    const archive = setup()
+    const saved = park()
+    assert.equal(archive.archiveOutcome(saved).status, 'archived', 'an existing exact copy cannot replace the new proof')
+    archive._writeFile = (path, bytes, options) => {
+      if (path.endsWith('.json.gz')) {
+        const record = JSON.parse(gunzipSync(bytes))
+        record.saved.history[0].content = 'different content with the same entry count'
+        bytes = gzipSync(JSON.stringify(record))
+      }
+      return writeFileRestricted(path, bytes, options)
+    }
+    if (method === 'boot') { sm._failedRestores.clear(); sm.restoreState() }
+    else {
+      const result = method === 'bulk' ? sm.discardFailedRestores({ all: true }) : remove(method, saved)
+      assert.equal(method === 'prune' ? result : result.count, 0)
+      if (method !== 'prune') assert.equal(result.reason, 'archive_copy_mismatch')
+    }
+    assert.equal(sm._failedRestores.has(saved.id), true)
+    assert.equal(sm.getFailedRestoreHistory(saved.id).entries[0].content, 'preserved 1')
+  })
+
+  it(`${method} refuses an archive_busy pending queue before writing any parked copy`, async () => {
+    const archive = setup()
+    const saved = park()
+    const second = park(2)
+    assert.equal(archive.enqueue({ ...saved, id: 'queued-session' }).status, 'queued')
+    if (method === 'boot') { sm._failedRestores.clear(); sm.restoreState() }
+    else {
+      const result = method === 'bulk' ? sm.discardFailedRestores({ all: true }) : remove(method, saved)
+      assert.equal(method === 'prune' ? result : result.count, 0)
+      if (method !== 'prune') assert.equal(result.reason, 'archive_busy')
+    }
+    assert.equal(sm._failedRestores.has(saved.id), true)
+    assert.equal(sm._failedRestores.has(second.id), true)
+    assert.equal(archive._index.length, 0, 'bulk must stop without writing a later source')
+    await archive.whenIdle()
+    assert.equal(archive.list().length, 1, 'ordinary queued job still drains')
+  })
+}
+
+it('ordinary queued writes never accumulate parked strict-write markers', async () => {
+  const archive = setup()
+  for (let i = 0; i < 4; i++) archive.enqueue(park(i + 1))
+  await archive.whenIdle()
+  assert.equal(archive.list().length, 4)
+  assert.equal(archive._unconfirmedWrites.size, 0)
+  assert.equal(archive._confirmedWrites.size, 0)
+})
+
+it('server batches retain a protected worktree while moving 26 ordinary rows', () => {
+  setup()
+  const protectedSource = park(1, { worktreePath: '/fixture/protected-worktree' })
+  for (let i = 2; i <= 27; i++) park(i)
+  const first = sm.discardFailedRestores({ all: true })
+  assert.deepEqual(first, { ok: true, count: 25, kept: 1, remaining: 1 })
+  const second = sm.discardFailedRestores({ all: true })
+  assert.deepEqual(second, { ok: true, count: 1, kept: 1, remaining: 0 })
+  assert.deepEqual([...sm._failedRestores.keys()], [protectedSource.id])
+})
+
+it('boot TTL writes a fresh verified copy despite an existing tombstone', async () => {
+  const archive = setup()
+  const saved = park()
+  const originalId = archive.archiveOutcome(saved).meta.archiveId
+  archive.delete(originalId)
+  sm._failedRestores.clear()
+  sm.restoreState()
+  assert.equal(sm._failedRestores.has(saved.id), false)
+  const copies = archive.list()
+  assert.equal(copies.length, 1)
+  assert.notEqual(copies[0].archiveId, originalId)
+  assert.deepEqual((await archive.getHistoryPage(copies[0].archiveId)).entries, saved.history)
 })

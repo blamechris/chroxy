@@ -467,7 +467,7 @@ describe('#9927 discarding parked failures', () => {
     assert.deepEqual(sm.getFailedRestores(), [])
   })
 
-  it('a failed state write after the archive is reported, not claimed as persisted; discarding again after a restart is safe', () => {
+  it('a failed state write after the archive is reported, not claimed as persisted; discarding again after a restart is safe', async () => {
     const { sm, statePath } = bootDaemon([parkedEntry(0)])
     sm._flushPersist = () => false
     const result = sm.discardFailedRestores({ sessionId: hex(1) })
@@ -476,11 +476,18 @@ describe('#9927 discarding parked failures', () => {
     assert.equal(sm.listArchivedSessions().sessions.length, 1, 'the history is in the archive')
     assert.deepEqual(readDisk(statePath).sessions.map((s) => s.id), [hex(1)], 'the old state file still lists it')
     // A restart before any later write succeeds parks it again; discarding again
-    // finds the archived copy and writes no second record.
+    // writes and verifies its own complete record instead of reusing the first.
     const { sm: restarted } = reboot(statePath)
     assert.equal(restarted.getFailedRestores().length, 1)
     assert.deepEqual(restarted.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
-    assert.equal(restarted.listArchivedSessions().sessions.length, 1)
+    const copies = restarted.listArchivedSessions().sessions
+    assert.equal(copies.length, 2, 'a restarted parked move writes its own new record')
+    assert.equal(new Set(copies.map(row => row.archiveId)).size, 2)
+    for (const row of copies) {
+      const page = await restarted.getArchivedSessionHistory(row.archiveId)
+      assert.equal(page.ok, true)
+      assert.equal(page.entries[0].content, 'fixture 0')
+    }
     assert.deepEqual(readDisk(statePath).sessions, [])
   })
   it('a failed state write after a discard schedules a retry write', () => {

@@ -230,3 +230,21 @@ for (const change of ['close', 'replace', 'reconnect']) {
     expect(sent).toHaveLength(length)
   })
 }
+
+it('continues past one protected worktree and archives 26 ordinary rows across batches', () => {
+  useConnectionStore.getState().sendFailedRestoreAction('discard', { all: true })
+  result({ count: 25, kept: 1, remaining: 1 })
+  expect(sent.filter(m => m.type === 'failed_restore_action')).toHaveLength(2)
+  result({ count: 1, kept: 1, remaining: 0 })
+  expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
+  expect(useConnectionStore.getState().failedRestoreActionResult).toMatchObject({ count: 26, kept: 1, failed: 0 })
+})
+
+for (const reason of ['archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large']) {
+  it(`stops bulk on ${reason} even if a reply says ok`, () => {
+    useConnectionStore.getState().sendFailedRestoreAction('discard', { all: true })
+    result({ kept: 0, reason })
+    expect(sent.filter(m => m.type === 'failed_restore_action')).toHaveLength(1)
+    expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
+  })
+}

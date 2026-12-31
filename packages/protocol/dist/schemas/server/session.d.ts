@@ -1065,6 +1065,8 @@ export declare const ServerFailedRestoreActionResultSchema: z.ZodObject<{
     kept: z.ZodOptional<z.ZodNumber>;
     reason: z.ZodOptional<z.ZodEnum<{
         archive_full: "archive_full";
+        archive_busy: "archive_busy";
+        archive_copy_mismatch: "archive_copy_mismatch";
         archive_record_too_large: "archive_record_too_large";
     }>>;
     remaining: z.ZodOptional<z.ZodNumber>;

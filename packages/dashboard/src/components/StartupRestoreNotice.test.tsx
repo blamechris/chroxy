@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { StartupRestoreNotice } from './StartupRestoreNotice'
 
 const report = { id: 'a'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 }
@@ -7,6 +7,7 @@ const key = 'chroxy.startupRestore.dismissed'
 
 beforeEach(() => localStorage.removeItem(key))
 afterEach(() => {
+  vi.useRealTimers()
   cleanup()
   localStorage.removeItem(key)
 })
@@ -28,11 +29,16 @@ it('keeps a dismissed startup report quiet on reconnect and after a reload', () 
 })
 
 
-it('acknowledges the displayed report on supported dismiss, and keeps the notice if it cannot send', () => {
+const roster = (failureId: string) => ({ generatedAt: 'same-timestamp', restores: [{ sessionId: 'a', failureId }] }) as NonNullable<Parameters<typeof StartupRestoreNotice>[0]['roster']>
+
+it('acknowledges only a fresh displayed roster and keeps the notice if it cannot send', () => {
   const acknowledge = vi.fn(() => false)
-  render(<StartupRestoreNotice report={report} onOpen={vi.fn()} targets={[{ sessionId: 'a', failureId: 'old' }]} onAcknowledge={acknowledge} />)
+  const props = { report, onOpen: vi.fn(), onRequestTargets: vi.fn(() => true), onAcknowledge: acknowledge }
+  const view = render(<StartupRestoreNotice {...props} roster={roster('cached')} />)
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeDisabled()
+  view.rerender(<StartupRestoreNotice {...props} roster={roster('fresh')} />)
   fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
-  expect(acknowledge).toHaveBeenCalledOnce()
+  expect(acknowledge).toHaveBeenCalledWith([{ sessionId: 'a', failureId: 'fresh' }])
   expect(screen.getByTestId('startup-restore-notice')).toBeVisible()
   acknowledge.mockReturnValue(true)
   fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
@@ -44,26 +50,73 @@ it('hides a refreshed report with no remaining failures or archives', () => {
   expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
 })
 
-it('hides a notice with an empty snapshot without sending an acknowledgement', () => {
+it('hides a notice with a fresh empty snapshot without acknowledging', () => {
   const acknowledge = vi.fn()
-  render(<StartupRestoreNotice report={report} onOpen={vi.fn()} targets={[]} onAcknowledge={acknowledge} />)
+  const props = { report, onOpen: vi.fn(), onRequestTargets: vi.fn(() => true), onAcknowledge: acknowledge }
+  const view = render(<StartupRestoreNotice {...props} />)
+  view.rerender(<StartupRestoreNotice {...props} roster={{ type: 'failed_restores_list', generatedAt: 'now', restores: [] }} />)
   fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
   expect(acknowledge).not.toHaveBeenCalled()
   expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
 })
 
-it('requests a missing roster, then freezes its first targets when the report arrives first', () => {
+it('requests a missing roster and freezes its first response', () => {
   const acknowledge = vi.fn(() => true)
   const request = vi.fn(() => true)
   const props = { report, onOpen: vi.fn(), onAcknowledge: acknowledge, onRequestTargets: request }
-  const view = render(<StartupRestoreNotice {...props} targets={null} />)
+  const view = render(<StartupRestoreNotice {...props} />)
   expect(request).toHaveBeenCalledOnce()
   expect(screen.getByRole('button', { name: 'Dismiss' })).toBeDisabled()
-  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
-  expect(acknowledge).not.toHaveBeenCalled()
-  view.rerender(<StartupRestoreNotice {...props} targets={[{ sessionId: 'a', failureId: 'first' }]} />)
+  view.rerender(<StartupRestoreNotice {...props} roster={roster('first')} />)
   expect(screen.getByRole('button', { name: 'Dismiss' })).toBeEnabled()
-  view.rerender(<StartupRestoreNotice {...props} targets={[{ sessionId: 'a', failureId: 'second' }]} />)
+  view.rerender(<StartupRestoreNotice {...props} roster={roster('second')} />)
   fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
   expect(acknowledge).toHaveBeenCalledWith([{ sessionId: 'a', failureId: 'first' }])
 })
+
+it('requests a fresh roster for each report id even with an older roster cached', () => {
+  const acknowledge = vi.fn(() => true)
+  const request = vi.fn(() => true)
+  const props = { onOpen: vi.fn(), onAcknowledge: acknowledge, onRequestTargets: request }
+  const cached = roster('cached')
+  const view = render(<StartupRestoreNotice {...props} report={report} roster={cached} />)
+  const firstResponse = roster('first-report')
+  view.rerender(<StartupRestoreNotice {...props} report={report} roster={firstResponse} />)
+  const nextReport = { ...report, id: 'b'.repeat(32) }
+  view.rerender(<StartupRestoreNotice {...props} report={nextReport} roster={firstResponse} />)
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeDisabled()
+  view.rerender(<StartupRestoreNotice {...props} report={nextReport} roster={roster('new-report')} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(acknowledge).toHaveBeenCalledWith([{ sessionId: 'a', failureId: 'new-report' }])
+})
+
+it('locally dismisses after 10 seconds when a new report only has a cached roster and no response', () => {
+  vi.useFakeTimers()
+  const acknowledge = vi.fn(() => true)
+  const request = vi.fn(() => true)
+  const cached = roster('cached')
+  const props = { onOpen: vi.fn(), onAcknowledge: acknowledge, onRequestTargets: request, roster: cached }
+  const view = render(<StartupRestoreNotice {...props} report={report} />)
+  act(() => vi.advanceTimersByTime(5000))
+  view.rerender(<StartupRestoreNotice {...props} report={{ ...report, id: 'b'.repeat(32) }} />)
+  act(() => vi.advanceTimersByTime(9999))
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeDisabled()
+  act(() => vi.advanceTimersByTime(1))
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(acknowledge).not.toHaveBeenCalled()
+  expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+})
+
+for (const refusal of ['send', 'response']) {
+  it(`locally dismisses on ${refusal} refusal without acknowledging the cached roster`, () => {
+    const acknowledge = vi.fn(() => true)
+    const props = { report, onOpen: vi.fn(), onAcknowledge: acknowledge, onRequestTargets: vi.fn(() => refusal !== 'send') }
+    const view = render(<StartupRestoreNotice {...props} roster={roster('cached')} />)
+    if (refusal === 'response') view.rerender(<StartupRestoreNotice {...props} roster={{ type: 'failed_restores_list', generatedAt: 'now', restores: [], refused: true }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(acknowledge).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+  })
+}
