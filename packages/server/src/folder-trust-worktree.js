@@ -51,6 +51,14 @@ export function proveWorktree(cwd, { io = copyIO(), platform = process.platform 
   } catch { return null }
 }
 
+/** Whether something is at `path`; `unsure` is the answer when that cannot be read. */
+function isPresent(path, unsure = true) {
+  try {
+    lstatSync(path)
+    return true
+  } catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? false : unsure }
+}
+
 /** A failed worktree proof says nothing about a saved revocation's lifetime.
  * Read its main-owned back-link independently. Move/repair may rewrite the inode;
  * retain the deny if the back-link still names this folder or a proved worktree
@@ -62,12 +70,13 @@ export function denyRecordState(record) {
   const admin = match[1]
   const backPath = join(admin, 'gitdir')
   let st
+  // While a worktree still sits at the revoked path, nothing found elsewhere ends the deny.
+  const stillThere = isPresent(join(record.path, '.git'))
   try { st = lstatSync(backPath, { bigint: true }) } catch (error) {
     // Gone means removed only while main's own repository is there to say so: main may be
     // moved, or on a volume that is not mounted right now.
-    let mainPresent = false
-    try { mainPresent = lstatSync(join(dirname(dirname(admin)), 'HEAD')).isFile() } catch { /* unknown: keep */ }
-    return { admin, obsolete: mainPresent && (error.code === 'ENOENT' || error.code === 'ENOTDIR') }
+    const mainPresent = isPresent(join(dirname(dirname(admin)), 'HEAD'), false)
+    return { admin, obsolete: !stillThere && mainPresent && (error.code === 'ENOENT' || error.code === 'ENOTDIR') }
   }
   if (!st.isFile()) return { admin, obsolete: false }
   if (`${admin}:${st.dev}:${st.ino}:${st.birthtimeNs}` === record.worktreeId) return { admin, obsolete: false }
@@ -80,7 +89,7 @@ export function denyRecordState(record) {
     const proof = proveWorktree(currentPath, { io })
     // A failed proof may be transient; only a positively different back-link
     // identity that names a different proved admin slot establishes replacement.
-    return { admin, currentPath, obsolete: !!proof && proof.admin !== admin }
+    return { admin, currentPath, obsolete: !stillThere && !!proof && proof.admin !== admin }
   } catch { return { admin, obsolete: false } }
 }
 

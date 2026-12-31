@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import cp from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -15,6 +16,7 @@ const put = (base, path, value) => {
   fs.mkdirSync(dirname(join(base, path)), { recursive: true })
   fs.writeFileSync(join(base, path), value)
 }
+const cryptoHash = (text) => createHash('sha256').update(text).digest('hex')
 const git = (cwd, ...args) => cp.execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' }, stdio: ['ignore', 'pipe', 'pipe'] })
 const approve = async (dir = main) => {
   const state = getFolderTrustState(dir)
@@ -511,8 +513,10 @@ it('a second worktree revoked at the same path keeps its own deny', async () => 
   git(main, 'worktree', 'remove', '--force', join(root, 'moved'))
   await untrustFolder(main, { scope: 'main' })
   await approve()
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied', 'the end of the first worktree does not end the second deny')
+  git(main, 'worktree', 'remove', '--force', work)
+  await untrustFolder(root)
   assert.equal(loadFolderTrustRecords().some((r) => r.worktreeId === first.worktreeId), false)
-  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
 })
 
 for (const nested of ['.claude', '.CLAUDE']) {
@@ -642,4 +646,60 @@ it('a refused launch does not read the folder', () => {
   const scan = scanFolderTrust(work, {}, { purpose: 'launch' })
   assert.equal(scan.copyDecision.copyMismatch.reason, 'main_untrusted')
   assert.equal(scanCountForTest(), before)
+})
+
+// Forms the real binary (2.1.346) loads, where Markdown decides where the path ends.
+for (const text of ['**Read @docs/x.md**', '*@docs/x.md*', '_@docs/x.md_', '[see @docs/x.md](url)', '[@docs/x.md][r]', '**[@docs/x.md](u)**', '**a _@docs/x.md_ b**', '@docs/x.md**b**', '<b>@docs/x.md</b>', '<!-- a -->@do<!-- b\n -->cs/x.md', '# @docs/x.md #', '@docs/x.md\\\nnext', `@docs/x.md${'y'.repeat(300)}`]) {
+  it(`an import written as ${JSON.stringify(text.slice(0, 40))} is compared, also when only the worktree has the file`, async () => {
+    for (const dir of [main, work]) put(dir, 'CLAUDE.md', text)
+    await approve()
+    assert.equal(getFolderTrustState(work).via, 'copy')
+    put(work, 'docs/x.md', 'added')
+    assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'copy_differs')
+  })
+}
+
+it('too many import candidates refuse a copy quickly', () => {
+  put(work, 'CLAUDE.md', '@'.repeat(20000))
+  const started = Date.now()
+  assert.equal(scanCopySet(work).copyRefusals[0]?.reason, 'scan_error')
+  assert.ok(Date.now() - started < 2000)
+})
+
+it('a deny survives another repository appearing where main used to be', async () => {
+  await approve()
+  await untrustFolder(work)
+  const moved = join(root, 'main-moved')
+  fs.renameSync(main, moved)
+  git(moved, 'worktree', 'repair', work)
+  await approve(moved)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+  git(root, 'clone', '-q', moved, main)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+  await untrustFolder(root)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+})
+
+it('a file changed while the comparison runs refuses the copy', async () => {
+  await approve()
+  const walk = (dir, options) => {
+    const result = scanCopySet(dir, options)
+    if (dir === work) put(work, 'CLAUDE.md', 'changed after it was read')
+    return result
+  }
+  const scan = scanFolderTrust(work, {}, { purpose: 'launch', walk })
+  assert.equal(scan.copyDecision.copyMismatch?.reason, 'scan_error')
+})
+
+it('a copy needs main to match its own direct approval, not only the compared set', async () => {
+  await approve()
+  const store = JSON.parse(fs.readFileSync(folderTrustStorePath(), 'utf8'))
+  const direct = store.records.find((r) => r.v === 2 && r.path === main)
+  // A valid approval of different direct content, with the copy set still current.
+  direct.files = []
+  direct.digest = cryptoHash(JSON.stringify([]))
+  store.records.find((r) => r.kind === 'copyset').directDigest = direct.digest
+  fs.writeFileSync(folderTrustStorePath(), JSON.stringify(store))
+  assert.equal(loadFolderTrustRecords().length, 2, 'both records are well formed')
+  assert.equal(scanFolderTrust(work, {}, { purpose: 'launch' }).copyDecision.copyMismatch?.reason, 'approval_stale')
 })

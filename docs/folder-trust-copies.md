@@ -9,11 +9,11 @@ A copy must be the linked worktree's top level on a non-Windows host. Chroxy rea
 Git's administrative pointer, common directory and back-link without running Git.
 A separate walk compares instruction files, the whole `.claude` tree, MCP files,
 imports and applicable ancestor files. It follows imports for at most four hops.
-Import candidates include the full Claude 2.1.346 regex match, without stripping
-filename punctuation, plus the existing trimmed forms, fragment-free prefixes
-and matches starting mid-word. Escaped spaces, JavaScript whitespace, absolute
-and home-relative paths are covered; bare `~` means home. Only existing files
-are compared. Unicode spellings are retained; ambiguous normalized keys refuse
+Claude 2.1.346 reads imports from parsed Markdown, so emphasis, links and removed
+comments decide where a path ends. The walk does not copy that parser: every prefix
+of every run after an `@`, with and without comments, is a candidate, and those that
+exist as files are compared. Escaped spaces, absolute and home-relative paths are
+covered; bare `~` means home. Too many candidates refuse copy trust. Unicode spellings are retained; ambiguous normalized keys refuse
 copy trust rather than silently discarding a loaded file.
 A relative import is compared both beside the link and beside the real file, since
 Claude uses the latter. A folder holding a non-ASCII name refuses copy trust when
@@ -47,7 +47,9 @@ new direct approval, including after a move.
 
 Loading retains every well-formed deny. A failed, timed-out or racing worktree
 proof never removes one. Locked writes may prune an admin back-link confirmed
-absent (`ENOENT`/`ENOTDIR`) while main's own repository is present, or positively replaced. Other errors retain the deny;
+absent (`ENOENT`/`ENOTDIR`) or positively replaced, and only when main's own repository
+is present and the revoked path no longer holds a worktree. A deny that followed one
+move does not follow a second one after main has moved too. Other errors retain the deny;
 an uncertain deny at the same path means untrusted. Denies follow the main-owned
 admin slot across `git worktree move`. Repair may replace the back-link inode:
 if it still names the same folder or proves the same admin slot, the deny remains.
@@ -72,7 +74,7 @@ Launch checks deny, direct approval, then copy preconditions, and scans nothing
 when those already refuse. Direct launch uses
 only the existing direct scan, without a copy walk. A worktree with no approved
 main or matching current-policy sibling also skips copy walks. Eligible copy
-walks and verification share a two-second budget, below the five-second worker
+walks and verification share a three-second budget, below the five-second worker
 timeout. Display and approval still build the review, but a copy failure cannot
 change direct status, digest or summary; no partial failed review is approvable.
 The status line requires a direct record, never walks a copy set, and uses user settings in an inherited

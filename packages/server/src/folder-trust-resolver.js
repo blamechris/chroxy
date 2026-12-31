@@ -1,5 +1,5 @@
 /** Shared trust decision. D3: a launch check, not a monitor of later file reads. */
-import { FOLDER_TRUST_WARNING_PREFIX } from '@chroxy/protocol'
+import { FOLDER_TRUST_WARNING_PREFIX } from '@chroxy/protocol/folder-trust-warnings'
 import { scanFolderSettings, incompleteScan, loadFolderTrustRecords, resolveRealPath } from './folder-trust.js'
 import { copyIO } from './folder-trust-copy-io.js'
 import { proveWorktree, mightBeWorktree, hasWorktreeDeny } from './folder-trust-worktree.js'
@@ -21,7 +21,7 @@ const mismatch = (reason, details = {}) => ({ status: 'untrusted', copyMismatch:
 
 // Both copy walks and their verification share this deadline, below the 5 s worker
 // timeout. It is independent of the unchanged direct scanner's launch budget.
-export const COPY_SCAN_BUDGET_MS = 2000
+export const COPY_SCAN_BUDGET_MS = 3000
 
 /** Why a copy cannot be trusted, from the approval store and the worktree proof alone. */
 function refuseWithoutScan(records, path, proof) {

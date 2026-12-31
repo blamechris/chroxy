@@ -1,5 +1,5 @@
 /** Separate comparison walk: no refusal here changes the v2 direct scan. */
-import { lstatSync, realpathSync } from 'node:fs'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -33,7 +33,7 @@ const absent = (p) => {
     lstatSync(p)
     return false
   } catch (e) {
-    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return true
+    if (['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(e.code)) return true
     throw e
   }
 }
@@ -41,19 +41,27 @@ const relativeKey = (root, path) => slash(relative(root, path))
 
 export function copySetDigest(entries) { return hash(JSON.stringify(entries)) }
 
-/** Includes candidates inside code fences/spans; unresolved candidates are harmless. */
+const MAX_IMPORT_CANDIDATES = 100_000 // per file, repeats included: it bounds the work
+
+/** Every path an `@` in this text could import. Claude reads imports from parsed
+ * Markdown, so `**see @a.md**` and `[@a.md](u)` import a.md, and removed comments join
+ * the text around them. Instead of copying that parser, take every prefix of every run
+ * after an `@`, with and without comments: only the ones that exist are compared.
+ */
 export function copyImportTokens(text) {
   const tokens = new Set()
-  // Pin the runtime grammar as-is, then widen it. Never trim away a candidate
-  // that Claude could load: punctuation, quotes and a second @ can be filenames.
-  const patterns = [/(?:^|\s)@((?:[^\s\\]|\\ )+)/g, /@((?:[^\s\\]|\\ )+)/g, /@((?:\\[ \t]|[^\s`<>"'@])+)/g]
-  for (const pattern of patterns) for (const match of text.matchAll(pattern)) {
-    for (const raw of [match[1], match[1].replace(/\\([ \t])/g, '$1')]) {
-      const trimmed = raw.replace(/[),.;:!?\]}]+$/, '')
-      for (const candidate of [raw, trimmed]) {
-        if (candidate) tokens.add(candidate)
-        const fragment = candidate.split('#', 1)[0]
-        if (fragment) tokens.add(fragment)
+  let tried = 0
+  const run = /(?:\\[ \t]|\S){1,4096}/y
+  for (const source of new Set([text, text.replace(/<!--[\s\S]*?-->/g, '')])) {
+    for (let at = source.indexOf('@'); at !== -1; at = source.indexOf('@', at + 1)) {
+      run.lastIndex = at + 1
+      const found = run.exec(source)?.[0] ?? ''
+      tried += found.length
+      if (tried > MAX_IMPORT_CANDIDATES) throw new Error('import budget')
+      for (let end = 1; end <= found.length; end++) {
+        const token = found.slice(0, end)
+        tokens.add(token)
+        if (token.includes('\\')) tokens.add(token.replace(/\\([ \t])/g, '$1'))
       }
     }
   }
@@ -118,10 +126,9 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     const targets = copyImportTokens(text).flatMap((token) => token === '~' ? [homedir()]
       : token.startsWith('~/') ? [resolve(homedir(), token.slice(2))] : bases.map((base) => resolve(base, token)))
     for (const target of new Set(targets)) {
-      if (absent(target)) continue
+      io.check()
+      if (absent(target) || statSync(target).isDirectory()) continue // only existing files count
       if (hops >= 4) throw new Error('import depth')
-      const st = io.observe(target)
-      if (st.isDirectory()) continue // only existing files are import candidates
       const real = io.real(target)
       if (next.has(real)) throw new Error('import cycle')
       const id = `${path}\0${target}\0${hops}`
