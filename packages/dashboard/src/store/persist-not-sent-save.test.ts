@@ -60,3 +60,20 @@ describe('save on content change at constant length', () => {
     spy.mockRestore()
   })
 })
+
+describe('pruning of the remembered message arrays', () => {
+  it('a removed session is pruned, and the same array saves again when it comes back', () => {
+    const msgs = [bubble()]
+    setMessages(msgs)
+    vi.advanceTimersByTime(600)
+    expect(loadSessionMessages(SID)).toHaveLength(1)
+    useConnectionStore.setState({ sessionStates: {} })
+    localStorage.clear()
+    // Re-added with the identical array reference: only a pruned entry saves again.
+    useConnectionStore.setState({
+      sessionStates: { [SID]: { ...createEmptySessionState(), messages: msgs as never } as SessionState },
+    })
+    vi.advanceTimersByTime(600)
+    expect(loadSessionMessages(SID)).toHaveLength(1)
+  })
+})

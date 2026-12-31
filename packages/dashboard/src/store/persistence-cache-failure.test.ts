@@ -16,6 +16,7 @@ import {
   clearPersistedState,
   loadSessionMessages,
   _resetForTesting,
+  _createDebouncedPersistForTesting,
 } from './persistence'
 
 function quotaError(): DOMException {
@@ -451,5 +452,121 @@ describe('coalescing and unavailable', () => {
     vi.advanceTimersByTime(600)
     expect(notices).toEqual([CACHE_UNAVAILABLE_NOTICE])
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('review fixes (#9699)', () => {
+  function failing() {
+    let on = true
+    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
+      if (on) throw quotaError()
+      return realSetItem.call(this, k, v)
+    })
+    return () => { on = false }
+  }
+
+  it('clearing scope "a" leaves "ab" and "a_x" entries pending and written', () => {
+    const recover = failing()
+    for (const sc of ['ab', 'a_x', 'a']) {
+      setServerScope(sc)
+      persistSessionMessages('s1', msg(`in-${sc}`))
+      persistSessionList([{ sessionId: 's1' } as never])
+      vi.advanceTimersByTime(600)
+    }
+    clearPersistedState() // scope "a"
+    recover()
+    flushPendingWrites()
+    expect(localStorage.getItem('chroxy_persist_ab_messages_s1')).toContain('in-ab')
+    expect(localStorage.getItem('chroxy_persist_a_x_messages_s1')).toContain('in-a_x')
+    expect(localStorage.getItem('chroxy_persist_a_messages_s1')).toBeNull()
+  })
+
+  it('the srv_A_extra repro: clearing srv_A keeps the other scope\'s pending write', () => {
+    const recover = failing()
+    setServerScope('srv_A_extra')
+    persistSessionMessages('s1', msg('keep'))
+    vi.advanceTimersByTime(600)
+    setServerScope('srv_A')
+    clearPersistedState()
+    recover()
+    flushPendingWrites()
+    expect(localStorage.getItem('chroxy_persist_srv_A_extra_messages_s1')).toContain('keep')
+  })
+
+  it('clearPersistedSession matches the exact scope and session', () => {
+    const recover = failing()
+    setServerScope('a_x')
+    persistSessionMessages('s1', msg('other'))
+    vi.advanceTimersByTime(600)
+    setServerScope('a')
+    clearPersistedSession('s1')
+    recover()
+    flushPendingWrites()
+    expect(localStorage.getItem('chroxy_persist_a_x_messages_s1')).toContain('other')
+  })
+
+  it('leaves no retry timer after success, unserialisable and build-error exits', () => {
+    const cyc: Record<string, unknown> = {}
+    cyc.self = cyc
+    for (const exit of ['success', 'unserialisable', 'build-error'] as const) {
+      _resetForTesting()
+      setCacheFailureSink((m) => notices.push(m))
+      const recover = failing()
+      persistSessionMessages('s1', msg('a'))
+      vi.advanceTimersByTime(600)
+      expect(vi.getTimerCount()).toBe(1) // retry armed
+      if (exit === 'success') recover()
+      if (exit === 'unserialisable') persistSessionMessages('s1', [cyc as never])
+      if (exit === 'build-error') {
+        persistSessionMessages('s1', new Proxy([], { get() { throw new Error('x') } }) as never)
+      }
+      flushPendingWrites()
+      // jsdom may queue a 0 ms storage-event timer on a successful write; a retry is >= 2 s.
+      vi.advanceTimersByTime(1)
+      expect(vi.getTimerCount(), exit).toBe(0)
+    }
+  })
+
+  it('full -> unavailable -> success -> full gives three notices', () => {
+    let err: () => DOMException = quotaError
+    let ok = false
+    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
+      if (!ok) throw err()
+      return realSetItem.call(this, k, v)
+    })
+    persistSessionMessages('s1', msg('a'))
+    vi.advanceTimersByTime(600)
+    err = securityError
+    flushPendingWrites()
+    ok = true
+    flushPendingWrites()
+    ok = false
+    err = quotaError
+    persistSessionMessages('s1', msg('b'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toEqual([CACHE_FULL_NOTICE, CACHE_UNAVAILABLE_NOTICE, CACHE_FULL_NOTICE])
+  })
+
+  it('a tagged cancel leaves another key\'s scheduled write alone', () => {
+    const p = _createDebouncedPersistForTesting(500)
+    const ran: string[] = []
+    p.schedule(() => ran.push('B'), 'keyB')
+    p.cancel('keyA')
+    vi.advanceTimersByTime(600)
+    expect(ran).toEqual(['B'])
+    p.schedule(() => ran.push('A'), 'keyA')
+    p.cancel('keyA')
+    vi.advanceTimersByTime(600)
+    expect(ran).toEqual(['B'])
+  })
+
+  it('a newer persistSessionMessages after a failure is what the retry writes', () => {
+    const recover = failing()
+    persistSessionMessages('s1', msg('old'))
+    vi.advanceTimersByTime(600)
+    persistSessionMessages('s1', msg('newer'))
+    recover()
+    vi.advanceTimersByTime(3000)
+    expect(loadSessionMessages('s1')).toEqual(msg('newer'))
   })
 })

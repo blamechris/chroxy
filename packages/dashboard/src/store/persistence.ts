@@ -137,8 +137,9 @@ function sessionMessagesKey(sessionId: string): string {
 // ---------------------------------------------------------------------------
 
 interface DebouncedPersister {
-  schedule: (fn: () => void) => void;
-  cancel: () => void;
+  schedule: (fn: () => void, tag?: string) => void;
+  /** With a tag, cancels only when the scheduled write carries that tag. */
+  cancel: (tag?: string) => void;
   flush: () => void;
 }
 
@@ -146,10 +147,12 @@ interface DebouncedPersister {
 function createDebouncedPersist(delayMs: number): DebouncedPersister {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: (() => void) | null = null;
+  let pendingTag: string | undefined;
 
   return {
-    schedule(fn: () => void): void {
+    schedule(fn: () => void, tag?: string): void {
       pending = fn;
+      pendingTag = tag;
       if (timer) return;
       timer = setTimeout(() => {
         timer = null;
@@ -164,7 +167,9 @@ function createDebouncedPersist(delayMs: number): DebouncedPersister {
         }
       }, delayMs);
     },
-    cancel(): void {
+    cancel(tag?: string): void {
+      // A shared persister may hold another key's write: leave that scheduled.
+      if (tag !== undefined && pending && pendingTag !== tag) return;
       if (timer) { clearTimeout(timer); timer = null; }
       pending = null;
     },
@@ -202,6 +207,11 @@ interface UnsavedEntry {
   build: () => unknown;
   /** The debouncer that schedules this entry's write, so a clear can cancel it. */
   persister: DebouncedPersister;
+  /** Exact server scope when the entry was created (null: unscoped/legacy key). */
+  scope: string | null;
+  kind: 'messages' | 'session-list';
+  /** Set for kind 'messages'. */
+  sessionId?: string;
   /** Set once a write of this entry failed; cleared by a success. */
   failedKind?: CacheFailureKind;
 }
@@ -212,9 +222,18 @@ const RETRY_DELAYS_MS = [2000, 10000, 30000];
 let _retryTimer: ReturnType<typeof setTimeout> | null = null;
 let _retryAttempt = 0;
 
-function setUnsaved(key: string, group: string, persister: DebouncedPersister, build: () => unknown): void {
+function setUnsaved(
+  key: string,
+  group: string,
+  persister: DebouncedPersister,
+  build: () => unknown,
+  id: { kind: UnsavedEntry['kind']; sessionId?: string },
+): void {
   const prev = _unsaved.get(key);
-  _unsaved.set(key, { group, build, persister, failedKind: prev?.failedKind });
+  _unsaved.set(key, {
+    group, build, persister, failedKind: prev?.failedKind,
+    scope: _serverScope, kind: id.kind, sessionId: id.sessionId,
+  });
 }
 
 /**
@@ -227,6 +246,7 @@ function dropUnsaved(key: string): void {
   if (!entry) return;
   _unsaved.delete(key);
   noteWriteSucceeded(entry.failedKind);
+  cancelRetryIfIdle();
 }
 
 /** Stop the retry timer when no entry is left that failed with a full store. */
@@ -237,15 +257,16 @@ function cancelRetryIfIdle(): void {
   if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
 }
 
-/** Forget the unsaved state of the given keys and any write scheduled for them. */
-function discardUnsaved(keys: string[]): void {
-  for (const key of keys) {
-    const entry = _unsaved.get(key);
-    if (!entry) continue;
-    entry.persister.cancel();
+/**
+ * Forget the unsaved state of the entries matching `match` (exact scope/kind/
+ * session fields, never a key prefix) and any write scheduled for them.
+ */
+function discardUnsaved(match: (entry: UnsavedEntry) => boolean): void {
+  for (const [key, entry] of [..._unsaved]) {
+    if (!match(entry)) continue;
+    entry.persister.cancel(key);
     dropUnsaved(key);
   }
-  cancelRetryIfIdle();
 }
 
 /** Try every unsaved entry once, against its newest state. */
@@ -268,20 +289,30 @@ function attemptWrite(key: string): void {
   if (result === 'ok' || result === 'skipped') {
     dropUnsaved(key);
   } else {
+    const previous = entry.failedKind;
     entry.failedKind = result;
     entry.build = () => value;
+    // The kind changed: the old one is no longer failing here, so re-arm its
+    // notice unless another entry still fails with it.
+    if (previous && previous !== result) rearmKindIfUnused(previous);
     if (result === 'full') armRetry();
+    else cancelRetryIfIdle();
   }
 }
 
-/** Re-arm a failure kind once no unsaved entry is still failing with it. */
-function noteWriteSucceeded(kind: CacheFailureKind | undefined): void {
-  if (!kind) return;
+/** Re-arm a failure kind's notice once no unsaved entry is still failing with it. */
+function rearmKindIfUnused(kind: CacheFailureKind): boolean {
   for (const e of _unsaved.values()) {
-    if (e.failedKind === kind) return;
+    if (e.failedKind === kind) return false;
   }
   _reportedKinds.delete(kind);
-  _retryAttempt = 0;
+  return true;
+}
+
+/** An entry left (written, skipped or discarded): re-arm its kind and reset the retry budget. */
+function noteWriteSucceeded(kind: CacheFailureKind | undefined): void {
+  if (!kind) return;
+  if (rearmKindIfUnused(kind)) _retryAttempt = 0;
 }
 
 // The retry budget (RETRY_DELAYS_MS) is global across entries, not per key: one
@@ -295,6 +326,9 @@ function armRetry(): void {
     attemptUnsavedWrites();
   }, delay);
 }
+
+/** Test seam for the debouncer's tagged cancel (not reachable through scope switches). */
+export const _createDebouncedPersistForTesting = createDebouncedPersist;
 
 // Separate debounce instances per data stream — prevents cross-clobbering
 const _messagePersisters: Record<string, DebouncedPersister> = {};
@@ -408,8 +442,8 @@ export function persistSessionMessages(sessionId: string, messages: ChatMessage[
   const key = sessionMessagesKey(sessionId);
   // Newest state wins; a failed write keeps it for the retry (#9699).
   const persister = getMessagePersister(sessionId);
-  setUnsaved(key, 'messages', persister, () => messages.slice(-MAX_MESSAGES).map(stripLargeData));
-  persister.schedule(() => attemptWrite(key));
+  setUnsaved(key, 'messages', persister, () => messages.slice(-MAX_MESSAGES).map(stripLargeData), { kind: 'messages', sessionId });
+  persister.schedule(() => attemptWrite(key), key);
 }
 
 /** Persist the active view mode */
@@ -890,8 +924,8 @@ export function loadPersistedSessionTabOrder(): string[] {
 export function persistSessionList(sessions: SessionInfo[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = scopedKey(KEY_SESSION_LIST);
-  setUnsaved(key, 'session list', _sessionListPersister, () => sessions);
-  _sessionListPersister.schedule(() => attemptWrite(key));
+  setUnsaved(key, 'session list', _sessionListPersister, () => sessions, { kind: 'session-list' });
+  _sessionListPersister.schedule(() => attemptWrite(key), key);
 }
 
 // ---------------------------------------------------------------------------
@@ -978,7 +1012,7 @@ export function loadAllSessionMessages(
 export function clearPersistedSession(sessionId: string): void {
   // Drop unsaved state and any scheduled write first, or a retry would put the
   // conversation back after it was deleted.
-  discardUnsaved([sessionMessagesKey(sessionId)]);
+  discardUnsaved((e) => e.kind === 'messages' && e.sessionId === sessionId && e.scope === _serverScope);
   try {
     localStorage.removeItem(sessionMessagesKey(sessionId));
   } catch {
@@ -992,9 +1026,13 @@ export function clearPersistedSession(sessionId: string): void {
  * Global settings (theme, view mode, sidebar width) are preserved.
  */
 export function clearPersistedState(): void {
-  // Same scope as the removal below: unsaved cache entries are never global keys.
-  const unsavedPrefix = _serverScope ? `${KEY_PREFIX}${_serverScope}_` : KEY_PREFIX;
-  discardUnsaved([..._unsaved.keys()].filter((k) => k.startsWith(unsavedPrefix)));
+  // Match the exact scope recorded on each entry, not a key prefix: scope "a"
+  // must not touch scope "a_x" or "ab". An unscoped clear drops every entry, as
+  // the unscoped removal below clears every non-global key.
+  // Legacy nit: a failed write under a legacy unscoped key (scope null) is not
+  // dropped by a scoped clear, which matches the removal below leaving that key.
+  const scope = _serverScope;
+  discardUnsaved((e) => scope === null || e.scope === scope);
   try {
     const keysToRemove: string[] = [];
     // If scoped, only clear keys belonging to this server
