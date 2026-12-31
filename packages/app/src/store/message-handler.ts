@@ -25,6 +25,7 @@ import {
 } from '../utils/crypto';
 import { registerForPushNotifications } from '../notifications';
 import { stripAnsi, filterThinking, nextMessageId } from './utils';
+import { appendServerError } from '../utils/restoreFailureNotices';
 import {
   resolveSessionId,
   handleUserInput as sharedUserInput,
@@ -1718,9 +1719,10 @@ const _dispatchAdapter: ClientStoreAdapter<SessionState> = {
       recoverable: opts?.recoverable ?? true,
       timestamp: Date.now(),
       ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+      ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
     };
     getStore().setState((state: ConnectionState) => ({
-      serverErrors: [...state.serverErrors, serverError].slice(-10),
+      serverErrors: appendServerError(state.serverErrors, serverError),
     }));
     useNotificationStore.getState().addServerError(serverError);
   },

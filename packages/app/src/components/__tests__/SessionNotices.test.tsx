@@ -28,7 +28,7 @@ function err(message: string, over: Partial<ServerError> = {}): ServerError {
   return { id: `e${n}`, category: 'general', message, recoverable: true, timestamp: n, ...over };
 }
 const restoreFailures = (count: number) =>
-  Array.from({ length: count }, (_, i) => err(`Failed to restore S${i}: no locator`, { category: 'session', sessionId: `sess-${i}` }));
+  Array.from({ length: count }, (_, i) => err(`Failed to restore S${i}: no locator`, { category: 'session', sessionId: `sess-${i}`, errorCode: 'MISSING_LOCATOR' }));
 
 interface HarnessProps {
   errors: ServerError[];
