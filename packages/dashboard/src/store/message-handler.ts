@@ -8315,9 +8315,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // are no-ops for an unrecognized requestId).
       // Capture the target before resolving consumes the correlation. A late
       // error must stay with that session even after the user switches away.
-      const mcpErrorSessionId = errReqId
-        ? _pendingMcpServerOps.get(errReqId)?.sessionId ?? undefined
-        : undefined;
+      // Timeout/eviction may already have consumed it; MCP errors can still
+      // carry their target on the wire. Sessionless errors stay global.
+      const mcpErrorSessionId = (errReqId ? _pendingMcpServerOps.get(errReqId)?.sessionId : undefined)
+        ?? (errCode.startsWith('MCP_') && typeof msg.sessionId === 'string' ? msg.sessionId : undefined);
       if (errReqId) {
         _resolvePendingMcpServerOp(errReqId, { ok: false, code: errCode, message: errMsg });
       }
