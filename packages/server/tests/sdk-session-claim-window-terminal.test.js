@@ -5,12 +5,17 @@ import assert from 'node:assert/strict'
 const realSources = await import('../src/claude-setting-sources.js')
 let verify
 let rejectVerification
+let verifications = []
 let holdVerification = false
 mock.module('../src/claude-setting-sources.js', {
   namedExports: {
     ...realSources,
     projectSettingsDecidedWithoutScan: () => holdVerification ? null : false,
-    projectSettingsAllowedAsync: () => new Promise((resolve, reject) => { verify = resolve; rejectVerification = reject }),
+    projectSettingsAllowedAsync: () => new Promise((resolve, reject) => {
+      verify = resolve
+      rejectVerification = reject
+      verifications.push(resolve)
+    }),
   },
 })
 const { SdkSession } = await import('../src/sdk-session.js')
@@ -52,6 +57,7 @@ function lateTerminalFixture(t, terminal = 'result') {
   holdVerification = false
   verify = null
   rejectVerification = null
+  verifications = []
   const session = new SdkSession({ cwd: '/tmp' })
   session._fetchSupportedModels = () => {}
   const endA = gate()
@@ -92,6 +98,7 @@ function lateTerminalFixture(t, terminal = 'result') {
   t.after(async () => {
     session.destroy()
     verify?.(false)
+    for (const resolve of verifications) resolve(false)
     endA.release()
     endB.release()
     classification.release()
@@ -177,6 +184,101 @@ it('flushing A\'s held result preserves B\'s stopped-before-output result', asyn
   assert.equal(f.events.filter((e) => e.cost === 0.03).length, 1, 'A spend is delivered once')
   assert.equal(f.calls, 1, 'stopped B never starts a query')
   assert.equal(f.session._isBusy, false)
+})
+
+it('an older stopped claim resolving last preserves its result after a newer claim ended', async (t) => {
+  const f = lateTerminalFixture(t)
+  const aDone = f.send('A')
+  await until(() => f.session._turnOutputSeen)
+  const aId = f.session._currentMessageId
+  f.session._handleHardTimeout(aId, true)
+  f.events.length = 0
+  holdVerification = true
+  const b1Done = f.send('B1')
+  await until(() => verifications.length === 1)
+  f.session._isBusy = false // An older turn's timeout/teardown lets B2 claim too.
+  const b2Done = f.send('B2')
+  await until(() => verifications.length === 2)
+  f.endA.release()
+  await until(() => f.session._pendingTurnTerminals.size === 1)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  assert.ok([...f.session._pendingDecisions].every((decision) => decision.stopped))
+
+  verifications[1](false)
+  await b2Done
+  assert.equal(f.session._pendingDecisions.size, 1, 'B1 is still verifying after B2 ends')
+  assert.equal(f.events.filter((e) => e.name === 'result').length, 0, 'A remains held for B1')
+  verifications[0](false)
+  await Promise.all([aDone, b1Done])
+
+  const results = f.events.filter((e) => e.name === 'result')
+  assert.equal(results.length, 2, 'A and the stopped provisional sends each get a result')
+  assert.equal(results[0].declarationTurnId, aId)
+  assert.equal(results[0].turnOutcome, 'completed')
+  assert.equal(results[0].cost, 0.03)
+  assert.equal(results[1].turnOutcome, 'stopped_before_output')
+  assert.equal(results[1].cost, null)
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1)
+  assert.equal(f.calls, 1, 'neither stopped send starts a query')
+  assert.equal(f.session._isBusy, false)
+})
+
+it('a throwing stopped listener ends the claim only once', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const bDone = f.send('B')
+  const rejected = assert.rejects(bDone, { message: 'stopped listener failed' })
+  await until(() => verifications.length === 1)
+  const clearStop = mock.method(f.session._permissions, 'clearUserStopInFlight')
+  f.session.on('stopped', () => { throw new Error('stopped listener failed') })
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  const clearsBeforeEnd = clearStop.mock.callCount()
+  verify(false)
+  await rejected
+
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1, 'a thrown listener must not re-emit stopped')
+  assert.equal(clearStop.mock.callCount() - clearsBeforeEnd, 1, 'claim cleanup runs once')
+  assert.equal(f.session._pendingDecisions.size, 0)
+  assert.equal(f.session._isBusy, false)
+  assert.equal(f.calls, 0)
+})
+
+it('a newer claim taking ownership during the flush keeps its Stop bookkeeping', async (t) => {
+  const f = lateTerminalFixture(t)
+  const aDone = f.send('A')
+  await until(() => f.session._turnOutputSeen)
+  const aId = f.session._currentMessageId
+  f.session._handleHardTimeout(aId, true)
+  f.events.length = 0
+  holdVerification = true
+  const bDone = f.send('B')
+  await until(() => verifications.length === 1)
+  f.endA.release()
+  await until(() => f.session._pendingTurnTerminals.size === 1)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+
+  let cDone
+  f.session.on('result', (event) => {
+    if (event.declarationTurnId !== aId) return
+    f.session._isBusy = false // The terminal listener starts a new provisional claim.
+    cDone = f.send('C')
+  })
+  verifications[0](false)
+  await Promise.all([aDone, bDone])
+  assert.equal(verifications.length, 2, 'C claimed during A\'s flush')
+  assert.equal(f.session._pendingDecisions.size, 1)
+  assert.equal(f.session._turnResultEmitted, false, 'C reset terminal tracking')
+  assert.equal(f.session._stopMarkerMinted, false)
+  assert.equal(f.session._stopMarkerArmed, false, 'B\'s Stop marker must not leak into C')
+  assert.equal(f.session._isBusy, true)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  verifications[1](false)
+  await cDone
+  assert.equal(f.calls, 1, 'C was stopped before starting a query')
 })
 
 for (const failure of ['verification', 'admission']) {

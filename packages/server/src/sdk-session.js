@@ -1378,12 +1378,14 @@ export class SdkSession extends BaseSession {
     }
     let projectAllowed
     let stoppedDuringCheck = false
+    let ended = false
     // A claim that ends here without a turn. If another send is still verifying and
     // can still start, busy, the user-Stop label and the queue are that send's: it
     // releases them when it ends without a turn, or keeps them as its turn. Otherwise
     // this claim releases them, as the end of a turn does, and its caller sends a
     // Stop's owed `stopped` (`_owedStopNotice`). Returns whether it released them.
     const endWithoutTurn = async () => {
+      ended = true
       const anotherStarting = this._hasStartingClaim()
       // Keep busy and the queue while the old turn settles a held terminal
       // (container-error classification may await). A new claim/admission made
@@ -1391,6 +1393,9 @@ export class SdkSession extends BaseSession {
       // A held terminal belongs to the old turn, but BaseSession's result and
       // cleanup paths use session-wide Stop bookkeeping. Preserve the stopped
       // provisional claim's state until its own `stopped` can mint its result.
+      // Snapshot before the flush on purpose: only a claim/admission made DURING
+      // it invalidates the restore, not a newer claim that already ended.
+      const claimSeqAtSnapshot = this._claimSeq
       const stopState = stoppedDuringCheck ? {
         _stopMarkerArmed: this._stopMarkerArmed,
         _stopMarkerMinted: this._stopMarkerMinted,
@@ -1404,7 +1409,7 @@ export class SdkSession extends BaseSession {
       await releaseClaim()
       // A listener may have started another claim while the terminal flushed.
       // Its Stop state must never be overwritten with this claim's snapshot.
-      if (stopState && !this._destroying && this._claimSeq === claimSeq && this._turnSeq === turnSeqAtClaim) {
+      if (stopState && !this._destroying && this._claimSeq === claimSeqAtSnapshot && this._turnSeq === turnSeqAtClaim) {
         Object.assign(this, stopState)
       }
       if (anotherStarting || this._hasStartingClaim() || this._turnSeq !== turnSeqAtClaim) return false
@@ -1483,7 +1488,8 @@ export class SdkSession extends BaseSession {
     } catch (err) {
       // Verification and admission can throw before a turn exists. Release the
       // claim just as a refusal does, including any old terminal waiting on it.
-      if (await endWithoutTurn()) {
+      // A listener or dequeue can throw after that cleanup already ran.
+      if (!ended && await endWithoutTurn()) {
         if (this._owedStopNotice || stoppedDuringCheck) {
           this._owedStopNotice = false
           this.emit('stopped', { stopRequested: true })
