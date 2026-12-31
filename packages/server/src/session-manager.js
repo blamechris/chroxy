@@ -5110,9 +5110,6 @@ export class SessionManager extends EventEmitter {
         // No live entry (a stubbed createSession) means nothing to announce on; keep any debt.
         if (restoredEntry && (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true)) {
           if (!alreadyAnnounced) this._noteMissingWorkspace(sessionId, restoredEntry)
-          delete saved.worktreeLossNoticeOwed
-          delete restoredEntry._worktreeLossWarned
-          delete restoredEntry._recreatedMissingWorktree
         }
         if (saved.turnInFlight === true) {
           this._history.recordInterruptedTurn(sessionId)
@@ -5140,6 +5137,13 @@ export class SessionManager extends EventEmitter {
       // #8866: an unconsumed new-thread seed (state file: untrusted, re-bounded).
       const continuationSeed = coerceContinuationSeed(saved.continuationSeed)
       if (continuationSeed) this._continuationSeeds.set(sessionId, { seed: continuationSeed, claimed: false, claimedAt: 0, token: null })
+      // Seeding committed: a failed reconciliation tears down the live history and
+      // re-parks `saved`, so keep its notice debt until every seeding step succeeds.
+      if (restoredEntry && (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true)) {
+        delete saved.worktreeLossNoticeOwed
+        delete restoredEntry._worktreeLossWarned
+        delete restoredEntry._recreatedMissingWorktree
+      }
     } catch (err) {
       // The TAIL threw, after createSession() already returned — so a live but
       // half-seeded session exists and must not be left behind.
