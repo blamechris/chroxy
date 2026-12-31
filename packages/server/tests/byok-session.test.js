@@ -2156,7 +2156,45 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('warns and continues when attachments are passed (PR 1 limitation)', async () => {
+    // #9695: a provider that cannot take attachments refuses the send. It never
+    // runs a turn that would answer a message that did not see the file.
+    const DOC = { type: 'document', mediaType: 'application/pdf', data: 'JVBERi0=', name: 'a.pdf' }
+    const IMG = { type: 'image', mediaType: 'image/png', data: 'iVBORw0=' }
+    const textContext = { version: 1, items: [] }
+    const refusal = {
+      status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+      reason: 'unsupported_attachments', message: 'This provider does not support attachments.',
+    }
+    const cases = [
+      ['a document alone', '', [DOC], undefined],
+      ['a document with text', 'summarise this', [DOC], undefined],
+      ['an image and a document', 'compare', [IMG, DOC], undefined],
+      ['an image alone', 'describe this', [IMG], undefined],
+      ['selected context with a document', 'compare', [DOC], textContext],
+    ]
+    for (const [label, prompt, attachments, context] of cases) {
+      it(`refuses ${label} once, with no provider call, history or answer (#9695)`, async () => {
+        const session = new ClaudeByokSession({ cwd: '/tmp' })
+        let streamCalls = 0
+        session._client = { messages: { stream: () => { streamCalls += 1 } } }
+        const captured = captureEvents(session)
+        const admissions = []
+        await session.start()
+        await session.sendMessage(prompt, attachments, {
+          ...(context ? { context } : {}),
+          onInputAdmission: (value) => admissions.push(value),
+        })
+        assert.equal(streamCalls, 0)
+        assert.equal(session.isRunning, false)
+        assert.equal(session._currentMessageId, null)
+        assert.equal(session._history.length, 0)
+        assert.equal(captured.some((e) => e.name === 'stream_start' || e.name === 'result'), false)
+        assert.deepEqual(admissions, [refusal])
+        await session.destroy()
+      })
+    }
+
+    it('still runs a text-only send that carries selected text context (#9695)', async () => {
       const session = new ClaudeByokSession({ cwd: '/tmp' })
       session._client = {
         messages: {
@@ -2169,39 +2207,8 @@ describe('ClaudeByokSession', () => {
       }
       const captured = captureEvents(session)
       await session.start()
-      await session.sendMessage('describe this', [{ type: 'image', data: 'base64...' }])
-      const errorEvent = captured.find(
-        (e) => e.name === 'error' && /does not yet materialise attachments/.test(e.payload.message),
-      )
-      assert.ok(errorEvent, 'should warn about dropped attachments')
-      const result = captured.find((e) => e.name === 'result')
-      assert.ok(result, 'turn should still complete with text-only prompt')
-      await session.destroy()
-    })
-
-    it('rejects image context when attachments cannot be materialized', async () => {
-      const session = new ClaudeByokSession({ cwd: '/tmp' })
-      let streamCalls = 0
-      session._client = {
-        messages: {
-          stream: () => { streamCalls += 1 },
-        },
-      }
-      const captured = captureEvents(session)
-      const admissions = []
-      await session.start()
-      await session.sendMessage('describe this', [{ type: 'image', data: 'base64...' }], {
-        context: { version: 1, items: [] },
-        onInputAdmission: (value) => admissions.push(value),
-      })
-      assert.equal(streamCalls, 0)
-      assert.equal(session.isRunning, false)
-      assert.equal(session._currentMessageId, null)
-      assert.equal(captured.some((e) => e.name === 'result'), false)
-      assert.deepEqual(admissions, [{
-        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'unsupported_attachments', message: 'This provider does not support image context.',
-      }])
+      await session.sendMessage('describe this', undefined, { context: textContext })
+      assert.ok(captured.find((e) => e.name === 'result'), 'turn should complete')
       await session.destroy()
     })
   })

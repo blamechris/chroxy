@@ -208,6 +208,18 @@ function getInputDedupRecords(ctx) {
   return ctx.runtime.inputDedupRecords
 }
 
+// #9695: the session's provider says `attachments: false` in its capabilities.
+function providerRefusesAttachments(entry) {
+  let ProviderClass = null
+  try {
+    ProviderClass = entry.provider ? getProvider(entry.provider) : null
+  } catch {
+    ProviderClass = null
+  }
+  if (!ProviderClass) ProviderClass = entry.session?.constructor ?? null
+  return ProviderClass?.capabilities?.attachments === false
+}
+
 function sendInputAck(ws, ctx, record, overrides = {}) {
   if (!record) return
   const status = overrides.status ?? record.status
@@ -796,6 +808,22 @@ async function handleInput(ws, client, msg, ctx) {
     entry, sessionId: targetSessionId, text: trimmed, inputRecord,
     attachmentCount: attCount, contextCount,
   })) return
+
+  // #9695: a provider that cannot take attachments refuses the send here, before
+  // the checkpoint, the evaluator and any history entry. Selected context that
+  // carries an image or file counts: it reaches the provider as an attachment.
+  if (attachments?.length && providerRefusesAttachments(entry)) {
+    const message = 'This provider does not support attachments.'
+    sendSessionError(ws, ctx, message)
+    if (inputRecord) {
+      sendInputAck(ws, ctx, inputRecord, {
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+        reason: 'unsupported_attachments', message,
+      })
+      releaseInputRequest(ctx, inputRecord)
+    }
+    return
+  }
 
   if (entry.session.resumeSessionId) {
     ctx.services.checkpointManager.createCheckpoint({

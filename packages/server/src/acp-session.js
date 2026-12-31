@@ -235,6 +235,7 @@ export function createAcpSessionClass(rawEntry) {
         denyReason: false,
         // The spawned agent picks its own model; Chroxy has no visibility or
         // control over it in this PR.
+        attachments: false, // #9695: refused before evaluation or history
         modelSwitch: false,
         permissionModeSwitch: true,
         planMode: false,

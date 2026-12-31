@@ -7,6 +7,7 @@ import { SdkSession } from '../src/sdk-session.js'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 import { CodexAppServerSession } from '../src/codex-app-server-session.js'
 import { GeminiSession } from '../src/gemini-session.js'
+import { ClaudeByokSession } from '../src/byok-session.js'
 import { createAcpSessionClass } from '../src/acp-session.js'
 import { OUTGOING_QUEUE_MAX } from '../src/base-session.js'
 import { InputSchema } from '@chroxy/protocol/schemas'
@@ -218,7 +219,9 @@ describe('selected context reaches concrete Claude/Codex adapters (#7822)', () =
 
     const { sent, recordUserInput, inputDedupRecords } = await dispatchTo(session, msg)
     const ack = sent.filter((value) => value.type === 'input_ack').at(-1)
-    assert.match(errors.at(-1)?.message, /does not support attachments/i)
+    // #9695: the input handler refuses before the provider is asked.
+    assert.equal(errors.length, 0)
+    assert.match(sent.find((value) => value.type === 'session_error')?.message, /does not support attachments/i)
     assert.equal(ack.status, 'rejected')
     assert.equal(ack.delivery, 'not_dispatched')
     assert.equal(ack.reason, 'unsupported_attachments')
@@ -307,7 +310,9 @@ describe('selected context reaches concrete Claude/Codex adapters (#7822)', () =
 
     const { sent, recordUserInput, inputDedupRecords } = await dispatchTo(session, msg)
     const ack = sent.filter((value) => value.type === 'input_ack').at(-1)
-    assert.match(errors.at(-1)?.message, /does not support attachments/i)
+    // #9695: the input handler refuses before the provider is asked.
+    assert.equal(errors.length, 0)
+    assert.match(sent.find((value) => value.type === 'session_error')?.message, /does not support attachments/i)
     assert.equal(ack.status, 'rejected')
     assert.equal(ack.delivery, 'not_dispatched')
     assert.equal(ack.reason, 'unsupported_attachments')
@@ -315,5 +320,96 @@ describe('selected context reaches concrete Claude/Codex adapters (#7822)', () =
     assert.equal(recordUserInput.callCount, 0)
     assert.equal(inputDedupRecords.has('s1'), false)
     await session.destroy()
+  })
+})
+
+// #9695: a provider that cannot take attachments refuses before the evaluator,
+// the checkpoint and any history entry, once, and a reconnect resend is not a
+// second answer.
+describe('attachments to a provider that cannot take them (#9695)', () => {
+  const doc = { type: 'document', mediaType: 'application/pdf', data: 'JVBERi0=', name: 'a.pdf' }
+
+  async function send(session, { evaluator, prompt = 'summarise the attached document', attachments = [doc], id = 'doc-1', extra = {} } = {}) {
+    const sent = []
+    const recordUserInput = createSpy()
+    const createCheckpoint = createSpy(async () => {})
+    const evaluateDraft = createSpy(evaluator || (async () => ({ verdict: 'rewrite', rewritten: 'rewritten', reasoning: '' })))
+    session.promptEvaluator = true
+    const sessions = new Map([['s1', { session, cwd: root, name: 'S' }]])
+    const inputDedupRecords = new Map()
+    const ctx = nsCtx({
+      send: createSpy((_ws, value) => sent.push(value)),
+      broadcast: createSpy(), broadcastToSession: createSpy(), updatePrimary: createSpy(),
+      getPrimary: () => null,
+      sessionManager: {
+        getSession: (sid) => sessions.get(sid), isBudgetPaused: () => false,
+        recordUserInput, touchActivity: () => {}, getHistoryCount: () => 0,
+      },
+      checkpointManager: { createCheckpoint },
+      inputDedupRecords,
+      evaluateDraft,
+    })
+    const client = { id: 'client-1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1']) }
+    const msg = InputSchema.parse(buildInputMessage({
+      input: prompt, clientMessageId: id, sessionId: 's1', attachments, ...extra,
+    }))
+    await inputHandlers.input({}, client, msg, ctx)
+    return { sent, recordUserInput, createCheckpoint, evaluateDraft, inputDedupRecords, ctx, client, msg }
+  }
+
+  for (const [label, prompt, attachments] of [
+    ['a document alone', '', [doc]],
+    ['a document with text', 'summarise the attached document', [doc]],
+  ]) {
+    it(`refuses ${label} with evaluation on: one rejection, no provider call, no history`, async () => {
+      const session = new ClaudeByokSession({ cwd: root })
+      session._processReady = true
+      session._client = { messages: { stream: () => { throw new Error('provider must not be called') } } }
+      session.on('error', () => {})
+      const result = await send(session, { prompt, attachments })
+      const acks = result.sent.filter((v) => v.type === 'input_ack')
+      assert.equal(acks.length, 1)
+      assert.equal(acks[0].status, 'rejected')
+      assert.equal(acks[0].delivery, 'not_dispatched')
+      assert.equal(acks[0].retrySafe, true)
+      assert.equal(acks[0].reason, 'unsupported_attachments')
+      assert.equal(acks[0].message, 'This provider does not support attachments.')
+      assert.equal(result.evaluateDraft.callCount, 0, 'refused before the evaluator')
+      assert.equal(result.createCheckpoint.callCount, 0)
+      assert.equal(result.recordUserInput.callCount, 0)
+      assert.equal(session._history.length, 0)
+      assert.equal(result.inputDedupRecords.has('s1'), false, 'reservation released so the id can be resent')
+      // A resend of the same id after reconnect is refused again, once, not answered.
+      await inputHandlers.input({}, result.client, result.msg, result.ctx)
+      const acksAfter = result.sent.filter((v) => v.type === 'input_ack')
+      assert.equal(acksAfter.length, 2)
+      assert.equal(acksAfter[1].reason, 'unsupported_attachments')
+      assert.equal(result.recordUserInput.callCount, 0)
+      assert.equal(session._history.length, 0)
+      await session.destroy()
+    })
+  }
+
+  it('refuses a provider-capability false attachment send on a Gemini exec session before evaluation', async () => {
+    const session = new GeminiSession({ cwd: root, skillsDir: root, repoSkillsDir: null })
+    session._processReady = true
+    session.on('error', () => {})
+    const result = await send(session, { id: 'doc-gemini' })
+    const ack = result.sent.filter((v) => v.type === 'input_ack').at(-1)
+    assert.equal(ack.reason, 'unsupported_attachments')
+    assert.equal(result.evaluateDraft.callCount, 0)
+    assert.equal(result.recordUserInput.callCount, 0)
+    session.destroy()
+  })
+
+  it('still evaluates and runs a text-only send to the same provider', async () => {
+    const session = new ClaudeByokSession({ cwd: root })
+    session._processReady = true
+    session.on('error', () => {})
+    session.sendMessage = createSpy(async () => {})
+    const result = await send(session, { attachments: [], id: 'text-only', evaluator: async () => ({ verdict: 'forward', reasoning: '' }) })
+    assert.equal(result.evaluateDraft.callCount, 1)
+    assert.equal(session.sendMessage.callCount, 1)
+    assert.equal(result.sent.some((v) => v.reason === 'unsupported_attachments'), false)
   })
 })
