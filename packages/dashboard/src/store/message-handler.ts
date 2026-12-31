@@ -8313,6 +8313,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // requestId matches — a no-op when the error belongs to some other
       // handler's request (armMcpServerOpCallback / _resolvePendingMcpServerOp
       // are no-ops for an unrecognized requestId).
+      // Capture the target before resolving consumes the correlation. A late
+      // error must stay with that session even after the user switches away.
+      const mcpErrorSessionId = errReqId
+        ? _pendingMcpServerOps.get(errReqId)?.sessionId ?? undefined
+        : undefined;
       if (errReqId) {
         _resolvePendingMcpServerOp(errReqId, { ok: false, code: errCode, message: errMsg });
       }
@@ -8503,7 +8508,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // store. addServerError keeps it undefined for every pre-#5037
       // error path so the existing toast layout is unchanged.
       noteCreateRefusal(get, set, msg, surfaced, severity === 'error');
-      get().addServerError(surfaced, action, severity, partialCostLine);
+      if (mcpErrorSessionId) {
+        get().addServerError(surfaced, action, severity, partialCostLine, undefined, mcpErrorSessionId);
+      } else {
+        get().addServerError(surfaced, action, severity, partialCostLine);
+      }
       break;
     }
 

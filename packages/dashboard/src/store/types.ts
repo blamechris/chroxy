@@ -2493,6 +2493,8 @@ export interface ConnectionState {
     partialCostLine?: string,
     /** #9844: id prefix, so a notice can be found again (the Stop-not-sent sweep). */
     idPrefix?: string,
+    /** Optional originating session for notices that should follow its toast filter. */
+    sessionId?: string,
   ) => void;
   dismissServerError: (id: string) => void;
 

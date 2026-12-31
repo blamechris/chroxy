@@ -6827,7 +6827,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     set({ logEntries: [] });
   },
 
-  addServerError: (message, action, severity, partialCostLine, idPrefix) => {
+  addServerError: (message, action, severity, partialCostLine, idPrefix, sessionId) => {
     const now = Date.now();
     const err = {
       id: nextMessageId(idPrefix ?? 'info'),
@@ -6850,6 +6850,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // non-empty pre-formatted line — undefined for every error path
       // that doesn't carry partials so the toast renders message-only.
       ...(partialCostLine ? { partialCostLine } : {}),
+      ...(sessionId ? { sessionId } : {}),
     };
     set((state) => ({
       serverErrors: [...state.serverErrors, err].slice(-10),
