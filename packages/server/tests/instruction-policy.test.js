@@ -48,8 +48,6 @@ const machineLocalOpeners = [
   '\u00a0<!--default:machine-local-->\u00a0',
   '\u2060<!--de\u200cfa\u200dult:\uFEFFmachine-local-->\u2060',
   '\u0000<!--default:machine-local-->\u0000',
-  // A broader opener deliberately strips marker-like suffixes too.
-  '<!--default:machine-local-other-->',
 ]
 const logicalLineSeparators = ['\r\n', '\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029']
 const ambiguousPrivateMarkers = [
@@ -1062,4 +1060,13 @@ describe('BYOK startup consumer', () => {
       assert.equal(used, false)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
+})
+
+it('public rule ids that only contain the reserved id are kept', () => {
+  for (const id of ['machine-local-other', 'public-machine-local-policy', 'machine-local-guidance']) {
+    const publicText = `# Root\n<!--default:${id}-->\nSYNTHETIC_PUBLIC_MUST_SURVIVE\n`
+    assert.equal(stripMachineLocalBlocks(`${publicText}<!--default:machine-local-->\nSYNTHETIC_PRIVATE\n`), publicText)
+    const after = `<!--default:${id}-->\nSYNTHETIC_PUBLIC_AFTER\n`
+    assert.equal(stripMachineLocalBlocks(`# Root\n<!--default:machine-local-->\nSYNTHETIC_PRIVATE\n${after}`), `# Root\n${after}`)
+  }
 })
