@@ -243,8 +243,9 @@ describe('correlated chat-open refusals (#9749)', () => {
       vi.useFakeTimers()
       get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
       const id = probeId()
-      handleMessage({ type, requestId: id, code: 'INVALID_MESSAGE', message: 'refused /private/path', recoverable: true, retryAfterMs: 1000 }, ctx() as never)
-      expect(notices()).toEqual(['Could not open "a.ts": the server refused it.'])
+      handleMessage({ type, requestId: id, code: 'INVALID_MESSAGE', message: 'refused /private/path', recoverable: true, retryAfterMs: 1 }, ctx() as never)
+      const hint = type === 'rate_limited' ? ' Retry in 1s.' : ''
+      expect(notices()).toEqual(['Could not open "a.ts": the server refused it.' + hint])
       expect(vi.getTimerCount()).toBe(0)
       vi.advanceTimersByTime(20000)
       reply(id)
@@ -252,6 +253,12 @@ describe('correlated chat-open refusals (#9749)', () => {
       expect(openSpy).not.toHaveBeenCalled()
     },
   )
+
+  it.each([undefined, 0, -1, '2500', Infinity])('omits unusable retry delays (%s)', (retryAfterMs) => {
+    get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
+    handleMessage({ type: 'rate_limited', requestId: probeId(), retryAfterMs }, ctx() as never)
+    expect(notices()).toEqual(['Could not open "a.ts": the server refused it.'])
+  })
 
   it('leaves unrelated errors visible and keeps waiting for its own reply', () => {
     vi.useFakeTimers()

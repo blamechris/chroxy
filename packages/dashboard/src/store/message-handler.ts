@@ -5262,7 +5262,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
   }
 
   if (['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type) &&
-      get().settleChatOpenError(msg.requestId)) return;
+      get().settleChatOpenError(msg.requestId, msg.type === 'rate_limited' ? msg.retryAfterMs : undefined)) return;
 
   if (runDispatch(_dispatchTable, msg, _dispatchAdapter)) return;
 
