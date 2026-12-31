@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { getFolderTrustState, getFolderTrustStateForLaunch, trustFolder, untrustFolder, loadFolderTrustRecords, folderTrustStorePath, invalidateFolderTrustCache, scanFolderSettings } from '../src/folder-trust.js'
 import { proveWorktree } from '../src/folder-trust-worktree.js'
+import { frameForBoundClient } from '../src/outgoing-policy.js'
 
 let root, main, work, oldConfig
 const put = (base, path, value) => {
@@ -400,4 +401,85 @@ it('a main folder that can never pass reports its own reason, not a request to a
   assert.equal(getFolderTrustState(main).status, 'trusted')
   assert.equal(getFolderTrustState(work).status, 'untrusted')
   assert.equal(getFolderTrustState(work).copyMismatch.reason, 'runs_commands')
+})
+
+for (const name of ['settings.local.json', 'scheduled_tasks.lock', '.DS_Store', 'node_modules']) {
+  it(`a skill folder named ${name} is compared and classified`, async () => {
+    for (const dir of [main, work]) put(dir, `.claude/skills/${name}/SKILL.md`, 'approved')
+    await approve()
+    assert.equal(getFolderTrustState(work).via, 'copy')
+    put(work, `.claude/skills/${name}/SKILL.md`, 'changed')
+    assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'copy_differs')
+    put(work, `.claude/skills/${name}/SKILL.md`, '---\nhooks: {}\n---\n')
+    assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'runs_commands')
+  })
+}
+
+it('files that never load do not make a worktree differ', async () => {
+  await approve()
+  for (const name of ['settings.local.json', 'scheduled_tasks.lock', '.DS_Store', 'skills/.DS_Store']) put(work, `.claude/${name}`, 'local')
+  assert.equal(getFolderTrustState(work).via, 'copy')
+  put(work, '.claude/skills/settings.local.json', 'nested')
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'copy_differs')
+})
+
+it('a link from the worktree to the user folder is refused', async (t) => {
+  const user = join(root, 'user')
+  const old = process.env.CLAUDE_CONFIG_DIR
+  t.after(() => { if (old === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = old })
+  process.env.CLAUDE_CONFIG_DIR = user
+  put(user, 'SKILL.md', 'user')
+  await approve()
+  assert.equal(getFolderTrustState(work).via, 'copy')
+  fs.mkdirSync(join(work, '.claude/skills'))
+  fs.symlinkSync(user, join(work, '.claude/skills/user'))
+  assert.equal(getFolderTrustState(work).status, 'untrusted')
+})
+
+for (const [name, breakGit] of [
+  ['an unreadable pointer', () => put(work, '.git', 'temporarily unavailable')],
+  ['a missing pointer', () => fs.unlinkSync(join(work, '.git'))],
+  ['a folder in place of the pointer', () => { fs.unlinkSync(join(work, '.git')); fs.mkdirSync(join(work, '.git')) }],
+]) {
+  it(`revoking without a scope lasts when the worktree check fails: ${name}`, async () => {
+    await approve()
+    const pointer = fs.readFileSync(join(work, '.git'))
+    breakGit()
+    assert.equal(proveWorktree(work), null)
+    assert.equal((await untrustFolder(work)).ok, true)
+    fs.rmSync(join(work, '.git'), { recursive: true, force: true })
+    put(work, '.git', pointer)
+    assert.notEqual(proveWorktree(work), null)
+    assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+    await trustFolder(work, scanFolderSettings(work).digest)
+    assert.equal(getFolderTrustState(work).via, 'direct')
+  })
+}
+
+it('revoking an unproved worktree of a main that is not approved yet is kept by path', async () => {
+  const pointer = fs.readFileSync(join(work, '.git'))
+  put(work, '.git', 'temporarily unavailable')
+  await untrustFolder(work)
+  put(work, '.git', pointer)
+  await approve()
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+})
+
+it('revoking an ordinary folder saves no deny', async () => {
+  await approve()
+  await untrustFolder(main)
+  assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny'), false)
+})
+
+it('a bound client gets the trust status and nothing about the approval', () => {
+  const frame = { type: 'folder_trust_state', sessionId: 'w', status: 'trusted', appliesFrom: 'restart', launchedWithProject: false, via: 'copy', approvedAt: 'x', copyPolicy: 3, anythingAddedLater: 1 }
+  assert.deepEqual(frameForBoundClient(frame), { type: 'folder_trust_state', sessionId: 'w', status: 'trusted', appliesFrom: 'restart', launchedWithProject: false })
+})
+
+it('a .git folder where a skill could sit is refused', async () => {
+  await approve()
+  // A valid index, so nothing else refuses the folder.
+  put(work, '.claude/skills/.git/index', fs.readFileSync(join(main, '.git/index')))
+  put(work, '.claude/skills/.git/SKILL.md', 'hidden')
+  assert.equal(getFolderTrustState(work).status, 'untrusted')
 })

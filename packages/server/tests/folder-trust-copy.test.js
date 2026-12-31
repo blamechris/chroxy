@@ -238,7 +238,7 @@ describe('copy surfaces', () => {
 
 describe('policy and CI load-surface contract', () => {
   it('pins the policy and load surfaces', () => {
-    assert.equal(copyPolicy, 2)
+    assert.equal(copyPolicy, 3)
     assert.deepEqual(COPY_LOAD_SURFACES, ['.claude/**', 'CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', '.mcp.json', 'instruction-and-rule-imports', 'ancestor-files', 'main-read-through'])
   })
   for (const key of ['hooks', 'statusLine', 'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper', 'fileSuggestion', 'additionalDirectories', 'autoMemoryDirectory', 'claudeMdExcludes', 'worktree', 'unknown', '__proto__', 'Model', 'Hooks']) it(`refuses ${key}`, () => { assert.notEqual(classifyCopyDocument(`{"${key}":{}}`, 'settings'), null) })

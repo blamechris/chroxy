@@ -16,7 +16,8 @@ and home-relative paths are covered; bare `~` means home. Only existing files
 are compared. Unicode spellings are retained; ambiguous normalized keys refuse
 copy trust rather than silently discarding a loaded file.
 Symlinks bind both their relative target and loaded contents. The walk skips `.git`
-and untracked `node_modules`; tracked dependencies make the copy ineligible.
+and, outside `.claude`, untracked `node_modules`. A `.git` folder below a `.claude`
+subfolder refuses copy trust; tracked dependencies make the copy ineligible.
 Worktrees are excluded from a main scan only after proving their back-link.
 
 Command-bearing settings, plugins, workflows, nonempty environment overrides,
@@ -27,8 +28,9 @@ CR-only line endings and delimiters with trailing whitespace cannot hide metadat
 Classification uses components inside `.claude`, never unrelated parent names. Refusals
 never change the direct digest or prevent a separate direct approval. Each index,
 file, directory and parse is bounded; an error or incomplete comparison means no
-copy trust. Policy 2 includes these expanded import and frontmatter checks;
-copy sets approved under policy 1 require review again. Direct approvals survive.
+copy trust. Policy 3 includes these import and frontmatter checks and reads every
+folder under `.claude`, whatever its name; copy sets approved under an older policy
+require review again. Direct approvals survive.
 
 The resolver checks a worktree-specific deny first, then a direct approval, then
 copy eligibility. A stale direct approval does not fall through to copy trust.
@@ -50,13 +52,15 @@ pruning; a temporary proof failure is never evidence of replacement.
 
 Primary-only trust handlers accept optional `copyDigest`, `target: main`, and
 untrust `scope: copy|main`. The main path is derived by the server, never accepted
-from a client. Omitted scope behaves like `copy` for a proved worktree: it removes
-direct approval and denies inheritance. For other folders it keeps the existing
-direct-record removal behavior. Untrusting main preserves direct worktree approvals. Main changes
+from a client. Omitted scope behaves like `copy` for a worktree: it removes
+direct approval and denies inheritance. If the worktree cannot be proved at that
+moment, the approved main folders' own worktree lists identify it; when that is also
+unsure, the path itself is denied until it is trusted again. For other folders it
+keeps the existing direct-record removal behavior. Untrusting main preserves direct worktree approvals. Main changes
 notify dependent sessions on success and failure. Cached dependencies retain at
 most 1,024 sessions and are pruned against the live session list on broadcast.
-Bound clients receive no copy
-paths, mismatch files, summaries or main-review data.
+Bound clients receive the session's
+trust status and when it applies, and nothing about the review or approval.
 
 Copy launch verification uses one fresh worker request, never the display cache.
 Launch checks deny, direct approval, then copy preconditions. Direct launch uses
@@ -76,7 +80,7 @@ No launch includes the `local` settings source.
   changes during a session; edits after launch are not checked until the next launch.
 - Approved skill or command bodies can name scripts that differ in the worktree.
   Their explicit invocation is not an automatic configuration command.
-- Untracked `node_modules` is skipped. Rules there may load if Claude reads files there.
+- Untracked `node_modules` outside `.claude` is skipped. Rules there may load if Claude reads files there.
 - Real-binary load-surface validation is required before delivery. Runtime files
   found to affect launch must be compared or make a copy ineligible.
 

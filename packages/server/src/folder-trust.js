@@ -61,7 +61,7 @@ import { FOLDER_TRUST_WARNING_PREFIX, folderTrustMoreProblemsWarning } from '@ch
 
 import { scanFolderTrust, resolveFolderTrust, decideWithoutScan } from './folder-trust-resolver.js'
 import { validCopyRecord, recordKey } from './folder-trust-copy-records.js'
-import { proveWorktree, denyRecordState, hasWorktreeDeny } from './folder-trust-worktree.js'
+import { denyRecordState, hasWorktreeDeny, worktreeIdForDeny } from './folder-trust-worktree.js'
 export { resolveFolderTrust, scanFolderTrust } from './folder-trust-resolver.js'
 
 const TOO_LARGE = FOLDER_TRUST_WARNING_PREFIX.tooLarge
@@ -1596,8 +1596,8 @@ export async function trustFolder(cwd, expectedDigest, expectedCopyDigest) {
   })
 }
 
-/** Revoke direct approval and, for a proved copy (including legacy callers),
- * save a deny in the same locked write. Uncertain existing denies survive. */
+/** Revoke direct approval and, for anything that is or may be a worktree (including
+ * legacy callers), save a deny in the same locked write. Uncertain denies survive. */
 export async function untrustFolder(cwd, { scope } = {}) {
   if (typeof cwd !== 'string' || cwd === '') return { ok: false, status: 'untrusted', code: 'FOLDER_TRUST_NOT_APPLIED', error: 'no folder' }
   return withStoreLock(folderTrustStorePath(), async () => {
@@ -1605,19 +1605,18 @@ export async function untrustFolder(cwd, { scope } = {}) {
     if (rp.error) return { ok: false, status: 'untrusted', code: 'FOLDER_TRUST_NOT_APPLIED', error: 'The folder could not be resolved' }
     const realPath = rp.path
     const before = loadFolderTrustRecords()
-    const proof = proveWorktree(cwd)
-    const denyCopy = scope === 'copy' || (scope === undefined && proof !== null)
+    const worktreeId = scope === 'main' ? null : worktreeIdForDeny(realPath, before)
     const after = before.filter((r) => r.kind === 'deny' ? !denyRecordState(r).obsolete : r.path !== realPath)
-    if (denyCopy) {
-      if (!proof && !after.some((r) => r.kind === 'deny' && r.path === realPath)) return { ok: false, status: 'untrusted', realPath, code: 'FOLDER_TRUST_NOT_APPLIED', error: 'This folder is not a verified worktree' }
-      if (proof && !after.some((r) => r.kind === 'deny' && r.path === realPath)) after.push({ v: 3, kind: 'deny', path: realPath, worktreeId: proof.worktreeId })
+    if (scope !== 'main' && !after.some((r) => r.kind === 'deny' && r.path === realPath)) {
+      if (worktreeId) after.push({ v: 3, kind: 'deny', path: realPath, worktreeId })
+      else if (scope === 'copy') return { ok: false, status: 'untrusted', realPath, code: 'FOLDER_TRUST_NOT_APPLIED', error: 'This folder is not a verified worktree' }
     }
     try {
       if (JSON.stringify(after) !== JSON.stringify(before)) saveFolderTrustRecords(after)
     } finally {
       invalidateFolderTrustCache()
     }
-    // A proved worktree now has a deny; a non-worktree has no direct record.
+    // A worktree, proved or possible, now has a deny; other folders have no direct record.
     // Copy inheritance therefore cannot undo this successful revocation.
     return { ok: true, status: 'untrusted', realPath }
   })

@@ -11,7 +11,9 @@ import { claudeConfigDir } from './utils/claude-config-dir.js'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const instructions = new Set(['claude.md', 'claude.local.md', 'agents.md'])
-const omitted = new Set(['settings.local.json', 'scheduled_tasks.lock', '.ds_store'])
+// Files Claude never loads with the user and project sources. Only a FILE directly in
+// `.claude` (or a `.DS_Store` file) is skipped: a skill folder may carry any of these names.
+const omittedFile = (name, parts) => name === '.ds_store' || (parts.length === 1 && ['settings.local.json', 'scheduled_tasks.lock'].includes(name))
 const slash = (p) => p.split(sep).join('/')
 const fold = (p) => p.normalize('NFC').toLowerCase()
 const absent = (p) => {
@@ -54,6 +56,7 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
   let root
   let mainRoot
   let userDir
+  let userPath
   const refused = (reason, path) => { if (copyRefusals.length < 10) copyRefusals.push({ reason, ...(path ? { path } : {}) }) }
   const keyFor = (path, forceNs) => {
     if (forceNs === 'anc') return { ns: 'anc', path: relativeKey(mainRoot, path) }
@@ -115,20 +118,25 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     io.check()
     const st = io.observe(path)
     const real = io.real(path)
-    if (real === userDir) return
+    // The user's own folder loads for every session. A link to it from a checkout does not get this pass.
+    if (path === userPath || (real === userDir && !st.isSymbolicLink())) return
     const name = fold(basename(path))
     const parts = name === '.claude' ? [] : [...(context.claudeParts ?? []), name]
     const inClaude = context.inClaude || name === '.claude'
     const selected = context.selected || inClaude || instructions.has(name) || name === '.mcp.json'
-    if (name === '.git') return
-    if (inClaude && omitted.has(name)) return
+    if (name === '.git') {
+      // Repository data, unless it is a folder where a skill or rule could sit.
+      if (parts.length > 1 && inClaude && !st.isFile()) throw new Error('repository folder inside Claude files')
+      return
+    }
+    const actual = io.observe(real)
+    if (inClaude && actual.isFile() && omittedFile(name, parts)) return
     if (name === '.claude-plugin' || name === 'plugin.json' || (inClaude && name === 'workflows')) refused('runs_commands', path)
     if (st.isSymbolicLink()) {
       // A copy link binds its repo-relative target AND loaded bytes. Outside links never qualify.
       if (!contained(root, real) || relativeKey(root, real).split('/').some((c) => fold(c) === '.git')) throw new Error('link outside comparison')
       if (stack.has(real)) throw new Error('link cycle')
     }
-    const actual = io.observe(real)
     if (actual.isDirectory()) {
       if (stack.has(real)) throw new Error('directory cycle')
       if (path !== root) {
@@ -139,7 +147,7 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
         }
         if (isCopy && proof) throw new Error('nested worktree')
       }
-      if (name === 'node_modules') return
+      if (name === 'node_modules' && !inClaude) return
       indexAt(path)
       if (st.isSymbolicLink() && selected) put(path, hash(`dirlink:${relativeKey(root, real)}`), 'claude', context.ns, relativeKey(root, real))
       const next = new Set([...stack, real])
@@ -165,6 +173,7 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
   try {
     root = io.real(cwd)
     mainRoot = io.real(main)
+    userPath = resolve(claudeConfigDir())
     try { userDir = realpathSync.native(claudeConfigDir()) } catch { userDir = resolve(claudeConfigDir()) }
     indexAt(root)
     visit(root, {}, new Set(), 0)

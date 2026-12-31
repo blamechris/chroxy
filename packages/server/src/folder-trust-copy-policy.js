@@ -1,7 +1,7 @@
 /** Copy eligibility is deliberately narrower than direct trust. Bump on ANY policy change. */
 import { load, JSON_SCHEMA } from 'js-yaml'
 
-export const copyPolicy = 2
+export const copyPolicy = 3
 export const COPY_LOAD_SURFACES = Object.freeze([
   '.claude/**', 'CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', '.mcp.json',
   'instruction-and-rule-imports', 'ancestor-files', 'main-read-through',
