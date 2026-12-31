@@ -1673,6 +1673,14 @@ export const GetFailedRestoreHistorySchema = z.object({
     offset: z.number().int().min(0).optional(),
     limit: z.number().int().min(1).max(100).optional(),
 });
+// New session in the same folder/provider/model; transcript opt-in, predecessor unchanged.
+export const FailedRestoreNewThreadSchema = z.object({
+    type: z.literal('failed_restore_new_thread'),
+    sessionId: z.string().min(1).max(256),
+    failureId: z.string().min(1).max(256),
+    includeTranscript: z.boolean().optional(),
+    requestId: z.string().min(1).max(200).optional(),
+}).strip();
 // #9927: act on parked failed restores so they stop being announced on every
 // connect. Exactly one of `sessionId` (that parked entry) or `all: true`.
 //   - `acknowledge`: the failure stays parked (Control Room still lists it, Retry
@@ -2329,6 +2337,7 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
     RetryFailedRestoreSchema,
     GetFailedRestoreHistorySchema,
     FailedRestoreActionSchema,
+    FailedRestoreNewThreadSchema,
     ListArchivedSessionsSchema,
     GetArchivedSessionHistorySchema,
     DeleteArchivedSessionSchema,

@@ -27,3 +27,13 @@ it('round-trips optional startup provenance on failed-restore roster entries', (
   }
   assert.equal(ServerFailedRestoresListSchema.safeParse(roster([{ ...row, fromStartup: 'true' }])).success, false)
 })
+
+it('round-trips optional worktree ownership on failed-restore roster entries', () => {
+  const row = { sessionId: 'parked', name: 'Parked', provider: 'codex', errorCode: 'RESTORE_FAILED', errorMessage: 'fixture' }
+  const roster = restores => ({ type: 'failed_restores_list', generatedAt: 'now', restores })
+  for (const worktreeBacked of [true, false, undefined]) {
+    const entry = worktreeBacked === undefined ? row : { ...row, worktreeBacked }
+    assert.deepEqual(ServerFailedRestoresListSchema.parse(roster([entry])).restores, [entry])
+  }
+  assert.equal(ServerFailedRestoresListSchema.safeParse(roster([{ ...row, worktreeBacked: 'true' }])).success, false)
+})

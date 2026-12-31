@@ -4,11 +4,13 @@
  * longer announced) or discard them (dropped only once the session archive holds
  * their history, so the transcript stays readable there).
  *
- * Handles: failed_restore_action
+ * Handles: failed_restore_action, failed_restore_new_thread
  *
  * The roster, retry and history read for the same entries live in
  * session-handlers.js (#7625 / #8860).
  */
+import { authorizedFor } from '../connection-authority.js'
+import { allowsAutoAtAdmission } from '../handler-utils.js'
 import { isBoundClient } from '../environments/authority.js'
 import { canReceiveStartupRestoreReport } from '../ws-history.js'
 import { createLogger } from '../logger.js'
@@ -95,6 +97,36 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
   }
 }
 
+async function handleFailedRestoreNewThread(ws, client, msg, ctx) {
+  const validId = id => typeof id === 'string' && id.length > 0 && id.length <= SESSION_ID_MAX_CHARS
+  const sourceSessionId = validId(msg?.sessionId) ? msg.sessionId : ''
+  const reply = body => ctx.transport.send(ws, {
+    type: 'failed_restore_new_thread_result',
+    ...(typeof msg?.requestId === 'string' && msg.requestId.length > 0 && msg.requestId.length <= 200 ? { requestId: msg.requestId } : {}),
+    sourceSessionId,
+    ...body,
+  })
+  // Refuse before validation or lookup, exactly like failed_restore_action.
+  if (isBoundClient(client)) {
+    reply({ ok: false, refused: true, code: 'FAILED_RESTORE_NEW_THREAD_FORBIDDEN_BOUND_CLIENT',
+      message: 'Pairing-issued session tokens cannot start a new thread from a failed restore. Use a host-level (unbound) client.' })
+    return
+  }
+  if (!sourceSessionId || !validId(msg?.failureId) ||
+      (msg.includeTranscript !== undefined && typeof msg.includeTranscript !== 'boolean') ||
+      (msg.requestId !== undefined && (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > 200))) {
+    reply({ ok: false, code: 'FAILED_RESTORE_NEW_THREAD_INVALID',
+      message: 'failed_restore_new_thread requires sessionId and failureId (1–256 characters), optional boolean includeTranscript, and optional requestId (1–200 characters).' })
+    return
+  }
+  const result = await ctx.sessions.sessionManager.startNewThreadFromFailedRestore({
+    sessionId: sourceSessionId, failureId: msg.failureId, includeTranscript: msg.includeTranscript ?? false,
+  }, { isAuthorized: authorizedFor(ctx, client), allowAuto: allowsAutoAtAdmission(client, ctx.services?.config) })
+  if (result.ok) ctx.transport.broadcastSessionList()
+  reply(result)
+}
+
 export const failedRestoreHandlers = {
+  failed_restore_new_thread: handleFailedRestoreNewThread,
   failed_restore_action: handleFailedRestoreAction,
 }

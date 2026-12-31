@@ -1368,6 +1368,13 @@ export declare const GetFailedRestoreHistorySchema: z.ZodObject<{
     offset: z.ZodOptional<z.ZodNumber>;
     limit: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;
+export declare const FailedRestoreNewThreadSchema: z.ZodObject<{
+    type: z.ZodLiteral<"failed_restore_new_thread">;
+    sessionId: z.ZodString;
+    failureId: z.ZodString;
+    includeTranscript: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>;
 export declare const FailedRestoreActionSchema: z.ZodObject<{
     type: z.ZodLiteral<"failed_restore_action">;
     action: z.ZodEnum<{
@@ -2417,6 +2424,12 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
         failureId: z.ZodString;
     }, z.core.$strict>>>;
     all: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>, z.ZodObject<{
+    type: z.ZodLiteral<"failed_restore_new_thread">;
+    sessionId: z.ZodString;
+    failureId: z.ZodString;
+    includeTranscript: z.ZodOptional<z.ZodBoolean>;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;

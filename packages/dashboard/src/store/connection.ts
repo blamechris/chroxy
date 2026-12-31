@@ -1406,6 +1406,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   environments: [],
   environmentDestroyRefusals: {},
   // #7625: null = never asked; a snapshot with restores: [] = asked, nothing failed.
+  failedRestoreNewThreadPending: null,
+  failedRestoreNewThreadResult: null,
   failedRestoreActionAmbiguous: false,
   failedRestoresRetryAt: 0,
   failedRestoreActionPending: null,
@@ -2419,6 +2421,18 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     set({ failedRestoresLoading: true });
     if (!wsSend(socket, { type: 'list_failed_restores' })) {
       set({ failedRestoresLoading: false });
+      return false;
+    }
+    return true;
+  },
+
+  sendFailedRestoreNewThread: (sessionId, failureId, includeTranscript): boolean => {
+    const { socket, serverCapabilities, failedRestoreNewThreadPending } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreNewThreadV1 !== true || failedRestoreNewThreadPending) return false;
+    const requestId = `failed-restore-new-thread-${nextMessageId()}`;
+    set({ failedRestoreNewThreadPending: { sessionId, failureId, requestId }, failedRestoreNewThreadResult: null });
+    if (!wsSend(socket, { type: 'failed_restore_new_thread', sessionId, failureId, includeTranscript, requestId })) {
+      set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: { sourceSessionId: sessionId, ok: false, message: 'Could not send the new-thread request. Check the connection and try again.' } });
       return false;
     }
     return true;
@@ -4006,6 +4020,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreNewThreadResult: null,
       failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
@@ -4263,6 +4278,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `disconnect()` literal calls the pair "BOTH full-reset sites". The
       // transcript viewer is the same shape of omission: an overlay of a
       // conversation pulled from the old daemon, nulled by the other two.
+      failedRestoreNewThreadResult: null,
       failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
@@ -4507,6 +4523,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreNewThreadResult: null,
       failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
@@ -7296,7 +7313,7 @@ useConnectionStore.subscribe((state, previous) => {
 let failedRestoreRosterTimer: ReturnType<typeof setTimeout> | null = null;
 useConnectionStore.subscribe((state, previous) => {
   if (state.socket !== previous.socket || (state.connectionPhase !== previous.connectionPhase && state.connectionPhase !== 'connected')) {
-    useConnectionStore.setState({ failedRestoreActionPending: null, failedRestoresRetryAt: 0, failedRestoreActionAmbiguous: false, failedRestoresLoading: false });
+    useConnectionStore.setState({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: null, failedRestoreActionPending: null, failedRestoresRetryAt: 0, failedRestoreActionAmbiguous: false, failedRestoresLoading: false });
     return;
   }
   if (state.failedRestoresLoading === previous.failedRestoresLoading) return;
@@ -7305,4 +7322,22 @@ useConnectionStore.subscribe((state, previous) => {
   if (state.failedRestoresLoading) failedRestoreRosterTimer = setTimeout(() => {
     useConnectionStore.setState({ failedRestoresLoading: false });
   }, 30_000);
+});
+
+// Leave delivery margin beyond the server's 30s startup-settlement wait.
+// Correlation keeps stale replies from selecting an unrelated session.
+let failedRestoreNewThreadTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.failedRestoreNewThreadPending === previous.failedRestoreNewThreadPending) return;
+  if (failedRestoreNewThreadTimer !== null) clearTimeout(failedRestoreNewThreadTimer);
+  failedRestoreNewThreadTimer = null;
+  const pending = state.failedRestoreNewThreadPending;
+  if (!pending) return;
+  failedRestoreNewThreadTimer = setTimeout(() => {
+    if (useConnectionStore.getState().failedRestoreNewThreadPending !== pending) return;
+    useConnectionStore.setState({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: {
+      sourceSessionId: pending.sessionId, ok: false, code: 'FAILED_RESTORE_NEW_THREAD_TIMEOUT',
+      message: 'The new-thread request timed out. Check the session list before trying again; the new session may still be starting.',
+    } });
+  }, 60_000);
 });

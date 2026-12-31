@@ -1009,6 +1009,7 @@ export declare const ServerFailedRestoresListSchema: z.ZodObject<{
         permissionMode: z.ZodOptional<z.ZodNullable<z.ZodString>>;
         errorCode: z.ZodString;
         errorMessage: z.ZodString;
+        worktreeBacked: z.ZodOptional<z.ZodBoolean>;
         needsAttention: z.ZodOptional<z.ZodBoolean>;
         historyLength: z.ZodOptional<z.ZodNumber>;
         acknowledged: z.ZodOptional<z.ZodBoolean>;
@@ -1032,6 +1033,26 @@ export declare const ServerRetryFailedRestoreResultSchema: z.ZodObject<{
     code: z.ZodOptional<z.ZodString>;
     message: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
+/**
+ * Reply to an explicit failed-restore successor request; the predecessor stays parked.
+ * FAILED_RESTORE_NEW_THREAD_WORKTREE refuses a worktree-backed predecessor before
+ * creating a successor: the failed entry still owns that working directory.
+ */
+export declare const ServerFailedRestoreNewThreadResultSchema: z.ZodObject<{
+    type: z.ZodLiteral<"failed_restore_new_thread_result">;
+    requestId: z.ZodOptional<z.ZodString>;
+    ok: z.ZodBoolean;
+    sourceSessionId: z.ZodString;
+    sessionId: z.ZodOptional<z.ZodString>;
+    seed: z.ZodOptional<z.ZodObject<{
+        messagesIncluded: z.ZodNumber;
+        messagesTotal: z.ZodNumber;
+        bytes: z.ZodNumber;
+    }, z.core.$strict>>;
+    code: z.ZodOptional<z.ZodString>;
+    message: z.ZodOptional<z.ZodString>;
+    refused: z.ZodOptional<z.ZodBoolean>;
+}, z.core.$strict>;
 /**
  * #9927: the reply to `failed_restore_action`.
  *

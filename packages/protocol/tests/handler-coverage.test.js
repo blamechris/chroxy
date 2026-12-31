@@ -110,6 +110,7 @@ const INTENTIONALLY_UNHANDLED = new Set([
 // Key = message type, Value = which handler covers it.
 // ---------------------------------------------------------------------------
 const PLATFORM_SPECIFIC = {
+  failed_restore_new_thread_result: 'dashboard', // Failed-restore successor controls are dashboard-only.
   failed_restore_action_result: 'dashboard', // Failed-restore recovery actions; mobile controls are deferred.
   // #7107: both were SCHEMA-BACKED frames the ws-server.js roster did not list, so this guard never
   // asked about them. Listing them surfaced the gap: only the dashboard handles them (its billing

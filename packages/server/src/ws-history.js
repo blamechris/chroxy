@@ -1226,6 +1226,7 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // envelope and continue through the legacy input path.
     inputContextV1: true,
     failedRestoreActions: true,
+    failedRestoreNewThreadV1: true,
     failedRestoreActionRequestIdV1: true,
     // #7977 — `create_session` accepts a client `requestId` and echoes it on the
     // create-confirm `session_switched` and every error for that create. A client

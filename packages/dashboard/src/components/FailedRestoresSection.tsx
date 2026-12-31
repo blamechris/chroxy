@@ -46,9 +46,14 @@ function relativeAge(errorCode: string): string {
 }
 
 export function FailedRestoresSection() {
+  const [newThreadFor, setNewThreadFor] = useState<{ sessionId: string; failureId: string } | null>(null);
+  const [includeTranscript, setIncludeTranscript] = useState(false);
   const [confirmArchiveAll, setConfirmArchiveAll] = useState(false);
-  const { supported, ambiguous, actionPending, actionResult, snapshot, loading, connected, retrying, results, histories } = useConnectionStore(
+  const { newThreadSupported, newThreadPending, newThreadResult, supported, ambiguous, actionPending, actionResult, snapshot, loading, connected, retrying, results, histories } = useConnectionStore(
     useShallow((s) => ({
+      newThreadSupported: s.serverCapabilities?.failedRestoreNewThreadV1 === true,
+      newThreadPending: s.failedRestoreNewThreadPending,
+      newThreadResult: s.failedRestoreNewThreadResult,
       ambiguous: s.failedRestoreActionAmbiguous,
       supported: s.serverCapabilities?.failedRestoreActions === true,
       actionPending: s.failedRestoreActionPending,
@@ -70,12 +75,13 @@ export function FailedRestoresSection() {
   const requestFailedRestoreHistory = useConnectionStore((s) => s.requestFailedRestoreHistory);
   const closeFailedRestoreHistory = useConnectionStore((s) => s.closeFailedRestoreHistory);
 
+  const sendNewThread = useConnectionStore((s) => s.sendFailedRestoreNewThread);
   const sendAction = useConnectionStore((s) => s.sendFailedRestoreAction);
-  const actionDisabled = !connected || !!actionPending || ambiguous;
+  const actionDisabled = !connected || !!actionPending || !!newThreadPending || ambiguous;
   const refreshDisabled = loading || !connected;
 
   return (
-    <div className="fr-section" aria-busy={!!actionPending} data-testid="failed-restores-section">
+    <div className="fr-section" aria-busy={!!actionPending || !!newThreadPending} data-testid="failed-restores-section">
       <div className="fr-toolbar">
         <span className="fr-title">Failed restores</span>
         <button
@@ -163,6 +169,7 @@ export function FailedRestoresSection() {
                   </p>
                 ) : null}
                 <div className="fr-row-actions">
+                  {newThreadSupported && <button type="button" className="fr-history-btn" disabled={actionDisabled || busy || !r.failureId || r.worktreeBacked} aria-describedby={r.worktreeBacked ? `fr-new-thread-reason-${r.sessionId}` : undefined} onClick={() => { setNewThreadFor({ sessionId: r.sessionId, failureId: r.failureId! }); setIncludeTranscript(false); }}>Start a new thread</button>}
                   {supported && <>
                     <button type="button" className="fr-history-btn" aria-label={`Archive ${r.name}`} disabled={actionDisabled || busy} onClick={() => sendAction('discard', { sessionId: r.sessionId })}>Archive</button>
                     <button type="button" className="fr-history-btn" aria-label={`Acknowledge ${r.name}`} disabled={actionDisabled || busy || r.acknowledged || !r.failureId} onClick={() => sendAction('acknowledge', { targets: [{ sessionId: r.sessionId, failureId: r.failureId! }] })}>Acknowledge</button>
@@ -171,7 +178,7 @@ export function FailedRestoresSection() {
                     type="button"
                     className="fr-retry-btn"
                     onClick={() => sendRetryFailedRestore(r.sessionId)}
-                    disabled={busy || !connected || !!actionPending || ambiguous || r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING'}
+                    disabled={busy || actionDisabled || r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING'}
                     aria-describedby={r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING' ? `fr-retry-reason-${r.sessionId}` : undefined}
                     data-testid={`failed-restore-retry-${r.sessionId}`}
                   >
@@ -195,6 +202,17 @@ export function FailedRestoresSection() {
                     {historyOpen ? 'Hide history' : 'View history'}
                   </button>
                 </div>
+                {newThreadSupported && r.worktreeBacked && <p id={`fr-new-thread-reason-${r.sessionId}`} className="fr-empty">This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.</p>}
+                {newThreadSupported && !r.worktreeBacked && newThreadFor?.sessionId === r.sessionId && newThreadFor.failureId === r.failureId && (
+                  <div role="group" aria-label={`Start a new thread from ${r.name}`}>
+                    <p className="fr-empty">Start a NEW session in the same folder, with the same provider and model, without the old session&apos;s permissions. The failed entry stays in the list.</p>
+                    <label className="fr-transcript-option"><input type="checkbox" checked={includeTranscript} disabled={!!newThreadPending} onChange={(event) => setIncludeTranscript(event.target.checked)} />Send the old conversation&apos;s transcript with my first message</label>
+                    <button type="button" className="fr-history-btn" disabled={actionDisabled || busy || !r.failureId} onClick={() => { if (r.failureId && sendNewThread(newThreadFor.sessionId, newThreadFor.failureId, includeTranscript)) setNewThreadFor(null); }}>Confirm new thread</button>
+                    <button type="button" className="fr-history-btn" onClick={() => setNewThreadFor(null)}>Cancel</button>
+                  </div>
+                )}
+                {newThreadSupported && newThreadPending?.sessionId === r.sessionId && <p role="status" className="fr-empty">Starting a new thread…</p>}
+                {newThreadSupported && newThreadResult?.sourceSessionId === r.sessionId && !newThreadResult.ok && <p role="alert" className="fr-result-error">{newThreadResult.message ?? 'Could not start a new thread.'}</p>}
                 {historyOpen ? <FailedRestoreHistoryPanel sessionId={r.sessionId} /> : null}
               </li>
             );

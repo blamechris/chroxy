@@ -33,6 +33,11 @@ export declare function _worktreeMarkerIndex(dir: string): number;
  */
 export declare function _pathWithinPrefix(prefix: string, dir: string): boolean;
 /**
+ * If `dir` is inside a chroxy session worktree, return
+ * that worktree's top dir (`<root>/<id>`); else null. The root itself is not one.
+ */
+export declare function chroxyWorktreeTopDir(dir: string, env?: ProjectEnv): string | null;
+/**
  * Recover the owning repo PATH of a chroxy session worktree from its `.git` FILE:
  * `git worktree add` writes `gitdir: <repo>/.git/worktrees/<id>`, so the repo root
  * is three segments up. Returns null on any read/shape surprise — a tampered
