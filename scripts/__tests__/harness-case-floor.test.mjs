@@ -80,6 +80,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const GUARD_STARTED = Date.now()
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url))
 
 /**
@@ -124,7 +125,7 @@ const MIN_HARNESSES = 12
 
 
 /** One case per harness, plus the fixed cases below. */
-const FIXED_CASES = 25
+const FIXED_CASES = 31
 
 /**
  * WHAT COUNTS AS A SUBJECT, and why it is the shebang.
@@ -369,28 +370,43 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg) }
  * that was cut off. The outcome now carries `timedOut` and `signal`, and
  * assertGoesRed says which one it was.
  *
- * 120s is not "long enough that it never happens": it is the budget that fits
- * the job. The Scripts Tests job has timeout-minutes: 8 (480s; it was 5, see
- * #9461) and this step
- * starts 106-130s into it (measured on CI), so a genuinely wedged harness is
- * reported here, as a named timeout, at 130 + 120 + 2 (SIGKILL delay) + 5
- * (report grace) = 257s at the latest — 223s inside the job's 480s, before
- * GitHub cancels the job and
- * renders it as a failure with no diagnostic. 150s was the first value and it
- * put that figure at ~284s of what was then a 300s cap, with the arithmetic in this comment wrong
- * (2m07s + 150s is 4m37s, not the 4m17s it said). The relationship is now
- * ASSERTED against ci.yml by a case below rather than described, so a slower
- * setup or a raised budget cannot silently cross it. 120s is 2.2x the 54s
- * worst case measured alone and still clear of the 74s measured under 4-way
- * load.
+ * Keep the default at 120s. preview-daemon alone now exercises 357 lifecycle
+ * cases, including real persistence and ACP sessions: main's neutered runs took
+ * 90-104s on hosted Ubuntu and repeatedly crossed 120s (#10284). Its cases must
+ * all execute: stopping at the first floor diagnostic would hide a partially
+ * neutered counter later in the file. Only this harness gets 300s, and it starts
+ * first in the four-worker queue rather than waiting behind shorter harnesses.
+ * A clean local standalone run took 243s (357/357 passed), so 180s would not
+ * even cover that measured run. 300s retains 57s of local margin; the hosted
+ * 90-104s observations are faster, but the repeated 120s overruns need headroom.
+ *
+ * The Scripts Tests job has timeout-minutes: 14 (840s). On #10289's failing run
+ * 52955151554 this step started 333s into the job, not the old 106-130s. Reserve
+ * 400s for that start and a 390s guard window: the largest budget plus 90s
+ * for controls/queueing. Before launch each harness must fit its own budget
+ * inside that window: preview must start by 90s, a 120s harness by 270s.
+ * This is enforced before spawning, not just checked after a run. A timeout
+ * arrives by 400 + 90 + 300 + 2 (SIGKILL) + 5 (report grace) = 797s, leaving
+ * 43s inside the cap. Keeping 12 minutes would cancel the job 77s before
+ * this bound, hence the two-minute job increase (only preview gets more time).
+ * The arithmetic reads ci.yml and the largest harness budget, so changing
+ * either side cannot silently invalidate it.
  */
 const HARNESS_TIMEOUT_MS = 120_000
+const PREVIEW_HARNESS = 'scripts/__tests__/preview-daemon.test.sh'
+const HARNESS_TIMEOUT_OVERRIDES_MS = { [PREVIEW_HARNESS]: 300_000 }
+const harnessBudgetMs = (path) => HARNESS_TIMEOUT_OVERRIDES_MS[path] ?? HARNESS_TIMEOUT_MS
+const prioritizeHarnesses = (harnesses) => [...harnesses].sort((a, b) => harnessBudgetMs(b.path) - harnessBudgetMs(a.path))
 /** Delay between SIGTERM and SIGKILL to the harness's process group. */
 const KILL_DELAY_MS = 2_000
 /** After a timeout, how long to wait for the pipes to close before reporting anyway. */
 const REPORT_GRACE_MS = 5_000
-/** Where in the job this step starts, worst case measured on CI (106-130s). The job's cap is read from ci.yml below. */
-const STEP_START_WORST_MS = 130_000
+/** Observed 333s on hosted Ubuntu; retain 67s of setup headroom. */
+const STEP_START_WORST_MS = 400_000
+/** Headroom for controls/queueing before the longest harness starts. */
+const LAUNCH_ALLOWANCE_MS = 90_000
+const LARGEST_HARNESS_BUDGET_MS = Math.max(HARNESS_TIMEOUT_MS, ...Object.values(HARNESS_TIMEOUT_OVERRIDES_MS))
+const HARNESS_WINDOW_MS = LAUNCH_ALLOWANCE_MS + LARGEST_HARNESS_BUDGET_MS
 
 /**
  * Run a child to completion or to its timeout and report HOW it ended.
@@ -409,6 +425,9 @@ const runCore = (cmd, args, cwd, timeoutMs, env) => new Promise((resolve) => {
   let timedOut = false
   let spawnFailed = false
   let finished = false
+  let floorMs = null
+  let exitMs = null
+  let closeMs = null
   const killGroup = (sig) => { try { process.kill(-child.pid, sig) } catch { /* already gone */ } }
   const finish = (code, signal, extra = '') => {
     if (finished) return
@@ -423,10 +442,15 @@ const runCore = (cmd, args, cwd, timeoutMs, env) => new Promise((resolve) => {
     const pipesReleased = !child.stdout || (child.stdout.destroyed && child.stderr.destroyed)
     // `code` is null when a signal ended the child. Keep it null rather than
     // coercing it to 1: a signal and an exit are different facts.
-    resolve({ code, signal, timedOut, spawnFailed, pipesReleased, budgetMs: timeoutMs, ms: Date.now() - started, out: out + extra })
+    resolve({ code, signal, timedOut, spawnFailed, pipesReleased, budgetMs: timeoutMs, ms: Date.now() - started, floorMs, exitMs, closeMs, out: out + extra })
   }
-  child.stdout.on('data', (d) => { out += d })
-  child.stderr.on('data', (d) => { out += d })
+  const collect = (d) => {
+    out += d
+    if (floorMs === null && out.match(FLOOR_LINE)) floorMs = Date.now() - started
+  }
+  child.stdout.on('data', collect)
+  child.stderr.on('data', collect)
+  child.on('exit', () => { exitMs = Date.now() - started })
   const term = setTimeout(() => {
     timedOut = true
     killGroup('SIGTERM')
@@ -439,6 +463,7 @@ const runCore = (cmd, args, cwd, timeoutMs, env) => new Promise((resolve) => {
   }, timeoutMs)
   child.on('error', (err) => { spawnFailed = true; finish(1, null, `spawn failed: ${err.message}`) })
   child.on('close', (code, signal) => {
+    closeMs = Date.now() - started
     killGroup('SIGKILL') // anything the harness left behind
     finish(code, signal)
   })
@@ -605,7 +630,7 @@ const neuterAndRun = async ({ path: relPath, interpreter }) => {
   try {
     writeFileSync(copy, neutered)
     // The interpreter the FILE declared, not one derived from its extension.
-    const outcome = await run(isShell ? 'bash' : process.execPath, [copy], dirname(abs))
+    const outcome = await run(isShell ? 'bash' : process.execPath, [copy], dirname(abs), harnessBudgetMs(relPath))
     return { substitutions, ...outcome, neutered, src }
   } finally {
     rmSync(copy, { force: true })
@@ -636,9 +661,11 @@ const assertGoesRed = ({ substitutions, code, signal, timedOut, spawnFailed, bud
   assert(!spawnFailed,
     `${label}: FAILED TO SPAWN — the harness never started, so nothing about its floor was measured. ` +
     `Output tail: ${tail}`)
+  const floorObserved = Boolean(out.match(FLOOR_LINE))
   assert(!timedOut,
-    `${label}: KILLED BY TIMEOUT after ${Math.round(ms / 1000)}s (signal ${signal ?? 'none'}), before it reached its ` +
-    `floor — this is the harness being slow or wedged, not its floor failing to fire. Budget is ` +
+    `${label}: KILLED BY TIMEOUT after ${Math.round(ms / 1000)}s (signal ${signal ?? 'none'}), ` +
+    (floorObserved ? 'after its floor diagnostic; exit or stdio close was still pending. ' : 'before it reached its floor. ') +
+    'This is the harness being slow or wedged, not its floor failing to fire. Budget is ' +
     `${Math.round(budgetMs / 1000)}s per harness. Output tail: ${tail}`)
   assert(signal === null || signal === undefined,
     `${label}: KILLED BY SIGNAL ${signal} after ${Math.round(ms / 1000)}s without a timeout — something outside ` +
@@ -753,6 +780,8 @@ controlDirForSweep = CONTROL_DIR
  * exists to be the ONLY reason its assertion fires.
  *
  *   floored       prints the line, exits 1              -> accepted
+ *   slow-exit     prints the line, delays, exits 1      -> accepted after exit/close
+ *   floor-then-wedged prints the line, never exits      -> rejected: timeout after floor
  *   unfloored     no floor at all                       -> rejected: no floor line
  *   toothless     prints the line, exits 0 anyway       -> rejected: exit code
  *                 (#7646's "demoted to a warning")
@@ -792,6 +821,8 @@ controlDirForSweep = CONTROL_DIR
  */
 const CONTROL_MODES = {
   floored: { verdict: 'accept' },
+  'slow-exit': { verdict: 'accept' },
+  'floor-then-wedged': { verdict: 'reject', because: 'timeout after the floor', mentions: 'after its floor diagnostic', bounded: 'group' },
   unfloored: { verdict: 'reject', because: 'no floor line' },
   toothless: { verdict: 'reject', because: 'exit code' },
   undercount: { verdict: 'reject', because: 'ran is not zero' },
@@ -834,6 +865,7 @@ const controlHarness = (mode, pidfile) => {
   const preamble = {
     // The pid goes to a file so the test can prove the grandchild is gone.
     wedged: `sleep 600 & echo $! > "${pidfile}"; wait`,
+    'floor-then-wedged': `${floorLine('0', '3')}; sleep 600 & echo $! > "${pidfile}"; wait`,
     // setsid() via perl (not every setsid binary exists on macOS). Its stdout
     // and stderr are the harness's, so it holds the pipes open after the kill.
     // It execs node, not sleep: on macOS `ps` hides a SIP-protected binary's
@@ -862,7 +894,7 @@ const controlHarness = (mode, pidfile) => {
     const emit = mode === 'doubled' ? `${line}\n  ${line}` : line
     body = `if [ "$((PASS + FAIL))" -ne "$EXPECTED_CASES" ] || [ ${mode === 'undercount' ? 1 : 0} -eq 1 ]; then
   ${emit}
-  ${mode === 'toothless' ? ': # prints, but does not exit' : 'exit 1'}
+  ${mode === 'toothless' ? ': # prints, but does not exit' : mode === 'slow-exit' ? 'sleep 0.2; exit 1' : 'exit 1'}
 fi`
   }
   return `#!/usr/bin/env bash
@@ -901,7 +933,7 @@ const runControl = async (mode) => {
   writeFileSync(np, neutered)
   // A wedged control must not wait out the real budget: 3s is ample for bash to
   // start and print nothing, and it is the timeout path that is under test.
-  const timeoutMs = (mode === 'wedged' || mode === 'straggler') ? CONTROL_TIMEOUT_MS : HARNESS_TIMEOUT_MS
+  const timeoutMs = (mode === 'wedged' || mode === 'straggler' || mode === 'floor-then-wedged') ? CONTROL_TIMEOUT_MS : HARNESS_TIMEOUT_MS
   // A run() that never reports (a fallback delay mutated to hours) would hang
   // this guard instead of failing it — catalogue entry 17's shape — so the
   // wait itself has a deadline.
@@ -957,6 +989,10 @@ for (const [mode, spec] of Object.entries(CONTROL_MODES)) {
         assert(!spec.mentions || why.includes(spec.mentions),
           `the "${mode}" control was rejected, but not for the stated reason: expected the message to say ` +
           `"${spec.mentions}", got: ${why}`)
+      }
+      if (mode === 'slow-exit') {
+        assert(r.floorMs !== null && r.exitMs >= r.floorMs + 100 && r.closeMs >= r.exitMs && !r.timedOut,
+          `must wait for the slow exit AND stdio close after the floor: ${JSON.stringify({ floorMs: r.floorMs, exitMs: r.exitMs, closeMs: r.closeMs })}`)
       }
       if (spec.bounded === 'group') {
         assert(r.ms < r.budgetMs + 4_500,
@@ -1215,10 +1251,10 @@ await test('the worst-case timeout path fits inside the Scripts Tests job timeou
   const m = /^ {4}timeout-minutes:[ \t]*(\d+)[ \t]*$/m.exec(block)
   assert(m, 'the Scripts Tests job declares no timeout-minutes this guard can read')
   const jobMs = Number(m[1]) * 60_000
-  const worst = STEP_START_WORST_MS + HARNESS_TIMEOUT_MS + KILL_DELAY_MS + REPORT_GRACE_MS
+  const worst = STEP_START_WORST_MS + HARNESS_WINDOW_MS + KILL_DELAY_MS + REPORT_GRACE_MS
   assert(worst < jobMs,
     `a wedged harness would be reported at ${worst / 1000}s (step start ${STEP_START_WORST_MS / 1000}s + budget ` +
-    `${HARNESS_TIMEOUT_MS / 1000}s + kill ${KILL_DELAY_MS / 1000}s + grace ${REPORT_GRACE_MS / 1000}s), not before ` +
+    `${LARGEST_HARNESS_BUDGET_MS / 1000}s + controls/queue ${LAUNCH_ALLOWANCE_MS / 1000}s + kill ${KILL_DELAY_MS / 1000}s + grace ${REPORT_GRACE_MS / 1000}s), not before ` +
     `the job's ${jobMs / 1000}s timeout cancels it with no diagnostic. Lower the budget or raise timeout-minutes.`)
 })
 
@@ -1228,23 +1264,70 @@ rmSync(CONTROL_DIR, { recursive: true, force: true })
 // ---------------------------------------------------------------------------
 // One case per harness. Run with bounded concurrency: serially this is the sum
 // of every harness's runtime (bump-version.test.sh alone is ~20s), which is
-// real wall clock on a job with an eight-minute cap.
+// real wall clock on a job with a fourteen-minute cap.
 // ---------------------------------------------------------------------------
 
 const subjects = roster.filter((h) => !selfMatches.includes(h.path))
+await test('only preview-daemon receives the 300s harness budget', () => {
+  assert(subjects.filter((h) => h.path === PREVIEW_HARNESS).length === 1, 'preview-daemon must be in the live roster exactly once')
+  for (const h of subjects) {
+    const expected = h.path === PREVIEW_HARNESS ? 300_000 : 120_000
+    assert(harnessBudgetMs(h.path) === expected, `${h.path}: expected ${expected}ms, got ${harnessBudgetMs(h.path)}ms`)
+  }
+  assert(harnessBudgetMs('other/preview-daemon.test.sh') === 120_000, 'the override must match the entire path')
+})
+await test('preview-daemon launches first without reordering the other harnesses', () => {
+  const input = [{ path: 'first.test.sh' }, { path: PREVIEW_HARNESS }, { path: 'last.test.sh' }]
+  const ordered = prioritizeHarnesses(input)
+  assert(ordered[0] === input[1] && ordered[1] === input[0] && ordered[2] === input[2], 'longest budget must launch first; ties retain roster order')
+  assert(input[0].path === 'first.test.sh', 'scheduling must not mutate the roster')
+})
 const CONCURRENCY = 4
-const queue = [...subjects]
+const queue = prioritizeHarnesses(subjects)
 let slowest = null
+let latestFinishBoundMs = 0
+const assertLaunchFits = (launchMs, path) => {
+  const latest = HARNESS_WINDOW_MS - harnessBudgetMs(path)
+  assert(launchMs <= latest,
+    `${path}: launch at ${launchMs}ms exceeds its ${latest}ms launch allowance; ` +
+    'refusing to launch beyond the measured job budget. Remeasure before increasing the allowance.')
+}
+await test('a late queued harness fails by name before it can consume its timeout', () => {
+  assertLaunchFits(90_000, PREVIEW_HARNESS)
+  assert(rejectionOfThunk(() => assertLaunchFits(90_001, PREVIEW_HARNESS)) !== null, 'preview must reserve its full 300s')
+  assertLaunchFits(270_000, 'on-time-harness')
+  const why = rejectionOfThunk(() => assertLaunchFits(270_001, 'late-harness'))
+  assert(why !== null && why.includes('late-harness: launch') && why.includes('refusing to launch'),
+    `must reject a late launch by name, got: ${why}`)
+})
 const worker = async () => {
   for (let h = queue.shift(); h !== undefined; h = queue.shift()) {
-    const result = await neuterAndRun(h)
-    if (!slowest || result.ms > slowest.ms) slowest = { path: h.path, ms: result.ms }
-    await test(`${h.path} goes red when its cases stop counting`, () => assertGoesRed(result, h.path))
-    await test(`${h.path} leaves no process alive`, () => assertNoLeak(result, h.path))
+    let result = null
+    await test(`${h.path} goes red when its cases stop counting`, async () => {
+      const launchMs = Date.now() - GUARD_STARTED
+      latestFinishBoundMs = Math.max(latestFinishBoundMs, launchMs + harnessBudgetMs(h.path))
+      assertLaunchFits(launchMs, h.path)
+      result = await neuterAndRun(h)
+      if (h.path === PREVIEW_HARNESS) {
+        const stamp = (ms) => ms === null ? 'pending' : `+${ms}ms`
+        process.stdout.write(`${h.path}: launch +${launchMs}ms from guard entry; floor ${stamp(result.floorMs)}; exit ${stamp(result.exitMs)}; close ${stamp(result.closeMs)} from launch\n`)
+      }
+      if (!slowest || result.ms > slowest.ms) slowest = { path: h.path, ms: result.ms, budgetMs: result.budgetMs }
+      assert(result.budgetMs === harnessBudgetMs(h.path), `${h.path}: run used ${result.budgetMs}ms, expected ${harnessBudgetMs(h.path)}ms`)
+      assertGoesRed(result, h.path)
+    })
+    await test(`${h.path} leaves no process alive`, () => {
+      assert(result !== null, `${h.path}: no run completed, so its process cleanup was not proven`)
+      assertNoLeak(result, h.path)
+    })
   }
 }
 
 await Promise.all(Array.from({ length: CONCURRENCY }, worker))
+await test('every harness can finish within the job-budget window', () => {
+  assert(latestFinishBoundMs <= HARNESS_WINDOW_MS,
+    `latest deadline at ${latestFinishBoundMs}ms exceeds ${HARNESS_WINDOW_MS}ms; remeasure the job budget before increasing this window`)
+})
 
 // --- summary ---------------------------------------------------------------
 const ran = pass + fail
@@ -1254,7 +1337,7 @@ process.stdout.write(`\n${pass} passed, ${fail} failed\n`)
 // a harness creeping toward the budget shows up here, releases before it flakes.
 if (slowest) {
   process.stdout.write(`slowest harness: ${slowest.path} ${Math.round(slowest.ms / 1000)}s ` +
-    `of a ${HARNESS_TIMEOUT_MS / 1000}s budget\n`)
+    `of a ${slowest.budgetMs / 1000}s budget\n`)
 }
 let broken = false
 if (fail > 0) {

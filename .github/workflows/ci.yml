@@ -1770,9 +1770,11 @@ jobs:
   scripts-tests:
     name: Scripts Tests
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
-    # #9461 / #9758 — allow cold npm ci and ~25 more preview persistence cases
-    # on top of the former 8-minute budget (including post-step cleanup stalls).
-    timeout-minutes: 12
+    # #9461 / #9758 — allow cold npm ci and preview persistence cases.
+    # #10284 — only preview-daemon's floor probe gets 300s (local standalone:
+    # 243s for 357 cases). The guard asserts 400s setup + 90s controls/queue +
+    # 300s probe + 7s termination/reporting = 797s < 840s; 12 minutes cannot fit it.
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
