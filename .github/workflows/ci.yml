@@ -149,12 +149,11 @@ permissions:
 # rather than hardcoding `npm` — a new job that hardcodes it silently re-adds a
 # 521 MB per-job download, so `ci-npm-cache-routing.test.js` fails the build on it.
 #
-# The macOS desktop job uses the separate self-hosted macOS runner and routes on
-# the same boolean inline in its `if:` (it has no shared `runs-on` array, so it
-# is not a `runner-target` consumer). Server Windows Tests runs directly on
+# The macOS desktop job runs on GitHub-hosted macos-15 for every event, including
+# fork PRs, without consuming `runner-target`. Server Windows Tests runs directly on
 # GitHub-hosted `windows-latest` for every event (#10016), matching release.yml.
-# The Windows desktop Rust build stays same-repo-only on `chroxy-win`, mirroring
-# the macOS desktop job. `winrunner` remains available with its existing trust
+# The Windows desktop Rust build stays same-repo-only on `chroxy-win`.
+# `winrunner` remains available with its existing trust
 # routing, but neither Windows job currently consumes it. After the Linux runner
 # was bumped to 24GB (#6046),
 # Store Core Tests and App Tests moved to the self-hosted pool (their blocker was
@@ -1462,31 +1461,28 @@ jobs:
 
   desktop-tests:
     name: Desktop Rust Tests
-    # Runs on the self-hosted macOS runner (Apple Silicon) to avoid GitHub-hosted
-    # macOS minutes (billed at 10x ubuntu). SECURITY: this repo is public, so the
-    # job is gated to same-repo events only — fork PRs must NOT execute on the
-    # self-hosted host. A fork PR touching desktop code simply skips this job
-    # (maintainer can validate it locally / on a hosted re-run if needed).
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 15
+    # GitHub-hosted macOS is free for this public repo and runs for every event.
+    # Public-repo PR code must not run on a personal machine: the old fork guard
+    # lived in the PR's own copy of this workflow. Use a disposable hosted runner
+    # and persist-credentials: false so checkout leaves no credentials behind.
+    # Start without a cargo cache: the old key was shared with the self-hosted
+    # MacBook, and restoring that cache on hosted macOS broke the Tauri build.
+    runs-on: macos-15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: packages/desktop/src-tauri
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
-      - name: Cache cargo registry and build
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/desktop/src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('packages/desktop/src-tauri/Cargo.lock') }}
 
       - name: Create stub resource directories for Tauri build script
         run: mkdir -p server-bundle ../dist
@@ -1515,18 +1511,17 @@ jobs:
         # count floor is the same guard tool-layout.test.mjs carries — a run that
         # reports zero or dropped tests must not read as green.
         #
-        # NODE_OPTIONS forces the TAP reporter: this job runs on the self-hosted
-        # macOS pool with no setup-node, so it gets the host's system Node (26),
-        # which prints the `spec` reporter even when piped. assert-test-count then
-        # finds no TAP summary and fails. The flag rides in the ENV, not argv, so
+        # NODE_OPTIONS explicitly selects the TAP reporter for assert-test-count,
+        # independent of the Node runtime's default reporter. This job pins Node
+        # 22 via setup-node. The flag rides in the ENV, not argv, so
         # the step keeps the `node <file>` shape the registration guard credits.
         working-directory: packages/desktop
         env:
           NODE_OPTIONS: --test-reporter=tap
         run: |
           set -o pipefail
-          node scripts/__tests__/derive-server-lockfile.test.mjs | tee /tmp/chroxy-derive-lockfile.tap
-          node ../../scripts/lib/assert-test-count.mjs --min 19 cat /tmp/chroxy-derive-lockfile.tap > /dev/null
+          node scripts/__tests__/derive-server-lockfile.test.mjs | tee "$RUNNER_TEMP/chroxy-derive-lockfile.tap"
+          node ../../scripts/lib/assert-test-count.mjs --min 19 cat "$RUNNER_TEMP/chroxy-derive-lockfile.tap" > /dev/null
 
       - name: Run find-macho.mjs tests
         # #7986 — the extension-less Mach-O detector that closes the hole in
@@ -1540,7 +1535,7 @@ jobs:
         # Same shape as the derive-server-lockfile.mjs step above, for the
         # same reasons: invoked BY NAME with plain `node` so
         # ci-scripts-tests-registration.test.js sees it wired, NODE_OPTIONS
-        # forces the TAP reporter on this job's unmanaged system Node, and the
+        # explicitly selects the TAP reporter for the count check, and the
         # count floor is the guard against a run that silently drops tests.
         #
         # #7986 review N7: --min matches the sibling derive-server-lockfile.mjs
@@ -1555,8 +1550,8 @@ jobs:
           NODE_OPTIONS: --test-reporter=tap
         run: |
           set -o pipefail
-          node scripts/__tests__/find-macho.test.mjs | tee /tmp/chroxy-find-macho.tap
-          node ../../scripts/lib/assert-test-count.mjs --min 36 cat /tmp/chroxy-find-macho.tap > /dev/null
+          node scripts/__tests__/find-macho.test.mjs | tee "$RUNNER_TEMP/chroxy-find-macho.tap"
+          node ../../scripts/lib/assert-test-count.mjs --min 36 cat "$RUNNER_TEMP/chroxy-find-macho.tap" > /dev/null
 
       - name: Prove npm ci accepts the derived server lockfile (#7985)
         # Stages packages/server/package.json and derives the lockfile with the

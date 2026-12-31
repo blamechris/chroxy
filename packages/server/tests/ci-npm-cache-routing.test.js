@@ -307,11 +307,12 @@ describe('CI npm cache routing (#7383)', () => {
  * This block exists because the first version of this fix did exactly what
  * MEMORY records as the repo's recurring miss: corrected the roster it was
  * looking at and walked past the entry one file over. `maestro-nightly.yml`
- * pins `[self-hosted, macOS, ARM64, chroxy-mac]` and was hardcoding `cache: npm`
+ * then pinned `[self-hosted, macOS, ARM64, chroxy-mac]` and was hardcoding `cache: npm`
  * with a live 1.86 GB entry, restored over a ~/.npm measured at 4.8 GB on that
  * very runner — the identical defect, invisible to a ci.yml-scoped guard, and
  * invisible to the sibling `ci-cache-key.test.js` for the same reason (it also
- * carried the bare `package-lock.json` key that test forbids).
+ * carried the bare `package-lock.json` key that test forbids). That nightly now
+ * runs on GitHub-hosted macos-15; the self-hosted defect remains a regression case.
  *
  * A workflow-scoped guard would have to be rewritten every time the class turns
  * up somewhere new. This one is scoped to the DEFECT: any setup-node step whose
