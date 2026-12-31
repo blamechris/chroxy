@@ -1,12 +1,20 @@
 /** The remaining investigation bounds; the two slowest scenarios live in separate files. */
 
-import { afterEach } from 'node:test'
+import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { cleanupTmp, cleanupVariants } from './helpers/harness.js'
-import { NATIVE, at, drive, edit, makeWorld, perTick, proves, readsOf, running } from './helpers/investigation-world.js'
+import { REAL, cleanupTmp, cleanupVariants, mustKill } from './helpers/harness.js'
+import { NATIVE, at, drive, edit, makeWorld, perTick, readsOf, running } from './helpers/investigation-world.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
+
+const proves = (name, check, mutants = {}) =>
+  describe(name, () => {
+    it('holds on the real code', async () => {
+      await check(REAL)
+    })
+    for (const [label, edits] of Object.entries(mutants)) it(`mutant "${label}" fails it`, () => mustKill(check, label, edits))
+  })
 
 proves(
   'bounds: a source whose every session fails is one investigation and its reads do not grow with the sessions',

@@ -14,12 +14,20 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { parsedSpecifiers, stripCommentsParsed } from './helpers/import-scan.js'
-import { HOUR, MIN, SRC, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, entry, must, rig } from './helpers/harness.js'
+import { HOUR, MIN, SRC, STATE_SOURCE, T0, REAL, cleanupTmp, cleanupVariants, entry, must, mustKill, rig } from './helpers/harness.js'
 
-import { ACTIVITY, NATIVE, NO_GONE, PLAIN, SOURCE, at, drive, edit, klass, makeAdapter, makeWorld, proves, readsOf, rungNames, running } from './helpers/investigation-world.js'
+import { ACTIVITY, NATIVE, NO_GONE, PLAIN, SOURCE, at, drive, edit, klass, makeAdapter, makeWorld, readsOf, rungNames, running } from './helpers/investigation-world.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
+
+const proves = (name, check, mutants = {}) =>
+  describe(name, () => {
+    it('holds on the real code', async () => {
+      await check(REAL)
+    })
+    for (const [label, edits] of Object.entries(mutants)) it(`mutant "${label}" fails it`, () => mustKill(check, label, edits))
+  })
 
 // ───────────────────────── the five triggers ─────────────────────────
 

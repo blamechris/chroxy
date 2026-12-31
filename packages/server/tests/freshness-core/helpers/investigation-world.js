@@ -1,19 +1,12 @@
 /**
  * Shared world and drive helpers for the investigation suites. Importing this
- * module registers no tests; each test file calls proves and owns its cleanup.
+ * module registers no tests. Each test file defines its own `proves`, because
+ * node:test attributes a test to the file that calls describe(), and the
+ * Windows runner checks that set against its derived test files.
  */
 
-import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { FIXTURE_CAPS, MIN, REAL, T0, crashAsFailure, mustKill, rig } from './harness.js'
-
-export const proves = (name, check, mutants = {}) =>
-  describe(name, () => {
-    it('holds on the real code', async () => {
-      await check(REAL)
-    })
-    for (const [label, edits] of Object.entries(mutants)) it(`mutant "${label}" fails it`, () => mustKill(check, label, edits))
-  })
+import { FIXTURE_CAPS, MIN, T0, crashAsFailure, rig } from './harness.js'
 
 export const edit = (file, from, to) => ({ file, from, to })
 export const SOURCE = 'fx'

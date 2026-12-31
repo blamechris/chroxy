@@ -1,12 +1,20 @@
 /** The paid-recheck budget scenario has its own per-file timeout budget. */
 
-import { afterEach } from 'node:test'
+import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { cleanupTmp, cleanupVariants } from './helpers/harness.js'
-import { ACTIVITY, at, drive, edit, makeWorld, perTick, proves, running } from './helpers/investigation-world.js'
+import { REAL, cleanupTmp, cleanupVariants, mustKill } from './helpers/harness.js'
+import { ACTIVITY, at, drive, edit, makeWorld, perTick, running } from './helpers/investigation-world.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
+
+const proves = (name, check, mutants = {}) =>
+  describe(name, () => {
+    it('holds on the real code', async () => {
+      await check(REAL)
+    })
+    for (const [label, edits] of Object.entries(mutants)) it(`mutant "${label}" fails it`, () => mustKill(check, label, edits))
+  })
 
 proves(
   'bounds: rechecks that need their own read draw on their own budget, never on the cycles, and all get a turn',

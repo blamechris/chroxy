@@ -1,12 +1,20 @@
 /** The many-session cycle budget scenario has its own per-file timeout budget. */
 
-import { afterEach } from 'node:test'
+import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { cleanupTmp, cleanupVariants } from './helpers/harness.js'
-import { at, drive, edit, forSession, makeWorld, perTick, proves, running } from './helpers/investigation-world.js'
+import { REAL, cleanupTmp, cleanupVariants, mustKill } from './helpers/harness.js'
+import { at, drive, edit, forSession, makeWorld, perTick, running } from './helpers/investigation-world.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
+
+const proves = (name, check, mutants = {}) =>
+  describe(name, () => {
+    it('holds on the real code', async () => {
+      await check(REAL)
+    })
+    for (const [label, edits] of Object.entries(mutants)) it(`mutant "${label}" fails it`, () => mustKill(check, label, edits))
+  })
 
 proves(
   'bounds: many stale sessions are investigated at most the budget per tick, one per session, two cycles per onset, first cycles first',
