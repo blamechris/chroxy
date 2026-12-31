@@ -334,7 +334,7 @@ describe('copy integration and remaining namespaces', () => {
     // Reading never discards a deny; the next locked write drops one whose worktree is gone.
     assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny'), true)
     await untrustFolder(root)
-    assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny'), false)
+    assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny' && r.path === work), false)
     git(main, 'worktree', 'add', '-qb', 'replacement', work)
     assert.equal(state().status, 'trusted')
   })

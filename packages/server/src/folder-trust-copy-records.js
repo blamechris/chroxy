@@ -18,5 +18,6 @@ export function validCopyRecord(r) {
   }
   return copySetDigest(set.entries) === set.digest
 }
-export const recordKey = (r) => `${r.v === 3 ? r.kind : 'direct'}:${r.path}`
+// A path can hold several denies: one per worktree identity revoked there.
+export const recordKey = (r) => `${r.v === 3 ? r.kind : 'direct'}:${r.path}${r.kind === 'deny' ? `:${r.worktreeId}` : ''}`
 export const recordsKey = (records) => JSON.stringify(records)

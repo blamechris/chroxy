@@ -72,7 +72,7 @@ it('item 2: legacy untrust revokes copy trust and its reply agrees with resoluti
   assert.equal((await untrustFolder(work)).status, getFolderTrustState(work).status)
   assert.equal(loadFolderTrustRecords().some((r) => r.v === 2 && r.path === work), false)
   assert.equal((await untrustFolder(main)).ok, true)
-  assert.equal(loadFolderTrustRecords().some((r) => r.path === main), false)
+  assert.equal(loadFolderTrustRecords().some((r) => r.kind !== 'deny' && r.path === main), false)
   assert.equal(getFolderTrustState(main).status, 'untrusted')
 })
 
@@ -134,7 +134,7 @@ it('item 3: only positively removed admin entries are pruned on a locked write',
   git(main, 'worktree', 'prune')
   assert.ok(loadFolderTrustRecords().some((r) => r.kind === 'deny'), 'loading preserves well-formed records')
   await untrustFolder(main)
-  assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny'), false)
+  assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny' && r.path === work), false)
   git(main, 'worktree', 'add', '-qb', 'replacement', work)
   await approve()
   assert.equal(getFolderTrustState(work).status, 'trusted')
@@ -465,11 +465,69 @@ it('revoking an unproved worktree of a main that is not approved yet is kept by 
   assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
 })
 
-it('revoking an ordinary folder saves no deny', async () => {
+it('revoking a main folder from a worktree saves no deny; approving it again restores its copies', async () => {
+  await approve()
+  await untrustFolder(main, { scope: 'main' })
+  assert.deepEqual(loadFolderTrustRecords(), [])
+  await approve()
+  assert.equal(getFolderTrustState(work).via, 'copy')
+})
+
+it('revoking a main folder in its own session ends its copies; approving it again restores them', async () => {
   await approve()
   await untrustFolder(main)
-  assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny'), false)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'main_untrusted')
+  await approve()
+  assert.equal(getFolderTrustState(main).status, 'trusted')
+  assert.equal(getFolderTrustState(work).via, 'copy')
 })
+
+it('a stale registration in another repository cannot take over or end a revocation', async () => {
+  await approve()
+  const other = join(root, 'other')
+  git(root, 'clone', '-q', main, other)
+  git(other, 'worktree', 'add', '-qb', 'stale', join(root, 'elsewhere'))
+  const slot = join(other, '.git/worktrees/elsewhere')
+  put(slot, 'gitdir', `${join(work, '.git')}\n`)
+  await approve(other)
+  const pointer = fs.readFileSync(join(work, '.git'))
+  fs.unlinkSync(join(work, '.git'))
+  await untrustFolder(work)
+  put(work, '.git', pointer)
+  fs.rmSync(slot, { recursive: true })
+  await untrustFolder(other)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+})
+
+it('a second worktree revoked at the same path keeps its own deny', async () => {
+  await approve()
+  await untrustFolder(work)
+  const first = loadFolderTrustRecords().find((r) => r.kind === 'deny')
+  git(main, 'worktree', 'move', work, join(root, 'moved'))
+  git(main, 'worktree', 'add', '-qb', 'second', work)
+  await untrustFolder(work)
+  assert.equal(loadFolderTrustRecords().filter((r) => r.kind === 'deny' && r.path === work).length, 2)
+  git(main, 'worktree', 'remove', '--force', join(root, 'moved'))
+  await untrustFolder(main, { scope: 'main' })
+  await approve()
+  assert.equal(loadFolderTrustRecords().some((r) => r.worktreeId === first.worktreeId), false)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+})
+
+for (const nested of ['.claude', '.CLAUDE']) {
+  it(`a ${nested} folder inside rules keeps the rules checks`, async () => {
+    for (const dir of [main, work]) put(dir, `.claude/rules/${nested}/r.md`, '@../../../payload.txt')
+    for (const dir of [main, work]) put(dir, 'payload.txt', 'approved')
+    await approve()
+    assert.equal(getFolderTrustState(work).via, 'copy')
+    put(work, 'payload.txt', 'changed')
+    assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'copy_differs')
+    put(work, 'payload.txt', 'approved')
+    put(work, `.claude/rules/${nested}/.git/index`, fs.readFileSync(join(main, '.git/index')))
+    put(work, `.claude/rules/${nested}/.git/r.md`, 'hidden')
+    assert.equal(getFolderTrustState(work).status, 'untrusted')
+  })
+}
 
 it('a bound client gets the trust status and nothing about the approval', () => {
   const frame = { type: 'folder_trust_state', sessionId: 'w', status: 'trusted', appliesFrom: 'restart', launchedWithProject: false, via: 'copy', approvedAt: 'x', copyPolicy: 3, anythingAddedLater: 1 }

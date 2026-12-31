@@ -815,7 +815,9 @@ describe('trust store', () => {
     const result = await untrustFolder(cwd)
     assert.equal(result.status, 'untrusted')
     assert.equal(isFolderTrusted(cwd), false)
-    assert.deepEqual(loadFolderTrustRecords(), [])
+    assert.deepEqual(loadFolderTrustRecords().filter((r) => r.kind !== 'deny'), [])
+    assert.equal((await trust(cwd)).status, 'trusted')
+    assert.equal(loadFolderTrustRecords().length, 1, 'trusting again clears the saved revocation')
   })
 
   it('a trust change invalidates the scan cache at once', async () => {

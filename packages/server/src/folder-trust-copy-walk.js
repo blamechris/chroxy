@@ -121,7 +121,8 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     // The user's own folder loads for every session. A link to it from a checkout does not get this pass.
     if (path === userPath || (real === userDir && !st.isSymbolicLink())) return
     const name = fold(basename(path))
-    const parts = name === '.claude' ? [] : [...(context.claudeParts ?? []), name]
+    // Path below the OUTERMOST .claude: a nested one is still inside the outer rules or skills.
+    const parts = !context.inClaude && name === '.claude' ? [] : [...(context.claudeParts ?? []), name]
     const inClaude = context.inClaude || name === '.claude'
     const selected = context.selected || inClaude || instructions.has(name) || name === '.mcp.json'
     if (name === '.git') {

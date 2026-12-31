@@ -1,5 +1,5 @@
 /** A checkout supplies only a pointer. Trust comes from the main admin back-link. */
-import { lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { lstatSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { copyIO } from './folder-trust-copy-io.js'
 
@@ -88,31 +88,11 @@ export function hasWorktreeDeny(records, path, proof) {
   })
 }
 
-const isAbsent = (error) => error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
-
-/** The identity to save when `path` is revoked, or null for a folder that is not a
- * worktree. A failed proof must not make a revocation temporary, so this also asks each
- * approved main folder which worktrees it owns, and denies by path when unsure.
+/** The deny to save when `path` is revoked. A proved worktree is denied by identity, so
+ * the deny follows a move and ends with the worktree. Anything else is denied by path until
+ * it is trusted again: a check that fails today may pass tomorrow, so a failure is never
+ * a reason to save nothing.
  */
-export function worktreeIdForDeny(path, records, platform = process.platform) {
-  if (platform === 'win32') return null // copies are never trusted there
-  const proof = proveWorktree(path)
-  if (proof) return proof.worktreeId
-  let unsure = false
-  for (const main of records.filter((r) => r.kind === 'copyset').map((r) => r.path)) {
-    const slots = join(main, '.git', 'worktrees')
-    let names = []
-    try { names = readdirSync(slots) } catch (error) { unsure ||= !isAbsent(error) }
-    for (const name of names) {
-      try {
-        const admin = join(realpathSync.native(slots), name)
-        const back = resolve(admin, pathText(copyIO().read(join(admin, 'gitdir'), 4096, true)))
-        if (dirname(back) !== path && realpathSync.native(dirname(back)) !== path) continue
-        const st = lstatSync(join(admin, 'gitdir'), { bigint: true })
-        return `${admin}:${st.dev}:${st.ino}:${st.birthtimeNs}`
-      } catch (error) { unsure ||= !isAbsent(error) }
-    }
-  }
-  try { unsure ||= !lstatSync(join(path, '.git')).isDirectory() } catch (error) { unsure ||= !isAbsent(error) }
-  return unsure ? 'unverified' : null
+export function denyFor(path) {
+  return { v: 3, kind: 'deny', path, worktreeId: proveWorktree(path)?.worktreeId ?? 'unverified' }
 }

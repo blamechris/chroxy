@@ -52,11 +52,11 @@ pruning; a temporary proof failure is never evidence of replacement.
 
 Primary-only trust handlers accept optional `copyDigest`, `target: main`, and
 untrust `scope: copy|main`. The main path is derived by the server, never accepted
-from a client. Omitted scope behaves like `copy` for a worktree: it removes
-direct approval and denies inheritance. If the worktree cannot be proved at that
-moment, the approved main folders' own worktree lists identify it; when that is also
-unsure, the path itself is denied until it is trusted again. For other folders it
-keeps the existing direct-record removal behavior. Untrusting main preserves direct worktree approvals. Main changes
+from a client. Omitted scope behaves like `copy`: it removes direct approval and
+saves a deny. A proved worktree is denied by identity, so the deny follows a move and
+ends with the worktree. Any other folder, including a worktree that cannot be proved
+at that moment, is denied by path until it is trusted again; that deny does not follow
+a move. Untrusting main preserves direct worktree approvals. Main changes
 notify dependent sessions on success and failure. Cached dependencies retain at
 most 1,024 sessions and are pruned against the live session list on broadcast.
 Bound clients receive the session's
