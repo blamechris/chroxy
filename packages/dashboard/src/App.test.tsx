@@ -250,7 +250,7 @@ vi.mock('./store/connection', async () => {
     permissionModesByProvider: {},
     serverErrors: [],
     createFailures: [],
-    createConfirmedIds: [],
+    createConfirmedSessions: {},
     connectionRetryCount: 0,
     terminalRawBuffer: '',
     // #5206 — mirror the real default (session-close confirmation on).
@@ -4160,7 +4160,7 @@ describe('App', () => {
         sessions: oneSessionWithCwd,
         activeSessionId: 's1',
         hostStatus: snapshotWithInvestigate(),
-        createSession: vi.fn(() => true),
+        createSession: vi.fn(() => 'dialog-create'),
       }
     }
 
@@ -4178,7 +4178,7 @@ describe('App', () => {
     // Drive the mocked modal's onCreate seam → App.handleCreateSession, which
     // flips isCreatingSession and lets the create-confirm effect run.
     function confirmServerSession(rerender: ReturnType<typeof render>['rerender']) {
-      stateOverrides = { ...stateOverrides, activeSessionId: 's-new', sessions: [
+      stateOverrides = { ...stateOverrides, activeSessionId: 's-new', createConfirmedSessions: { 'dialog-create': 's-new' }, sessions: [
         ...oneSessionWithCwd, { ...oneSessionWithCwd[0], sessionId: 's-new', name: 'New' },
       ] }
       rerender(<App />)
@@ -4198,6 +4198,69 @@ describe('App', () => {
       if (crClose) fireEvent.click(crClose)
       return screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
     }
+
+    it.each([null, 'Repository template'])('#10238 leaves an unrelated switch alone, then stages the own create seed (%s)', (preset) => {
+      const sendInput = vi.fn()
+      const takePendingServerSeed = vi.fn((id: string) => id === 's-new' ? preset : 'Wrong-session preset')
+      stateOverrides = { ...connectedState(), createSession: vi.fn(() => 'dialog-create'), sendInput, takePendingServerSeed }
+      const { rerender } = render(<App />)
+      stashSeedViaInvestigate()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      stateOverrides = {
+        ...stateOverrides,
+        activeSessionId: 'unrelated',
+        sessions: [...oneSessionWithCwd, { ...oneSessionWithCwd[0], sessionId: 'unrelated', name: 'Unrelated' }],
+        createConfirmedSessions: { 'other-create': 'unrelated' },
+      }
+      rerender(<App />)
+      expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
+      expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+      expect(takePendingServerSeed).not.toHaveBeenCalled()
+      expect(viewSessionComposer().value).toBe('')
+      expect(sendInput).not.toHaveBeenCalled()
+
+      stateOverrides = {
+        ...stateOverrides,
+        activeSessionId: 's-new',
+        sessions: [...(stateOverrides.sessions as typeof oneSessionWithCwd), { ...oneSessionWithCwd[0], sessionId: 's-new', name: 'New' }],
+        createConfirmedSessions: { 'other-create': 'unrelated', 'dialog-create': 's-new' },
+      }
+      rerender(<App />)
+      expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+      expect(takePendingServerSeed).toHaveBeenCalledExactlyOnceWith('s-new')
+      expect(viewSessionComposer().value).toBe(preset ?? REASON)
+      fireEvent.change(viewSessionComposer(), { target: { value: 'Edited first message' } })
+      expect(viewSessionComposer().value).toBe('Edited first message')
+      expect(sendInput).not.toHaveBeenCalled()
+
+      stateOverrides = { ...stateOverrides, activeSessionId: 'unrelated' }
+      rerender(<App />)
+      expect(viewSessionComposer().value).toBe('')
+      stateOverrides = { ...stateOverrides, activeSessionId: 's-new' }
+      rerender(<App />)
+      expect(viewSessionComposer().value).toBe('Edited first message')
+    })
+
+    it('#10238 stages a confirmation only in its returned session when another session is currently active', () => {
+      const sendInput = vi.fn()
+      stateOverrides = { ...connectedState(), createSession: vi.fn(() => 'dialog-create'), sendInput }
+      const { rerender } = render(<App />)
+      stashSeedViaInvestigate()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      // The create's reply and a subsequent switch were processed before React rendered.
+      stateOverrides = {
+        ...stateOverrides, activeSessionId: 'unrelated',
+        sessions: [...oneSessionWithCwd, ...['unrelated', 's-new'].map(sessionId => ({ ...oneSessionWithCwd[0], sessionId, name: sessionId }))],
+        createConfirmedSessions: { 'dialog-create': 's-new' },
+      }
+      rerender(<App />)
+      expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+      expect(viewSessionComposer().value).toBe('')
+      stateOverrides = { ...stateOverrides, activeSessionId: 's-new' }
+      rerender(<App />)
+      expect(viewSessionComposer().value).toBe(REASON)
+      expect(sendInput).not.toHaveBeenCalled()
+    })
 
     it('positive control: Investigate → create seeds the composer with the reason', () => {
       stateOverrides = connectedState()
@@ -4397,7 +4460,7 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     actual.useConnectionStore.setState({
       socket: { readyState: WebSocket.OPEN, send } as unknown as WebSocket,
-      createRecentIds: [], createInFlight: [], createConfirmedIds: [], createFailures: [],
+      createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
     })
     try {
       stateOverrides = { ...freshConnectedState(() => true), createSession: actual.useConnectionStore.getState().createSession }
@@ -4532,11 +4595,11 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
 
     // Another caller's confirmed create must not dismiss this dialog.
-    stateOverrides = { ...stateOverrides, activeSessionId: 'other', createConfirmedIds: ['other-create'] }
+    stateOverrides = { ...stateOverrides, activeSessionId: 'other', createConfirmedSessions: { 'other-create': 'other' } }
     rerender(<App />)
     expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
 
-    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedIds: ['other-create', 'dialog-create'] }
+    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedSessions: { 'other-create': 'other', 'dialog-create': 'created' } }
     rerender(<App />)
     expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
   })
@@ -4551,12 +4614,12 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Daemon-wide error')
     expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
 
-    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedIds: [] }
+    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedSessions: {} }
     rerender(<App />)
     expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
 
     // No active-session or spinner change: confirmation alone must run the effect.
-    stateOverrides = { ...stateOverrides, createConfirmedIds: ['dialog-create'] }
+    stateOverrides = { ...stateOverrides, createConfirmedSessions: { 'dialog-create': 'created' } }
     rerender(<App />)
     expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
   })

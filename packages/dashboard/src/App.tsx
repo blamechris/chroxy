@@ -327,7 +327,7 @@ export function App() {
   const availableProviders = useConnectionStore(s => s.availableProviders)
   const serverErrors = useConnectionStore(s => s.serverErrors)
   const createFailures = useConnectionStore(s => s.createFailures)
-  const createConfirmedIds = useConnectionStore(s => s.createConfirmedIds)
+  const createConfirmedSessions = useConnectionStore(s => s.createConfirmedSessions)
   const infoNotifications = useConnectionStore(s => s.infoNotifications ?? [])
   const connectionError = useConnectionStore(s => s.connectionError)
   const credentialRecoveryRequired = useConnectionStore(s => s.credentialRecoveryRequired)
@@ -1063,7 +1063,6 @@ export function App() {
   // state) so it survives without re-renders and is read at the transition.
   const pendingSeedPromptRef = useRef<string | null>(null)
   const pendingSeedIsExplicitRef = useRef(false)
-  const creatingFromSessionIdsRef = useRef<Set<string> | null>(null)
 
   // #5217 — single owner of the create-session picker open path. Every opener
   // routes through this so none can diverge on the three things that must stay
@@ -1621,9 +1620,8 @@ export function App() {
 
   // Close on confirmation even if an earlier error stopped the spinner (#9787).
   useEffect(() => {
-    const confirmed = dialogCreateIdRef.current !== null && createConfirmedIds?.includes(dialogCreateIdRef.current)
-    if ((isCreatingSession || confirmed) && activeSessionId && creatingFromSessionIdsRef.current &&
-        !creatingFromSessionIdsRef.current.has(activeSessionId)) {
+    const sessionId = dialogCreateIdRef.current ? createConfirmedSessions?.[dialogCreateIdRef.current] : undefined
+    if (sessionId) {
       dialogCreateIdRef.current = null
       setShowCreateSession(false)
       setIsCreatingSession(false)
@@ -1642,19 +1640,20 @@ export function App() {
       // Investigate/summarize seed (#5202/#5547). Either way the seed is staged
       // EDITABLE (never auto-sent) via the same draft-ref path.
       const takeSeed = useConnectionStore.getState().takePendingServerSeed
-      const serverSeed = typeof takeSeed === 'function' ? takeSeed(activeSessionId) : null
+      const serverSeed = typeof takeSeed === 'function' ? takeSeed(sessionId) : null
       const seed = pendingSeedIsExplicitRef.current ? pendingSeedPromptRef.current : serverSeed || pendingSeedPromptRef.current
-      creatingFromSessionIdsRef.current = null
       pendingSeedIsExplicitRef.current = false
       if (seed) {
-        inputDraftsRef.current.set(activeSessionId, seed)
-        syncRestoredComposer(activeSessionId)
-        setInputDraftValue(seed)
+        inputDraftsRef.current.set(sessionId, seed)
+        if (activeSessionId === sessionId) {
+          syncRestoredComposer(sessionId)
+          setInputDraftValue(seed)
+        }
         setControlRoomActive(false)
         pendingSeedPromptRef.current = null
       }
     }
-  }, [activeSessionId, isCreatingSession, createConfirmedIds])
+  }, [activeSessionId, isCreatingSession, createConfirmedSessions])
 
   // Show the create's own refusal in the modal when creating (#9740). Only a
   // refusal the store attributed to THIS dialog's create counts (see
@@ -2708,10 +2707,7 @@ export function App() {
   const handleCreateSession = useCallback((data: CreateSessionData) => {
     setSessionCreateError(null)
     // A sent request is not a confirmation. Keep the old composer's draft
-    // intact until the server selects a newly-created session, rather than
-    // consuming the seed immediately against the currently active id.
-    creatingFromSessionIdsRef.current = new Set(sessions.map((session) => session.sessionId))
-    if (activeSessionId) creatingFromSessionIdsRef.current.add(activeSessionId)
+    // intact until the server confirms this request id and its session id.
     // #6285 — only latch the "Creating…" spinner when the request actually went
     // on the wire. createSession is a silent no-op when the socket is closed; if
     // we latched unconditionally the spinner would wedge forever (no
@@ -2725,10 +2721,9 @@ export function App() {
       setIsCreatingSession(true)
     } else {
       dialogCreateIdRef.current = null
-      creatingFromSessionIdsRef.current = null
       setSessionCreateError('Connection lost — try again')
     }
-  }, [createSession, sessions, activeSessionId])
+  }, [createSession])
 
   const handlePlanApprove = useCallback(() => {
     sendInput('approve')
@@ -4058,7 +4053,7 @@ export function App() {
         onTranscriptViewerClose={closeTranscriptViewer}
         onTranscriptViewerRetry={requestConversationTranscript}
         showCreateSession={showCreateSession}
-        onCreateSessionClose={() => { setShowCreateSession(false); setIsCreatingSession(false); setSessionCreateError(null); dialogCreateIdRef.current = null; pendingSeedPromptRef.current = null; pendingSeedIsExplicitRef.current = false; creatingFromSessionIdsRef.current = null }}
+        onCreateSessionClose={() => { setShowCreateSession(false); setIsCreatingSession(false); setSessionCreateError(null); dialogCreateIdRef.current = null; pendingSeedPromptRef.current = null; pendingSeedIsExplicitRef.current = false }}
         onCreateSessionClearError={() => setSessionCreateError(null)}
         onCreateSession={handleCreateSession}
         createSessionInitialCwd={pendingCwd}

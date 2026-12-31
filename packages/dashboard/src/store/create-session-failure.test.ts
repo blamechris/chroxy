@@ -17,7 +17,7 @@ async function setup() {
     url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket,
   })
   useConnectionStore.setState({
-    socket, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedIds: [], createFailures: [],
+    socket, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
   })
   const state = () => useConnectionStore.getState()
   /** Send a create; return the id it carried on the wire (and the id the store returned). */
@@ -38,7 +38,7 @@ afterEach(async () => {
   const { _testMessageHandler } = await import('./message-handler')
   _testMessageHandler.clearContext()
   useConnectionStore.setState({
-    socket: null, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedIds: [], createFailures: [],
+    socket: null, serverErrors: [], createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
   })
 })
 
@@ -59,7 +59,7 @@ describe('create dialog failure source (#9740)', () => {
       const before = {
         createRecentIds: state().createRecentIds,
         createInFlight: state().createInFlight,
-        createConfirmedIds: state().createConfirmedIds,
+        createConfirmedSessions: state().createConfirmedSessions,
         createFailures: state().createFailures,
       }
       send.mockImplementationOnce(() => { throw new Error('socket is closing') })
@@ -164,22 +164,37 @@ describe('create dialog failure source (#9740)', () => {
     expect(dialogSees(id)).toBeNull()
   })
 
+  it('#10238 records the session returned by each create echo and ignores unrelated switches', async () => {
+    const { handle, state, create } = await setup()
+    const dialog = create()
+    const other = create()
+    handle({ type: 'session_switched', sessionId: 'selected-elsewhere' })
+    handle({ type: 'session_switched', sessionId: 'unknown', requestId: 'unknown-create' })
+    expect(state().createInFlight).toEqual([dialog, other])
+    handle({ type: 'session_switched', sessionId: 'other-session', requestId: other })
+    expect(state().createConfirmedSessions).toEqual({ [other]: 'other-session' })
+    expect(state().createInFlight).toEqual([dialog])
+    handle({ type: 'session_switched', sessionId: 'dialog-session', requestId: dialog })
+    expect(state().createConfirmedSessions).toEqual({ [other]: 'other-session', [dialog]: 'dialog-session' })
+    expect(state().createInFlight).toEqual([])
+  })
+
   it('records the echoed confirmation even after an id-less error (#9787)', async () => {
     const { handle, state, create } = await setup()
     const id = create()
     handle({ type: 'server_error', message: 'Daemon-wide error', recoverable: true })
     expect(state().createInFlight).toEqual([])
     handle({ type: 'session_switched', sessionId: 'created', requestId: 'unrelated' })
-    expect(state().createConfirmedIds ?? []).not.toContain(id)
+    expect(state().createConfirmedSessions).not.toHaveProperty(id)
     handle({ type: 'session_switched', sessionId: 'created', requestId: id })
-    expect(state().createConfirmedIds).toContain(id)
+    expect(state().createConfirmedSessions).toEqual({ [id]: 'created' })
     for (let i = 0; i < 8; i++) create()
-    expect(state().createConfirmedIds).toEqual([])
+    expect(state().createConfirmedSessions).toEqual({})
     const next = create()
     handle({ type: 'session_switched', sessionId: 'next', requestId: next })
-    expect(state().createConfirmedIds).toEqual([next])
+    expect(state().createConfirmedSessions).toEqual({ [next]: 'next' })
     state().disconnect()
-    expect(state().createConfirmedIds).toEqual([])
+    expect(state().createConfirmedSessions).toEqual({})
   })
 
   it('disconnect clears the tracking', async () => {

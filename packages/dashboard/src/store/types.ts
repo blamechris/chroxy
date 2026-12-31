@@ -1750,8 +1750,8 @@ export interface ConnectionState {
   // disconnect clears all tracking, including confirmed ids.
   createRecentIds: string[];
   createInFlight: string[];
-  // #9787: echoed successes, retained even after an id-less error ended the spinner.
-  createConfirmedIds: string[];
+  // Echoed create request id → returned session id; retained even after an error ended the spinner.
+  createConfirmedSessions: Record<string, string>;
   createFailures: CreateFailure[];
 
   // Info-level notifications (update available, etc.) — last 10

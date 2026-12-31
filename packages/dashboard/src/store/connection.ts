@@ -1497,7 +1497,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   serverErrors: [],
   createRecentIds: [],
   createInFlight: [],
-  createConfirmedIds: [],
+  createConfirmedSessions: {},
   createFailures: [],
   infoNotifications: [],
   sessionNotifications: [],

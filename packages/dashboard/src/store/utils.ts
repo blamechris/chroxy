@@ -535,7 +535,7 @@ export function createEmptyInFlightMarkers() {
     // reconnect, and an earlier refusal must not survive that connection.
     createRecentIds: [] as string[],
     createInFlight: [] as string[],
-    createConfirmedIds: [] as string[],
+    createConfirmedSessions: {} as ConnectionState['createConfirmedSessions'],
     createFailures: [] as ConnectionState['createFailures'],
     // #5277: an in-flight cancel_activity's ack/failure is socket-scoped. The
     // tree re-seeds from activity_snapshot on resubscribe.
