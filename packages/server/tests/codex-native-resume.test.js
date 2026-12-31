@@ -348,6 +348,60 @@ async function createManaged(f, mgr) {
 }
 
 describe('native settings runtime-info updates (#10208)', () => {
+  for (const failure of ['false', 'throw', 'missing']) it(`keeps nativeResume unavailable after a ${failure} settings save and recovers after success (#10244)`, async () => {
+    const f = fixture(); let s
+    try {
+      let snapshot, failSave = false, saveCalls = 0
+      const persist = () => {
+        saveCalls++
+        if (failSave) {
+          if (failure === 'throw') throw new Error('settings save failed')
+          return false
+        }
+        snapshot = structuredClone(s.nativeResumeState)
+        return true
+      }
+      s = f.session({ nativeResumePersist: persist })
+      await s.start()
+      const client = f.clients.at(-1), request = client.request
+      let turnNumber = 0
+      client.request = async (method, params) => method === 'turn/start'
+        ? { turn: { id: `turn-save-${++turnNumber}` } }
+        : request(method, params)
+      const updates = []
+      s.on('provider_runtime_info_changed', () => {
+        updates.push({ available: s.providerRuntimeCapabilities.nativeResume, snapshot: structuredClone(snapshot) })
+      })
+      assert.equal(s.setModel('gpt-changed'), true)
+      assert.equal(s.setThinkingLevel('low'), true)
+      await s.sendMessage('change model and effort')
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false)
+      assert.equal(persist(), true, 'save the unverified dispatched settings')
+      failSave = true
+      if (failure === 'missing') s._nativeResumePersist = null
+      const beforeSave = saveCalls
+      f.response({ ...f.echo, thread: { ...f.echo.thread, model: 'gpt-changed', reasoningEffort: 'low' } })
+      client.emit('notification', { method: 'turn/completed', params: { turn: { id: s._activeTurn.turnId, status: 'completed' } } })
+      await settle()
+      assert.equal(f.calls.filter(([method]) => method === 'thread/read').length, 1)
+      assert.equal(saveCalls - beforeSave, failure === 'missing' ? 0 : 1)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false, 'failed save must leave native resume unavailable')
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+      assert.deepEqual(updates.map(update => update.available), [false], 'failed save must not announce availability')
+      assert.throws(() => validateLocator(snapshot, 'approve'), { code: 'CODEX_NATIVE_SETTINGS_UNKNOWN' })
+      failSave = false
+      s._nativeResumePersist = persist
+      await s.sendMessage('retry saving observed settings')
+      client.emit('notification', { method: 'turn/completed', params: { turn: { id: s._activeTurn.turnId, status: 'completed' } } })
+      await settle()
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, true)
+      assert.deepEqual(updates.map(update => update.available), [false, true])
+      assert.equal(updates[1].snapshot.settingsVerified, true, 'save must precede the positive capability event')
+      assert.equal(updates[1].snapshot.model.observed, 'gpt-changed')
+      assert.equal(updates[1].snapshot.effort.observed, 'low')
+      assert.equal(validateLocator(snapshot, 'approve').settingsVerified, true)
+    } finally { await s?.destroy(); f.cleanup() }
+  })
   for (const kind of ['model', 'effort']) it(`refreshes after a refused ${kind} change restores verified settings`, async () => {
     const f = fixture(); let s
     try {
