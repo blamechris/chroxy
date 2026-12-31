@@ -2637,10 +2637,10 @@ export class ClaudeByokSession extends BaseSession {
         childTerminatedReason = e.terminatedReason || child._toolAbortReason()
       }
       if (e?.fatal === false) {
-        if (!childWarnings.has(e.code)) {
-          childWarnings.set(e.code, e.message || 'subagent warning')
-          // The dashboard safely ignores unknown nested event types. Keep
-          // warnings separate from failures; the Task result carries the note.
+        const key = e.code ?? e.message
+        if (!childWarnings.has(key)) {
+          childWarnings.set(key, e.message || 'subagent warning')
+          // Forward the live warning and retain its note in the final summary.
           this._emitAgentEvent(toolUseId, 'warning', e)
         }
         return

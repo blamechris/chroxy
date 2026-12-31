@@ -24,6 +24,20 @@ describe('ToolBubble', () => {
     result: 'file contents here',
   }
 
+  it('shows a live warning under the expanded Task without marking it failed (#10274)', () => {
+    const { rerender } = render(<ToolBubble toolName="Task" toolUseId="task-a" />)
+    fireEvent.click(screen.getByTestId('tool-bubble-task-a'))
+    rerender(<ToolBubble toolName="Task" toolUseId="task-a" childAgentEvents={[
+      { type: 'warning', payload: { message: 'Tool round limit reached.', fatal: false } },
+      { type: 'warning', payload: { message: '  ' } },
+    ]} />)
+    const task = screen.getByTestId('tool-bubble-task-a')
+    expect(screen.getByTestId('child-agent-events-task-a')).toHaveTextContent('Warning: Tool round limit reached.')
+    expect(screen.getAllByRole('status')).toHaveLength(1)
+    expect(task).not.toHaveClass('tool-bubble--error')
+    expect(screen.getByTestId('tool-bubble-pulse-task-a')).toBeInTheDocument()
+  })
+
   it('renders tool name and input summary', () => {
     render(<ToolBubble {...baseProps} />)
     expect(screen.getByText('Read')).toBeInTheDocument()

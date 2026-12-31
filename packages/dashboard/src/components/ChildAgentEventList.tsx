@@ -3,7 +3,7 @@
  *
  * Renders the nested per-event timeline inside a Task tool_call bubble
  * when the dispatched subagent has emitted intermediate progress
- * (`tool_start` / `tool_result` / `tool_input_delta` / `stream_delta`)
+ * (`tool_start` / `tool_result` / `tool_input_delta` / `stream_delta` / `warning`)
  * via the server's `agent_event` re-emit path.
  *
  * Design:
@@ -157,9 +157,11 @@ interface ChildPermissionRow {
 function reduceEvents(events: ChildAgentEvent[]): {
   tools: ChildToolRow[]
   assistantText: string
+  warnings: string[]
   permissions: ChildPermissionRow[]
 } {
   const tools: ChildToolRow[] = []
+  const warnings: string[] = []
   const byId = new Map<string, ChildToolRow>()
   const permissions: ChildPermissionRow[] = []
   const permById = new Map<string, ChildPermissionRow>()
@@ -219,6 +221,8 @@ function reduceEvents(events: ChildAgentEvent[]): {
       row.result = result
       row.hasResult = true
       row.resultIsError = p.isError === true && !wasTurnTerminated(p.terminatedReason)
+    } else if (ev.type === 'warning') {
+      if (typeof p.message === 'string' && p.message.trim()) warnings.push(p.message)
     } else if (ev.type === 'stream_delta') {
       const delta = typeof p.delta === 'string' ? p.delta : null
       if (delta) {
@@ -282,7 +286,7 @@ function reduceEvents(events: ChildAgentEvent[]): {
     // styled row in the JSX — a generic "unknown event" line would just
     // be noise to users.
   }
-  return { tools, assistantText, permissions }
+  return { tools, warnings, assistantText, permissions }
 }
 
 export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEventListProps) {
@@ -300,6 +304,7 @@ export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEvent
 
   if (
     reduced.tools.length === 0
+    && reduced.warnings.length === 0
     && !reduced.assistantText
     && reduced.permissions.length === 0
   ) {
@@ -316,6 +321,11 @@ export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEvent
       <div className="child-agent-event-list-header" data-testid="child-agent-events-header">
         Subagent progress
       </div>
+      {reduced.warnings.map((message, index) => (
+        <div key={index} className="child-agent-warning" role="status">
+          Warning: {message}
+        </div>
+      ))}
       {reduced.tools.map((row) => {
         const isExpanded = !!expanded[row.toolUseId]
         const summary = getInputSummary(row.input)

@@ -4,7 +4,7 @@
  * React Native port of the dashboard's `ChildAgentEventList` (#5016).
  * Renders the nested per-event timeline inside a Task tool_call bubble
  * when the dispatched subagent has emitted intermediate progress
- * (`tool_start` / `tool_result` / `tool_input_delta` / `stream_delta`)
+ * (`tool_start` / `tool_result` / `tool_input_delta` / `stream_delta` / `warning`)
  * via the server's `agent_event` re-emit path.
  *
  * The reducer (`reduceEvents`) is a verbatim port of the dashboard's
@@ -72,8 +72,10 @@ interface ChildToolRow {
 function reduceEvents(events: ChildAgentEvent[]): {
   tools: ChildToolRow[];
   assistantText: string;
+  warnings: string[];
 } {
   const tools: ChildToolRow[] = [];
+  const warnings: string[] = [];
   const byId = new Map<string, ChildToolRow>();
   let assistantText = '';
   let lastStreamMessageId: string | null = null;
@@ -127,6 +129,8 @@ function reduceEvents(events: ChildAgentEvent[]): {
       }
       row.result = result;
       row.hasResult = true;
+    } else if (ev.type === 'warning') {
+      if (typeof p.message === 'string' && p.message.trim()) warnings.push(p.message);
     } else if (ev.type === 'stream_delta') {
       const delta = typeof p.delta === 'string' ? p.delta : null;
       if (delta) {
@@ -145,7 +149,7 @@ function reduceEvents(events: ChildAgentEvent[]): {
     }
     // Unknown types fall through silently and are NOT rendered.
   }
-  return { tools, assistantText };
+  return { tools, warnings, assistantText };
 }
 
 export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEventListProps) {
@@ -156,7 +160,7 @@ export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEvent
     setExpanded((s) => ({ ...s, [id]: !s[id] }));
   };
 
-  if (reduced.tools.length === 0 && !reduced.assistantText) {
+  if (reduced.tools.length === 0 && reduced.warnings.length === 0 && !reduced.assistantText) {
     // The parent ToolBubble only mounts us when there is at least one
     // event; this branch is the safety-net for an all-empty payload.
     return null;
@@ -167,6 +171,11 @@ export function ChildAgentEventList({ events, parentToolUseId }: ChildAgentEvent
       <Text style={styles.header} testID="child-agent-events-header">
         Subagent progress
       </Text>
+      {reduced.warnings.map((message, index) => (
+        <Text key={index} style={styles.warning} accessibilityLiveRegion="polite">
+          {`Warning: ${message}`}
+        </Text>
+      ))}
       {reduced.tools.map((row) => {
         const isExpanded = !!expanded[row.toolUseId];
         const summary =
@@ -288,6 +297,15 @@ const styles = StyleSheet.create({
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     marginTop: 4,
     lineHeight: 16,
+  },
+  warning: {
+    color: COLORS.accentOrange,
+    backgroundColor: COLORS.accentOrangeLight,
+    borderRadius: 6,
+    paddingVertical: 5,
+    paddingHorizontal: 8,
+    fontSize: 12,
+    lineHeight: 18,
   },
   streamText: {
     color: COLORS.textSecondary,

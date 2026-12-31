@@ -271,9 +271,9 @@ function configureTask(parent, configureChild = () => {}) {
   }
 }
 
-function executeTask(parent) {
+function executeTask(parent, id = 'task') {
   return parent._executeToolBlock({
-    block: { type: 'tool_use', id: 'task', name: 'Task', input: { prompt: 'work' } },
+    block: { type: 'tool_use', id, name: 'Task', input: { prompt: 'work' } },
     messageId: 'parent', decision: { behavior: 'allow' },
   })
 }
@@ -354,6 +354,32 @@ describe('A: Task non-fatal warnings (#10267)', () => {
       })))
       assert.equal(events.some((e) => e.name === 'error'), false, 'warnings do not become parent failures')
     })
+  })
+
+  it('deduplicates uncoded warnings by message independently for sibling Tasks (#10274)', async (t) => {
+    const parent = sessionFor(t)
+    const events = capture(parent)
+    configureTask(parent, (child) => {
+      child.on('stream_delta', () => {
+        for (const message of ['First warning.', 'Second warning.', 'First warning.']) {
+          child.emit('error', { fatal: false, message })
+        }
+      })
+    })
+    parent._client = { messages: { stream: () => stream('completed') } }
+    const ids = ['task-a', 'task-b']
+    const results = await Promise.all(ids.map((id) => executeTask(parent, id)))
+    for (const [index, id] of ids.entries()) {
+      const warnings = events.filter((e) => e.name === 'agent_event' &&
+        e.payload.parentToolUseId === id && e.payload.type === 'warning')
+      assert.deepEqual(warnings.map((e) => e.payload.payload.message), ['First warning.', 'Second warning.'])
+      const expected = `${PARTIAL}\n\nNote: First warning.\n\nNote: Second warning.`
+      assert.equal(results[index].is_error, false)
+      assert.equal(results[index].content, expected)
+      const emitted = events.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === id)
+      assert.equal(emitted.length, 1)
+      assert.equal(emitted[0].payload.result, expected)
+    }
   })
 
   it('a non-fatal warning does not mask a subsequent fatal error', { timeout: 2000 }, async (t) => {

@@ -4951,6 +4951,15 @@ button.sidebar-token-view-session-row:hover {
   border-left: 2px solid var(--accent-orange);
 }
 
+.child-agent-warning {
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-left: 2px solid var(--warning-fg);
+  background: var(--warning-bg-subtle);
+  color: var(--warning-fg);
+  overflow-wrap: anywhere;
+}
+
 /* #9744 — a failed result on a lone tool bubble, the same red the grouped
    entry uses. --accent-red on --bg-tool-bubble (dark) measures 5.4:1. */
 .tool-bubble--error,
