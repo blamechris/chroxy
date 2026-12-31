@@ -21,7 +21,7 @@ import type { PermissionMode } from '@chroxy/store-core'
 // holds the latest `host_status_snapshot` so the Control Room section can render
 // the fleet table; the type is the protocol contract pinned in @chroxy/protocol.
 import type { ServerHostStatusSnapshotMessage, ServerRunnerStatusSnapshotMessage, ServerContainersStatusSnapshotMessage, ServerRepoRuntimeConfigSnapshotMessage, ServerByokPoolStatusSnapshotMessage, ServerFailedRestoresListMessage, ServerFailedRestoreHistoryEntry, ServerArchivedSessionsListMessage, ServerRestoreArchivedSessionResultMessage, ServerHostPruneStatusSnapshotMessage, ServerSimulatorStatusSnapshotMessage, ServerEmulatorStatusSnapshotMessage, ServerWslStatusSnapshotMessage, ServerIntegrationStatusSnapshotMessage, ServerSkillsInventorySnapshotMessage, ServerMailboxStatusSnapshotMessage, ServerExternalSessionsSnapshotMessage, ServerRepoEventsSnapshotMessage, ServerGithubWebhookConfigMessage, ServerSessionPrStatusMessage, ServerSessionPrThreadsMessage, ServerPermissionInputMessage, ServerSymbolsSnapshotMessage, ServerSearchResultsMessage, ServerReferencesResultMessage, IntegrationActionCounts, ServerPairPendingMessage, ServerSessionPresetFull, Attachment, InputContextEnvelope, ServerOrchestrationRunsSnapshot, ServerScheduledTasksMessage, ScheduledTaskInput, CodexSandboxMode, ServerDaemonUpdateStatusMessage, ServerDaemonUpdateConfirmRequiredMessage } from '@chroxy/protocol'
-import type { FolderTrustEntry } from '@chroxy/store-core'
+import type { FolderTrustEntry, FolderTrustRequestOptions } from '@chroxy/store-core'
 import type { StartupRestoreReport } from '@chroxy/protocol'
 import type { HeldRunDetail } from '@chroxy/store-core'
 // #5184: header cost-badge display mode. Defined in a plain lib module
@@ -2075,6 +2075,8 @@ export interface ConnectionState {
   folderTrustPending: Record<string, string>;
   /** The last trust change's failure per session; cleared by the next attempt. */
   folderTrustError: Record<string, string>;
+  /** What the last successful trust change leaves to say per session (worktrees that keep their own approval); cleared by the next attempt. */
+  folderTrustNotice: Record<string, string>;
 
   // Pairing refresh counter — incremented each time the server broadcasts
   // pairing_refreshed so the dashboard can auto-refresh the QR code (#2916).
@@ -2833,8 +2835,9 @@ export interface ConnectionState {
    * connection is allowed. Returns false (nothing sent) when the socket is closed,
    * a change for that session is in flight, or there is no reviewed digest. `digest` is the one of the reviewed snapshot; without it the latest state's is used.
    */
-  trustFolder: (sessionId: string, digest?: string) => boolean;
-  untrustFolder: (sessionId: string) => boolean;
+  trustFolder: (sessionId: string, digest?: string, options?: FolderTrustRequestOptions) => boolean;
+  /** `scope` is for a worktree: `copy` stops trusting it, `main` stops trusting the main folder it matches. */
+  untrustFolder: (sessionId: string, scope?: 'copy' | 'main') => boolean;
 
   // #6140 (epic #5530): request a host prune survey. Dispatches a
   // `host_prune_status_request`; the server replies with a single

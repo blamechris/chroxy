@@ -256,6 +256,7 @@ function baseState(): Partial<ConnectionState> {
     },
     folderTrustPending: { [DEAD]: 'r-dead', [LIVE]: 'r-live' },
     folderTrustError: { [DEAD]: 'dead error', [LIVE]: 'live error' },
+    folderTrustNotice: { [DEAD]: 'dead notice', [LIVE]: 'live notice' },
   }
 }
 
@@ -363,7 +364,7 @@ describe('#7470 session destroy prunes the per-session PR/CI maps', () => {
   it('prunes the folder trust state of the destroyed session and leaves the survivor', () => {
     handleMessage(listWithoutDead(), ctx() as never)
     const s = store.getState()
-    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError'] as const) {
+    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError', 'folderTrustNotice'] as const) {
       expect(Object.keys(s[field]), field).toEqual([LIVE])
     }
     expect(s.folderTrust[LIVE]!.status).toBe('trusted')
@@ -774,7 +775,7 @@ describe('#7495 session_timeout prunes the per-session roster (the fifth site)',
   it('prunes the folder trust state of the timed-out session and leaves the survivor', () => {
     handleMessage(timeout(), ctx() as never)
     const s = store.getState()
-    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError'] as const) {
+    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError', 'folderTrustNotice'] as const) {
       expect(Object.keys(s[field]), field).toEqual([LIVE])
     }
   })
@@ -1168,6 +1169,7 @@ describe('#7470 roster coverage: every session-keyed collection is classified an
     'folderTrust',
     'folderTrustPending',
     'folderTrustError',
+    'folderTrustNotice',
     'mcpConfigWarnings',
   ]
 

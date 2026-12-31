@@ -403,3 +403,258 @@ describe('<FolderTrustBanner> dialog Tab order (#9766)', () => {
     expect(stops()).toEqual(['folder-trust-reload', 'folder-trust-summary-scroll', 'folder-trust-cancel'])
   })
 })
+
+// --- worktrees that share their main folder's approval (#10311) ---
+
+const COPY = 'c'.repeat(64)
+const MAIN_DIGEST = 'd'.repeat(64)
+const MAIN_COPY = 'e'.repeat(64)
+const MAIN = '/Users/me/Projects/chroxy'
+const noRefusals = { counts: {}, copyRefusals: [] }
+const mainReview = (over: Record<string, unknown> = {}) => ({
+  path: MAIN, digest: MAIN_DIGEST, copyDigest: MAIN_COPY, summary, copySummary: noRefusals, ...over,
+}) as NonNullable<FolderTrustEntry['mainReview']>
+const wt = (reason: string, over: Record<string, unknown> = {}): FolderTrustEntry => ({
+  ...untrusted, copyDigest: COPY, copyOf: MAIN,
+  copyMismatch: { reason, files: [], count: 0 } as FolderTrustEntry['copyMismatch'],
+  mainReview: mainReview(), ...over,
+}) as FolderTrustEntry
+const trustedCopy: FolderTrustEntry = {
+  ...trusted, via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T08:00:00.000Z',
+}
+
+describe('<FolderTrustBanner> trusted worktree', () => {
+  it('says it matches main, with both ways to stop trusting', () => {
+    const onUntrust = vi.fn()
+    render(<FolderTrustBanner {...props({ entry: trustedCopy, onUntrust })} />)
+    expect(screen.getByTestId('folder-trust-trusted')).toHaveTextContent('Trusted: matches chroxy (approved 2026-12-31)')
+    expect(screen.queryByTestId('folder-trust-untrust')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: "Stop trusting this worktree's project settings" }))
+    expect(onUntrust).toHaveBeenLastCalledWith('copy')
+    const main = screen.getByTestId('folder-trust-untrust-main')
+    expect(main).toHaveTextContent('Stop trusting chroxy')
+    expect(main.getAttribute('aria-label')).toBe(`Stop trusting the main folder ${MAIN}`)
+    fireEvent.click(main)
+    expect(onUntrust).toHaveBeenLastCalledWith('main')
+  })
+  it('keeps the applies-from wording', () => {
+    render(<FolderTrustBanner {...props({ entry: { ...trustedCopy, appliesFrom: 'restart' } })} />)
+    expect(screen.getByTestId('folder-trust-applies')).toHaveTextContent('Restart the session to apply')
+  })
+  it('a directly trusted folder and an older server look as today', () => {
+    const onUntrust = vi.fn()
+    render(<FolderTrustBanner {...props({ entry: { ...trusted, via: 'direct' }, onUntrust })} />)
+    expect(screen.getByTestId('folder-trust-trusted')).toHaveTextContent('Project settings for this folder are trusted.')
+    expect(screen.queryByTestId('folder-trust-untrust-copy')).toBeNull()
+    fireEvent.click(screen.getByTestId('folder-trust-untrust'))
+    expect(onUntrust).toHaveBeenCalledWith()
+  })
+  it('lists the worktrees that keep their own approval', () => {
+    render(<FolderTrustBanner {...props({ entry: trusted, notice: '1 worktree keeps its own approval: /w/a' })} />)
+    expect(screen.getByTestId('folder-trust-notice')).toHaveTextContent('1 worktree keeps its own approval: /w/a')
+  })
+})
+
+describe('<FolderTrustBanner> untrusted worktree, by reason', () => {
+  const banner = (entry: FolderTrustEntry, extra = {}) => render(<FolderTrustBanner {...props({ entry, ...extra })} />)
+  const file = (path: string) => ({ ns: 'rel', path, change: 'changed' })
+
+  it('copy_differs names one file and the rest, and trusts the worktree directly with its own digest pair', () => {
+    const onTrust = vi.fn()
+    banner(wt('copy_differs', { copyMismatch: { reason: 'copy_differs', files: [file('CLAUDE.md'), file('.claude/a.md')], count: 3 } }), { onTrust })
+    expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent('Not trusted: this worktree changes CLAUDE.md and 2 more')
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    const dialog = screen.getByTestId('folder-trust-dialog')
+    expect(within(dialog).getByTestId('folder-trust-copy-files')).toHaveTextContent('CLAUDE.md (changed)')
+    expect(within(dialog).getByTestId('folder-trust-copy-files-more')).toHaveTextContent('and 1 more')
+    expect(screen.queryByTestId('folder-trust-review-main')).toBeNull()
+    expect(screen.getByTestId('folder-trust-confirm')).toHaveTextContent('Trust this worktree')
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust).toHaveBeenCalledTimes(1)
+    expect(onTrust).toHaveBeenCalledWith(digest, { copyDigest: COPY })
+  })
+
+  it('approval_stale: Approve again shows main, its path and the changed files, and sends main\'s digests with target main', () => {
+    const onTrust = vi.fn()
+    banner(wt('approval_stale', { copyMismatch: { reason: 'approval_stale', files: [file('CLAUDE.md')], count: 1 } }), { onTrust })
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    const again = screen.getByTestId('folder-trust-review-main')
+    expect(again).toHaveTextContent('Approve chroxy again')
+    fireEvent.click(again)
+    const dialog = screen.getByTestId('folder-trust-dialog')
+    expect(within(dialog).getByTestId('folder-trust-main-path')).toHaveTextContent(MAIN)
+    expect(within(dialog).getByTestId('folder-trust-copy-files')).toHaveTextContent('What changed in chroxy since you approved it')
+    expect(within(dialog).getByTestId('folder-trust-copy-files')).toHaveTextContent('CLAUDE.md (changed)')
+    expect(screen.queryByTestId('folder-trust-review-main')).toBeNull()
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(screen.getByTestId('folder-trust-confirm')).toHaveTextContent('Approve chroxy again')
+    expect(onTrust).toHaveBeenCalledTimes(1)
+    expect(onTrust).toHaveBeenCalledWith(MAIN_DIGEST, { copyDigest: MAIN_COPY, target: 'main' })
+  })
+
+  it('policy_old asks to approve main again once', () => {
+    banner(wt('policy_old'))
+    expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent('Approve chroxy again once to include its worktrees.')
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.getByTestId('folder-trust-review-main')).toHaveTextContent('Approve chroxy again')
+  })
+
+  it('main_untrusted offers reviewing and then approving main', () => {
+    const onTrust = vi.fn()
+    banner(wt('main_untrusted'), { onTrust })
+    expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent('Not trusted: chroxy is not trusted.')
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    fireEvent.click(screen.getByTestId('folder-trust-review-main'))
+    expect(screen.getByTestId('folder-trust-confirm')).toHaveTextContent('Approve chroxy')
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust).toHaveBeenCalledWith(MAIN_DIGEST, { copyDigest: MAIN_COPY, target: 'main' })
+  })
+
+  it.each([
+    ['runs_commands', "Not trusted automatically: this repo's settings run commands (hooks or MCP servers)."],
+    ['unverifiable', 'Not trusted automatically: this repo has a setting that Chroxy cannot check.'],
+  ])('%s offers trusting the worktree and never main', (reason, text) => {
+    banner(wt(reason))
+    expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent(text)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.queryByTestId('folder-trust-review-main')).toBeNull()
+    expect(screen.getByTestId('folder-trust-confirm')).toHaveTextContent('Trust this worktree')
+  })
+
+  it('denied says so and offers Trust again', () => {
+    const onTrust = vi.fn()
+    banner(wt('denied'), { onTrust })
+    expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent('You stopped trusting this worktree.')
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.getByTestId('folder-trust-confirm')).toHaveTextContent('Trust again')
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust).toHaveBeenCalledWith(digest, { copyDigest: COPY })
+  })
+
+  it('scan_error says it could not be checked', () => {
+    banner(wt('scan_error'))
+    expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent('Not trusted: this worktree could not be checked.')
+  })
+
+  it('without copyOf it shows today\'s text and actions whatever the reason', () => {
+    for (const reason of ['copy_differs', 'denied', 'not_a_worktree', 'runs_commands']) {
+      const { unmount } = banner(wt(reason, { copyOf: undefined, mainReview: undefined }))
+      expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent("This folder's project settings are not loaded.")
+      fireEvent.click(screen.getByTestId('folder-trust-review'))
+      expect(screen.getByTestId('folder-trust-confirm')).toHaveTextContent('Trust this folder')
+      expect(screen.queryByTestId('folder-trust-review-main')).toBeNull()
+      unmount()
+    }
+  })
+
+  it('not_a_worktree and an unknown future reason fall back to today\'s text even with copyOf', () => {
+    for (const reason of ['not_a_worktree', 'brand_new_reason']) {
+      const { unmount } = banner(wt(reason))
+      expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent("This folder's project settings are not loaded.")
+      unmount()
+    }
+  })
+
+  it('an older server (no new fields) sends the digest alone, as today', () => {
+    const onTrust = vi.fn()
+    render(<FolderTrustBanner {...props({ onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust.mock.calls).toEqual([[digest]])
+  })
+
+  it('a long path wraps instead of widening the banner', () => {
+    banner(wt('approval_stale', { copyOf: `/${'very-long-folder-name/'.repeat(12)}main` }))
+    expect(screen.getByTestId('folder-trust-copy-notice').style.overflowWrap).toBe('anywhere')
+  })
+
+  it('keeps the applies-from wording in a worktree review', () => {
+    banner(wt('copy_differs'))
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.getByTestId('folder-trust-applies')).toHaveTextContent('Restart the session to apply')
+  })
+})
+
+describe('<FolderTrustBanner> stale worktree review', () => {
+  const open = (entry: FolderTrustEntry, onTrust = vi.fn()) => {
+    const view = render(<FolderTrustBanner {...props({ entry, onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    return { ...view, onTrust }
+  }
+  const blocked = (onTrust: ReturnType<typeof vi.fn>) => {
+    expect(screen.getByTestId('folder-trust-changed')).toBeInTheDocument()
+    expect(screen.getByTestId('folder-trust-confirm')).toBeDisabled()
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust).not.toHaveBeenCalled()
+  }
+
+  it('blocks when only the copy digest changes', () => {
+    const base = wt('copy_differs')
+    const { rerender, onTrust } = open(base)
+    rerender(<FolderTrustBanner {...props({ entry: { ...base, copyDigest: 'f'.repeat(64) }, onTrust })} />)
+    blocked(onTrust)
+  })
+
+  it('blocks when a copy digest appears on a review that had none', () => {
+    const base = { ...untrusted } as FolderTrustEntry
+    const { rerender, onTrust } = open(base)
+    rerender(<FolderTrustBanner {...props({ entry: { ...base, copyDigest: COPY }, onTrust })} />)
+    blocked(onTrust)
+  })
+
+  it('Reload takes the new review and approving then sends the new pair', () => {
+    const base = wt('copy_differs')
+    const { rerender, onTrust } = open(base)
+    const newer = { ...base, copyDigest: 'f'.repeat(64) }
+    rerender(<FolderTrustBanner {...props({ entry: newer, onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-reload'))
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust).toHaveBeenCalledWith(digest, { copyDigest: 'f'.repeat(64) })
+  })
+
+  it('in main\'s review, blocks when either half of main\'s pair changes', () => {
+    for (const changedHalf of [{ digest: 'f'.repeat(64) }, { copyDigest: 'f'.repeat(64) }]) {
+      const base = wt('approval_stale')
+      const onTrust = vi.fn()
+      const { rerender, unmount } = render(<FolderTrustBanner {...props({ entry: base, onTrust })} />)
+      fireEvent.click(screen.getByTestId('folder-trust-review'))
+      fireEvent.click(screen.getByTestId('folder-trust-review-main'))
+      rerender(<FolderTrustBanner {...props({ entry: { ...base, mainReview: mainReview(changedHalf) }, onTrust })} />)
+      blocked(onTrust)
+      unmount()
+    }
+  })
+
+  it('main\'s review is not blocked by a change in the worktree\'s own pair', () => {
+    const base = wt('approval_stale')
+    const onTrust = vi.fn()
+    const { rerender } = render(<FolderTrustBanner {...props({ entry: base, onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    fireEvent.click(screen.getByTestId('folder-trust-review-main'))
+    rerender(<FolderTrustBanner {...props({ entry: { ...base, digest: 'f'.repeat(64), copyDigest: 'f'.repeat(64) }, onTrust })} />)
+    expect(screen.queryByTestId('folder-trust-changed')).toBeNull()
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust).toHaveBeenCalledWith(MAIN_DIGEST, { copyDigest: MAIN_COPY, target: 'main' })
+  })
+})
+
+describe('<FolderTrustBanner> copy refusals in a review', () => {
+  const refusals = { counts: {}, copyRefusals: [{ reason: 'hooks' }] }
+  it('a plain folder\'s review says its worktrees still need their own approval', () => {
+    render(<FolderTrustBanner {...props({ entry: { ...untrusted, copyDigest: COPY, copySummary: refusals } })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.getByTestId('folder-trust-copy-refusals')).toHaveTextContent('Its worktrees will still need their own approval.')
+  })
+  it('says nothing without refusals or from an older server', () => {
+    render(<FolderTrustBanner {...props({ entry: { ...untrusted, copyDigest: COPY, copySummary: noRefusals } })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.queryByTestId('folder-trust-copy-refusals')).toBeNull()
+  })
+  it('main\'s review shows it too', () => {
+    render(<FolderTrustBanner {...props({ entry: wt('main_untrusted', { mainReview: mainReview({ copySummary: refusals }) }) })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.queryByTestId('folder-trust-copy-refusals')).toBeNull()
+    fireEvent.click(screen.getByTestId('folder-trust-review-main'))
+    expect(screen.getByTestId('folder-trust-copy-refusals')).toBeInTheDocument()
+  })
+})

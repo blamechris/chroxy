@@ -824,6 +824,7 @@ export function App() {
   const activeFolderTrust = useConnectionStore(s => (s.activeSessionId ? s.folderTrust?.[s.activeSessionId] : undefined))
   const activeFolderTrustPending = useConnectionStore(s => (s.activeSessionId ? Boolean(s.folderTrustPending?.[s.activeSessionId]) : false))
   const activeFolderTrustError = useConnectionStore(s => (s.activeSessionId ? (s.folderTrustError?.[s.activeSessionId] ?? null) : null))
+  const activeFolderTrustNotice = useConnectionStore(s => (s.activeSessionId ? (s.folderTrustNotice?.[s.activeSessionId] ?? null) : null))
   const trustFolder = useConnectionStore(s => s.trustFolder)
   const untrustFolder = useConnectionStore(s => s.untrustFolder)
   // #7603 — content of the most recent user turn, for the banner's Retry.
@@ -3657,8 +3658,9 @@ export function App() {
                   entry={activeFolderTrust}
                   pending={activeFolderTrustPending}
                   error={activeFolderTrustError}
-                  onTrust={(digest) => { if (activeSessionId) trustFolder(activeSessionId, digest) }}
-                  onUntrust={() => { if (activeSessionId) untrustFolder(activeSessionId) }}
+                  notice={activeFolderTrustNotice}
+                  onTrust={(digest, options) => { if (activeSessionId) trustFolder(activeSessionId, digest, options) }}
+                  onUntrust={(scope) => { if (activeSessionId) untrustFolder(activeSessionId, scope) }}
                 />
                 {connectionPhase === 'connecting' ? (
                   <SessionLoadingSkeleton label="Connecting..." />

@@ -234,6 +234,7 @@ import {
   rejectInputDeliveryForConflict,
   // Per-folder trust: shared with the mobile app.
   folderTrustEntryFromFrame,
+  folderTrustDirectWorktreesText,
   findFolderTrustReplySession,
   findFolderTrustErrorSession,
   FOLDER_TRUST_FALLBACK_ERROR,
@@ -5468,6 +5469,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           folderTrust: {},
           folderTrustPending: {},
           folderTrustError: {},
+          folderTrustNotice: {},
           mcpConfigWarnings: {},
           cancellingActivityIds: new Set<string>(),
           // #7555 — the FLAT session mirror goes with the roster too, and for
@@ -5897,6 +5899,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.folderTrustNotice = pruneSessionKeyedMap(get().folderTrustNotice ?? {}, removedIds);
         patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         // #7483 — the in-flight cancel_activity keys (#5277). A DIFFERENT
         // shape: a `Set` keyed `${sessionId}:${activityId}`, because activity
@@ -7896,6 +7899,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.folderTrustNotice = pruneSessionKeyedMap(get().folderTrustNotice ?? {}, removedIds);
         patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         patch.cancellingActivityIds = pruneSessionScopedKeySet(get().cancellingActivityIds, removedIds);
         // #7470 timeout-reset-end
@@ -8190,9 +8194,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!settled) break;
       const { [settled]: _pending, ...pending } = pendingMap;
       const { [settled]: _error, ...errors } = get().folderTrustError;
+      const { [settled]: _notice, ...notices } = get().folderTrustNotice ?? {};
+      // Stopping trust in a main folder leaves worktrees that were approved on their own: say which.
+      const directWorktrees = reply.ok === true ? folderTrustDirectWorktreesText(reply.directWorktrees) : null;
       set({
         folderTrustPending: pending,
         folderTrustError: reply.ok === true ? errors : { ...errors, [settled]: reply.error || FOLDER_TRUST_FALLBACK_ERROR },
+        folderTrustNotice: directWorktrees ? { ...notices, [settled]: directWorktrees } : notices,
       });
       break;
     }
