@@ -2539,6 +2539,9 @@ export class ClaudeByokSession extends BaseSession {
     let childCost = 0
     const childUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     let childError = null
+    // First non-ABORT error the child reported. Recorded at emit time so it
+    // survives child.destroy() removing the listeners before the error lands.
+    let childProviderError = null
     let childTerminatedReason
     let resolveDone
     // True once `done` settled from the child's own result/stream_end.
@@ -2558,6 +2561,14 @@ export class ClaudeByokSession extends BaseSession {
       if (!doneSettled) destroyedMidTurn = true
       // The finally resolves `done` even if the child's destroy throws.
       try { return await destroyChild() } finally { resolveDone() }
+    }
+
+    const emitChild = child.emit.bind(child)
+    child.emit = (name, ...args) => {
+      if (name === 'error' && args[0]?.code !== 'ABORT' && !childProviderError) {
+        childProviderError = args[0]?.message || 'subagent failed'
+      }
+      return emitChild(name, ...args)
     }
 
     child.on('stream_delta', (e) => {
@@ -2732,29 +2743,18 @@ export class ClaudeByokSession extends BaseSession {
     this._subagentUsageThisTurn.cache_creation_input_tokens += childUsage.cache_creation_input_tokens
     this._subagentCostThisTurn += childCost
 
-    if (destroyedMidTurn && !childError) {
-      // Destruction (parent teardown, cascade, Stop) cut the child short: report
-      // an interrupted Task, not a success, and keep whatever it had produced.
-      const partial = textChunks.join('').trim()
-      // A parent abort keeps its own reason; a child destroyed on its own is a
-      // teardown, never a user interruption.
-      const parentAborted = signal?.aborted === true || this._abortIsTeardownOrCascade()
-      const interrupted = this._interruptedTaskResult('finished', parentAborted ? undefined : 'session_teardown')
-      return {
-        content: partial
-          ? `${interrupted.content}\n\nPartial output:\n${partial}`
-          : interrupted.content,
-        isError: true,
-        terminatedReason: interrupted.terminatedReason,
-      }
-    }
     const summary = textChunks.join('').trim()
-    if (childTerminatedReason || (!childError && signal?.aborted)) {
-      // The Task belongs to the parent turn: its own Stop/teardown takes
-      // precedence over the parent_stop that the child observes in a cascade.
-      const terminatedReason = signal?.aborted ? this._toolAbortReason() : childTerminatedReason
+    if (destroyedMidTurn || childTerminatedReason || (!childError && signal?.aborted)) {
+      // One wording for every cancellation, whether or not the child was
+      // destroyed early. The parent's own Stop/teardown takes precedence over
+      // the parent_stop the child observes in a cascade; a child destroyed on
+      // its own is a teardown, never a user interruption.
+      const terminatedReason = signal?.aborted ? this._toolAbortReason()
+        : destroyedMidTurn ? (this._abortIsTeardownOrCascade() ? this._toolAbortReason() : 'session_teardown')
+          : childTerminatedReason
+      const providerError = childProviderError || (childError && !childTerminatedReason ? childError : null)
       return {
-        content: `Subagent terminated (${terminatedReason}).${summary ? `\n\nPartial assistant output:\n${summary}` : ''}`,
+        content: `Subagent terminated (${terminatedReason}).${summary ? `\n\nPartial assistant output:\n${summary}` : ''}${providerError ? `\n\nProvider error: ${providerError}` : ''}`,
         isError: true,
         terminatedReason,
       }

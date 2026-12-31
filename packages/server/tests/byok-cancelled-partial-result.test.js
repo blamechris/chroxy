@@ -138,6 +138,93 @@ describe('Task never promotes a cancelled child\'s partial reply to success (#10
     assert.equal(events.find((e) => e.name === 'tool_result' && e.payload.toolUseId === 'task').payload.terminatedReason, 'user_stop')
   })
 
+  // Runs a Task whose child streams PARTIAL, is cut by `cut(parent, child)`, then
+  // hits `failure` from the pending stream.
+  async function runCutThenFail(t, { cut, failure, early }) {
+    const parent = sessionFor(t)
+    const events = capture(parent)
+    parent._isBusy = true
+    parent._abortController = new AbortController()
+    let release
+    const gate = new Promise((r) => { release = r })
+    parent._client = { messages: { stream: () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: PARTIAL } }
+        await gate
+        if (failure) throw failure
+        throw new APIUserAbortError()
+      },
+      async finalMessage() { throw new Error('cancelled stream must not finish') },
+    }) } }
+    const task = parent._executeToolBlock({
+      block: { type: 'tool_use', id: 'task', name: 'Task', input: { prompt: 'work' } },
+      messageId: 'parent', decision: { behavior: 'allow' },
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    const child = parent._subagentSessions.get('task')
+    const pending = cut(parent, child)
+    release()
+    const result = await task
+    await pending
+    const emitted = events.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === 'task')
+    assert.equal(emitted.length, 1, 'exactly one tool_result')
+    return { result, event: emitted[0].payload }
+  }
+  const http500 = () => Object.assign(new Error('provider temporarily unavailable'), { status: 500 })
+
+  it('a provider error is kept when an early destroy wins the race', { timeout: 3000 }, async (t) => {
+    const { result, event } = await runCutThenFail(t, {
+      failure: http500(),
+      cut: (parent, child) => { parent.interrupt(); return child.destroy() },
+    })
+    assert.equal(result.is_error, true)
+    assert.ok(result.content.includes('provider temporarily unavailable'), 'provider diagnostic survives destroy')
+    assert.ok(result.content.includes(PARTIAL))
+    assert.equal(event.terminatedReason, 'user_stop')
+  })
+
+  it('an abort after a provider error keeps the provider error', { timeout: 3000 }, async (t) => {
+    const parent = sessionFor(t)
+    const events = capture(parent)
+    parent._isBusy = true
+    parent._abortController = new AbortController()
+    parent._client = { messages: { stream: () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: PARTIAL } }
+        throw http500()
+      },
+      async finalMessage() { throw new Error('failed stream must not finish') },
+    }) } }
+    const register = parent._subagentSessions.set.bind(parent._subagentSessions)
+    parent._subagentSessions.set = (id, child) => {
+      const emit = child.emit.bind(child)
+      child.emit = (name, payload) => {
+        const r = emit(name, payload)
+        // The provider error has been reported; an ABORT error follows it.
+        if (name === 'error' && payload?.code !== 'ABORT') {
+          emit('error', { message: 'Interrupted by user', code: 'ABORT', terminatedReason: 'user_stop' })
+        }
+        return r
+      }
+      return register(id, child)
+    }
+    const result = await parent._executeToolBlock({
+      block: { type: 'tool_use', id: 'task', name: 'Task', input: { prompt: 'work' } },
+      messageId: 'parent', decision: { behavior: 'allow' },
+    })
+    assert.equal(result.is_error, true)
+    assert.ok(result.content.includes('provider temporarily unavailable'), 'earlier provider error is kept')
+    assert.equal(events.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === 'task').length, 1)
+  })
+
+  it('the same parent Stop reads identically with and without an early destroy', { timeout: 3000 }, async (t) => {
+    const plain = await runCutThenFail(t, { cut: (parent) => { parent.interrupt() } })
+    const early = await runCutThenFail(t, { cut: (parent, child) => { parent.interrupt(); return child.destroy() } })
+    assert.equal(early.event.terminatedReason, plain.event.terminatedReason)
+    assert.equal(early.result.content, plain.result.content)
+    assert.match(plain.result.content, /^Subagent terminated \(user_stop\)\./)
+  })
+
   it('a completed child still returns its text as success', async (t) => {
     const parent = sessionFor(t)
     const events = capture(parent)
