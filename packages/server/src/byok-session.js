@@ -1083,6 +1083,7 @@ export class ClaudeByokSession extends BaseSession {
     this._mcpServerConfigs = existingIdx === -1
       ? [...this._mcpServerConfigs, persistedCfg]
       : this._mcpServerConfigs.map((c, i) => i === existingIdx ? persistedCfg : c)
+    this._diskOnlyMcpNames.delete(valid.name)
     this._refreshMcpServerMetadata()
 
     let status = 'configured'
@@ -1287,7 +1288,8 @@ export class ClaudeByokSession extends BaseSession {
       this._mcpFleet?.getServerStatuses().some((s) => s.name === name)
     const outcome = !existing || (current && current !== survivor) ? 'superseded' : promoted ? 'promoted' : 'removed'
     const result = this._removedResult(written, outcome)
-    if (attachmentWarning) result.warning = [result.warning, attachmentWarning].filter(Boolean).join(' ')
+    // An add or another remove during the rollback may have settled the name.
+    if (attachmentWarning && this._diskOnlyMcpNames.has(name)) result.warning = [result.warning, attachmentWarning].filter(Boolean).join(' ')
     return result
   }
 

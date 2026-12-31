@@ -1098,6 +1098,36 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.deepEqual(session.getDisabledMcpServers(), ['both'])
   })
 
+  for (const later of ['add', 'remove']) {
+    it(`#10237 no retry is promised when a newer ${later} lands during the rollback teardown`, { timeout: 5000 }, async (t) => {
+      writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+      const { session, fleet, made } = sessionWithStubFleet()
+      session._decideMcpSpawnTrust = async () => ({ allowed: true })
+      const { promise: stopping, resolve: markStopping } = Promise.withResolvers()
+      const { promise: gate, resolve: release } = Promise.withResolvers()
+      const add = fleet.addServer.bind(fleet)
+      t.mock.method(fleet, 'addServer', async (cfg, opts) => {
+        const result = await add(cfg, opts)
+        if (cfg.command !== 'user-cmd') return result
+        made.at(-1).destroy = async () => { markStopping(); await gate }
+        throw new Error('fixture attach failure')
+      })
+      const removing = session.removeMcpServer('both', 'project')
+      await stopping
+      const next = later === 'add'
+        ? session.addMcpServer('both', entry('new-project'), 'project')
+        : session.removeMcpServer('both', 'user')
+      await new Promise((resolve) => setImmediate(resolve))
+      release()
+      const [res, second] = await Promise.all([removing, next])
+      assert.deepEqual(res, { ok: true, found: true })
+      assert.equal(second.ok, true)
+      assert.deepEqual(session._mcpServerConfigs.map((c) => c.command), later === 'add' ? ['new-project'] : [])
+      assert.deepEqual(fleet.getServerStatuses().map((s) => s.name), later === 'add' ? ['both'] : [])
+      assert.equal(session._diskOnlyMcpNames.size, 0)
+    })
+  }
+
   it('#10237 a failed promotion that will not shut down is not reported as a clean removal', { timeout: 5000 }, async (t) => {
     writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
     const { session, fleet, made } = sessionWithStubFleet()

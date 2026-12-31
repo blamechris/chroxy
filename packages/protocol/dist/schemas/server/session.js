@@ -92,7 +92,8 @@ export const ServerMcpServersSchema = z.object({
     // from the list cannot be the ack. Absent on ordinary broadcasts and on
     // snapshot-on-subscribe replays.
     requestId: z.string().max(128).optional(),
-    // Requester-only caveat: the removal succeeded but may not survive a crash.
+    // Requester-only caveat on a removal that succeeded: it may not survive a
+    // crash, or the definition left on disk could not be attached.
     warning: z.string().optional(),
     servers: z.array(z.object({
         name: z.string(),
