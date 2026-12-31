@@ -26,13 +26,86 @@ beforeEach(() => {
     ...createEmptyConnectionReadings(),
     connectionPhase: 'connected',
     socket: { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), close: vi.fn() } as unknown as WebSocket,
-    activeSessionId: 's1', sessionStates: { s1: createEmptySessionState() },
+    activeSessionId: 's1',
+    sessions: ['s1', 's2'].map(sessionId => ({
+      sessionId, name: sessionId, cwd: '/w', type: 'cli', provider: 'claude-sdk',
+      hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null,
+    })),
+    sessionStates: { s1: createEmptySessionState(), s2: createEmptySessionState() },
     serverErrors: [],
   })
 })
+
 afterEach(() => {
   cleanup()
   useConnectionStore.setState({ socket: null })
+})
+
+describe('chat-open handoffs stay in their originating session (#10253)', () => {
+  it.each([null, '/w/a.ts', '/w/b.ts'])('does not apply A\'s handoff when first mounted in B (saved file: %s)', selectedFilePath => {
+    useConnectionStore.setState({ sessionStates: {
+      ...get().sessionStates, s2: { ...createEmptySessionState(), selectedFilePath },
+    } })
+    open()
+    act(() => { expect(get().switchSession('s2')).toBe(true) })
+    render(<FileBrowserPanel />)
+
+    expect(document.body.textContent).not.toContain('hello from the single read')
+    expect(get().sessionStates.s2?.selectedFilePath).toBe(selectedFilePath)
+    expect(reads()).toHaveLength(selectedFilePath ? 2 : 1)
+    if (selectedFilePath) {
+      expect(latestRead().path).toBe(selectedFilePath)
+      answer(latestRead().requestId, 'B fresh contents')
+      expect(document.body.textContent).toContain('B fresh contents')
+    } else {
+      expect(screen.queryByLabelText('Close file')).toBeNull()
+    }
+  })
+
+  it('does not reuse A\'s mounted handoff for B\'s same-path selection', () => {
+    useConnectionStore.setState({ sessionStates: {
+      ...get().sessionStates, s2: { ...createEmptySessionState(), selectedFilePath: '/w/a.ts' },
+    } })
+    open()
+    render(<FileBrowserPanel />)
+    expect(document.body.textContent).toContain('hello from the single read')
+
+    act(() => { expect(get().switchSession('s2')).toBe(true) })
+    expect(document.body.textContent).not.toContain('hello from the single read')
+    expect(reads()).toHaveLength(2)
+    answer(latestRead().requestId, 'B same-path contents')
+    expect(document.body.textContent).toContain('B same-path contents')
+  })
+
+  it('does not apply A\'s reply when a mounted viewer switches before React renders the handoff', () => {
+    render(<FileBrowserPanel />)
+    act(() => get().openFileFromChat('/w/a.ts', 1, 'a.ts'))
+    const requestId = latestRead().requestId
+    act(() => {
+      handleMessage({ type: 'file_content', requestId, path: '/w/a.ts', content: 'A batched contents', language: 'typescript', size: 18, truncated: false, error: null }, ctx as never)
+      expect(get().switchSession('s2')).toBe(true)
+    })
+
+    expect(document.body.textContent).not.toContain('A batched contents')
+    expect(get().sessionStates.s2?.selectedFilePath).toBeNull()
+    expect(screen.queryByLabelText('Close file')).toBeNull()
+    expect(reads()).toHaveLength(1)
+  })
+
+  it.each([false, true])('ignores A\'s reply after switching to B (viewer mounted: %s)', mounted => {
+    if (mounted) render(<FileBrowserPanel />)
+    act(() => get().openFileFromChat('/w/a.ts', 1, 'a.ts'))
+    const requestId = latestRead().requestId
+    act(() => { expect(get().switchSession('s2')).toBe(true) })
+    answer(requestId)
+    if (!mounted) render(<FileBrowserPanel />)
+
+    expect(document.body.textContent).not.toContain('hello from the single read')
+    expect(get().sessionStates.s2?.selectedFilePath).toBeNull()
+    expect(screen.queryByLabelText('Close file')).toBeNull()
+    expect(reads()).toHaveLength(1)
+    expect(get().serverErrors).toEqual([])
+  })
 })
 
 describe('chat open hands its content to the Files viewer (#9749)', () => {

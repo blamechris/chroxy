@@ -531,7 +531,7 @@ describe('FileBrowserPanel — symbol panel (#6472)', () => {
 
 describe('FileBrowserPanel — external open (#6473 Cmd+P)', () => {
   it('opens a file requested via fileBrowserPendingOpen', () => {
-    mockFileBrowserPendingOpen = { path: '/root/deep/thing.ts', nonce: 1 }
+    mockFileBrowserPendingOpen = { sessionId: 's1', path: '/root/deep/thing.ts', nonce: 1 }
     render(<FileBrowserPanel />)
     // The pending-open effect fires on mount → loads the file into the viewer.
     expect(mockRequestFileContent).toHaveBeenCalledWith('/root/deep/thing.ts')
@@ -543,7 +543,7 @@ describe('FileBrowserPanel — external open (#6473 Cmd+P)', () => {
     const prev = (Element.prototype as any).scrollIntoView
     ;(Element.prototype as any).scrollIntoView = scrollSpy // jsdom lacks it
     try {
-      mockFileBrowserPendingOpen = { path: '/root/x.ts', line: 3, nonce: 1 }
+      mockFileBrowserPendingOpen = { sessionId: 's1', path: '/root/x.ts', line: 3, nonce: 1 }
       render(<FileBrowserPanel />)
       // Content lands → lines render with data-line anchors → deferred scroll fires.
       act(() => {

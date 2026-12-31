@@ -6008,7 +6008,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         },
       });
     }
-    set((s) => ({ fileBrowserPendingOpen: { path, line, ...(content ? { content } : {}), nonce: (s.fileBrowserPendingOpen?.nonce ?? 0) + 1 } }));
+    set((s) => ({ fileBrowserPendingOpen: { sessionId: activeSessionId, path, line, ...(content ? { content } : {}), nonce: (s.fileBrowserPendingOpen?.nonce ?? 0) + 1 } }));
     setViewMode('files');
   },
 

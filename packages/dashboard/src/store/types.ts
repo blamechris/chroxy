@@ -1872,8 +1872,9 @@ export interface ConnectionState {
   // file_list arrives; empty array for non-BYOK sessions.
   mcpResources: MCPResourceItem[] | null;
   // #6473 — a Cmd+P quick-open request the FileBrowserPanel watches: open this
-  // path in the viewer. The nonce lets repeated opens of the same path re-fire.
-  fileBrowserPendingOpen: { path: string; line?: number; nonce: number; content?: FileContent } | null;
+  // path in its originating session's viewer. The nonce lets repeated opens of
+  // the same path re-fire; content is a single-read handoff from that session.
+  fileBrowserPendingOpen: { sessionId: string | null; path: string; line?: number; nonce: number; content?: FileContent } | null;
   // #6476 — whole-workspace symbol table for the symbol-search modal (a path===null
   // snapshot). Separate from the per-file `symbols` (#6472) so they don't clobber.
   workspaceSymbols: ServerSymbolsSnapshotMessage | null;

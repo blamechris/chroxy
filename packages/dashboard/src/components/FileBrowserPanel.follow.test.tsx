@@ -288,14 +288,14 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
     followOn()
     const { rerender } = render(<FileBrowserPanel />)
     loadTree()
-    mockPendingOpen = { path: `${ROOT}/src/def.ts`, line: 9, nonce: 1 }
+    mockPendingOpen = { sessionId: 's1', path: `${ROOT}/src/def.ts`, line: 9, nonce: 1 }
     rerender(<FileBrowserPanel />)
     expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('paused')
   })
 
   it('a pending open the panel never acted on (quick-open from another view) opens the file and pauses follow, even at mount', () => {
     followOn()
-    mockPendingOpen = { path: `${ROOT}/src/def.ts`, line: 2, nonce: 7 }
+    mockPendingOpen = { sessionId: 's1', path: `${ROOT}/src/def.ts`, line: 2, nonce: 7 }
     render(<FileBrowserPanel />)
     expect(mockRequestFileContent).toHaveBeenCalledWith(`${ROOT}/src/def.ts`)
     expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('paused')
@@ -303,7 +303,7 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
 
   it('a pending open the panel already acted on (left the Files view and came back) does not pause follow', () => {
     followOn()
-    mockPendingOpen = { path: `${ROOT}/src/def.ts`, nonce: 7 }
+    mockPendingOpen = { sessionId: 's1', path: `${ROOT}/src/def.ts`, nonce: 7 }
     const first = render(<FileBrowserPanel />)
     expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('paused')
     first.unmount()
@@ -314,7 +314,7 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
 
   it('a pending open already acted on is not applied again when the Files view comes back', () => {
     followOn()
-    mockPendingOpen = { path: `${ROOT}/src/a.ts`, nonce: 3 }
+    mockPendingOpen = { sessionId: 's1', path: `${ROOT}/src/a.ts`, nonce: 3 }
     const first = render(<FileBrowserPanel />)
     expect(mockRequestFileContent).toHaveBeenCalledWith(`${ROOT}/src/a.ts`)
     loadTree()
