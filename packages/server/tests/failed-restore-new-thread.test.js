@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
@@ -46,7 +46,7 @@ function setup(over = {}) {
   const saved = {
     id: ID, name: 'Old work', provider: 'test-failed-new-thread', model: 'kept-model', cwd: dir,
     permissionMode: 'auto', codexSandbox: 'danger-full-access', sdkSessionId: 'old-conversation',
-    nativeResume: { threadId: 'old-thread' }, worktreePath: '/old/worktree',
+    nativeResume: { threadId: 'old-thread' },
     history: [
       { type: 'message', messageType: 'user_input', content: 'old question' },
       { type: 'message', messageType: 'response', content: 'old answer' },
@@ -93,6 +93,7 @@ describe('start a new thread from a failed restore', () => {
       const row = sm.getFailedRestores().find(row => row.sessionId === ID)
       assert.equal(row.failureId, target.failureId)
       assert.equal(row.acknowledged, false)
+      assert.equal(row.worktreeBacked, false)
       assert.equal(sm.listArchivedSessions().sessions.length, 0, 'nothing auto-archived')
       const onDisk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       assert.ok(onDisk.sessions.some(row => row.id === ID), 'predecessor remains durable')
@@ -106,6 +107,39 @@ describe('start a new thread from a failed restore', () => {
       assert.equal(sm._sessions.get(r.sessionId).worktreePath ?? null, null)
     })
   }
+  for (const withBinding of [true, false]) {
+    for (const nested of [false, true]) {
+      it(`refuses worktree-backed cwd ${nested ? 'inside' : 'at root'}, binding ${withBinding}`, async () => {
+        const target = setup()
+        const worktreeBase = join(dir, 'worktrees')
+        const worktreePath = join(worktreeBase, ID)
+        const cwd = nested ? join(worktreePath, 'src') : worktreePath
+        mkdirSync(cwd, { recursive: true })
+        sm._worktreeBase = worktreeBase
+        const parked = sm._failedRestores.get(ID)
+        parked.saved.cwd = cwd
+        if (withBinding) parked.saved.worktreePath = worktreePath
+        const before = { ...parked, saved: structuredClone(parked.saved) }
+        assert.equal(sm.getFailedRestores()[0].worktreeBacked, true)
+        sm._archiveCommonRefusal = () => { throw new Error('worktree refusal must precede provider/cwd checks') }
+        sm._startSuccessorThread = () => { throw new Error('must not start a successor') }
+        const result = await sm.startNewThreadFromFailedRestore({ ...target, includeTranscript: true })
+        assert.equal(result.ok, false)
+        assert.equal(result.code, 'FAILED_RESTORE_NEW_THREAD_WORKTREE')
+        assert.equal(result.message, 'This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.')
+        assert.equal(Provider.constructed.length, 0)
+        assert.equal(sm._sessions.size, 0)
+        assert.equal(sm._failedRestoreNewThreads.size, 0)
+        assert.deepEqual(sm._failedRestores.get(ID), before)
+      })
+    }
+  }
+  it('refuses an explicit worktree binding even when cwd is outside the managed root', async () => {
+    const target = setup({ worktreePath: '/old/worktree' })
+    assert.equal(sm.getFailedRestores()[0].worktreeBacked, true)
+    assert.equal((await sm.startNewThreadFromFailedRestore(target)).code, 'FAILED_RESTORE_NEW_THREAD_WORKTREE')
+    assert.equal(sm._sessions.size, 0)
+  })
   it('preserves a saved provider-default model even when the daemon has a configured model', async () => {
     const target = setup({ model: null })
     sm._defaultModel = 'daemon-configured-model'
@@ -150,7 +184,7 @@ describe('start a new thread from a failed restore', () => {
     const target = setup({ provider: 'test-failed-new-thread-slow' })
     const first = sm.startNewThreadFromFailedRestore(target, { settleTimeoutMs: 5 })
     const stale = await sm.startNewThreadFromFailedRestore({ ...target, failureId: 'stale' })
-    assert.equal(stale.code, 'FAILED_RESTORE_NOT_FOUND', 'stale targets stay not found while the lock is held')
+    assert.equal(stale.code, 'FAILED_RESTORE_NOT_FOUND', 'stale targets stay not found during settlement')
     const duplicate = await sm.startNewThreadFromFailedRestore(target)
     assert.equal(duplicate.code, 'FAILED_RESTORE_NEW_THREAD_BUSY')
     // Keep the event loop alive while the production settle timer is unref'd.
@@ -168,15 +202,40 @@ describe('start a new thread from a failed restore', () => {
     newest.session.finish()
     assert.equal((await next).ok, true, 'a later deliberate start is allowed')
   })
+  for (const action of ['acknowledge', 'discard']) {
+    it(`${action} during pending start leaves the successor running and clears busy`, async () => {
+      const target = setup({ provider: 'test-failed-new-thread-slow' })
+      const pending = sm.startNewThreadFromFailedRestore(target)
+      await new Promise(setImmediate)
+      const [newId, entry] = [...sm._sessions.entries()][0]
+      assert.equal(sm._locks.isLocked(ID), false, 'release the entry lock before start settles')
+      assert.equal(sm._failedRestoreNewThreads.get(ID), newId)
+      assert.equal((await sm.startNewThreadFromFailedRestore(target)).code, 'FAILED_RESTORE_NEW_THREAD_BUSY')
+      const result = action === 'acknowledge'
+        ? sm.acknowledgeFailedRestores({ sessionId: ID })
+        : sm.discardFailedRestores({ sessionId: ID })
+      assert.equal(result.ok, true, result.message)
+      assert.equal(result.count, 1)
+      assert.equal(sm._sessions.get(newId), entry)
+      assert.equal(entry._starting, true)
+      entry.session.finish()
+      assert.equal((await pending).ok, true)
+      assert.equal(sm._sessions.get(newId), entry, 'successor remains live')
+      assert.equal(sm._failedRestoreNewThreads.has(ID), false, 'no stuck busy marker')
+      assert.equal(sm._failedRestores.has(ID), action === 'acknowledge')
+    })
+  }
   it('reports asynchronous start failure and keeps the predecessor intact', async () => {
     const target = setup({ provider: 'test-failed-new-thread-slow' })
     const before = { ...sm._failedRestores.get(ID), saved: structuredClone(sm._failedRestores.get(ID).saved) }
     const pending = sm.startNewThreadFromFailedRestore(target)
     await new Promise(setImmediate)
-    const live = [...sm._sessions.values()][0]
+    const [newId, live] = [...sm._sessions.entries()][0]
     live.session.fail(Object.assign(new Error('start broke'), { code: 'TEST_START_FAILED' }))
     assert.equal((await pending).code, 'TEST_START_FAILED')
     assert.deepEqual(sm._failedRestores.get(ID), before)
+    assert.equal(sm._sessions.has(newId), false)
+    assert.equal(sm._sessions.size, 0, 'the failed successor must be removed')
   })
 })
 

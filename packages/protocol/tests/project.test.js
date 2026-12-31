@@ -2,13 +2,14 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, basename } from 'node:path'
+import { join, basename, dirname } from 'node:path'
 import {
   deriveProject,
   deriveProjectFromCwd,
   classifyNonProjectCwd,
   worktreeParent,
   chroxyWorktreeRepoPath,
+  chroxyWorktreeTopDir,
   _worktreeMarkerIndex,
   _pathWithinPrefix,
 } from '../src/project.ts'
@@ -42,6 +43,26 @@ function chroxyWorktreeFixture(repoName = 'coolproj') {
   writeFileSync(join(wt, '.git'), `gitdir: ${join(repoRoot, '.git', 'worktrees', id)}\n`)
   return { home, root, id, wt, repoName }
 }
+
+describe('chroxyWorktreeTopDir', () => {
+  it('does not resolve an absent cwd to the process directory', () => {
+    const env = { CHROXY_WORKTREES_ROOT: dirname(realpathSync(process.cwd())) }
+    assert.equal(chroxyWorktreeTopDir('', env), null)
+    assert.equal(chroxyWorktreeTopDir(undefined, env), null)
+  })
+  it('recognises the root and nested cwd with the existing managed-worktree rules', () => {
+    const { home, root, wt } = chroxyWorktreeFixture()
+    const nested = join(wt, 'src', 'deep')
+    mkdirSync(nested, { recursive: true })
+    for (const env of [{ HOME: home }, { CHROXY_CONFIG_DIR: join(home, '.chroxy') }, { CHROXY_WORKTREES_ROOT: root }]) {
+      assert.equal(chroxyWorktreeTopDir(wt, env), wt)
+      assert.equal(chroxyWorktreeTopDir(nested, env), wt)
+      assert.equal(chroxyWorktreeTopDir(root, env), null)
+      assert.equal(chroxyWorktreeTopDir(root + '-other', env), null)
+      assert.equal(chroxyWorktreeTopDir('', env), null)
+    }
+  })
+})
 
 describe('chroxyWorktreeRepoPath (shared .git parser, #5869)', () => {
   it('recovers the owning repo PATH from a worktree .git file', () => {

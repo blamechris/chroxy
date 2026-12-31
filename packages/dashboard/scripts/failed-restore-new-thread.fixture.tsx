@@ -27,6 +27,7 @@ state.setState({
   failedRestores: { type: 'failed_restores_list', generatedAt: new Date().toISOString(), restores: [{
     sessionId: source, failureId: 'fixture-generation', name: 'Earlier Codex work', provider: 'codex', cwd: '/projects/example',
     errorCode: 'CODEX_NATIVE_LOCATOR_MISSING', errorMessage: 'No native resume locator.', historyLength: 2, needsAttention: true,
+    worktreeBacked: new URLSearchParams(location.search).has('worktree'),
   }] },
 })
 createRoot(document.getElementById('root')!).render(<FailedRestoresSection />)

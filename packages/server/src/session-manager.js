@@ -65,7 +65,7 @@ import { assertSafeArgvValue } from './utils/argv-safety.js'
 import { configPath } from './config-dir.js'
 import { ConversationPermissionModes } from './session-permission-default.js'
 import { createSessionNameAllocator, isAllocatorNameForCwd } from './session-name-allocator.js'
-import { canonicalProjectForCwd } from '@chroxy/protocol/project'
+import { canonicalProjectForCwd, chroxyWorktreeTopDir } from '@chroxy/protocol/project'
 import {
   forwardPerSessionSettingsToProviderOpts,
   serializePerSessionSettings,
@@ -5646,7 +5646,7 @@ export class SessionManager extends EventEmitter {
    * UI uses this to show a "needs attention" state with a retry affordance.
    * #9927: each row also says whether that failure was `acknowledged`, so a
    * roster can show which entries no longer announce themselves on connect.
-   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged, fromStartup }>}
+   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged, fromStartup, worktreeBacked }>}
    */
   getFailedRestores() {
     const list = []
@@ -5654,6 +5654,14 @@ export class SessionManager extends EventEmitter {
       list.push({ ...this._failedRestoreRow(sessionId, entry), failureId: entry.failureId, acknowledged: entry.acknowledged === true, fromStartup: entry.replayed === true })
     }
     return list
+  }
+
+  /** A successor must not borrow a directory a parked predecessor can remove. @private */
+  _failedRestoreWorktreeBacked(saved) {
+    return !!saved?.worktreePath || !!chroxyWorktreeTopDir(saved?.cwd, {
+      ...process.env,
+      CHROXY_WORKTREES_ROOT: resolve(this._worktreeBase || defaultWorktreeBase()),
+    })
   }
 
   /** One `getFailedRestores()` row. @private */
@@ -5664,6 +5672,7 @@ export class SessionManager extends EventEmitter {
       provider: saved.provider || this._providerType,
       agentConnection: saved.agentConnection || undefined,
       cwd: saved.cwd,
+      worktreeBacked: this._failedRestoreWorktreeBacked(saved),
       model: saved.model || null,
       permissionMode: saved.permissionMode || null,
       errorCode: error?.code || 'RESTORE_FAILED',
@@ -6422,6 +6431,7 @@ export class SessionManager extends EventEmitter {
     if (!getTarget()) return notFound()
     if (this._locks.isLocked(sessionId)) return fail('FAILED_RESTORE_NEW_THREAD_BUSY', 'This failed restore is busy. Wait for the current action to finish.')
     const release = await this._locks.acquire(sessionId)
+    let started
     try {
       assertAuthorized(isAuthorized)
       const parked = getTarget()
@@ -6430,6 +6440,9 @@ export class SessionManager extends EventEmitter {
         return fail('FAILED_RESTORE_NEW_THREAD_INVALID', 'includeTranscript must be a boolean')
       }
       const { saved } = parked
+      if (this._failedRestoreWorktreeBacked(saved)) {
+        return fail('FAILED_RESTORE_NEW_THREAD_WORKTREE', 'This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.')
+      }
       const providerName = saved.provider || this._providerType
       let ProviderClass = null
       try { ProviderClass = getProvider(providerName) } catch { /* refused below */ }
@@ -6441,7 +6454,6 @@ export class SessionManager extends EventEmitter {
         return fail('FAILED_RESTORE_NEW_THREAD_BUSY', 'A new thread from this failed restore is still starting. Wait for it to finish.')
       }
       this._failedRestoreNewThreads.delete(sessionId)
-      let started
       try {
         started = this._startSuccessorThread(saved, { includeTranscript, origin: 'failed_restore', allowAuto, settleTimeoutMs })
       } catch (err) {
@@ -6454,12 +6466,14 @@ export class SessionManager extends EventEmitter {
       }
       if (entry?._startSettled) void entry._startSettled.then(clear)
       else clear()
-      const outcome = await started.settled
-      if (!outcome.ok) return fail(outcome.error?.code || 'START_FAILED', outcome.error?.message || String(outcome.error))
-      return { ok: true, sessionId: started.restoredId, sourceSessionId: sessionId, ...(started.seed ? { seed: started.seed } : {}) }
     } finally {
+      // Like archive restore and retry, serialize only creation. The separate
+      // busy map covers the provider start, including after a settle timeout.
       release()
     }
+    const outcome = await started.settled
+    if (!outcome.ok) return fail(outcome.error?.code || 'START_FAILED', outcome.error?.message || String(outcome.error))
+    return { ok: true, sessionId: started.restoredId, sourceSessionId: sessionId, ...(started.seed ? { seed: started.seed } : {}) }
   }
 
   /**

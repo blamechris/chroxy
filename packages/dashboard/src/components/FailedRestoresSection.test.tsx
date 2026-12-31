@@ -462,6 +462,27 @@ describe('failed restore new thread', () => {
     view.rerender(<FailedRestoresSection />);
     expect(screen.getByRole('alert').textContent).toContain('The directory no longer exists.');
   });
+  it('disables a worktree-backed row with an accessible explanation', () => {
+    state.failedRestores = snapshot();
+    state.failedRestores.restores![0]!.worktreeBacked = true;
+    state.serverCapabilities = { failedRestoreNewThreadV1: true };
+    render(<FailedRestoresSection />);
+    const button = screen.getByRole('button', { name: 'Start a new thread' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    const explanation = document.getElementById(button.getAttribute('aria-describedby')!);
+    expect(explanation?.textContent).toBe('This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.');
+    fireEvent.click(button);
+    expect(screen.queryByRole('button', { name: 'Confirm new thread' })).toBeNull();
+    expect(state.sendFailedRestoreNewThread).not.toHaveBeenCalled();
+  });
+  it('closes an open confirmation if the refreshed row is worktree-backed', () => {
+    const view = show();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    state.failedRestores!.restores![0]!.worktreeBacked = true;
+    view.rerender(<FailedRestoresSection />);
+    expect(screen.queryByRole('button', { name: 'Confirm new thread' })).toBeNull();
+    expect(state.sendFailedRestoreNewThread).not.toHaveBeenCalled();
+  });
   it('closes a stale confirmation when the failure generation changes', () => {
     const view = show();
     fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));

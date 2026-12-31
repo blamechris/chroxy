@@ -544,6 +544,8 @@ export const ServerFailedRestoresListSchema = z.object({
         permissionMode: z.string().nullable().optional(),
         errorCode: z.string(),
         errorMessage: z.string(),
+        /** The parked entry owns a worktree, or its cwd is inside a managed worktree. New threads are refused. */
+        worktreeBacked: z.boolean().optional(),
         needsAttention: z.boolean().optional(),
         historyLength: z.number().optional(),
         /**
@@ -575,7 +577,11 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
     code: z.string().optional(),
     message: z.string().optional(),
 });
-/** Reply to an explicit failed-restore successor request; the predecessor stays parked. */
+/**
+ * Reply to an explicit failed-restore successor request; the predecessor stays parked.
+ * FAILED_RESTORE_NEW_THREAD_WORKTREE refuses a worktree-backed predecessor before
+ * creating a successor: the failed entry still owns that working directory.
+ */
 export const ServerFailedRestoreNewThreadResultSchema = z.object({
     type: z.literal('failed_restore_new_thread_result'),
     requestId: z.string().min(1).max(200).optional(),

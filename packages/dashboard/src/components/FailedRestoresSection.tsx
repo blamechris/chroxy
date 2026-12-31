@@ -169,7 +169,7 @@ export function FailedRestoresSection() {
                   </p>
                 ) : null}
                 <div className="fr-row-actions">
-                  {newThreadSupported && <button type="button" className="fr-history-btn" disabled={actionDisabled || busy || !r.failureId} onClick={() => { setNewThreadFor({ sessionId: r.sessionId, failureId: r.failureId! }); setIncludeTranscript(false); }}>Start a new thread</button>}
+                  {newThreadSupported && <button type="button" className="fr-history-btn" disabled={actionDisabled || busy || !r.failureId || r.worktreeBacked} aria-describedby={r.worktreeBacked ? `fr-new-thread-reason-${r.sessionId}` : undefined} onClick={() => { setNewThreadFor({ sessionId: r.sessionId, failureId: r.failureId! }); setIncludeTranscript(false); }}>Start a new thread</button>}
                   {supported && <>
                     <button type="button" className="fr-history-btn" aria-label={`Archive ${r.name}`} disabled={actionDisabled || busy} onClick={() => sendAction('discard', { sessionId: r.sessionId })}>Archive</button>
                     <button type="button" className="fr-history-btn" aria-label={`Acknowledge ${r.name}`} disabled={actionDisabled || busy || r.acknowledged || !r.failureId} onClick={() => sendAction('acknowledge', { targets: [{ sessionId: r.sessionId, failureId: r.failureId! }] })}>Acknowledge</button>
@@ -202,7 +202,8 @@ export function FailedRestoresSection() {
                     {historyOpen ? 'Hide history' : 'View history'}
                   </button>
                 </div>
-                {newThreadSupported && newThreadFor?.sessionId === r.sessionId && newThreadFor.failureId === r.failureId && (
+                {newThreadSupported && r.worktreeBacked && <p id={`fr-new-thread-reason-${r.sessionId}`} className="fr-empty">This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.</p>}
+                {newThreadSupported && !r.worktreeBacked && newThreadFor?.sessionId === r.sessionId && newThreadFor.failureId === r.failureId && (
                   <div role="group" aria-label={`Start a new thread from ${r.name}`}>
                     <p className="fr-empty">Start a NEW session in the same folder, with the same provider and model, without the old session&apos;s permissions. The failed entry stays in the list.</p>
                     <label className="fr-transcript-option"><input type="checkbox" checked={includeTranscript} disabled={!!newThreadPending} onChange={(event) => setIncludeTranscript(event.target.checked)} />Send the old conversation&apos;s transcript with my first message</label>
