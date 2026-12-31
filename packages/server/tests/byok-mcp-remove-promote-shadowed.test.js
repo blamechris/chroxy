@@ -292,6 +292,107 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     }
   }
 
+  it('#10252 timed-out replacement cannot attach during child-session teardown', { timeout: 5000 }, async (t) => {
+    writeConfig({
+      user: { both: { command: process.execPath, args: [MCP_STUB] } },
+      local: { both: entry('local-cmd') },
+    })
+    const parent = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    const fleet = new MCPFleet(parent._mcpServerConfigs, {
+      log: QUIET,
+      permissionManager: parent._permissions,
+      trustStorePath: join(tmpHome, 'mcp-trust.json'),
+      removeTimeoutMs: 30,
+    })
+    parent._mcpFleet = fleet
+    // Keep the real factory and destructors; delay only their completion.
+    const predecessor = fleet.clients[0]
+    const destroyPredecessor = predecessor.destroy.bind(predecessor)
+    const { promise: oldStopped, resolve: releaseOld } = Promise.withResolvers()
+    t.mock.method(predecessor, 'destroy', async () => {
+      await oldStopped
+      await destroyPredecessor()
+    })
+    const child = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    const childFleet = new MCPFleet([], { log: QUIET })
+    child._mcpFleet = childFleet
+    parent._subagentSessions.set('child', child)
+    const destroyChildFleet = childFleet.destroy.bind(childFleet)
+    const { promise: childStopping, resolve: markChildStopping } = Promise.withResolvers()
+    const { promise: childStopped, resolve: releaseChild } = Promise.withResolvers()
+    t.mock.method(childFleet, 'destroy', async () => {
+      markChildStopping()
+      await childStopped
+      await destroyChildFleet()
+    })
+    const timers = []
+    const realSetTimeout = globalThis.setTimeout
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+      const timer = realSetTimeout(fn, ms, ...args)
+      if (ms === 300_000) timers.push(timer)
+      return timer
+    })
+    const keepAlive = setTimeout(() => {}, 1000)
+    let destroying
+    try {
+      assert.equal((await parent.removeMcpServer('both', 'project')).code, 'MCP_SHUTDOWN_TIMEOUT')
+      assert.equal(fleet.clients.length, 0, 'the timed-out predecessor is detached')
+      assert.equal(fleet.getServerStatuses()[0].scope, 'user', 'the replacement is retained')
+      destroying = parent.destroy()
+      await childStopping
+      assert.equal(parent._destroying, true)
+      assert.equal(fleet._destroyed, false, 'the parent is still awaiting its real child destructor')
+      assert.equal(parent._permissions.listenerCount('permission_request'), 0, 'permissions were torn down')
+      releaseOld()
+      await waitFor(() => fleet._removalFailures.size === 0, 'the predecessor shutdown to settle', 300)
+      // Observe the real trust gate's asynchronous lock continuation too.
+      await new Promise((resolve) => setImmediate(resolve))
+      const attachedDuringTeardown = fleet.clients.length
+      releaseChild()
+      await destroying
+      assert.deepEqual({
+        attachedDuringTeardown,
+        pending: parent._permissions._pendingPermissions.size,
+        permissionTimers: parent._permissions._permissionTimers.size,
+        trustTimersCreated: timers.length,
+        referencedTrustTimers: timers.filter((timer) => timer.hasRef()).length,
+      }, {
+        attachedDuringTeardown: 0,
+        pending: 0,
+        permissionTimers: 0,
+        trustTimersCreated: 0,
+        referencedTrustTimers: 0,
+      }, 'teardown must not attach a replacement or leave an invisible trust prompt and timer')
+    } finally {
+      clearTimeout(keepAlive)
+      releaseOld()
+      releaseChild()
+      await destroying
+      await parent.destroy()
+      // Clean the reproduced leak even on the unfixed implementation.
+      parent._permissions.destroy()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  })
+
+  it('#10252 a borrowed fleet stays open when its child session is destroyed', async () => {
+    writeConfig()
+    const parent = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    const fleet = new MCPFleet([], { log: QUIET })
+    parent._mcpFleet = fleet
+    const child = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    child._mcpFleet = fleet
+    child._ownsMcpFleet = false
+    try {
+      await child.destroy()
+      assert.equal(fleet._destroyed, false)
+      assert.deepEqual(await fleet.addServer({ name: 'later', ...entry('later-cmd') }, { parked: true }),
+        { added: true, status: 'disabled' }, 'the parent can still attach to its fleet')
+    } finally {
+      await parent.destroy()
+    }
+  })
+
   it('#10252 completed shutdown clears its timer without deleting a newer pending entry', async (t) => {
     writeConfig({ user: { both: entry('old-cmd') } })
     const { fleet, initial } = sessionWithStubFleet({ removeTimeoutMs: 1000 })

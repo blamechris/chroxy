@@ -3641,6 +3641,8 @@ export class ClaudeByokSession extends BaseSession {
   async destroy() {
     if (this._destroying) return
     this._destroying = true
+    // Borrowed fleets stay open for their owner and sibling sessions.
+    if (this._ownsMcpFleet) this._mcpFleet?.beginShutdown?.()
     clearTimeout(this._mcpServersEmitTimer)
     this._mcpServersEmitTimer = null
     this._mcpFleet?.off?.('state', this._onMcpClientState)

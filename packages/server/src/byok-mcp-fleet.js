@@ -164,6 +164,7 @@ export class MCPFleet extends EventEmitter {
     // Keep timed-out names blocked until their actual shutdown settles.
     this._removalFailures = new Map()
     this._destroyed = false
+    this._closing = false
     this._removeTimeoutMs = Number.isFinite(opts.removeTimeoutMs) && opts.removeTimeoutMs > 0
       ? opts.removeTimeoutMs
       : DEFAULT_FLEET_REMOVE_TIMEOUT_MS
@@ -192,6 +193,8 @@ export class MCPFleet extends EventEmitter {
         // prompts one at a time, which the dashboard / mobile UI
         // already assumes (one modal at a time).
         return withTrustStoreLock(this._resolvedTrustPath, async () => {
+          // The gate may have waited behind another session's trust prompt.
+          if (this._closing) return false
           const store = loadTrustStore(this._resolvedTrustPath, { log: this._opts.log })
           if (isTrusted(store, cfg)) return true
           // #6821: a remote server has no command/args — prompt on
@@ -217,6 +220,12 @@ export class MCPFleet extends EventEmitter {
     // Include clients created later by add/re-enable, as well as startup clients.
     client.on('state', change => this.emit('state', { name: cfg.name, ...change }))
     return client
+  }
+
+  // Stop attachment synchronously, before the owner awaits child teardown or
+  // clears permissions. Existing clients remain available for destruction.
+  beginShutdown() {
+    this._closing = true
   }
 
   get clients() { return this._clients }
@@ -309,6 +318,7 @@ export class MCPFleet extends EventEmitter {
   async setEnabled(name, enabled) {
     const cfg = this._configs.find((c) => c.name === name)
     if (!cfg) return { found: false, changed: false, status: null }
+    if (this._closing) return { found: true, changed: false, status: null }
 
     // A deferred replacement has a config but no client. Toggles only change
     // its intent until the predecessor has actually stopped.
@@ -403,9 +413,9 @@ export class MCPFleet extends EventEmitter {
     if (!cfg || typeof cfg.name !== 'string' || cfg.name.length === 0) {
       return { added: false, status: null }
     }
-    if (this._destroyed) return { added: false, status: null }
+    if (this._closing) return { added: false, status: null }
     if (this._removing.has(cfg.name)) await this._removing.get(cfg.name)
-    if (this._destroyed) return { added: false, status: null }
+    if (this._closing) return { added: false, status: null }
     if (this._removalFailures.has(cfg.name) && !deferUntilStopped) throw this._removalFailures.get(cfg.name)
     if (this._configs.some((c) => c.name === cfg.name)) {
       return { added: false, status: null }
@@ -436,6 +446,7 @@ export class MCPFleet extends EventEmitter {
   }
 
   async _startClient(cfg) {
+    if (this._closing) return null
     const client = this._makeClient(cfg)
     this._clients.push(client)
     try {
@@ -483,7 +494,7 @@ export class MCPFleet extends EventEmitter {
         if (this._removalFailures.get(name) === timeoutError) {
           this._removalFailures.delete(name)
           const cfg = this._configs.find((c) => c.name === name)
-          if (!this._destroyed && cfg && !this._disabled.has(name) &&
+          if (!this._closing && cfg && !this._disabled.has(name) &&
               !this._clients.some((c) => c.name === name)) {
             // _startClient installs synchronously before yielding, so a concurrent
             // mutation sees (and can stop) this client through the ordinary path.
@@ -534,6 +545,7 @@ export class MCPFleet extends EventEmitter {
    * settle. We just stop *awaiting* them so the caller can move on.
    */
   async start() {
+    if (this._closing) return
     const startPromises = this._clients.map((c) => c.start().catch(() => {}))
     if (!Number.isFinite(this._startCapMs) || this._startCapMs <= 0) {
       // Defensive — should be unreachable given the constructor guard, but
@@ -691,6 +703,7 @@ export class MCPFleet extends EventEmitter {
   }
 
   async destroy() {
+    this.beginShutdown()
     this._destroyed = true
     await Promise.race([
       Promise.all(this._clients.map((c) => c.destroy())),
