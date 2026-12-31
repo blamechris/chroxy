@@ -1064,16 +1064,215 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.equal(row.scope, 'user')
   })
 
-  it('a throwing fleet add does not turn the durable removal into a failure', async () => {
+  const attachmentWarning = 'The remaining MCP definition could not be started and will be tried in the next session.'
+
+  for (const stored of [false, true]) {
+    for (const disabled of [false, true]) {
+      for (const durabilityUnconfirmed of [false, true]) {
+        it(`#10237 throwing attach (${stored ? 'after' : 'before'} storing, disabled=${disabled}, durability=${durabilityUnconfirmed}) rolls back coherently`, {
+          skip: durabilityUnconfirmed && process.platform === 'win32',
+        }, async (t) => {
+          writeConfig({ user: { both: entry('user-cmd'), other: entry('other-cmd') }, local: { both: entry('local-cmd') } })
+          const { session, fleet, made, initial } = sessionWithStubFleet({ disabled: disabled ? ['both'] : [] })
+          const emitted = []
+          session.on('mcp_servers', (d) => emitted.push(d))
+          const detail = `fixture attach failure: ${join(tmpHome, 'private-directory')}`
+          const logs = []
+          const listener = (e) => logs.push(e)
+          addLogListener(listener)
+          t.after(() => removeLogListener(listener))
+          if (durabilityUnconfirmed) {
+            session._mcpConfigFsync = (_fd, { isDir }) => { if (isDir) throw new Error(detail) }
+          }
+          const add = fleet.addServer.bind(fleet)
+          t.mock.method(fleet, 'addServer', async (...args) => {
+            if (stored) await add(...args)
+            throw new Error(detail)
+          })
+
+          const res = await session.removeMcpServer('both', 'project')
+
+          assert.equal(res.ok, true)
+          assert.equal(res.found, true)
+          assert.deepEqual(session._mcpServerConfigs.map((c) => c.name), ['other'])
+          assert.deepEqual(session.mcpServers.map((c) => c.name), ['other'], 'metadata drops the failed promotion')
+          assert.deepEqual(fleet.getServerStatuses().map((s) => s.name), ['other'])
+          assert.deepEqual(fleet.clients, initial.filter((c) => c.name === 'other'))
+          assert.ok(made.every((c) => c.destroyed), 'any partially attached client is torn down')
+          assert.deepEqual(session.getDisabledMcpServers(), disabled ? ['both'] : [], 'disk survivor retains disabled intent')
+          assert.deepEqual(fleet.disabledServers, [], 'no parked ghost remains in the fleet')
+          assert.deepEqual(lastEmitted(emitted), fleet.getServerStatuses())
+          assert.ok(res.warning.endsWith(attachmentWarning), res.warning)
+          assert.equal(res.warning.includes('STORAGE_ERROR'), durabilityUnconfirmed)
+          assert.ok(!JSON.stringify({ res, emitted }).includes(detail), 'raw error stays off the wire')
+          assert.ok(logs.some((e) => e.message.includes(detail)), 'operator log keeps the detail')
+          const disk = JSON.parse(readFileSync(configPath, 'utf8'))
+          assert.equal(disk.projects[projectCwd].mcpServers.both, undefined)
+          assert.equal(disk.mcpServers.both.command, 'user-cmd')
+        })
+      }
+    }
+  }
+
+  for (const stored of [false, true]) {
+    it(`#10237 a newer add wins while the failed promotion is pending (${stored ? 'after' : 'before'} storing)`, { timeout: 5000 }, async (t) => {
+      writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+      const { session, fleet } = sessionWithStubFleet()
+      const emitted = []
+      session.on('mcp_servers', (d) => emitted.push(d))
+      session._decideMcpSpawnTrust = async () => ({ allowed: true })
+      const { promise: attaching, resolve: markAttaching } = Promise.withResolvers()
+      const { promise: gate, resolve: release } = Promise.withResolvers()
+      const add = fleet.addServer.bind(fleet)
+      t.mock.method(fleet, 'addServer', async (cfg, opts) => {
+        if (cfg.command !== 'user-cmd') return add(cfg, opts)
+        if (stored) await add(cfg, opts)
+        markAttaching()
+        await gate
+        throw new Error('fixture attach failure')
+      })
+      const removing = session.removeMcpServer('both', 'project')
+      await attaching
+      let added
+      try {
+        added = await session.addMcpServer('both', entry('new-project'), 'project')
+      } finally { release() }
+      const res = await removing
+
+      assert.equal(added.ok, true)
+      assert.equal(res.ok, true)
+      assert.equal(res.warning, attachmentWarning)
+      assert.deepEqual(session._mcpServerConfigs.map((c) => c.command), ['new-project'])
+      assert.deepEqual(session.mcpServers.map((c) => c.name), ['both'])
+      assert.deepEqual(fleet.getServerStatuses().map((s) => [s.name, s.status, s.scope]), [['both', 'connected', 'project']])
+      assert.equal(fleet.clients[0].cfg, session._mcpServerConfigs[0])
+      assert.deepEqual(session.getDisabledMcpServers(), [])
+      assert.deepEqual(lastEmitted(emitted), fleet.getServerStatuses())
+    })
+  }
+
+  for (const stored of [false, true]) {
+    for (const disabled of [false, true]) {
+      it(`#10237 throwing fleet creation (${stored ? 'after' : 'before'} storing, disabled=${disabled}) rolls back the survivor`, async (t) => {
+        writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+        const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath, disabledMcpServers: disabled ? ['both'] : [] })
+        session._processReady = true
+        const emitted = []
+        session.on('mcp_servers', (d) => emitted.push(d))
+        t.mock.method(session, '_ensureMcpFleet', async () => {
+          if (stored) {
+            // Constructor shares the config array, as the real ensure path does.
+            session._mcpFleet = new MCPFleet(session._mcpServerConfigs, { log: QUIET, disabledServers: session.getDisabledMcpServers() })
+          }
+          throw new Error('fixture fleet creation failure')
+        })
+
+        const res = await session.removeMcpServer('both', 'project')
+
+        assert.deepEqual(res, { ok: true, found: true, warning: attachmentWarning })
+        assert.deepEqual(session._mcpServerConfigs, [])
+        assert.deepEqual(session.mcpServers, [])
+        assert.deepEqual(session._mcpFleet?.getServerStatuses() || [], [])
+        assert.deepEqual(session._mcpFleet?.clients || [], [])
+        assert.deepEqual(session.getDisabledMcpServers(), disabled ? ['both'] : [])
+        assert.deepEqual(lastEmitted(emitted), [])
+      })
+    }
+  }
+
+  for (const withFleet of [false, true]) {
+    for (const disabled of [false, true]) {
+      it(`#10237 removing a name never held gains nothing (fleet=${withFleet}, disabled=${disabled})`, async (t) => {
+        writeConfig({ user: { other: entry('other-cmd') } })
+        const { session, fleet, made } = withFleet
+          ? sessionWithStubFleet()
+          : { session: new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath }) }
+        session._processReady = true
+        if (disabled) session._disabledMcpServers.add('both')
+        // Disk gains the name after this session took its config snapshot.
+        writeConfig({ user: { both: entry('user-cmd'), other: entry('other-cmd') }, local: { both: entry('local-cmd') } })
+        if (process.platform !== 'win32') {
+          session._mcpConfigFsync = (_fd, { isDir }) => { if (isDir) throw new Error('fixture fsync failure') }
+        }
+        const before = session._mcpServerConfigs.slice()
+        const rows = session._buildMcpServersPayload()
+        const emitted = []
+        session.on('mcp_servers', (d) => emitted.push(d))
+        const trust = t.mock.method(session._permissions, 'requestMcpTrust', async () => false)
+        const ensure = t.mock.method(session, '_ensureMcpFleet', async () => { throw new Error('unexpected fleet creation') })
+        const attach = fleet && t.mock.method(fleet, 'addServer', async () => { throw new Error('unexpected attachment') })
+
+        const res = await session.removeMcpServer('both', 'project')
+
+        assert.deepEqual(session._mcpServerConfigs, before)
+        assert.deepEqual(session.mcpServers.map((c) => c.name), ['other'])
+        assert.deepEqual(lastEmitted(emitted), rows)
+        assert.equal(session._mcpFleet, fleet || null)
+        assert.equal(made?.length || 0, 0)
+        assert.equal(trust.mock.callCount(), 0)
+        assert.equal(ensure.mock.callCount(), 0)
+        assert.equal(attach?.mock.callCount() || 0, 0)
+        assert.deepEqual(session.getDisabledMcpServers(), disabled ? ['both'] : [])
+        assert.equal(res.ok, true)
+        assert.equal(res.found, true)
+        if (process.platform !== 'win32') {
+          assert.ok(res.warning.startsWith('The definition was removed,'), res.warning)
+          assert.ok(res.warning.includes('STORAGE_ERROR'), res.warning)
+        }
+        const disk = JSON.parse(readFileSync(configPath, 'utf8'))
+        assert.equal(disk.projects[projectCwd].mcpServers.both, undefined)
+        assert.equal(disk.mcpServers.both.command, 'user-cmd')
+      })
+    }
+  }
+
+  it('#10237 an unheld name still joins its detached client shutdown without promoting', { timeout: 5000 }, async () => {
     writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
-    const { session, fleet } = sessionWithStubFleet()
-    fleet.addServer = async () => { throw new Error('boom') }
+    const { session, fleet, initial, made } = sessionWithStubFleet()
+    const { promise: stopping, resolve: markStopping } = Promise.withResolvers()
+    const { promise: gate, resolve: release } = Promise.withResolvers()
+    initial[0].destroy = async () => { markStopping(); await gate }
+    session._mcpServerConfigs = []
+    session._refreshMcpServerMetadata()
+    const detached = fleet.removeServer('both')
+    await stopping
+    let finished = false
+    const removing = session.removeMcpServer('both', 'project').then((r) => { finished = true; return r })
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(finished, false, 'the remove must join the already-detached shutdown')
+    } finally { release() }
+    const [res] = await Promise.all([removing, detached])
+    assert.deepEqual(res, { ok: true, found: true })
+    assert.deepEqual(session._mcpServerConfigs, [])
+    assert.deepEqual(fleet.getServerStatuses(), [])
+    assert.equal(fleet.clients.length, 0)
+    assert.equal(made.length, 0)
+  })
+
+  it('#10237 a shutdown timeout thrown by attach defers the survivor instead of dropping it', async (t) => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, fleet, made } = sessionWithStubFleet()
+    const remove = fleet.removeServer.bind(fleet)
+    t.mock.method(fleet, 'removeServer', async (name) => {
+      const result = await remove(name)
+      // Simulate another teardown timing out between removal and attachment.
+      fleet._removalFailures.set(name, Object.assign(new Error('fixture timeout'), { code: 'MCP_SHUTDOWN_TIMEOUT' }))
+      return result
+    })
+    const emitted = []
+    session.on('mcp_servers', (d) => emitted.push(d))
 
     const res = await session.removeMcpServer('both', 'project')
 
-    assert.equal(res.ok, true)
-    assert.equal(res.found, true)
-    assert.equal(session._mcpServerConfigs.find((c) => c.name === 'both').command, 'user-cmd')
+    assert.deepEqual(res, { ok: true, found: true })
+    assert.deepEqual(session._mcpServerConfigs.map((c) => c.command), ['user-cmd'])
+    assert.deepEqual(session.mcpServers.map((c) => c.name), ['both'])
+    assert.deepEqual(fleet.getServerStatuses().map((s) => [s.name, s.status]), [['both', 'blocked: previous client is still shutting down']])
+    assert.deepEqual(lastEmitted(emitted), fleet.getServerStatuses())
+    assert.deepEqual(session.getDisabledMcpServers(), [])
+    assert.equal(fleet.clients.length, 0)
+    assert.equal(made.length, 0)
   })
 
   it('without a fleet (not started) the promoted config is what start() will use', async () => {
