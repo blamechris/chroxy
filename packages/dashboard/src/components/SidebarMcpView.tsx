@@ -76,6 +76,7 @@ export interface SidebarMcpViewProps {
 }
 
 export function SidebarMcpView({ servers: serversProp }: SidebarMcpViewProps = {}) {
+  const activeSessionId = useConnectionStore((s) => s.activeSessionId)
   const storeServers = useConnectionStore((s) => {
     const id = s.activeSessionId
     return id && s.sessionStates[id] ? s.sessionStates[id].mcpServers : EMPTY_MCP_SERVERS
@@ -88,7 +89,9 @@ export function SidebarMcpView({ servers: serversProp }: SidebarMcpViewProps = {
   const servers = serversProp ?? storeServers
 
   return (
-    <div className="sidebar-mcp-view" data-testid="sidebar-mcp-view">
+    // Remount the rows and add form together on every session change, including
+    // when two sessions report the same server name and scope (#10248).
+    <div key={activeSessionId} className="sidebar-mcp-view" data-testid="sidebar-mcp-view">
       {warning && <p className="mcp-config-warning" role="status">{warning}</p>}
       {servers.length === 0 ? (
         <div className="sidebar-mcp-view-empty" data-testid="sidebar-mcp-view-empty">
@@ -140,6 +143,7 @@ function McpServerRow({ server, onToggle, onSubmitAuthCode, onRemove, removeDisa
     setRemoveStep('idle')
     setRemoveError(null)
     setRemoveScope(server.scope ?? '')
+    return () => { removeGeneration.current++ }
   }, [server.scope])
   const connected = server.status === 'connected'
   const enabled = isServerEnabled(server)

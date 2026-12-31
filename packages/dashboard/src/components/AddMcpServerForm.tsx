@@ -77,6 +77,9 @@ const EMPTY_FIELDS = {
 export function AddMcpServerForm() {
   const addMcpServer = useConnectionStore((s) => s.addMcpServer);
   const forbiddenNonPrimary = useConnectionStore((s) => s.mcpConfigForbiddenNonPrimary);
+  const targetSession = useConnectionStore((s) =>
+    s.sessions?.find((session) => session.sessionId === s.activeSessionId)?.name
+      || s.activeSessionId || 'No active session');
 
   const [open, setOpen] = useState(false);
   const [scope, setScope] = useState<McpConfigScope>('user');
@@ -89,8 +92,9 @@ export function AddMcpServerForm() {
   // navigated away mid-request) — armMcpServerOpCallback still resolves the
   // request server-side/via timeout either way, this only guards the setState.
   const mountedRef = useRef(true);
-  useEffect(() => () => {
-    mountedRef.current = false;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
   }, []);
 
   const disabled = forbiddenNonPrimary;
@@ -177,6 +181,9 @@ export function AddMcpServerForm() {
 
   return (
     <form className="add-mcp-server-form" data-testid="add-mcp-server-form" onSubmit={handleSubmit}>
+      <p className="add-mcp-server-notice" data-testid="add-mcp-server-target">
+        Target session: {targetSession}
+      </p>
       {/* Always visible — the primary-token requirement is explained BEFORE
           submitting, whether or not we already know this connection is non-primary. */}
       <p className="add-mcp-server-notice" data-testid="add-mcp-server-primary-notice">
