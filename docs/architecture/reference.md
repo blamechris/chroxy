@@ -700,3 +700,22 @@ Tauri tray application wrapping the web dashboard with native integrations.
 | `docs/named-tunnel-guide.md` | Named tunnel setup guide |
 | `docs/self-hosting-guide.md` | Self-hosting requirements and deployment |
 | `docs/guides/container-isolation.md` | Container isolation guide (sandbox, Docker, combined) |
+
+## Monorepo layout
+
+**Architecture:** Monorepo with npm workspaces
+
+```
+chroxy/
+├── packages/
+│   ├── server/       # Node.js daemon + CLI (ES modules, no TypeScript)
+│   ├── app/          # React Native mobile app (TypeScript, Expo 55)
+│   ├── desktop/      # Tauri tray app (Rust, wraps the dashboard)
+│   ├── dashboard/    # Web dashboard (React + Vite, served by the server)
+│   ├── protocol/     # Shared protocol types and Zod schemas (@chroxy/protocol)
+│   ├── store-core/   # Shared store logic and crypto (@chroxy/store-core)
+│   ├── design-tokens/# Design tokens → generated dashboard theme.css/tokens.ts (@chroxy/design-tokens)
+│   └── claude-hooks/ # Hook emitters for external Claude Code sessions (@chroxy/claude-hooks)
+├── docs/            # Setup guides, architecture
+└── scripts/         # Install helpers
+```
