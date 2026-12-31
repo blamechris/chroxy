@@ -1581,7 +1581,9 @@ jobs:
     # same-repo only — a heavy Rust build must never run untrusted fork code on
     # the self-hosted box (mirrors the macOS `desktop-tests` gate); fork PRs skip.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Windows, X64, chroxy-win]
+    # TRIAL (draft, not for merge as is): measure this job on GitHub-hosted
+    # Windows against chroxy-win. Same-repo gate kept for a like-for-like run.
+    runs-on: windows-latest
     timeout-minutes: 25
     defaults:
       run:
@@ -1591,6 +1593,8 @@ jobs:
         shell: powershell
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         # A self-hosted Windows runner has no preinstalled rustup (unlike
@@ -1610,16 +1614,6 @@ jobs:
             rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
             rustup default stable-x86_64-pc-windows-msvc
           }
-
-      - name: Cache cargo registry and build
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/desktop/src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('packages/desktop/src-tauri/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
 
       - name: Create stub resource directories for the Tauri build script
         # tauri-build validates that `bundle.resources` paths exist; the real
