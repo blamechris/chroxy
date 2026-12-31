@@ -209,9 +209,21 @@ it('an older stopped claim resolving last preserves its result after a newer cla
   await b2Done
   assert.equal(f.session._pendingDecisions.size, 1, 'B1 is still verifying after B2 ends')
   assert.equal(f.events.filter((e) => e.name === 'result').length, 0, 'A remains held for B1')
+  const stopKeys = [
+    '_stopMarkerArmed', '_stopMarkerMinted', '_stopMarkerEmitted', '_turnResultEmitted',
+    '_turnOutputSeen', '_stopRequestedThisTurn', '_stopAckedByResult', '_stoppedSinceStopRequest',
+  ]
+  const snapshot = stopKeys.map((key) => f.session[key])
+  let restored
+  const emit = f.session.emit
+  mock.method(f.session, 'emit', function (name, ...args) {
+    if (name === 'stopped') restored = stopKeys.map((key) => this[key])
+    return emit.call(this, name, ...args)
+  })
   verifications[0](false)
   await Promise.all([aDone, b1Done])
 
+  assert.deepEqual(restored, snapshot, 'B1 restores its Stop snapshot before delivery')
   const results = f.events.filter((e) => e.name === 'result')
   assert.equal(results.length, 2, 'A and the stopped provisional sends each get a result')
   assert.equal(results[0].declarationTurnId, aId)
@@ -222,6 +234,126 @@ it('an older stopped claim resolving last preserves its result after a newer cla
   assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1)
   assert.equal(f.calls, 1, 'neither stopped send starts a query')
   assert.equal(f.session._isBusy, false)
+})
+
+it('a throwing turn_state listener finishes stopped-claim cleanup', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const bDone = f.send('B')
+  const rejected = assert.rejects(bDone, { message: 'turn_state listener failed' })
+  await until(() => verifications.length === 1)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  const clearStop = mock.method(f.session._permissions, 'clearUserStopInFlight')
+  f.session.once('turn_state', ({ active }) => {
+    assert.equal(active, false)
+    throw new Error('turn_state listener failed')
+  })
+  verify(false)
+  await rejected
+
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1)
+  assert.equal(f.session._isBusy, false)
+  assert.equal(clearStop.mock.callCount(), 1, 'cleanup continues past the throwing busy release')
+  assert.equal(f.session._pendingTurnTerminals.size, 0)
+  assert.equal(f.session._owedStopNotice, false)
+})
+
+it('a throwing refused-admission callback still delivers the owed stopped notice', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const bDone = f.send('B', {
+    admitAtFlush: () => false,
+    onInputAdmission: () => { throw new Error('admission callback failed') },
+  })
+  const rejected = assert.rejects(bDone, { message: 'admission callback failed' })
+  await until(() => verifications.length === 1)
+  f.session._owedStopNotice = true
+  const clearStop = mock.method(f.session._permissions, 'clearUserStopInFlight')
+  verify(false)
+  await rejected
+
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1)
+  assert.equal(f.session._owedStopNotice, false)
+  assert.equal(f.session._isBusy, false)
+  assert.equal(clearStop.mock.callCount(), 1, 'completed cleanup is not repeated')
+})
+
+it('a throwing result listener during a held-terminal flush releases busy and delivers the owed stop', async (t) => {
+  const f = lateTerminalFixture(t)
+  const aDone = f.send('A')
+  await until(() => f.session._turnOutputSeen)
+  f.session._handleHardTimeout(f.session._currentMessageId, true)
+  f.events.length = 0
+  holdVerification = true
+  const bDone = f.send('B')
+  await until(() => verifications.length === 1)
+  f.endA.release()
+  await until(() => f.session._pendingTurnTerminals.size === 1)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  f.session.once('result', () => { throw new Error('result listener failed') })
+  f.classification.release()
+  verify(false)
+  await Promise.all([aDone, bDone])
+
+  assert.equal(f.session._isBusy, false)
+  assert.equal(f.session._pendingTurnTerminals.size, 0)
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1)
+  assert.equal(f.session._owedStopNotice, false)
+})
+
+it('a throwing dequeue is attempted only once after stopped-claim cleanup', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const bDone = f.send('B')
+  const rejected = assert.rejects(bDone, { message: 'dequeue failed' })
+  await until(() => verifications.length === 1)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  await f.send('C')
+  assert.equal(f.session._outgoingQueue.length, 1)
+  const clearStop = mock.method(f.session._permissions, 'clearUserStopInFlight')
+  const dequeue = mock.method(f.session, 'dequeueNextOutgoing', () => { throw new Error('dequeue failed') })
+  verify(false)
+  await rejected
+
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1)
+  assert.equal(dequeue.mock.callCount(), 1)
+  assert.equal(clearStop.mock.callCount(), 1)
+  assert.equal(f.session._isBusy, false)
+})
+
+it('cleanup retry preserves a newer claim started by the throwing busy-release listener', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const bDone = f.send('B')
+  const rejected = assert.rejects(bDone, { message: 'turn_state listener failed' })
+  await until(() => verifications.length === 1)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  const clearStop = mock.method(f.session._permissions, 'clearUserStopInFlight')
+  let cDone
+  let stopSnapshot
+  f.session.once('turn_state', () => {
+    cDone = f.send('C', { admitAtFlush: () => false })
+    stopSnapshot = [f.session._stopMarkerArmed, f.session._turnResultEmitted, f.session._stopRequestedThisTurn]
+    f.send('D')
+    throw new Error('turn_state listener failed')
+  })
+  verifications[0](false)
+  await rejected
+  await until(() => verifications.length === 2)
+
+  assert.equal(f.session._isBusy, true, 'C retains busy after B retries cleanup')
+  assert.equal(f.session._claimOwner, f.session._claimSeq, 'C retains claim ownership')
+  assert.equal(clearStop.mock.callCount(), 0, 'B cannot clear C\'s Stop label')
+  assert.deepEqual([f.session._stopMarkerArmed, f.session._turnResultEmitted, f.session._stopRequestedThisTurn], stopSnapshot)
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 0, 'B cannot end C with a stopped notice')
+  assert.equal(f.session._outgoingQueue.length, 1, 'C retains its queue')
+  f.session.clearOutgoingQueue()
+  verifications[1](false)
+  await cDone
 })
 
 it('a throwing stopped listener ends the claim only once', async (t) => {

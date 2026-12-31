@@ -1378,15 +1378,20 @@ export class SdkSession extends BaseSession {
     }
     let projectAllowed
     let stoppedDuringCheck = false
-    let ended = false
+    let cleanupDone = false
+    let cleanupReleased = false
+    let cleanupSnapshot
+    let stoppedDelivered = false
+    let dequeueAttempted = false
+    const canReleaseCleanup = () => !cleanupSnapshot.anotherStarting
+      && this._claimSeq === cleanupSnapshot.claimSeq
+      && !this._hasStartingClaim() && this._turnSeq === turnSeqAtClaim
     // A claim that ends here without a turn. If another send is still verifying and
     // can still start, busy, the user-Stop label and the queue are that send's: it
     // releases them when it ends without a turn, or keeps them as its turn. Otherwise
     // this claim releases them, as the end of a turn does, and its caller sends a
     // Stop's owed `stopped` (`_owedStopNotice`). Returns whether it released them.
     const endWithoutTurn = async () => {
-      ended = true
-      const anotherStarting = this._hasStartingClaim()
       // Keep busy and the queue while the old turn settles a held terminal
       // (container-error classification may await). A new claim/admission made
       // by a terminal listener owns its own busy state when we resume.
@@ -1395,27 +1400,52 @@ export class SdkSession extends BaseSession {
       // provisional claim's state until its own `stopped` can mint its result.
       // Snapshot before the flush on purpose: only a claim/admission made DURING
       // it invalidates the restore, not a newer claim that already ended.
-      const claimSeqAtSnapshot = this._claimSeq
-      const stopState = stoppedDuringCheck ? {
-        _stopMarkerArmed: this._stopMarkerArmed,
-        _stopMarkerMinted: this._stopMarkerMinted,
-        _stopMarkerEmitted: this._stopMarkerEmitted,
-        _turnResultEmitted: this._turnResultEmitted,
-        _turnOutputSeen: this._turnOutputSeen,
-        _stopRequestedThisTurn: this._stopRequestedThisTurn,
-        _stopAckedByResult: this._stopAckedByResult,
-        _stoppedSinceStopRequest: this._stoppedSinceStopRequest,
-      } : null
+      // Retain the original snapshot across a cleanup retry: a throwing listener
+      // may already have changed shared Stop fields or started a newer claim.
+      cleanupSnapshot ??= {
+        anotherStarting: this._hasStartingClaim(),
+        claimSeq: this._claimSeq,
+        stopState: stoppedDuringCheck ? {
+          _stopMarkerArmed: this._stopMarkerArmed,
+          _stopMarkerMinted: this._stopMarkerMinted,
+          _stopMarkerEmitted: this._stopMarkerEmitted,
+          _turnResultEmitted: this._turnResultEmitted,
+          _turnOutputSeen: this._turnOutputSeen,
+          _stopRequestedThisTurn: this._stopRequestedThisTurn,
+          _stopAckedByResult: this._stopAckedByResult,
+          _stoppedSinceStopRequest: this._stoppedSinceStopRequest,
+        } : null,
+      }
+      const { claimSeq: claimSeqAtSnapshot, stopState } = cleanupSnapshot
       await releaseClaim()
       // A listener may have started another claim while the terminal flushed.
       // Its Stop state must never be overwritten with this claim's snapshot.
       if (stopState && !this._destroying && this._claimSeq === claimSeqAtSnapshot && this._turnSeq === turnSeqAtClaim) {
         Object.assign(this, stopState)
       }
-      if (anotherStarting || this._hasStartingClaim() || this._turnSeq !== turnSeqAtClaim) return false
-      this._isBusy = false
-      this._permissions.clearUserStopInFlight()
-      return true
+      if (canReleaseCleanup()) {
+        this._isBusy = false
+        // Recheck after turn_state listeners: one may have started another send.
+        if (canReleaseCleanup()) {
+          this._permissions.clearUserStopInFlight()
+          cleanupReleased = true
+        }
+      }
+      cleanupDone = true
+      return cleanupReleased
+    }
+    const finishWithoutTurn = () => {
+      if (!cleanupReleased || !canReleaseCleanup()) return
+      if (!stoppedDelivered && (this._owedStopNotice || stoppedDuringCheck)) {
+        this._owedStopNotice = false
+        // Delivery begins before listeners run, even when one of them throws.
+        stoppedDelivered = true
+        this.emit('stopped', { stopRequested: true })
+      }
+      if (!dequeueAttempted && canReleaseCleanup() && this._outgoingQueue.length) {
+        dequeueAttempted = true
+        this.dequeueNextOutgoing()
+      }
     }
     try {
       // The project-settings decision for this turn, taken before any query state is
@@ -1455,11 +1485,9 @@ export class SdkSession extends BaseSession {
         // send then verifying; when another send can still start, the `stopped` is owed
         // and the last one to end without a turn reports it, once (#9241).
         if (await endWithoutTurn()) {
-          this._owedStopNotice = false
-          this.emit('stopped', { stopRequested: true })
           // A send that arrived during the verification was queued: deliver it now, as the
           // end of a stopped turn does.
-          if (this._outgoingQueue.length) this.dequeueNextOutgoing()
+          finishWithoutTurn()
         } else {
           this._owedStopNotice = true
         }
@@ -1476,26 +1504,15 @@ export class SdkSession extends BaseSession {
       if (!this._admitPreparedSend(sendOptions)) {
         const released = await endWithoutTurn()
         reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
-        if (released && this._owedStopNotice) {
-          // #10071: the last claim standing after a Stop ends without a turn: the Stop
-          // stopped everything that was starting, so it is reported now.
-          this._owedStopNotice = false
-          this.emit('stopped', { stopRequested: true })
-        }
-        if (released && this._outgoingQueue.length) this.dequeueNextOutgoing()
+        if (released) finishWithoutTurn()
         return
       }
     } catch (err) {
       // Verification and admission can throw before a turn exists. Release the
       // claim just as a refusal does, including any old terminal waiting on it.
       // A listener or dequeue can throw after that cleanup already ran.
-      if (!ended && await endWithoutTurn()) {
-        if (this._owedStopNotice || stoppedDuringCheck) {
-          this._owedStopNotice = false
-          this.emit('stopped', { stopRequested: true })
-        }
-        if (this._outgoingQueue.length) this.dequeueNextOutgoing()
-      }
+      if (!cleanupDone) await endWithoutTurn()
+      finishWithoutTurn()
       throw err
     }
     // #7376: a turn starts with no Stop requested, whatever the last one did.
