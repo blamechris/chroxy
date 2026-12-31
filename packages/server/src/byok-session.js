@@ -1089,13 +1089,24 @@ export class ClaudeByokSession extends BaseSession {
       }
       // Even a newly configured name can have a detached predecessor whose
       // removal is still shutting down. Join it before validating/attaching.
-      await fleet.removeServer(valid.name)
+      try {
+        await fleet.removeServer(valid.name)
+      } catch (err) {
+        this._emitMcpServers()
+        return {
+          ok: false,
+          code: err.code,
+          error: `MCP config was saved, but the server could not be attached: ${err?.message || String(err)}`,
+          ...(written.warning ? { warning: written.warning } : {}),
+        }
+      }
       // Teardown yielded: removal, another add, or session destruction may have
       // superseded this definition. Only attach if it is still the winner.
       if (!this._destroying && this._mcpFleet === fleet &&
           this._mcpServerConfigs.find((c) => c.name === valid.name) === persistedCfg) {
-        const parked = existingIdx !== -1 && this._disabledMcpServers.has(valid.name)
-        const result = await fleet.addServer(persistedCfg, { parked, index: existingIdx })
+        const parked = this._disabledMcpServers.has(valid.name)
+        const index = this._mcpServerConfigs.indexOf(persistedCfg)
+        const result = await fleet.addServer(persistedCfg, { parked, index })
         if (result.status) status = result.status
       }
     } else if (this._processReady) {
@@ -1198,7 +1209,19 @@ export class ClaudeByokSession extends BaseSession {
     // teardown, without having synced the session's persisted set yet.
     if (survivor && this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
     if (!survivor) this._disabledMcpServers.delete(name)
-    if (this._mcpFleet) await this._mcpFleet.removeServer(name)
+    if (this._mcpFleet) {
+      try {
+        await this._mcpFleet.removeServer(name)
+      } catch (err) {
+        this._emitMcpServers({ force: true })
+        return {
+          ok: false,
+          found: true,
+          code: err.code,
+          error: `MCP definition was removed, but shutdown could not be confirmed: ${err?.message || String(err)}`,
+        }
+      }
+    }
     // Teardown yielded: another remove may have deleted the survivor, an add
     // may have replaced it, or destroy() may have detached the whole fleet.
     // Revalidate immediately before attaching, with no await between the check

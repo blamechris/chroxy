@@ -68,7 +68,7 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
    * A session with a real MCPFleet whose clients are stubs recording their
    * lifecycle. `startState` is the state a newly started stub client lands in.
    */
-  function sessionWithStubFleet({ startState = 'ready', disabled = [] } = {}) {
+  function sessionWithStubFleet({ startState = 'ready', disabled = [], removeTimeoutMs } = {}) {
     const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath, disabledMcpServers: disabled })
     const made = []
     const stub = (cfg) => {
@@ -92,6 +92,7 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
       trustStorePath: join(tmpHome, 'mcp-trust.json'),
       startCapMs: 50,
       disabledServers: disabled,
+      removeTimeoutMs,
     })
     fleet._makeClient = stub
     fleet._clients = session._mcpServerConfigs.filter((c) => !disabled.includes(c.name)).map(stub)
@@ -102,6 +103,108 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
   }
 
   const lastEmitted = (emitted) => emitted[emitted.length - 1].servers
+
+  it('#10252 a stuck shutdown fails replacements within a deadline without starting another client', { timeout: 5000 }, async (t) => {
+    writeConfig({ user: { both: entry('old-cmd') } })
+    const { session, fleet, initial, made } = sessionWithStubFleet({ removeTimeoutMs: 30 })
+    const timers = []
+    const cleared = []
+    const realSetTimeout = globalThis.setTimeout
+    const realClearTimeout = globalThis.clearTimeout
+    t.mock.method(globalThis, 'setTimeout', (...args) => {
+      const timer = realSetTimeout(...args)
+      if (args[1] === 30) timers.push(timer)
+      return timer
+    })
+    t.mock.method(globalThis, 'clearTimeout', (timer) => {
+      cleared.push(timer)
+      return realClearTimeout(timer)
+    })
+    session._decideMcpSpawnTrust = async () => ({ allowed: true })
+    const { promise: stopping, resolve: markStopping } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial[0].destroy = async () => { markStopping(); await teardown }
+    const removal = session.removeMcpServer('both', 'user')
+    await stopping
+    assert.equal(timers.length, 1)
+    assert.equal(timers[0].hasRef(), false, 'shutdown deadline must not keep the process alive')
+    const adding = session.addMcpServer('both', entry('replacement'), 'user')
+    let deadline
+    try {
+      const result = await Promise.race([
+        adding,
+        new Promise((resolve) => { deadline = setTimeout(() => resolve({ timedOut: true }), 150) }),
+      ])
+      assert.equal(result.timedOut, undefined, 'replacement must report failure instead of waiting forever')
+      assert.equal(result.ok, false)
+      assert.equal(result.code, 'MCP_SHUTDOWN_TIMEOUT')
+      assert.match(result.error, /both.*shutdown.*timed out/i)
+      assert.equal((await removal).ok, false, 'the original removal also reports the unconfirmed shutdown')
+      assert.equal(fleet._removing.size, 0, 'the pending wait entry is cleared after the deadline')
+      assert.ok(cleared.includes(timers[0]), 'the deadline timer is cleaned up on timeout')
+      const retry = await session.addMcpServer('both', entry('project-replacement'), 'project')
+      assert.equal(retry.ok, false, 'later same-name adds fail closed until the old client actually stops')
+      assert.equal(retry.code, 'MCP_SHUTDOWN_TIMEOUT')
+      await assert.rejects(fleet.addServer(session._mcpServerConfigs[0]), { code: 'MCP_SHUTDOWN_TIMEOUT' })
+      assert.equal(made.length, 0, 'no replacement client is constructed after an unconfirmed shutdown')
+    } finally {
+      clearTimeout(deadline)
+      release()
+      await Promise.all([removal, adding])
+    }
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(fleet._removalFailures.size, 0, 'the block clears once the actual shutdown completes')
+    assert.equal((await fleet.addServer(session._mcpServerConfigs[0])).status, 'connected')
+    assert.equal(made.length, 1, 'a replacement can start after confirmed shutdown')
+  })
+
+  it('#10252 completed shutdown clears its timer without deleting a newer pending entry', async (t) => {
+    writeConfig({ user: { both: entry('old-cmd') } })
+    const { fleet, initial } = sessionWithStubFleet({ removeTimeoutMs: 1000 })
+    const cleared = []
+    const realClearTimeout = globalThis.clearTimeout
+    t.mock.method(globalThis, 'clearTimeout', (timer) => {
+      cleared.push(timer)
+      return realClearTimeout(timer)
+    })
+    const { promise: stopping, resolve: markStopping } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial[0].destroy = async () => { markStopping(); await teardown }
+    const removal = fleet.removeServer('both')
+    await stopping
+    const newer = Promise.resolve()
+    fleet._removing.set('both', newer)
+    release()
+    assert.equal((await removal).removed, true)
+    assert.equal(fleet._removing.get('both'), newer, 'cleanup only owns its original pending entry')
+    assert.ok(cleared.some((timer) => timer?.hasRef?.() === false), 'successful shutdown clears its unref deadline')
+    fleet._removing.delete('both')
+    assert.equal(fleet._removalFailures.size, 0)
+  })
+
+  it('#10252 disabling a re-add while shutdown is pending parks the replacement', { timeout: 5000 }, async () => {
+    writeConfig({ user: { both: entry('old-cmd') } })
+    const { session, fleet, initial, made } = sessionWithStubFleet()
+    session._decideMcpSpawnTrust = async () => ({ allowed: true })
+    const { promise: stopping, resolve: markStopping } = Promise.withResolvers()
+    const { promise: teardown, resolve: release } = Promise.withResolvers()
+    initial[0].destroy = async () => { markStopping(); await teardown }
+    const removal = session.removeMcpServer('both', 'user')
+    await stopping
+    const adding = session.addMcpServer('both', entry('replacement'), 'user')
+    let disabled
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      disabled = await session.setMcpServerEnabled('both', false)
+    } finally { release() }
+    const [added] = await Promise.all([adding, removal])
+    assert.deepEqual(disabled, { found: true, changed: true, status: 'disabled' })
+    assert.equal(added.status, 'disabled', 'attachment must honor the latest disable intent')
+    assert.deepEqual(session.getDisabledMcpServers(), ['both'])
+    assert.equal(made.length, 0, 'a parked replacement must never construct a client')
+    assert.equal(fleet.clients.length, 0)
+    assert.equal(fleet.getServerStatuses()[0].enabled, false)
+  })
 
   for (const replacement of ['add', 're-add', 'promotion']) {
     it(`#10252 ${replacement} waits for an already-detached client's shutdown`, { timeout: 5000 }, async () => {

@@ -24,6 +24,7 @@ import { MCP_PREFIX, parseMcpToolName } from './mcp-tools.js'
 import { mcpSourceToWriteScope } from './byok-mcp-config.js'
 
 export const FLEET_KILL_GRACE_MS = 2000
+export const DEFAULT_FLEET_REMOVE_TIMEOUT_MS = 5000
 
 // #4456: wall-clock cap on fleet.start() to bound the worst-case session-
 // start latency on a misconfigured MCP server. The fleet awaits each
@@ -158,6 +159,12 @@ export class MCPFleet extends EventEmitter {
     // shutdown so another mutation of the same name cannot start a replacement
     // while that process is still alive.
     this._removing = new Map()
+    // A deadline bounds callers, but does not prove the old process exited.
+    // Keep timed-out names blocked until their actual shutdown settles.
+    this._removalFailures = new Map()
+    this._removeTimeoutMs = Number.isFinite(opts.removeTimeoutMs) && opts.removeTimeoutMs > 0
+      ? opts.removeTimeoutMs
+      : DEFAULT_FLEET_REMOVE_TIMEOUT_MS
     this._clients = configs
       .filter((cfg) => !this._disabled.has(cfg.name))
       .map((cfg) => this._makeClient(cfg))
@@ -380,6 +387,8 @@ export class MCPFleet extends EventEmitter {
     if (!cfg || typeof cfg.name !== 'string' || cfg.name.length === 0) {
       return { added: false, status: null }
     }
+    if (this._removing.has(cfg.name)) await this._removing.get(cfg.name)
+    if (this._removalFailures.has(cfg.name)) throw this._removalFailures.get(cfg.name)
     if (this._configs.some((c) => c.name === cfg.name)) {
       return { added: false, status: null }
     }
@@ -424,6 +433,7 @@ export class MCPFleet extends EventEmitter {
    * Returns `{ removed }` — `removed: false` when the name was not configured.
    */
   async removeServer(name) {
+    if (this._removalFailures.has(name)) throw this._removalFailures.get(name)
     const idx = this._configs.findIndex((c) => c.name === name)
     if (idx === -1) {
       await this._removing.get(name)
@@ -435,14 +445,32 @@ export class MCPFleet extends EventEmitter {
     if (clientIdx !== -1) {
       const [client] = this._clients.splice(clientIdx, 1)
       // Register before calling destroy(), which can emit synchronous events.
-      const stopping = Promise.resolve().then(() => client.destroy()).catch((err) => {
+      const timeoutError = Object.assign(new Error(
+        `MCP server '${name}' shutdown timed out after ${this._removeTimeoutMs} ms; replacement is blocked until shutdown completes.`,
+      ), { code: 'MCP_SHUTDOWN_TIMEOUT' })
+      let timer
+      const shutdown = Promise.resolve().then(() => client.destroy()).catch((err) => {
         ;(this._opts.log || console).warn?.(`MCP fleet: destroy of ${name} on remove threw: ${err?.message || err}`)
+      }).finally(() => {
+        clearTimeout(timer)
+        if (this._removalFailures.get(name) === timeoutError) this._removalFailures.delete(name)
       })
+      const stopping = Promise.race([
+        shutdown,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            this._removalFailures.set(name, timeoutError)
+            reject(timeoutError)
+          }, this._removeTimeoutMs)
+          timer.unref?.()
+        }),
+      ])
       this._removing.set(name, stopping)
       try {
         await stopping
       } finally {
-        this._removing.delete(name)
+        clearTimeout(timer)
+        if (this._removing.get(name) === stopping) this._removing.delete(name)
       }
     }
     return { removed: true }
