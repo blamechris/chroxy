@@ -307,6 +307,20 @@ describe('clearing drops unsaved state (#9699)', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('clearPersistedSession drops a write that failed before any scope was set', () => {
+    const recover = failThenRecover()
+    persistSessionMessages('s1', msg('gone'))
+    vi.advanceTimersByTime(600)
+    setServerScope('srv_A')
+    clearPersistedSession('s1')
+    recover()
+    vi.advanceTimersByTime(60000)
+    flushPendingWrites()
+    vi.advanceTimersByTime(60000)
+    expect(keyOf('s1')).toEqual([])
+    expect(loadSessionMessages('s1')).toEqual([])
+  })
+
   it('clearPersistedState (scoped): a failed write and the session list stay absent', () => {
     setServerScope('srv_A')
     const recover = failThenRecover()

@@ -1011,8 +1011,12 @@ export function loadAllSessionMessages(
 /** Clear persisted data for a specific destroyed/timed-out session */
 export function clearPersistedSession(sessionId: string): void {
   // Drop unsaved state and any scheduled write first, or a retry would put the
-  // conversation back after it was deleted.
-  discardUnsaved((e) => e.kind === 'messages' && e.sessionId === sessionId && e.scope === _serverScope);
+  // conversation back after it was deleted. Also drop an entry for this session
+  // that failed before any scope was set (scope null): its retry would write the
+  // legacy unscoped key, which loading migrates into the scoped key.
+  discardUnsaved(
+    (e) => e.kind === 'messages' && e.sessionId === sessionId && (e.scope === _serverScope || e.scope === null),
+  );
   try {
     localStorage.removeItem(sessionMessagesKey(sessionId));
   } catch {
