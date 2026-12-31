@@ -53,6 +53,7 @@ import type { ChatMessage, MessageAttachment } from './types'
 import { isTurnOutcomeMarker } from './turn-outcome-marker'
 import { isDiscardNotice } from './handlers/outgoing-queue'
 import { isEarlierHistoryNote } from './earlier-history-note'
+import { isMissingWorkspaceNotice } from './missing-workspace'
 
 /**
  * Flattened chat-view row.
@@ -323,7 +324,7 @@ export function buildChatViewMessages(
     // away from the turn it describes.
     // #9069: so is the "Not sent" notice a Stop leaves where the queued bubbles were.
     // #9541: and so are the notes around a taken-over conversation's earlier turns.
-    if (m.type === 'system') return isTurnOutcomeMarker(m) || isDiscardNotice(m) || isEarlierHistoryNote(m)
+    if (m.type === 'system') return isTurnOutcomeMarker(m) || isDiscardNotice(m) || isEarlierHistoryNote(m) || isMissingWorkspaceNotice(m)
     if (hideToolAndThinking && isHiddenInCompactMode(m.type)) return false
     // #8271: a `stream_start` opens an empty response slot; a turn that ends with
     // no text (first-output stall, AUTH_REQUIRED teardown) never fills it, and the
@@ -380,7 +381,7 @@ export function buildChatViewMessages(
   // #7326: the tail is the last REAL row. A turn-outcome marker trails every
   // truncated / refused / stopped turn, and counting it would move the tail off
   // a final tool run, collapsing the group #4305/#4309 keep expanded.
-  const markerIds = new Set(visibleMessages.filter((m) => isTurnOutcomeMarker(m) || isDiscardNotice(m) || isEarlierHistoryNote(m)).map((m) => m.id))
+  const markerIds = new Set(visibleMessages.filter((m) => isTurnOutcomeMarker(m) || isDiscardNotice(m) || isEarlierHistoryNote(m) || isMissingWorkspaceNotice(m)).map((m) => m.id))
   let chatTailMessageId: string | null = null
   for (let i = chatMessages.length - 1; i >= 0; i--) {
     if (!markerIds.has(chatMessages[i]!.id)) {

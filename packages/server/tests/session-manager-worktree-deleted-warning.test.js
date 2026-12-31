@@ -15,6 +15,8 @@ import { SessionManager } from '../src/session-manager.js'
 import { addLogListener, removeLogListener } from '../src/logger.js'
 import { GIT } from '../src/git.js'
 import { disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
+import { buildMessageWire } from '../src/message-wire.js'
+import { sendHistoryEntry } from '../src/ws-history.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
 
 before(async () => {
@@ -80,7 +82,7 @@ describe('deleted session worktree warning (#8857)', () => {
     messageEvents = []
     mgr.on('session_event', ({ sessionId, event, data }) => {
       if (event === 'message') messageEvents.push(sessionId)
-      if (event === 'message' && data?.type === 'system' && /worktree directory no longer exists/.test(data.content)) {
+      if (event === 'message' && data?.type === 'system' && data.subtype === 'missing_workspace') {
         warnings.push({ sessionId, content: data.content })
       }
     })
@@ -110,7 +112,80 @@ describe('deleted session worktree warning (#8857)', () => {
     rmSync(dir, { recursive: true, force: true })
   }
 
-  it('warns once, naming the path, when the directory is gone at the next turn start', async () => {
+  it('#9791 carries the missing-workspace marker live and to a reconnecting client', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    mgr._worktreeDirExists = async () => false
+    let live
+    mgr.on('session_event', ({ event, data }) => {
+      if (event === 'message') live = buildMessageWire(data)
+    })
+    await turnEdge(id)
+    const entry = mgr.getHistory(id).at(-1)
+    const frames = []
+    sendHistoryEntry((_ws, frame) => frames.push(frame), null, id, entry, { clientCapabilities: new Set() })
+    assert.equal(frames[0].subtype, 'missing_workspace', 'reconnect must preserve the warning marker')
+    assert.equal(live.subtype, 'missing_workspace', 'live frame must carry the same marker')
+    assert.equal(frames[0].messageType, 'system', 'older clients can still show a system message')
+  })
+
+  it('#9791 records a marked notice for each disappearance, not for each turn', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const outcomes = [false, false, true, false, false]
+    mgr._worktreeDirExists = async () => outcomes.shift()
+    for (let i = 0; i < 5; i++) await turnEdge(id)
+    const notices = mgr.getHistory(id).filter((m) => m.subtype === 'missing_workspace')
+    assert.equal(notices.length, 2, 'two disappearances produce two marked notices')
+    assert.ok(notices.every((m) => m.content === "This session's workspace is missing. Changes saved only there may be lost. Check your commits and backups before continuing."))
+  })
+
+  it('#9791 restore records a notice before the next turn, once across restarts', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const dir = mgr.getSession(id).worktreePath
+    mgr.serializeState()
+    mgr.destroyAll()
+    deleteDir(dir)
+    const restore = () => {
+      mgr = new SessionManager({ skipPreflight: true, maxSessions: 5,
+        stateFilePath: join(repo, 'session-state.json'), providerType: 'stub-worktree-gone',
+        defaultCwd: repo, sweepOrphanWorktrees: false })
+      mgr._worktreeBase = join(repo, 'worktrees')
+      mgr.restoreState()
+    }
+    restore()
+    assert.ok(existsSync(join(dir, '.git')), 'restore recreated the checkout')
+    assert.equal(mgr.getHistory(id).filter((m) => m.subtype === 'missing_workspace').length, 1,
+      'must warn without waiting for a turn')
+    mgr.serializeState()
+    mgr.destroyAll()
+    restore()
+    assert.equal(mgr.getHistory(id).filter((m) => m.subtype === 'missing_workspace').length, 1,
+      'another restart with the checkout present adds nothing')
+  })
+
+  it('#9791 does not repeat a live notice on restore, then warns for a new disappearance', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const dir = mgr.getSession(id).worktreePath
+    deleteDir(dir)
+    await turnEdge(id)
+    mgr.destroyAll()
+    mgr = new SessionManager({ skipPreflight: true, maxSessions: 5,
+      stateFilePath: join(repo, 'session-state.json'), providerType: 'stub-worktree-gone',
+      defaultCwd: repo, sweepOrphanWorktrees: false })
+    mgr._worktreeBase = join(repo, 'worktrees')
+    mgr.restoreState()
+    const notices = () => mgr.getHistory(id).filter((m) => m.subtype === 'missing_workspace')
+    assert.equal(notices().length, 1, 'restore does not repeat the already recorded live notice')
+    assert.ok(existsSync(join(dir, '.git')))
+    // No turn while the recreated directory exists: restore itself must rearm.
+    deleteDir(dir)
+    mgr._worktreeDirExists = async () => false
+    await turnEdge(id)
+    await turnEdge(id, false)
+    assert.equal(notices().length, 2, 'a second disappearance gets exactly one fresh notice')
+    assert.notEqual(notices()[0].messageId, notices()[1].messageId)
+  })
+
+  it('warns once, describing possible loss, when the directory is gone at the next turn start', async () => {
     const id = mgr.createSession({ cwd: repo, worktree: true })
     const dir = mgr.getSession(id).worktreePath
     await turnEdge(id)
@@ -120,9 +195,7 @@ describe('deleted session worktree warning (#8857)', () => {
     await turnEdge(id)
     assert.equal(warnings.length, 1, 'one warning')
     assert.equal(warnings[0].sessionId, id)
-    assert.ok(warnings[0].content.endsWith(`Missing path: ${dir}`), 'names the missing path, last')
-    assert.ok(/next restore will recreate a fresh checkout/.test(warnings[0].content), 'says what a restore does')
-    assert.ok(/uncommitted work/.test(warnings[0].content), 'says uncommitted work is lost')
+    assert.equal(warnings[0].content, "This session's workspace is missing. Changes saved only there may be lost. Check your commits and backups before continuing.")
   })
 
   it('also warns at the end of a turn', async () => {
@@ -261,9 +334,9 @@ describe('deleted session worktree warning (#8857)', () => {
     try {
       const id = mgr.createSession({ cwd: repo, worktree: true })
       deleteDir(mgr.getSession(id).worktreePath)
-      const noticeCount = () => mgr.getHistory(id).filter((e) => typeof e.content === 'string' && /worktree directory no longer exists/.test(e.content)).length
+      const noticeCount = () => mgr.getHistory(id).filter((e) => typeof e.content === 'string' && e.subtype === 'missing_workspace').length
       mgr.on('session_event', ({ event, data }) => {
-        if (event === 'message' && data?.type === 'system' && /worktree directory no longer exists/.test(data.content)) throw new Error('listener failed')
+        if (event === 'message' && data?.type === 'system' && data.subtype === 'missing_workspace') throw new Error('listener failed')
       })
       await turnEdge(id)
       await turnEdge(id, false)

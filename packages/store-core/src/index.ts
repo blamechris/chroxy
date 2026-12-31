@@ -1435,3 +1435,5 @@ export { daemonQueuedMessages } from './daemon-queued-messages'
 export { queuedMessagePositions } from './queue-positions'
 
 export { isServerAssignedMessageId } from './server-assigned-message-id'
+
+export { isMissingWorkspaceNotice, MISSING_WORKSPACE_NOTICE_TESTID } from './missing-workspace'

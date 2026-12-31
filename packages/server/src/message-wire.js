@@ -194,6 +194,11 @@ export function buildMessageWire(data) {
   // Only the subtype travels: it is what lets a client keep the row in the chat flow
   // (a bare `system` row belongs to the System tab).
   if (data.type === 'system' && data.subtype === 'earlier_history') msg.subtype = data.subtype
+  // Keep the positional warning on both live and recorded/replayed envelopes.
+  if (data.type === 'system' && data.subtype === 'missing_workspace') {
+    msg.subtype = data.subtype
+    if (typeof data.messageId === 'string') msg.messageId = data.messageId
+  }
   // #6845: forward the MCP-prompt expansion marker (the honesty surface for a
   // server-controlled `/mcp__server__prompt` expansion injected as the user
   // turn). Gated identically to compact_boundary — `messageType: 'system'` +

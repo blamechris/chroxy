@@ -456,6 +456,8 @@ export interface ChatMessage {
    * left to the System tab (see `isEarlierHistoryNote`).
    */
   earlierHistory?: true;
+  /** #9791: missing workspace warning, read from the system frame's subtype. */
+  missingWorkspace?: true;
   /**
    * #9069 — set on the `type: 'system'` "Not sent" notice a Stop leaves when it
    * discards queued follow-ups: the entries it names, in order. Lets later
