@@ -583,6 +583,8 @@ export const ServerFailedRestoresListSchema = z.object({
      * still parked but no longer announced on connect. Absent from older daemons.
      */
     acknowledged: z.boolean().optional(),
+    /** Included in this daemon startup report; absent from older daemons. */
+    fromStartup: z.boolean().optional(),
   })),
 })
 

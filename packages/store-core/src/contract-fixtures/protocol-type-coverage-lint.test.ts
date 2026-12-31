@@ -148,6 +148,7 @@ function clientCoverage(): { inApp: (t: string) => boolean; inDash: (t: string) 
 // pairing-approval banners, the prompt evaluator, the skills panel, the monthly
 // budget meter); mobile parity is a tracked follow-up under the cited epic.
 const DASHBOARD_ONLY = new Set<string>([
+  'failed_restore_action_result', // #9956 dashboard recovery actions + startup notice; mobile controls are deferred
   'failed_restores_list',       // #7625 parked failed-restore roster — the surface is a host-level operator console (a failed restore is absent from session_list, so no per-session surface can host it) and the mobile app has no non-session-scoped list to put it in; the app keeps the unchanged session_restore_failed toast. Mobile parity is not planned rather than deferred
   'retry_failed_restore_result',// #7625 retry ack — rides with the roster above; only a client that can SHOW the roster can offer the retry that produces this
   'failed_restore_history',     // #8860 read-only page of a parked failed restore's preserved history — rides with the roster above; only a client that can SHOW the roster can offer the "View history" that produces this
@@ -270,9 +271,6 @@ const APP_ONLY = new Set<string>([
 // handler-coverage's INTENTIONALLY_UNHANDLED.
 const UNHANDLED_BY_DESIGN = new Set<string>([
   'session_action_ack', // direct reply used by agent-control; dashboard and app use session broadcasts
-  'failed_restore_action_result',         // #9927 reply to failed_restore_action. Server-first: no client sends the
-                                          //   request yet; the dashboard Control Room and the phone restore-summary
-                                          //   banner follow-ups move it to a handled set when they land
   // rate_limited — now handled in both clients' switch (#6334): a system throttle
   // notice (handleRateLimited), with a both-clients SWITCH_FIXTURES entry. Removed
   // from this set (it has a real handler + contract fixture now).

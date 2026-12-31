@@ -28,7 +28,7 @@ export function StartupRestoreNotice({ report, onOpen, onAcknowledge, onRequestT
   const [snapshot, setSnapshot] = useState<{ id?: string; targets: Targets | null; localOnly: boolean }>({ targets: null, localOnly: false })
   const [dismissed, setDismissed] = useState(readDismissed)
   const shown = !!report && !!(report.archivedInactive || report.failedRestore) && !dismissed.includes(report.id)
-  const serverBacked = !!onAcknowledge
+  const serverBacked = !!onAcknowledge && (report?.failedRestore ?? 0) > 0
   const currentRoster = useRef(roster)
   currentRoster.current = roster
   const requested = useRef<{ id?: string; baseline: typeof roster } | null>(null)
@@ -53,7 +53,7 @@ export function StartupRestoreNotice({ report, onOpen, onAcknowledge, onRequestT
     setSnapshot(previous => {
       if (previous.id !== reportId || previous.targets !== null || previous.localOnly) return previous
       if (roster.refused) return { ...previous, localOnly: true }
-      return { ...previous, targets: roster.restores.flatMap(row => row.failureId && !row.acknowledged
+      return { ...previous, targets: roster.restores.flatMap(row => row.fromStartup === true && row.failureId && !row.acknowledged
         ? [{ sessionId: row.sessionId, failureId: row.failureId }] : []) }
     })
   }, [reportId, shown, serverBacked, roster])
@@ -75,7 +75,7 @@ export function StartupRestoreNotice({ report, onOpen, onAcknowledge, onRequestT
   }
 
   function dismiss(id: string) {
-    if (onAcknowledge && !localOnly) {
+    if (failedRestore > 0 && onAcknowledge && !localOnly) {
       if (displayedTargets === null) return
       if (displayedTargets.length && !onAcknowledge(displayedTargets)) return
     }

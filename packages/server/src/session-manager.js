@@ -5643,12 +5643,12 @@ export class SessionManager extends EventEmitter {
    * UI uses this to show a "needs attention" state with a retry affordance.
    * #9927: each row also says whether that failure was `acknowledged`, so a
    * roster can show which entries no longer announce themselves on connect.
-   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged }>}
+   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged, fromStartup }>}
    */
   getFailedRestores() {
     const list = []
     for (const [sessionId, entry] of this._failedRestores) {
-      list.push({ ...this._failedRestoreRow(sessionId, entry), failureId: entry.failureId, acknowledged: entry.acknowledged === true })
+      list.push({ ...this._failedRestoreRow(sessionId, entry), failureId: entry.failureId, acknowledged: entry.acknowledged === true, fromStartup: entry.replayed === true })
     }
     return list
   }

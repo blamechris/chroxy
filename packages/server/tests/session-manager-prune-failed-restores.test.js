@@ -81,16 +81,27 @@ describe('SessionManager._pruneStaleFailedRestores (swarm-audit leak fix)', () =
     assert.equal(sm._failedRestores.has('plain'), false, 'plain stale entry still pruned')
   })
 
-  it('#9956 keeps skipped and failed archives; prunes only confirmed history copies', () => {
+  it('#9956 keeps skipped, failed and duplicate archives; prunes only a fresh confirmed history copy', () => {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-prune-copy-'))
     sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
     for (const outcome of ['skipped', 'failed', 'archived', 'duplicate']) {
       sm._failedRestores.set(outcome, { saved: { id: outcome, name: outcome, lastActivityAt: Date.now() - 40 * 86400000, history: [{ content: 'preserved' }] }, error: new Error('parked') })
     }
-    sm._archiveSaved = saved => saved.id
-    sm._sessionArchive.hasRetainedSnapshot = saved => ['archived', 'duplicate'].includes(saved.id)
-    assert.equal(sm._pruneStaleFailedRestores(), 2)
-    assert.deepEqual([...sm._failedRestores.keys()], ['skipped', 'failed'])
+    const outcomes = {
+      skipped: { status: 'skipped' },
+      failed: { status: 'failed' },
+      archived: { status: 'archived', meta: { archiveId: 'fresh-archive' } },
+      duplicate: { status: 'duplicate' },
+    }
+    const exercised = []
+    sm._archiveSavedOutcome = saved => {
+      exercised.push(saved.id)
+      return outcomes[saved.id]
+    }
+    sm._sessionArchive.hasRetainedSnapshot = (saved, archiveId) => saved.id === 'archived' && archiveId === 'fresh-archive'
+    assert.equal(sm._pruneStaleFailedRestores(), 1)
+    assert.deepEqual(exercised, ['skipped', 'failed', 'archived', 'duplicate'], 'every archive outcome was exercised')
+    assert.deepEqual([...sm._failedRestores.keys()], ['skipped', 'failed', 'duplicate'])
   })
 
   it('is a no-op on an empty failed-restore set', () => {
@@ -421,11 +432,15 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     const { failureIds, replayed } = reboot(statePath)
     assert.deepEqual(failureIds, [originalId])
     assert.deepEqual(replayed, [true])
+    assert.equal(sm.getFailedRestores()[0].fromStartup, true)
+    assert.equal(sm.getStartupRestoreReport().failedRestore, 1)
     sm._attemptRestoreOne = () => { throw new Error('still unavailable') }
     const retry = await sm.retryFailedRestore(ID)
     assert.equal(retry.ok, false)
     assert.equal(failureIds.length, 2)
     assert.deepEqual(replayed, [true, false])
+    assert.equal(sm.getFailedRestores()[0].fromStartup, false)
+    assert.equal(sm.getStartupRestoreReport(), undefined, 'runtime retry is not part of the startup report')
     assert.equal(typeof failureIds[1], 'string')
     assert.notEqual(failureIds[1], originalId)
     assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).sessions[0].failedRestore.failureId, failureIds[1])

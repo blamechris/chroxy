@@ -29,7 +29,11 @@ it('keeps a dismissed startup report quiet on reconnect and after a reload', () 
 })
 
 
-const roster = (failureId: string) => ({ generatedAt: 'same-timestamp', restores: [{ sessionId: 'a', failureId }] }) as NonNullable<Parameters<typeof StartupRestoreNotice>[0]['roster']>
+const roster = (failureId: string): NonNullable<Parameters<typeof StartupRestoreNotice>[0]['roster']> => ({
+  type: 'failed_restores_list',
+  generatedAt: 'same-timestamp',
+  restores: [{ sessionId: 'a', name: 'Boot failure', provider: 'codex', errorCode: 'RESTORE_FAILED', errorMessage: 'fixture', failureId, fromStartup: true }],
+})
 
 it('acknowledges only a fresh displayed roster and keeps the notice if it cannot send', () => {
   const acknowledge = vi.fn(() => false)
@@ -120,3 +124,36 @@ for (const refusal of ['send', 'response']) {
     expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
   })
 }
+
+
+it('does not acknowledge runtime failures arriving before the first roster response', () => {
+  const acknowledge = vi.fn(() => true)
+  const props = { report, onOpen: vi.fn(), onRequestTargets: vi.fn(() => true), onAcknowledge: acknowledge }
+  const view = render(<StartupRestoreNotice {...props} />)
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeDisabled()
+  // A runtime failure lands while the requested roster is in flight. The first
+  // response includes it beside the boot failure counted by the startup report.
+  const response = roster('boot')
+  response.restores.push(
+    { ...response.restores[0]!, sessionId: 'runtime', failureId: 'runtime', fromStartup: false },
+    { ...response.restores[0]!, sessionId: 'legacy', failureId: 'legacy', fromStartup: undefined },
+    { ...response.restores[0]!, sessionId: 'acknowledged', failureId: 'acknowledged', acknowledged: true },
+  )
+  view.rerender(<StartupRestoreNotice {...props} roster={response} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(acknowledge).toHaveBeenCalledExactlyOnceWith([{ sessionId: 'a', failureId: 'boot' }])
+  expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+})
+
+it('dismisses an archive-only notice without requesting or acknowledging failures', () => {
+  const acknowledge = vi.fn(() => true)
+  const request = vi.fn(() => true)
+  const props = { report: { ...report, failedRestore: 0 }, onOpen: vi.fn(), onRequestTargets: request, onAcknowledge: acknowledge }
+  const view = render(<StartupRestoreNotice {...props} />)
+  view.rerender(<StartupRestoreNotice {...props} roster={roster('boot')} />)
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(request).not.toHaveBeenCalled()
+  expect(acknowledge).not.toHaveBeenCalled()
+  expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+})
