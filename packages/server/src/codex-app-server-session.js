@@ -415,6 +415,9 @@ export class CodexAppServerSession extends BaseSession {
     // #8710 — codex turns codex has ended (`turn/completed`, or a terminal
     // `error`); a notification still naming one is a straggler, not a live turn.
     this._endedNativeTurnIds = new Set()
+    // #10245 — the last turn the daemon gave up on without codex ending it (a
+    // timeout, a stall, a lost acknowledgement). Codex may still be running it.
+    this._abandonedNativeTurn = null
     // #7769 — per-TURN, and reset in sendMessage(). It used to live for the
     // lifetime of the session, so a turn that carried no
     // `thread/tokenUsage/updated` re-reported the PREVIOUS turn's numbers and
@@ -976,11 +979,11 @@ export class CodexAppServerSession extends BaseSession {
   // A successful turn admits explicit choices, but it is not a settings echo.
   // Observe native metadata; an unavailable echo leaves restart visibly blocked.
   async _observeNativeSettings() {
-    if (!this._nativeLocator || !this._nativeSettingsUnverified) return
+    if (!this._nativeLocator || !this._nativeSettingsUnverified || this._isBusy) return
     try {
       const observedCounter = this._messageCounter
       const response = await this._client.request('thread/read', { threadId: this._threadId, includeTurns: false })
-      if (observedCounter !== this._messageCounter || this._isBusy) return
+      if (this._destroying || observedCounter !== this._messageCounter || this._isBusy) return
       const thread = response?.thread
       if (thread?.id !== this._threadId || !this._readModelId(thread.model) || !Object.hasOwn(thread, 'reasoningEffort')) return
       if (!(thread.reasoningEffort === null || this._readModelId(thread.reasoningEffort))) return
@@ -997,6 +1000,17 @@ export class CodexAppServerSession extends BaseSession {
       }
       if (persisted) this._setNativeSettingsUnverified(false)
     } catch { /* retain unverified state rather than invent a settings echo */ }
+  }
+
+  // #10245 — a turn ended without completing: codex refused it (no id) or ended
+  // it itself. Read the settings again, unless a turn the daemon gave up on may
+  // still be running: it could change them after the read.
+  _observeAfterNativeEnd(turnId = null) {
+    if (this._abandonedNativeTurn) {
+      if (!turnId || this._abandonedNativeTurn.turnId !== turnId) return
+      this._abandonedNativeTurn = null
+    }
+    this._observeNativeSettings()
   }
 
   _setNativeSettingsUnverified(unverified) {
@@ -1510,7 +1524,8 @@ export class CodexAppServerSession extends BaseSession {
       sendOptions.onDispatchWritten?.()
       const res = await this._client.request('turn/start', turnParams)
       reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
-      if (this._activeTurn === dispatchedTurn && !dispatchedTurn.turnId) dispatchedTurn.turnId = res?.turn?.id || null
+      // Also for a turn the daemon already gave up on: its id is how its end is recognized.
+      if (!dispatchedTurn.turnId) dispatchedTurn.turnId = res?.turn?.id || null
     } catch (err) {
       // An admission callback throwing after a reply must not report twice.
       if (admissionReported) return
@@ -1531,7 +1546,7 @@ export class CodexAppServerSession extends BaseSession {
       // A transport loss must keep its uncertainty visible to every caller.
       this._failTurn(
         refused ? `Codex turn failed to start: ${err.message}` : admission.message,
-        refused ? {} : { code: admission.reason },
+        refused ? { nativeEnded: true } : { code: admission.reason },
       )
     }
   }
@@ -1774,7 +1789,10 @@ export class CodexAppServerSession extends BaseSession {
         this._noteNativeTurnEnded(turnId ?? t.turnId)
         const { message, code } = this._terminalErrorPayload(err, params)
         this._logRawTerminalError(params)
-        this._failTurn(message, { code })
+        // An error naming another turn, or the one the daemon gave up on, says
+        // nothing about how this turn ended.
+        const sameTurn = t.turnId && turnId ? turnId === t.turnId : turnId !== this._abandonedNativeTurn?.turnId
+        this._failTurn(message, { code, nativeEnded: sameTurn, turnId: turnId ?? t.turnId })
         break
       }
       default:
@@ -1840,6 +1858,7 @@ export class CodexAppServerSession extends BaseSession {
       this._logRawTerminalError(params)
       tlog.warn(`codex app-server error with no turn open (turn=${turnId}): ${payload.message}`)
       this.emit('error', payload)
+      this._observeAfterNativeEnd(turnId)
       return false
     }
     if (method === 'turn/completed') {
@@ -1853,6 +1872,7 @@ export class CodexAppServerSession extends BaseSession {
       } else {
         tlog.info(`codex app-server turn ${turnId} ended (${turn?.status || 'completed'}) with no turn open`)
       }
+      this._observeAfterNativeEnd(turnId)
       return false
     }
     // Only a turn/started, or a notification naming its turn, says a turn is live.
@@ -2462,6 +2482,7 @@ export class CodexAppServerSession extends BaseSession {
       ;(this._log || log).warn(`codex app-server turn failed: ${payload.message}`)
       this.emit('error', payload)
     }
+    this._abandonedNativeTurn = null // codex runs a thread's turns in order
     this._observeNativeSettings()
     this._maybeDequeue()
   }
@@ -2470,7 +2491,9 @@ export class CodexAppServerSession extends BaseSession {
   // `error{code:'stream_stall'}` so clients reuse the existing recoverable-stall
   // retry chip (parity with SdkSession's stall recovery) instead of rendering a
   // bare, non-actionable error. An intentional stop still wins and reports `stopped`.
-  _failTurn(message, { code } = {}) {
+  // #10245 — `nativeEnded` says codex refused or ended the turn itself, so its
+  // settings can no longer change; `turnId` is the turn codex named, if any.
+  _failTurn(message, { code, nativeEnded = false, turnId = null } = {}) {
     this._clearResultTimeout()
     const t = this._activeTurn
     // #7804 — a turn that ends here still spent what it spent. The usage rides
@@ -2486,6 +2509,8 @@ export class CodexAppServerSession extends BaseSession {
     this._activeTurn = null
     this._endTurnAbort()
     this._clearMessageState()
+    if (nativeEnded) this._observeAfterNativeEnd(turnId)
+    else if (t) this._abandonedNativeTurn = t
     this._maybeDequeue()
   }
 
