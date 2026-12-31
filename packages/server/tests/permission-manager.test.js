@@ -992,6 +992,133 @@ describe('PermissionManager', () => {
     })
   })
 
+  describe('synchronous prompt listeners (#10276)', () => {
+    const paths = [
+      {
+        name: 'MCP trust',
+        event: 'permission_request',
+        request: (manager, signal, options) => manager.requestMcpTrust({ name: 'test', command: 'true' }, options),
+        destroyedResult: false,
+        cancelledResult: false,
+      },
+      {
+        name: 'ordinary permission',
+        event: 'permission_request',
+        request: (manager, signal) => manager.handlePermission('Bash', { command: 'ls' }, signal, 'approve'),
+        destroyedResult: { behavior: 'deny', message: 'Message completed' },
+        cancelledResult: { behavior: 'deny', message: 'Request cancelled', cancelledByAbort: true },
+      },
+      {
+        name: 'user question',
+        event: 'user_question',
+        request: (manager, signal) => manager.handlePermission('AskUserQuestion', { questions: [] }, signal, 'approve', undefined, 'toolu_question'),
+        destroyedResult: { behavior: 'deny', message: 'Message completed' },
+        cancelledResult: { behavior: 'deny', message: 'Cancelled', cancelledByAbort: true },
+      },
+    ]
+
+    for (const path of paths) {
+      it(`${path.name} settles even when requested after destruction`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] })
+        const setTimer = t.mock.method(globalThis, 'setTimeout')
+        pm.destroy()
+        let result = 'unsettled'
+        const request = path.request(pm)
+        request.then((value) => { result = value })
+        // Observe a microtask turn before awaiting the request, so a missing
+        // settlement fails instead of leaving the test waiting on a fake timer.
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.deepEqual(result, path.destroyedResult)
+        assert.deepEqual(await request, path.destroyedResult)
+        assert.equal(setTimer.mock.callCount(), 0)
+        assert.equal(pm.hasPendingPrompt(), false)
+        assert.equal(pm._lastPermissionData.size, 0)
+      })
+
+      for (const action of ['destroy', 'clearAll']) {
+        it(`${path.name} does not arm a timer after ${action} during its prompt emit`, async (t) => {
+          t.mock.timers.enable({ apis: ['setTimeout'] })
+          const setTimer = t.mock.method(globalThis, 'setTimeout')
+          const emit = t.mock.method(pm, 'emit')
+          let settle
+          pm.on(path.event, (payload) => {
+            const pending = path.event === 'user_question'
+              ? pm._pendingUserAnswer
+              : pm._pendingPermissions.get(payload.requestId)
+            // Count the actual pending resolver, since a Promise hides repeated
+            // resolve calls from a .then() observer.
+            settle = t.mock.method(pending, 'resolve')
+            pm[action]()
+          })
+
+          let request
+          assert.doesNotThrow(() => { request = path.request(pm) })
+          assert.deepEqual(await request, path.destroyedResult)
+          assert.equal(settle.mock.callCount(), 1, 'the drained entry settles exactly once')
+          assert.equal(setTimer.mock.callCount(), 0, 'no timeout is armed after the emit')
+          assert.equal(pm._permissionTimers.size, 0)
+          assert.equal(pm._questionTimer, null)
+          assert.equal(pm._pendingPermissions.size, 0)
+          assert.equal(pm._pendingUserAnswer, null)
+          assert.equal(pm._lastPermissionData.size, 0)
+          assert.equal(pm._waitingForAnswer, false)
+          const resolutions = () => emit.mock.calls.filter(({ arguments: args }) => args[0] === 'permission_resolved').length
+          assert.equal(resolutions(), 1)
+          assert.doesNotThrow(() => t.mock.timers.tick(300_001))
+          assert.equal(settle.mock.callCount(), 1, 'advancing past the deadline cannot settle again')
+          assert.equal(resolutions(), 1)
+        })
+      }
+
+      it(`${path.name} does not arm a timer after cancellation during its prompt emit`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] })
+        const setTimer = t.mock.method(globalThis, 'setTimeout')
+        const controller = new AbortController()
+        const resolved = []
+        let cancelled = false
+        pm.on('permission_resolved', (data) => resolved.push(data))
+        pm.on(path.event, () => {
+          cancelled = true
+          controller.abort()
+        })
+        const request = path.request(pm, controller.signal, { isCancelled: () => cancelled })
+        // Assert before awaiting: the unfixed implementation leaves this request
+        // pending until its timeout rather than noticing the synchronous abort.
+        assert.equal(setTimer.mock.callCount(), 0, 'cancellation skips the timeout')
+        assert.deepEqual(await request, path.cancelledResult)
+        assert.equal(pm._pendingPermissions.size, 0)
+        assert.equal(pm._pendingUserAnswer, null)
+        assert.equal(pm._lastPermissionData.size, 0)
+        assert.equal(pm._permissionTimers.size, 0)
+        assert.equal(pm._questionTimer, null)
+        assert.equal(resolved.length, 1)
+        assert.doesNotThrow(() => t.mock.timers.tick(300_001))
+        assert.equal(resolved.length, 1)
+      })
+    }
+  })
+
+  it('settles a replacement question when superseding destroys the manager (#10276)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const first = pm.handlePermission('AskUserQuestion', { questions: [] }, null, 'approve', undefined, 'toolu_first')
+    const setTimer = t.mock.method(globalThis, 'setTimeout')
+    pm.on('permission_resolved', ({ reason }) => {
+      if (reason === 'superseded') pm.destroy()
+    })
+    let result = 'unsettled'
+    const replacement = pm.handlePermission('AskUserQuestion', { questions: [] }, null, 'approve', undefined, 'toolu_second')
+    replacement.then((value) => { result = value })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(result, { behavior: 'deny', message: 'Message completed' })
+    assert.deepEqual(await first, { behavior: 'deny', message: 'Superseded by a newer question' })
+    assert.deepEqual(await replacement, result)
+    assert.equal(setTimer.mock.callCount(), 0, 'no replacement timeout after destruction')
+    assert.equal(pm._questionTimer, null)
+    assert.equal(pm._pendingUserAnswer, null)
+    assert.equal(pm._waitingForAnswer, false)
+    assert.doesNotThrow(() => t.mock.timers.tick(300_001))
+  })
+
   // -- Rule engine constants --
 
   describe('ELIGIBLE_TOOLS and NEVER_AUTO_ALLOW constants', () => {

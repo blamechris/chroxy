@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP trust, tool permission and user question requests no longer arm a timeout after a synchronous prompt listener destroys the permission manager or settles the request. Cancellation during the prompt event also skips the timeout.
 - BYOK sessions no longer receive the machine-local block of `~/.fleet/AGENTS.md` (#10286).
 - On the BYOK provider, a sub-agent Task that completes after a non-fatal warning (such as reaching the tool-round cap) returns its summary instead of "Subagent failed", and a sub-agent's thinking text is no longer included in the Task result or partial output sent to the parent model (#10267, #10270).
 - In a BYOK session, a replacement MCP client waits for the client it replaces to finish shutting down before it starts. A trust prompt still pending when the session closes is cancelled instead of starting the server (#10252).
