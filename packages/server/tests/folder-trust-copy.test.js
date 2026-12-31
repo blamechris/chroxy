@@ -21,7 +21,7 @@ import { WebTaskManager } from '../src/web-task-manager.js'
 import { copyIO } from '../src/folder-trust-copy-io.js'
 import { classifyCopyDocument, COPY_LOAD_SURFACES, copyPolicy } from '../src/folder-trust-copy-policy.js'
 
-// Windows never inherits trust (folder-trust.test.js checks that there), so nothing here applies.
+// Windows never inherits trust (folder-trust.test.js checks that there), so these run elsewhere.
 const it = process.platform === 'win32' ? (name) => test(name, { skip: 'no worktree trust on Windows' }) : test
 
 let root, main, work, oldConfig

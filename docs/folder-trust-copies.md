@@ -16,11 +16,13 @@ are compared. Escaped spaces, absolute and home-relative paths are covered; bare
 means home. Text a prefix cannot cover refuses copy trust and names the file: a
 backslash not before a space or tab, a comment opening inside the text, a run over
 1,024 characters, or more than 50,000 candidates in one file. This also bounds time
-and memory. A name that programs may read differently also refuses: an accent in
-decomposed form (except where the filesystem gives both forms one entry, as macOS
-does), text that did not decode, or characters this Unicode version does not know.
-This covers the checkout folder, links and their targets, and imports. An import
-written in decomposed form always refuses, even on macOS or when the file is missing.
+and memory.
+A name that programs may read differently also refuses: a form that composition (NFC)
+would change, such as a decomposed accent, text that did not decode, or characters
+this Unicode version does not know. This covers the checkout folder, link targets and
+imports; for folders and links, not where the filesystem gives both forms one entry,
+as APFS on macOS does. An import written in such a form always refuses, even when the
+file is missing. So does any file name in the compared tree that did not decode.
 Ambiguous normalized keys refuse copy trust rather than silently discarding a loaded
 file.
 A relative import is compared both beside the link and beside the real file, since

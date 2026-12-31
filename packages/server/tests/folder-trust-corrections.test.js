@@ -11,7 +11,7 @@ import { proveWorktree } from '../src/folder-trust-worktree.js'
 import { copyIO } from '../src/folder-trust-copy-io.js'
 import { frameForBoundClient } from '../src/outgoing-policy.js'
 
-// Windows never inherits trust (folder-trust.test.js checks that there), so nothing here applies.
+// Windows never inherits trust (folder-trust.test.js checks that there), so these run elsewhere.
 const it = process.platform === 'win32' ? (name) => test(name, { skip: 'no worktree trust on Windows' }) : test
 
 let root, main, work, oldConfig
@@ -409,6 +409,13 @@ it('an import is compared only when its name can be read one way', () => {
     put(main, 'CLAUDE.md', `@${name}`)
     assert.deepEqual(scanCopySet(main).copyRefusals, unverifiable(), `missing ${JSON.stringify(name)}`)
   }
+})
+it('emoji and rare characters after an at sign are ordinary text', async () => {
+  for (const dir of [main, work]) put(dir, 'CLAUDE.md', 'thanks @alice\u{1F680} `@scope/pkg`\u{1F525} [@bob](https://x.invalid/\u{1F600}) @\u{20BB7}\u91CE @docs/\u{1F680}.md')
+  await approve()
+  assert.equal(getFolderTrustState(work).via, 'copy')
+  put(work, 'docs/\u{1F680}.md', 'added')
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'copy_differs')
 })
 it('an import from or through a folder with an unsettled name refuses', () => {
   put(main, 'café/a.md', '@./missing.md')

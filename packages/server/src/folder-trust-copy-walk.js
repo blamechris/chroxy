@@ -69,7 +69,11 @@ export function copyImportRuns(text) {
 
 /** Every path a run could name, one at a time: a list of them could exhaust memory. */
 export function* copyImportCandidates(run) {
-  for (let end = 1; end <= run.length; end++) yield run.slice(0, end).replace(/\\([ \t])/g, '$1')
+  let end = 0
+  for (const char of run) { // whole characters: half an emoji is not a name
+    end += char.length
+    yield run.slice(0, end).replace(/\\([ \t])/g, '$1')
+  }
 }
 
 export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), platform, ancestorMainSet } = {}) {
