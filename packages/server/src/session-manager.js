@@ -6575,7 +6575,7 @@ export class SessionManager extends EventEmitter {
       held.claimed = false
       held.token = null
       log.warn(`Continuation seed claim for session ${sessionId} could not be confirmed durable; refusing the input rather than risk a replay`)
-      this._flushPersistOrWarn(sessionId) // best effort: put the unclaimed state back on disk
+      if (!this._flushPersistConfirmedDurable(sessionId)) this._schedulePersist() // retry the unclaimed snapshot
       return { unpersisted: true }
     }
     return { token: held.token, item: continuationSeedItem(held.seed) }
@@ -6617,7 +6617,7 @@ export class SessionManager extends EventEmitter {
       // Immediately: the file says claimed:true, and a crash before the debounce
       // would drop a seed that was never sent. #10103: durable, like the claim it
       // undoes (a queued input returns its claim this way at once).
-      this._flushPersistOrWarn(sessionId, null, { durable: true })
+      if (!this._flushPersistConfirmedDurable(sessionId)) this._schedulePersist()
     }
   }
 
