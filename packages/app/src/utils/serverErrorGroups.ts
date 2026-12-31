@@ -5,8 +5,10 @@
  * seven or more, several with the same session name. This turns the raw `serverErrors`
  * list into banner groups:
  *
- *   - every restore failure that is still showing becomes ONE summary banner,
+ *   - coded individual restore failures still showing become ONE summary banner,
  *     "N sessions could not be restored", whose members are listed on demand;
+ *   - server summary snapshots and uncoded legacy notices keep their own text,
+ *     separate from that count (a legacy notice may itself be a snapshot);
  *   - any other errors with identical text collapse into one banner with a count;
  *   - groups are ordered unrecoverable first, then newest first, and only MAX_VISIBLE_ERROR_BANNERS show
  *     until the owner asks for the rest.
@@ -17,6 +19,7 @@
  */
 import type { ServerError } from '../store/types';
 import { restoreFailureAckKey } from './bannerAcks';
+import { isRestoreFailureSummary } from './restoreFailureNotices';
 
 export const MAX_VISIBLE_ERROR_BANNERS = 2;
 
@@ -86,11 +89,20 @@ export function groupServerErrors(
   const restoreItems = new Map<string, RestoreFailureItem>();
   let restoreLast = -1;
   const byMessage = new Map<string, { members: ServerError[]; last: number }>();
+  const standalone = new Map<string, { members: ServerError[]; last: number }>();
 
   errors.forEach((err, index) => {
     const ackKey = restoreFailureAckKey(err);
     if (ackKey) {
       if (dismissed[ackKey]) return;
+      // A server snapshot is already counted. An uncoded legacy notice could also
+      // be a snapshot: preserve its text instead of treating it as one session.
+      // Neither belongs in the count of individual, coded failures below.
+      if (isRestoreFailureSummary(err) || !err.errorCode) {
+        const entry = standalone.get(ackKey);
+        standalone.set(ackKey, { members: [...(entry?.members ?? []), err], last: index });
+        return;
+      }
       restore.push(err);
       restoreLast = index;
       if (!restoreItems.has(ackKey)) {
@@ -133,6 +145,21 @@ export function groupServerErrors(
         kind: 'message',
         message,
         count: members.length,
+        recoverable: members.every((e) => e.recoverable),
+        members,
+        restoreFailures: [],
+      },
+    });
+  }
+  for (const [key, { members, last }] of standalone) {
+    ranked.push({
+      last,
+      group: {
+        key,
+        kind: 'message',
+        message: members[0].message,
+        // This is one notice; no session or repeat total is inferred from it.
+        count: 1,
         recoverable: members.every((e) => e.recoverable),
         members,
         restoreFailures: [],

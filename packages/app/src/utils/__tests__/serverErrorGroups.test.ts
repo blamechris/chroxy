@@ -16,8 +16,40 @@ function err(message: string, over: Partial<ServerError> = {}): ServerError {
   return { id: `e${n}`, category: 'general', message, recoverable: true, timestamp: n, ...over };
 }
 function restoreErr(sessionId: string, name: string, reason = 'has no native locator; create a new session explicitly'): ServerError {
-  return err(`Failed to restore ${name}: ${reason}`, { category: 'session', sessionId });
+  return err(`Failed to restore ${name}: ${reason}`, { category: 'session', sessionId, errorCode: 'MISSING_LOCATOR' });
 }
+
+describe('server restore snapshots (#9956)', () => {
+  const summary = () => err('Failed to restore 27 sessions: Their history is kept.', {
+    sessionId: 'restore-summary-synthetic', errorCode: 'RESTORE_FAILURES_SUMMARY',
+  });
+
+  it('keeps the server count text separate from live failures', () => {
+    const notice = summary();
+    const groups = groupServerErrors([notice, restoreErr('s1', 'Live')], {});
+    expect(groups.map((g) => g.message)).toEqual([
+      'Failed to restore Live: has no native locator; create a new session explicitly', notice.message,
+    ]);
+    expect(groups.every((g) => g.count === 1 && g.kind === 'message')).toBe(true);
+  });
+
+  it('preserves ambiguous legacy text without parsing numbers or deriving totals', () => {
+    const notice = { ...summary(), errorCode: undefined };
+    const namedSession = { ...restoreErr('real-session', '27 sessions'), errorCode: undefined };
+    const groups = groupServerErrors([notice, namedSession, restoreErr('live', 'Live')], {});
+    expect(groups.map((g) => g.message)).toEqual([
+      restoreErr('live', 'Live').message, namedSession.message, notice.message,
+    ]);
+    expect(groups.every((g) => g.kind === 'message' && g.count === 1)).toBe(true);
+  });
+
+  it('coalesces identical legacy text only for the same acknowledgement identity', () => {
+    const notice = { ...summary(), errorCode: undefined };
+    const groups = groupServerErrors([notice, { ...notice, id: 'reconnect' }, { ...notice, id: 'another', sessionId: 'real-session' }], {});
+    expect(groups).toHaveLength(2);
+    expect(groups.map((g) => g.count)).toEqual([1, 1]);
+  });
+});
 
 describe('parseRestoreFailure (#9905)', () => {
   it('splits the store-core wording into name and full reason', () => {

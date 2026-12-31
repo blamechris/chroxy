@@ -24,7 +24,7 @@ function err(message: string, over: Partial<ServerError> = {}): ServerError {
 }
 const LOCATOR = 'has no native locator; create a new session explicitly';
 function restoreErr(sessionId: string, name: string, reason = LOCATOR): ServerError {
-  return err(`Failed to restore ${name}: ${reason}`, { category: 'session', sessionId });
+  return err(`Failed to restore ${name}: ${reason}`, { category: 'session', sessionId, errorCode: 'MISSING_LOCATOR' });
 }
 /** Seven failed sessions, three of them named "Codex". */
 function sevenRestoreFailures(): ServerError[] {

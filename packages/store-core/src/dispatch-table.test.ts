@@ -152,7 +152,7 @@ function makeAdapter(init?: {
   const addedMessages: ChatMessage[] = []
   const notifications: Array<{ sessionId: string; eventType: string; message: string }> = []
   const inventorySyncs: Array<{ kind: string; list: unknown[] }> = []
-  const serverErrors: Array<{ message: string; category?: string; sessionId?: string; recoverable?: boolean }> = []
+  const serverErrors: Array<{ message: string; category?: string; sessionId?: string; recoverable?: boolean; errorCode?: string }> = []
   const infoNotifications: string[] = []
   const switchedSessions: string[] = []
   const primaryClientIds: Array<string | null> = []
@@ -1730,6 +1730,24 @@ describe('shared dispatch table', () => {
   })
 
   describe('session_restore_failed / session_persist_failed / session_stopped (#5618 Batch 3)', () => {
+    it('preserves the server summary code and synthetic identity (#9956)', () => {
+      const env = makeAdapter({ errorSink: true })
+      dispatch(env, {
+        type: 'session_restore_failed',
+        sessionId: 'restore-summary-synthetic',
+        name: '27 sessions',
+        errorCode: 'RESTORE_FAILURES_SUMMARY',
+        errorMessage: 'Their history is kept.',
+      })
+      expect(env.serverErrors).toEqual([{
+        message: 'Failed to restore 27 sessions: Their history is kept.',
+        category: 'session',
+        recoverable: true,
+        sessionId: 'restore-summary-synthetic',
+        errorCode: 'RESTORE_FAILURES_SUMMARY',
+      }])
+    })
+
     it('session_restore_failed surfaces a structured error when addServerError is wired', () => {
       const env = makeAdapter({ errorSink: true })
       const handled = dispatch(env, {
