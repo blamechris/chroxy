@@ -1367,7 +1367,7 @@ export class ClaudeByokSession extends BaseSession {
     // the turn starts. Running it would answer a message that never saw the file.
     if (Array.isArray(attachments) && attachments.length > 0) {
       this.emit('error', {
-        message: `BYOK provider does not yet materialise attachments (${attachments.length} dropped). Track follow-up: file-via-Read tool flow.`,
+        message: 'This provider does not support attachments.',
       })
       reportInputAdmission(sendOptions, {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,

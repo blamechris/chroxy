@@ -1123,7 +1123,7 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
     }
     const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
     assert.equal(errs.length, 1)
-    assert.ok(/does not support attachments yet/.test(errs[0]))
+    assert.ok(/does not support attachments\./.test(errs[0]))
     assert.equal(ev.filter(([e]) => e === 'result').length, 1, 'the plain send is delivered once')
     // #10092: the refused send leaves the queue (flush), then every client is told it was not sent.
     assert.deepEqual(

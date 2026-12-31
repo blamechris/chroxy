@@ -813,6 +813,8 @@ async function handleInput(ws, client, msg, ctx) {
   // the checkpoint, the evaluator and any history entry. Selected context that
   // carries an image or file counts: it reaches the provider as an attachment.
   if (attachments?.length && providerRefusesAttachments(entry)) {
+    // Clients without input-ack support get only the session_error below; that
+    // is the whole refusal for them. Ack-capable clients get both.
     const message = 'This provider does not support attachments.'
     sendSessionError(ws, ctx, message)
     if (inputRecord) {

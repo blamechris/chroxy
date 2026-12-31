@@ -329,13 +329,14 @@ describe('selected context reaches concrete Claude/Codex adapters (#7822)', () =
 describe('attachments to a provider that cannot take them (#9695)', () => {
   const doc = { type: 'document', mediaType: 'application/pdf', data: 'JVBERi0=', name: 'a.pdf' }
 
-  async function send(session, { evaluator, prompt = 'summarise the attached document', attachments = [doc], id = 'doc-1', extra = {} } = {}) {
+  async function send(session, { evaluator, prompt = 'summarise the attached document', attachments = [doc], id = 'doc-1', extra = {}, provider, resumeSessionId } = {}) {
     const sent = []
     const recordUserInput = createSpy()
     const createCheckpoint = createSpy(async () => {})
     const evaluateDraft = createSpy(evaluator || (async () => ({ verdict: 'rewrite', rewritten: 'rewritten', reasoning: '' })))
     session.promptEvaluator = true
-    const sessions = new Map([['s1', { session, cwd: root, name: 'S' }]])
+    if (resumeSessionId) session.resumeSessionId = resumeSessionId
+    const sessions = new Map([['s1', { session, cwd: root, name: 'S', ...(provider ? { provider } : {}) }]])
     const inputDedupRecords = new Map()
     const ctx = nsCtx({
       send: createSpy((_ws, value) => sent.push(value)),
@@ -366,7 +367,7 @@ describe('attachments to a provider that cannot take them (#9695)', () => {
       session._processReady = true
       session._client = { messages: { stream: () => { throw new Error('provider must not be called') } } }
       session.on('error', () => {})
-      const result = await send(session, { prompt, attachments })
+      const result = await send(session, { prompt, attachments, resumeSessionId: 'resume-1' })
       const acks = result.sent.filter((v) => v.type === 'input_ack')
       assert.equal(acks.length, 1)
       assert.equal(acks[0].status, 'rejected')
@@ -375,7 +376,7 @@ describe('attachments to a provider that cannot take them (#9695)', () => {
       assert.equal(acks[0].reason, 'unsupported_attachments')
       assert.equal(acks[0].message, 'This provider does not support attachments.')
       assert.equal(result.evaluateDraft.callCount, 0, 'refused before the evaluator')
-      assert.equal(result.createCheckpoint.callCount, 0)
+      assert.equal(result.createCheckpoint.callCount, 0, 'refused before the checkpoint (session is checkpoint-eligible)')
       assert.equal(result.recordUserInput.callCount, 0)
       assert.equal(session._history.length, 0)
       assert.equal(result.inputDedupRecords.has('s1'), false, 'reservation released so the id can be resent')
@@ -394,7 +395,7 @@ describe('attachments to a provider that cannot take them (#9695)', () => {
     const session = new GeminiSession({ cwd: root, skillsDir: root, repoSkillsDir: null })
     session._processReady = true
     session.on('error', () => {})
-    const result = await send(session, { id: 'doc-gemini' })
+    const result = await send(session, { id: 'doc-gemini', resumeSessionId: 'resume-1' })
     const ack = result.sent.filter((v) => v.type === 'input_ack').at(-1)
     assert.equal(ack.reason, 'unsupported_attachments')
     assert.equal(result.evaluateDraft.callCount, 0)
@@ -402,14 +403,38 @@ describe('attachments to a provider that cannot take them (#9695)', () => {
     session.destroy()
   })
 
-  it('still evaluates and runs a text-only send to the same provider', async () => {
+  it('still evaluates and runs a text-only send to the same provider, and checkpoints it', async () => {
     const session = new ClaudeByokSession({ cwd: root })
     session._processReady = true
     session.on('error', () => {})
     session.sendMessage = createSpy(async () => {})
-    const result = await send(session, { attachments: [], id: 'text-only', evaluator: async () => ({ verdict: 'forward', reasoning: '' }) })
+    const result = await send(session, { attachments: [], id: 'text-only', resumeSessionId: 'resume-1', evaluator: async () => ({ verdict: 'forward', reasoning: '' }) })
+    assert.equal(result.createCheckpoint.callCount, 1, 'positive control: the fixture is checkpoint-eligible')
     assert.equal(result.evaluateDraft.callCount, 1)
     assert.equal(session.sendMessage.callCount, 1)
     assert.equal(result.sent.some((v) => v.reason === 'unsupported_attachments'), false)
+  })
+
+  // The registry name on the entry wins over the session's own class. A stub
+  // session (no flagged constructor) proves the name lookup refuses by itself.
+  it("refuses attachments when the entry's provider name resolves to a flagged class ('gemini')", async () => {
+    const session = { sendMessage: createSpy(async () => {}), on() {}, off() {}, destroy() {} }
+    const result = await send(session, { id: 'doc-by-name', provider: 'gemini' })
+    const ack = result.sent.filter((v) => v.type === 'input_ack').at(-1)
+    assert.equal(ack.status, 'rejected')
+    assert.equal(ack.reason, 'unsupported_attachments')
+    assert.equal(session.sendMessage.callCount, 0)
+  })
+
+  it("does not refuse attachments for provider 'codex' (app-server class) even if the session class is flagged", async () => {
+    const session = new ClaudeByokSession({ cwd: root })
+    session._processReady = true
+    session.on('error', () => {})
+    session.sendMessage = createSpy(async () => {})
+    const result = await send(session, {
+      id: 'doc-codex', provider: 'codex', evaluator: async () => ({ verdict: 'forward', reasoning: '' }),
+    })
+    assert.equal(result.sent.some((v) => v.reason === 'unsupported_attachments'), false)
+    assert.equal(session.sendMessage.callCount, 1, 'dispatched to the session')
   })
 })
