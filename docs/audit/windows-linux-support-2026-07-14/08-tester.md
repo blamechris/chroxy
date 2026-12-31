@@ -49,6 +49,7 @@ The 10 `service.test.js` failures are **test-portability defects, not product bu
 - `server-tests-windows` (`windows-latest`, ci.yml:186-260) runs **only** `platform.test.js` + `platform-windows.test.js` (**14 tests**), gated to PRs touching `platform*`.
 - The other five Windows-relevant suites run **only on self-hosted ARM64 Linux**, where their `isWindows` branches are **skipped**.
 - `desktop-windows` MSI/Tauri build (release.yml:279-404) runs **only on `v*` tags** — no per-PR Windows desktop compile check. Rust `cargo test` runs **only on self-hosted macOS**.
+  Update (2026-12-30): the desktop Rust tests now run on GitHub-hosted `macos-15` for every event, including fork PRs, and on self-hosted `chroxy-win` for same-repo events. The preceding statement records the audit-time gap.
 - `dashboard-smoke` (Playwright) runs **only on ubuntu**. **Zero** Windows server-boot / tunnel / e2e coverage in CI.
 
 **Quantified gap:** ~61 Windows-behavior unit tests exist; CI runs **14 (~23%)** on a Windows runner. **0** desktop Rust tests and **0** Windows server-boot/tunnel/e2e tests run on Windows in CI.

@@ -149,12 +149,11 @@ permissions:
 # rather than hardcoding `npm` — a new job that hardcodes it silently re-adds a
 # 521 MB per-job download, so `ci-npm-cache-routing.test.js` fails the build on it.
 #
-# The macOS desktop job uses the separate self-hosted macOS runner and routes on
-# the same boolean inline in its `if:` (it has no shared `runs-on` array, so it
-# is not a `runner-target` consumer). Server Windows Tests runs directly on
+# The macOS desktop job runs on GitHub-hosted macos-15 for every event, including
+# fork PRs, without consuming `runner-target`. Server Windows Tests runs directly on
 # GitHub-hosted `windows-latest` for every event (#10016), matching release.yml.
-# The Windows desktop Rust build stays same-repo-only on `chroxy-win`, mirroring
-# the macOS desktop job. `winrunner` remains available with its existing trust
+# The Windows desktop Rust build stays same-repo-only on `chroxy-win`.
+# `winrunner` remains available with its existing trust
 # routing, but neither Windows job currently consumes it. After the Linux runner
 # was bumped to 24GB (#6046),
 # Store Core Tests and App Tests moved to the self-hosted pool (their blocker was
@@ -1462,12 +1461,14 @@ jobs:
 
   desktop-tests:
     name: Desktop Rust Tests
-    # TRIAL (draft PR, not for merge as is): measures this job on GitHub-hosted
-    # macOS (macos-15, Apple Silicon), which is free for a public repo, instead of
-    # the self-hosted MacBook. The same-repo `if:` is kept for the trial.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    # GitHub-hosted macOS is free for this public repo and runs for every event.
+    # Public-repo PR code must not run on a personal machine: the old fork guard
+    # lived in the PR's own copy of this workflow. Use a disposable hosted runner
+    # and persist-credentials: false so checkout leaves no credentials behind.
+    # Start without a cargo cache: the old key was shared with the self-hosted
+    # MacBook, and restoring that cache on hosted macOS broke the Tauri build.
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: packages/desktop/src-tauri
@@ -1482,9 +1483,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
-      # No cargo cache in the trial: the existing key (runner.os + Cargo.lock) is shared
-      # with the self-hosted MacBook, and restoring its cache here broke the Tauri build.
 
       - name: Create stub resource directories for Tauri build script
         run: mkdir -p server-bundle ../dist
@@ -1513,10 +1511,9 @@ jobs:
         # count floor is the same guard tool-layout.test.mjs carries — a run that
         # reports zero or dropped tests must not read as green.
         #
-        # NODE_OPTIONS forces the TAP reporter: this job runs on the self-hosted
-        # macOS pool with no setup-node, so it gets the host's system Node (26),
-        # which prints the `spec` reporter even when piped. assert-test-count then
-        # finds no TAP summary and fails. The flag rides in the ENV, not argv, so
+        # NODE_OPTIONS explicitly selects the TAP reporter for assert-test-count,
+        # independent of the Node runtime's default reporter. This job pins Node
+        # 22 via setup-node. The flag rides in the ENV, not argv, so
         # the step keeps the `node <file>` shape the registration guard credits.
         working-directory: packages/desktop
         env:
@@ -1538,7 +1535,7 @@ jobs:
         # Same shape as the derive-server-lockfile.mjs step above, for the
         # same reasons: invoked BY NAME with plain `node` so
         # ci-scripts-tests-registration.test.js sees it wired, NODE_OPTIONS
-        # forces the TAP reporter on this job's unmanaged system Node, and the
+        # explicitly selects the TAP reporter for the count check, and the
         # count floor is the guard against a run that silently drops tests.
         #
         # #7986 review N7: --min matches the sibling derive-server-lockfile.mjs

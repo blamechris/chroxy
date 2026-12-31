@@ -226,6 +226,44 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     assert.equal(stepInput(setupNode, 'cache-dependency-path'), '**/package-lock.json')
   })
 
+  it('Desktop Rust Tests runs on standard macos-15 for every event', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests')
+    assert.ok(job, 'expected macOS desktop job')
+    assert.equal(jobLevelRunsOn(job.body), 'macos-15')
+    assert.deepEqual(code(job.body).filter(l => /^ {4}(if|needs):/.test(l)), [],
+      'fork PRs must receive the macOS desktop check without runner-target')
+  })
+
+  it('Desktop Rust Tests has a 20-minute cold-build budget', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests')
+    assert.ok(job)
+    assert.deepEqual(code(job.body).filter(l => /^ {4}timeout-minutes:/.test(l)), [
+      '    timeout-minutes: 20',
+    ])
+  })
+
+  it('Desktop Rust Tests discards checkout credentials and pins Node 22 without caching', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests')
+    const checkout = job?.steps.find(s => code(s).some(l => l.includes('actions/checkout@')))
+    const setupNode = job?.steps.find(s => code(s).some(l => l.includes('actions/setup-node@')))
+    assert.ok(checkout, 'expected desktop checkout')
+    assert.ok(setupNode, 'expected desktop setup-node')
+    assert.equal(stepInput(checkout, 'persist-credentials'), 'false')
+    assert.equal(stepInput(setupNode, 'node-version'), '22')
+    assert.equal(stepInput(setupNode, 'cache'), undefined)
+    assert.deepEqual(job.steps.filter(s => code(s).some(l => /uses:.*(?:actions\/cache|rust-cache)@/.test(l))).map(s => s[0]), [],
+      'start cold: the shared self-hosted cargo cache broke the hosted Tauri build')
+  })
+
+  it('Desktop Rust Tests writes and reads its TAP files under RUNNER_TEMP', () => {
+    const job = ciJobs.find(j => j.id === 'desktop-tests')
+    assert.ok(job)
+    const tapLines = code(job.body).filter(l => /\.tap\b/.test(l))
+    assert.equal(tapLines.length, 4, 'expected a TAP writer and count check for each of two suites')
+    assert.ok(tapLines.every(l => /"\$RUNNER_TEMP\/chroxy-[\w-]+\.tap"/.test(l)),
+      'TAP artifacts must use runner-local temporary paths')
+  })
+
   it('Desktop Rust Tests (Windows) stays self-hosted and same-repo only', () => {
     const job = ciJobs.find(j => j.id === 'desktop-tests-windows')
     assert.ok(job, 'expected Windows desktop job')
