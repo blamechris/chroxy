@@ -2591,7 +2591,11 @@ export class ClaudeByokSession extends BaseSession {
       resolveDone()
     })
     child.on('error', (e) => {
-      if (e?.code === 'ABORT') childTerminatedReason = e.terminatedReason || child._toolAbortReason()
+      // Capture cancellation before _finishTurn clears the child's abort state,
+      // including when the provider reports an HTTP error instead of ABORT.
+      if (e?.code === 'ABORT' || child._abortController?.signal?.aborted) {
+        childTerminatedReason = e.terminatedReason || child._toolAbortReason()
+      }
       if (e?.fatal === false) {
         if (!childWarnings.has(e.code)) {
           childWarnings.set(e.code, e.message || 'subagent warning')
