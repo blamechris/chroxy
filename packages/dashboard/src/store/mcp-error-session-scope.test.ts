@@ -5,6 +5,7 @@ import {
   MCP_SERVER_OP_TIMEOUT_MS, _testMcpServerOpPendingSize,
 } from './message-handler'
 import { createEmptySessionState } from './utils'
+import mcpErrorEnvelopes from '../../../server/tests/fixtures/mcp-error-envelopes.json'
 
 const initialState = useConnectionStore.getState()
 let sent: Array<Record<string, unknown>>
@@ -62,16 +63,16 @@ describe('MCP error notice session ownership (#10248)', () => {
         ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE,
       })
 
-      handleMessage({
-        type: 'error', requestId: request.requestId, sessionId: 'session-a',
-        code: 'MCP_SERVER_NOT_FOUND', message: 'Session A operation failed after timeout',
-      }, { socket, url: 'ws://localhost/ws', token: '', isReconnect: false, silent: false })
+      // The server regression test verifies the complete serialized envelopes.
+      // Only requestId changes here to correlate with this store's request.
+      const envelope = { ...mcpErrorEnvelopes[op], requestId: request.requestId }
+      handleMessage(envelope, { socket, url: 'ws://localhost/ws', token: '', isReconnect: false, silent: false })
       expect(callback).toHaveBeenCalledTimes(1)
       const state = useConnectionStore.getState()
       expect(state.activeSessionId).toBe('session-b')
       expect(state.serverErrors).toHaveLength(1)
       expect(state.serverErrors[0]).toMatchObject({
-        message: 'Session A operation failed after timeout', sessionId: 'session-a',
+        message: envelope.message, sessionId: 'session-a',
       })
     })
 

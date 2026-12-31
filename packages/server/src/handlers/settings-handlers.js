@@ -1244,17 +1244,18 @@ function handleSetPermissionRules(ws, client, msg, ctx) {
  */
 async function handleSetMcpServerEnabled(ws, client, msg, ctx) {
   const requestId = msg?.requestId
+  const sessionId = msg?.sessionId || client?.activeSessionId
+  const errorData = sessionId ? { sessionId } : undefined
   const server = typeof msg?.server === 'string' ? msg.server.trim() : ''
   if (!server) {
-    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', 'set_mcp_server_enabled requires a non-empty `server` name', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', 'set_mcp_server_enabled requires a non-empty `server` name', errorData, ctx)
     return
   }
   if (typeof msg?.enabled !== 'boolean') {
-    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', 'set_mcp_server_enabled requires a boolean `enabled`', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', 'set_mcp_server_enabled requires a boolean `enabled`', errorData, ctx)
     return
   }
 
-  const sessionId = msg?.sessionId || client?.activeSessionId
   // Session resolution failures (no active session, or a bound token naming a
   // DIFFERENT session — resolveSession enforces the binding) echo requestId +
   // the stable NOT_APPLIED code, mirroring handleSetThinkingLevel, rather than
@@ -1262,7 +1263,7 @@ async function handleSetMcpServerEnabled(ws, client, msg, ctx) {
   // ("every rejection echoes requestId with a stable code") holds on ALL paths.
   const entry = resolveSession(ctx, msg, client)
   if (!entry) {
-    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', 'No active session', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', 'No active session', errorData, ctx)
     return
   }
 
@@ -1271,14 +1272,14 @@ async function handleSetMcpServerEnabled(ws, client, msg, ctx) {
   if (!entry.session || typeof entry.session.setMcpServerEnabled !== 'function') {
     sendError(ws, requestId, 'MCP_SERVER_TOGGLE_UNSUPPORTED',
       'This provider does not support enabling/disabling MCP servers (its MCP config is managed by the underlying CLI).',
-      undefined, ctx)
+      errorData, ctx)
     return
   }
 
   try {
     const result = await entry.session.setMcpServerEnabled(server, msg.enabled)
     if (!result || result.found === false) {
-      sendError(ws, requestId, 'MCP_SERVER_NOT_FOUND', `No configured MCP server named '${server}' for this session.`, undefined, ctx)
+      sendError(ws, requestId, 'MCP_SERVER_NOT_FOUND', `No configured MCP server named '${server}' for this session.`, errorData, ctx)
       return
     }
     // The session re-emits `mcp_servers` on a real change (forwarded to all
@@ -1294,7 +1295,7 @@ async function handleSetMcpServerEnabled(ws, client, msg, ctx) {
     }
     loggerForSession('ws', sessionId).info(`MCP server '${server}' ${msg.enabled ? 'enabled' : 'disabled'} by ${client.id} on session ${sessionId} (changed=${result.changed})`)
   } catch (err) {
-    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', `Failed to ${msg.enabled ? 'enable' : 'disable'} MCP server '${server}': ${err?.message || String(err)}`, undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_NOT_APPLIED', `Failed to ${msg.enabled ? 'enable' : 'disable'} MCP server '${server}': ${err?.message || String(err)}`, errorData, ctx)
   }
 }
 
@@ -1316,47 +1317,48 @@ async function handleSetMcpServerEnabled(ws, client, msg, ctx) {
  */
 async function handleSubmitMcpAuthCode(ws, client, msg, ctx) {
   const requestId = msg?.requestId
+  const sessionId = msg?.sessionId || client?.activeSessionId
+  const errorData = sessionId ? { sessionId } : undefined
   const server = typeof msg?.server === 'string' ? msg.server.trim() : ''
   const code = typeof msg?.code === 'string' ? msg.code.trim() : ''
   if (!server) {
-    sendError(ws, requestId, 'MCP_AUTH_NOT_APPLIED', 'submit_mcp_auth_code requires a non-empty `server` name', undefined, ctx)
+    sendError(ws, requestId, 'MCP_AUTH_NOT_APPLIED', 'submit_mcp_auth_code requires a non-empty `server` name', errorData, ctx)
     return
   }
   if (!code) {
-    sendError(ws, requestId, 'MCP_AUTH_NOT_APPLIED', 'submit_mcp_auth_code requires a non-empty `code`', undefined, ctx)
+    sendError(ws, requestId, 'MCP_AUTH_NOT_APPLIED', 'submit_mcp_auth_code requires a non-empty `code`', errorData, ctx)
     return
   }
 
-  const sessionId = msg?.sessionId || client?.activeSessionId
   const entry = resolveSession(ctx, msg, client)
   if (!entry) {
-    sendError(ws, requestId, 'MCP_AUTH_NOT_APPLIED', 'No active session', undefined, ctx)
+    sendError(ws, requestId, 'MCP_AUTH_NOT_APPLIED', 'No active session', errorData, ctx)
     return
   }
 
   if (!entry.session || typeof entry.session.submitMcpAuthCode !== 'function') {
     sendError(ws, requestId, 'MCP_AUTH_UNSUPPORTED',
       'This provider does not support MCP OAuth authorization (its MCP config is managed by the underlying CLI).',
-      undefined, ctx)
+      errorData, ctx)
     return
   }
 
   try {
     const result = await entry.session.submitMcpAuthCode(server, code)
     if (!result || result.found === false) {
-      sendError(ws, requestId, 'MCP_AUTH_NOT_FOUND', `No configured MCP server named '${server}' awaiting authorization for this session.`, undefined, ctx)
+      sendError(ws, requestId, 'MCP_AUTH_NOT_FOUND', `No configured MCP server named '${server}' awaiting authorization for this session.`, errorData, ctx)
       return
     }
     if (result.ok === false) {
       // Value-free reason — redemption failed (wrong/expired code, AS error).
-      sendError(ws, requestId, 'MCP_AUTH_FAILED', result.error || `Authorization for MCP server '${server}' failed.`, undefined, ctx)
+      sendError(ws, requestId, 'MCP_AUTH_FAILED', result.error || `Authorization for MCP server '${server}' failed.`, errorData, ctx)
       return
     }
     // Success: the session re-emitted `mcp_servers` (status now connected or,
     // if the server still rejects, oauth-required again). Never log the code.
     loggerForSession('ws', sessionId).info(`MCP server '${server}' authorization completed by ${client.id} on session ${sessionId} (status=${result.status || 'unknown'})`)
   } catch (err) {
-    sendError(ws, requestId, 'MCP_AUTH_FAILED', `Authorization for MCP server '${server}' failed: ${err?.message || String(err)}`, undefined, ctx)
+    sendError(ws, requestId, 'MCP_AUTH_FAILED', `Authorization for MCP server '${server}' failed: ${err?.message || String(err)}`, errorData, ctx)
   }
 }
 
@@ -1504,27 +1506,28 @@ function rejectMcpConfigWriteUnlessPrimary(ws, client, msg, ctx, op) {
 async function handleAddMcpServer(ws, client, msg, ctx) {
   if (rejectMcpConfigWriteUnlessPrimary(ws, client, msg, ctx, 'add_mcp_server')) return
   const requestId = msg?.requestId
+  const sessionId = msg?.sessionId || client?.activeSessionId
+  const errorData = sessionId ? { sessionId } : undefined
   const name = typeof msg?.name === 'string' ? msg.name.trim() : ''
   if (!name) {
-    sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED', 'add_mcp_server requires a non-empty `name`', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED', 'add_mcp_server requires a non-empty `name`', errorData, ctx)
     return
   }
   if (!msg?.config || typeof msg.config !== 'object' || Array.isArray(msg.config)) {
-    sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED', 'add_mcp_server requires a `config` object', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED', 'add_mcp_server requires a `config` object', errorData, ctx)
     return
   }
   const scope = msg?.scope === 'project' ? 'project' : 'user'
 
-  const sessionId = msg?.sessionId || client?.activeSessionId
   const entry = resolveSession(ctx, msg, client)
   if (!entry) {
-    sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED', 'No active session', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED', 'No active session', errorData, ctx)
     return
   }
   if (!entry.session || typeof entry.session.addMcpServer !== 'function') {
     sendError(ws, requestId, 'MCP_CONFIG_UNSUPPORTED',
       'This provider does not support adding MCP servers (its MCP config is managed by the underlying CLI).',
-      undefined, ctx)
+      errorData, ctx)
     return
   }
 
@@ -1539,7 +1542,7 @@ async function handleAddMcpServer(ws, client, msg, ctx) {
         : result?.code === 'TRUST_DENIED'
           ? 'MCP_SERVER_ADD_TRUST_DENIED'
           : 'MCP_SERVER_ADD_NOT_APPLIED'
-      sendError(ws, requestId, code, result?.error || `Failed to add MCP server '${name}'.`, undefined, ctx)
+      sendError(ws, requestId, code, result?.error || `Failed to add MCP server '${name}'.`, errorData, ctx)
       return
     }
     // Log the NAME and scope only — never the command, args, env, url or headers
@@ -1561,7 +1564,7 @@ async function handleAddMcpServer(ws, client, msg, ctx) {
     if (result.warning) sessionLogger(sessionId).warn(`MCP config permissions: ${result.warning}`)
   } catch (err) {
     sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED',
-      `Failed to add MCP server '${name}': ${err?.message || String(err)}`, undefined, ctx)
+      `Failed to add MCP server '${name}': ${err?.message || String(err)}`, errorData, ctx)
   }
 }
 
@@ -1614,23 +1617,24 @@ function sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, warning) {
 async function handleRemoveMcpServer(ws, client, msg, ctx) {
   if (rejectMcpConfigWriteUnlessPrimary(ws, client, msg, ctx, 'remove_mcp_server')) return
   const requestId = msg?.requestId
+  const sessionId = msg?.sessionId || client?.activeSessionId
+  const errorData = sessionId ? { sessionId } : undefined
   const name = typeof msg?.name === 'string' ? msg.name.trim() : ''
   if (!name) {
-    sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED', 'remove_mcp_server requires a non-empty `name`', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED', 'remove_mcp_server requires a non-empty `name`', errorData, ctx)
     return
   }
   const scope = msg?.scope === 'project' ? 'project' : 'user'
 
-  const sessionId = msg?.sessionId || client?.activeSessionId
   const entry = resolveSession(ctx, msg, client)
   if (!entry) {
-    sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED', 'No active session', undefined, ctx)
+    sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED', 'No active session', errorData, ctx)
     return
   }
   if (!entry.session || typeof entry.session.removeMcpServer !== 'function') {
     sendError(ws, requestId, 'MCP_CONFIG_UNSUPPORTED',
       'This provider does not support removing MCP servers (its MCP config is managed by the underlying CLI).',
-      undefined, ctx)
+      errorData, ctx)
     return
   }
 
@@ -1638,12 +1642,12 @@ async function handleRemoveMcpServer(ws, client, msg, ctx) {
     const result = await entry.session.removeMcpServer(name, scope)
     if (!result || result.ok !== true) {
       sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED',
-        result?.error || `Failed to remove MCP server '${name}'.`, undefined, ctx)
+        result?.error || `Failed to remove MCP server '${name}'.`, errorData, ctx)
       return
     }
     if (result.found === false) {
       sendError(ws, requestId, 'MCP_SERVER_NOT_FOUND',
-        `No MCP server named '${name}' in ${scope} scope.`, undefined, ctx)
+        `No MCP server named '${name}' in ${scope} scope.`, errorData, ctx)
       return
     }
     // The parked-set may have lost an entry (a disabled server that was removed),
@@ -1663,7 +1667,7 @@ async function handleRemoveMcpServer(ws, client, msg, ctx) {
     sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, result.warning)
   } catch (err) {
     sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED',
-      `Failed to remove MCP server '${name}': ${err?.message || String(err)}`, undefined, ctx)
+      `Failed to remove MCP server '${name}': ${err?.message || String(err)}`, errorData, ctx)
   }
 }
 

@@ -1,0 +1,16 @@
+{
+  "add": {
+    "type": "error",
+    "requestId": "mcp-request",
+    "code": "MCP_SERVER_ADD_NOT_APPLIED",
+    "message": "Failed to add MCP server 'filesystem'.",
+    "sessionId": "session-a"
+  },
+  "remove": {
+    "type": "error",
+    "requestId": "mcp-request",
+    "code": "MCP_SERVER_NOT_FOUND",
+    "message": "No MCP server named 'filesystem' in project scope.",
+    "sessionId": "session-a"
+  }
+}
