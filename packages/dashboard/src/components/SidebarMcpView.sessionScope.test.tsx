@@ -159,6 +159,19 @@ describe('MCP UI session ownership (#10248)', () => {
     expect(screen.getByTestId('add-mcp-server-target')).toHaveTextContent('Session B')
   })
 
+  it.each([
+    ['session-a', 'session-a'],
+    [null, 'No active session'],
+  ])('shows the target label fallback with active session %s', (activeSessionId, label) => {
+    useConnectionStore.setState({
+      activeSessionId,
+      sessions: [{ sessionId: 'session-a', name: '' }] as typeof initialState.sessions,
+    })
+    render(<SidebarMcpView />)
+    fireEvent.click(screen.getByTestId('add-mcp-server-open'))
+    expect(screen.getByTestId('add-mcp-server-target').textContent).toBe(`Target session: ${label}`)
+  })
+
   it('drops the add spinner and error on switch', () => {
     render(<SidebarMcpView />)
     openAdd()
