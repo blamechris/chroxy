@@ -30,7 +30,7 @@ const untrusted = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => ({
   status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: D1, ...over,
 });
 
-interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number; trustChanged?: boolean; onStripChange?: (strip: 'untrusted' | 'trusted' | null) => void }
+interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number; trustChanged?: boolean; onStripChange?: (strip: 'untrusted' | 'trusted' | null) => void; notice?: string | null }
 function mount(props: Props) {
   const onTrust = jest.fn();
   const onUntrust = jest.fn();
@@ -539,5 +539,238 @@ describe('FolderTrustBanner reports the strip it shows (#9906)', () => {
     expect(onStripChange).toHaveBeenLastCalledWith(null);
     m.rerender({ entry: null, onStripChange });
     expect(onStripChange).toHaveBeenLastCalledWith(null);
+  });
+});
+
+// --- worktrees that share their main folder's approval (#10311) ---
+
+describe('FolderTrustBanner worktrees', () => {
+  const COPY = 'c'.repeat(64);
+  const MAIN_DIGEST = 'd'.repeat(64);
+  const MAIN_COPY = 'e'.repeat(64);
+  const MAIN = '/Users/me/Projects/chroxy';
+  const noRefusals = { counts: {}, copyRefusals: [] };
+  const mainReview = (over: Record<string, unknown> = {}) => ({
+    path: MAIN, digest: MAIN_DIGEST, copyDigest: MAIN_COPY, summary: summary(), copySummary: noRefusals, ...over,
+  }) as NonNullable<FolderTrustEntry['mainReview']>;
+  const file = (path: string) => ({ ns: 'rel' as const, path, change: 'changed' as const });
+  const wt = (reason: string, over: Record<string, unknown> = {}): FolderTrustEntry => untrusted({
+    copyDigest: COPY, copyOf: MAIN, mainReview: mainReview(),
+    copyMismatch: { reason, files: [], count: 0 } as FolderTrustEntry['copyMismatch'],
+    ...over,
+  });
+  const trustedCopy: FolderTrustEntry = { status: 'trusted', appliesFrom: 'restart', via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T08:00:00.000Z' };
+
+  describe('trusted copy', () => {
+    it('adds no strip of its own: the status-row icon opens the dialog', () => {
+      const m = mount({ entry: trustedCopy });
+      expect(m.find('folder-trust-trusted')).toBeNull();
+      expect(m.find('folder-trust-dialog')).toBeNull();
+    });
+
+    it('the dialog says it matches main, with both ways to stop trusting', () => {
+      const m = mount({ entry: trustedCopy, openRequest: 0 });
+      m.rerender({ entry: trustedCopy, openRequest: 1 });
+      expect(m.find('folder-trust-dialog')).not.toBeNull();
+      expect(m.find('folder-trust-untrust')).toBeNull();
+      m.press('folder-trust-untrust-copy');
+      expect(m.onUntrust).toHaveBeenLastCalledWith('copy');
+      expect(m.find('folder-trust-untrust-main')!.props.accessibilityLabel).toBe(`Stop trusting the main folder ${MAIN}`);
+      m.press('folder-trust-untrust-main');
+      expect(m.onUntrust).toHaveBeenLastCalledWith('main');
+      expect(m.text('folder-trust-applies')).toBe('Restart the session to apply');
+    });
+
+    it('the strip, shown when the state changed on this device, says the same', () => {
+      const m = mount({ entry: trustedCopy, trustChanged: true });
+      expect(m.text('folder-trust-copy-trusted')).toBe('Trusted: matches chroxy (approved 2026-12-31)');
+    });
+
+    it('lists the worktrees that keep their own approval', () => {
+      const m = mount({ entry: trustedCopy, trustChanged: true, notice: '1 worktree keeps its own approval: /w/a' });
+      expect(m.text('folder-trust-notice')).toBe('1 worktree keeps its own approval: /w/a');
+    });
+
+    it('a directly trusted folder keeps today\'s dialog and one Stop trusting', () => {
+      const m = mount({ entry: { status: 'trusted', appliesFrom: 'restart', via: 'direct' }, openRequest: 0 });
+      m.rerender({ entry: { status: 'trusted', appliesFrom: 'restart', via: 'direct' }, openRequest: 1 });
+      expect(m.find('folder-trust-untrust-copy')).toBeNull();
+      m.press('folder-trust-untrust');
+      expect(m.onUntrust).toHaveBeenCalledWith();
+    });
+  });
+
+  describe('untrusted worktree', () => {
+    it('copy_differs names one file and the rest; Trust this worktree sends the reviewed pair', () => {
+      const m = mount({ entry: wt('copy_differs', { copyMismatch: { reason: 'copy_differs', files: [file('CLAUDE.md'), file('a.md')], count: 3 } }) });
+      expect(m.text('folder-trust-copy-notice')).toBe('Not trusted: this worktree changes CLAUDE.md and 2 more');
+      m.press('folder-trust-review');
+      expect(m.text('folder-trust-copy-files')).toContain('CLAUDE.md (changed)');
+      expect(m.text('folder-trust-copy-files-more')).toBe('and 1 more');
+      expect(m.find('folder-trust-review-main')).toBeNull();
+      expect(m.text('folder-trust-confirm')).toBe('Trust this worktree');
+      m.press('folder-trust-confirm');
+      expect(m.onTrust.mock.calls).toEqual([[D1, { copyDigest: COPY }]]);
+    });
+
+    it('approval_stale: Approve again shows main with its path and changed files, and approves main with main\'s pair', () => {
+      const m = mount({ entry: wt('approval_stale', { copyMismatch: { reason: 'approval_stale', files: [file('CLAUDE.md')], count: 1 } }) });
+      expect(m.text('folder-trust-copy-notice')).toBe("Not trusted: chroxy's rules changed since you approved them.");
+      m.press('folder-trust-review');
+      expect(m.text('folder-trust-review-main')).toBe('Approve chroxy again');
+      m.press('folder-trust-review-main');
+      expect(m.text('folder-trust-main-path')).toContain(MAIN);
+      expect(m.text('folder-trust-copy-files')).toContain('What changed in chroxy since you approved it');
+      expect(m.text('folder-trust-confirm')).toBe('Approve chroxy again');
+      m.press('folder-trust-confirm');
+      expect(m.onTrust.mock.calls).toEqual([[MAIN_DIGEST, { copyDigest: MAIN_COPY, target: 'main' }]]);
+    });
+
+    it('policy_old asks to approve main again once', () => {
+      const m = mount({ entry: wt('policy_old') });
+      expect(m.text('folder-trust-copy-notice')).toContain('Approve chroxy again once to include its worktrees.');
+      m.press('folder-trust-review');
+      expect(m.text('folder-trust-review-main')).toBe('Approve chroxy again');
+    });
+
+    it('main_untrusted offers reviewing and then approving main', () => {
+      const m = mount({ entry: wt('main_untrusted') });
+      expect(m.text('folder-trust-copy-notice')).toContain('Not trusted: chroxy is not trusted.');
+      m.press('folder-trust-review');
+      m.press('folder-trust-review-main');
+      expect(m.text('folder-trust-confirm')).toBe('Approve chroxy');
+      m.press('folder-trust-confirm');
+      expect(m.onTrust).toHaveBeenCalledWith(MAIN_DIGEST, { copyDigest: MAIN_COPY, target: 'main' });
+    });
+
+    it.each([
+      ['runs_commands', "Not trusted automatically: this repo's settings run commands (hooks or MCP servers)."],
+      ['unverifiable', 'Not trusted automatically: this repo has a setting that Chroxy cannot check.'],
+    ])('%s offers the worktree and never main', (reason, text) => {
+      const m = mount({ entry: wt(reason) });
+      expect(m.text('folder-trust-copy-notice')).toBe(text);
+      m.press('folder-trust-review');
+      expect(m.find('folder-trust-review-main')).toBeNull();
+      expect(m.text('folder-trust-confirm')).toBe('Trust this worktree');
+    });
+
+    it('denied says so and offers Trust again', () => {
+      const m = mount({ entry: wt('denied') });
+      expect(m.text('folder-trust-copy-notice')).toBe('You stopped trusting this worktree.');
+      m.press('folder-trust-review');
+      expect(m.text('folder-trust-confirm')).toBe('Trust again');
+    });
+
+    it('scan_error says it could not be checked', () => {
+      expect(mount({ entry: wt('scan_error') }).text('folder-trust-copy-notice')).toBe('Not trusted: this worktree could not be checked.');
+    });
+
+    it('without copyOf, or for not_a_worktree, or an unknown reason, it is today\'s text and button', () => {
+      for (const entry of [
+        wt('copy_differs', { copyOf: undefined, mainReview: undefined }),
+        wt('not_a_worktree'),
+        wt('brand_new_reason'),
+      ]) {
+        const m = mount({ entry });
+        expect(m.text('folder-trust-banner')).toContain("This folder's project settings are not loaded.");
+        expect(m.find('folder-trust-copy-notice')).toBeNull();
+        m.press('folder-trust-review');
+        expect(m.text('folder-trust-confirm')).toBe('Trust this folder');
+        expect(m.find('folder-trust-review-main')).toBeNull();
+      }
+    });
+
+    it('an older server sends the digest alone, as today', () => {
+      const m = mount({ entry: untrusted() });
+      m.press('folder-trust-review');
+      m.press('folder-trust-confirm');
+      expect(m.onTrust.mock.calls).toEqual([[D1]]);
+    });
+
+    it('keeps the applies-from wording', () => {
+      const m = mount({ entry: wt('copy_differs', { appliesFrom: 'restart' }) });
+      m.press('folder-trust-review');
+      expect(m.text('folder-trust-applies')).toBe('Restart the session to apply');
+    });
+
+    it('shows the worktrees that keep their own approval in the strip', () => {
+      const m = mount({ entry: untrusted(), notice: '2 worktrees keep their own approval: /w/a, /w/b' });
+      expect(m.text('folder-trust-notice')).toBe('2 worktrees keep their own approval: /w/a, /w/b');
+    });
+  });
+
+  describe('a review that went stale', () => {
+    const opened = (entry: FolderTrustEntry, target: 'self' | 'main' = 'self') => {
+      const m = mount({ entry });
+      m.press('folder-trust-review');
+      if (target === 'main') m.press('folder-trust-review-main');
+      return m;
+    };
+    const blocked = (m: ReturnType<typeof mount>) => {
+      expect(m.find('folder-trust-changed')).not.toBeNull();
+      expect(m.find('folder-trust-confirm')!.props.disabled).toBe(true);
+      expect(m.find('folder-trust-confirm')!.props.accessibilityState.disabled).toBe(true);
+    };
+
+    it('blocks approval when only the copy digest changes', () => {
+      const base = wt('copy_differs');
+      const m = opened(base);
+      m.rerender({ entry: { ...base, copyDigest: 'f'.repeat(64) } });
+      blocked(m);
+    });
+
+    it('blocks approval when a copy digest appears on a review that had none', () => {
+      const m = opened(untrusted());
+      m.rerender({ entry: untrusted({ copyDigest: COPY }) });
+      blocked(m);
+    });
+
+    it('Reload shows the new review, and approving sends its pair', () => {
+      const base = wt('copy_differs');
+      const m = opened(base);
+      const newer = { ...base, copyDigest: 'f'.repeat(64) };
+      m.rerender({ entry: newer });
+      m.press('folder-trust-reload');
+      expect(m.find('folder-trust-changed')).toBeNull();
+      m.press('folder-trust-confirm');
+      expect(m.onTrust).toHaveBeenCalledWith(D1, { copyDigest: 'f'.repeat(64) });
+    });
+
+    it.each([{ digest: 'f'.repeat(64) }, { copyDigest: 'f'.repeat(64) }])('in main\'s review, a change of main\'s pair (%o) blocks approval', (changedHalf) => {
+      const base = wt('approval_stale');
+      const m = opened(base, 'main');
+      m.rerender({ entry: { ...base, mainReview: mainReview(changedHalf) } });
+      blocked(m);
+    });
+
+    it('main\'s review is not blocked by a change in the worktree\'s own pair', () => {
+      const base = wt('approval_stale');
+      const m = opened(base, 'main');
+      m.rerender({ entry: { ...base, digest: 'f'.repeat(64), copyDigest: 'f'.repeat(64) } });
+      expect(m.find('folder-trust-changed')).toBeNull();
+      m.press('folder-trust-confirm');
+      expect(m.onTrust).toHaveBeenCalledWith(MAIN_DIGEST, { copyDigest: MAIN_COPY, target: 'main' });
+    });
+  });
+
+  describe('copy refusals', () => {
+    const refusals = { counts: {}, copyRefusals: [{ reason: 'hooks' }] };
+    it('a plain folder\'s review says its worktrees still need their own approval', () => {
+      const m = mount({ entry: untrusted({ copyDigest: COPY, copySummary: refusals }) });
+      m.press('folder-trust-review');
+      expect(m.text('folder-trust-copy-refusals')).toBe('Its worktrees will still need their own approval.');
+    });
+    it('says nothing without refusals', () => {
+      const m = mount({ entry: untrusted({ copyDigest: COPY, copySummary: noRefusals }) });
+      m.press('folder-trust-review');
+      expect(m.find('folder-trust-copy-refusals')).toBeNull();
+    });
+    it('main\'s review shows it, the worktree\'s own does not', () => {
+      const m = mount({ entry: wt('main_untrusted', { mainReview: mainReview({ copySummary: refusals }) }) });
+      m.press('folder-trust-review');
+      expect(m.find('folder-trust-copy-refusals')).toBeNull();
+      m.press('folder-trust-review-main');
+      expect(m.find('folder-trust-copy-refusals')).not.toBeNull();
+    });
   });
 });

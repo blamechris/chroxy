@@ -58,7 +58,7 @@ export type {
   DiffHunkLine,
 } from '@chroxy/store-core';
 
-import type { PermissionEditedInput, FolderTrustEntry } from '@chroxy/store-core';
+import type { PermissionEditedInput, FolderTrustEntry, FolderTrustRequestOptions } from '@chroxy/store-core';
 // Import for local use in SessionState/ConnectionState definitions below
 import type {
   AgentInfo,
@@ -334,6 +334,9 @@ export interface SessionState extends BaseSessionState {
   folderTrust: FolderTrustEntry | null;
   folderTrustPendingRequestId: string | null;
   folderTrustError: string | null;
+  // What the last successful trust change leaves to say (worktrees that keep their own
+  // approval after their main folder is no longer trusted); cleared by the next attempt.
+  folderTrustNotice: string | null;
 }
 
 export interface SessionNotification {
@@ -660,8 +663,10 @@ export interface MessageInputActions {
   // snapshot the owner reviewed. Both return false when nothing was sent: the socket
   // is not open, a change for that session is already in flight, or the send failed.
   // The daemon decides (primary token only) and answers with folder_trust_result.
-  trustFolder: (sessionId: string, digest: string) => boolean;
-  untrustFolder: (sessionId: string) => boolean;
+  // `options` carries the review's copy digest and the `main` target (approving the main folder
+  // of a worktree session); `scope` says which trust a worktree session stops.
+  trustFolder: (sessionId: string, digest: string, options?: FolderTrustRequestOptions) => boolean;
+  untrustFolder: (sessionId: string, scope?: 'copy' | 'main') => boolean;
   // #5938 (#5943) — cancel one queued follow-up by its clientMessageId before
   // it flushes. Returns false (refused) while disconnected; never offline-queued.
   sendCancelQueued: (clientMessageId: string, sessionId?: string) => 'sent' | false;
