@@ -230,6 +230,61 @@ describe('deleted session worktree warning (#8857)', () => {
     }
   }
 
+  for (const liveNotice of [false, true]) {
+    it(`#10313 keeps one notice when follow-up reconciliation throws${liveNotice ? ' with a prior live notice' : ''}`, async () => {
+      const id = mgr.createSession({ cwd: repo, worktree: true })
+      const dir = mgr.getSession(id).worktreePath
+      const notices = (history) => history.filter((m) => m.subtype === 'missing_workspace')
+      const followUp = { id: 'unsent-10313', text: 'still waiting to be sent' }
+      mgr.recordUserInput(id, followUp.text, followUp.id)
+      mgr.getSession(id).session.getQueuedFollowUps = () => [followUp]
+      if (liveNotice) {
+        deleteDir(dir)
+        await turnEdge(id)
+      }
+      const liveNoticeId = notices(mgr.getHistory(id))[0]?.messageId
+      mgr.destroyAll()
+      if (!liveNotice) deleteDir(dir)
+
+      mgr = new SessionManager({ skipPreflight: true, maxSessions: 5,
+        stateFilePath: join(repo, 'session-state.json'), providerType: 'stub-worktree-gone',
+        defaultCwd: repo, sweepOrphanWorktrees: false })
+      mgr._worktreeBase = join(repo, 'worktrees')
+      const realMark = mgr._history.markRestoredFollowUpNotSent.bind(mgr._history)
+      let injected = false
+      let noticesBeforeFailure
+      mgr._history.markRestoredFollowUpNotSent = (...args) => {
+        if (!injected) {
+          injected = true
+          noticesBeforeFailure = notices(mgr.getHistory(id)).length
+          throw new Error('simulated follow-up reconciliation failure')
+        }
+        return realMark(...args)
+      }
+
+      mgr.restoreState()
+      assert.equal(injected, true, 'the reconciliation failure really fired')
+      assert.equal(noticesBeforeFailure, 1, 'the notice was seeded before reconciliation failed')
+      assert.ok(existsSync(join(dir, '.git')), 'restore recreated the one missing checkout')
+      assert.equal(mgr.getSession(id), null, 'the half-seeded session was torn down')
+      const parked = mgr._failedRestores.get(id).saved
+      assert.deepEqual(parked.pendingFollowUps, [followUp], 'the unsent follow-up remains parked')
+
+      assert.equal((await mgr.retryFailedRestore(id)).ok, true)
+      const history = mgr.getHistory(id)
+      assert.equal(notices(history).length, 1, 'successful retry retains exactly one warning')
+      if (liveNotice) assert.equal(notices(history)[0].messageId, liveNoticeId, 'the already announced notice is reused')
+      const unsent = history.filter((m) => m.messageId === followUp.id)
+      assert.equal(unsent.length, 1, 'successful retry retains exactly one follow-up')
+      assert.equal(unsent[0].notSentReason, 'daemon_restarted', 'the follow-up was not sent')
+      assert.equal(mgr._failedRestores.has(id), false)
+      const saved = mgr.serializeState().sessions.find((s) => s.id === id)
+      assert.equal('worktreeLossNoticeOwed' in saved, false, 'successful seeding clears the notice debt')
+      assert.equal(saved.worktreeLossWarned, false, 'the recreated checkout is rearmed')
+      assert.equal('pendingFollowUps' in saved, false, 'the recovered follow-up is no longer queued')
+    })
+  }
+
   for (const failure of ['constructor', 'sync start']) {
     for (const restart of [false, true]) {
       it(`#9791 rearms a parked snapshot after ${failure} for a second disappearance${restart ? ' across restart' : ''}`, async () => {
