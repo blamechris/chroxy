@@ -2539,6 +2539,7 @@ export class ClaudeByokSession extends BaseSession {
     let childCost = 0
     const childUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     let childError = null
+    const childWarnings = new Map()
     // First fatal, non-ABORT error the child reported. Recorded at emit time so it
     // survives child.destroy() removing the listeners before the error lands.
     let childProviderError = null
@@ -2591,9 +2592,17 @@ export class ClaudeByokSession extends BaseSession {
     })
     child.on('error', (e) => {
       if (e?.code === 'ABORT') childTerminatedReason = e.terminatedReason || child._toolAbortReason()
-      // First fatal error wins — non-fatal warnings can precede a successful
-      // summary. Wait for stream_end so usage still folds in.
-      if (e?.fatal !== false && !childError) childError = e?.message || 'subagent failed'
+      if (e?.fatal === false) {
+        if (!childWarnings.has(e.code)) {
+          childWarnings.set(e.code, e.message || 'subagent warning')
+          // The dashboard safely ignores unknown nested event types. Keep
+          // warnings separate from failures; the Task result carries the note.
+          this._emitAgentEvent(toolUseId, 'warning', e)
+        }
+        return
+      }
+      // First fatal error wins. Wait for stream_end so usage still folds in.
+      if (!childError) childError = e?.message || 'subagent failed'
     })
     child.on('stream_end', (e) => {
       // A thinking block's own stream_end closes that block, not the turn.
@@ -2771,7 +2780,8 @@ export class ClaudeByokSession extends BaseSession {
         isError: true,
       }
     }
-    return { content: summary, isError: false }
+    const warningNotes = [...childWarnings.values()].map((message) => `\n\nNote: ${message}`).join('')
+    return { content: summary + warningNotes, isError: false }
   }
 
   /**

@@ -310,9 +310,50 @@ describe('A: Task non-fatal warnings (#10267)', () => {
     assert.equal(childEvents[0].code, 'MAX_TOOL_ROUNDS_REACHED')
     assert.equal(childEvents[0].fatal, false)
     assert.equal(taskResults(events).length, 1)
-    assert.equal(result.content, 'Completed summary.')
     assert.equal(result.is_error, false)
     assert.equal(taskResults(events)[0].payload.isError, false)
+    await t.test('the parent model and UI receive the summary plus warning note', () => {
+      const expected = `Completed summary.\n\nNote: ${childEvents[0].message}`
+      assert.equal(result.content, expected)
+      assert.equal(taskResults(events)[0].payload.result, expected)
+    })
+    await t.test('the parent receives the non-fatal warning through its Task event', () => {
+      const warnings = events.filter((e) => e.name === 'agent_event' && e.payload.type === 'warning')
+      assert.equal(warnings.length, 1)
+      assert.equal(warnings[0].payload.parentToolUseId, 'task')
+      assert.deepEqual(warnings[0].payload.payload, childEvents[0])
+    })
+  })
+
+  it('records and forwards each warning code once per Task', { timeout: 2000 }, async (t) => {
+    const parent = sessionFor(t)
+    const events = capture(parent)
+    const warnings = [
+      { message: 'First warning.', code: 'MAX_TOOL_ROUNDS_REACHED', fatal: false },
+      { message: 'Repeated warning with different text.', code: 'MAX_TOOL_ROUNDS_REACHED', fatal: false },
+      { message: 'Another warning.', code: 'OTHER_WARNING', fatal: false },
+    ]
+    configureTask(parent, (child) => {
+      child.on('stream_delta', () => {
+        for (const warning of warnings) child.emit('error', warning)
+      })
+    })
+    parent._client = { messages: { stream: () => stream('completed') } }
+    const result = await executeTask(parent)
+    assert.equal(result.is_error, false)
+    assert.equal(taskResults(events)[0].payload.isError, false)
+    await t.test('the summary includes one note per distinct code', () => {
+      const expected = `${PARTIAL}\n\nNote: First warning.\n\nNote: Another warning.`
+      assert.equal(result.content, expected)
+      assert.equal(taskResults(events)[0].payload.result, expected)
+    })
+    await t.test('forwarded warnings retain their payload and Task identity', () => {
+      const forwarded = events.filter((e) => e.name === 'agent_event' && e.payload.type === 'warning')
+      assert.deepEqual(forwarded.map((e) => e.payload), [warnings[0], warnings[2]].map((warning) => ({
+        parentToolUseId: 'task', type: 'warning', payload: warning,
+      })))
+      assert.equal(events.some((e) => e.name === 'error'), false, 'warnings do not become parent failures')
+    })
   })
 
   it('a non-fatal warning does not mask a subsequent fatal error', { timeout: 2000 }, async (t) => {
