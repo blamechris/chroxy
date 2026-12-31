@@ -1663,7 +1663,7 @@ async function handleRemoveMcpServer(ws, client, msg, ctx) {
     sessionLogger(sessionId).info(
       `MCP server '${name}' removed from ${scope} scope by ${client.id} on session ${sessionId}`,
     )
-    if (result.warning) sessionLogger(sessionId).warn(`MCP config durability: ${result.warning}`)
+    if (result.warning) sessionLogger(sessionId).warn(`MCP server remove: ${result.warning}`)
     sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, result.warning)
   } catch (err) {
     sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED',

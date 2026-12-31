@@ -572,6 +572,8 @@ export class ClaudeByokSession extends BaseSession {
       (Array.isArray(opts.disabledMcpServers) ? opts.disabledMcpServers : [])
         .filter((name) => typeof name === 'string' && configuredMcpNames.has(name)),
     )
+    // #10237: names a remove left defined on disk but not listed in this session.
+    this._diskOnlyMcpNames = new Set()
     // #4077: MCPFleet is lazy — created in start() only if servers exist.
     // Held here so destroy() can tear down even if start() never ran.
     this._mcpFleet = null
@@ -826,8 +828,10 @@ export class ClaudeByokSession extends BaseSession {
     const attachedNames = new Set(this._mcpFleet.getServerStatuses().map((s) => s.name))
     const disabled = new Set(this._mcpFleet.disabledServers)
     // A configured survivor can be detached while its predecessor tears down.
-    // Only the session knows its toggle intent until it rejoins the fleet.
-    for (const { name } of this._mcpServerConfigs) {
+    // Only the session knows its toggle intent until it rejoins the fleet. The
+    // same goes for a turned-off name whose definition is only on disk (#10237).
+    const detached = [...this._mcpServerConfigs.map((c) => c.name), ...this._diskOnlyMcpNames]
+    for (const name of detached) {
       if (!attachedNames.has(name) && this._disabledMcpServers.has(name)) disabled.add(name)
     }
     this._disabledMcpServers = disabled
@@ -1221,6 +1225,8 @@ export class ClaudeByokSession extends BaseSession {
     // teardown, without having synced the session's persisted set yet.
     if (survivor && this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
     if (!survivor) this._disabledMcpServers.delete(name)
+    if (survivor && !existing) this._diskOnlyMcpNames.add(name)
+    else this._diskOnlyMcpNames.delete(name)
     if (this._mcpFleet) {
       const fleet = this._mcpFleet
       try {
@@ -1228,12 +1234,7 @@ export class ClaudeByokSession extends BaseSession {
       } catch (err) {
         if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(name, fleet)
         this._emitMcpServers({ force: true })
-        return {
-          ok: false,
-          found: true,
-          code: err.code,
-          error: `MCP definition was removed, but shutdown could not be confirmed: ${err?.message || String(err)}`,
-        }
+        return this._unconfirmedShutdownResult(err)
       }
     }
     // Teardown yielded: another remove may have deleted the survivor, an add
@@ -1241,7 +1242,7 @@ export class ClaudeByokSession extends BaseSession {
     // Revalidate immediately before attaching, with no await between the check
     // and addServer (which installs its client synchronously before start()).
     let attachmentWarning
-    if (existing && survivor && !this._destroying &&
+    if (survivor && !this._destroying &&
         this._mcpServerConfigs.find((c) => c.name === name) === survivor &&
         !this._mcpFleet?.clients.some((c) => c.name === name)) {
       try {
@@ -1257,17 +1258,22 @@ export class ClaudeByokSession extends BaseSession {
           await this._deferMcpServerAttachment(name, this._mcpFleet)
         } else {
           log.warn(`BYOK MCP: promoted '${name}' (${survivor.source}) failed to attach after removal: ${err?.message || String(err)}`)
-          attachmentWarning = 'The remaining MCP definition could not be started and will be tried in the next session.'
           // Attachment can throw before or after storing config/client. Roll
           // both back, but never detach a newer winner installed while awaiting.
           if (this._mcpServerConfigs.find((c) => c.name === name) === survivor) {
             if (this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
+            attachmentWarning = this._disabledMcpServers.has(name)
+              ? 'The remaining MCP definition could not be listed in this session. It stays turned off.'
+              : 'The remaining MCP definition could not be started and will be tried in the next session.'
             this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c !== survivor)
+            this._diskOnlyMcpNames.add(name)
             this._refreshMcpServerMetadata()
             try {
               await this._mcpFleet?.removeServer(name)
             } catch (cleanupErr) {
-              log.warn(`BYOK MCP: rollback of promoted '${name}' failed to confirm shutdown: ${cleanupErr?.message || String(cleanupErr)}`)
+              // Its client may still be running: never report a clean removal.
+              this._emitMcpServers({ force: true })
+              return this._unconfirmedShutdownResult(cleanupErr)
             }
           }
         }
@@ -1283,6 +1289,15 @@ export class ClaudeByokSession extends BaseSession {
     const result = this._removedResult(written, outcome)
     if (attachmentWarning) result.warning = [result.warning, attachmentWarning].filter(Boolean).join(' ')
     return result
+  }
+
+  _unconfirmedShutdownResult(err) {
+    return {
+      ok: false,
+      found: true,
+      code: err.code,
+      error: `MCP definition was removed, but shutdown could not be confirmed: ${err?.message || String(err)}`,
+    }
   }
 
   /**

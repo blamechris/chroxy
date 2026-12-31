@@ -1066,6 +1066,64 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
 
   const attachmentWarning = 'The remaining MCP definition could not be started and will be tried in the next session.'
 
+  const parkedWarning = 'The remaining MCP definition could not be listed in this session. It stays turned off.'
+
+  for (const held of [true, false]) {
+    it(`#10237 a turned-off name left on disk stays off after another server is toggled (held=${held})`, async (t) => {
+      writeConfig({ user: { both: entry('user-cmd'), other: entry('other-cmd') }, local: { both: entry('local-cmd') } })
+      const { session, fleet } = sessionWithStubFleet({ disabled: ['both'] })
+      if (held) {
+        t.mock.method(fleet, 'addServer', async () => { throw new Error('fixture attach failure') })
+      } else {
+        await fleet.removeServer('both')
+        session._mcpServerConfigs = session._mcpServerConfigs.filter((c) => c.name !== 'both')
+      }
+      assert.equal((await session.removeMcpServer('both', 'project')).ok, true)
+      await session.setMcpServerEnabled('other', false)
+      assert.deepEqual(session.getDisabledMcpServers(), ['both', 'other'])
+      await session.setMcpServerEnabled('other', true)
+      assert.deepEqual(session.getDisabledMcpServers(), ['both'])
+    })
+  }
+
+  it('#10237 a disable that only the fleet knows is kept when the attach fails', async (t) => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, fleet } = sessionWithStubFleet()
+    t.mock.method(fleet, 'addServer', async (cfg) => {
+      fleet._disabled.add(cfg.name)
+      throw new Error('fixture attach failure')
+    })
+    const res = await session.removeMcpServer('both', 'project')
+    assert.equal(res.warning, parkedWarning)
+    assert.deepEqual(session.getDisabledMcpServers(), ['both'])
+  })
+
+  it('#10237 a failed promotion that will not shut down is not reported as a clean removal', { timeout: 5000 }, async (t) => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, fleet, made } = sessionWithStubFleet()
+    fleet._removeTimeoutMs = 20
+    const keepAlive = setTimeout(() => {}, 4000)
+    t.after(() => clearTimeout(keepAlive))
+    const { promise: gate, resolve: release } = Promise.withResolvers()
+    const add = fleet.addServer.bind(fleet)
+    t.mock.method(fleet, 'addServer', async (...args) => {
+      await add(...args)
+      made.at(-1).destroy = () => gate
+      throw new Error('fixture attach failure')
+    })
+    const emitted = []
+    session.on('mcp_servers', (d) => emitted.push(d))
+    try {
+      const res = await session.removeMcpServer('both', 'project')
+      assert.equal(res.ok, false)
+      assert.equal(res.found, true)
+      assert.equal(res.code, 'MCP_SHUTDOWN_TIMEOUT')
+      assert.match(res.error, /shutdown could not be confirmed/)
+      assert.deepEqual(session._mcpServerConfigs, [])
+      assert.deepEqual(lastEmitted(emitted), fleet.getServerStatuses())
+    } finally { release() }
+  })
+
   for (const stored of [false, true]) {
     for (const disabled of [false, true]) {
       for (const durabilityUnconfirmed of [false, true]) {
@@ -1102,7 +1160,7 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
           assert.deepEqual(session.getDisabledMcpServers(), disabled ? ['both'] : [], 'disk survivor retains disabled intent')
           assert.deepEqual(fleet.disabledServers, [], 'no parked ghost remains in the fleet')
           assert.deepEqual(lastEmitted(emitted), fleet.getServerStatuses())
-          assert.ok(res.warning.endsWith(attachmentWarning), res.warning)
+          assert.ok(res.warning.endsWith(disabled ? parkedWarning : attachmentWarning), res.warning)
           assert.equal(res.warning.includes('STORAGE_ERROR'), durabilityUnconfirmed)
           assert.ok(!JSON.stringify({ res, emitted }).includes(detail), 'raw error stays off the wire')
           assert.ok(logs.some((e) => e.message.includes(detail)), 'operator log keeps the detail')
@@ -1141,7 +1199,7 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
 
       assert.equal(added.ok, true)
       assert.equal(res.ok, true)
-      assert.equal(res.warning, attachmentWarning)
+      assert.equal(res.warning, undefined, 'the newer add is running, so nothing is left to retry')
       assert.deepEqual(session._mcpServerConfigs.map((c) => c.command), ['new-project'])
       assert.deepEqual(session.mcpServers.map((c) => c.name), ['both'])
       assert.deepEqual(fleet.getServerStatuses().map((s) => [s.name, s.status, s.scope]), [['both', 'connected', 'project']])
@@ -1169,7 +1227,7 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
 
         const res = await session.removeMcpServer('both', 'project')
 
-        assert.deepEqual(res, { ok: true, found: true, warning: attachmentWarning })
+        assert.deepEqual(res, { ok: true, found: true, warning: disabled ? parkedWarning : attachmentWarning })
         assert.deepEqual(session._mcpServerConfigs, [])
         assert.deepEqual(session.mcpServers, [])
         assert.deepEqual(session._mcpFleet?.getServerStatuses() || [], [])
