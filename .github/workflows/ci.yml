@@ -1483,14 +1483,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
 
-      - name: Cache cargo registry and build
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/desktop/src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('packages/desktop/src-tauri/Cargo.lock') }}
+      # No cargo cache in the trial: the existing key (runner.os + Cargo.lock) is shared
+      # with the self-hosted MacBook, and restoring its cache here broke the Tauri build.
 
       - name: Create stub resource directories for Tauri build script
         run: mkdir -p server-bundle ../dist
