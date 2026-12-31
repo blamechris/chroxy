@@ -348,6 +348,145 @@ async function createManaged(f, mgr) {
 }
 
 describe('native settings runtime-info updates (#10208)', () => {
+  it('re-observes after a refused turn invalidates the previous settings read (#10245)', async () => {
+    const f = fixture(); let s, releaseFirst, releaseSecond
+    try {
+      let snapshot
+      s = f.session({ nativeResumePersist: () => { snapshot = structuredClone(s.nativeResumeState); return true } })
+      s.on('error', () => {})
+      await s.start()
+      const client = f.clients.at(-1), request = client.request, updates = []
+      s.on('provider_runtime_info_changed', () => updates.push({ available: s.providerRuntimeCapabilities.nativeResume, snapshot: structuredClone(snapshot) }))
+      let turns = 0, reads = 0
+      client.request = async (method, params) => {
+        if (method === 'turn/start') {
+          if (++turns === 1) return { turn: { id: 'turn-a' } }
+          throw Object.assign(new Error('native turn refused'), { jsonRpcCode: -32602 })
+        }
+        if (method === 'thread/read') {
+          f.calls.push([method, params])
+          return new Promise(resolve => {
+            if (++reads === 1) releaseFirst = () => resolve({ thread: { ...f.echo.thread, model: 'gpt-stale', reasoningEffort: 'low' } })
+            else releaseSecond = () => resolve({ thread: { ...f.echo.thread, model: 'gpt-changed' } })
+          })
+        }
+        return request(method, params)
+      }
+      assert.equal(s.setModel('gpt-changed'), true)
+      await s.sendMessage('turn A changes the model')
+      client.emit('notification', { method: 'turn/completed', params: { turn: { id: 'turn-a', status: 'completed' } } })
+      assert.equal(reads, 1)
+      await s.sendMessage('turn B is refused')
+      releaseFirst(); await settle()
+      assert.equal(s.nativeResumeState.settingsVerified, false, 'the old read is invalidated even after B ends')
+      assert.deepEqual(updates.map(update => update.available), [false])
+      assert.equal(reads, 2, 'the refusal starts a fresh native read')
+      releaseSecond(); await settle()
+      assert.equal(s.nativeResumeState.settingsVerified, true)
+      assert.equal(s.nativeResumeState.model.observed, 'gpt-changed')
+      assert.equal(s.nativeResumeState.effort.observed, 'high')
+      assert.deepEqual(updates.map(update => update.available), [false, true])
+      assert.equal(updates[1].snapshot.settingsVerified, true, 'persist before announcing availability')
+      assert.equal(updates[1].snapshot.model.observed, 'gpt-changed')
+      await s.sendMessage('already verified refusal')
+      await settle()
+      assert.equal(reads, 2, 'verified settings need no further read')
+      assert.deepEqual(updates.map(update => update.available), [false, true])
+    } finally { releaseFirst?.(); releaseSecond?.(); await s?.destroy(); f.cleanup() }
+  })
+  for (const ending of ['terminal error', 'timeout', 'stream stall', 'Stop']) it(`re-observes changed settings after an admitted turn ends with ${ending} (#10245)`, async () => {
+    const f = fixture(); let s
+    try {
+      s = f.session(); s.on('error', () => {})
+      await s.start()
+      const client = f.clients.at(-1), updates = []
+      s.on('provider_runtime_info_changed', () => updates.push(s.providerRuntimeCapabilities.nativeResume))
+      assert.equal(s.setModel('gpt-changed'), true)
+      await s.sendMessage('change model then fail')
+      assert.equal(s._activeTurn.turnId, 'turn-next')
+      f.response({ ...f.echo, thread: { ...f.echo.thread, model: 'gpt-changed' } })
+      if (ending === 'terminal error') {
+        client.emit('notification', { method: 'error', params: { threadId: 'native-original', turnId: 'turn-next', error: { message: 'native failure' }, willRetry: false } })
+      } else {
+        if (ending === 'Stop') await s.interrupt()
+        s._failTurn('turn ended', ending === 'stream stall' ? { code: 'stream_stall' } : {})
+      }
+      await settle()
+      assert.equal(f.calls.filter(([method]) => method === 'thread/read').length, 1)
+      assert.equal(s.nativeResumeState.settingsVerified, true)
+      assert.equal(s.nativeResumeState.model.observed, 'gpt-changed')
+      assert.deepEqual(updates, [false, true])
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  for (const ending of ['terminal error', 'lost acknowledgement', 'timeout']) it(`observes only a known outcome before turn/start acknowledgement: ${ending} (#10245)`, async () => {
+    const f = fixture(); let s, release, pending
+    try {
+      s = f.session(); s.on('error', () => {})
+      await s.start()
+      const client = f.clients.at(-1), request = client.request
+      client.request = async (method, params) => {
+        if (method === 'turn/start') {
+          if (ending === 'lost acknowledgement') throw new Error('transport lost')
+          return new Promise(resolve => { release = () => resolve({ turn: { id: 'turn-late' } }) })
+        }
+        return request(method, params)
+      }
+      assert.equal(s.setModel('gpt-changed'), true)
+      pending = s.sendMessage('change model with no acknowledgement')
+      await settle()
+      f.response({ ...f.echo, thread: { ...f.echo.thread, model: 'gpt-changed' } })
+      if (ending === 'terminal error') {
+        assert.equal(s._activeTurn.turnId, null)
+        client.emit('notification', { method: 'error', params: { threadId: 'native-original', turnId: 'turn-late', error: { message: 'native failure' }, willRetry: false } })
+      } else if (ending === 'timeout') {
+        assert.equal(s._activeTurn.turnId, null)
+        s._failTurn('Codex turn timed out with no result')
+      }
+      await settle()
+      const known = ending === 'terminal error'
+      assert.equal(f.calls.filter(([method]) => method === 'thread/read').length, known ? 1 : 0)
+      assert.equal(s.nativeResumeState.settingsVerified, known)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, known)
+      release?.(); await pending
+    } finally { release?.(); await pending?.catch(() => {}); await s?.destroy(); f.cleanup() }
+  })
+  it('does not read settings when the client exits with an admitted turn open (#10245)', async () => {
+    const f = fixture(); let s
+    try {
+      s = f.session(); s.on('error', () => {})
+      await s.start()
+      assert.equal(s.setModel('gpt-changed'), true)
+      await s.sendMessage('change model before exit')
+      assert.equal(s._activeTurn.turnId, 'turn-next')
+      f.clients.at(-1).emit('exit', { code: 1 })
+      await settle()
+      assert.equal(f.calls.filter(([method]) => method === 'thread/read').length, 0)
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+    } finally { await s?.destroy(); f.cleanup() }
+  })
+  it('does not persist or emit when a settings observation resolves after destroy (#10245)', async () => {
+    const f = fixture(); let s, release
+    try {
+      let saves = 0
+      s = f.session({ nativeResumePersist: () => { saves++; return true } })
+      await s.start()
+      const client = f.clients.at(-1), request = client.request
+      client.request = async (method, params) => {
+        if (method === 'thread/read') return new Promise(resolve => { release = () => resolve({ thread: { ...f.echo.thread, model: 'gpt-changed' } }) })
+        return request(method, params)
+      }
+      assert.equal(s.setModel('gpt-changed'), true)
+      await s.sendMessage('change model then destroy')
+      client.emit('notification', { method: 'turn/completed', params: { turn: { id: 'turn-next', status: 'completed' } } })
+      assert.equal(typeof release, 'function')
+      await s.destroy()
+      const before = saves, emit = mock.method(s, 'emit')
+      release(); await settle()
+      assert.equal(saves, before, 'teardown must prevent the pending save')
+      assert.equal(emit.mock.calls.length, 0, 'teardown must prevent the pending capability event')
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+    } finally { release?.(); await s?.destroy(); f.cleanup() }
+  })
   for (const failure of ['false', 'throw', 'missing']) it(`keeps nativeResume unavailable after a ${failure} settings save and recovers after success (#10244)`, async () => {
     const f = fixture(); let s
     try {

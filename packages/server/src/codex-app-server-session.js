@@ -980,7 +980,7 @@ export class CodexAppServerSession extends BaseSession {
     try {
       const observedCounter = this._messageCounter
       const response = await this._client.request('thread/read', { threadId: this._threadId, includeTurns: false })
-      if (observedCounter !== this._messageCounter || this._isBusy) return
+      if (this._destroying || observedCounter !== this._messageCounter || this._isBusy) return
       const thread = response?.thread
       if (thread?.id !== this._threadId || !this._readModelId(thread.model) || !Object.hasOwn(thread, 'reasoningEffort')) return
       if (!(thread.reasoningEffort === null || this._readModelId(thread.reasoningEffort))) return
@@ -1531,7 +1531,7 @@ export class CodexAppServerSession extends BaseSession {
       // A transport loss must keep its uncertainty visible to every caller.
       this._failTurn(
         refused ? `Codex turn failed to start: ${err.message}` : admission.message,
-        refused ? {} : { code: admission.reason },
+        refused ? { outcomeKnown: true } : { code: admission.reason },
       )
     }
   }
@@ -1774,7 +1774,7 @@ export class CodexAppServerSession extends BaseSession {
         this._noteNativeTurnEnded(turnId ?? t.turnId)
         const { message, code } = this._terminalErrorPayload(err, params)
         this._logRawTerminalError(params)
-        this._failTurn(message, { code })
+        this._failTurn(message, { code, outcomeKnown: true })
         break
       }
       default:
@@ -2470,7 +2470,7 @@ export class CodexAppServerSession extends BaseSession {
   // `error{code:'stream_stall'}` so clients reuse the existing recoverable-stall
   // retry chip (parity with SdkSession's stall recovery) instead of rendering a
   // bare, non-actionable error. An intentional stop still wins and reports `stopped`.
-  _failTurn(message, { code } = {}) {
+  _failTurn(message, { code, outcomeKnown = false } = {}) {
     this._clearResultTimeout()
     const t = this._activeTurn
     // #7804 — a turn that ends here still spent what it spent. The usage rides
@@ -2486,6 +2486,8 @@ export class CodexAppServerSession extends BaseSession {
     this._activeTurn = null
     this._endTurnAbort()
     this._clearMessageState()
+    // Retry invalidated reads only after a known outcome; lost admission may still apply settings.
+    if (this._processReady && (outcomeKnown || t?.turnId)) this._observeNativeSettings()
     this._maybeDequeue()
   }
 
