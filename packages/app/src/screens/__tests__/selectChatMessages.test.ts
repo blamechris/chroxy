@@ -203,3 +203,13 @@ describe('earlier-history notes (#9541)', () => {
     expect(selectSystemMessages([plain, note]).map((m) => m.id)).toEqual(['sys2']);
   });
 });
+
+
+describe('missing workspace warning (#9791)', () => {
+  const warning = msg({ id: 'workspace', type: 'system', content: 'workspace missing', missingWorkspace: true });
+  it('reaches mobile chat in either compact mode and never the System badge', () => {
+    expect(shouldShowInChat(warning, opts(false))).toBe(true);
+    expect(shouldShowInChat(warning, opts(true))).toBe(true);
+    expect(selectSystemMessages([warning])).toEqual([]);
+  });
+});

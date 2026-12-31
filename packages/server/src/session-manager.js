@@ -2056,7 +2056,7 @@ export class SessionManager extends EventEmitter {
    *   effectiveSessionPreamble: (string|undefined),
    * }} the validated create plan.
    */
-  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
+  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
     if (this.maxSessions != null && this._sessions.size >= this.maxSessions) {
       log.error(`Cannot create session: limit reached ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
       throw new SessionLimitError(this.maxSessions)
@@ -2282,6 +2282,7 @@ export class SessionManager extends EventEmitter {
       if (resolve(restoreWorktreePath) === expectedWorktreeDir) {
         if (missingRestoreWorktree) {
           this._recreateMissingWorktree(expectedWorktreeDir, restoreWorktreeRepoDir, sessionId)
+          onMissingWorktreeRecreated?.()
         }
         // Bind the canonical path, not the persisted spelling: they are equal
         // only lexically, and a spelling like `<base>/gone/../<id>` resolves
@@ -2395,6 +2396,7 @@ export class SessionManager extends EventEmitter {
       ProviderClass,
       worktreePath,
       worktreeRepoDir,
+      recreatedMissingWorktree: missingRestoreWorktree && worktreePath !== null,
       presetDescriptor,
       effectiveSessionPreamble,
       connectionResolution,
@@ -2492,9 +2494,11 @@ export class SessionManager extends EventEmitter {
    *   a restore HINT (see `_serializeSessionEntry`): after a restart it is held inert on
    *   the entry, never in `metadata`, until the scheduler adopts the session
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
+   * @param {Function} [options.onMissingWorktreeRecreated] - Internal: mark the saved restore
+   *   snapshot before provider construction/start can fail and leave the checkout behind.
    * @returns {string} sessionId
    */
-  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2517,6 +2521,7 @@ export class SessionManager extends EventEmitter {
       worktree,
       restoreWorktreePath,
       restoreWorktreeRepoDir,
+      onMissingWorktreeRecreated,
       sessionPreamble,
       preserveId,
       resumeSessionId,
@@ -2805,6 +2810,7 @@ export class SessionManager extends EventEmitter {
       // survives a restart (was `worktreePath ? baseCwd : null`, which on
       // restore wrongly resolved to the worktree dir / null).
       worktreeRepoDir,
+      _recreatedMissingWorktree: plan.recreatedMissingWorktree,
       isolation: resolvedIsolation,
       sandbox: Boolean(resolvedSandbox),
       sandboxSettings: resolvedSandbox || null,
@@ -3193,8 +3199,8 @@ export class SessionManager extends EventEmitter {
    *   (Retry) checks it out; it is dropped once a checkout references it.
    *   A pin is deliberately never removed anywhere else (not on destroy or
    *   dismiss): keeping one commit reachable is the point of it.
-   * Either way uncommitted work from the deleted worktree is gone; that is
-   * logged loudly. Without the recreation the session could only ever be
+   * Either way the original directory was missing; changes saved only there
+   * may be lost. Without the recreation the session could only ever be
    * parked as a failed restore whose Retry runs this same path and fails again.
    *
    * `repoDir` comes from the state file, so it is held to an absolute path and
@@ -3241,7 +3247,7 @@ export class SessionManager extends EventEmitter {
     } else {
       try {
         this._addDetachedWorktree(repoDir, worktreeDir, { noHooks: true })
-        log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a fresh detached checkout of ${repoDir} HEAD; uncommitted work from the deleted worktree is not recoverable (#8856)`)
+        log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a fresh detached checkout of ${repoDir} HEAD; changes saved only in the original directory may be lost (#8856)`)
         return
       } catch (plainErr) {
         commit = this._registeredWorktreeHead(repoDir, worktreeDir)
@@ -3266,7 +3272,7 @@ export class SessionManager extends EventEmitter {
     } catch (err) {
       log.warn(`Could not drop ${recoveryRef} in ${repoDir} after recreating the worktree: ${err?.stderr?.trim() || err?.message || err}`)
     }
-    log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a detached checkout of its last HEAD ${commit}; uncommitted work from the deleted worktree is not recoverable (#8856)`)
+    log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a detached checkout of its last HEAD ${commit}; changes saved only in the original directory may be lost (#8856)`)
   }
 
   /**
@@ -3685,8 +3691,9 @@ export class SessionManager extends EventEmitter {
 
   /**
    * #9286: tell the person why a deleted scheduled task's session was kept. A `system`
-   * message in the session's own history, so it renders in the chat, replays on
-   * reconnect and survives a restart (flushed now); it is also broadcast live. It
+   * message in the session's own history. Deliberately stays in System (#9791):
+   * it reports preserved work and needs no positional warning. Replays on reconnect
+   * and survives a restart (flushed now); it is also broadcast live. It
    * only informs: nothing is removed, and closing the session stays the person's call.
    * Never throws: a failed notice must not undo the keep.
    * @param {string} sessionId
@@ -4558,6 +4565,8 @@ export class SessionManager extends EventEmitter {
         // (pre-#5310) restore as null → treated as a non-worktree session.
         worktreePath: entry.worktreePath || null,
         worktreeRepoDir: entry.worktreeRepoDir || null,
+        // Current disappearance only; observing the directory again resets it.
+        ...(entry.worktreePath ? { worktreeLossWarned: entry._worktreeLossWarned === entry.worktreePath } : {}),
         // #7561: persist the container binding so an environment-backed session
         // rebinds to ITS container on restore instead of silently launching a
         // fresh default one (see the entry comment in createSession, and
@@ -4862,6 +4871,7 @@ export class SessionManager extends EventEmitter {
     // Flushing per-session here would overwrite the on-disk file with
     // empty history for all not-yet-processed sessions, erasing the
     // data we're trying to restore.
+    let alreadyAnnounced = false
     const sessionId = this.createSession({
       // #4983 — reuse the persisted ID so dashboard's localStorage-
       // cached activeSessionId still resolves after a daemon restart.
@@ -4904,6 +4914,17 @@ export class SessionManager extends EventEmitter {
       restoreWorktreeRepoDir: typeof saved.worktreeRepoDir === 'string' && saved.worktreeRepoDir.length > 0
         ? saved.worktreeRepoDir
         : undefined,
+      // Recreation ends the incident even if provider construction/start fails.
+      // Rearm the parked snapshot now; suppress an already delivered notice only
+      // for this attempt. Otherwise keep the debt until history can record it.
+      onMissingWorktreeRecreated: () => {
+        if (saved.worktreeLossWarned === true) {
+          alreadyAnnounced = true
+          delete saved.worktreeLossWarned
+        } else {
+          saved.worktreeLossNoticeOwed = true
+        }
+      },
       // #4664: restore per-session toggle/string settings via the
       // shared registry. Each registry entry's `acceptFromConstructor`
       // predicate drops malformed values to `undefined` so
@@ -5083,6 +5104,16 @@ export class SessionManager extends EventEmitter {
       this._restoringHistory = (this._restoringHistory || 0) + 1
       try {
         this._history.restoreSeqReservation(sessionId, saved.seqReservedThrough)
+        // Record AFTER saved history is installed so seeding cannot erase the notice.
+        // A live notice already recorded for this disappearance needs no second one.
+        // Recreation ends the incident: a later disappearance must warn again.
+        // No live entry (a stubbed createSession) means nothing to announce on; keep any debt.
+        if (restoredEntry && (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true)) {
+          if (!alreadyAnnounced) this._noteMissingWorkspace(sessionId, restoredEntry)
+          delete saved.worktreeLossNoticeOwed
+          delete restoredEntry._worktreeLossWarned
+          delete restoredEntry._recreatedMissingWorktree
+        }
         if (saved.turnInFlight === true) {
           this._history.recordInterruptedTurn(sessionId)
         }
@@ -7850,13 +7881,31 @@ export class SessionManager extends EventEmitter {
     }
   }
 
+  _noteMissingWorkspace(sessionId, entry) {
+    const data = {
+      type: 'system',
+      subtype: 'missing_workspace',
+      messageId: `workspace-${randomBytes(16).toString('hex')}`,
+      content: "This session's workspace is missing. Changes saved only there may be lost. Check your commits and backups before continuing.",
+      timestamp: Date.now(),
+    }
+    this._recordHistory(sessionId, 'message', data)
+    entry._worktreeLossWarned = entry.worktreePath
+    log.warn(`Workspace missing for session ${sessionId}: ${entry.worktreePath}`)
+    try {
+      this.emit('session_event', { sessionId, event: 'message', data })
+    } catch (err) {
+      log.warn(`Missing-workspace notice listener threw for ${sessionId}: ${err?.message || err}`)
+    }
+  }
+
   /**
    * #8857: a session in a chroxy-created worktree whose agent deleted that directory
    * keeps running in a folder that is gone. Called at the start and end of every turn
    * (the `turn_state` edges every provider emits), it tells the person ONCE per
-   * deletion, as a `system` message in the session's history (the same surface as
-   * #9286's kept-session notice, which both clients already render), that the next
-   * restore recreates a fresh checkout and uncommitted work in the old one is lost.
+   * deletion, as a `system` message in the session's history and an inline
+   * chat warning, live and on replay. The missing directory is observable; whether
+   * it held unsaved changes is not, so the notice describes possible loss only.
    *
    * Never delays or fails a turn: fire-and-forget, errors caught. Any failure other
    * than "does not exist" is logged at debug and ignored. Silent for a session that is
@@ -7880,26 +7929,10 @@ export class SessionManager extends EventEmitter {
         return
       }
       if (entry._worktreeLossWarned === dir) return
-      // From here to the marker below nothing awaits, so two checks cannot both pass.
-      // The marker is set as soon as the notice is in history: a failed record leaves the
-      // loss unannounced, so the next turn edge tries again, while a throwing listener
-      // must not make the notice repeat on every later edge.
-      const data = {
-        type: 'system',
-        content: `This session's worktree directory no longer exists. ` +
-          'The next restore will recreate a fresh checkout, and any uncommitted work in the deleted directory is lost. ' +
-          `Missing path: ${sanitizeNoticeText(dir, 240)}`,
-        timestamp: Date.now(),
-      }
-      this._recordHistory(sessionId, 'message', data)
-      entry._worktreeLossWarned = dir
-      try {
-        this.emit('session_event', { sessionId, event: 'message', data })
-      } catch (err) {
-        // The notice is in history, so a client sees it on its next replay.
-        log.warn(`A session_event listener threw while announcing the missing worktree of session ${sessionId}: ${getErrorMessage(err, 'unknown error')}`)
-      }
-      log.warn(`Worktree directory for session ${sessionId} is missing: ${dir}`)
+      // Nothing awaits before _noteMissingWorkspace sets the marker after _recordHistory,
+      // so two checks cannot both pass. A failed record leaves the loss unannounced,
+      // so the next turn edge tries again; a throwing listener cannot repeat the notice.
+      this._noteMissingWorkspace(sessionId, entry)
     }).catch((err) => {
       log.debug(`Worktree check for session ${sessionId} did not complete (not treated as a deletion, or the notice failed and will be retried): ${getErrorMessage(err, 'unknown error')}`)
     })

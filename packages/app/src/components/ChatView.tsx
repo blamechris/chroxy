@@ -25,6 +25,7 @@ import type { SelectOptionValue } from './chat/MessageBubble';
 import type { MultiQuestionAnswersMap } from './chat/MultiQuestionForm';
 import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
+import { MissingWorkspaceNotice } from './MissingWorkspaceNotice';
 import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
 import { daemonQueuedMessages, queuedMessagePositions, type QueuedSessionMessage, buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
@@ -655,6 +656,13 @@ function ChatViewForSession({
             reduceMotion={reduceMotion}
           >
             <TurnOutcomeMarker outcome={msg.turnOutcome} timestamp={msg.timestamp} />
+          </AnimatedMessage>
+        );
+      }
+      if (msg.type === 'system' && msg.missingWorkspace) {
+        return (
+          <AnimatedMessage type={msg.type} timestamp={msg.timestamp} mountTime={mountTimeRef.current} reduceMotion={reduceMotion}>
+            <MissingWorkspaceNotice text={msg.content} />
           </AnimatedMessage>
         );
       }

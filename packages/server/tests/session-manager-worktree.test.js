@@ -347,7 +347,8 @@ describe('SessionManager worktree isolation', () => {
       assert.equal(r.isolation, 'worktree')
       assert.ok(existsSync(join(wtPath, '.git')), 'a real git worktree exists again at the path')
       const history = mgr2._history.getHistory(id)
-      assert.deepEqual(history.map((h) => h.content), ['before the worktree was deleted', 'still here after restore'])
+      assert.deepEqual(history.slice(0, 2).map((h) => h.content), ['before the worktree was deleted', 'still here after restore'])
+      assert.equal(history[2].subtype, 'missing_workspace')
 
       mgr2.destroySession(id)
       assert.equal(existsSync(wtPath), false, 'the recreated worktree is still GC\'d on destroy')
@@ -402,7 +403,8 @@ describe('SessionManager worktree isolation', () => {
         assert.equal(mgr2._failedRestores.has(id), false)
         assert.equal(mgr2.getSession(id).worktreePath, wtPath)
         assert.ok(existsSync(join(wtPath, '.git')), 'Retry recreated the worktree')
-        assert.equal(mgr2._history.getHistory(id).length, 2, 'history re-seeded by the retry')
+        assert.equal(mgr2._history.getHistory(id).length, 3, 'history re-seeded plus the workspace warning')
+        assert.equal(mgr2._history.getHistory(id).at(-1).subtype, 'missing_workspace')
       } finally {
         mgr2?.destroyAll()
         if (existsSync(movedRepo)) renameSync(movedRepo, otherRepo)
