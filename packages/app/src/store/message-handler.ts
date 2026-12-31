@@ -1724,6 +1724,9 @@ const _dispatchAdapter: ClientStoreAdapter<SessionState> = {
       ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
       ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
     };
+    // #10322: a summary from this connection replaces the old snapshot itself, so a
+    // later roster must not treat it as stale (e.g. after a rejected first roster).
+    if (isRestoreFailureSummary(serverError)) _ctx.awaitingRestoreFailureRefresh = false;
     getStore().setState((state: ConnectionState) => ({
       serverErrors: appendServerError(state.serverErrors, serverError),
     }));

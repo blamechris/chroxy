@@ -155,6 +155,16 @@ it('refreshes only the first valid roster after auth, preserving live failures a
   expect(useNotificationStore.getState().serverErrors).toEqual(state.serverErrors);
 });
 
+it('keeps a fresh summary that arrives before the first valid roster after auth', () => {
+  receive(summary('old', '27 sessions'));
+  authenticate();
+  receive({ type: 'session_list', sessions: null }); // rejected first roster
+  receive(summary('fresh', '26 sessions'));
+  roster();
+  expect(state.serverErrors.filter((e) => e.errorCode === SUMMARY_CODE).map((e) => e.sessionId)).toEqual(['restore-summary-fresh']);
+  expect(useNotificationStore.getState().serverErrors).toEqual(state.serverErrors);
+});
+
 it('retains local summary dismissals when the same snapshot is replayed after the refresh', async () => {
   authenticate();
   roster();
