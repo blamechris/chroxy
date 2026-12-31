@@ -113,21 +113,19 @@ describe("a hard-timed-out turn's late throw (#10083)", () => {
     assert.equal(count(events, 'result'), 1)
   })
 
-  // The second stream_end/error after a hard timeout (which already emitted
-  // both) is existing behaviour, pinned here deliberately: with no successor
-  // the throw is still the turn's own terminal path.
-  it("with no successor: A's throw is still its terminal path (stream_end and error)", async () => {
+  // With no successor the throw still reports A's own terminal error, but
+  // #10315: the hard timeout already closed its stream.
+  it("with no successor: A's throw reports its error without ending the stream twice", async () => {
     const h = harness(session, [{ throws: 'query blew up' }])
     const events = capture(session)
-    const { aDone } = await hardTimeOutA(h, events)
-    const streamEndsAfterTimeout = count(events, 'stream_end')
-    const errorsAfterTimeout = count(events, 'error')
+    const { aId, aDone } = await hardTimeOutA(h, events)
 
     h.gates[0].release()
     await aDone
     await tick()
-    assert.equal(count(events, 'stream_end'), streamEndsAfterTimeout + 1)
-    assert.equal(count(events, 'error'), errorsAfterTimeout + 1)
+    assert.deepEqual(events.map((e) => e.name), ['stream_start', 'stream_end', 'error', 'error'])
+    assert.ok(events.every((e) => (e.messageId || e.declarationTurnId) === aId), 'every event belongs to A')
+    assert.ok(events.at(-1).message.includes('query blew up'))
   })
 
   it("a superseded generic throw never reaches container classification or emits an error", async () => {

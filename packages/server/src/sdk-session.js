@@ -963,6 +963,9 @@ export class SdkSession extends BaseSession {
     // iterator ended without a result, busy still set) still ends the turn, but
     // a marker then would have no `finally` left to remove it.
     this._liveTurnIds = new Set()
+    // A hard timeout closes the response stream but leaves its provider terminal
+    // eligible to report. Retain that stream end until the query's finally.
+    this._hardTimeoutEndedStreams = new Set()
     // #10071: one Stop record per send still in its trusted-folder verification,
     // `{ stopped, turnSeqAtClaim }`. Each send adds its own and removes it when the
     // verification resolves; `interrupt()` marks them. Never one shared token: two
@@ -1618,6 +1621,7 @@ export class SdkSession extends BaseSession {
     const emitGuarded = (event, payload) => {
       if (event === 'late_turn_cost') return this.emit(event, payload)
       if (stalled()) return false
+      if (event === 'stream_end' && this._hardTimeoutEndedStreams.has(payload?.messageId)) return false
       if (successorAdmitted()) {
         if (event === 'error') (this._log || log).warn(`Superseded turn's ${payload?.code || 'error'} not surfaced: ${payload?.message}`)
         return false
@@ -3231,6 +3235,7 @@ export class SdkSession extends BaseSession {
       }
       } finally {
         this._stallEndedTurns.delete(messageId)
+        this._hardTimeoutEndedStreams.delete(messageId)
         this._liveTurnIds.delete(messageId)
       }
     }
@@ -4436,6 +4441,7 @@ export class SdkSession extends BaseSession {
     // #4828: session-scoped (hard-cap fires from active turn).
     ;(this._log || log).warn(`Hard-cap timeout (${friendly} inactivity) — force-clearing busy state`)
     if (hasStreamStarted) {
+      if (this._liveTurnIds.has(messageId)) this._hardTimeoutEndedStreams.add(messageId)
       this.emit('stream_end', { messageId })
     }
     // Fire permission_expired for every outstanding permission BEFORE
