@@ -1176,6 +1176,9 @@ async function handleInput(ws, client, msg, ctx) {
           ? admission.message
           : 'Provider admission is uncertain; inspect the original session before explicitly resending.',
       })
+      // #10093: the input may have run, and its answer may still arrive: record it and show it to
+      // the other devices, or a replay would show the answer without its question.
+      commitForwardedEffects()
       return
     }
 

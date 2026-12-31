@@ -1857,7 +1857,8 @@ export class BaseSession extends EventEmitter {
                 if (rejected && clientMessageId) this._emitMessageDequeued({
                   clientMessageId,
                   ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}),
-                  queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
+                  // #10108: while this item's own window is still open, it is not counted.
+                  queueLength: this._outgoingQueue.length + this._dequeuesInFlight - (released ? 0 : 1),
                   reason: 'cancelled',
                   notSentReason: 'refused',
                 })
@@ -1888,6 +1889,7 @@ export class BaseSession extends EventEmitter {
         }
         let prompt = item.prompt
         let releaseSeedClaim = null
+        let refusalReported = false
         let sendCalled = false
         let sent
         try {
@@ -1909,6 +1911,7 @@ export class BaseSession extends EventEmitter {
           if (refused) {
             const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
             this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
+            refusalReported = true
             if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
             if (seedRefusal) this._noticeSeedRefusal(seedRefusal)
             ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
@@ -1937,7 +1940,12 @@ export class BaseSession extends EventEmitter {
           // #10093: a throw between the claim and the send (a `message_dequeued` listener, for
           // example) sent nothing. Return the claim, report the item as not admitted, and keep
           // draining: a rethrow here would be an uncaught exception inside process.nextTick.
-          try { settleUnreported() }
+          // A refused item's `message_dequeued` is already recorded when a listener throws: only its
+          // refusal is still owed to the sender, never a second dequeue.
+          try {
+            if (!refused) settleUnreported()
+            else if (deferredAdmission && !refusalReported) reportInputAdmission(item.sendOptions, deferredAdmission)
+          }
           catch (settleError) { (this._log || log).warn(`Queued follow-up settlement failed: ${settleError?.message || settleError}`) }
           finally { releaseSeedClaim?.() }
           ;(this._log || log).warn(`Queued follow-up failed before its send: ${err?.message || err}`)

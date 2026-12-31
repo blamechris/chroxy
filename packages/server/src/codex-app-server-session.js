@@ -1509,7 +1509,6 @@ export class CodexAppServerSession extends BaseSession {
     // turn is uncertain, while completion proves it ran. Keep reply receipt
     // separate so a late refusal still tears down this turn after the deadline.
     let admissionReported = false
-    let deadlinePassed = false
     let replyReceived = false
     let admissionTimer = null
     const uncertainAdmission = {
@@ -1538,10 +1537,7 @@ export class CodexAppServerSession extends BaseSession {
       // A crash between this write and a refusal forfeits restart resend rather
       // than offering a duplicate of a turn that may have run. Live refusals still offer resend.
       sendOptions.onDispatchWritten?.()
-      admissionTimer = setTimeout(() => {
-        deadlinePassed = true
-        dispatchedTurn.settleAdmission()
-      }, TURN_START_ADMISSION_DEADLINE_MS)
+      admissionTimer = setTimeout(() => dispatchedTurn.settleAdmission(), TURN_START_ADMISSION_DEADLINE_MS)
       admissionTimer.unref?.()
       const res = await this._client.request('turn/start', turnParams)
       replyReceived = true
@@ -1557,7 +1553,7 @@ export class CodexAppServerSession extends BaseSession {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
         reason: 'turn_start_failed', message: 'The provider rejected the turn before it started.',
       } : uncertainAdmission
-      if (!deadlinePassed) dispatchedTurn.settleAdmission(admission)
+      dispatchedTurn.settleAdmission(admission)
       // A timeout or completion may already have drained the next queued turn.
       // Report this RPC outcome, but never fail that newer turn.
       if (this._activeTurn !== dispatchedTurn) return

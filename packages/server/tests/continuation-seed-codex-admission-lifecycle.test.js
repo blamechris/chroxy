@@ -7,6 +7,8 @@ import { CodexAppServerSession, TURN_START_ADMISSION_DEADLINE_MS } from '../src/
 import { SessionManager } from '../src/session-manager.js'
 import { buildContinuationSeed } from '../src/archive-continuation.js'
 import { sendWithContinuationSeed } from '../src/continuation-seed-send.js'
+import { handleSessionMessage } from '../src/ws-message-handlers.js'
+import { nsCtx } from './test-helpers.js'
 import { outcomeRecorder, assertSeedInvariant, assertSeedOutcome } from './helpers/continuation-seed-assertions.js'
 
 const root = mkdtempSync(join(tmpdir(), 'seed-codex-lifecycle-'))
@@ -256,3 +258,40 @@ it('F1 native turns have no admission hook and end normally', async () => {
   assert.equal(h.mgr._continuationSeeds.get('s1')?.claimed, false)
   assertSeedInvariant(h)
 })
+
+for (const ending of ['deadline, then success and completion', 'Stop before the reply', 'reply lost in transport', 'refusal']) {
+  it(`an input that may have run stays in history and reaches other devices (${ending})`, async (tc) => {
+    tc.mock.timers.enable({ apis: ['setTimeout'] })
+    const h = boot()
+    const acks = []
+    const peers = []
+    const noop = () => {}
+    const ctx = nsCtx({
+      sessionManager: h.mgr, send: (_ws, m) => acks.push(m), broadcast: (m) => peers.push(m), broadcastToSession: noop,
+      updatePrimary: noop, getPrimary: noop, checkpointManager: { createCheckpoint: async () => {} },
+      permissionSessionMap: new Map(), questionSessionMap: new Map(), pendingPermissions: new Map(), clients: new Map(),
+    })
+    const client = { id: 'c1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1', 'queued_outcome_v1']) }
+    await handleSessionMessage({}, client, { type: 'input', data: 'my question', clientMessageId: 'u1' }, ctx)
+    await tick()
+    assert.equal(h.rpcs.length, 1, 'the input was dispatched')
+    if (ending.startsWith('deadline')) {
+      tc.mock.timers.tick(TURN_START_ADMISSION_DEADLINE_MS)
+      h.rpcs[0].resolve({ turn: { id: 'late-id' } })
+      await tick()
+      h.session._finishTurn({ status: 'completed' })
+    } else if (ending.startsWith('Stop')) {
+      await h.session.interrupt()
+      h.session._failTurn('stopped')
+      h.rpcs[0].resolve({ turn: { id: 'late-id' } })
+    } else h.rpcs[0].reject(Object.assign(new Error(ending), ending === 'refusal' ? { jsonRpcCode: -32600 } : {}))
+    await tick()
+    const recorded = h.mgr._history.getHistory('s1').filter((e) => e.messageType === 'user_input').map((e) => e.content)
+    const expected = ending === 'refusal' ? [] : ['my question'] // a definite refusal never ran
+    assert.deepEqual(recorded, expected, 'history holds the input exactly when it may have run')
+    assert.deepEqual(peers.filter((m) => m.type === 'user_input').map((m) => m.text), expected, 'other devices are shown the same')
+    const final = acks.filter((m) => m.type === 'input_ack' && m.clientMessageId === 'u1').at(-1)
+    assert.equal(final.status, ending === 'refusal' ? 'rejected' : 'uncertain')
+    assert.equal(final.retrySafe, ending === 'refusal', 'an input that may have run is never offered as safe to resend')
+  })
+}

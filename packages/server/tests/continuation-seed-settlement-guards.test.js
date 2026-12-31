@@ -107,7 +107,9 @@ for (const throwsOnCancel of [false, true]) {
     assertSeedInvariant(h)
     h.session.holdQueue = false
     const events = []
+    const lengths = []
     h.session.on('message_dequeued', (event) => {
+      lengths.push(event.queueLength)
       events.push(`${event.clientMessageId}:${event.reason}`)
       if (event.clientMessageId === 'first' && (event.reason === 'flush' || throwsOnCancel)) throw new Error('flush listener failed')
     })
@@ -121,6 +123,7 @@ for (const throwsOnCancel of [false, true]) {
     assert.doesNotThrow(dispatch, 'flush listener throw must not escape the dispatch tick')
     await tick()
     assert.deepEqual(events, ['first:flush', 'first:cancelled', 'resend:flush'])
+    assert.deepEqual(lengths, [1, 1, 0], 'the item being dispatched is never counted as waiting')
     assert.deepEqual(h.admissions.filter((a) => a.id === 'first').map((a) => a.status), ['queued', 'rejected'])
     assert.equal(h.admissions.find((a) => a.status === 'rejected').reason, 'not_admitted')
     assert.equal(h.session.hasDequeueInFlight, false, 'dequeue window is closed')
@@ -129,6 +132,47 @@ for (const throwsOnCancel of [false, true]) {
   })
 
 }
+
+it('F4 a flush listener that presses Stop and then throws still returns the claim', async () => {
+  const h = boot()
+  h.session.holdQueue = true
+  await h.send('first')
+  h.session.holdQueue = false
+  h.session.once('message_dequeued', () => {
+    h.session.interrupt()
+    throw new Error('flush listener failed')
+  })
+  h.session.dequeueNextOutgoing()
+  await tick()
+  assert.equal(h.mgr._continuationSeeds.get(h.sid)?.claimed, false, 'the claim is returned although Stop left nothing to report')
+  assert.equal(h.session.hasDequeueInFlight, false, 'dequeue window is closed')
+  await h.send('resend')
+  await h.send('later')
+  assertSeedOutcome(h, { seedText: h.seedText })
+})
+
+it('F4 a listener that throws on a refusal gets one dequeue, and the sender gets the real reason', async () => {
+  const h = boot()
+  // Another send holds the seed, so this item is refused at its flush.
+  h.session.holdQueue = true
+  await h.send('first')
+  h.session.holdQueue = false
+  const other = h.mgr.claimContinuationSeed(h.sid)
+  const events = []
+  h.session.on('message_dequeued', (event) => {
+    events.push(`${event.clientMessageId}:${event.reason}:${event.queueLength}`)
+    throw new Error('refusal listener failed')
+  })
+  h.session.dequeueNextOutgoing()
+  await tick()
+  assert.deepEqual(events, ['first:cancelled:0'], 'one cancellation, with nothing left waiting')
+  assert.deepEqual(h.admissions.map((a) => a.reason ?? a.status), ['queued', 'continuation_seed_pending'], 'the real refusal, once')
+  assert.equal(h.session.hasDequeueInFlight, false, 'dequeue window is closed')
+  h.session.removeAllListeners('message_dequeued')
+  h.mgr.settleContinuationSeed(h.sid, other.token, false)
+  await h.send('resend')
+  assertSeedOutcome(h, { seedText: h.seedText })
+})
 
 for (const path of ['release', 'claim back-out']) {
   for (const failure of ['write failed', 'durability unconfirmed']) {
