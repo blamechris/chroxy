@@ -57,7 +57,7 @@ describe('save verification across shutdown', () => {
       assert.equal(unchanged, true, 'the final shutdown snapshot survives')
       assert.equal(writes, 0, 'verification did not write any state')
       assert.equal(saved, false, 'a skipped save must not satisfy strict true verification')
-      assert.equal(failures.length, path === 'flush' ? 0 : 1)
+      assert.equal(failures.length, 0, 'an intentional shutdown skip is not reported as a persist failure')
     })
   }
 })

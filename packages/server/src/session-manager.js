@@ -7604,10 +7604,18 @@ export class SessionManager extends EventEmitter {
    *   the new name on rename, or the entry's name on destroy (where the entry
    *   is already removed from `_sessions` before this flush, so a lookup would
    *   be nameless). Omit to look it up from `_sessions`.
-   * @returns {boolean} true if the write succeeded.
+   * @returns {boolean} true if the write succeeded; false if it failed, or if it was
+   *   skipped because destroyAll() already wrote the final snapshot.
    */
   _flushPersistOrWarn(sessionId, name = null, { durable = false } = {}) {
     if (this._flushPersist({ durable })) return true
+    // During shutdown the serializer skips on purpose (destroyAll() has written the
+    // final snapshot), so this is not a disk or permissions failure: report not-saved
+    // without the error log or the client-facing session_persist_failed event.
+    if (this._destroying) {
+      log.debug(`Session state save for ${sessionId} skipped: shutdown already wrote the final snapshot`)
+      return false
+    }
     const resolvedName = name || this._sessions.get(sessionId)?.name || null
     log.error(`Session state for ${sessionId}${resolvedName ? ` ("${resolvedName}")` : ''} was NOT persisted — it may be lost on restart. Check disk space and write permissions for ${this._stateFilePath}.`)
     this.emit('session_persist_failed', { sessionId, name: resolvedName })
