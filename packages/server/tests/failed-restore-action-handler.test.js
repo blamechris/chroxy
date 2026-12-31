@@ -162,6 +162,56 @@ describe('#9927 failed_restore_action end to end', () => {
 
 
 describe('#9956 failed restore sibling refresh', () => {
+  it('#10314 keeps two observers in sync after a zero-removal busy refusal and a successful retry', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-10314-roster-'))
+    const sm = new SessionManager({ stateFilePath: join(dir, 'state.json'), skipPreflight: true })
+    try {
+      const id = 'a'.repeat(32)
+      const saved = { id, name: 'Parked', provider: 'codex', cwd: dir,
+        history: [{ type: 'message', messageType: 'user_input', content: 'preserved' }] }
+      sm._failedRestores.set(id, { saved, failureId: id, error: new Error('fixture'), automaticArchiveReason: 'archive_full' })
+      const origin = { readyState: 1 }
+      const sibling = { readyState: 1 }
+      const client = hostClient()
+      const observers = new Map([origin, sibling].map(ws => [ws, { restores: sm.getFailedRestores(), messages: [] }]))
+      const ctx = { sessions: { sessionManager: sm }, transport: {
+        clients: new Map([[origin, client], [sibling, client]]),
+        send: (ws, message) => {
+          const observer = observers.get(ws)
+          observer.messages.push(message)
+          if (message.type === 'failed_restores_list') observer.restores = message.restores
+          // The requesting dashboard refreshes its roster on an action result.
+          if (message.type === 'failed_restore_action_result') observer.restores = sm.getFailedRestores()
+        },
+      } }
+      for (const observer of observers.values()) assert.equal(observer.restores[0].automaticArchiveReason, 'archive_full')
+      assert.equal(sm._sessionArchive.enqueue(saved).status, 'queued')
+      const discard = { type: 'failed_restore_action', action: 'discard', sessionId: id }
+      handle(origin, client, discard, ctx)
+      const refused = observers.get(origin).messages.find(m => m.type === 'failed_restore_action_result')
+      assert.equal(refused.ok, false)
+      assert.equal(refused.reason, 'archive_busy')
+      assert.equal(refused.count, 0)
+      const expected = sm.getFailedRestores()
+      assert.equal(expected.length, 1, 'busy archive keeps the source row')
+      assert.equal(expected[0].automaticArchiveReason, undefined, 'new evidence clears the automatic reason')
+      assert.deepEqual(observers.get(origin).restores, expected, 'requesting dashboard refreshes after refusal')
+      assert.deepEqual(observers.get(sibling).restores, expected, 'second dashboard clears its stale archive-full note')
+
+      await sm._sessionArchive.whenIdle()
+      handle(origin, client, discard, ctx)
+      const retried = observers.get(origin).messages.findLast(m => m.type === 'failed_restore_action_result')
+      assert.equal(retried.ok, true)
+      assert.equal(retried.count, 1)
+      assert.deepEqual(sm.getFailedRestores(), [])
+      for (const observer of observers.values()) assert.deepEqual(observer.restores, [], 'both dashboards remove the archived row')
+    } finally {
+      await sm._sessionArchive.whenIdle()
+      sm.destroyAll()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   for (const action of ['acknowledge', 'discard']) {
     it(`${action} refreshes every unbound connected client and clears the last failure report`, () => {
       const { ctx } = stubCtx()

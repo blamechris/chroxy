@@ -9,6 +9,7 @@
  * The roster, retry and history read for the same entries live in
  * session-handlers.js (#7625 / #8860).
  */
+import { isDeepStrictEqual } from 'node:util'
 import { authorizedFor } from '../connection-authority.js'
 import { allowsAutoAtAdmission } from '../handler-utils.js'
 import { isBoundClient } from '../environments/authority.js'
@@ -75,14 +76,16 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
   }
   const sm = ctx.sessions.sessionManager
   const previousReport = sm.getStartupRestoreReport?.()
+  const previousRestores = sm.getFailedRestores?.() ?? []
   const target = all ? { all: true } : hasTargets ? { targets } : { sessionId }
   const result = action === 'acknowledge'
     ? (typeof sm.acknowledgeFailedRestores === 'function' ? sm.acknowledgeFailedRestores(target) : { ok: false, count: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
     : (typeof sm.discardFailedRestores === 'function' ? sm.discardFailedRestores(target) : { ok: false, count: 0, kept: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
   log.info(`Failed restore ${action} (${all ? 'all' : 'one'}): ${result.count} changed${result.kept ? `, ${result.kept} kept` : ''}${result.remaining ? `, ${result.remaining} remaining` : ''}${result.ok ? '' : ` (${result.code})`}`)
   reply(result)
-  if (result.ok || result.count > 0) {
-    const restores = sm.getFailedRestores?.() ?? []
+  const restores = sm.getFailedRestores?.() ?? []
+  // A refused discard can change a row's archive reason without removing it.
+  if (result.ok || result.count > 0 || !isDeepStrictEqual(previousRestores, restores)) {
     // An explicit zero report clears a sibling's previous startup notice.
     const report = sm.getStartupRestoreReport?.() ?? (previousReport && {
       ...previousReport, failedRestore: 0, unavailableDirectory: 0,
