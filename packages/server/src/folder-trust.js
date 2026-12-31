@@ -118,6 +118,29 @@ export function resolveRealPath(p) {
   }
 }
 
+/**
+ * Whether a real path has a name that programs may read differently: text that did not
+ * decode, a character this Unicode version does not know, or a part that is not in its
+ * composed (NFC) form, unless this filesystem gives both forms the same entry (macOS).
+ */
+export function hasUnsettledName(real) {
+  if (/[\ufffd\p{Cn}\p{Cs}]/u.test(real)) return true
+  if (real === real.normalize('NFC')) return false
+  const entryAt = (path) => {
+    try {
+      const st = lstatSync(path, { bigint: true })
+      return `${st.dev}:${st.ino}`
+    } catch (err) { return isAbsentCode(err) ? 'absent' : null }
+  }
+  for (let path = real; ; path = dirname(path)) {
+    const composed = path.normalize('NFC')
+    if (composed === path) return false
+    const entry = entryAt(path)
+    if (entry === null || entry !== entryAt(composed)) return true
+  }
+}
+const UNSETTLED_NAME = 'a name in its path can be read in more than one way'
+
 /** Mutable state of one scan. */
 function newScan(limits = {}) {
   return {
@@ -154,10 +177,11 @@ function budgetSizeText(bytes) {
   return `${Number((bytes / MB).toFixed(2))} MB`
 }
 
-/** Real path inside a scan: any error but ENOENT is HARD. */
+/** Real path inside a scan: any error but ENOENT is HARD, and so is an unsettled name. */
 function realOf(p, scan) {
   const r = resolveRealPath(p)
   if (r.error) hard(scan, p, r.error)
+  else if (hasUnsettledName(r.path)) hard(scan, p, UNSETTLED_NAME)
   return r.path
 }
 
@@ -219,6 +243,10 @@ function readRegular(path, scan) {
   let linkTarget
   if (lst.isSymbolicLink()) {
     try { linkTarget = realpathSync.native(path) } catch { linkTarget = undefined }
+    if (linkTarget && hasUnsettledName(linkTarget)) {
+      hard(scan, path, UNSETTLED_NAME)
+      return { hard: true }
+    }
   }
   let fd
   try {
@@ -291,6 +319,10 @@ function walkContent(dir, sub, scan, stack, visited, depth) {
     // The file budget is spent and reported (once): the scan is untrustable, read nothing more.
     if (scan.fileBudgetSpent) return
     const full = join(dir, dirent.name)
+    if (dirent.name.includes('\ufffd')) {
+      hard(scan, full, UNSETTLED_NAME)
+      continue
+    }
     let lst
     try {
       lst = lstatSync(full)
@@ -460,6 +492,10 @@ function findNestedDotClaude(root, rootReal, scan) {
         }
       }
       if (!isDir) continue
+      if (d.name.includes('\ufffd')) {
+        hard(scan, child, UNSETTLED_NAME)
+        continue
+      }
       if (d.name === '.claude') {
         if (dir !== root) found.push(child)
         continue
@@ -590,6 +626,7 @@ export function scanFolderSettings(cwd, limits) {
       const root = resolveRealPath(cwd)
       realPath = root.path
       if (root.error) hard(scan, realPath, root.error)
+      if (hasUnsettledName(realPath)) hard(scan, realPath, UNSETTLED_NAME)
       // The user's own Claude dir, resolved once through any dotfile symlinks, so it
       // compares equal to the real path of a `.claude` found anywhere below.
       let userDir = null
@@ -605,6 +642,7 @@ export function scanFolderSettings(cwd, limits) {
           hard(scan, dotClaude, r.error)
           return false
         }
+        if (r.path !== userDir && hasUnsettledName(r.path)) hard(scan, dotClaude, UNSETTLED_NAME)
         return r.path === userDir
       }
       const seen = new Set()
@@ -622,6 +660,11 @@ export function scanFolderSettings(cwd, limits) {
       }
       for (const nested of findNestedDotClaude(realPath, realPath, scan)) location(nested)
       const main = mainCheckoutDotClaude(realPath, scan)
+      if (main) {
+        // Both as the .git file writes it and where that leads.
+        if (hasUnsettledName(dirname(main))) hard(scan, dirname(main), UNSETTLED_NAME)
+        realOf(dirname(main), scan)
+      }
       if (main && !seen.has(main) && !isUserDir(main)) {
         seen.add(main)
         scanContentRoot(join(main, 'skills'), 'skills', scan)
