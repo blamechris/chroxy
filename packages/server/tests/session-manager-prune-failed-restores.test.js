@@ -432,6 +432,7 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     const { failureIds, replayed } = reboot(statePath)
     assert.deepEqual(failureIds, [originalId])
     assert.deepEqual(replayed, [true])
+    assert.equal(sm.getFailedRestores().length, 1)
     assert.equal(sm.getFailedRestores()[0].fromStartup, true)
     assert.equal(sm.getStartupRestoreReport().failedRestore, 1)
     sm._attemptRestoreOne = () => { throw new Error('still unavailable') }
@@ -439,6 +440,7 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     assert.equal(retry.ok, false)
     assert.equal(failureIds.length, 2)
     assert.deepEqual(replayed, [true, false])
+    assert.equal(sm.getFailedRestores().length, 1)
     assert.equal(sm.getFailedRestores()[0].fromStartup, false)
     assert.equal(sm.getStartupRestoreReport(), undefined, 'runtime retry is not part of the startup report')
     assert.equal(typeof failureIds[1], 'string')

@@ -583,7 +583,10 @@ export const ServerFailedRestoresListSchema = z.object({
      * still parked but no longer announced on connect. Absent from older daemons.
      */
     acknowledged: z.boolean().optional(),
-    /** Included in this daemon startup report; absent from older daemons. */
+    /**
+     * This entry failed during this daemon's boot restore; absent from older daemons.
+     * Acknowledged entries are not counted in the startup report.
+     */
     fromStartup: z.boolean().optional(),
   })),
 })

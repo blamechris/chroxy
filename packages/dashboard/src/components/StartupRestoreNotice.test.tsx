@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { StartupRestoreReportSchema } from '@chroxy/protocol'
 import { StartupRestoreNotice } from './StartupRestoreNotice'
 
-const report = { id: 'a'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 }
+const report = StartupRestoreReportSchema.parse({ id: 'a'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 })
 const key = 'chroxy.startupRestore.dismissed'
 
 beforeEach(() => localStorage.removeItem(key))
@@ -148,7 +149,7 @@ it('does not acknowledge runtime failures arriving before the first roster respo
 it('dismisses an archive-only notice without requesting or acknowledging failures', () => {
   const acknowledge = vi.fn(() => true)
   const request = vi.fn(() => true)
-  const props = { report: { ...report, failedRestore: 0 }, onOpen: vi.fn(), onRequestTargets: request, onAcknowledge: acknowledge }
+  const props = { report: StartupRestoreReportSchema.parse({ ...report, archivedInactive: 1, failedRestore: 0, unavailableDirectory: 0 }), onOpen: vi.fn(), onRequestTargets: request, onAcknowledge: acknowledge }
   const view = render(<StartupRestoreNotice {...props} />)
   view.rerender(<StartupRestoreNotice {...props} roster={roster('boot')} />)
   expect(screen.getByRole('button', { name: 'Dismiss' })).toBeEnabled()

@@ -5225,6 +5225,8 @@ export class SessionManager extends EventEmitter {
       // cwd, deleted worktree, no native locator), so "the container binding
       // resolves" says nothing about whether it would restore. Re-register it
       // with its persisted error instead of letting the clause below drop it.
+      // Even past the TTL, re-park it here so the later 30-day prune routes it
+      // through the retained-copy check before removing the source.
       // Snapshot registration errors must also park stale sessions before they
       // can be archived, using the current error just as the fresh loop does.
       const registrationError = registrationErrors.get(saved)

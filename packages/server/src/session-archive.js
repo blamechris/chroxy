@@ -427,11 +427,12 @@ export class SessionArchive {
    * @returns {{ status: 'archived'|'duplicate'|'skipped'|'failed'|'archive_full'|'archive_busy'|'archive_copy_mismatch'|'archive_record_too_large', meta?: object }}
    */
   archiveOutcome(saved, reason = 'closed', { preserveExisting = false } = {}) {
+    let job
     try {
       if (preserveExisting && this._pending.length > 0) return { status: 'archive_busy' }
       const prepared = this._prepare(saved, reason, { preserveExisting })
       if (!prepared.job) return prepared
-      const job = prepared.job
+      job = prepared.job
       const gz = gzipSync(job.json, GZIP_OPTS)
       job.done = true
       if (preserveExisting && !this._fitsWithoutEviction(job, gz)) return { status: 'archive_full' }
@@ -444,6 +445,16 @@ export class SessionArchive {
     } catch (err) {
       log.warn(`Failed to archive session: ${err?.message || err}`)
       return { status: 'failed' }
+    } finally {
+      // The source stays parked after an unconfirmed move. Remove only this
+      // attempt's file and row so a retry can use the slot; never tombstone the
+      // still-parked snapshot or evict an unrelated record. If unlink fails,
+      // keep the row so its bytes still count against capacity.
+      if (preserveExisting && job && this._unconfirmedWrites.has(job.archiveId) && this._unlinkRecord(job.archiveId)) {
+        this._index = this._index.filter(row => row.archiveId !== job.archiveId)
+        this._invalidate(job.archiveId)
+        this._writeIndex({ durable: true, requireConfirmed: true })
+      }
     }
   }
 
