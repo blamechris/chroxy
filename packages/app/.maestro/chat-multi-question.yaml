@@ -14,7 +14,7 @@ name: ChatView mixed multi-question AskUserQuestion form (#4762, #4973)
 #
 # Trigger: 'show-multi-question' user input → mock-server.mjs emits a
 # `user_question` envelope with the 3-question mixed shape. Fixture
-# seeding pattern is documented in CLAUDE.md → "Fixture Seeding for
+# seeding pattern is documented in docs/ui-verification-maestro.md → "Fixture Seeding for
 # Structured Renderers".
 #
 # Coverage (#4973 — the mobile React Native MultiQuestionForm now

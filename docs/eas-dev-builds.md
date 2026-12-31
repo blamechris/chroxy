@@ -31,4 +31,3 @@ This uploads to EAS cloud, builds (~10-15 min), and provides a download URL/QR c
 **Known issues:**
 - `npx expo start --tunnel` fails on Android (ngrok URL triggers `IDN.toASCII` SSL error). Use LAN mode or preview builds instead.
 - First time opening the dev client, enter the Metro URL shown in terminal (e.g., `exp://192.168.x.x:8081`).
-

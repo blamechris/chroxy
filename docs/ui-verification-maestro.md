@@ -92,4 +92,3 @@ This keeps the app dependency-free (no debug menu, no URL scheme handler) and te
 - **Emoji/icon text matching** is unreliable — prefer `testID` anchors; an `accessibilityLabel` overrides the visible text in Maestro's matcher, and accessible containers flatten children so exact text matches need `.*wildcards.*`
 - **Screenshots save to CWD** — always clean up after verification
 - **Device compatibility** — tested on iPhone 16 Pro (iOS 18.6), portrait only; iPad and Android are untested (tap coordinates may differ)
-

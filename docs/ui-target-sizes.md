@@ -10,4 +10,3 @@ Two ways to satisfy it, in order of preference:
    break the layout (#4876's session-header badges, #3914's CheckInChip). Mobile app only:
    `hitSlop` is a React Native prop and does **not** exist in the dashboard, which must use
    padding or spacing instead.
-

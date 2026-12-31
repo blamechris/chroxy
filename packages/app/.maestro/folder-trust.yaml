@@ -14,7 +14,7 @@ name: Folder trust banner, review and trust round trip
 # server, one hook, one settings file, plus a digest). `trust_folder` /
 # `untrust_folder` are answered with `folder_trust_result` and a new state frame, so
 # the flow drives the real send path. The fixture seeding pattern is documented in
-# AGENTS.md -> "Fixture Seeding for Structured Renderers".
+# docs/ui-verification-maestro.md -> "Fixture Seeding for Structured Renderers".
 #
 # Tested devices: iPhone 16 Pro (iOS 18.6), portrait.
 # Requires: dev client installed + mock server on port 9876
