@@ -38,6 +38,13 @@ function setState(update: Partial<ConnectionState> | ((s: ConnectionState) => Pa
   state = { ...state, ...(typeof update === 'function' ? update(state) : update) };
 }
 function receive(msg: Record<string, unknown>) { _testMessageHandler.handle(msg); }
+function authenticate() {
+  _testMessageHandler.setContext(createMockConnectionContext({ isReconnect: true }));
+  receive({ type: 'auth_ok', clientId: 'phone', serverMode: 'cli', encryption: 'disabled' });
+  receive({ type: 'server_mode', mode: 'cli' });
+  receive({ type: 'status', connected: true });
+}
+function roster() { receive({ type: 'session_list', sessions: [] }); }
 function groups() { return groupServerErrors(state.serverErrors, getBannerAcks().dismissed); }
 function mount() {
   const render = () => <ServerErrorBanners errors={state.serverErrors} onDismissError={(id) => {
@@ -68,8 +75,106 @@ beforeEach(async () => {
 afterEach(() => {
   if (tree) act(() => tree!.unmount());
   tree = undefined;
+  resetAllHandlerState();
   _testResetStore();
   jest.restoreAllMocks();
+});
+
+it.each([false, true])('refreshes 27 → one → zero across reconnects with banners expanded=%s', (expanded) => {
+  authenticate();
+  roster();
+  receive(summary());
+  receive({ type: 'server_error', message: 'Unrelated live warning A', recoverable: true });
+  receive({ type: 'server_error', message: 'Unrelated live warning B', recoverable: true });
+  const warnings = state.serverErrors.filter((e) => e.category === 'general');
+  const m = mount();
+  if (expanded) act(() => { tree!.root.findAll((n) => n.props.testID === 'server-error-more')[0].props.onPress(); });
+  expect(m.texts()).toEqual(expanded
+    ? ['Unrelated live warning B', 'Unrelated live warning A', summaryText()]
+    : ['Unrelated live warning B', 'Unrelated live warning A']);
+
+  authenticate();
+  // auth alone is not the roster refresh; retain notices through the handshake.
+  expect(state.serverErrors.some((e) => e.errorCode === SUMMARY_CODE)).toBe(true);
+  roster();
+  receive(live('remaining', 'One remaining'));
+  expect(state.serverErrors.some((e) => e.errorCode === SUMMARY_CODE)).toBe(false);
+  expect(state.serverErrors.filter((e) => e.category === 'general')).toEqual(warnings);
+  expect(useNotificationStore.getState().serverErrors).toEqual(state.serverErrors);
+  m.update();
+  const remainingText = 'Failed to restore One remaining: No native locator';
+  expect(m.texts()).toEqual(expanded
+    ? [remainingText, 'Unrelated live warning B', 'Unrelated live warning A']
+    : [remainingText, 'Unrelated live warning B']);
+  // Also expand the full single-failure message, rather than only the notice list.
+  act(() => { tree!.root.findAll((n) => n.props.testID === 'server-error-message')[0].props.onPress(); });
+  expect(tree!.root.findAll((n) => n.type === Text && n.props.testID === 'server-error-text')[0].props.numberOfLines).toBeUndefined();
+
+  const retained = [...state.serverErrors];
+  authenticate();
+  roster(); // Zero failures means the server sends no session_restore_failed frame.
+  expect(state.serverErrors).toEqual(retained); // Individual/live notices are not snapshots.
+  expect(useNotificationStore.getState().serverErrors).toEqual(retained);
+  m.update();
+  expect(m.texts()).not.toContain(summaryText());
+});
+
+it('clears a previous summary even when reconnect has no failures or active history replay', () => {
+  authenticate();
+  roster();
+  receive(summary());
+  const m = mount();
+  authenticate();
+  roster();
+  expect(state.serverErrors).toEqual([]);
+  expect(useNotificationStore.getState().serverErrors).toEqual([]);
+  m.update();
+  expect(tree!.toJSON()).toBeNull();
+});
+
+it('refreshes only the first valid roster after auth, preserving live failures and later summaries', () => {
+  receive(summary());
+  receive({ ...summary('legacy'), errorCode: undefined });
+  receive(live());
+  roster(); // A routine roster is not a reconnect boundary.
+  expect(state.serverErrors.some((e) => e.errorCode === SUMMARY_CODE)).toBe(true);
+  authenticate();
+  receive({ type: 'session_list', sessions: null });
+  receive(live('during-handshake'));
+  expect(state.serverErrors.some((e) => e.errorCode === SUMMARY_CODE)).toBe(true);
+  roster();
+  expect(state.serverErrors.map((e) => e.sessionId)).toEqual(['restore-summary-legacy', 'live', 'during-handshake']);
+  receive(summary('b', '26 sessions'));
+  roster(); // Later lists (turn end/session switch) must not erase the fresh snapshot.
+  receive(live('later'));
+  expect(state.serverErrors.some((e) => e.sessionId === 'restore-summary-b')).toBe(true);
+  expect(useNotificationStore.getState().serverErrors).toEqual(state.serverErrors);
+  authenticate();
+  roster();
+  expect(state.serverErrors.map((e) => e.sessionId)).toEqual(['restore-summary-legacy', 'live', 'during-handshake', 'later']);
+  expect(useNotificationStore.getState().serverErrors).toEqual(state.serverErrors);
+});
+
+it('retains local summary dismissals when the same snapshot is replayed after the refresh', async () => {
+  authenticate();
+  roster();
+  receive(summary());
+  const m = mount();
+  m.dismissText(summaryText());
+  await Promise.resolve();
+  const saved = await AsyncStorage.getItem(BANNER_ACKS_KEY);
+  const dismissed = { ...getBannerAcks().dismissed };
+  authenticate();
+  roster();
+  receive(summary());
+  m.update();
+  expect(m.texts()).toEqual([]);
+  expect(useNotificationStore.getState().serverErrors).toEqual(state.serverErrors);
+  expect(getBannerAcks().dismissed).toEqual(dismissed);
+  expect(await AsyncStorage.getItem(BANNER_ACKS_KEY)).toBe(saved);
+  receive(summary('changed', '26 sessions'));
+  m.update();
+  expect(m.texts()).toEqual([summaryText('26 sessions')]);
 });
 
 it('keeps the server wording for 27 plus one live failure, without inventing 2 or 28 sessions', () => {
