@@ -2881,10 +2881,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // (one summary, one individual, or nothing). Retire the old coded snapshot
         // here, even with no active session/history replay. Later lists and live
         // failures are not refresh boundaries. Device acknowledgements stay intact.
-        set((state) => ({ serverErrors: state.serverErrors.filter((e) => !isRestoreFailureSummary(e)) }));
-        useNotificationStore.setState((state) => ({
-          serverErrors: state.serverErrors.filter((e) => !isRestoreFailureSummary(e)),
-        }));
+        // Touch the stores only when a summary is present (no new state otherwise).
+        const withoutSummaries = (errors: ServerError[] | undefined) =>
+          errors?.some(isRestoreFailureSummary) ? { serverErrors: errors.filter((e) => !isRestoreFailureSummary(e)) } : {};
+        set((state) => withoutSummaries(state.serverErrors));
+        useNotificationStore.setState((state) => withoutSummaries(state.serverErrors));
       }
       const {
         sessionList,
