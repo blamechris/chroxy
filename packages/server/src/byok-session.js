@@ -2578,7 +2578,9 @@ export class ClaudeByokSession extends BaseSession {
       // wait for the eventual stream_end so usage still folds in.
       if (!childError) childError = e?.message || 'subagent failed'
     })
-    child.on('stream_end', () => {
+    child.on('stream_end', (e) => {
+      // A thinking block's own stream_end closes that block, not the turn.
+      if (e?.thinking) return
       // Belt-and-braces: if `result` never fires (provider error,
       // abort, or stream-init throw), stream_end still resolves the
       // promise so this method doesn't hang the parent's tool loop.
@@ -2728,14 +2730,16 @@ export class ClaudeByokSession extends BaseSession {
       // Destruction (parent teardown, cascade, Stop) cut the child short: report
       // an interrupted Task, not a success, and keep whatever it had produced.
       const partial = textChunks.join('').trim()
-      const interrupted = this._interruptedTaskResult('finished')
-      const aborted = signal?.aborted === true || this._abortIsTeardownOrCascade()
+      // A parent abort keeps its own reason; a child destroyed on its own is a
+      // teardown, never a user interruption.
+      const parentAborted = signal?.aborted === true || this._abortIsTeardownOrCascade()
+      const interrupted = this._interruptedTaskResult('finished', parentAborted ? undefined : 'session_teardown')
       return {
         content: partial
           ? `${interrupted.content}\n\nPartial output:\n${partial}`
           : interrupted.content,
         isError: true,
-        ...(aborted ? { terminatedReason: interrupted.terminatedReason } : {}),
+        terminatedReason: interrupted.terminatedReason,
       }
     }
     if (childError) {
@@ -3285,8 +3289,8 @@ export class ClaudeByokSession extends BaseSession {
     return 'user_stop'
   }
 
-  _interruptedTaskResult(stage) {
-    const terminatedReason = this._toolAbortReason()
+  _interruptedTaskResult(stage, reason) {
+    const terminatedReason = reason || this._toolAbortReason()
     const cause = terminatedReason === 'user_stop' ? 'user'
       : terminatedReason === 'parent_stop' ? 'parent session' : 'session teardown'
     return { content: `Interrupted by ${cause} before subagent ${stage}`, isError: true, terminatedReason }

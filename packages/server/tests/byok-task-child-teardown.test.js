@@ -119,6 +119,55 @@ describe('Task child torn down after streaming text (#10250)', () => {
     })
   }
 
+  // A thinking block ending is not the turn ending.
+  function thinkingThenPartialStream(gate) {
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }
+        yield { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } }
+        yield { type: 'content_block_stop', index: 0 }
+        yield { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }
+        yield { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'partial answer' } }
+        await gate.promise
+        const err = new Error('aborted'); err.name = 'AbortError'; throw err
+      },
+      async finalMessage() {
+        return { stop_reason: 'end_turn', content: [{ type: 'text', text: 'partial answer' }], usage: { input_tokens: 1, output_tokens: 1 } }
+      },
+    }
+  }
+  for (const [name, reason, teardown] of cases) {
+    it(`${name} after a finished thinking block is still interrupted`, async (t) => {
+      const { session, gate, events, task, child } = await runTask(thinkingThenPartialStream)
+      t.after(() => session.destroy())
+      const td = teardown(session, child)
+      gate.release()
+      const result = await withTimeout(task, 1000)
+      await td
+      assert.notEqual(result, HANG)
+      assert.equal(events.length, 1, 'exactly one Task result')
+      assert.equal(events[0].isError, true, 'a thinking-block end is not completion')
+      assert.equal(events[0].terminatedReason, reason)
+      assert.match(events[0].result, /partial answer/)
+    })
+  }
+
+  it('a direct child destroy reports teardown, not a user interruption', async (t) => {
+    const { session, gate, events, task, child } = await runTask(partialChildStream)
+    t.after(() => session.destroy())
+    const td = child.destroy()
+    gate.release()
+    const result = await withTimeout(task, 1000)
+    await td
+    assert.notEqual(result, HANG)
+    assert.equal(events.length, 1)
+    assert.equal(events[0].isError, true)
+    assert.equal(events[0].terminatedReason, 'session_teardown')
+    assert.match(events[0].result, /session teardown/)
+    assert.doesNotMatch(events[0].result, /by user/)
+    assert.match(events[0].result, /partial answer/)
+  })
+
   it('a normal completion still succeeds when cleanup destroys the child afterwards', async (t) => {
     const { session, gate, events, task } = await runTask((g) => partialChildStream(g, { finish: true }))
     t.after(() => session.destroy())
