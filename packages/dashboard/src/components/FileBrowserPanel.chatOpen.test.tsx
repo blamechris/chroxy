@@ -1,4 +1,4 @@
-import { StrictMode } from 'react'
+import { StrictMode, useEffect } from 'react'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, act, cleanup } from '@testing-library/react'
 import { FileBrowserPanel, _resetActedPendingOpen } from './FileBrowserPanel'
@@ -75,6 +75,41 @@ describe('chat-open handoffs stay in their originating session (#10253)', () => 
     expect(reads()).toHaveLength(2)
     answer(latestRead().requestId, 'B same-path contents')
     expect(document.body.textContent).toContain('B same-path contents')
+  })
+
+  it('reads B\'s same-path file when switching after A\'s initial handoff but before mount-effect replay', () => {
+    useConnectionStore.setState({ sessionStates: {
+      ...get().sessionStates, s2: { ...createEmptySessionState(), selectedFilePath: '/w/a.ts' },
+    } })
+    open()
+    const replayReads: Record<string, unknown>[][] = []
+    function SwitchSessionAfterHandoff() {
+      useEffect(() => {
+        if (get().activeSessionId === 's1') {
+          // The child's effects have acted on its initial handoff. StrictMode
+          // will replay them with A's render closure but B's live store state.
+          expect(reads()).toHaveLength(1)
+          expect(get().switchSession('s2')).toBe(true)
+        } else {
+          // Observe the restore before the subsequent B render can mask a
+          // skipped read. The retained initial handoff must not satisfy B.
+          replayReads.push([...reads()])
+        }
+      }, [])
+      return <FileBrowserPanel />
+    }
+    render(<StrictMode><SwitchSessionAfterHandoff /></StrictMode>)
+
+    expect(replayReads).toHaveLength(1)
+    expect(replayReads[0]).toHaveLength(2)
+    expect(replayReads[0]![1]).toMatchObject({ path: '/w/a.ts' })
+    expect(get().activeSessionId).toBe('s2')
+    expect(get().sessionStates.s2?.selectedFilePath).toBe('/w/a.ts')
+    expect(document.body.textContent).not.toContain('hello from the single read')
+    expect(latestRead()).toMatchObject({ path: '/w/a.ts' })
+    answer(latestRead().requestId, 'B fresh same-path contents')
+    expect(document.body.textContent).toContain('B fresh same-path contents')
+    expect(document.body.textContent).not.toContain('hello from the single read')
   })
 
   it('does not apply A\'s reply when a mounted viewer switches before React renders the handoff', () => {
