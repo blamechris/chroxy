@@ -41,31 +41,34 @@ const relativeKey = (root, path) => slash(relative(root, path))
 
 export function copySetDigest(entries) { return hash(JSON.stringify(entries)) }
 
-const MAX_IMPORT_CANDIDATES = 100_000 // per file, repeats included: it bounds the work
+const MAX_IMPORT_RUN = 1024
+const MAX_IMPORT_CANDIDATES = 50_000 // per file: it bounds the work
 
-/** Every path an `@` in this text could import. Claude reads imports from parsed
- * Markdown, so `**see @a.md**` and `[@a.md](u)` import a.md, and removed comments join
- * the text around them. Instead of copying that parser, take every prefix of every run
- * after an `@`, with and without comments: only the ones that exist are compared.
+/** The text after each `@`, up to a space, or null when it cannot be checked.
+ * Claude reads imports from parsed Markdown, so what ends a path depends on emphasis,
+ * links and more. Rather than copy that parser, the caller tries every prefix of a run.
+ * Prefixes cannot cover text the parser rewrites (a backslash escape, a removed comment)
+ * or a run of unusual length, so those refuse the copy.
  */
-export function copyImportTokens(text) {
-  const tokens = new Set()
-  let tried = 0
-  const run = /(?:\\[ \t]|\S){1,4096}/y
-  for (const source of new Set([text, text.replace(/<!--[\s\S]*?-->/g, '')])) {
-    for (let at = source.indexOf('@'); at !== -1; at = source.indexOf('@', at + 1)) {
-      run.lastIndex = at + 1
-      const found = run.exec(source)?.[0] ?? ''
-      tried += found.length
-      if (tried > MAX_IMPORT_CANDIDATES) throw new Error('import budget')
-      for (let end = 1; end <= found.length; end++) {
-        const token = found.slice(0, end)
-        tokens.add(token)
-        if (token.includes('\\')) tokens.add(token.replace(/\\([ \t])/g, '$1'))
-      }
-    }
+export function copyImportRuns(text) {
+  const runs = new Set()
+  const run = new RegExp(`(?:\\\\[ \\t]|\\S){1,${MAX_IMPORT_RUN + 1}}`, 'y')
+  let candidates = 0
+  for (let at = text.indexOf('@'); at !== -1; at = text.indexOf('@', at + 1)) {
+    run.lastIndex = at + 1
+    const found = run.exec(text)?.[0]
+    if (!found || runs.has(found)) continue
+    candidates += found.length
+    if (found.length > MAX_IMPORT_RUN || candidates > MAX_IMPORT_CANDIDATES) return null
+    if (/\\(?![ \t])|<!--/.test(found)) return null
+    runs.add(found)
   }
-  return [...tokens]
+  return [...runs]
+}
+
+/** Every path a run could name, one at a time: a list of them could exhaust memory. */
+export function* copyImportCandidates(run) {
+  for (let end = 1; end <= run.length; end++) yield run.slice(0, end).replace(/\\([ \t])/g, '$1')
 }
 
 export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), platform, ancestorMainSet } = {}) {
@@ -120,19 +123,27 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     const physical = io.real(path)
     if (chain.has(physical)) throw new Error('import cycle')
     const next = new Set([...chain, physical])
+    const runs = copyImportRuns(text)
+    if (!runs) {
+      refused('unverifiable', path)
+      return
+    }
     // Claude resolves a relative import beside the REAL file. Compare the one beside the
     // link too, so neither reading of a linked file or folder goes unchecked.
     const bases = [...new Set([dirname(physical), dirname(path)])]
-    const targets = copyImportTokens(text).flatMap((token) => token === '~' ? [homedir()]
-      : token.startsWith('~/') ? [resolve(homedir(), token.slice(2))] : bases.map((base) => resolve(base, token)))
-    for (const target of new Set(targets)) {
+    for (const run of runs) for (const token of copyImportCandidates(run)) {
+      if (token === '~') importFile(homedir())
+      else if (token.startsWith('~/')) importFile(resolve(homedir(), token.slice(2)))
+      else for (const base of bases) importFile(resolve(base, token))
+    }
+    function importFile(target) {
       io.check()
-      if (absent(target) || statSync(target).isDirectory()) continue // only existing files count
+      if (absent(target) || statSync(target).isDirectory()) return // only existing files count
       if (hops >= 4) throw new Error('import depth')
       const real = io.real(target)
       if (next.has(real)) throw new Error('import cycle')
       const id = `${path}\0${target}\0${hops}`
-      if (followedImports.has(id)) continue
+      if (followedImports.has(id)) return
       followedImports.add(id)
       visit(target, { selected: true, group: 'imports', instruction: true, hops: hops + 1, chain: next }, new Set(), 0)
     }

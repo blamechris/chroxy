@@ -213,7 +213,8 @@ it('item 4: copy launch has a shared finite walk budget below worker timeout', a
   assert.equal(resolveFolderTrust(work, { scan }).status, 'untrusted')
 })
 
-const { copyImportTokens } = await import('../src/folder-trust-copy-walk.js')
+const { copyImportRuns, copyImportCandidates } = await import('../src/folder-trust-copy-walk.js')
+const importCandidates = (text) => copyImportRuns(text)?.flatMap((run) => [...copyImportCandidates(run)]) ?? null
 it('item 5: every Claude regex token is a candidate, including awkward punctuation and whitespace', () => {
   const inputs = [
     "@docs/it's.md", '@a@b.md', '@docs/<x>.md', '@docs/"x".md', '@docs/`x`.md',
@@ -223,12 +224,14 @@ it('item 5: every Claude regex token is a candidate, including awkward punctuati
     '(@one), @two! @three? @four; @five: @six]', '@', 'mail@a@b.md',
   ]
   for (const text of inputs) {
-    const ours = new Set(copyImportTokens(text))
+    const candidates = importCandidates(text)
+    if (!candidates) continue // refused as a whole: nothing is loaded from the project
+    const ours = new Set(candidates)
     const claude = [...text.matchAll(/(?:^|\s)@((?:[^\s\\]|\\ )+)/g)].map((m) => m[1].replace(/\\ /g, ' '))
     for (const token of claude) assert.ok(ours.has(token), `missing Claude candidate ${JSON.stringify(token)}`)
   }
   for (const [text, expected] of [['@doc#section', 'doc'], ['word@mid.md', 'mid.md'], ['`@doc`', 'doc'], ['@a\\ b.md', 'a b.md'], ['@doc),', 'doc']]) {
-    assert.ok(copyImportTokens(text).includes(expected), `missing extra candidate ${expected}`)
+    assert.ok(importCandidates(text).includes(expected), `missing extra candidate ${expected}`)
   }
 })
 
@@ -394,7 +397,7 @@ it('item 5: NFC and NFD imports are each compared; colliding spellings refuse', 
   assert.ok(scanCopySet(main).copyRefusals.length > 0, 'normalized key collision refuses')
 })
 it('item 5: legacy escaped-tab candidates remain included', () => {
-  assert.ok(copyImportTokens('@a\\\tb.md').includes('a\tb.md'))
+  assert.ok(importCandidates('@a\\\tb.md').includes('a\tb.md'))
 })
 
 it('a main folder that can never pass reports its own reason, not a request to approve it again', async () => {
@@ -649,7 +652,7 @@ it('a refused launch does not read the folder', () => {
 })
 
 // Forms the real binary (2.1.346) loads, where Markdown decides where the path ends.
-for (const text of ['**Read @docs/x.md**', '*@docs/x.md*', '_@docs/x.md_', '[see @docs/x.md](url)', '[@docs/x.md][r]', '**[@docs/x.md](u)**', '**a _@docs/x.md_ b**', '@docs/x.md**b**', '<b>@docs/x.md</b>', '<!-- a -->@do<!-- b\n -->cs/x.md', '# @docs/x.md #', '@docs/x.md\\\nnext', `@docs/x.md${'y'.repeat(300)}`]) {
+for (const text of ['**Read @docs/x.md**', '*@docs/x.md*', '_@docs/x.md_', '[see @docs/x.md](url)', '[@docs/x.md][r]', '**[@docs/x.md](u)**', '**a _@docs/x.md_ b**', '@docs/x.md**b**', '<b>@docs/x.md</b>', '<!-- a --> @docs/x.md <!-- b -->', '# @docs/x.md #', `@docs/x.md${'y'.repeat(300)}`]) {
   it(`an import written as ${JSON.stringify(text.slice(0, 40))} is compared, also when only the worktree has the file`, async () => {
     for (const dir of [main, work]) put(dir, 'CLAUDE.md', text)
     await approve()
@@ -659,11 +662,58 @@ for (const text of ['**Read @docs/x.md**', '*@docs/x.md*', '_@docs/x.md_', '[see
   })
 }
 
-it('too many import candidates refuse a copy quickly', () => {
-  put(work, 'CLAUDE.md', '@'.repeat(20000))
-  const started = Date.now()
-  assert.equal(scanCopySet(work).copyRefusals[0]?.reason, 'scan_error')
-  assert.ok(Date.now() - started < 2000)
+// Text the Markdown parser rewrites, or that is too long to try: never compared, so refused.
+for (const [name, text] of Object.entries({
+  'a comment inside the path': '<!-- a -->@do<!-- b\n -->cs/x.md',
+  'a comment the whole file pairs differently': '`<!--`\n\n<!--> <!-->@do<!-- b -->cs/x.md',
+  'an escaped bracket': '[@docs/\\[id\\].md](u)',
+  'a hard line break': '@docs/x.md\\\nnext',
+  'a very long run of dots': `@${'./'.repeat(2500)}docs/x.md`,
+  'a very long run of slashes': `@docs${'/'.repeat(5000)}x.md`,
+  'many at signs': '@'.repeat(20000),
+  'many separate runs': Array.from({ length: 200 }, (_, n) => `@${n}${'y'.repeat(1000)}`).join(' '),
+})) {
+  it(`an import with ${name} refuses the copy and names the file`, async () => {
+    for (const dir of [main, work]) put(dir, 'CLAUDE.md', text)
+    const state = getFolderTrustState(main)
+    assert.deepEqual(state.copySummary.copyRefusals, [{ reason: 'unverifiable', path: join(main, 'CLAUDE.md') }])
+    assert.equal((await trustFolder(main, state.digest, state.copyDigest)).status, 'trusted', 'main can still be trusted')
+    assert.equal(getFolderTrustState(work).status, 'untrusted')
+  })
+}
+
+it('hostile import text costs little time and memory, also when main is approved', async () => {
+  const big = 1024 * 1024 - 64
+  for (const text of ['<!--'.repeat(big / 4), '<!-- @a '.repeat(big / 8), `@${'./a/'.repeat(big / 4)}`, `@${'./a/'.repeat(250)} `.repeat(big / 1002), '@a '.repeat(big / 3)]) {
+    put(work, 'CLAUDE.md', text)
+    const digest = scanFolderSettings(work).digest
+    const heap = process.memoryUsage().heapUsed
+    const started = Date.now()
+    await trustFolder(work, digest, '0'.repeat(64))
+    assert.ok(Date.now() - started < 8000, `${text.slice(0, 12)} took ${Date.now() - started} ms`)
+    assert.ok(process.memoryUsage().heapUsed - heap < 400 * 1024 * 1024, `${text.slice(0, 12)} memory`)
+  }
+})
+
+it('an approval of files that changed is refused before any copy walk', async () => {
+  const { copyDigest } = getFolderTrustState(work)
+  const before = scanCountForTest()
+  assert.equal((await trustFolder(work, 'f'.repeat(64), copyDigest)).code, 'FOLDER_TRUST_CHANGED')
+  assert.equal(scanCountForTest() - before, 1, 'a copy review would scan main too')
+})
+
+it('a deny stays while its folder is there, even if its slot now names another worktree', async () => {
+  await approve()
+  const other = join(root, 'other')
+  git(main, 'worktree', 'add', '-qb', 'other-fixture', other)
+  await untrustFolder(work)
+  const backLink = join(main, '.git/worktrees/work/gitdir')
+  fs.renameSync(backLink, `${backLink}.old`)
+  fs.writeFileSync(backLink, `${join(other, '.git')}\n`)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied')
+  await untrustFolder(root)
+  fs.writeFileSync(backLink, `${join(work, '.git')}\n`)
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'denied', 'and it was not dropped meanwhile')
 })
 
 it('a deny survives another repository appearing where main used to be', async () => {

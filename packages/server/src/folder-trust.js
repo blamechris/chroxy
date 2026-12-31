@@ -1566,8 +1566,12 @@ export function isFolderTrusted(cwd, opts) {
 export async function trustFolder(cwd, expectedDigest, expectedCopyDigest) {
   if (typeof cwd !== 'string' || cwd === '') return { ok: false, status: 'untrusted', code: 'FOLDER_TRUST_NOT_APPLIED', error: 'no folder' }
   return withStoreLock(folderTrustStorePath(), async () => {
-    // The copy walks are needed only to save or check a copy approval.
-    const scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: expectedCopyDigest === undefined ? 'direct' : 'display' })
+    let scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: 'direct' })
+    // The copy walks are needed only to check and save a copy approval, and only when the
+    // reviewed files are still the same: this runs on the main thread.
+    if (expectedCopyDigest !== undefined && !scan.hardIncomplete && scan.digest === expectedDigest) {
+      scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: 'display' })
+    }
     const base = resolveFolderTrust(cwd, { scan })
     if (scan.hardIncomplete) {
       return { ok: false, ...base, status: 'untrusted', code: 'FOLDER_TRUST_UNTRUSTABLE', error: 'This folder could not be fully reviewed' }

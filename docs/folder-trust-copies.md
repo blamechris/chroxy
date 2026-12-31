@@ -9,12 +9,15 @@ A copy must be the linked worktree's top level on a non-Windows host. Chroxy rea
 Git's administrative pointer, common directory and back-link without running Git.
 A separate walk compares instruction files, the whole `.claude` tree, MCP files,
 imports and applicable ancestor files. It follows imports for at most four hops.
-Claude 2.1.346 reads imports from parsed Markdown, so emphasis, links and removed
-comments decide where a path ends. The walk does not copy that parser: every prefix
-of every run after an `@`, with and without comments, is a candidate, and those that
-exist as files are compared. Escaped spaces, absolute and home-relative paths are
-covered; bare `~` means home. Too many candidates refuse copy trust. Unicode spellings are retained; ambiguous normalized keys refuse
-copy trust rather than silently discarding a loaded file.
+Claude 2.1.346 reads imports from parsed Markdown, so emphasis, links and other
+markup decide where a path ends. The walk does not copy that parser: every prefix of
+the text after an `@`, up to a space, is a candidate, and those that exist as files
+are compared. Escaped spaces, absolute and home-relative paths are covered; bare `~`
+means home. Text a prefix cannot cover refuses copy trust and names the file: a
+backslash not before a space or tab, a comment opening inside the text, a run over
+1,024 characters, or more than 50,000 candidates in one file. This also bounds time
+and memory. Unicode spellings are retained; ambiguous normalized keys refuse copy
+trust rather than silently discarding a loaded file.
 A relative import is compared both beside the link and beside the real file, since
 Claude uses the latter. A folder holding a non-ASCII name refuses copy trust when
 the filesystem opens one of Claude's fixed names there under another spelling.
