@@ -1426,8 +1426,20 @@ export {
   folderTrustReadOnlyReason,
   folderTrustSplitWarnings,
   folderTrustTooLargeOnly,
+  folderTrustPathLabel,
+  folderTrustCopyTrustedText,
+  folderTrustMainReviewEntry,
+  folderTrustCopyNotice,
+  folderTrustReviewFiles,
+  folderTrustReviewEntry,
+  folderTrustReviewChanged,
+  folderTrustApprovalOf,
+  folderTrustReviewText,
+  folderTrustCopyRefusalNote,
+  folderTrustDirectWorktreesText,
+  folderTrustCopyUntrustLabels,
 } from './folder-trust'
-export type { FolderTrustEntry, FolderTrustRequest, FolderTrustReadOnlyReason } from './folder-trust'
+export type { FolderTrustEntry, FolderTrustRequest, FolderTrustRequestOptions, FolderTrustReadOnlyReason, FolderTrustReviewTarget, FolderTrustCopyReason, FolderTrustCopyNotice } from './folder-trust'
 
 export { fuzzyScore, fuzzyRank } from './fuzzy-match'
 

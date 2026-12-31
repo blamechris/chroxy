@@ -14,6 +14,18 @@ import {
   folderTrustReadOnlyReason,
   folderTrustSplitWarnings,
   folderTrustTooLargeOnly,
+  folderTrustPathLabel,
+  folderTrustCopyTrustedText,
+  folderTrustMainReviewEntry,
+  folderTrustCopyNotice,
+  folderTrustReviewFiles,
+  folderTrustReviewEntry,
+  folderTrustReviewChanged,
+  folderTrustApprovalOf,
+  folderTrustReviewText,
+  folderTrustCopyRefusalNote,
+  folderTrustDirectWorktreesText,
+  folderTrustCopyUntrustLabels,
   type FolderTrustEntry,
 } from './folder-trust'
 
@@ -198,5 +210,242 @@ describe('folderTrustTooLargeOnly', () => {
   })
   it('is false with a "more problems not shown" line, whose hidden reasons are unknown', () => {
     expect(folderTrustTooLargeOnly([big('2000 settings files'), folderTrustMoreProblemsWarning(3)])).toBe(false)
+  })
+})
+
+// --- worktrees that share their main folder's approval (#10311) ---
+
+const COPY_DIGEST = 'c'.repeat(64)
+const MAIN_DIGEST = 'd'.repeat(64)
+const MAIN_COPY_DIGEST = 'e'.repeat(64)
+const MAIN = '/Users/me/Projects/chroxy'
+const copySummary = (copyRefusals: { reason: string }[] = []) => ({ counts: {}, copyRefusals })
+const mainReview = (over: Record<string, unknown> = {}) => ({
+  path: MAIN, digest: MAIN_DIGEST, copyDigest: MAIN_COPY_DIGEST, summary: summary(), copySummary: copySummary(), ...over,
+})
+const worktree = (
+  reason: string,
+  over: Partial<FolderTrustEntry> & { files?: { ns: 'rel'; path: string; change: 'changed' }[]; count?: number } = {},
+): FolderTrustEntry => {
+  const { files = [], count = files.length, ...rest } = over
+  return {
+    status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: DIGEST, copyDigest: COPY_DIGEST,
+    copyOf: MAIN, copyMismatch: { reason, files, count } as FolderTrustEntry['copyMismatch'], mainReview: mainReview(),
+    ...rest,
+  } as FolderTrustEntry
+}
+const file = (path: string) => ({ ns: 'rel' as const, path, change: 'changed' as const })
+
+describe('buildFolderTrustRequest with copy fields', () => {
+  it('sends the copy digest of the same review, and omits it when the review had none', () => {
+    expect(buildFolderTrustRequest('trust_folder', 's1', 'r1', DIGEST, { copyDigest: COPY_DIGEST }))
+      .toEqual({ type: 'trust_folder', sessionId: 's1', requestId: 'r1', digest: DIGEST, copyDigest: COPY_DIGEST })
+    expect(buildFolderTrustRequest('trust_folder', 's1', 'r1', DIGEST, {})).toEqual({ type: 'trust_folder', sessionId: 's1', requestId: 'r1', digest: DIGEST })
+  })
+  it('targets the main folder with its own digest pair and never carries a path', () => {
+    const msg = buildFolderTrustRequest('trust_folder', 's1', 'r1', MAIN_DIGEST, { target: 'main', copyDigest: MAIN_COPY_DIGEST })
+    expect(msg).toEqual({ type: 'trust_folder', sessionId: 's1', requestId: 'r1', digest: MAIN_DIGEST, copyDigest: MAIN_COPY_DIGEST, target: 'main' })
+    expect(Object.keys(msg as object).some((k) => /path|cwd|folder$/i.test(k))).toBe(false)
+  })
+  it('carries the untrust scope and target, and nothing for an old-style untrust', () => {
+    expect(buildFolderTrustRequest('untrust_folder', 's1', 'r1', undefined, { scope: 'copy' })).toEqual({ type: 'untrust_folder', sessionId: 's1', requestId: 'r1', scope: 'copy' })
+    expect(buildFolderTrustRequest('untrust_folder', 's1', 'r1', undefined, { scope: 'main', target: 'main' })).toEqual({ type: 'untrust_folder', sessionId: 's1', requestId: 'r1', scope: 'main', target: 'main' })
+    expect(buildFolderTrustRequest('untrust_folder', 's1', 'r1')).toEqual({ type: 'untrust_folder', sessionId: 's1', requestId: 'r1' })
+  })
+})
+
+describe('folderTrustCopyTrustedText', () => {
+  const trusted = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry =>
+    ({ status: 'trusted', appliesFrom: 'next_turn', via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T10:20:30.000Z', ...over }) as FolderTrustEntry
+  it('names the main folder and the approval date', () => {
+    expect(folderTrustCopyTrustedText(trusted())).toBe('Trusted: matches chroxy (approved 2026-12-31)')
+  })
+  it('drops the date when it is missing or unreadable', () => {
+    expect(folderTrustCopyTrustedText(trusted({ approvedAt: undefined }))).toBe('Trusted: matches chroxy')
+    expect(folderTrustCopyTrustedText(trusted({ approvedAt: 'not a date' }))).toBe('Trusted: matches chroxy')
+  })
+  it('is null for direct trust, an older daemon, an unknown via, or an untrusted folder', () => {
+    expect(folderTrustCopyTrustedText(trusted({ via: 'direct' }))).toBeNull()
+    expect(folderTrustCopyTrustedText({ status: 'trusted', appliesFrom: 'next_turn' })).toBeNull()
+    expect(folderTrustCopyTrustedText(trusted({ via: 'future' as 'copy' }))).toBeNull()
+    expect(folderTrustCopyTrustedText(trusted({ copyOf: undefined }))).toBeNull()
+    expect(folderTrustCopyTrustedText(trusted({ status: 'untrusted' }))).toBeNull()
+  })
+  it('names both stop-trusting actions, with the full path in the main one', () => {
+    expect(folderTrustCopyUntrustLabels(trusted())).toEqual({
+      worktree: 'Stop trusting this worktree', main: 'Stop trusting chroxy', mainAria: `Stop trusting the main folder ${MAIN}`,
+    })
+    expect(folderTrustCopyUntrustLabels({ status: 'trusted', appliesFrom: 'next_turn' })).toBeNull()
+  })
+})
+
+describe('folderTrustPathLabel', () => {
+  it('takes the last segment of either separator style', () => {
+    expect(folderTrustPathLabel('/a/b/main/')).toBe('main')
+    expect(folderTrustPathLabel('C:\\a\\main')).toBe('main')
+    expect(folderTrustPathLabel('/')).toBe('/')
+  })
+})
+
+describe('folderTrustCopyNotice, by reason', () => {
+  it('copy_differs names one file and counts the rest, and offers only the worktree', () => {
+    const n = folderTrustCopyNotice(worktree('copy_differs', { files: [file('CLAUDE.md'), file('a.md')], count: 5 }))
+    expect(n?.text).toBe('Not trusted: this worktree changes CLAUDE.md and 4 more')
+    expect(n?.trustLabel).toBe('Trust this worktree')
+    expect(n?.mainAction).toBeNull()
+  })
+  it('copy_differs with a single file says no "more"', () => {
+    expect(folderTrustCopyNotice(worktree('copy_differs', { files: [file('CLAUDE.md')] }))?.text).toBe('Not trusted: this worktree changes CLAUDE.md')
+  })
+  it('copy_differs with no file list still says the worktree differs', () => {
+    expect(folderTrustCopyNotice(worktree('copy_differs'))?.text).toBe('Not trusted: this worktree differs from chroxy')
+  })
+  it('approval_stale offers approving main again and trusting the worktree', () => {
+    const n = folderTrustCopyNotice(worktree('approval_stale'))
+    expect(n?.text).toBe("Not trusted: chroxy's rules changed since you approved them.")
+    expect(n?.mainAction).toEqual({ label: 'Approve chroxy again' })
+    expect(n?.trustLabel).toBe('Trust this worktree')
+  })
+  it('policy_old says to approve main again once', () => {
+    const n = folderTrustCopyNotice(worktree('policy_old'))
+    expect(n?.text).toBe('Not trusted: chroxy was approved before worktrees could share it. Approve chroxy again once to include its worktrees.')
+    expect(n?.mainAction).toEqual({ label: 'Approve chroxy again' })
+  })
+  it('main_untrusted offers reviewing main', () => {
+    const n = folderTrustCopyNotice(worktree('main_untrusted'))
+    expect(n?.text).toBe('Not trusted: chroxy is not trusted. Review and approve it to include its worktrees.')
+    expect(n?.mainAction).toEqual({ label: 'Review chroxy' })
+  })
+  it.each([
+    ['runs_commands', "Not trusted automatically: this repo's settings run commands (hooks or MCP servers)."],
+    ['unverifiable', 'Not trusted automatically: this repo has a setting that Chroxy cannot check.'],
+  ])('%s never offers approving main, which cannot help', (reason, text) => {
+    const n = folderTrustCopyNotice(worktree(reason))
+    expect(n?.text).toBe(text)
+    expect(n?.mainAction).toBeNull()
+    expect(n?.trustLabel).toBe('Trust this worktree')
+  })
+  it('denied says so and offers Trust again', () => {
+    const n = folderTrustCopyNotice(worktree('denied'))
+    expect(n?.text).toBe('You stopped trusting this worktree.')
+    expect(n?.trustLabel).toBe('Trust again')
+    expect(n?.mainAction).toBeNull()
+  })
+  it('scan_error says it could not be checked', () => {
+    const n = folderTrustCopyNotice(worktree('scan_error'))
+    expect(n?.text).toBe('Not trusted: this worktree could not be checked.')
+    expect(n?.mainAction).toBeNull()
+  })
+  it('offers no main action without a complete main review, or with one that cannot be approved', () => {
+    expect(folderTrustCopyNotice(worktree('approval_stale', { mainReview: undefined }))?.mainAction).toBeNull()
+    expect(folderTrustCopyNotice(worktree('approval_stale', { mainReview: mainReview({ summary: summary({ untrustable: true }) }) as FolderTrustEntry['mainReview'] }))?.mainAction).toBeNull()
+  })
+})
+
+describe('folderTrustCopyNotice, older servers and unknown input', () => {
+  it('is null without copyOf, whatever the reason', () => {
+    for (const reason of ['copy_differs', 'denied', 'not_a_worktree', 'runs_commands']) {
+      expect(folderTrustCopyNotice(worktree(reason, { copyOf: undefined }))).toBeNull()
+    }
+  })
+  it('is null for not_a_worktree even with copyOf', () => {
+    expect(folderTrustCopyNotice(worktree('not_a_worktree'))).toBeNull()
+  })
+  it('is null for a reason this client does not know', () => {
+    expect(folderTrustCopyNotice(worktree('some_future_reason'))).toBeNull()
+  })
+  it('is null for an entry from an older server and for a trusted folder', () => {
+    expect(folderTrustCopyNotice({ status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: DIGEST })).toBeNull()
+    expect(folderTrustCopyNotice(worktree('copy_differs', { status: 'trusted' }))).toBeNull()
+  })
+})
+
+describe('reviews of the worktree and of main', () => {
+  it('the main review is shaped like an ordinary folder and carries main\'s pair', () => {
+    const view = folderTrustMainReviewEntry(worktree('approval_stale'))
+    expect(view).toMatchObject({ status: 'untrusted', digest: MAIN_DIGEST, copyDigest: MAIN_COPY_DIGEST })
+    expect(view?.copyOf).toBeUndefined()
+    expect(folderTrustMainReviewEntry(worktree('approval_stale', { mainReview: undefined }))).toBeNull()
+  })
+  it('approves exactly the review on screen: its digest, its copy digest, and the target', () => {
+    const w = worktree('copy_differs')
+    expect(folderTrustApprovalOf(folderTrustReviewEntry(w, 'self') as FolderTrustEntry, 'self')).toEqual({ digest: DIGEST, options: { copyDigest: COPY_DIGEST } })
+    expect(folderTrustApprovalOf(folderTrustReviewEntry(w, 'main') as FolderTrustEntry, 'main')).toEqual({ digest: MAIN_DIGEST, options: { copyDigest: MAIN_COPY_DIGEST, target: 'main' } })
+  })
+  it('omits the copy digest when the review carried none', () => {
+    expect(folderTrustApprovalOf({ status: 'untrusted', appliesFrom: 'next_turn', digest: DIGEST }, 'self')).toEqual({ digest: DIGEST, options: {} })
+  })
+  it('lists changed files in the worktree review for copy_differs only', () => {
+    const w = worktree('copy_differs', { files: [file('a.md'), file('b.md')], count: 12 })
+    expect(folderTrustReviewFiles(w, 'self')).toEqual({ heading: 'What this worktree changes from chroxy', lines: ['a.md (changed)', 'b.md (changed)'], more: 10 })
+    expect(folderTrustReviewFiles(w, 'main')).toBeNull()
+  })
+  it('lists changed files in main\'s review for approval_stale only', () => {
+    const w = worktree('approval_stale', { files: [file('CLAUDE.md')] })
+    expect(folderTrustReviewFiles(w, 'main')).toEqual({ heading: 'What changed in chroxy since you approved it', lines: ['CLAUDE.md (changed)'], more: 0 })
+    expect(folderTrustReviewFiles(w, 'self')).toBeNull()
+  })
+  it('review text names the worktree, the main folder, and an ordinary folder as today', () => {
+    expect(folderTrustReviewText(worktree('copy_differs'), 'self')).toMatchObject({ title: "Trust this worktree's project settings?", confirmLabel: 'Trust this worktree' })
+    expect(folderTrustReviewText(worktree('denied'), 'self').confirmLabel).toBe('Trust again')
+    expect(folderTrustReviewText(worktree('approval_stale'), 'main')).toMatchObject({ title: "Trust chroxy's project settings?", confirmLabel: 'Approve chroxy again' })
+    expect(folderTrustReviewText(worktree('main_untrusted'), 'main').confirmLabel).toBe('Approve chroxy')
+    expect(folderTrustReviewText({ status: 'untrusted', appliesFrom: 'next_turn' }, 'self')).toEqual({
+      title: "Trust this folder's project settings?",
+      confirmLabel: 'Trust this folder',
+      warning: 'Trusting this folder lets these settings run, along with the code they point to.',
+    })
+  })
+})
+
+describe('folderTrustReviewChanged', () => {
+  const base = worktree('copy_differs')
+  it('is false for the same snapshot', () => {
+    expect(folderTrustReviewChanged(base, 'self', { ...base })).toBe(false)
+    expect(folderTrustReviewChanged(base, 'main', { ...base })).toBe(false)
+  })
+  it('blocks when the digest changes', () => {
+    expect(folderTrustReviewChanged(base, 'self', { ...base, digest: 'f'.repeat(64) })).toBe(true)
+  })
+  it('blocks when only the copy digest changes, or appears, or goes away', () => {
+    expect(folderTrustReviewChanged(base, 'self', { ...base, copyDigest: 'f'.repeat(64) })).toBe(true)
+    expect(folderTrustReviewChanged({ ...base, copyDigest: undefined }, 'self', base)).toBe(true)
+    expect(folderTrustReviewChanged(base, 'self', { ...base, copyDigest: undefined })).toBe(true)
+  })
+  it('treats an older server (no copy digest on either side) as unchanged', () => {
+    const old: FolderTrustEntry = { status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: DIGEST }
+    expect(folderTrustReviewChanged(old, 'self', { ...old })).toBe(false)
+  })
+  it('compares main\'s pair in main\'s review: either half blocks', () => {
+    expect(folderTrustReviewChanged(base, 'main', { ...base, mainReview: mainReview({ digest: 'f'.repeat(64) }) as FolderTrustEntry['mainReview'] })).toBe(true)
+    expect(folderTrustReviewChanged(base, 'main', { ...base, mainReview: mainReview({ copyDigest: 'f'.repeat(64) }) as FolderTrustEntry['mainReview'] })).toBe(true)
+  })
+  it('blocks when main is a different folder, or its review is gone', () => {
+    expect(folderTrustReviewChanged(base, 'main', { ...base, mainReview: mainReview({ path: '/other' }) as FolderTrustEntry['mainReview'] })).toBe(true)
+    expect(folderTrustReviewChanged(base, 'main', { ...base, mainReview: undefined })).toBe(true)
+  })
+  it('ignores main\'s pair in the worktree\'s own review, and the worktree\'s pair in main\'s', () => {
+    expect(folderTrustReviewChanged(base, 'self', { ...base, mainReview: mainReview({ digest: 'f'.repeat(64) }) as FolderTrustEntry['mainReview'] })).toBe(false)
+    expect(folderTrustReviewChanged(base, 'main', { ...base, digest: 'f'.repeat(64), copyDigest: 'f'.repeat(64) })).toBe(false)
+  })
+})
+
+describe('copy refusals and direct worktrees', () => {
+  it('says worktrees still need approval when the copy summary has refusals', () => {
+    const review: FolderTrustEntry = { status: 'untrusted', appliesFrom: 'next_turn', copySummary: copySummary([{ reason: 'hooks' }]) }
+    expect(folderTrustCopyRefusalNote(review, 'self')).toBe('Its worktrees will still need their own approval.')
+    expect(folderTrustCopyRefusalNote({ ...review, copySummary: copySummary() }, 'self')).toBeNull()
+    expect(folderTrustCopyRefusalNote({ status: 'untrusted', appliesFrom: 'next_turn' }, 'self')).toBeNull()
+  })
+  it('is not shown in a worktree\'s own review, but is in main\'s review', () => {
+    const w = worktree('copy_differs', { copySummary: copySummary([{ reason: 'hooks' }]) })
+    expect(folderTrustCopyRefusalNote(w, 'self')).toBeNull()
+    expect(folderTrustCopyRefusalNote(folderTrustMainReviewEntry(worktree('x', { mainReview: mainReview({ copySummary: copySummary([{ reason: 'mcp' }]) }) as FolderTrustEntry['mainReview'] })) as FolderTrustEntry, 'main')).not.toBeNull()
+  })
+  it('lists the worktrees that keep their own approval', () => {
+    expect(folderTrustDirectWorktreesText(undefined)).toBeNull()
+    expect(folderTrustDirectWorktreesText([])).toBeNull()
+    expect(folderTrustDirectWorktreesText(['/w/a'])).toBe('1 worktree keeps its own approval: /w/a')
+    expect(folderTrustDirectWorktreesText(['/w/a', '/w/b', '/w/c', '/w/d', '/w/e'])).toBe('5 worktrees keep their own approval: /w/a, /w/b, /w/c and 2 more')
   })
 })
