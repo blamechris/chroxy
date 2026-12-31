@@ -152,9 +152,9 @@ permissions:
 # The macOS desktop job runs on GitHub-hosted macos-15 for every event, including
 # fork PRs, without consuming `runner-target`. Server Windows Tests runs directly on
 # GitHub-hosted `windows-latest` for every event (#10016), matching release.yml.
-# The Windows desktop Rust build stays same-repo-only on `chroxy-win`.
-# `winrunner` remains available with its existing trust
-# routing, but neither Windows job currently consumes it. After the Linux runner
+# The Windows desktop Rust job runs directly on GitHub-hosted `windows-latest`
+# and retains its same-repo/push gate. Neither Windows job uses runner-target.
+# After the Linux runner
 # was bumped to 24GB (#6046),
 # Store Core Tests and App Tests moved to the self-hosted pool (their blocker was
 # npm-ci/transform OOM, not arch). Server Tests moved too once #6075 made the
@@ -205,7 +205,6 @@ jobs:
     timeout-minutes: 1
     outputs:
       runner: ${{ steps.resolve.outputs.runner }}
-      winrunner: ${{ steps.resolve.outputs.winrunner }}
       npmcache: ${{ steps.resolve.outputs.npmcache }}
     steps:
       - id: resolve
@@ -214,7 +213,6 @@ jobs:
         #   * runner    — Linux pool (label `chroxy-linux`) / ubuntu-24.04 for forks
         #     (the three long Linux jobs do not route: they are always hosted —
         #     see the LONG JOBS ON GITHUB-HOSTED RUNNERS note in the header)
-        #   * winrunner — Windows pool (self-hosted chroxy-win) / windows-latest for forks
         #   * npmcache  — setup-node's `cache:` input; EMPTY on self-hosted, `npm` on hosted (#7383)
         #
         # npmcache rides the SAME predicate on purpose: "which runner" and "does
@@ -268,11 +266,9 @@ jobs:
         run: |
           if [ "${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}" = "true" ]; then
             echo 'runner=["self-hosted", "Linux", "chroxy-linux"]' >> "$GITHUB_OUTPUT"
-            echo 'winrunner=["self-hosted", "Windows", "X64", "chroxy-win"]' >> "$GITHUB_OUTPUT"
             echo 'npmcache=' >> "$GITHUB_OUTPUT"
           else
             echo 'runner="ubuntu-24.04"' >> "$GITHUB_OUTPUT"
-            echo 'winrunner="windows-latest"' >> "$GITHUB_OUTPUT"
             echo 'npmcache=npm' >> "$GITHUB_OUTPUT"
           fi
   server-tests:
@@ -1574,30 +1570,32 @@ jobs:
 
   desktop-tests-windows:
     name: Desktop Rust Tests (Windows)
-    # Per-PR Windows compile + unit tests for the Tauri desktop crate on the
-    # self-hosted `chroxy-win` runner. Catches Windows-only regressions in the
+    # Windows compile + unit tests for the Tauri desktop crate on a fresh
+    # GitHub-hosted windows-latest VM; no self-hosted runner is used.
+    # Catches Windows-only regressions in the
     # `#[cfg(windows)]` Rust and the bundle/resource path layout (e.g. #6640's
-    # resolve_cli_js) that previously only surfaced at release-tag time. SECURITY:
-    # same-repo only — a heavy Rust build must never run untrusted fork code on
-    # the self-hosted box (mirrors the macOS `desktop-tests` gate); fork PRs skip.
+    # resolve_cli_js) that previously only surfaced at release-tag time.
+    # Retain the owner-requested same-repo/push safety gate; fork PRs skip.
+    # No cargo cache: a restored cache broke the hosted macOS Tauri build in
+    # #10275. Build cold on each fresh VM rather than restore shared artifacts.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Windows, X64, chroxy-win]
+    runs-on: windows-latest
     timeout-minutes: 25
     defaults:
       run:
         working-directory: packages/desktop/src-tauri
-        # Windows PowerShell, NOT bash or pwsh: this self-hosted runner's bash
-        # is WSL bash with no distro, and PowerShell Core isn't installed.
+        # Keep Windows PowerShell for the existing Windows setup commands.
         shell: powershell
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        # A self-hosted Windows runner has no preinstalled rustup (unlike
-        # GitHub-hosted windows-latest), so `dtolnay/rust-toolchain` can't find
-        # it. Install rustup on first use and add cargo to PATH; the MSVC target
-        # links against the box's Visual Studio Build Tools (auto-detected via
-        # vswhere). Cached under the runner's CARGO_HOME across runs.
+        # The hosted image preinstalls rustup; the else branch updates its
+        # preinstalled toolchain to stable MSVC and selects it as the default.
+        # Keep the installer fallback if an image lacks rustup. The MSVC target
+        # links against the hosted image's Visual Studio Build Tools.
         run: |
           if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
             $ProgressPreference = 'SilentlyContinue'
@@ -1608,18 +1606,10 @@ jobs:
             "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           } else {
             rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed ($LASTEXITCODE)" }
             rustup default stable-x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { throw "rustup default failed ($LASTEXITCODE)" }
           }
-
-      - name: Cache cargo registry and build
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/desktop/src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('packages/desktop/src-tauri/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
 
       - name: Create stub resource directories for the Tauri build script
         # tauri-build validates that `bundle.resources` paths exist; the real
