@@ -23,10 +23,10 @@ const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
 
 // The oracle, spelled out: where `permission_resolved` is announced today.
 const EXPECTED = {
-  // 13 manager resolutions: abort, timeout, question abort, question timeout, superseded, user,
+  // 14 manager resolutions: abort, timeout, question abort, question timeout, superseded, user,
   // question answered, MCP-trust auto-mode deny, auto-mode allow, clearAll (request + question),
-  // explicit-consent finish, MCP-trust timeout
-  'permission-manager.js': { 'emit-literal': 13, 'emit-relay': 1 },
+  // explicit-consent finish, MCP-trust cancellation during emit, MCP-trust timeout
+  'permission-manager.js': { 'emit-literal': 14, 'emit-relay': 1 },
   // the legacy (hook-routed) answer, announced for both the WS and the HTTP transport
   'permission-resolver.js': { 'frame-literal': 1 },
   // the unified pipeline's two wire frames: the prompt variant and the superseded question
