@@ -201,11 +201,24 @@ async function verifyInstructionCandidate(root, path, displayPath) {
 export function stripMachineLocalBlocks(text) {
   let machineLocal = false
   const kept = []
-  for (const line of text.match(/[^\n]*\n|[^\n]+$/g) || []) {
-    const marker = line.trimEnd().match(/^<!--(floor|default):([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})-->$/)
-    if (marker) machineLocal = marker[1] === 'default' && marker[2] === 'machine-local'
+  // Match Python str.splitlines(), as used by fleet-check, retaining separators.
+  const lines = text.split(/(\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])/)
+  for (let index = 0; index < lines.length; index += 2) {
+    const rawLine = lines[index]
+    const line = index === 0 && rawLine.startsWith('\uFEFF') ? rawLine.slice(1) : rawLine
+    if (/^\s*<!--\s*default\s*:\s*machine-local\s*-->\s*$/i.test(line)) {
+      machineLocal = true
+    } else if (machineLocal) {
+      // Exiting private text requires fleet-check's exact, unbounded ID grammar.
+      const marker = line.match(/^\s*<!--\s*(floor|default)\s*:\s*([a-z0-9][a-z0-9._-]*)\s*-->\s*$/)
+      if (marker && marker[2] !== 'machine-local') {
+        machineLocal = false
+      } else if (/^\s*<!--\s*(floor|default)\b/i.test(line)) {
+        fail(`source 'machine:fleet' has ambiguous rule marker on line ${index / 2 + 1}`)
+      }
+    }
     // Retain public lines byte for byte, including their original line endings.
-    if (!machineLocal) kept.push(line)
+    if (!machineLocal) kept.push(rawLine + (lines[index + 1] || ''))
   }
   return kept.join('')
 }
