@@ -213,8 +213,8 @@ for (const method of ['discard', 'prune', 'boot']) {
       assert.equal(archive.hasRetainedSnapshot(saved), false)
       assert.equal(sm.getFailedRestoreHistory(saved.id).entries[0].content, 'preserved 1')
       if (failure === 'throw') {
-        // A throw after rename can leave an orphan. Only an explicit strict
-        // re-confirmation of that adopted copy can make it eligible again.
+        // The failed attempt is removed; a retry must write and strictly
+        // confirm a fresh copy before the parked source can be dropped.
         archive._index = null
         archive._writeFile = writeFileRestricted
         const retry = sm.discardFailedRestores({ sessionId: saved.id })
@@ -341,19 +341,17 @@ it('an explicit retry writes a fresh strictly confirmed complete copy before dro
   syncBuiltinESMExports()
   try {
     assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
-    const [row] = archive._index
-    assert.ok(row)
-    assert.equal(archive._unconfirmedWrites.has(row.archiveId), true)
+    assert.equal(archive._index.length, 0, 'unconfirmed attempt releases its slot')
     const beforeRetry = calls
     assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
     assert.ok(calls > beforeRetry, 'a retry really attempts strict durability')
-    assert.equal(archive._unconfirmedWrites.has(row.archiveId), true)
+    assert.equal(archive._index.length, 0, 'another failed attempt also releases its slot')
     rejectSync = false
     const beforeSuccess = calls
     assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 1)
     assert.ok(calls >= beforeSuccess + 2, 'retry syncs a new file and directory')
-    assert.equal(archive._unconfirmedWrites.has(row.archiveId), true, 'failed copy is never reused')
-    assert.equal(archive._index.length, 3, 'each retry writes its own record')
+    assert.equal(archive._unconfirmedWrites.size, 0)
+    assert.equal(archive._index.length, 1, 'only the confirmed copy remains')
     assert.equal(archive.hasRetainedSnapshot(saved, archive._index.at(-1).archiveId), true)
     assert.equal(sm._failedRestores.has(saved.id), false)
   } finally {
@@ -361,6 +359,55 @@ it('an explicit retry writes a fresh strictly confirmed complete copy before dro
     syncBuiltinESMExports()
   }
 })
+
+for (const [stage, failedCall] of [['record file', 1], ['record directory', 2], ['index file', 3], ['index directory', 4]]) {
+  it(`a parked retry uses the last archive slot after ${stage} confirmation fails once`, { skip: process.platform === 'win32' }, t => {
+    const archive = setup({ maxEntries: 2 })
+    const unrelated = park(1)
+    assert.equal(sm.discardFailedRestores({ sessionId: unrelated.id }).count, 1)
+    const [existing] = archive.list()
+    const existingBytes = readFileSync(join(dir, 'archive', `${existing.archiveId}.json.gz`))
+    const saved = park(2)
+    let calls = 0
+    let failedSync = false
+    const realFsync = fs.fsyncSync
+    t.mock.method(fs, 'fsyncSync', fd => {
+      if (++calls === failedCall) {
+        failedSync = true
+        throw Object.assign(new Error(`fixture ${stage} sync`), { code: 'EINVAL' })
+      }
+      return realFsync(fd)
+    })
+    syncBuiltinESMExports()
+    try {
+      const failed = sm.discardFailedRestores({ sessionId: saved.id })
+      assert.equal(failedSync, true, 'confirmation reached the failing fsync')
+      assert.equal(failed.count, 0)
+      assert.equal(failed.code, 'FAILED_RESTORE_ARCHIVE_FAILED')
+      assert.equal(sm._failedRestores.has(saved.id), true, 'source stays parked until confirmed')
+      assert.equal(archive.hasRetainedSnapshot(saved), false)
+    } finally {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+
+    const retry = sm.discardFailedRestores({ sessionId: saved.id })
+    assert.equal(retry.count, 1, 'the failed confirmation must not consume the last slot')
+    assert.equal(retry.ok, true)
+    assert.equal(sm._failedRestores.has(saved.id), false)
+    const rows = archive.list()
+    assert.equal(rows.length, 2)
+    assert.equal(rows.filter(row => row.sessionId === saved.id).length, 1, 'exactly one archived copy')
+    assert.equal(archive.hasRetainedSnapshot(saved), true)
+    assert.equal(archive.hasRetainedSnapshot(unrelated), true)
+    assert.deepEqual(readFileSync(join(dir, 'archive', `${existing.archiveId}.json.gz`)), existingBytes, 'unrelated record is unchanged')
+    assert.equal(fs.readdirSync(join(dir, 'archive')).filter(name => name.endsWith('.json.gz')).length, 2)
+    const reopened = new SessionArchive({ dir: join(dir, 'archive'), maxEntries: 2 })
+    assert.equal(reopened.list().length, 2)
+    assert.equal(reopened.hasRetainedSnapshot(saved), true)
+    assert.equal(reopened.hasRetainedSnapshot(unrelated), true)
+  })
+}
 
 it('expired rows do not consume parked-move count or byte capacity', () => {
   const archive = setup({ maxEntries: 1, maxAgeDays: 1 })
