@@ -235,6 +235,7 @@ export function createAcpSessionClass(rawEntry) {
         denyReason: false,
         // The spawned agent picks its own model; Chroxy has no visibility or
         // control over it in this PR.
+        attachments: false, // #9695: refused before evaluation or history
         modelSwitch: false,
         permissionModeSwitch: true,
         planMode: false,
@@ -511,7 +512,7 @@ export function createAcpSessionClass(rawEntry) {
         // is not implemented yet. Refuse loudly rather than silently drop the
         // user's files, mirroring JsonlSubprocessSession's attachment refusal.
         this.emit('error', {
-          message: `${this.constructor.displayLabel} does not support attachments yet`,
+          message: 'This provider does not support attachments.',
         })
         reportInputAdmission(sendOptions, {
           status: 'rejected', delivery: 'not_dispatched', retrySafe: true,

@@ -230,6 +230,9 @@ export class ClaudeByokSession extends BaseSession {
       permissionFloor: true,
       autoPermissionMode: true,
       modelSwitch: true,
+      // #9695: the provider cannot take attachments; the input handler refuses one
+      // before any evaluation or history write.
+      attachments: false,
       permissionModeSwitch: true,
       planMode: false,
       // Still no cross-restart resume. _history is in-memory; #4047
@@ -1360,13 +1363,15 @@ export class ClaudeByokSession extends BaseSession {
       })
       return
     }
-    if (sendOptions.context && Array.isArray(attachments) && attachments.length > 0) {
+    // #9695: any attachment, with or without selected context, is refused before
+    // the turn starts. Running it would answer a message that never saw the file.
+    if (Array.isArray(attachments) && attachments.length > 0) {
       this.emit('error', {
-        message: `BYOK provider does not yet materialise attachments (${attachments.length} dropped). Track follow-up: file-via-Read tool flow.`,
+        message: 'This provider does not support attachments.',
       })
       reportInputAdmission(sendOptions, {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'unsupported_attachments', message: 'This provider does not support image context.',
+        reason: 'unsupported_attachments', message: 'This provider does not support attachments.',
       })
       return
     }
@@ -1434,15 +1439,6 @@ export class ClaudeByokSession extends BaseSession {
     this._currentMessageId = messageId
     this._abortController = new AbortController()
     const turnStartedAt = Date.now()
-
-    // Attachments — PR 2 still keeps these as a warn until Read can
-    // pick up materialised files. Tracked separately; not blocking.
-    if (Array.isArray(attachments) && attachments.length > 0) {
-      this.emit('error', {
-        messageId,
-        message: `BYOK provider does not yet materialise attachments (${attachments.length} dropped). Track follow-up: file-via-Read tool flow.`,
-      })
-    }
 
     // Build the user message. On the very first turn, prepend any skills
     // text from BaseSession._buildPrependPrompt(). Subsequent turns are
