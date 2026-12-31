@@ -12,6 +12,8 @@ import {
   persistSessionMessages,
   persistSessionList,
   flushPendingWrites,
+  clearPersistedSession,
+  clearPersistedState,
   loadSessionMessages,
   _resetForTesting,
 } from './persistence'
@@ -276,5 +278,178 @@ describe('timed retry after a full store', () => {
     const calls = setItem.mock.calls.length
     vi.advanceTimersByTime(600000)
     expect(setItem.mock.calls.length).toBe(calls)
+  })
+})
+
+describe('clearing drops unsaved state (#9699)', () => {
+  function failThenRecover() {
+    let failing = true
+    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
+      if (failing) throw quotaError()
+      return realSetItem.call(this, k, v)
+    })
+    return () => { failing = false }
+  }
+  const keyOf = (id: string) => Object.keys(localStorage).filter((k) => k.includes(id))
+
+  it('clearPersistedSession: a failed write is not resurrected by retry or flush', () => {
+    const recover = failThenRecover()
+    persistSessionMessages('s1', msg('gone'))
+    vi.advanceTimersByTime(600)
+    clearPersistedSession('s1')
+    expect(vi.getTimerCount()).toBe(0) // retry timer cancelled with nothing left
+    recover()
+    vi.advanceTimersByTime(60000)
+    flushPendingWrites()
+    vi.advanceTimersByTime(60000)
+    expect(keyOf('s1')).toEqual([])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('clearPersistedState (scoped): a failed write and the session list stay absent', () => {
+    setServerScope('srv_A')
+    const recover = failThenRecover()
+    persistSessionMessages('s1', msg('gone'))
+    persistSessionList([{ sessionId: 's1' } as never])
+    vi.advanceTimersByTime(600)
+    clearPersistedState()
+    recover()
+    vi.advanceTimersByTime(60000)
+    flushPendingWrites()
+    expect(localStorage.length).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('clearPersistedState (unscoped) also drops unsaved entries', () => {
+    const recover = failThenRecover()
+    persistSessionMessages('s1', msg('gone'))
+    vi.advanceTimersByTime(600)
+    clearPersistedState()
+    recover()
+    vi.advanceTimersByTime(60000)
+    flushPendingWrites()
+    expect(keyOf('s1')).toEqual([])
+  })
+
+  it('a debounced write scheduled before the clear does not land after it', () => {
+    persistSessionMessages('s1', msg('pending'))
+    clearPersistedSession('s1')
+    vi.advanceTimersByTime(600)
+    expect(keyOf('s1')).toEqual([])
+    persistSessionMessages('s2', msg('pending'))
+    persistSessionList([{ sessionId: 's2' } as never])
+    clearPersistedState()
+    vi.advanceTimersByTime(600)
+    flushPendingWrites()
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('clearing one session leaves another unsaved entry retrying', () => {
+    const recover = failThenRecover()
+    persistSessionMessages('s1', msg('gone'))
+    persistSessionMessages('s2', msg('stays'))
+    vi.advanceTimersByTime(600)
+    clearPersistedSession('s1')
+    recover()
+    vi.advanceTimersByTime(3000)
+    expect(keyOf('s1')).toEqual([])
+    expect(loadSessionMessages('s2')).toEqual(msg('stays'))
+  })
+})
+
+describe('notice re-arm and retry reset on every exit path (#9699)', () => {
+  it('re-arms after the failing entry is cleared', () => {
+    setItem.mockImplementation(() => { throw quotaError() })
+    persistSessionMessages('s1', msg('a'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toHaveLength(1)
+    clearPersistedSession('s1')
+    persistSessionMessages('s2', msg('b'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toHaveLength(2)
+  })
+
+  it('an unserialisable value leaving the entry re-arms the kind', () => {
+    setItem.mockImplementation(() => { throw quotaError() })
+    persistSessionMessages('s1', msg('a'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toHaveLength(1)
+    const cyc: Record<string, unknown> = {}
+    cyc.self = cyc
+    persistSessionMessages('s1', [cyc as never])
+    vi.advanceTimersByTime(600)
+    persistSessionMessages('s2', msg('b'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toHaveLength(2)
+  })
+
+  it('stays suppressed while one of two failed entries is still failing', () => {
+    const failing = new Set(['s1', 's2'])
+    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
+      if ([...failing].some((id) => k.includes(id))) throw quotaError()
+      return realSetItem.call(this, k, v)
+    })
+    persistSessionMessages('s1', msg('a'))
+    persistSessionMessages('s2', msg('b'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toHaveLength(1)
+    failing.delete('s1')
+    vi.advanceTimersByTime(3000)
+    expect(loadSessionMessages('s1')).toEqual(msg('a'))
+    persistSessionMessages('s3', msg('c'))
+    failing.add('s3')
+    vi.advanceTimersByTime(600)
+    expect(notices).toHaveLength(1)
+  })
+})
+
+describe('retained failed state is bounded (#9699)', () => {
+  it('a failed write retains the trimmed, image-stripped snapshot, not the caller array', () => {
+    let failing = true
+    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
+      if (failing) throw quotaError()
+      return realSetItem.call(this, k, v)
+    })
+    const big = Array.from({ length: 500 }, (_, i) => ({ id: `m${i}`, type: 'user', content: `c${i}` }) as never)
+    persistSessionMessages('s1', big)
+    vi.advanceTimersByTime(600)
+    big.length = 0 // mutating the caller's array must not affect the retained state
+    failing = false
+    vi.advanceTimersByTime(3000)
+    const loaded = loadSessionMessages('s1')
+    expect(loaded).toHaveLength(100)
+    expect((loaded[99] as { id: string }).id).toBe('m499')
+  })
+})
+
+describe('coalescing and unavailable', () => {
+  it('a long burst writes at most once per 500 ms window and ends on the last state', () => {
+    for (let i = 0; i < 100; i++) {
+      persistSessionMessages('s1', msg(`m${i}`))
+      vi.advanceTimersByTime(10) // 1000 ms total
+    }
+    vi.advanceTimersByTime(600)
+    const writes = setItem.mock.calls.filter((c: unknown[]) => String(c[0]).includes('messages_s1'))
+    expect(writes.length).toBeLessThanOrEqual(3)
+    expect(writes.length).toBeGreaterThanOrEqual(1)
+    expect(loadSessionMessages('s1')).toEqual(msg('m99'))
+  })
+
+  it('many changes inside one window give exactly one write', () => {
+    for (let i = 0; i < 20; i++) {
+      persistSessionMessages('s1', msg(`m${i}`))
+      vi.advanceTimersByTime(10)
+    }
+    vi.advanceTimersByTime(600)
+    expect(setItem.mock.calls.filter((c: unknown[]) => String(c[0]).includes('messages_s1'))).toHaveLength(1)
+    expect(loadSessionMessages('s1')).toEqual(msg('m19'))
+  })
+
+  it('unavailable storage schedules no retry timer', () => {
+    setItem.mockImplementation(() => { throw securityError() })
+    persistSessionMessages('s1', msg('a'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toEqual([CACHE_UNAVAILABLE_NOTICE])
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

@@ -193,7 +193,15 @@ function createDebouncedPersist(delayMs: number): DebouncedPersister {
 
 interface UnsavedEntry {
   group: string;
+  /**
+   * Builds the value to store. After a failed write it is replaced by a closure
+   * over the already-built value (messages sliced to MAX_MESSAGES and stripped
+   * of image data), so a stuck entry retains a bounded snapshot, not the
+   * caller's full message array.
+   */
   build: () => unknown;
+  /** The debouncer that schedules this entry's write, so a clear can cancel it. */
+  persister: DebouncedPersister;
   /** Set once a write of this entry failed; cleared by a success. */
   failedKind?: CacheFailureKind;
 }
@@ -204,9 +212,40 @@ const RETRY_DELAYS_MS = [2000, 10000, 30000];
 let _retryTimer: ReturnType<typeof setTimeout> | null = null;
 let _retryAttempt = 0;
 
-function setUnsaved(key: string, group: string, build: () => unknown): void {
+function setUnsaved(key: string, group: string, persister: DebouncedPersister, build: () => unknown): void {
   const prev = _unsaved.get(key);
-  _unsaved.set(key, { group, build, failedKind: prev?.failedKind });
+  _unsaved.set(key, { group, build, persister, failedKind: prev?.failedKind });
+}
+
+/**
+ * Remove an entry by any route (success, skipped, build error, cleared). The
+ * failure kind re-arms and the retry budget resets only when no entry is still
+ * failing with that kind, whichever way this one left.
+ */
+function dropUnsaved(key: string): void {
+  const entry = _unsaved.get(key);
+  if (!entry) return;
+  _unsaved.delete(key);
+  noteWriteSucceeded(entry.failedKind);
+}
+
+/** Stop the retry timer when no entry is left that failed with a full store. */
+function cancelRetryIfIdle(): void {
+  for (const e of _unsaved.values()) {
+    if (e.failedKind === 'full') return;
+  }
+  if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
+}
+
+/** Forget the unsaved state of the given keys and any write scheduled for them. */
+function discardUnsaved(keys: string[]): void {
+  for (const key of keys) {
+    const entry = _unsaved.get(key);
+    if (!entry) continue;
+    entry.persister.cancel();
+    dropUnsaved(key);
+  }
+  cancelRetryIfIdle();
 }
 
 /** Try every unsaved entry once, against its newest state. */
@@ -222,17 +261,15 @@ function attemptWrite(key: string): void {
     value = entry.build();
   } catch (err) {
     console.warn('[persist] Debounced save failed:', err);
-    _unsaved.delete(key);
+    dropUnsaved(key);
     return;
   }
   const result = writeCache(entry.group, key, value);
-  if (result === 'ok') {
-    _unsaved.delete(key);
-    noteWriteSucceeded(entry.failedKind);
-  } else if (result === 'skipped') {
-    _unsaved.delete(key);
+  if (result === 'ok' || result === 'skipped') {
+    dropUnsaved(key);
   } else {
     entry.failedKind = result;
+    entry.build = () => value;
     if (result === 'full') armRetry();
   }
 }
@@ -247,6 +284,9 @@ function noteWriteSucceeded(kind: CacheFailureKind | undefined): void {
   _retryAttempt = 0;
 }
 
+// The retry budget (RETRY_DELAYS_MS) is global across entries, not per key: one
+// timer retries every unsaved entry, and the budget resets only when no entry is
+// left failing with the kind that consumed it.
 function armRetry(): void {
   if (_retryTimer || _retryAttempt >= RETRY_DELAYS_MS.length) return;
   const delay = RETRY_DELAYS_MS[_retryAttempt++];
@@ -358,13 +398,18 @@ function writeCache(group: string, key: string, value: unknown): 'ok' | 'skipped
 // Save helpers
 // ---------------------------------------------------------------------------
 
-/** Persist messages for a specific session (per-session debounce) */
+/**
+ * Persist messages for a specific session (per-session debounce). The newest
+ * state lives until it is written or cleared (clearPersistedSession /
+ * clearPersistedState). Writes are throttled: at most one per session per 500 ms.
+ */
 export function persistSessionMessages(sessionId: string, messages: ChatMessage[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = sessionMessagesKey(sessionId);
   // Newest state wins; a failed write keeps it for the retry (#9699).
-  setUnsaved(key, 'messages', () => messages.slice(-MAX_MESSAGES).map(stripLargeData));
-  getMessagePersister(sessionId).schedule(() => attemptWrite(key));
+  const persister = getMessagePersister(sessionId);
+  setUnsaved(key, 'messages', persister, () => messages.slice(-MAX_MESSAGES).map(stripLargeData));
+  persister.schedule(() => attemptWrite(key));
 }
 
 /** Persist the active view mode */
@@ -845,7 +890,7 @@ export function loadPersistedSessionTabOrder(): string[] {
 export function persistSessionList(sessions: SessionInfo[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = scopedKey(KEY_SESSION_LIST);
-  setUnsaved(key, 'session list', () => sessions);
+  setUnsaved(key, 'session list', _sessionListPersister, () => sessions);
   _sessionListPersister.schedule(() => attemptWrite(key));
 }
 
@@ -931,6 +976,9 @@ export function loadAllSessionMessages(
 
 /** Clear persisted data for a specific destroyed/timed-out session */
 export function clearPersistedSession(sessionId: string): void {
+  // Drop unsaved state and any scheduled write first, or a retry would put the
+  // conversation back after it was deleted.
+  discardUnsaved([sessionMessagesKey(sessionId)]);
   try {
     localStorage.removeItem(sessionMessagesKey(sessionId));
   } catch {
@@ -944,6 +992,9 @@ export function clearPersistedSession(sessionId: string): void {
  * Global settings (theme, view mode, sidebar width) are preserved.
  */
 export function clearPersistedState(): void {
+  // Same scope as the removal below: unsaved cache entries are never global keys.
+  const unsavedPrefix = _serverScope ? `${KEY_PREFIX}${_serverScope}_` : KEY_PREFIX;
+  discardUnsaved([..._unsaved.keys()].filter((k) => k.startsWith(unsavedPrefix)));
   try {
     const keysToRemove: string[] = [];
     // If scoped, only clear keys belonging to this server

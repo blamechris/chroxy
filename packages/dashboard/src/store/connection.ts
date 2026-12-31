@@ -7247,6 +7247,11 @@ useConnectionStore.subscribe((state) => {
       persistSessionMessages(sessionId, ss.messages);
     }
   }
+  // Drop references for sessions that are gone (removed, logout, scope reset) so their
+  // message arrays, image data included, are not retained.
+  for (const sessionId of Object.keys(_prevMessageRefs)) {
+    if (!(sessionId in state.sessionStates)) delete _prevMessageRefs[sessionId];
+  }
 
   // Persist session list when it changes (reference equality — catches renames, model changes, etc.)
   if (state.sessions !== _prevSessions) {
