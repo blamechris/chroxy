@@ -1000,6 +1000,7 @@ describe('PermissionManager', () => {
         request: (manager, signal, options) => manager.requestMcpTrust({ name: 'test', command: 'true' }, options),
         destroyedResult: false,
         cancelledResult: false,
+        answeredResults: { allow: true, deny: false },
       },
       {
         name: 'ordinary permission',
@@ -1007,17 +1008,65 @@ describe('PermissionManager', () => {
         request: (manager, signal) => manager.handlePermission('Bash', { command: 'ls' }, signal, 'approve'),
         destroyedResult: { behavior: 'deny', message: 'Message completed' },
         cancelledResult: { behavior: 'deny', message: 'Request cancelled', cancelledByAbort: true },
+        answeredResults: {
+          allow: { behavior: 'allow', updatedInput: { command: 'ls' } },
+          deny: { behavior: 'deny', message: 'User denied' },
+        },
       },
       {
         name: 'user question',
         event: 'user_question',
-        request: (manager, signal) => manager.handlePermission('AskUserQuestion', { questions: [] }, signal, 'approve', undefined, 'toolu_question'),
+        request: (manager, signal) => manager.handlePermission('AskUserQuestion', { questions: [{ question: 'Proceed?' }] }, signal, 'approve', undefined, 'toolu_question'),
         destroyedResult: { behavior: 'deny', message: 'Message completed' },
         cancelledResult: { behavior: 'deny', message: 'Cancelled', cancelledByAbort: true },
+        answeredResults: {
+          yes: {
+            behavior: 'allow',
+            updatedInput: { questions: [{ question: 'Proceed?' }], answers: { 'Proceed?': 'yes' } },
+          },
+        },
       },
     ]
 
     for (const path of paths) {
+      for (const [answer, expectedResult] of Object.entries(path.answeredResults)) {
+        it(`${path.name} preserves a synchronous ${answer} answer during its prompt emit`, async (t) => {
+          t.mock.timers.enable({ apis: ['setTimeout'] })
+          const setTimer = t.mock.method(globalThis, 'setTimeout')
+          const resolved = []
+          let settle
+          pm.on('permission_resolved', (data) => resolved.push(data))
+          pm.on(path.event, (payload) => {
+            const pending = path.event === 'user_question'
+              ? pm._pendingUserAnswer
+              : pm._pendingPermissions.get(payload.requestId)
+            // Spy on the resolver itself: Promise observers hide repeated calls.
+            settle = t.mock.method(pending, 'resolve')
+            if (path.event === 'user_question') {
+              pm.respondToQuestion(answer, undefined, payload.toolUseId)
+            } else {
+              assert.equal(pm.respondToPermission(payload.requestId, answer), true)
+            }
+          })
+
+          const request = path.request(pm)
+          assert.deepEqual(await request, expectedResult)
+          assert.equal(settle.mock.callCount(), 1, 'the answer settles exactly once')
+          assert.equal(resolved.length, 1, 'the answer emits exactly one resolution')
+          assert.doesNotThrow(() => t.mock.timers.tick(300_001))
+          assert.deepEqual(await request, expectedResult, 'the original answer survives the deadline')
+          assert.equal(settle.mock.callCount(), 1, 'the deadline cannot settle the answer again')
+          assert.equal(resolved.length, 1, 'the deadline cannot emit another resolution')
+          assert.equal(setTimer.mock.callCount(), 0, 'no timeout is armed after a synchronous answer')
+          assert.equal(pm._permissionTimers.size, 0, 'no permission timers remain after the deadline')
+          assert.equal(pm._questionTimer, null, 'no question timer remains after the deadline')
+          assert.equal(pm._pendingPermissions.size, 0)
+          assert.equal(pm._pendingUserAnswer, null)
+          assert.equal(pm._lastPermissionData.size, 0)
+          assert.equal(pm._waitingForAnswer, false)
+        })
+      }
+
       it(`${path.name} settles even when requested after destruction`, async (t) => {
         t.mock.timers.enable({ apis: ['setTimeout'] })
         const setTimer = t.mock.method(globalThis, 'setTimeout')

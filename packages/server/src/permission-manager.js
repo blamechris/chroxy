@@ -1898,7 +1898,7 @@ export class PermissionManager extends EventEmitter {
         this._pendingPermissions.delete(requestId)
         this._lastPermissionData.delete(requestId)
         pending.resolve({ behavior: 'deny', message: 'Request cancelled' })
-        this.emit('permission_resolved', { requestId, decision: 'deny', reason: 'cleared', resolvedBy: RESOLVED_BY.cleared })
+        this.emit('permission_resolved', { requestId, decision: 'deny', reason: 'cleared', resolvedBy: resolvedByForReason('cleared') })
         return
       }
 
