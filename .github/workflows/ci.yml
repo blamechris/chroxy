@@ -1462,19 +1462,23 @@ jobs:
 
   desktop-tests:
     name: Desktop Rust Tests
-    # Runs on the self-hosted macOS runner (Apple Silicon) to avoid GitHub-hosted
-    # macOS minutes (billed at 10x ubuntu). SECURITY: this repo is public, so the
-    # job is gated to same-repo events only — fork PRs must NOT execute on the
-    # self-hosted host. A fork PR touching desktop code simply skips this job
-    # (maintainer can validate it locally / on a hosted re-run if needed).
+    # TRIAL (draft PR, not for merge as is): measures this job on GitHub-hosted
+    # macOS (macos-15, Apple Silicon), which is free for a public repo, instead of
+    # the self-hosted MacBook. The same-repo `if:` is kept for the trial.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 15
+    runs-on: macos-15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: packages/desktop/src-tauri
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -1525,8 +1529,8 @@ jobs:
           NODE_OPTIONS: --test-reporter=tap
         run: |
           set -o pipefail
-          node scripts/__tests__/derive-server-lockfile.test.mjs | tee /tmp/chroxy-derive-lockfile.tap
-          node ../../scripts/lib/assert-test-count.mjs --min 19 cat /tmp/chroxy-derive-lockfile.tap > /dev/null
+          node scripts/__tests__/derive-server-lockfile.test.mjs | tee "$RUNNER_TEMP/chroxy-derive-lockfile.tap"
+          node ../../scripts/lib/assert-test-count.mjs --min 19 cat "$RUNNER_TEMP/chroxy-derive-lockfile.tap" > /dev/null
 
       - name: Run find-macho.mjs tests
         # #7986 — the extension-less Mach-O detector that closes the hole in
@@ -1555,8 +1559,8 @@ jobs:
           NODE_OPTIONS: --test-reporter=tap
         run: |
           set -o pipefail
-          node scripts/__tests__/find-macho.test.mjs | tee /tmp/chroxy-find-macho.tap
-          node ../../scripts/lib/assert-test-count.mjs --min 36 cat /tmp/chroxy-find-macho.tap > /dev/null
+          node scripts/__tests__/find-macho.test.mjs | tee "$RUNNER_TEMP/chroxy-find-macho.tap"
+          node ../../scripts/lib/assert-test-count.mjs --min 36 cat "$RUNNER_TEMP/chroxy-find-macho.tap" > /dev/null
 
       - name: Prove npm ci accepts the derived server lockfile (#7985)
         # Stages packages/server/package.json and derives the lockfile with the
