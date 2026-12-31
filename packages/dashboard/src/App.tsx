@@ -3258,7 +3258,7 @@ export function App() {
           </div>
         )}
 
-        <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} onAcknowledge={failedRestoreActionsSupported ? () => sendFailedRestoreAction('acknowledge', { all: true }) : undefined} />
+        <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} onAcknowledge={failedRestoreActionsSupported && startupRestoreReport?.failedRestoreIds ? () => sendFailedRestoreAction('acknowledge', { ids: startupRestoreReport.failedRestoreIds! }) : undefined} />
 
         {/* #5821 — billing-canary warnings (silent metered default; claude-tui
             reclassification tripwire) during the 2026-06-15 credit window. */}

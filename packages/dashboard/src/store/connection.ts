@@ -2417,12 +2417,17 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     return false;
   },
 
-  // The action protocol has no request id: serialize actions on this socket.
-  sendFailedRestoreAction: (action, target): boolean => {
+  // Serialize recovery actions, correlating errors and late replies by request id.
+  sendFailedRestoreAction: (action, target, totals): boolean => {
     const { socket, serverCapabilities, failedRestoreActionPending } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreActions !== true || failedRestoreActionPending) return false;
-    set({ failedRestoreActionPending: { action, ...target }, failedRestoreActionResult: null });
-    wsSend(socket, { type: 'failed_restore_action', action, ...target });
+    const requestId = `failed-restore-${nextMessageId()}`;
+    set({ failedRestoreActionPending: { action, sessionId: 'sessionId' in target ? target.sessionId : undefined, all: 'all' in target ? target.all : undefined, requestId, totals }, ...(totals ? {} : { failedRestoreActionResult: null }) });
+    if (!wsSend(socket, { type: 'failed_restore_action', action, ...target, requestId })) {
+      set({ failedRestoreActionPending: null });
+      get().requestFailedRestores();
+      return false;
+    }
     return true;
   },
 
@@ -7251,3 +7256,22 @@ if (typeof document !== 'undefined') {
     }
   });
 }
+
+// One bounded timer follows the pending marker, so every settlement/reset/socket
+// close cancels it. A lost reply must not disable recovery controls indefinitely.
+let failedRestoreActionTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.failedRestoreActionPending === previous.failedRestoreActionPending) return;
+  if (failedRestoreActionTimer !== null) clearTimeout(failedRestoreActionTimer);
+  failedRestoreActionTimer = null;
+  const pending = state.failedRestoreActionPending;
+  if (!pending) return;
+  failedRestoreActionTimer = setTimeout(() => {
+    if (useConnectionStore.getState().failedRestoreActionPending !== pending) return;
+    useConnectionStore.setState({
+      failedRestoreActionPending: null,
+      failedRestoreActionResult: { action: pending.action, ok: false, count: pending.totals?.count ?? 0, kept: pending.totals?.kept ?? 0, failed: (pending.totals?.failed ?? 0) + 1, code: 'FAILED_RESTORE_ACTION_TIMEOUT', message: 'The recovery action timed out. Refresh and try again.' },
+    });
+    useConnectionStore.getState().requestFailedRestores();
+  }, 30_000);
+});

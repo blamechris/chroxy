@@ -33,7 +33,7 @@ beforeEach(() => {
     failedRestoreActionPending: null, failedRestoreActionResult: null,
   })
 })
-afterEach(() => { stopHeartbeat(); useConnectionStore.setState({ socket: null, failedRestoreActionPending: null }) })
+afterEach(() => { vi.useRealTimers(); stopHeartbeat(); useConnectionStore.setState({ socket: null, failedRestoreActionPending: null }) })
 
 it('sends row actions only with the capability and a live socket; serializes requests', () => {
   const send = useConnectionStore.getState().sendFailedRestoreAction
@@ -42,7 +42,7 @@ it('sends row actions only with the capability and a live socket; serializes req
   expect(sent).toEqual([])
   useConnectionStore.setState({ serverCapabilities: { failedRestoreActions: true } })
   expect(send('acknowledge', { sessionId: A })).toBe(true)
-  expect(sent).toEqual([{ type: 'failed_restore_action', action: 'acknowledge', sessionId: A }])
+  expect(sent).toEqual([{ type: 'failed_restore_action', action: 'acknowledge', sessionId: A, requestId: expect.any(String) }])
   expect(send('discard', { all: true })).toBe(false)
   result({ action: 'acknowledge', count: 1, remaining: undefined })
   expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
@@ -82,4 +82,61 @@ it('disconnect cancels the bulk continuation so a later result cannot archive mo
   expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
   result()
   expect(sent.filter(m => m.type === 'failed_restore_action')).toHaveLength(1)
+})
+
+it('accumulates bulk totals across batches, retains kept entries, and stops on an error', () => {
+  useConnectionStore.getState().sendFailedRestoreAction('discard', { all: true })
+  result({ count: 20, kept: 1, remaining: 10 })
+  expect(useConnectionStore.getState().failedRestoreActionResult).toMatchObject({ count: 20, kept: 1, failed: 0 })
+  expect(useConnectionStore.getState().failedRestoreActionPending?.all).toBe(true)
+  // The next response includes the previous kept entry plus two newly kept ones.
+  result({ ok: false, count: 7, kept: 3, remaining: 2, code: 'FAILED_RESTORE_ARCHIVE_FAILED' })
+  expect(useConnectionStore.getState().failedRestoreActionResult).toMatchObject({ ok: false, count: 27, kept: 3, failed: 1, remaining: 2, code: 'FAILED_RESTORE_ARCHIVE_FAILED' })
+  expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
+  expect(sent.filter(m => m.type === 'failed_restore_action')).toHaveLength(2)
+})
+
+it('returns false and clears pending when socket.send throws', () => {
+  useConnectionStore.setState({ socket: { readyState: WebSocket.OPEN, send: () => { throw new Error('fixture socket closed') } } as unknown as WebSocket })
+  expect(useConnectionStore.getState().sendFailedRestoreAction('acknowledge', { ids: [A] })).toBe(false)
+  expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
+  expect(sent.filter(m => m.type === 'failed_restore_action')).toHaveLength(0)
+})
+
+for (const type of ['rate_limited', 'error', 'server_error']) {
+  it(`clears pending on a correlated ${type}, refreshes, and ignores other requests`, () => {
+    useConnectionStore.getState().sendFailedRestoreAction('discard', { all: true })
+    const requestId = useConnectionStore.getState().failedRestoreActionPending!.requestId
+    handleMessage({ type, requestId: 'another-request', code: 'FIXTURE_ERROR', message: 'fixture refusal', retryAfterMs: 1 } as never, ctx() as never)
+    expect(useConnectionStore.getState().failedRestoreActionPending?.requestId).toBe(requestId)
+    handleMessage({ type, requestId, code: 'FIXTURE_ERROR', message: 'fixture refusal', retryAfterMs: 1 } as never, ctx() as never)
+    expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
+    expect(useConnectionStore.getState().failedRestoreActionResult).toMatchObject({ ok: false, count: 0, failed: 1 })
+    expect(sent[sent.length - 1]?.type).toBe('list_failed_restores')
+  })
+}
+
+it('times out after 30 seconds, refreshes, and ignores a late reply to an older request', () => {
+  vi.useFakeTimers()
+  useConnectionStore.getState().sendFailedRestoreAction('discard', { all: true })
+  const requestId = useConnectionStore.getState().failedRestoreActionPending!.requestId
+  vi.advanceTimersByTime(29_999)
+  expect(useConnectionStore.getState().failedRestoreActionPending).not.toBeNull()
+  vi.advanceTimersByTime(1)
+  expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
+  expect(useConnectionStore.getState().failedRestoreActionResult?.code).toBe('FAILED_RESTORE_ACTION_TIMEOUT')
+  expect(sent[sent.length - 1]?.type).toBe('list_failed_restores')
+  useConnectionStore.getState().sendFailedRestoreAction('acknowledge', { ids: [A] })
+  result({ requestId })
+  expect(useConnectionStore.getState().failedRestoreActionPending?.action).toBe('acknowledge')
+})
+
+it('cancels the timeout when an action settles', () => {
+  vi.useFakeTimers()
+  useConnectionStore.getState().sendFailedRestoreAction('discard', { all: true })
+  result({ remaining: 0, count: 1 })
+  const length = sent.length
+  vi.advanceTimersByTime(30_000)
+  expect(sent).toHaveLength(length)
+  expect(useConnectionStore.getState().failedRestoreActionResult).toMatchObject({ ok: true, count: 1 })
 })

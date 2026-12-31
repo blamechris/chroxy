@@ -2008,8 +2008,8 @@ export interface ConnectionState {
   failedRestores: ServerFailedRestoresListMessage | null;
   /** #7625: a `list_failed_restores` is in flight (survey-tab loading flag). */
   failedRestoresLoading: boolean;
-  failedRestoreActionPending: { action: 'acknowledge' | 'discard'; sessionId?: string; all?: true } | null;
-  failedRestoreActionResult: { action?: 'acknowledge' | 'discard'; ok: boolean; count: number; kept?: number; remaining?: number; code?: string; message?: string } | null;
+  failedRestoreActionPending: { action: 'acknowledge' | 'discard'; sessionId?: string; all?: true; requestId: string; totals?: { count: number; kept: number; failed: number } } | null;
+  failedRestoreActionResult: { action?: 'acknowledge' | 'discard'; ok: boolean; count: number; kept?: number; failed?: number; remaining?: number; code?: string; message?: string } | null;
   /** #7625: sessionIds with a retry in flight, mirroring byokPoolActioningIds. */
   retryingRestoreIds: Set<string>;
   /** #7625: last retry outcome per sessionId, mirroring byokPoolActionResults. */
@@ -2774,7 +2774,7 @@ export interface ConnectionState {
   requestByokPoolStatus: () => boolean;
   /** #7625: ask the daemon for the parked failed-restore roster. */
   requestFailedRestores: () => boolean;
-  sendFailedRestoreAction: (action: 'acknowledge' | 'discard', target: { sessionId: string } | { all: true }) => boolean;
+  sendFailedRestoreAction: (action: 'acknowledge' | 'discard', target: { sessionId: string } | { ids: string[] } | { all: true }, totals?: { count: number; kept: number; failed: number }) => boolean;
   /** #7625: retry one parked failed restore. */
   sendRetryFailedRestore: (sessionId: string) => boolean;
   /**

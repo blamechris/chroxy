@@ -362,6 +362,7 @@ export const StartupRestoreReportSchema = z.object({
   id: z.string().regex(/^[0-9a-f]{32}$/),
   archivedInactive: z.number().int().nonnegative().safe(),
   failedRestore: z.number().int().nonnegative().safe(),
+  failedRestoreIds: z.array(z.string().min(1).max(256)).optional(),
   unavailableDirectory: z.number().int().nonnegative().safe(),
 }).strict().refine(report => (report.archivedInactive > 0 || report.failedRestore > 0) &&
   report.unavailableDirectory <= report.failedRestore)
@@ -626,6 +627,7 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
  */
 export const ServerFailedRestoreActionResultSchema = z.object({
   type: z.literal('failed_restore_action_result'),
+  requestId: z.string().min(1).max(200).optional(),
   action: z.enum(['acknowledge', 'discard']).optional(),
   sessionId: z.string().optional(),
   ok: z.boolean(),

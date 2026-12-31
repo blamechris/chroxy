@@ -28,7 +28,7 @@ const SESSION_ID_MAX_CHARS = 256
  * nothing the daemon spawns or reads: it names parked entries the daemon wrote
  * itself, and a discard drops an entry only once the archive holds its history.
  *
- * Exactly one of `sessionId` / `all: true` (the protocol schema enforces it; this
+ * Exactly one of `sessionId` / `ids` (acknowledge only) / `all: true` (the protocol schema enforces it; this
  * re-checks because the handler is the enforcement point for a message that
  * bypassed schema validation). The reply is always one
  * `failed_restore_action_result`, so the caller never waits on a reply that never
@@ -43,6 +43,7 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
   const sessionId = sessionIdTooLong ? '' : rawSessionId
   const reply = (body) => ctx.transport.send(ws, {
     type: 'failed_restore_action_result',
+    ...(typeof msg?.requestId === 'string' && msg.requestId.length > 0 && msg.requestId.length <= 200 ? { requestId: msg.requestId } : {}),
     ...(action ? { action } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...body,
@@ -58,18 +59,21 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
     return
   }
   const all = msg?.all === true
-  if (!action || sessionIdTooLong || (sessionId !== '') === all) {
+  const ids = msg?.ids
+  const hasIds = ids !== undefined
+  const invalidIds = hasIds && (action !== 'acknowledge' || !Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id || id.length > SESSION_ID_MAX_CHARS))
+  if (!action || sessionIdTooLong || invalidIds || Number(sessionId !== '') + Number(hasIds) + Number(all) !== 1) {
     reply({
       ok: false,
       count: 0,
       code: 'FAILED_RESTORE_ACTION_INVALID',
-      message: `failed_restore_action requires an action of "acknowledge" or "discard" and exactly one of sessionId (at most ${SESSION_ID_MAX_CHARS} characters) or all: true`,
+      message: `failed_restore_action requires an action of "acknowledge" or "discard" and exactly one of sessionId (at most ${SESSION_ID_MAX_CHARS} characters) or ids (acknowledge only) or all: true`,
     })
     return
   }
   const sm = ctx.sessions.sessionManager
   const previousReport = sm.getStartupRestoreReport?.()
-  const target = all ? { all: true } : { sessionId }
+  const target = all ? { all: true } : hasIds ? { ids } : { sessionId }
   const result = action === 'acknowledge'
     ? (typeof sm.acknowledgeFailedRestores === 'function' ? sm.acknowledgeFailedRestores(target) : { ok: false, count: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
     : (typeof sm.discardFailedRestores === 'function' ? sm.discardFailedRestores(target) : { ok: false, count: 0, kept: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ClientMessageSchema, FailedRestoreActionSchema, ServerFailedRestoreActionResultSchema } from '@chroxy/protocol'
 import { SessionManager } from '../src/session-manager.js'
+import { WsServer } from '../src/ws-server.js'
 import { failedRestoreHandlers } from '../src/handlers/failed-restore-handlers.js'
 import { handleSessionMessage } from '../src/ws-message-handlers.js'
 import { BOUND_DENIED_MESSAGE_TYPES } from '../src/bound-client-policy.js'
@@ -187,6 +188,72 @@ describe('#9956 failed restore sibling refresh', () => {
       assert.equal(received.get(sibling)[1].startupRestoreReport.failedRestore, 0)
       assert.equal(received.get(origin).length, 3, 'caller also gets server truth after its result')
       for (const ws of [bound, principal, unauth, closed]) assert.equal(received.get(ws).length, 0)
+    })
+  }
+})
+
+describe('displayed failed-restore acknowledgement (C)', () => {
+  it('acknowledges only the ids in the displayed report when another failure arrives before dismissal', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-dismiss-snapshot-'))
+    const sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
+    try {
+      const first = 'a'.repeat(32)
+      const second = 'b'.repeat(32)
+      const park = id => sm._failedRestores.set(id, { saved: { id, name: id, provider: 'codex', history: [] }, failureId: id, replayed: true, error: new Error('fixture') })
+      park(first)
+      const displayed = sm.getStartupRestoreReport()
+      assert.deepEqual(displayed.failedRestoreIds, [first])
+      park(second)
+      const sent = []
+      const msg = { type: 'failed_restore_action', action: 'acknowledge', ids: displayed.failedRestoreIds, requestId: 'dismiss-snapshot' }
+      assert.equal(FailedRestoreActionSchema.safeParse(msg).success, true)
+      handle({}, hostClient(), msg, { transport: { send: (_ws, m) => sent.push(m) }, sessions: { sessionManager: sm } })
+      assert.equal(ServerFailedRestoreActionResultSchema.parse(sent[0]).requestId, 'dismiss-snapshot')
+      assert.equal(sent[0].count, 1)
+      assert.deepEqual(sm.getFailedRestores().map(r => [r.sessionId, r.acknowledged]), [[first, true], [second, false]])
+      assert.deepEqual(sm.getStartupRestoreReport().failedRestoreIds, [second])
+    } finally {
+      sm.destroyAll()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('validates the ids target and rejects mixed targets or discard ids before acting', () => {
+    for (const extra of [{ ids: ['a'], sessionId: 'b' }, { ids: ['a'], all: true }, { ids: [''] }, { ids: ['a'.repeat(257)] }, { ids: 'a' }]) {
+      const msg = { type: 'failed_restore_action', action: 'acknowledge', ...extra }
+      assert.equal(FailedRestoreActionSchema.safeParse(msg).success, false)
+      const { ctx, calls, sent } = stubCtx()
+      handle({}, hostClient(), msg, ctx)
+      assert.deepEqual(calls, [])
+      assert.equal(sent[0].code, 'FAILED_RESTORE_ACTION_INVALID')
+    }
+    const msg = { type: 'failed_restore_action', action: 'discard', ids: ['a'] }
+    assert.equal(FailedRestoreActionSchema.safeParse(msg).success, false)
+    const { ctx, calls } = stubCtx()
+    handle({}, hostClient(), msg, ctx)
+    assert.deepEqual(calls, [])
+  })
+})
+
+describe('failed restore request correlation (D)', () => {
+  for (const rejection of ['rate_limited', 'error', 'server_error']) {
+    it(`echoes requestId on an early ${rejection}`, async () => {
+      const { ctx, sent } = stubCtx()
+      const ws = {}
+      const client = hostClient()
+      const clients = new Map([[ws, { ...client, authenticated: true }]])
+      ctx.sessions.sessionManager.acknowledgeFailedRestores = () => { throw new Error('fixture handler failure') }
+      const server = {
+        clients, _authCtx: { clients },
+        _rateLimiter: { check: () => ({ allowed: rejection !== 'rate_limited', retryAfterMs: 10 }) },
+        _send: (_ws, m) => sent.push(m), _sendPreviewRefusal() {},
+        sessionManager: ctx.sessions.sessionManager, _handlerCtx: ctx,
+      }
+      const msg = { type: 'failed_restore_action', action: rejection === 'error' ? 'invalid' : 'acknowledge', all: true, requestId: 'failed-restore-correlated' }
+      await WsServer.prototype._handleMessage.call(server, ws, msg)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].type, rejection)
+      assert.equal(sent[0].requestId, msg.requestId)
     })
   }
 })

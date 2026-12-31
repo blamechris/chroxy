@@ -380,6 +380,7 @@ export declare const StartupRestoreReportSchema: z.ZodObject<{
     id: z.ZodString;
     archivedInactive: z.ZodNumber;
     failedRestore: z.ZodNumber;
+    failedRestoreIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
     unavailableDirectory: z.ZodNumber;
 }, z.core.$strict>;
 export type StartupRestoreReport = z.infer<typeof StartupRestoreReportSchema>;
@@ -547,6 +548,7 @@ export declare const ServerSessionListSchema: z.ZodObject<{
         id: z.ZodString;
         archivedInactive: z.ZodNumber;
         failedRestore: z.ZodNumber;
+        failedRestoreIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
         unavailableDirectory: z.ZodNumber;
     }, z.core.$strict>>;
 }, z.core.$strip>;
@@ -1053,6 +1055,7 @@ export declare const ServerRetryFailedRestoreResultSchema: z.ZodObject<{
  */
 export declare const ServerFailedRestoreActionResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"failed_restore_action_result">;
+    requestId: z.ZodOptional<z.ZodString>;
     action: z.ZodOptional<z.ZodEnum<{
         acknowledge: "acknowledge";
         discard: "discard";

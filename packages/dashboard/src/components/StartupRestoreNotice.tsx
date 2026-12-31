@@ -23,7 +23,7 @@ export function StartupRestoreNotice({ report, onOpen, onAcknowledge }: {
   onAcknowledge?: () => boolean
 }) {
   const [dismissed, setDismissed] = useState(readDismissed)
-  if (!report || (!report.archivedInactive && !report.failedRestore) || dismissed.includes(report.id)) return null
+  if (!report || (!report.archivedInactive && !report.failedRestore && !report.unavailableDirectory) || dismissed.includes(report.id)) return null
   const { archivedInactive, failedRestore, unavailableDirectory } = report
   const messages = []
   if (archivedInactive) {

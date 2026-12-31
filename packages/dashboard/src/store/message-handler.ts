@@ -5261,6 +5261,20 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     return;
   }
 
+  const failedRestorePending = get().failedRestoreActionPending;
+  if (failedRestorePending && msg.requestId === failedRestorePending.requestId &&
+      ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type)) {
+    set({ failedRestoreActionPending: null, failedRestoreActionResult: {
+      action: failedRestorePending.action, ok: false,
+      count: failedRestorePending.totals?.count ?? 0, kept: failedRestorePending.totals?.kept ?? 0,
+      failed: (failedRestorePending.totals?.failed ?? 0) + 1,
+      code: typeof msg.code === 'string' ? msg.code : msg.type,
+      message: typeof msg.message === 'string' ? msg.message : 'The recovery action could not be completed.',
+    } });
+    get().requestFailedRestores();
+    return;
+  }
+
   if (['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type) &&
       get().settleChatOpenError(msg.requestId)) return;
 
@@ -8165,12 +8179,22 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       break;
     }
     case 'failed_restore_action_result': {
-      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreActionResult']> & { action?: string; sessionId?: string };
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreActionResult']> & { requestId?: string; sessionId?: string };
       const pending = get().failedRestoreActionPending;
-      set({ failedRestoreActionPending: null, failedRestoreActionResult: reply });
+      // Legacy servers can reply without an id; modern late replies must never
+      // settle a newer action or restart a cancelled bulk operation.
+      if (!pending || (reply.requestId && reply.requestId !== pending.requestId)) break;
+      const totals = {
+        count: (pending.totals?.count ?? 0) + reply.count,
+        // The server recounts previously kept entries on each bulk call.
+        // They are never retried by this loop, so kept is a cumulative roster.
+        kept: Math.max(pending.totals?.kept ?? 0, reply.kept ?? 0),
+        failed: (pending.totals?.failed ?? 0) + (reply.ok ? 0 : 1),
+      };
+      set({ failedRestoreActionPending: null, failedRestoreActionResult: { ...reply, ...totals } });
       get().requestFailedRestores();
-      if (pending?.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && (reply.remaining ?? 0) > 0) {
-        get().sendFailedRestoreAction('discard', { all: true });
+      if (pending.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && (reply.remaining ?? 0) > 0) {
+        get().sendFailedRestoreAction('discard', { all: true }, totals);
       }
       break;
     }

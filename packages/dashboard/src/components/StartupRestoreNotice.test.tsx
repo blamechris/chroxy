@@ -28,7 +28,7 @@ it('keeps a dismissed startup report quiet on reconnect and after a reload', () 
 })
 
 
-it('acknowledges all on supported dismiss, and keeps the notice if it cannot send', () => {
+it('acknowledges the displayed report on supported dismiss, and keeps the notice if it cannot send', () => {
   const acknowledge = vi.fn(() => false)
   render(<StartupRestoreNotice report={report} onOpen={vi.fn()} onAcknowledge={acknowledge} />)
   fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
@@ -41,5 +41,13 @@ it('acknowledges all on supported dismiss, and keeps the notice if it cannot sen
 
 it('hides a refreshed report with no remaining failures or archives', () => {
   render(<StartupRestoreNotice report={{ ...report, failedRestore: 0, archivedInactive: 0, unavailableDirectory: 0 }} onOpen={vi.fn()} />)
+  expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+})
+
+it('shows and dismisses a report containing only unavailable directories', () => {
+  render(<StartupRestoreNotice report={{ ...report, archivedInactive: 0, failedRestore: 0, unavailableDirectory: 1 }} onOpen={vi.fn()} />)
+  expect(screen.getByTestId('startup-restore-notice')).toBeVisible()
+  expect(screen.getByRole('status')).toHaveTextContent('A working directory was unavailable.')
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
   expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
 })

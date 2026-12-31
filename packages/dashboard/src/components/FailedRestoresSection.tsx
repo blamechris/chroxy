@@ -103,6 +103,7 @@ export function FailedRestoresSection() {
       {supported && actionResult && (
         <p role="status" className="fr-empty">
           {actionResult.count} {actionResult.action === 'acknowledge' ? 'acknowledged' : 'archived'}.
+          {!!actionResult.failed && ` ${actionResult.failed} failed request(s).`}
           {!!actionResult.kept && ` ${actionResult.kept} kept parked; their preserved history and worktrees remain available.`}
           {actionResult.code && ` ${actionResult.code}: ${actionResult.message ?? ({
             FAILED_RESTORE_ARCHIVE_SKIPPED: 'Archiving is disabled or the history exceeds the archive size limit. Enable archiving or increase the limit, then archive the row again.',

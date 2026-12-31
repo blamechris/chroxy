@@ -439,6 +439,29 @@ export class SessionArchive {
   }
 
   /**
+   * Confirm a snapshot has a readable record AFTER retention. Unlike dedupe,
+   * tombstones and pending jobs cannot satisfy this check. Read the file rather
+   * than trusting either the index or the paging cache before a source is lost.
+   */
+  hasRetainedSnapshot(saved) {
+    try {
+      this._ensureLoaded()
+      this._sweep()
+      const probe = metaFrom(saved, { archiveId: '0'.repeat(32), reason: 'closed', archivedAt: this._now(), bytes: 0 })
+      if (!probe) return false
+      const candidate = { sessionId: probe.sessionId, lastActivityAt: probe.lastActivityAt, length: probe.historyLength }
+      return this._index.some(row => {
+        if (!snapshotCovers({ sessionId: row.sessionId, lastActivityAt: row.lastActivityAt, length: rowSourceLength(row) }, candidate)) return false
+        const retained = this._deriveMeta(row.archiveId)
+        return retained !== null && snapshotCovers({ sessionId: retained.sessionId, lastActivityAt: retained.lastActivityAt, length: rowSourceLength(retained) }, candidate)
+      })
+    } catch (err) {
+      log.warn(`Could not confirm retained archive: ${errTag(err)}`)
+      return false
+    }
+  }
+
+  /**
    * Archive one ended session (synchronous).
    * @param {object} saved
    * @param {string} [reason='closed']

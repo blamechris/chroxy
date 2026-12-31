@@ -1694,8 +1694,11 @@ export const FailedRestoreActionSchema = z.object({
     type: z.literal('failed_restore_action'),
     action: z.enum(['acknowledge', 'discard']),
     sessionId: z.string().min(1).max(256).optional(),
+    ids: z.array(z.string().min(1).max(256)).optional(),
     all: z.boolean().optional(),
-}).refine((m) => (m.sessionId !== undefined) !== (m.all === true), { message: 'failed_restore_action requires exactly one of sessionId or all: true' });
+    requestId: z.string().min(1).max(200).optional(),
+}).refine((m) => Number(m.sessionId !== undefined) + Number(m.ids !== undefined) + Number(m.all === true) === 1 &&
+    (m.ids === undefined || m.action === 'acknowledge'), { message: 'failed_restore_action requires exactly one of sessionId, ids (acknowledge only), or all: true' });
 // Provider-neutral session archive (the generalisation of #8860's failed-restore
 // reader to EVERY ended session). The history chroxy holds for a session that
 // left the live set is kept as a compressed record; these three requests list,

@@ -88,6 +88,7 @@ describe('SessionManager._pruneStaleFailedRestores (swarm-audit leak fix)', () =
       sm._failedRestores.set(outcome, { saved: { id: outcome, name: outcome, lastActivityAt: Date.now() - 40 * 86400000, history: [{ content: 'preserved' }] }, error: new Error('parked') })
     }
     sm._archiveSaved = saved => saved.id
+    sm._sessionArchive.hasRetainedSnapshot = saved => ['archived', 'duplicate'].includes(saved.id)
     assert.equal(sm._pruneStaleFailedRestores(), 2)
     assert.deepEqual([...sm._failedRestores.keys()], ['skipped', 'failed'])
   })
