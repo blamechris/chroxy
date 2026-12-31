@@ -225,6 +225,28 @@ describe('Task never promotes a cancelled child\'s partial reply to success (#10
     assert.match(plain.result.content, /^Subagent terminated \(user_stop\)\./)
   })
 
+  it('a non-fatal warning does not hide the real provider failure', { timeout: 3000 }, async (t) => {
+    const { result } = await runCutThenFail(t, {
+      failure: http500(),
+      cut: (parent, child) => {
+        child.emit('error', { message: 'Max tool rounds reached', code: 'MAX_TOOL_ROUNDS_REACHED', fatal: false })
+        parent.interrupt()
+      },
+    })
+    assert.ok(result.content.includes('provider temporarily unavailable'), 'real failure reported')
+    assert.ok(!result.content.includes('Max tool rounds reached'), 'warning not reported as the failure')
+  })
+
+  it('Stop plus HTTP 500 reads identically with and without an early destroy', { timeout: 3000 }, async (t) => {
+    const plain = await runCutThenFail(t, { failure: http500(), cut: (parent) => { parent.interrupt() } })
+    const early = await runCutThenFail(t, { failure: http500(), cut: (parent, child) => { parent.interrupt(); return child.destroy() } })
+    assert.equal(early.result.content, plain.result.content)
+    assert.equal(early.event.terminatedReason, plain.event.terminatedReason)
+    assert.match(plain.result.content, /^Subagent terminated \(user_stop\)\./)
+    assert.ok(plain.result.content.includes(PARTIAL))
+    assert.ok(plain.result.content.includes('Provider error: provider temporarily unavailable'))
+  })
+
   it('a completed child still returns its text as success', async (t) => {
     const parent = sessionFor(t)
     const events = capture(parent)

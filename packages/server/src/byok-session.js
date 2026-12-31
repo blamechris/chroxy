@@ -2539,7 +2539,7 @@ export class ClaudeByokSession extends BaseSession {
     let childCost = 0
     const childUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     let childError = null
-    // First non-ABORT error the child reported. Recorded at emit time so it
+    // First fatal, non-ABORT error the child reported. Recorded at emit time so it
     // survives child.destroy() removing the listeners before the error lands.
     let childProviderError = null
     let childTerminatedReason
@@ -2565,7 +2565,7 @@ export class ClaudeByokSession extends BaseSession {
 
     const emitChild = child.emit.bind(child)
     child.emit = (name, ...args) => {
-      if (name === 'error' && args[0]?.code !== 'ABORT' && !childProviderError) {
+      if (name === 'error' && args[0]?.code !== 'ABORT' && args[0]?.fatal !== false && !childProviderError) {
         childProviderError = args[0]?.message || 'subagent failed'
       }
       return emitChild(name, ...args)
@@ -2744,7 +2744,7 @@ export class ClaudeByokSession extends BaseSession {
     this._subagentCostThisTurn += childCost
 
     const summary = textChunks.join('').trim()
-    if (destroyedMidTurn || childTerminatedReason || (!childError && signal?.aborted)) {
+    if (destroyedMidTurn || childTerminatedReason || signal?.aborted) {
       // One wording for every cancellation, whether or not the child was
       // destroyed early. The parent's own Stop/teardown takes precedence over
       // the parent_stop the child observes in a cascade; a child destroyed on
@@ -2752,7 +2752,7 @@ export class ClaudeByokSession extends BaseSession {
       const terminatedReason = signal?.aborted ? this._toolAbortReason()
         : destroyedMidTurn ? (this._abortIsTeardownOrCascade() ? this._toolAbortReason() : 'session_teardown')
           : childTerminatedReason
-      const providerError = childProviderError || (childError && !childTerminatedReason ? childError : null)
+      const providerError = childProviderError
       return {
         content: `Subagent terminated (${terminatedReason}).${summary ? `\n\nPartial assistant output:\n${summary}` : ''}${providerError ? `\n\nProvider error: ${providerError}` : ''}`,
         isError: true,
