@@ -71,10 +71,15 @@ let _serverScope: string | null = null;
 
 /** Flush all pending debounced writes (call before changing scope) */
 export function flushPendingWrites(): void {
+  // #9699: the timers only cancel; the write itself is built from `_unsaved`,
+  // which holds the newest state per cache key and keeps an entry whose write
+  // failed. A flush after a failure (or a scope change) therefore retries the
+  // latest state instead of finding the consumed callback empty.
   for (const persister of Object.values(_messagePersisters)) {
-    persister.flush();
+    persister.cancel();
   }
-  _sessionListPersister.flush();
+  _sessionListPersister.cancel();
+  attemptUnsavedWrites();
 }
 
 /** Set the active server scope for persistence keys */
@@ -174,6 +179,83 @@ function createDebouncedPersist(delayMs: number): DebouncedPersister {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Unsaved state (#9699)
+//
+// A debounced write used to clear its pending callback before running it, so a
+// quota failure left nothing to retry and a flush found nothing to write. The
+// newest state per cache key now lives here until a write of it succeeds. The
+// retry always writes this entry, never an old callback's captured value, and
+// it only touches storage: nothing is sent over the network. The last good
+// cached value stays in storage untouched while a write is failing (setItem
+// throws before replacing it), and no other key is removed to make room.
+// ---------------------------------------------------------------------------
+
+interface UnsavedEntry {
+  group: string;
+  build: () => unknown;
+  /** Set once a write of this entry failed; cleared by a success. */
+  failedKind?: CacheFailureKind;
+}
+const _unsaved = new Map<string, UnsavedEntry>();
+
+/** Retry delays after a quota failure (space may be freed by the user). */
+const RETRY_DELAYS_MS = [2000, 10000, 30000];
+let _retryTimer: ReturnType<typeof setTimeout> | null = null;
+let _retryAttempt = 0;
+
+function setUnsaved(key: string, group: string, build: () => unknown): void {
+  const prev = _unsaved.get(key);
+  _unsaved.set(key, { group, build, failedKind: prev?.failedKind });
+}
+
+/** Try every unsaved entry once, against its newest state. */
+function attemptUnsavedWrites(): void {
+  for (const key of [..._unsaved.keys()]) attemptWrite(key);
+}
+
+function attemptWrite(key: string): void {
+  const entry = _unsaved.get(key);
+  if (!entry) return;
+  let value: unknown;
+  try {
+    value = entry.build();
+  } catch (err) {
+    console.warn('[persist] Debounced save failed:', err);
+    _unsaved.delete(key);
+    return;
+  }
+  const result = writeCache(entry.group, key, value);
+  if (result === 'ok') {
+    _unsaved.delete(key);
+    noteWriteSucceeded(entry.failedKind);
+  } else if (result === 'skipped') {
+    _unsaved.delete(key);
+  } else {
+    entry.failedKind = result;
+    if (result === 'full') armRetry();
+  }
+}
+
+/** Re-arm a failure kind once no unsaved entry is still failing with it. */
+function noteWriteSucceeded(kind: CacheFailureKind | undefined): void {
+  if (!kind) return;
+  for (const e of _unsaved.values()) {
+    if (e.failedKind === kind) return;
+  }
+  _reportedKinds.delete(kind);
+  _retryAttempt = 0;
+}
+
+function armRetry(): void {
+  if (_retryTimer || _retryAttempt >= RETRY_DELAYS_MS.length) return;
+  const delay = RETRY_DELAYS_MS[_retryAttempt++];
+  _retryTimer = setTimeout(() => {
+    _retryTimer = null;
+    attemptUnsavedWrites();
+  }, delay);
+}
+
 // Separate debounce instances per data stream — prevents cross-clobbering
 const _messagePersisters: Record<string, DebouncedPersister> = {};
 const _sessionListPersister = createDebouncedPersist(500);
@@ -194,10 +276,11 @@ function getMessagePersister(sessionId: string): DebouncedPersister {
 // store or block a send. It must not be silent either, or a full or blocked
 // browser store looks like "reload lost my recent messages" with no clue why.
 // One console.warn and one notice (through the injected sink) per failure kind
-// per page load; a reload starts again. A later successful write does NOT
-// re-arm a kind: every session writes its own key into the same storage, so a
-// small write succeeding says nothing about a large one still failing, and a
-// re-arm would repeat the notice as sessions alternate.
+// per page load; a reload starts again. A kind re-arms (#9699) only when every
+// entry that failed with it has since been written: every session writes its
+// own key into the same storage, so a small write succeeding says nothing about
+// a large one still failing, and an unconditional re-arm would repeat the
+// notice as sessions alternate. Once all of them land, a later failure is news.
 // ---------------------------------------------------------------------------
 
 export type CacheFailureKind = 'full' | 'unavailable';
@@ -235,9 +318,9 @@ export function setCacheFailureSink(sink: CacheFailureSink | null): void {
   _cacheFailureSink = sink;
 }
 
-function reportCacheFailure(group: string, err: unknown): void {
+function reportCacheFailure(group: string, err: unknown): CacheFailureKind {
   const kind = classifyStorageWriteError(err);
-  if (_reportedKinds.has(kind)) return;
+  if (_reportedKinds.has(kind)) return kind;
   _reportedKinds.add(kind);
   const rawName = typeof err === 'object' && err !== null ? (err as { name?: unknown }).name : undefined;
   const errName = typeof rawName === 'string' ? rawName : typeof err;
@@ -248,23 +331,27 @@ function reportCacheFailure(group: string, err: unknown): void {
   } catch {
     // A broken sink must not turn a best-effort cache write into a store error.
   }
+  return kind;
 }
 
-/** Best-effort cache write: serialise, store, and report a storage failure once. */
-function writeCache(group: string, key: string, value: unknown): void {
+/**
+ * Best-effort cache write: serialise, store, and report a storage failure once.
+ * Returns 'ok', 'skipped' (nothing attempted: unserialisable) or the failure kind.
+ */
+function writeCache(group: string, key: string, value: unknown): 'ok' | 'skipped' | CacheFailureKind {
   let json: string;
   try {
     json = JSON.stringify(value);
   } catch {
     // Not a storage problem (unserialisable value); nothing was attempted.
-    return;
+    return 'skipped';
   }
   try {
     localStorage.setItem(key, json);
   } catch (err) {
-    reportCacheFailure(group, err);
-    return;
+    return reportCacheFailure(group, err);
   }
+  return 'ok';
 }
 
 // ---------------------------------------------------------------------------
@@ -275,10 +362,9 @@ function writeCache(group: string, key: string, value: unknown): void {
 export function persistSessionMessages(sessionId: string, messages: ChatMessage[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = sessionMessagesKey(sessionId);
-  getMessagePersister(sessionId).schedule(() => {
-    const trimmed = messages.slice(-MAX_MESSAGES).map(stripLargeData);
-    writeCache('messages', key, trimmed);
-  });
+  // Newest state wins; a failed write keeps it for the retry (#9699).
+  setUnsaved(key, 'messages', () => messages.slice(-MAX_MESSAGES).map(stripLargeData));
+  getMessagePersister(sessionId).schedule(() => attemptWrite(key));
 }
 
 /** Persist the active view mode */
@@ -759,9 +845,8 @@ export function loadPersistedSessionTabOrder(): string[] {
 export function persistSessionList(sessions: SessionInfo[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = scopedKey(KEY_SESSION_LIST);
-  _sessionListPersister.schedule(() => {
-    writeCache('session list', key, sessions);
-  });
+  setUnsaved(key, 'session list', () => sessions);
+  _sessionListPersister.schedule(() => attemptWrite(key));
 }
 
 // ---------------------------------------------------------------------------
@@ -934,6 +1019,9 @@ export function _resetForTesting(): void {
     delete _messagePersisters[key];
   }
   _sessionListPersister.cancel();
+  _unsaved.clear();
+  if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
+  _retryAttempt = 0;
   _serverScope = null;
   _cacheFailureSink = null;
   _reportedKinds.clear();

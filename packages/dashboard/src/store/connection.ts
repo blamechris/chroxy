@@ -7219,7 +7219,10 @@ useConnectionStore.subscribe((state) => {
 
 // Persist session messages, active session, session list when they change
 let _prevActiveSessionId: string | null = null;
-const _prevMessageCounts: Record<string, number> = {};
+// #9699: compare the messages array by reference, not its length: a bubble flipping to
+// "Not sent", a streamed delta or an edit changes content without changing the count.
+// The store replaces the array on every change, so this is O(1) per session per update.
+const _prevMessageRefs: Record<string, unknown[]> = {};
 let _prevSessions: SessionInfo[] = [];
 useConnectionStore.subscribe((state) => {
   // Persist active session ID changes
@@ -7229,7 +7232,7 @@ useConnectionStore.subscribe((state) => {
       const prevSs = state.sessionStates[_prevActiveSessionId];
       if (prevSs) {
         persistSessionMessages(_prevActiveSessionId, prevSs.messages);
-        _prevMessageCounts[_prevActiveSessionId] = prevSs.messages.length;
+        _prevMessageRefs[_prevActiveSessionId] = prevSs.messages;
       }
     }
     _prevActiveSessionId = state.activeSessionId;
@@ -7238,9 +7241,9 @@ useConnectionStore.subscribe((state) => {
 
   // Persist messages for ALL sessions with changed message counts (not just active)
   for (const [sessionId, ss] of Object.entries(state.sessionStates)) {
-    const prevCount = _prevMessageCounts[sessionId] ?? 0;
-    if (ss.messages.length !== prevCount) {
-      _prevMessageCounts[sessionId] = ss.messages.length;
+    const prev = _prevMessageRefs[sessionId];
+    if (ss.messages !== prev && !(prev === undefined && ss.messages.length === 0)) {
+      _prevMessageRefs[sessionId] = ss.messages;
       persistSessionMessages(sessionId, ss.messages);
     }
   }

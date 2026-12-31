@@ -117,25 +117,7 @@ describe('successful save', () => {
   })
 })
 
-describe('once per kind, no re-arm', () => {
-  it('fail, succeed, fail again gives one warning and one notice in total', () => {
-    let failing = true
-    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
-      if (failing) throw quotaError()
-      return realSetItem.call(this, k, v)
-    })
-    persistSessionMessages('s1', msg('1'))
-    vi.advanceTimersByTime(600)
-    failing = false
-    persistSessionMessages('s1', msg('2'))
-    vi.advanceTimersByTime(600)
-    failing = true
-    persistSessionMessages('s1', msg('3'))
-    vi.advanceTimersByTime(600)
-    expect(notices).toEqual([CACHE_FULL_NOTICE])
-    expect(warn.mock.calls.filter((c: unknown[]) => String(c[0]).includes('Local cache write failed'))).toHaveLength(1)
-  })
-
+describe('once per kind while a failing entry is still unsaved', () => {
   it('two sessions alternating (one failing, one succeeding) report once', () => {
     setItem.mockImplementation(function (this: Storage, k: string, v: string) {
       if (k.includes('messages_big')) throw quotaError()
@@ -186,5 +168,113 @@ describe('diagnostic content', () => {
     expect(notices.join('\n').includes(SECRET_TEXT)).toBe(false)
     expect(warn.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n').includes(SECRET_TEXT)).toBe(false)
     expect(warn).toHaveBeenCalledTimes(1)
+  })
+})
+
+// #9699 — a failed write keeps the newest state and retries it; nothing is lost
+// to a consumed callback, and a success re-arms the notice.
+const both: Array<[string, () => Error, string]> = [
+  ['full', quotaError, CACHE_FULL_NOTICE],
+  ['unavailable', securityError, CACHE_UNAVAILABLE_NOTICE],
+]
+describe.each(both)('retry against the latest state (%s)', (_kind, makeErr, notice) => {
+  function failingStorage() {
+    let failing = true
+    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
+      if (failing) throw makeErr()
+      return realSetItem.call(this, k, v)
+    })
+    return { recover: () => { failing = false } }
+  }
+
+  it('a debounced write that failed is written by the next flush, with the newest state', () => {
+    const s = failingStorage()
+    persistSessionMessages('s1', msg('old'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toEqual([notice])
+    expect(loadSessionMessages('s1')).toEqual([])
+    persistSessionMessages('s1', msg('newest'))
+    s.recover()
+    flushPendingWrites()
+    expect(loadSessionMessages('s1')).toEqual(msg('newest'))
+  })
+
+  it('a flush after the failed write, with no new schedule, still writes the state', () => {
+    const s = failingStorage()
+    persistSessionMessages('s1', msg('only'))
+    vi.advanceTimersByTime(600)
+    s.recover()
+    flushPendingWrites()
+    expect(loadSessionMessages('s1')).toEqual(msg('only'))
+  })
+
+  it('a scope-change flush that failed is retried into the OLD scope, not the new one', () => {
+    setServerScope('srv_A')
+    const s = failingStorage()
+    persistSessionMessages('s1', msg('a-state'))
+    setServerScope('srv_B')
+    expect(notices).toEqual([notice])
+    s.recover()
+    flushPendingWrites()
+    setServerScope('srv_A')
+    expect(loadSessionMessages('s1')).toEqual(msg('a-state'))
+    setServerScope('srv_B')
+    expect(loadSessionMessages('s1')).toEqual([])
+  })
+
+  it('a failed session-list write is retried on flush', () => {
+    const s = failingStorage()
+    persistSessionList([{ sessionId: 's1' } as never])
+    vi.advanceTimersByTime(600)
+    s.recover()
+    flushPendingWrites()
+    expect(localStorage.getItem('chroxy_persist_session_list')).toContain('s1')
+  })
+
+  it('keeps the last good cache while writes fail and sends nothing', () => {
+    persistSessionMessages('s1', msg('good'))
+    vi.advanceTimersByTime(600)
+    failingStorage()
+    persistSessionMessages('s1', msg('fails'))
+    vi.advanceTimersByTime(600)
+    expect(loadSessionMessages('s1')).toEqual(msg('good'))
+  })
+
+  it('after a success a later failure of the same kind shows the notice again', () => {
+    const s = failingStorage()
+    persistSessionMessages('s1', msg('1'))
+    vi.advanceTimersByTime(600)
+    s.recover()
+    flushPendingWrites()
+    expect(notices).toEqual([notice])
+    setItem.mockImplementation(() => { throw makeErr() })
+    persistSessionMessages('s1', msg('2'))
+    vi.advanceTimersByTime(600)
+    expect(notices).toEqual([notice, notice])
+  })
+})
+
+describe('timed retry after a full store', () => {
+  it('writes the newest state once space returns, without any new change', () => {
+    let failing = true
+    setItem.mockImplementation(function (this: Storage, k: string, v: string) {
+      if (failing) throw quotaError()
+      return realSetItem.call(this, k, v)
+    })
+    persistSessionMessages('s1', msg('keep me'))
+    vi.advanceTimersByTime(600)
+    failing = false
+    vi.advanceTimersByTime(3000)
+    expect(loadSessionMessages('s1')).toEqual(msg('keep me'))
+  })
+
+  it('stops retrying after a few attempts', () => {
+    setItem.mockImplementation(() => { throw quotaError() })
+    persistSessionMessages('s1', msg('x'))
+    vi.advanceTimersByTime(600)
+    vi.advanceTimersByTime(120000)
+    const calls = setItem.mock.calls.length
+    vi.advanceTimersByTime(600000)
+    expect(setItem.mock.calls.length).toBe(calls)
   })
 })
