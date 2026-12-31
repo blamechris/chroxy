@@ -7289,8 +7289,9 @@ useConnectionStore.subscribe((state, previous) => {
 // Roster reads also settle when the send succeeds but no reply arrives.
 let failedRestoreRosterTimer: ReturnType<typeof setTimeout> | null = null;
 useConnectionStore.subscribe((state, previous) => {
-  if (state.socket !== previous.socket) {
-    useConnectionStore.setState({ failedRestoresRetryAt: 0, failedRestoreActionAmbiguous: false, failedRestoresLoading: false });
+  if (state.socket !== previous.socket || (state.connectionPhase !== previous.connectionPhase && state.connectionPhase !== 'connected')) {
+    useConnectionStore.setState({ failedRestoreActionPending: null, failedRestoresRetryAt: 0, failedRestoreActionAmbiguous: false, failedRestoresLoading: false });
+    return;
   }
   if (state.failedRestoresLoading === previous.failedRestoresLoading) return;
   if (failedRestoreRosterTimer !== null) clearTimeout(failedRestoreRosterTimer);

@@ -46,8 +46,24 @@ it('hides a refreshed report with no remaining failures or archives', () => {
 
 it('hides a notice with an empty snapshot without sending an acknowledgement', () => {
   const acknowledge = vi.fn()
-  render(<StartupRestoreNotice report={report} onOpen={vi.fn()} onAcknowledge={acknowledge} />)
+  render(<StartupRestoreNotice report={report} onOpen={vi.fn()} targets={[]} onAcknowledge={acknowledge} />)
   fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
   expect(acknowledge).not.toHaveBeenCalled()
   expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+})
+
+it('requests a missing roster, then freezes its first targets when the report arrives first', () => {
+  const acknowledge = vi.fn(() => true)
+  const request = vi.fn(() => true)
+  const props = { report, onOpen: vi.fn(), onAcknowledge: acknowledge, onRequestTargets: request }
+  const view = render(<StartupRestoreNotice {...props} targets={null} />)
+  expect(request).toHaveBeenCalledOnce()
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(acknowledge).not.toHaveBeenCalled()
+  view.rerender(<StartupRestoreNotice {...props} targets={[{ sessionId: 'a', failureId: 'first' }]} />)
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+  view.rerender(<StartupRestoreNotice {...props} targets={[{ sessionId: 'a', failureId: 'second' }]} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+  expect(acknowledge).toHaveBeenCalledWith([{ sessionId: 'a', failureId: 'first' }])
 })

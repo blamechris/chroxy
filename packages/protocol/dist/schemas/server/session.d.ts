@@ -1063,7 +1063,10 @@ export declare const ServerFailedRestoreActionResultSchema: z.ZodObject<{
     ok: z.ZodBoolean;
     count: z.ZodNumber;
     kept: z.ZodOptional<z.ZodNumber>;
-    reason: z.ZodOptional<z.ZodLiteral<"archive_full">>;
+    reason: z.ZodOptional<z.ZodEnum<{
+        archive_full: "archive_full";
+        archive_record_too_large: "archive_record_too_large";
+    }>>;
     remaining: z.ZodOptional<z.ZodNumber>;
     refused: z.ZodOptional<z.ZodBoolean>;
     code: z.ZodOptional<z.ZodString>;

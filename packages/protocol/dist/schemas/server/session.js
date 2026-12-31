@@ -599,7 +599,7 @@ export const ServerFailedRestoreActionResultSchema = z.object({
     ok: z.boolean(),
     count: z.number().int().nonnegative(),
     kept: z.number().int().nonnegative().optional(),
-    reason: z.literal('archive_full').optional(),
+    reason: z.enum(['archive_full', 'archive_record_too_large']).optional(),
     remaining: z.number().int().nonnegative().optional(),
     refused: z.boolean().optional(),
     code: z.string().optional(),

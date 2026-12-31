@@ -342,6 +342,7 @@ export function App() {
   const daemonUpdate = useConnectionStore(s => s.daemonUpdate)
   const failedRestoreActionsSupported = useConnectionStore(s => s.serverCapabilities?.failedRestoreActions === true)
   const sendFailedRestoreAction = useConnectionStore(s => s.sendFailedRestoreAction)
+  const requestStartupFailedRestores = useConnectionStore(s => s.requestFailedRestores)
   const failedRestoreRoster = useConnectionStore(s => s.failedRestores)
   const startupRestoreReport = useConnectionStore(s => s.startupRestoreReport)
   const daemonUpdateAction = useConnectionStore(s => s.daemonUpdateAction)
@@ -3260,7 +3261,8 @@ export function App() {
         )}
 
         <StartupRestoreNotice key={startupRestoreReport?.id} report={startupRestoreReport} onOpen={openControlRoomAt}
-          targets={(failedRestoreRoster?.restores ?? []).flatMap(row => row.failureId && !row.acknowledged ? [{ sessionId: row.sessionId, failureId: row.failureId }] : [])}
+          targets={failedRestoreRoster && !failedRestoreRoster.refused ? failedRestoreRoster.restores.flatMap(row => row.failureId && !row.acknowledged ? [{ sessionId: row.sessionId, failureId: row.failureId }] : []) : null}
+          onRequestTargets={requestStartupFailedRestores}
           onAcknowledge={failedRestoreActionsSupported ? targets => sendFailedRestoreAction('acknowledge', { targets }) : undefined} />
 
         {/* #5821 — billing-canary warnings (silent metered default; claude-tui

@@ -424,7 +424,7 @@ export class SessionArchive {
    * @param {object} saved - a serialized session entry (SessionManager._serializeSessionEntry)
    * @param {string} [reason='closed']
    * @param {{ preserveExisting?: boolean }} options - parked moves may never evict another record
-   * @returns {{ status: 'archived'|'duplicate'|'skipped'|'failed'|'archive_full', meta?: object }}
+   * @returns {{ status: 'archived'|'duplicate'|'skipped'|'failed'|'archive_full'|'archive_record_too_large', meta?: object }}
    */
   archiveOutcome(saved, reason = 'closed', { preserveExisting = false } = {}) {
     try {
@@ -456,19 +456,11 @@ export class SessionArchive {
       const candidate = { sessionId: probe.sessionId, lastActivityAt: probe.lastActivityAt, length: probe.historyLength }
       return this._index.some(row => {
         if (!snapshotCovers({ sessionId: row.sessionId, lastActivityAt: row.lastActivityAt, length: rowSourceLength(row) }, candidate)) return false
-        if (this._unconfirmedWrites.has(row.archiveId) || this._now() - row.archivedAt > this._maxAgeDays * DAY_MS) return false
+        if (row.omittedOldest > 0 || this._unconfirmedWrites.has(row.archiveId) || this._now() - row.archivedAt > this._maxAgeDays * DAY_MS) return false
         const retained = this._deriveMeta(row.archiveId)
-        if (retained && !this._confirmedWrites.has(row.archiveId)) {
-          // Records from an earlier process (or rebuilt index) need a fresh
-          // durability confirmation before they can replace a parked source.
-          fsyncForDurability(this._recordPath(row.archiveId), { strict: true })
-          const verdict = confirmRenameDurable(this._recordPath(row.archiveId), {
-            durable: true, fsync: (target, options) => fsyncForDurability(target, { ...options, strict: true }),
-          })
-          if (verdict.durabilityUnconfirmed) return false
-          this._confirmedWrites.add(row.archiveId)
-        }
-        return retained !== null && snapshotCovers({ sessionId: retained.sessionId, lastActivityAt: retained.lastActivityAt, length: rowSourceLength(retained) }, candidate)
+        if (!retained || retained.omittedOldest > 0) return false
+        if (!this._confirmedWrites.has(row.archiveId) && !this._confirmRecordDurability(row.archiveId)) return false
+        return snapshotCovers({ sessionId: retained.sessionId, lastActivityAt: retained.lastActivityAt, length: retained.historyLength }, candidate)
       })
     } catch (err) {
       log.warn(`Could not confirm retained archive: ${errTag(err)}`)
@@ -720,9 +712,27 @@ export class SessionArchive {
     // backup that still carries a source whose archive was since deleted
     // (tombstone), or one still being compressed.
     const candidate = { sessionId: probe.sessionId, lastActivityAt: probe.lastActivityAt, length: probe.historyLength }
-    if (this._isKnownSnapshot(candidate)) return { status: 'duplicate' }
+    let built
+    if (preserveExisting) {
+      built = buildRecordJson(saved, { archivedAt, reason: probe.reason }, this._maxRecordBytes)
+      if (!built || built.omittedOldest > 0) return { status: 'archive_record_too_large' }
+    }
+    if (this._isKnownSnapshot(candidate)) {
+      if (preserveExisting) {
+        const row = this._index.find(row => this._unconfirmedWrites.has(row.archiveId)
+          && snapshotCovers({ sessionId: row.sessionId, lastActivityAt: row.lastActivityAt, length: rowSourceLength(row) }, candidate))
+        if (row) {
+          const retained = this._deriveMeta(row.archiveId)
+          if (!retained || retained.omittedOldest > 0
+            || !snapshotCovers({ sessionId: retained.sessionId, lastActivityAt: retained.lastActivityAt, length: retained.historyLength }, candidate)
+            || !this._confirmRecordDurability(row.archiveId)) return { status: 'failed' }
+          this._unconfirmedWrites.delete(row.archiveId)
+        }
+      }
+      return { status: 'duplicate' }
+    }
 
-    const built = buildRecordJson(saved, { archivedAt, reason: probe.reason }, this._maxRecordBytes)
+    built ??= buildRecordJson(saved, { archivedAt, reason: probe.reason }, this._maxRecordBytes)
     if (!built) throw new Error(`no history entry fits the ${this._maxRecordBytes}-byte record bound`)
     if (built.omittedOldest > 0) {
       log.warn(`Archiving session ${probe.sessionId}: the ${built.omittedOldest} oldest history entries exceed the record size bound and were omitted`)
@@ -745,13 +755,25 @@ export class SessionArchive {
       || this._pending.some((job) => snapshotCovers(job.candidate, candidate))
   }
 
-  // A parked move cannot make space by removing ANY existing archive record.
+  _confirmRecordDurability(archiveId) {
+    fsyncForDurability(this._recordPath(archiveId), { strict: true })
+    const verdict = confirmRenameDurable(this._recordPath(archiveId), {
+      durable: true, fsync: (target, options) => fsyncForDurability(target, { ...options, strict: true }),
+    })
+    if (verdict.durabilityUnconfirmed || !this._writeIndex({ durable: true, requireConfirmed: true })) return false
+    this._confirmedWrites.add(archiveId)
+    return true
+  }
+
+  // A parked move cannot make space by removing ANY existing live archive record.
+  // Queued _pending jobs draining later follow ordinary retention, after the
+  // parked source was dropped on a confirmed complete copy.
   _fitsWithoutEviction(job, gz) {
     const now = this._now()
+    const live = this._index.filter(row => now - row.archivedAt <= this._maxAgeDays * DAY_MS)
     return now - job.meta.archivedAt <= this._maxAgeDays * DAY_MS
-      && this._index.every(row => now - row.archivedAt <= this._maxAgeDays * DAY_MS)
-      && this._index.length + 1 <= this._maxEntries
-      && this._index.reduce((bytes, row) => bytes + row.bytes, gz.length) <= this._maxMegabytes * MIB
+      && live.length + 1 <= this._maxEntries
+      && live.reduce((bytes, row) => bytes + (row.bytes || 0), gz.length) <= this._maxMegabytes * MIB
   }
 
   /**
@@ -776,10 +798,10 @@ export class SessionArchive {
       // Mark before writing: a throw may occur after the rename, leaving a
       // readable file whose durability was never confirmed.
       this._unconfirmedWrites.add(job.archiveId)
-      const verdict = this._writeFile(path, gz, { tmpSuffix: this._tmpSuffix, durable })
+      const verdict = this._writeFile(path, gz, { tmpSuffix: this._tmpSuffix, durable, strict: preserveExisting })
       if (durable && !verdict?.durabilityUnconfirmed) {
         this._unconfirmedWrites.delete(job.archiveId)
-        this._confirmedWrites.add(job.archiveId)
+        if (preserveExisting) this._confirmedWrites.add(job.archiveId)
       }
     } catch (err) {
       this._unlinkTemp(path)
@@ -955,7 +977,7 @@ export class SessionArchive {
     }
     const path = join(this._dir, INDEX_FILE)
     try {
-      const verdict = this._writeFile(path, JSON.stringify({ version: FORMAT_VERSION, entries: this._index, tombstones: this._tombstones }), { tmpSuffix: this._tmpSuffix, durable })
+      const verdict = this._writeFile(path, JSON.stringify({ version: FORMAT_VERSION, entries: this._index, tombstones: this._tombstones }), { tmpSuffix: this._tmpSuffix, durable, strict: requireConfirmed })
       return !requireConfirmed || !verdict?.durabilityUnconfirmed
     } catch (err) {
       this._unlinkTemp(path)

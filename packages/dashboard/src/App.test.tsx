@@ -4027,6 +4027,26 @@ describe('App', () => {
     })
   }
 
+  it('requests a roster for a startup report received before the roster and acknowledges its first generations', () => {
+    const requestFailedRestores = vi.fn(() => true)
+    const sendFailedRestoreAction = vi.fn(() => true)
+    stateOverrides = {
+      connectionPhase: 'connected', sessions: [], serverCapabilities: { failedRestoreActions: true },
+      startupRestoreReport: { id: '9'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0 },
+      failedRestores: null, requestFailedRestores, sendFailedRestoreAction,
+    }
+    const view = render(<App />)
+    expect(requestFailedRestores).toHaveBeenCalledOnce()
+    expect(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' })).toBeDisabled()
+    stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'parked', failureId: 'first' }] } }
+    view.rerender(<App />)
+    stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: 'later', restores: [{ sessionId: 'parked', failureId: 'replacement' }] } }
+    view.rerender(<App />)
+    fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
+    expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: 'parked', failureId: 'first' }] })
+    localStorage.removeItem('chroxy.startupRestore.dismissed')
+  })
+
   it('dismisses only the displayed startup identities when another failed restore arrives', () => {
     const sendFailedRestoreAction = vi.fn(() => true)
     const displayed = { id: 'f'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0 }

@@ -67,6 +67,7 @@ function snapshot(over: Partial<ServerFailedRestoresListMessage> = {}): ServerFa
     restores: [
       {
         sessionId: A,
+        failureId: 'displayed-generation',
         name: 'Nightly agent',
         provider: 'claude',
         cwd: '/srv/work/chroxy',
@@ -338,7 +339,7 @@ describe('#9956 recovery actions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Archive Nightly agent' }))
     expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('discard', { sessionId: A })
     fireEvent.click(screen.getByRole('button', { name: 'Acknowledge Nightly agent' }))
-    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { sessionId: A })
+    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: A, failureId: 'displayed-generation' }] })
   })
 
   it('shows acknowledgement and disables Acknowledge while retaining history', () => {
@@ -406,4 +407,16 @@ it('explains that the archive is full and disables actions until ambiguity is cl
   view.rerender(<FailedRestoresSection />)
   expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
   expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
+})
+
+it('sends the displayed row generation when another client has already retried it', () => {
+  state.serverCapabilities = { failedRestoreActions: true }
+  state.failedRestores = snapshot()
+  render(<FailedRestoresSection />)
+  // This client's roster has not received the sibling client's new failure yet.
+  const otherClientFailure = { sessionId: A, failureId: 'replacement-generation' }
+  fireEvent.click(screen.getByRole('button', { name: 'Acknowledge Nightly agent' }))
+  expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', {
+    targets: [{ sessionId: otherClientFailure.sessionId, failureId: 'displayed-generation' }],
+  })
 })

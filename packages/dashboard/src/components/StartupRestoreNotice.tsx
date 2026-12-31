@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { StartupRestoreReport } from '@chroxy/protocol'
 
 const DISMISSED_REPORTS = 'chroxy.startupRestore.dismissed'
@@ -17,15 +17,27 @@ function readDismissed(): string[] {
 
 export type RecoveryTab = 'archived-sessions' | 'failed-restores'
 
-export function StartupRestoreNotice({ report, onOpen, onAcknowledge, targets = [] }: {
+export function StartupRestoreNotice({ report, onOpen, onAcknowledge, onRequestTargets, targets = null }: {
   report?: StartupRestoreReport | null
   onOpen: (tab: RecoveryTab) => void
-  targets?: Array<{ sessionId: string; failureId: string }>
+  targets?: Array<{ sessionId: string; failureId: string }> | null
+  onRequestTargets?: () => boolean
   onAcknowledge?: (targets: Array<{ sessionId: string; failureId: string }>) => boolean
 }) {
-  const [displayedTargets] = useState(() => targets.map(target => ({ ...target })))
+  const [displayedTargets, setDisplayedTargets] = useState<typeof targets>(null)
   const [dismissed, setDismissed] = useState(readDismissed)
-  if (!report || (!report.archivedInactive && !report.failedRestore) || dismissed.includes(report.id)) return null
+  const shown = !!report && !!(report.archivedInactive || report.failedRestore) && !dismissed.includes(report.id)
+  const serverBacked = !!onAcknowledge
+  useEffect(() => {
+    if (!shown || !serverBacked || targets !== null) return
+    onRequestTargets?.()
+  }, [shown, serverBacked, targets, onRequestTargets])
+  useEffect(() => {
+    if (shown && displayedTargets === null && targets !== null) {
+      setDisplayedTargets(targets.map(target => ({ ...target })))
+    }
+  }, [shown, displayedTargets, targets])
+  if (!shown || !report) return null
   const { archivedInactive, failedRestore, unavailableDirectory } = report
   const messages = []
   if (archivedInactive) {
@@ -41,7 +53,10 @@ export function StartupRestoreNotice({ report, onOpen, onAcknowledge, targets = 
   }
 
   function dismiss(id: string) {
-    if (displayedTargets.length && onAcknowledge && !onAcknowledge(displayedTargets)) return
+    if (onAcknowledge) {
+      if (displayedTargets === null) return
+      if (displayedTargets.length && !onAcknowledge(displayedTargets)) return
+    }
     const next = [...new Set([...readDismissed(), ...dismissed, id])].slice(-MAX_DISMISSED)
     setDismissed(next)
     try {
@@ -59,7 +74,7 @@ export function StartupRestoreNotice({ report, onOpen, onAcknowledge, targets = 
         {failedRestore > 0 && (
           <button className="daemon-update-btn" type="button" onClick={() => onOpen('failed-restores')}>Failed restores</button>
         )}
-        <button className="daemon-update-btn" type="button" onClick={() => dismiss(report.id)}>Dismiss</button>
+        <button className="daemon-update-btn" type="button" disabled={serverBacked && displayedTargets === null} onClick={() => dismiss(report.id)}>Dismiss</button>
       </div>
     </div>
   )

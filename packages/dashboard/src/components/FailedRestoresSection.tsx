@@ -165,7 +165,7 @@ export function FailedRestoresSection() {
                 <div className="fr-row-actions">
                   {supported && <>
                     <button type="button" className="fr-history-btn" aria-label={`Archive ${r.name}`} disabled={actionDisabled || busy} onClick={() => sendAction('discard', { sessionId: r.sessionId })}>Archive</button>
-                    <button type="button" className="fr-history-btn" aria-label={`Acknowledge ${r.name}`} disabled={actionDisabled || busy || r.acknowledged} onClick={() => sendAction('acknowledge', { sessionId: r.sessionId })}>Acknowledge</button>
+                    <button type="button" className="fr-history-btn" aria-label={`Acknowledge ${r.name}`} disabled={actionDisabled || busy || r.acknowledged || !r.failureId} onClick={() => sendAction('acknowledge', { targets: [{ sessionId: r.sessionId, failureId: r.failureId! }] })}>Acknowledge</button>
                   </>}
                   <button
                     type="button"

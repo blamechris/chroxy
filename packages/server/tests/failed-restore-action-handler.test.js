@@ -263,3 +263,37 @@ describe('failed restore request correlation (D)', () => {
     })
   }
 })
+
+it('a stale row on one client cannot acknowledge the failure created after another client acts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chroxy-two-client-ack-'))
+  const sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
+  try {
+    const id = 'a'.repeat(32)
+    const park = failureId => sm._failedRestores.set(id, {
+      saved: { id, name: 'Parked', provider: 'codex', history: [] },
+      failureId, error: new Error('fixture'),
+    })
+    park('first')
+    const firstSocket = { readyState: 1 }
+    const secondSocket = { readyState: 1 }
+    const received = new Map([[firstSocket, []], [secondSocket, []]])
+    const client = hostClient()
+    const ctx = { sessions: { sessionManager: sm }, transport: {
+      clients: new Map([[firstSocket, client], [secondSocket, client]]),
+      send: (ws, message) => received.get(ws).push(message),
+    } }
+    const displayedTargets = sm.getFailedRestores().map(({ sessionId, failureId }) => ({ sessionId, failureId }))
+    const acknowledge = { type: 'failed_restore_action', action: 'acknowledge', targets: displayedTargets }
+    handle(secondSocket, client, acknowledge, ctx)
+    assert.equal(sm.getFailedRestores()[0].acknowledged, true)
+    park('replacement')
+    handle(firstSocket, client, acknowledge, ctx)
+    assert.equal(received.get(firstSocket).findLast(m => m.type === 'failed_restore_action_result').count, 0)
+    assert.equal(sm.getFailedRestores()[0].acknowledged, false)
+    assert.equal(sm.getFailedRestores()[0].failureId, 'replacement')
+    assert.equal(received.get(secondSocket).findLast(m => m.type === 'failed_restores_list').restores[0].acknowledged, false)
+  } finally {
+    sm.destroyAll()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

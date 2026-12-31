@@ -212,3 +212,21 @@ it('roster loading settles on a failed send, refusal, timeout, and early refusal
   expect(refresh()).toBe(false)
   expect(useConnectionStore.getState().failedRestoresLoading).toBe(false)
 })
+
+for (const change of ['close', 'replace', 'reconnect']) {
+  it(`clears pending recovery actions and their timeout on socket ${change}`, () => {
+    vi.useFakeTimers()
+    useConnectionStore.getState().sendFailedRestoreAction('discard', { all: true })
+    const requestId = useConnectionStore.getState().failedRestoreActionPending!.requestId
+    if (change === 'close') useConnectionStore.setState({ socket: null })
+    else if (change === 'replace') useConnectionStore.setState({ socket: { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)) } as unknown as WebSocket })
+    else useConnectionStore.setState({ connectionPhase: 'reconnecting' })
+    expect(useConnectionStore.getState().failedRestoreActionPending).toBeNull()
+    const length = sent.length
+    vi.advanceTimersByTime(30_000)
+    expect(sent).toHaveLength(length)
+    expect(useConnectionStore.getState().failedRestoreActionResult).toBeNull()
+    result({ requestId })
+    expect(sent).toHaveLength(length)
+  })
+}
