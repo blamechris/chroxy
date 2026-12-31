@@ -1,0 +1,217 @@
+/** Separate comparison walk: no refusal here changes the v2 direct scan. */
+import { lstatSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { createHash } from 'node:crypto'
+import { copyIO, contained } from './folder-trust-copy-io.js'
+import { proveWorktree } from './folder-trust-worktree.js'
+import { parseCopyIndex, MAX_INDEX_BYTES } from './folder-trust-index.js'
+import { classifyCopyDocument, copyPolicy } from './folder-trust-copy-policy.js'
+import { claudeConfigDir } from './utils/claude-config-dir.js'
+
+const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const instructions = new Set(['claude.md', 'claude.local.md', 'agents.md'])
+const omitted = new Set(['settings.local.json', 'scheduled_tasks.lock', '.ds_store'])
+const slash = (p) => p.split(sep).join('/')
+const fold = (p) => p.normalize('NFC').toLowerCase()
+const absent = (p) => {
+  try {
+    lstatSync(p)
+    return false
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return true
+    throw e
+  }
+}
+const relativeKey = (root, path) => slash(relative(root, path))
+
+export function copySetDigest(entries) { return hash(JSON.stringify(entries)) }
+
+/** Includes candidates inside code fences/spans; unresolved candidates are harmless. */
+export function copyImportTokens(text) {
+  const tokens = new Set()
+  // Pin the runtime grammar as-is, then widen it. Never trim away a candidate
+  // that Claude could load: punctuation, quotes and a second @ can be filenames.
+  const patterns = [/(?:^|\s)@((?:[^\s\\]|\\ )+)/g, /@((?:[^\s\\]|\\ )+)/g, /@((?:\\[ \t]|[^\s`<>"'@])+)/g]
+  for (const pattern of patterns) for (const match of text.matchAll(pattern)) {
+    for (const raw of [match[1], match[1].replace(/\\([ \t])/g, '$1')]) {
+      const trimmed = raw.replace(/[),.;:!?\]}]+$/, '')
+      for (const candidate of [raw, trimmed]) {
+        if (candidate) tokens.add(candidate)
+        const fragment = candidate.split('#', 1)[0]
+        if (fragment) tokens.add(fragment)
+      }
+    }
+  }
+  return [...tokens]
+}
+
+export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), platform, ancestorMainSet } = {}) {
+  const entries = new Map()
+  const spelling = new Map()
+  const copyRefusals = []
+  const counts = { claude: 0, instructions: 0, mcp: 0, imports: 0 }
+  let root
+  let mainRoot
+  let userDir
+  const refused = (reason, path) => { if (copyRefusals.length < 10) copyRefusals.push({ reason, ...(path ? { path } : {}) }) }
+  const keyFor = (path, forceNs) => {
+    if (forceNs === 'anc') return { ns: 'anc', path: relativeKey(mainRoot, path) }
+    if (contained(root, path)) return { ns: 'rel', path: relativeKey(root, path) }
+    if (isCopy && contained(mainRoot, root) && contained(mainRoot, path)) return { ns: 'anc', path: relativeKey(mainRoot, path) }
+    return { ns: 'abs', path }
+  }
+  const put = (path, sha256, group, forceNs, linkTarget) => {
+    const key = keyFor(path, forceNs)
+    const id = `${key.ns}:${key.path}`
+    const normalized = `${key.ns}:${fold(key.path)}`
+    if (spelling.has(normalized) && spelling.get(normalized) !== id) throw new Error('colliding paths')
+    spelling.set(normalized, id)
+    const entry = { ...key, sha256, ...(linkTarget ? { linkTarget } : {}) }
+    const old = entries.get(id)
+    if (old && JSON.stringify(old) !== JSON.stringify(entry)) throw new Error('file changed')
+    if (!old) counts[group]++
+    entries.set(id, entry)
+  }
+  const checkedIndexes = new Set()
+  function indexAt(dir) {
+    const git = join(dir, '.git')
+    if (absent(git)) return
+    let admin = git
+    const st = io.observe(git)
+    if (st.isSymbolicLink()) throw new Error('symlinked index location')
+    if (st.isFile()) {
+      const text = io.read(git, 4096, true).toString('utf8')
+      const match = /^gitdir: ([^\r\n\0]+)\r?\n?$/.exec(text)
+      if (!match) throw new Error('invalid git pointer')
+      admin = io.real(resolve(dir, match[1]))
+    } else if (!st.isDirectory()) throw new Error('invalid git directory')
+    const path = join(admin, 'index')
+    if (checkedIndexes.has(path)) return
+    checkedIndexes.add(path)
+    const paths = parseCopyIndex(io.read(path, MAX_INDEX_BYTES, true))
+    if (!paths || paths.some((p) => p.split('/').some((c) => fold(c) === 'node_modules'))) throw new Error('index not eligible')
+  }
+  const followedImports = new Set()
+  function imports(path, text, hops, chain) {
+    const physical = io.real(path)
+    if (chain.has(physical)) throw new Error('import cycle')
+    const next = new Set([...chain, physical])
+    for (const token of copyImportTokens(text)) {
+      const target = token === '~' ? homedir() : token.startsWith('~/') ? resolve(homedir(), token.slice(2)) : resolve(dirname(path), token)
+      if (absent(target)) continue
+      if (hops >= 4) throw new Error('import depth')
+      const st = io.observe(target)
+      if (st.isDirectory()) continue // only existing files are import candidates
+      const real = io.real(target)
+      if (next.has(real)) throw new Error('import cycle')
+      const id = `${path}\0${target}\0${hops}`
+      if (followedImports.has(id)) continue
+      followedImports.add(id)
+      visit(target, { selected: true, group: 'imports', instruction: true, hops: hops + 1, chain: next }, new Set(), 0)
+    }
+  }
+  function visit(path, context, stack, depth) {
+    io.check()
+    const st = io.observe(path)
+    const real = io.real(path)
+    if (real === userDir) return
+    const name = fold(basename(path))
+    const parts = name === '.claude' ? [] : [...(context.claudeParts ?? []), name]
+    const inClaude = context.inClaude || name === '.claude'
+    const selected = context.selected || inClaude || instructions.has(name) || name === '.mcp.json'
+    if (name === '.git') return
+    if (inClaude && omitted.has(name)) return
+    if (name === '.claude-plugin' || name === 'plugin.json' || (inClaude && name === 'workflows')) refused('runs_commands', path)
+    if (st.isSymbolicLink()) {
+      // A copy link binds its repo-relative target AND loaded bytes. Outside links never qualify.
+      if (!contained(root, real) || relativeKey(root, real).split('/').some((c) => fold(c) === '.git')) throw new Error('link outside comparison')
+      if (stack.has(real)) throw new Error('link cycle')
+    }
+    const actual = io.observe(real)
+    if (actual.isDirectory()) {
+      if (stack.has(real)) throw new Error('directory cycle')
+      if (path !== root) {
+        const proof = proveWorktree(path, { io, platform })
+        if (proof && io.same(proof.main, mainRoot)) {
+          if (isCopy) throw new Error('nested worktree')
+          return
+        }
+        if (isCopy && proof) throw new Error('nested worktree')
+      }
+      if (name === 'node_modules') return
+      indexAt(path)
+      if (st.isSymbolicLink() && selected) put(path, hash(`dirlink:${relativeKey(root, real)}`), 'claude', context.ns, relativeKey(root, real))
+      const next = new Set([...stack, real])
+      for (const child of io.list(path, depth)) visit(join(path, child.name), { ...context, inClaude, claudeParts: inClaude ? parts : [], selected: context.selected, instruction: false }, next, depth + 1)
+      if (st.isSymbolicLink() && selected && real !== path) visit(real, { ...context, inClaude, selected: true }, stack, depth)
+      return
+    }
+    if (!selected) return
+    if (!actual.isFile()) throw new Error('nonregular compared file')
+    const buf = io.read(path)
+    const group = context.group || (name === '.mcp.json' ? 'mcp' : instructions.has(name) ? 'instructions' : 'claude')
+    const linkTarget = st.isSymbolicLink() ? relativeKey(root, real) : undefined
+    put(path, hash(buf), group, context.ns, linkTarget)
+    let kind = name === '.mcp.json' ? 'mcp' : name === 'settings.json' && inClaude ? 'settings' : null
+    if (!kind && inClaude && name.endsWith('.md')) kind = 'frontmatter'
+    if (kind) {
+      const why = classifyCopyDocument(buf.toString('utf8'), kind)
+      if (why) refused(why, path)
+    }
+    if (context.instruction || instructions.has(name) || (inClaude && parts.includes('rules'))) imports(path, buf.toString('utf8'), context.hops ?? 0, context.chain ?? new Set())
+    if (st.isSymbolicLink() && real !== path) visit(real, { ...context, selected: true, inClaude, group }, stack, depth)
+  }
+  try {
+    root = io.real(cwd)
+    mainRoot = io.real(main)
+    try { userDir = realpathSync.native(claudeConfigDir()) } catch { userDir = resolve(claudeConfigDir()) }
+    indexAt(root)
+    visit(root, {}, new Set(), 0)
+    // Ancestors are locations, not recursive repository walks. Their whole .claude trees
+    // and instruction/MCP files are compared. A main ancestor maps into its approved rel set.
+    for (let dir = dirname(root); ; dir = dirname(dir)) {
+      for (const child of io.location(dir, (n) => ['.claude', '.mcp.json'].includes(fold(n)) || instructions.has(fold(n)))) {
+        const name = fold(child.name)
+        if (name === '.claude' || name === '.mcp.json' || instructions.has(name)) {
+          const path = join(dir, child.name)
+          // An ancestor .claude can contain W; proof skips W only in the main walk.
+          if (contained(path, root)) {
+            if (!contained(mainRoot, path)) throw new Error('ancestor tree contains checkout')
+            if (!ancestorMainSet) continue // supplied by the resolver after the live M scan
+            const prefix = relativeKey(mainRoot, path)
+            for (const entry of ancestorMainSet.entries) {
+              if (entry.ns === 'rel' && contained(join(mainRoot, prefix), join(mainRoot, entry.path))) {
+                put(join(mainRoot, entry.path), entry.sha256, 'claude', 'anc', entry.linkTarget)
+              }
+            }
+            continue
+          }
+          visit(path, {}, new Set(), 0)
+        }
+      }
+      if (dirname(dir) === dir) break
+    }
+    io.verify()
+  } catch { refused('scan_error') }
+  const files = [...entries.values()].sort((a, b) => `${a.ns}:${a.path}`.localeCompare(`${b.ns}:${b.path}`, 'en'))
+  return { copyPolicy, copySet: { digest: copySetDigest(files), entries: files }, copyRefusals, counts }
+}
+
+/** rel exact, anc against main rel, abs subset. No substring path matching. */
+export function compareCopySet(actual, approved, { exact = false } = {}) {
+  const expected = new Map(approved.entries.map((e) => [`${e.ns}:${e.path}`, e]))
+  const seen = new Set()
+  const differences = []
+  for (const entry of actual.entries) {
+    const key = `${entry.ns === 'anc' ? 'rel' : entry.ns}:${entry.path}`
+    const want = expected.get(key)
+    seen.add(key)
+    if (!want) differences.push({ ns: entry.ns, path: entry.path, change: 'added' })
+    else if (entry.sha256 !== want.sha256 || entry.linkTarget !== want.linkTarget) differences.push({ ns: entry.ns, path: entry.path, change: 'changed' })
+  }
+  for (const [key, entry] of expected) {
+    if ((exact || entry.ns === 'rel') && !seen.has(key)) differences.push({ ns: entry.ns, path: entry.path, change: 'removed' })
+  }
+  return { files: differences.slice(0, 10), count: differences.length }
+}

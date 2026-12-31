@@ -1,0 +1,394 @@
+import { afterEach, beforeEach, it, mock } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import cp from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join, dirname } from 'node:path'
+import { getFolderTrustState, getFolderTrustStateForLaunch, trustFolder, untrustFolder, loadFolderTrustRecords, folderTrustStorePath, invalidateFolderTrustCache, scanFolderSettings } from '../src/folder-trust.js'
+import { proveWorktree } from '../src/folder-trust-worktree.js'
+
+let root, main, work, oldConfig
+const put = (base, path, value) => {
+  fs.mkdirSync(dirname(join(base, path)), { recursive: true })
+  fs.writeFileSync(join(base, path), value)
+}
+const git = (cwd, ...args) => cp.execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' }, stdio: ['ignore', 'pipe', 'pipe'] })
+const approve = async (dir = main) => {
+  const state = getFolderTrustState(dir)
+  assert.deepEqual(state.copySummary.copyRefusals, [])
+  assert.equal((await trustFolder(dir, state.digest, state.copyDigest)).ok, true)
+}
+beforeEach(() => {
+  root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), 'trust-corrections-')))
+  main = join(root, 'main')
+  work = join(root, 'work')
+  fs.mkdirSync(main)
+  oldConfig = process.env.CHROXY_CONFIG_DIR
+  process.env.CHROXY_CONFIG_DIR = join(root, 'store')
+  put(main, 'CLAUDE.md', 'reviewed\n')
+  put(main, '.claude/settings.json', '{"model":"sonnet"}')
+  git(main, 'init', '-q')
+  git(main, 'add', '--', 'CLAUDE.md', '.claude/settings.json')
+  git(main, 'commit', '-qm', 'fixture')
+  git(main, 'worktree', 'add', '-qb', 'copy-fixture', work)
+  invalidateFolderTrustCache()
+})
+afterEach(() => {
+  mock.restoreAll()
+  syncBuiltinESMExports()
+  if (oldConfig === undefined) delete process.env.CHROXY_CONFIG_DIR
+  else process.env.CHROXY_CONFIG_DIR = oldConfig
+  invalidateFolderTrustCache()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+it('item 1: stopping direct trust survives a v2-only load/save/upgrade', async () => {
+  await approve()
+  await trustFolder(work, scanFolderSettings(work).digest)
+  assert.equal((await untrustFolder(work, { scope: 'copy' })).ok, true)
+  const records = loadFolderTrustRecords()
+  assert.equal(records.some((r) => r.v === 2 && r.path === work), false, 'revocation deletes direct approval')
+  assert.ok(records.some((r) => r.kind === 'deny' && r.path === work))
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'denied')
+  fs.writeFileSync(folderTrustStorePath(), JSON.stringify({ records: records.filter((r) => r.v === 2) }))
+  assert.equal(getFolderTrustState(work).status, 'untrusted')
+  assert.equal((await getFolderTrustStateForLaunch(work)).status, 'untrusted')
+  assert.equal(getFolderTrustState(main).status, 'trusted')
+  await trustFolder(work, scanFolderSettings(work).digest)
+  assert.equal(getFolderTrustState(work).via, 'direct')
+  assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny' && r.path === work), false)
+})
+
+it('item 2: legacy untrust revokes copy trust and its reply agrees with resolution', async () => {
+  await approve()
+  assert.equal(getFolderTrustState(work).status, 'trusted')
+  const result = await untrustFolder(work)
+  assert.equal(result.ok, true)
+  assert.equal(getFolderTrustState(work).status, result.status, 'legacy untrust really revokes inheritance')
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'denied')
+  await trustFolder(work, scanFolderSettings(work).digest)
+  assert.equal((await untrustFolder(work)).status, getFolderTrustState(work).status)
+  assert.equal(loadFolderTrustRecords().some((r) => r.v === 2 && r.path === work), false)
+  assert.equal((await untrustFolder(main)).ok, true)
+  assert.equal(loadFolderTrustRecords().some((r) => r.path === main), false)
+  assert.equal(getFolderTrustState(main).status, 'untrusted')
+})
+
+it('item 3: failed proof never discards a deny during load or an unrelated write', async () => {
+  await approve()
+  await untrustFolder(work, { scope: 'copy' })
+  const pointer = fs.readFileSync(join(work, '.git'))
+  put(work, '.git', 'temporarily unavailable')
+  assert.equal(proveWorktree(work), null)
+  assert.ok(loadFolderTrustRecords().some((r) => r.kind === 'deny'), 'load retains deny despite failed proof')
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'denied')
+  await untrustFolder(main)
+  await untrustFolder(work)
+  assert.ok(loadFolderTrustRecords().some((r) => r.kind === 'deny'), 'writes preserve uncertain deny')
+  put(work, '.git', pointer)
+  await approve()
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'denied')
+})
+
+it('item 3: inaccessible identity stays denied even beside a direct record', async () => {
+  await approve()
+  await trustFolder(work, scanFolderSettings(work).digest)
+  const direct = loadFolderTrustRecords().find((r) => r.v === 2 && r.path === work)
+  await untrustFolder(work, { scope: 'copy' })
+  const records = loadFolderTrustRecords()
+  fs.writeFileSync(folderTrustStorePath(), JSON.stringify({ records: [...records, direct] }))
+  const admin = proveWorktree(work).admin
+  const original = fs.lstatSync
+  mock.method(fs, 'lstatSync', (path, ...args) => {
+    if (String(path) === join(admin, 'gitdir')) throw Object.assign(new Error('temporary denial'), { code: 'EACCES' })
+    return original(path, ...args)
+  })
+  syncBuiltinESMExports()
+  assert.ok(loadFolderTrustRecords().some((r) => r.kind === 'deny'))
+  assert.equal(getFolderTrustState(work).status, 'untrusted')
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'denied')
+})
+
+it('item 3: real git worktree move and repair keep revocation', async (t) => {
+  await approve()
+  const originalId = proveWorktree(work).worktreeId
+  await untrustFolder(work)
+  const moved = join(root, 'moved')
+  git(main, 'worktree', 'move', work, moved)
+  work = moved
+  t.diagnostic(`move identity preserved: ${proveWorktree(work).worktreeId === originalId}`)
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'denied', 'deny follows moved admin')
+  const admin = proveWorktree(work).admin
+  // A repair can replace the back-link file. Keep a deny at the same folder even then.
+  fs.renameSync(join(admin, 'gitdir'), join(admin, 'gitdir.old'))
+  git(main, 'worktree', 'repair', work)
+  t.diagnostic(`repair identity preserved: ${proveWorktree(work).worktreeId === originalId}`)
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'denied')
+})
+
+it('item 3: only positively removed admin entries are pruned on a locked write', async () => {
+  await untrustFolder(work)
+  git(main, 'worktree', 'remove', '--force', work)
+  git(main, 'worktree', 'prune')
+  assert.ok(loadFolderTrustRecords().some((r) => r.kind === 'deny'), 'loading preserves well-formed records')
+  await untrustFolder(main)
+  assert.equal(loadFolderTrustRecords().some((r) => r.kind === 'deny'), false)
+  git(main, 'worktree', 'add', '-qb', 'replacement', work)
+  await approve()
+  assert.equal(getFolderTrustState(work).status, 'trusted')
+})
+
+it('item 3: trust again after a move clears the identity-bound deny', async () => {
+  await approve()
+  await untrustFolder(work)
+  const moved = join(root, 'moved')
+  git(main, 'worktree', 'move', work, moved)
+  work = moved
+  assert.equal(getFolderTrustState(work).status, 'untrusted')
+  assert.equal((await trustFolder(work, scanFolderSettings(work).digest)).ok, true)
+  assert.equal(getFolderTrustState(work).status, 'trusted', 'trust again clears the moved deny')
+})
+
+// Injection covers the orchestration failure boundary, separately from walk IO tests.
+const { scanFolderTrust, resolveFolderTrust } = await import('../src/folder-trust-resolver.js')
+const { scanCopySet } = await import('../src/folder-trust-copy-walk.js')
+for (const mode of ['throw', 'slow', 'refuse']) it(`item 4: ${mode} copy walk preserves direct display and launch`, async () => {
+  await trustFolder(work, scanFolderSettings(work).digest)
+  const direct = scanFolderSettings(work)
+  let calls = 0
+  let clock = Date.now()
+  mock.method(Date, 'now', () => clock)
+  const walk = (cwd, options) => {
+    calls++
+    if (mode === 'throw') throw new Error('copy unavailable')
+    if (mode === 'slow') { clock += 3000; options.io.check() }
+    const result = scanCopySet(cwd, options)
+    result.copyRefusals.push({ reason: 'unverifiable' })
+    return result
+  }
+  let scan
+  assert.doesNotThrow(() => { scan = scanFolderTrust(work, {}, { purpose: 'display', walk }) }, 'copy failure is isolated')
+  assert.ok(calls > 0, 'display still requests review')
+  const display = resolveFolderTrust(work, { scan })
+  assert.equal(display.status, 'trusted')
+  assert.equal(display.digest, direct.digest)
+  assert.deepEqual(display.summary, direct.summary)
+  calls = 0
+  scan = scanFolderTrust(work, {}, { purpose: 'launch', walk })
+  assert.equal(calls, 0, 'direct launch performs no copy walk')
+  assert.equal(resolveFolderTrust(work, { purpose: 'launch', scan }).status, 'trusted')
+})
+
+it('item 4: launch skips copy walks without main approval or matching policy sibling', async () => {
+  let calls = 0
+  const walk = (...args) => { calls++; return scanCopySet(...args) }
+  let scan = scanFolderTrust(work, {}, { purpose: 'launch', walk })
+  assert.equal(calls, 0, 'unapproved main has no copy walks')
+  assert.equal(scan.copyDecision.copyMismatch.reason, 'main_untrusted')
+  await trustFolder(main, scanFolderSettings(main).digest)
+  scan = scanFolderTrust(work, {}, { purpose: 'launch', walk })
+  assert.equal(calls, 0, 'no sibling has no copy walks')
+  assert.equal(scan.copyDecision.copyMismatch.reason, 'policy_old')
+})
+
+it('item 4: copy launch has a shared finite walk budget below worker timeout', async () => {
+  await approve()
+  let clock = Date.now()
+  mock.method(Date, 'now', () => clock)
+  let calls = 0
+  const walk = (_cwd, { io }) => {
+    calls++
+    clock += 3000
+    assert.throws(() => io.check(), /copy budget/, 'launch copy budget is finite')
+    throw new Error('copy budget')
+  }
+  let scan
+  assert.doesNotThrow(() => { scan = scanFolderTrust(work, {}, { purpose: 'launch', walk }) })
+  assert.equal(calls, 1)
+  assert.equal(resolveFolderTrust(work, { scan }).status, 'untrusted')
+})
+
+const { copyImportTokens } = await import('../src/folder-trust-copy-walk.js')
+it('item 5: every Claude regex token is a candidate, including awkward punctuation and whitespace', () => {
+  const inputs = [
+    "@docs/it's.md", '@a@b.md', '@docs/<x>.md', '@docs/"x".md', '@docs/`x`.md',
+    'before @a\\ b.md after', '@a\\\\ b.md', '@a\\\tb.md', '@~/a.md @~ @/abs',
+    '@doc#section', '`@doc`', 'prefix@mid.md', '@one\r\n@two',
+    'x\u00a0@nbsp.md\u2003@em.md\u2028@line.md', '@caf\u00e9.md @cafe\u0301.md',
+    '(@one), @two! @three? @four; @five: @six]', '@', 'mail@a@b.md',
+  ]
+  for (const text of inputs) {
+    const ours = new Set(copyImportTokens(text))
+    const claude = [...text.matchAll(/(?:^|\s)@((?:[^\s\\]|\\ )+)/g)].map((m) => m[1].replace(/\\ /g, ' '))
+    for (const token of claude) assert.ok(ours.has(token), `missing Claude candidate ${JSON.stringify(token)}`)
+  }
+  for (const [text, expected] of [['@doc#section', 'doc'], ['word@mid.md', 'mid.md'], ['`@doc`', 'doc'], ['@a\\ b.md', 'a b.md'], ['@doc),', 'doc']]) {
+    assert.ok(copyImportTokens(text).includes(expected), `missing extra candidate ${expected}`)
+  }
+})
+
+it('item 5: existing awkward import files are compared, while bare tilde means home', () => {
+  const files = ["docs/it's.md", 'a@b.md', 'docs/<x>.md', 'docs/"x".md', 'docs/`x`.md', 'a b.md', 'fragment.md', 'mid.md', 'caf\u00e9.md', 'cafe\u0301.md', 'crlf.md', 'nbsp.md']
+  for (const name of files) put(main, name, 'loaded text')
+  put(root, 'absolute.md', 'absolute text')
+  put(main, '~', 'must not be treated as repo relative')
+  put(main, 'CLAUDE.md', `@docs/it's.md @a@b.md @docs/<x>.md @docs/"x".md @docs/\`x\`.md @a\\ b.md @fragment.md#heading word@mid.md\n@caf\u00e9.md @cafe\u0301.md\r\n@crlf.md\u00a0@nbsp.md @${join(root, 'absolute.md')} @~ @missing`)
+  const scan = scanCopySet(main)
+  for (const name of files) {
+    // Normalizing filesystems can refuse two spellings as an ambiguous key; they
+    // must either compare the loaded bytes or refuse the copy, never silently miss.
+    const compared = scan.copySet.entries.some((e) => e.path.normalize('NFC') === name.normalize('NFC'))
+    assert.ok(compared || scan.copyRefusals.length > 0, `uncovered import ${name}`)
+  }
+  assert.equal(scan.copySet.entries.some((e) => e.path === '~'), false)
+})
+
+it('item 5: apostrophes, second at signs, angle brackets and fragment imports load exact files', () => {
+  for (const [token, path] of [["@docs/it's.md", "docs/it's.md"], ['@a@b.md', 'a@b.md'], ['@docs/<x>.md', 'docs/<x>.md'], ['@fragment#part', 'fragment'], ['prefix@mid', 'mid'], ['@a\\ b', 'a b'], ['@~/home-import', null]]) {
+    const base = path ? main : process.env.HOME
+    put(base, path ?? 'home-import', 'included')
+    put(main, 'CLAUDE.md', token)
+    const scan = scanCopySet(main)
+    assert.deepEqual(scan.copyRefusals, [])
+    assert.ok(scan.copySet.entries.some((e) => e.path === (path ?? join(process.env.HOME, 'home-import'))), `missing ${token}`)
+  }
+})
+
+const { classifyCopyDocument } = await import('../src/folder-trust-copy-policy.js')
+it('item 6: every markdown kind under .claude classifies frontmatter', () => {
+  for (const kind of ['commands/nested', 'skills/demo', 'agents', 'rules', 'output-styles', 'agent-memory', 'future']) {
+    const path = `.claude/${kind}/test.md`
+    for (const field of ['hooks: {}', 'mcpServers:\n  local:\n    command: unused', 'futureKey: true']) {
+      put(main, path, `---\n${field}\n---\nbody`)
+      const scan = scanCopySet(main)
+      assert.ok(scan.copyRefusals.some((r) => r.path === join(main, path)), `frontmatter classified for ${kind}: ${field}`)
+    }
+    fs.unlinkSync(join(main, path))
+  }
+})
+it('item 6: ambiguous frontmatter starts never bypass classification', () => {
+  for (const prefix of ['', '\ufeff', '\n', '\r\n\r\n', ' \n\t\n']) {
+    for (const eol of ['\n', '\r\n', '\r']) {
+      for (const delimiter of ['---', '--- ', '---\t']) {
+        const text = `${prefix}${delimiter}${eol}hooks: {}${eol}${delimiter}${eol}body`
+        assert.notEqual(classifyCopyDocument(text, 'frontmatter'), null, `classified ${JSON.stringify([prefix, eol, delimiter])}`)
+      }
+    }
+  }
+  assert.equal(classifyCopyDocument('ordinary prose\n---\nhooks: {}', 'frontmatter'), null)
+})
+
+const { buildFolderTrustStateMessage, broadcastFolderTrustState } = await import('../src/folder-trust-wire.js')
+it('item 7: ended session copy dependencies do not survive id reuse', async () => {
+  const entry = { cwd: work, provider: 'claude-cli', session: {} }
+  buildFolderTrustStateMessage('ended', entry, { state: { status: 'untrusted', copyOf: main } })
+  const entries = new Map()
+  const frames = []
+  const manager = { listSessions: () => [...entries].map(([sessionId, entry]) => ({ sessionId, ...entry })), getSession: (id) => entries.get(id) }
+  const ctx = { sessions: { sessionManager: manager }, transport: { broadcastToSession: (id) => frames.push(id) } }
+  await broadcastFolderTrustState(ctx, main)
+  entries.set('ended', { ...entry, cwd: root })
+  await broadcastFolderTrustState(ctx, main)
+  assert.deepEqual(frames, [], 'finished session dependency was removed')
+})
+it('item 7: ancestor skills, agents and rules names do not affect classification', () => {
+  const results = []
+  for (const ancestor of ['plain', 'skills', 'agents', 'rules']) {
+    const dir = join(root, ancestor, 'repo')
+    put(dir, '.claude/misc.md', 'body @extra')
+    put(dir, '.claude/skills/demo/SKILL.md', '---\nhooks: {}\n---\nbody')
+    put(dir, '.claude/agents/demo.md', '---\nfuture: true\n---\nbody')
+    put(dir, '.claude/extra', 'text')
+    const scan = scanCopySet(dir)
+    results.push({ entries: scan.copySet.entries.map((e) => [e.ns, e.path]), counts: scan.counts, refusals: scan.copyRefusals.map((r) => r.reason) })
+  }
+  for (const result of results.slice(1)) assert.deepEqual(result, results[0])
+})
+it('item 7: a rules directory above the repo does not make unrelated text an import source', () => {
+  for (const ancestor of ['plain', 'rules']) {
+    const dir = join(root, ancestor, 'repo')
+    put(dir, '.claude/notes.md', 'body @../extra')
+    put(dir, 'extra', 'only an actual rules import should load this')
+    const scan = scanCopySet(dir)
+    assert.equal(scan.copySet.entries.some((e) => e.path === 'extra'), false, `${ancestor} is outside .claude`)
+  }
+})
+it('item 7: dependency cache is bounded even without a later session-end broadcast', async () => {
+  const entry = { cwd: root, provider: 'claude-cli', session: {} }
+  for (let n = 0; n <= 1024; n++) buildFolderTrustStateMessage(`bounded-${n}`, entry, { state: { status: 'untrusted', copyOf: main } })
+  const frames = []
+  await broadcastFolderTrustState({ sessions: { sessionManager: {
+    listSessions: () => [{ sessionId: 'bounded-0', ...entry }], getSession: () => entry,
+  } }, transport: { broadcastToSession: (id) => frames.push(id) } }, main)
+  assert.deepEqual(frames, [], 'oldest dependency was evicted')
+})
+
+it('review follow-up: trust-again reply contains the new direct decision, not the old denial', async () => {
+  await approve()
+  await untrustFolder(work)
+  const reply = await trustFolder(work, scanFolderSettings(work).digest)
+  assert.equal(reply.ok, true)
+  assert.equal(reply.status, 'trusted')
+  assert.equal(reply.via, 'direct')
+  assert.equal(reply.copyMismatch, undefined)
+})
+
+it('item 4: actual worker receives launch purpose and omits copy review for direct approvals', async () => {
+  const { Worker, SHARE_ENV } = await import('node:worker_threads')
+  const { setWorkerForTest, getFolderTrustStateForDisplay } = await import('../src/folder-trust.js')
+  await trustFolder(work, scanFolderSettings(work).digest)
+  const scans = []
+  setWorkerForTest({ factory: () => {
+    const worker = new Worker(new URL('../src/folder-trust-worker.js', import.meta.url), { env: SHARE_ENV })
+    worker.on('message', ({ scan }) => scans.push(scan))
+    return worker
+  } })
+  try {
+    assert.equal((await getFolderTrustStateForLaunch(work)).status, 'trusted')
+    assert.equal(scans.length, 1)
+    assert.equal(scans[0].copyReview, undefined, 'launch has no copy walk output')
+    assert.equal(scans[0].mainReview, undefined, 'launch has no main walk output')
+    assert.equal((await getFolderTrustStateForDisplay(work)).status, 'trusted')
+    assert.ok(scans[1].copyReview, 'display still builds the review')
+  } finally { setWorkerForTest() }
+})
+
+it('item 6: approvals from the earlier frontmatter policy require review again', async () => {
+  await approve()
+  const data = JSON.parse(fs.readFileSync(folderTrustStorePath()))
+  data.records.find((r) => r.kind === 'copyset').copyPolicy = 1
+  fs.writeFileSync(folderTrustStorePath(), JSON.stringify(data))
+  assert.equal(getFolderTrustState(main).status, 'trusted')
+  assert.equal(getFolderTrustState(work).copyMismatch?.reason, 'policy_old')
+})
+
+it('item 5: bare tilde, absolute imports, CRLF and Unicode whitespace use existing targets', () => {
+  put(main, '~', 'not a home path')
+  put(main, 'CLAUDE.md', '@~')
+  let scan = scanCopySet(main)
+  assert.deepEqual(scan.copyRefusals, [])
+  assert.equal(scan.copySet.entries.some((e) => e.path === '~'), false)
+  put(root, 'absolute', 'included')
+  put(main, 'one', 'included')
+  put(main, 'two', 'included')
+  put(main, 'three', 'included')
+  put(main, 'CLAUDE.md', `@${join(root, 'absolute')}\r\n@one\u00a0@two\u2003@three`)
+  scan = scanCopySet(main)
+  assert.deepEqual(scan.copyRefusals, [])
+  for (const path of [join(root, 'absolute'), 'one', 'two', 'three']) assert.ok(scan.copySet.entries.some((e) => e.path === path), `compared ${path}`)
+})
+it('item 5: NFC and NFD imports are each compared; colliding spellings refuse', () => {
+  for (const name of ['caf\u00e9.md', 'cafe\u0301.md']) {
+    put(main, name, 'included')
+    put(main, 'CLAUDE.md', `@${name}`)
+    const scan = scanCopySet(main)
+    assert.deepEqual(scan.copyRefusals, [])
+    assert.ok(scan.copySet.entries.some((e) => e.path.normalize('NFC') === name.normalize('NFC')))
+  }
+  put(main, 'CLAUDE.md', '@caf\u00e9.md @cafe\u0301.md')
+  assert.ok(scanCopySet(main).copyRefusals.length > 0, 'normalized key collision refuses')
+})
+it('item 5: legacy escaped-tab candidates remain included', () => {
+  assert.ok(copyImportTokens('@a\\\tb.md').includes('a\tb.md'))
+})

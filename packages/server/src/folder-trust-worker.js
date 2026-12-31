@@ -1,15 +1,15 @@
 /**
- * Worker thread that runs `scanFolderSettings` off the daemon's main thread, so a
+ * Worker thread that runs `scanFolderTrust` off the daemon's main thread, so a
  * scan of a large folder never delays the frames clients are waiting for. Used for
  * display scans and for launch decisions (each in its own worker; folder-trust.js).
  */
 import { parentPort } from 'node:worker_threads'
-import { scanFolderSettings } from './folder-trust.js'
+import { scanFolderTrust } from './folder-trust.js'
 
-parentPort.on('message', ({ id, cwd, limits }) => {
+parentPort.on('message', ({ id, cwd, limits, purpose }) => {
   let scan = null
   try {
-    scan = scanFolderSettings(cwd, limits)
+    scan = scanFolderTrust(cwd, limits, { purpose })
   } catch {
     scan = null
   }

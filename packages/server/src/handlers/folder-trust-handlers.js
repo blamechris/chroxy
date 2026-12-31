@@ -14,7 +14,8 @@
 import { sendError } from '../handler-utils.js'
 import { isBoundClient } from '../environments/authority.js'
 import { sessionLogger } from '../logger.js'
-import { trustFolder, untrustFolder, getFolderTrustStatusForReply } from '../folder-trust.js'
+import { trustFolder, untrustFolder, getFolderTrustStatusForReply, loadFolderTrustRecords } from '../folder-trust.js'
+import { proveWorktree } from '../folder-trust-worktree.js'
 import { broadcastFolderTrustState } from '../folder-trust-wire.js'
 
 /** @returns {boolean} true when the caller was refused (the handler must return). */
@@ -47,13 +48,23 @@ function makeHandler(op, apply, logVerb) {
       sendError(ws, requestId, 'FOLDER_TRUST_NOT_APPLIED', `${op} needs a known session`, sessionTag(msg), ctx)
       return
     }
+    let target = cwd
+    if (msg?.target === 'main' || msg?.scope === 'main') {
+      const proof = proveWorktree(cwd)
+      if (!proof) {
+        sendError(ws, requestId, 'FOLDER_TRUST_NOT_APPLIED', 'This folder is not a verified worktree', { sessionId }, ctx)
+        await broadcastFolderTrustState(ctx, cwd)
+        return
+      }
+      target = proof.main
+    }
     let result
     try {
-      result = await apply(cwd, msg)
+      result = await apply(target, msg)
     } catch (err) {
       sessionLogger(sessionId).warn(`${op} failed for ${cwd}: ${err?.message || err}`)
       // Report the state the folder is really in now, and tell every session of it.
-      const current = await getFolderTrustStatusForReply(cwd)
+      const current = await getFolderTrustStatusForReply(target)
       ctx.transport.send(ws, {
         type: 'folder_trust_result',
         sessionId,
@@ -73,6 +84,7 @@ function makeHandler(op, apply, logVerb) {
         sessionId,
         ok: true,
         status: result.status,
+        ...(msg?.scope === 'main' ? { directWorktrees: loadFolderTrustRecords().filter((r) => r.v === 2 && proveWorktree(r.path)?.main === target).map((r) => r.path) } : {}),
         ...(result.warning ? { warning: result.warning } : {}),
         ...(requestId ? { requestId } : {}),
       })
@@ -86,6 +98,6 @@ function makeHandler(op, apply, logVerb) {
 
 export const folderTrustHandlers = {
   // The digest is the one the owner reviewed: trustFolder rescans and refuses if it moved.
-  trust_folder: makeHandler('trust_folder', (cwd, msg) => trustFolder(cwd, msg?.digest), 'trusted'),
-  untrust_folder: makeHandler('untrust_folder', (cwd) => untrustFolder(cwd), 'no longer trusted'),
+  trust_folder: makeHandler('trust_folder', (cwd, msg) => trustFolder(cwd, msg?.digest, msg?.copyDigest), 'trusted'),
+  untrust_folder: makeHandler('untrust_folder', (cwd, msg) => untrustFolder(cwd, { scope: msg?.scope }), 'no longer trusted'),
 }
