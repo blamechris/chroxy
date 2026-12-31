@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On the BYOK provider, a sub-agent Task that completes after a non-fatal warning (such as reaching the tool-round cap) returns its summary instead of "Subagent failed", and a sub-agent's thinking text is no longer included in the Task result or partial output sent to the parent model (#10267, #10270).
+- In a BYOK session, a replacement MCP client waits for the client it replaces to finish shutting down before it starts. A trust prompt still pending when the session closes is cancelled instead of starting the server (#10252).
+- On the BYOK provider, a Task cancelled on its own keeps its cancellation reason and partial output when its provider then fails, returning one interrupted result with the provider error as a diagnostic (#10277).
+- A session state save that is skipped during shutdown is reported as not saved, so callers that need a verified save (such as Codex native resume) no longer treat it as persisted. The skip is logged at debug level, without the disk-space error or a client-facing persist-failure event (#10279).
+- The Desktop Rust Tests CI job now runs on GitHub-hosted macOS, including for fork pull requests, instead of on a self-hosted Mac (#10275).
 - In a BYOK session, MCP server rows switch from connecting to connected (or failed) as soon as their start-up trust prompts are answered, instead of waiting for another change to re-send the list; several servers settling together give one update (#9661).
 - Connected clients learn when a Codex session stops or starts being resumable after a restart, as model or effort changes take effect and are confirmed, not only after a permission-mode change (#10208).
 - A full app Jest run exits successfully when every test passes; the keep-form modal tests unmount their renderers so the modal's provider timeout is cancelled before Jest teardown (#10209).
