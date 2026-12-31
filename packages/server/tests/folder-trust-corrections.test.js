@@ -225,7 +225,9 @@ it('item 5: every Claude regex token is a candidate, including awkward punctuati
   ]
   for (const text of inputs) {
     const candidates = importCandidates(text)
-    if (!candidates) continue // refused as a whole: nothing is loaded from the project
+    // Only an escaped backslash is refused as a whole; everything else must be covered.
+    assert.equal(candidates === null, text === '@a\\\\ b.md', `refused ${JSON.stringify(text)}`)
+    if (!candidates) continue
     const ours = new Set(candidates)
     const claude = [...text.matchAll(/(?:^|\s)@((?:[^\s\\]|\\ )+)/g)].map((m) => m[1].replace(/\\ /g, ' '))
     for (const token of claude) assert.ok(ours.has(token), `missing Claude candidate ${JSON.stringify(token)}`)
@@ -385,16 +387,27 @@ it('item 5: bare tilde, absolute imports, CRLF and Unicode whitespace use existi
   assert.deepEqual(scan.copyRefusals, [])
   for (const path of [join(root, 'absolute'), 'one', 'two', 'three']) assert.ok(scan.copySet.entries.some((e) => e.path === path), `compared ${path}`)
 })
-it('item 5: NFC and NFD imports are each compared; colliding spellings refuse', () => {
-  for (const name of ['caf\u00e9.md', 'cafe\u0301.md']) {
-    put(main, name, 'included')
-    put(main, 'CLAUDE.md', `@${name}`)
-    const scan = scanCopySet(main)
-    assert.deepEqual(scan.copyRefusals, [])
-    assert.ok(scan.copySet.entries.some((e) => e.path.normalize('NFC') === name.normalize('NFC')))
-  }
+it('an NFC import is compared; one in another spelling refuses, whichever file exists', () => {
+  put(main, 'caf\u00e9.md', 'included')
+  put(main, 'CLAUDE.md', '@caf\u00e9.md')
+  const scan = scanCopySet(main)
+  assert.deepEqual(scan.copyRefusals, [])
+  assert.ok(scan.copySet.entries.some((e) => e.path.normalize('NFC') === 'caf\u00e9.md'))
+  // Claude opens the NFC file for this import. On Linux that is not the file it names.
+  put(main, 'CLAUDE.md', '@cafe\u0301.md')
+  assert.deepEqual(scanCopySet(main).copyRefusals, [{ reason: 'unverifiable', path: join(main, 'CLAUDE.md') }])
+  fs.rmSync(join(main, 'caf\u00e9.md'))
+  assert.deepEqual(scanCopySet(main).copyRefusals, [], 'a missing file loads nothing')
+  put(main, 'cafe\u0301.md', 'included')
+  assert.equal(scanCopySet(main).copyRefusals[0]?.reason, 'unverifiable')
+  put(main, 'caf\u00e9.md', 'included')
   put(main, 'CLAUDE.md', '@caf\u00e9.md @cafe\u0301.md')
   assert.ok(scanCopySet(main).copyRefusals.length > 0, 'normalized key collision refuses')
+})
+it('a checkout whose own path is not NFC refuses a copy', () => {
+  const dir = join(root, 'cafe\u0301')
+  put(dir, 'CLAUDE.md', 'plain')
+  assert.deepEqual(scanCopySet(fs.realpathSync.native(dir)).copyRefusals.map((r) => r.reason), ['unverifiable'])
 })
 it('item 5: legacy escaped-tab candidates remain included', () => {
   assert.ok(importCandidates('@a\\\tb.md').includes('a\tb.md'))

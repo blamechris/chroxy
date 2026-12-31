@@ -80,7 +80,10 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
   let mainRoot
   let userDir
   let userPath
-  const refused = (reason, path) => { if (copyRefusals.length < 10) copyRefusals.push({ reason, ...(path ? { path } : {}) }) }
+  const refused = (reason, path) => {
+    if (copyRefusals.length >= 10 || copyRefusals.some((r) => r.reason === reason && r.path === path)) return
+    copyRefusals.push({ reason, ...(path ? { path } : {}) })
+  }
   const keyFor = (path, forceNs) => {
     if (forceNs === 'anc') return { ns: 'anc', path: relativeKey(mainRoot, path) }
     if (contained(root, path)) return { ns: 'rel', path: relativeKey(root, path) }
@@ -138,6 +141,9 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     }
     function importFile(target) {
       io.check()
+      // Claude opens the NFC spelling, which on Linux can be another file than the one named.
+      const opened = target.normalize('NFC')
+      if (opened !== target && !(absent(target) && absent(opened))) return refused('unverifiable', path)
       if (absent(target) || statSync(target).isDirectory()) return // only existing files count
       if (hops >= 4) throw new Error('import depth')
       const real = io.real(target)
@@ -211,6 +217,8 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
   try {
     root = io.real(cwd)
     mainRoot = io.real(main)
+    // Claude would open files under the NFC spelling of this folder.
+    if (root !== root.normalize('NFC')) refused('unverifiable', root)
     userPath = resolve(claudeConfigDir())
     try { userDir = realpathSync.native(claudeConfigDir()) } catch { userDir = resolve(claudeConfigDir()) }
     indexAt(root)
