@@ -4,12 +4,13 @@ import assert from 'node:assert/strict'
 // Park B at the real send precondition, after its busy claim but before admission.
 const realSources = await import('../src/claude-setting-sources.js')
 let verify
+let rejectVerification
 let holdVerification = false
 mock.module('../src/claude-setting-sources.js', {
   namedExports: {
     ...realSources,
     projectSettingsDecidedWithoutScan: () => holdVerification ? null : false,
-    projectSettingsAllowedAsync: () => new Promise((resolve) => { verify = resolve }),
+    projectSettingsAllowedAsync: () => new Promise((resolve, reject) => { verify = resolve; rejectVerification = reject }),
   },
 })
 const { SdkSession } = await import('../src/sdk-session.js')
@@ -46,6 +47,169 @@ const result = (cost, stopped = false) => ({
   ...(stopped ? { terminal_reason: 'aborted_streaming' } : { stop_reason: 'end_turn' }),
   total_cost_usd: cost, usage: { input_tokens: 10, output_tokens: 5 },
 })
+
+function lateTerminalFixture(t, terminal = 'result') {
+  holdVerification = false
+  verify = null
+  rejectVerification = null
+  const session = new SdkSession({ cwd: '/tmp' })
+  session._fetchSupportedModels = () => {}
+  const endA = gate()
+  const endB = gate()
+  const classification = gate()
+  let classifying = false
+  let calls = 0
+  const sends = []
+  const events = []
+  session._classifyContainerFailure = async () => {
+    classifying = true
+    await classification.promise
+    return null
+  }
+  session._callQuery = () => {
+    const index = calls++
+    return (async function* () {
+      yield init
+      if (index === 0) {
+        yield delta
+        await endA.promise
+        if (terminal === 'throw') throw new Error('A classification-window failure')
+        yield result(0.03)
+      } else {
+        await endB.promise
+        yield result(0.04)
+      }
+    })()
+  }
+  for (const name of ['result', 'late_turn_cost', 'error', 'stopped', 'stream_end']) {
+    session.on(name, (data) => events.push({ name, ...data }))
+  }
+  const send = (prompt, sendOptions) => {
+    const done = session.sendMessage(prompt, [], sendOptions)
+    sends.push(done)
+    return done
+  }
+  t.after(async () => {
+    session.destroy()
+    verify?.(false)
+    endA.release()
+    endB.release()
+    classification.release()
+    await Promise.allSettled(sends)
+  })
+  return {
+    session, events, send, endA, endB, classification,
+    get calls() { return calls },
+    get classifying() { return classifying },
+  }
+}
+
+it('a claim starting during A\'s error classification keeps busy and admits before C', async (t) => {
+  const f = lateTerminalFixture(t, 'throw')
+  const aDone = f.send('A')
+  await until(() => f.session._turnOutputSeen)
+  f.session._handleHardTimeout(f.session._currentMessageId, true)
+  f.events.length = 0
+  f.endA.release()
+  await until(() => f.classifying)
+  assert.equal(f.session._pendingDecisions.size, 0, 'classification starts before B claims')
+
+  holdVerification = true
+  const admissions = []
+  const bDone = f.send('B', { onInputAdmission: (a) => admissions.push(a) })
+  await until(() => verify !== null)
+  assert.equal(f.session._pendingDecisions.size, 1)
+  assert.equal(f.session._pendingTurnTerminals.size, 0, 'A is still classifying')
+  assert.equal(f.session._isBusy, true)
+  f.classification.release()
+  await settle()
+  assert.equal(f.session._isBusy, true, 'A classification must not clear B\'s provisional busy claim')
+  assert.equal(f.session._pendingTurnTerminals.size, 1, 'A waits again after classification')
+  assert.equal(f.events.length, 0, 'A cannot emit a terminal while B is undecided')
+
+  holdVerification = false
+  await f.send('C')
+  assert.equal(f.calls, 1, 'C cannot jump ahead of B')
+  assert.equal(f.session._outgoingQueue.length, 1)
+  verify(false)
+  await until(() => f.calls === 2)
+  await aDone
+  assert.equal(admissions.at(-1).status, 'accepted', 'B stays eligible for admission')
+  assert.equal(f.session._isBusy, true)
+  assert.equal(f.session._outgoingQueue.length, 1, 'C stays queued behind admitted B')
+  assert.equal(f.events.filter((e) => e.name === 'error').length, 0, 'A is superseded after B admits')
+  f.session.clearOutgoingQueue()
+  f.endB.release()
+  await bDone
+})
+
+it('flushing A\'s held result preserves B\'s stopped-before-output result', async (t) => {
+  const f = lateTerminalFixture(t)
+  const aDone = f.send('A')
+  await until(() => f.session._turnOutputSeen)
+  const aId = f.session._currentMessageId
+  f.session._handleHardTimeout(aId, true)
+  f.events.length = 0
+  holdVerification = true
+  const bDone = f.send('B')
+  await until(() => verify !== null)
+  f.endA.release()
+  await until(() => f.session._pendingTurnTerminals.size === 1)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  assert.equal([...f.session._pendingDecisions][0].stopped, true)
+  assert.equal(f.session._turnOutputSeen, false)
+  assert.equal(f.session._stopMarkerArmed, true)
+  assert.equal(f.session._stopMarkerMinted, false)
+  assert.equal(f.session._turnResultEmitted, false)
+  verify(false)
+  await Promise.all([aDone, bDone])
+
+  const results = f.events.filter((e) => e.name === 'result')
+  assert.equal(results.length, 2, 'A and the stopped provisional B each get a result')
+  assert.equal(results[0].declarationTurnId, aId)
+  assert.equal(results[0].turnOutcome, 'completed')
+  assert.equal(results[0].cost, 0.03)
+  assert.equal(results[1].turnOutcome, 'stopped_before_output')
+  assert.equal(results[1].cost, null)
+  assert.equal(results[1].endedByStop, undefined)
+  assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1)
+  assert.equal(f.events.filter((e) => e.cost === 0.03).length, 1, 'A spend is delivered once')
+  assert.equal(f.calls, 1, 'stopped B never starts a query')
+  assert.equal(f.session._isBusy, false)
+})
+
+for (const failure of ['verification', 'admission']) {
+  it(`${failure} throwing releases the claim and delivers A's held terminal`, async (t) => {
+    const f = lateTerminalFixture(t)
+    const aDone = f.send('A')
+    await until(() => f.session._turnOutputSeen)
+    const aId = f.session._currentMessageId
+    f.session._handleHardTimeout(aId, true)
+    f.events.length = 0
+    holdVerification = true
+    const bDone = f.send('B')
+    const rejected = assert.rejects(bDone, { message: 'claim failed' })
+    await until(() => verify !== null)
+    f.endA.release()
+    await until(() => f.session._pendingTurnTerminals.size === 1)
+    if (failure === 'verification') rejectVerification(new Error('claim failed'))
+    else {
+      f.session._admitPreparedSend = () => { throw new Error('claim failed') }
+      verify(false)
+    }
+    await rejected
+    await settle()
+    assert.equal(f.session._pendingDecisions.size, 0)
+    assert.equal(f.session._pendingTurnTerminals.size, 0, 'a thrown precondition must settle A without another send')
+    assert.equal(f.session._isBusy, false, 'a thrown precondition releases busy')
+    await aDone
+    const results = f.events.filter((e) => e.name === 'result')
+    assert.equal(results.length, 1)
+    assert.equal(results[0].declarationTurnId, aId)
+    assert.equal(results[0].cost, 0.03)
+  })
+}
 
 describe('terminal ownership while a successor verifies its folder (#10086)', () => {
   for (const terminal of ['result', 'throw']) {

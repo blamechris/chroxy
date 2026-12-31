@@ -1376,39 +1376,8 @@ export class SdkSession extends BaseSession {
       }
       return this._flushTurnTerminals()
     }
-    // The project-settings decision for this turn, taken before any query state is
-    // set up. A folder with no trust record is decided at once; a trusted one is
-    // verified by a fresh scan in a worker thread (busy is already set, so a
-    // follow-up queues meanwhile).
-    let projectAllowed = projectSettingsDecidedWithoutScan(this.cwd)
+    let projectAllowed
     let stoppedDuringCheck = false
-    if (projectAllowed === null) {
-      // #10071: this send's own Stop record, which is how a Stop during the
-      // verification is seen (`interrupt()` marks it). Per send, not one session-wide
-      // token: a second send verifying at the same time can neither overwrite it nor
-      // clear it, so neither one is misread as stopped when the other resolves first.
-      const decision = { stopped: false, turnSeqAtClaim }
-      this._pendingDecisions.add(decision)
-      try {
-        projectAllowed = await projectSettingsAllowedAsync(this.cwd)
-      } finally {
-        this._pendingDecisions.delete(decision)
-      }
-      stoppedDuringCheck = decision.stopped
-    }
-    // #10071: another send was admitted while this one verified its folder (they
-    // overlap when an older turn's teardown lets busy go meanwhile). Whichever of the
-    // two claimed first, admitting this one too would run two queries at once, and
-    // with the claims out of order neither turn would read as the live one. So it is
-    // not admitted, and says so (retry-safe), whether or not a Stop came in meanwhile:
-    // busy, the queue and the user-Stop label belong to the admitted turn, which took
-    // the claim at its admission, so nothing here is this send's to release.
-    if (this._turnSeq !== turnSeqAtClaim && !this._destroying) {
-      releaseClaim()
-      ;(this._log || log).info('A send overtaken by another admitted turn during its folder check was not admitted')
-      reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
-      return
-    }
     // A claim that ends here without a turn. If another send is still verifying and
     // can still start, busy, the user-Stop label and the queue are that send's: it
     // releases them when it ends without a turn, or keeps them as its turn. Otherwise
@@ -1419,46 +1388,109 @@ export class SdkSession extends BaseSession {
       // Keep busy and the queue while the old turn settles a held terminal
       // (container-error classification may await). A new claim/admission made
       // by a terminal listener owns its own busy state when we resume.
+      // A held terminal belongs to the old turn, but BaseSession's result and
+      // cleanup paths use session-wide Stop bookkeeping. Preserve the stopped
+      // provisional claim's state until its own `stopped` can mint its result.
+      const stopState = stoppedDuringCheck ? {
+        _stopMarkerArmed: this._stopMarkerArmed,
+        _stopMarkerMinted: this._stopMarkerMinted,
+        _stopMarkerEmitted: this._stopMarkerEmitted,
+        _turnResultEmitted: this._turnResultEmitted,
+        _turnOutputSeen: this._turnOutputSeen,
+        _stopRequestedThisTurn: this._stopRequestedThisTurn,
+        _stopAckedByResult: this._stopAckedByResult,
+        _stoppedSinceStopRequest: this._stoppedSinceStopRequest,
+      } : null
       await releaseClaim()
+      // A listener may have started another claim while the terminal flushed.
+      // Its Stop state must never be overwritten with this claim's snapshot.
+      if (stopState && !this._destroying && this._claimSeq === claimSeq && this._turnSeq === turnSeqAtClaim) {
+        Object.assign(this, stopState)
+      }
       if (anotherStarting || this._hasStartingClaim() || this._turnSeq !== turnSeqAtClaim) return false
       this._isBusy = false
       this._permissions.clearUserStopInFlight()
       return true
     }
-    if (stoppedDuringCheck && !this._destroying) {
-      // Stopped before the query started: the turn does not run. A Stop marks every
-      // send then verifying; when another send can still start, the `stopped` is owed
-      // and the last one to end without a turn reports it, once (#9241).
+    try {
+      // The project-settings decision for this turn, taken before any query state is
+      // set up. A folder with no trust record is decided at once; a trusted one is
+      // verified by a fresh scan in a worker thread (busy is already set, so a
+      // follow-up queues meanwhile).
+      projectAllowed = projectSettingsDecidedWithoutScan(this.cwd)
+      if (projectAllowed === null) {
+        // #10071: this send's own Stop record, which is how a Stop during the
+        // verification is seen (`interrupt()` marks it). Per send, not one session-wide
+        // token: a second send verifying at the same time can neither overwrite it nor
+        // clear it, so neither one is misread as stopped when the other resolves first.
+        const decision = { stopped: false, turnSeqAtClaim }
+        this._pendingDecisions.add(decision)
+        try {
+          projectAllowed = await projectSettingsAllowedAsync(this.cwd)
+        } finally {
+          this._pendingDecisions.delete(decision)
+          stoppedDuringCheck = decision.stopped
+        }
+      }
+      // #10071: another send was admitted while this one verified its folder (they
+      // overlap when an older turn's teardown lets busy go meanwhile). Whichever of the
+      // two claimed first, admitting this one too would run two queries at once, and
+      // with the claims out of order neither turn would read as the live one. So it is
+      // not admitted, and says so (retry-safe), whether or not a Stop came in meanwhile:
+      // busy, the queue and the user-Stop label belong to the admitted turn, which took
+      // the claim at its admission, so nothing here is this send's to release.
+      if (this._turnSeq !== turnSeqAtClaim && !this._destroying) {
+        releaseClaim()
+        ;(this._log || log).info('A send overtaken by another admitted turn during its folder check was not admitted')
+        reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
+        return
+      }
+      if (stoppedDuringCheck && !this._destroying) {
+        // Stopped before the query started: the turn does not run. A Stop marks every
+        // send then verifying; when another send can still start, the `stopped` is owed
+        // and the last one to end without a turn reports it, once (#9241).
+        if (await endWithoutTurn()) {
+          this._owedStopNotice = false
+          this.emit('stopped', { stopRequested: true })
+          // A send that arrived during the verification was queued: deliver it now, as the
+          // end of a stopped turn does.
+          if (this._outgoingQueue.length) this.dequeueNextOutgoing()
+        } else {
+          this._owedStopNotice = true
+        }
+        return
+      }
+      if (this._destroying) {
+        this._isBusy = false
+        this._owedStopNotice = false
+        releaseClaim()
+        return
+      }
+      // #9242: the verification above is an await; re-ask admission before any turn state
+      // or the query exists. Refused: no dispatch; follow-ups that queued meanwhile go on.
+      if (!this._admitPreparedSend(sendOptions)) {
+        const released = await endWithoutTurn()
+        reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
+        if (released && this._owedStopNotice) {
+          // #10071: the last claim standing after a Stop ends without a turn: the Stop
+          // stopped everything that was starting, so it is reported now.
+          this._owedStopNotice = false
+          this.emit('stopped', { stopRequested: true })
+        }
+        if (released && this._outgoingQueue.length) this.dequeueNextOutgoing()
+        return
+      }
+    } catch (err) {
+      // Verification and admission can throw before a turn exists. Release the
+      // claim just as a refusal does, including any old terminal waiting on it.
       if (await endWithoutTurn()) {
-        this._owedStopNotice = false
-        this.emit('stopped', { stopRequested: true })
-        // A send that arrived during the verification was queued: deliver it now, as the
-        // end of a stopped turn does.
+        if (this._owedStopNotice || stoppedDuringCheck) {
+          this._owedStopNotice = false
+          this.emit('stopped', { stopRequested: true })
+        }
         if (this._outgoingQueue.length) this.dequeueNextOutgoing()
-      } else {
-        this._owedStopNotice = true
       }
-      return
-    }
-    if (this._destroying) {
-      this._isBusy = false
-      this._owedStopNotice = false
-      releaseClaim()
-      return
-    }
-    // #9242: the verification above is an await; re-ask admission before any turn state
-    // or the query exists. Refused: no dispatch; follow-ups that queued meanwhile go on.
-    if (!this._admitPreparedSend(sendOptions)) {
-      const released = await endWithoutTurn()
-      reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
-      if (released && this._owedStopNotice) {
-        // #10071: the last claim standing after a Stop ends without a turn: the Stop
-        // stopped everything that was starting, so it is reported now.
-        this._owedStopNotice = false
-        this.emit('stopped', { stopRequested: true })
-      }
-      if (released && this._outgoingQueue.length) this.dequeueNextOutgoing()
-      return
+      throw err
     }
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
@@ -2359,7 +2391,7 @@ export class SdkSession extends BaseSession {
         // (the `background_task_ended_with_turn` error above) instead of
         // leaving the loss silent. Exempting on this path needs the query
         // kept alive past `result`, which is a much larger change.
-        if (!successorAdmitted() && !stalled()) this._clearMessageState({ completion: 'normal' }) // #7376
+        if (!supersededByNewerTurn() && !stalled()) this._clearMessageState({ completion: 'normal' }) // #7376
 
         })
 
@@ -2965,6 +2997,11 @@ export class SdkSession extends BaseSession {
       const containerGone = (!stalled() && !successorAdmitted()
         && !wasIntentionalStop && !spawnRefused && !(closedAfterResult && isQueryCloseError(err)))
         ? await this._classifyContainerFailure(err) : null
+      // Classification can yield before any successor exists. Re-settle after
+      // it returns so a claim made during that await gets its admission verdict
+      // before this turn emits or clears shared state.
+      return this._settleTurnTerminal(turnSeq, () => {
+      if (this._destroying) return
       // #10059: a stall already ended this turn for the client (stream_end,
       // synthetic result, error). Its query's teardown error is not reported.
       // #10083: not for a superseded turn: its stream already ended for the
@@ -3070,7 +3107,7 @@ export class SdkSession extends BaseSession {
       // and a CLI process that exited under the query leaves them cut off by the
       // exit; neither is a failed command. Any other throw has no considered
       // cause and keeps the generic sweep.
-      if (!successorAdmitted() && !stalled()) {
+      if (!supersededByNewerTurn() && !stalled()) {
         this._clearMessageState({
           ...(wasIntentionalStop
             ? { terminatedReason: 'user_stop' }
@@ -3078,6 +3115,7 @@ export class SdkSession extends BaseSession {
           userStop: userStopEndedTurn,
         })
       }
+      })
       })
     } finally {
       // #10059: the query is over, so a stall marker for this turn has nothing left to guard.
