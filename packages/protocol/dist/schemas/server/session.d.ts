@@ -1013,6 +1013,9 @@ export declare const ServerFailedRestoresListSchema: z.ZodObject<{
         needsAttention: z.ZodOptional<z.ZodBoolean>;
         historyLength: z.ZodOptional<z.ZodNumber>;
         acknowledged: z.ZodOptional<z.ZodBoolean>;
+        automaticArchiveReason: z.ZodOptional<z.ZodEnum<{
+            archive_full: "archive_full";
+        }>>;
         fromStartup: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strip>>;
 }, z.core.$strip>;

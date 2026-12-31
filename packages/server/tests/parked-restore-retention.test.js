@@ -562,3 +562,168 @@ it('boot TTL writes a fresh verified copy despite an existing tombstone', async 
   assert.notEqual(copies[0].archiveId, originalId)
   assert.deepEqual((await archive.getHistoryPage(copies[0].archiveId)).entries, saved.history)
 })
+
+describe('automatic archive capacity reason (#10293)', () => {
+  const reason = saved => sm.getFailedRestores().find(row => row.sessionId === saved.id)?.automaticArchiveReason
+  const marker = saved => sm.serializeState().sessions.find(row => row.id === saved.id)?.failedRestore
+
+  it('marks only the attempted archive_full row, not protected, recent or unattempted rows', () => {
+    const archive = setup({ maxEntries: 1 })
+    const existing = park(99)
+    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    const protectedSource = park(1, { worktreePath: '/fixture/protected-worktree' })
+    const recent = park(2, { lastActivityAt: Date.now() })
+    const noTime = park(3, { lastActivityAt: null })
+    const full = park(4)
+    const unattempted = park(5)
+    assert.equal(sm._pruneStaleFailedRestores(), 0)
+    assert.equal(reason(full), 'archive_full')
+    assert.equal(marker(full).automaticArchiveReason, 'archive_full')
+    for (const saved of [protectedSource, recent, noTime, unattempted]) {
+      assert.equal(reason(saved), undefined)
+      assert.equal(Object.hasOwn(marker(saved), 'automaticArchiveReason'), false)
+    }
+    assert.equal(archive.hasRetainedSnapshot(existing), true, 'capacity does not evict')
+  })
+
+  for (const outcome of ['archive_busy', 'archive_record_too_large', 'failed', 'skipped', 'archive_copy_mismatch', 'duplicate']) {
+    for (const previouslySet of [false, true]) {
+      it(`${outcome} ${previouslySet ? 'clears' : 'does not set'} an automatic capacity reason`, () => {
+        const archive = setup({ enabled: outcome !== 'skipped' })
+        const saved = park()
+        if (previouslySet) sm._failedRestores.get(saved.id).automaticArchiveReason = 'archive_full'
+        if (outcome === 'archive_busy') assert.equal(archive.enqueue(saved).status, 'queued')
+        if (outcome === 'archive_record_too_large') archive._maxRecordBytes = 1
+        if (outcome === 'failed') archive._writeFile = () => { throw new Error('fixture failed write') }
+        if (outcome === 'archive_copy_mismatch') archive.hasRetainedSnapshot = () => false
+        if (outcome === 'duplicate') archive.archiveOutcome = () => ({ status: 'duplicate' })
+        const observed = []
+        const real = sm._archiveParkedCopy.bind(sm)
+        sm._archiveParkedCopy = (...args) => {
+          const result = real(...args)
+          observed.push(result.status)
+          return result
+        }
+        assert.equal(sm._pruneStaleFailedRestores(), 0)
+        assert.deepEqual(observed, [outcome], 'the intended refusal really occurred')
+        assert.equal(reason(saved), undefined)
+        assert.equal(Object.hasOwn(sm._failedRestores.get(saved.id), 'automaticArchiveReason'), false)
+        assert.equal(Object.hasOwn(marker(saved), 'automaticArchiveReason'), false)
+      })
+    }
+  }
+
+  it('survives serialization and a restart without another archive attempt', () => {
+    setup({ maxEntries: 1 })
+    const existing = park(99)
+    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    const saved = park()
+    assert.equal(sm._pruneStaleFailedRestores(), 0)
+    assert.equal(reason(saved), 'archive_full')
+    const failureId = sm._failedRestores.get(saved.id).failureId
+    // Still stale for the startup split, but not TTL-expired: boot must load
+    // the persisted evidence rather than manufacture it with another attempt.
+    saved.lastActivityAt = Date.now() - 2 * 86400000
+    assert.equal(sm._flushPersist(), true)
+    const stateFilePath = join(dir, 'state.json')
+    const persisted = JSON.parse(readFileSync(stateFilePath, 'utf8')).sessions[0].failedRestore
+    assert.equal(persisted.failureId, failureId)
+    assert.equal(persisted.automaticArchiveReason, 'archive_full')
+    sm.destroyAll()
+    sm = new SessionManager({ stateFilePath, sessionArchive: { maxEntries: 1 } })
+    let attempts = 0
+    sm._archiveParkedCopy = () => { attempts++; return { status: 'failed' } }
+    sm.restoreState()
+    assert.equal(attempts, 0)
+    assert.equal(sm.getFailedRestores().length, 1)
+    assert.equal(reason(saved), 'archive_full')
+    assert.equal(sm.getFailedRestores()[0].failureId, failureId)
+  })
+
+  it('startup TTL records archive_full on an already parked entry', () => {
+    setup({ maxEntries: 1 })
+    const existing = park(99)
+    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    const saved = park()
+    assert.equal(reason(saved), undefined)
+    sm._failedRestores.clear()
+    sm.restoreState()
+    assert.equal(sm.getFailedRestores().length, 1)
+    assert.equal(reason(saved), 'archive_full')
+    assert.equal(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).sessions[0].failedRestore.automaticArchiveReason, 'archive_full')
+  })
+
+  it('a replacement failure generation clears the reason, even with the same error', () => {
+    setup()
+    const saved = park()
+    sm._failedRestores.get(saved.id).automaticArchiveReason = 'archive_full'
+    const serialized = sm.serializeState().sessions[0]
+    const oldFailureId = serialized.failedRestore.failureId
+    sm._registerFailedRestore(serialized, Object.assign(new Error('no locator'), { code: 'CODEX_NATIVE_LOCATOR_MISSING' }))
+    assert.notEqual(sm.getFailedRestores()[0].failureId, oldFailureId)
+    assert.equal(reason(saved), undefined)
+    assert.equal(Object.hasOwn(marker(saved), 'automaticArchiveReason'), false)
+  })
+
+  for (const automaticArchiveReason of ['archive_full', 'unknown', undefined]) {
+    it(`a changed boot failure clears persisted reason ${automaticArchiveReason}`, () => {
+      setup()
+      const saved = park()
+      const serialized = sm.serializeState().sessions[0]
+      serialized.failedRestore.automaticArchiveReason = automaticArchiveReason
+      sm._registerFailedRestore(serialized, Object.assign(new Error('new failure'), { code: 'INVALID_DIRECTORY' }), { replay: true })
+      assert.notEqual(sm.getFailedRestores()[0].failureId, serialized.failedRestore.failureId)
+      assert.equal(reason(saved), undefined)
+      assert.equal(Object.hasOwn(marker(saved), 'automaticArchiveReason'), false)
+    })
+  }
+
+  it('ignores an unknown persisted reason on the same generation', () => {
+    setup()
+    const saved = park()
+    const serialized = sm.serializeState().sessions[0]
+    serialized.failedRestore.automaticArchiveReason = 'unknown'
+    sm._registerFailedRestore(serialized, Object.assign(new Error('no locator'), { code: serialized.failedRestore.code }), { replay: true })
+    assert.equal(sm.getFailedRestores()[0].failureId, serialized.failedRestore.failureId)
+    assert.equal(reason(saved), undefined)
+    assert.equal(Object.hasOwn(marker(saved), 'automaticArchiveReason'), false)
+  })
+
+  for (const method of ['prune', 'discard']) {
+    it(`${method} removes the reason with the parked entry after a retained copy`, () => {
+      setup()
+      const saved = park()
+      sm._failedRestores.get(saved.id).automaticArchiveReason = 'archive_full'
+      const result = remove(method, saved)
+      assert.equal(method === 'prune' ? result : result.count, 1)
+      assert.equal(sm._failedRestores.has(saved.id), false)
+      assert.deepEqual(sm.getFailedRestores(), [])
+      assert.deepEqual(sm.serializeState().sessions, [])
+      // Reusing the session id must never resurrect the removed generation.
+      sm._registerFailedRestore(saved, new Error('replacement'))
+      assert.equal(reason(saved), undefined)
+    })
+  }
+
+  it('explicit discard at capacity never sets an automatic reason', () => {
+    setup({ maxEntries: 1 })
+    const existing = park(99)
+    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    const saved = park()
+    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).reason, 'archive_full')
+    assert.equal(reason(saved), undefined)
+    assert.equal(Object.hasOwn(marker(saved), 'automaticArchiveReason'), false)
+  })
+
+  it('a later explicit discard with another outcome clears and persists the reason', () => {
+    const archive = setup()
+    const saved = park()
+    sm._failedRestores.get(saved.id).automaticArchiveReason = 'archive_full'
+    archive._writeFile = () => { throw new Error('fixture failed write') }
+    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
+    assert.equal(reason(saved), undefined)
+    assert.ok(sm._persistTimer, 'a refused discard still schedules the changed metadata')
+    assert.equal(sm._flushPersist(), true)
+    assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).sessions[0].failedRestore, 'automaticArchiveReason'), false)
+  })
+})
