@@ -204,7 +204,9 @@ export function SessionContextMenu({
         position: 'fixed',
         left: initialLeft,
         top: initialTop,
-        zIndex: 1000,
+        // #9751: above the toast stack (.toast-container, 2000) so a stacked
+        // notification can never cover an entry and take its click.
+        zIndex: 2001,
       }}
     >
       {visibleItems.map((item, index) => (
