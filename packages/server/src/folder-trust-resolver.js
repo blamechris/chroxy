@@ -58,6 +58,8 @@ export function scanFolderTrust(cwd, limits = {}, { platform = process.platform,
         path: proof.main, digest: mainScan.digest, copyDigest: liveMain.copySet.digest,
         summary: mainScan.summary, copySummary: { counts: liveMain.counts, copyRefusals: liveMain.copyRefusals },
       }
+      // Approving main again cannot help while main itself is refused: show that reason.
+      if (decision?.copyMismatch?.reason === 'policy_old' && liveMain.copyRefusals.length) decision = mismatch(liveMain.copyRefusals[0].reason)
       if (!decision) {
         const stale = compareCopySet(liveMain.copySet, sibling.copySet, { exact: true })
         if (mainScan.hardIncomplete || liveMain.copyRefusals.some((r) => r.reason === 'scan_error')) decision = mismatch('scan_error')

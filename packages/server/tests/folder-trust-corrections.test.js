@@ -392,3 +392,12 @@ it('item 5: NFC and NFD imports are each compared; colliding spellings refuse', 
 it('item 5: legacy escaped-tab candidates remain included', () => {
   assert.ok(copyImportTokens('@a\\\tb.md').includes('a\tb.md'))
 })
+
+it('a main folder that can never pass reports its own reason, not a request to approve it again', async () => {
+  for (const dir of [main, work]) put(dir, '.claude/settings.json', '{"hooks":{"SessionStart":[]}}')
+  const before = getFolderTrustState(main)
+  assert.equal((await trustFolder(main, before.digest, before.copyDigest)).ok, true)
+  assert.equal(getFolderTrustState(main).status, 'trusted')
+  assert.equal(getFolderTrustState(work).status, 'untrusted')
+  assert.equal(getFolderTrustState(work).copyMismatch.reason, 'runs_commands')
+})
