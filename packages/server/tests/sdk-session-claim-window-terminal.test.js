@@ -448,8 +448,11 @@ for (const failure of ['verification', 'admission']) {
 describe('terminal ownership while a successor verifies its folder (#10086)', () => {
   for (const terminal of ['result', 'throw']) {
     for (const verdict of ['refused', 'admitted']) {
-      for (const order of ['A first', 'verdict first']) {
-        it(`${terminal}, B ${verdict}, ${order}`, async (t) => {
+      for (const [order, earlierStop] of [
+        ['A first', false], ['A first', true],
+        ['verdict first', false], ['verdict first', true],
+      ]) {
+        it(`${terminal}, B ${verdict}, ${order}, earlier Stop ${earlierStop}`, async (t) => {
           holdVerification = false
           verify = null
           const session = new SdkSession({ cwd: '/tmp' })
@@ -496,6 +499,10 @@ describe('terminal ownership while a successor verifies its folder (#10086)', ()
           aDone = session.sendMessage('A')
           await until(() => events.some((e) => e.name === 'stream_start'))
           const aId = session._currentMessageId
+          if (earlierStop) {
+            session.markStopRequested()
+            await session.interrupt()
+          }
           session._handleHardTimeout(aId, true)
           assert.equal(session._isBusy, false, 'A hard timeout releases busy without a result')
           assert.equal(events.filter((e) => e.name === 'result').length, 0)
@@ -522,12 +529,14 @@ describe('terminal ownership while a successor verifies its folder (#10086)', ()
           }
           assert.equal(calls, 1, 'no early C or B query during verification')
           assert.equal(session._outgoingQueue.length, 1, 'C stays queued until the verdict')
-          session.clearOutgoingQueue() // C is only a cleanup-ownership sentinel.
+          // Keep C through refusal cleanup: it must not overtake A's terminal.
+          if (verdict === 'admitted') session.clearOutgoingQueue()
           verify(false) // Folder settings are disallowed; admission is decided separately.
           await until(() => verdict === 'admitted' ? calls === 2 : !session._isBusy)
 
+          let bId
           if (verdict === 'admitted') {
-            const bId = session._currentMessageId
+            bId = session._currentMessageId
             assert.notEqual(bId, aId)
             const outputAtAdmission = session._turnOutputSeen
             const toolsAtAdmission = [...session._inFlightToolStarts.keys()]
@@ -547,15 +556,18 @@ describe('terminal ownership while a successor verifies its folder (#10086)', ()
             assert.deepEqual(toolsAtAdmission, [], 'A tool starts do not carry into B')
             endB.release()
             await bDone
-            const results = events.slice(afterTimeout).filter((e) => e.name === 'result')
+            const results = events.filter((e) => e.name === 'result')
             assert.equal(results.length, 1, 'one live notice, from B alone')
             assert.equal(results[0].declarationTurnId, bId)
             assert.equal(results[0].turnOutcome, 'stopped_before_output')
             assert.equal(results[0].endedByStop, undefined, 'A cannot turn B into a Stop after output')
             assert.equal(events.filter((e) => e.name === 'stopped').length, 1)
+            assert.equal(results[0].cost, 0.04, 'B spend is reported by its only result')
           } else {
             endA.release()
             await Promise.all([aDone, bDone])
+            await until(() => session._outgoingQueue.length === 0 && !session._hasStartingClaim())
+            assert.equal(calls, 1, 'refused B and queued C never start a query')
             const ended = events.slice(afterTimeout)
             if (terminal === 'result') {
               const results = ended.filter((e) => e.name === 'result')
@@ -563,8 +575,13 @@ describe('terminal ownership while a successor verifies its folder (#10086)', ()
               assert.equal(results[0].declarationTurnId, aId)
               assert.equal(results[0].cost, 0.03)
               assert.equal(ended.filter((e) => e.name === 'late_turn_cost').length, 0)
+            } else if (earlierStop) {
+              const stopped = ended.filter((e) => e.name === 'stopped')
+              assert.equal(stopped.length, 1, 'A acknowledges its earlier Stop once')
+              assert.equal(stopped[0].declarationTurnId, aId)
+              assert.equal(ended.filter((e) => e.name === 'error' || e.name === 'result').length, 0,
+                'the timeout was A\'s error; its stopped query invents no result or error')
             } else {
-              assert.equal(ended.filter((e) => e.name === 'stream_end').length, 1, 'A gets its terminal stream_end after refusal')
               const errors = ended.filter((e) => e.name === 'error')
               assert.equal(errors.length, 1, 'A gets exactly one terminal error after refusal')
               assert.equal(errors[0].declarationTurnId, aId)
@@ -572,8 +589,19 @@ describe('terminal ownership while a successor verifies its folder (#10086)', ()
               assert.equal(ended.filter((e) => e.name === 'result').length, 0)
             }
           }
+          const lifecycle = events.filter((e) =>
+            ['stream_start', 'stream_end', 'error', 'result', 'late_turn_cost', 'stopped'].includes(e.name))
+          const terminalSequence = verdict === 'admitted'
+            ? (terminal === 'result' ? ['late_turn_cost'] : [])
+            : terminal === 'result' ? ['result'] : [earlierStop ? 'stopped' : 'error']
+          assert.deepEqual(lifecycle.map((e) => [e.name, e.messageId || e.declarationTurnId || null]), [
+            ...['stream_start', 'stream_end', 'error', ...terminalSequence].map((name) => [name, aId]),
+            // B has no streamed output. Its billed result acknowledges its Stop.
+            ...(bId ? [['result', bId], ['stopped', null]] : []),
+          ], 'complete lifecycle: A ends its stream once; terminal events and spend stay with their turn')
           const billed = events.filter((e) => (e.name === 'result' || e.name === 'late_turn_cost') && e.cost === 0.03)
           assert.equal(billed.length, terminal === 'result' ? 1 : 0, 'A provider spend is counted exactly once; throws invent no spend')
+          if (billed.length) assert.equal(billed[0].declarationTurnId, aId, 'spend belongs to A')
         })
       }
     }
