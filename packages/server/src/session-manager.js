@@ -5102,7 +5102,8 @@ export class SessionManager extends EventEmitter {
         // Record AFTER saved history is installed so seeding cannot erase the notice.
         // A live notice already recorded for this disappearance needs no second one.
         // Recreation ends the incident: a later disappearance must warn again.
-        if (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true) {
+        // No live entry (a stubbed createSession) means nothing to announce on; keep any debt.
+        if (restoredEntry && (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true)) {
           if (!alreadyAnnounced) this._noteMissingWorkspace(sessionId, restoredEntry)
           delete saved.worktreeLossNoticeOwed
           delete restoredEntry._worktreeLossWarned
