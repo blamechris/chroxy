@@ -13,6 +13,7 @@ import {
   inspectInstructionSource,
   loadByokInstructionPolicy,
   readRegularInstructionFile,
+  stripMachineLocalBlocks,
 } from '../src/instruction-policy.js'
 import { openNoFollow } from '../src/ws-file-ops/open-nofollow.js'
 import {
@@ -57,6 +58,63 @@ async function waitForSessionReady(manager, sessionId) {
     manager.off('session_create_failed', onFailed)
   }
 }
+
+describe('stripMachineLocalBlocks', () => {
+  it('removes a final private block and preserves public rules and every floor byte for byte', () => {
+    const publicText = [
+      '# Synthetic fleet',
+      '<!--default:public-->', 'Public café policy  ',
+      '<!--floor:no-agent-attribution-->', 'Synthetic floor one',
+      '<!--floor:explicit-path-staging-->', 'Synthetic floor two',
+      '<!--floor:worktree-by-default-->', 'Synthetic floor three',
+      '<!--floor:no-secrets-in-committed-files-->', 'Synthetic floor four',
+      '<!--floor:seed-written-outside-any-worktree-->', 'Synthetic floor five', '',
+    ].join('\n')
+    assert.equal(stripMachineLocalBlocks(`${publicText}<!--default:machine-local-->\nPRIVATE FIXTURE`), publicText)
+  })
+
+  it('keeps the default rule following a private block', () => {
+    const before = '<!--default:before-->\nPUBLIC BEFORE\n'
+    const after = '<!--default:after-->\nPUBLIC AFTER\n'
+    assert.equal(stripMachineLocalBlocks(`${before}<!--default:machine-local-->\nPRIVATE FIXTURE\n${after}`), before + after)
+  })
+
+  it('removes every private block and resumes at a floor rule', () => {
+    const floor = '<!--floor:public-floor-->\nPUBLIC FLOOR\n'
+    const text = `<!--default:machine-local-->\nPRIVATE ONE\n${floor}<!--default:machine-local-->\nPRIVATE TWO\n`
+    assert.equal(stripMachineLocalBlocks(text), floor)
+  })
+
+  it('requires a whole token line rather than a prose mention or partial match', () => {
+    const text = [
+      'The machine-local block is private.',
+      'Mention <!--default:machine-local--> in prose.',
+      '<!--default:machine-local--> trailing prose',
+      ' <!--default:machine-local-->',
+      '<!--floor:machine-local-->',
+      '<!--default:machine-local-other-->',
+    ].join('\n')
+    assert.equal(stripMachineLocalBlocks(text), text)
+  })
+
+  it('does not end a private block at a token embedded in prose', () => {
+    const text = '<!--default:machine-local-->\nPRIVATE\nMention <!--default:public--> in prose.\nSTILL PRIVATE'
+    assert.equal(stripMachineLocalBlocks(text), '')
+  })
+
+  it('leaves text with no private block identical, including CRLF and an empty input', () => {
+    for (const text of ['', 'plain text', '<!--default:public-->\r\nPUBLIC  \r\n']) {
+      assert.equal(stripMachineLocalBlocks(text), text)
+    }
+  })
+
+  it('accepts trailing whitespace and CRLF without changing retained bytes', () => {
+    const before = '# Public\r\n'
+    const after = '<!--default:after--> \t\r\nPUBLIC AFTER\r\n'
+    assert.equal(stripMachineLocalBlocks(`${before}<!--default:machine-local--> \t\r\nPRIVATE\r\n${after}`), before + after)
+    assert.equal(stripMachineLocalBlocks('<!--default:machine-local-->\t'), '')
+  })
+})
 
 describe('instruction policy compiler', () => {
   it('keeps hashed identities distinct from readable hash-shaped path literals', () => {
@@ -376,6 +434,50 @@ describe('BYOK instruction discovery', () => {
       const projection = await loadByokInstructionPolicy({ cwd: nested, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root })
       assert.ok(projection.text.indexOf('machine') < projection.text.indexOf('root-rule'))
       assert.ok(projection.text.indexOf('root-rule') < projection.text.indexOf('nested'))
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('omits machine-local text from the machine source and prompt while leaving project text unchanged', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-machine-local-'))
+    try {
+      const home = join(root, 'home')
+      const project = join(root, 'project')
+      mkdirSync(join(home, '.fleet'), { recursive: true })
+      mkdirSync(project)
+      const machine = join(home, '.fleet', 'AGENTS.md')
+      const publicText = '<!--default:public-->\nPUBLIC FIXTURE\n'
+      const projectText = '<!--default:machine-local-->\nPROJECT FIXTURE\n'
+      writeFileSync(machine, `${publicText}<!--default:machine-local-->\nMACHINE PRIVATE FIXTURE\n`)
+      writeFileSync(join(project, 'AGENTS.md'), projectText)
+      const opts = { cwd: project, machinePath: machine, machineRoot: home, resolveRepoRoot: async () => project }
+      const sources = await discoverByokInstructionSources(opts)
+      assert.deepEqual(sources, [
+        { id: 'machine:fleet', text: publicText },
+        { id: 'project:AGENTS.md', text: projectText },
+      ])
+      const projection = await loadByokInstructionPolicy(opts)
+      assert.ok(!projection.text.includes('MACHINE PRIVATE FIXTURE'))
+      assert.ok(projection.text.includes(publicText))
+      assert.ok(projection.text.includes(projectText))
+
+      for (const text of [' \n\t', ' \n<!--default:machine-local-->\nMACHINE PRIVATE FIXTURE']) {
+        writeFileSync(machine, text)
+        assert.deepEqual(await discoverByokInstructionSources(opts), [{ id: 'project:AGENTS.md', text: projectText }])
+      }
+      rmSync(join(project, 'AGENTS.md'))
+      assert.equal(await loadByokInstructionPolicy(opts), null)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  it('still counts raw machine bytes against the discovery budget before stripping', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'chroxy-policy-private-budget-'))
+    try {
+      const machine = join(root, 'fleet.md')
+      writeFileSync(machine, `<!--default:machine-local-->\n${'x'.repeat(100 * 1024)}`)
+      await assert.rejects(
+        discoverByokInstructionSources({ cwd: root, machinePath: machine, machineRoot: root, resolveRepoRoot: async () => root }),
+        /discovered instruction files exceed .* bytes before compilation/,
+      )
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 

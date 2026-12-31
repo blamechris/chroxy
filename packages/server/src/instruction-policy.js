@@ -198,6 +198,18 @@ async function verifyInstructionCandidate(root, path, displayPath) {
   return resolvedPath
 }
 
+export function stripMachineLocalBlocks(text) {
+  let machineLocal = false
+  const kept = []
+  for (const line of text.match(/[^\n]*\n|[^\n]+$/g) || []) {
+    const marker = line.trimEnd().match(/^<!--(floor|default):([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})-->$/)
+    if (marker) machineLocal = marker[1] === 'default' && marker[2] === 'machine-local'
+    // Retain public lines byte for byte, including their original line endings.
+    if (!machineLocal) kept.push(line)
+  }
+  return kept.join('')
+}
+
 export async function discoverByokInstructionSources({
   cwd,
   machinePath = join(homedir(), '.fleet', 'AGENTS.md'),
@@ -227,7 +239,10 @@ export async function discoverByokInstructionSources({
       openFile,
       resolveOpenedPath,
     })
-    if (text) sources.push({ id: 'machine:fleet', text })
+    if (text) {
+      const publicText = stripMachineLocalBlocks(text)
+      if (publicText.trim()) sources.push({ id: 'machine:fleet', text: publicText })
+    }
   }
   const discoveredRoot = await resolveRepoRoot(cwdReal)
   const rootReal = discoveredRoot ? await realpath(resolve(discoveredRoot)) : cwdReal
