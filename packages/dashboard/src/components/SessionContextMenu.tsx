@@ -21,7 +21,7 @@
  * single `useEffect` that wires the dismiss listeners.
  */
 import { useEffect, useRef, useState } from 'react'
-import { isEscapeConsumed } from '../hooks/useModalOverlay'
+import { isEscapeConsumed, useAnyModalOverlayOpen } from '../hooks/useModalOverlay'
 
 export interface ContextMenuItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -78,6 +78,12 @@ export function SessionContextMenu({
   // so external Tab key presses don't have to walk through every menu
   // entry, per WAI-ARIA Authoring Practices for the menu role.
   const [focusedIndex, setFocusedIndex] = useState(0)
+  // #9751: the menu sits above the toast stack (2001 > 2000) but must never
+  // sit above a modal, so it closes as soon as one opens (Cmd+N, ? ...).
+  const modalOpen = useAnyModalOverlayOpen()
+  useEffect(() => {
+    if (modalOpen) onDismiss()
+  }, [modalOpen, onDismiss])
   const visibleItems = items.filter(i => typeof i.onClick === 'function')
 
   // Adjust position so the menu stays inside the viewport. We can't know the
