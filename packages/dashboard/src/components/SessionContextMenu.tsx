@@ -21,7 +21,7 @@
  * single `useEffect` that wires the dismiss listeners.
  */
 import { useEffect, useRef, useState } from 'react'
-import { isEscapeConsumed, useAnyModalOverlayOpen } from '../hooks/useModalOverlay'
+import { isEscapeConsumed, useModalOverlayCount } from '../hooks/useModalOverlay'
 
 export interface ContextMenuItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -81,12 +81,13 @@ export function SessionContextMenu({
   // #9751: the menu sits above the toast stack (2001 > 2000) but must never
   // sit above a modal opened after it (Cmd+N, ? ...), so it closes when one
   // opens. A menu opened from inside a modal (e.g. the transcript viewer)
-  // belongs to that modal and stays.
-  const modalOpen = useAnyModalOverlayOpen()
-  const modalOpenAtMount = useRef(modalOpen)
+  // belongs to that modal and stays, but a modal registered after the menu
+  // (count above the count at mount) still dismisses it.
+  const modalCount = useModalOverlayCount()
+  const modalCountAtMount = useRef(modalCount)
   useEffect(() => {
-    if (modalOpen && !modalOpenAtMount.current) onDismiss()
-  }, [modalOpen, onDismiss])
+    if (modalCount > modalCountAtMount.current) onDismiss()
+  }, [modalCount, onDismiss])
   const visibleItems = items.filter(i => typeof i.onClick === 'function')
 
   // Adjust position so the menu stays inside the viewport. We can't know the

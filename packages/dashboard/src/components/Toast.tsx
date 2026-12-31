@@ -296,10 +296,13 @@ export function Toast({ items, onDismiss }: ToastProps) {
             // for symmetry.
             if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
             const from = e.relatedTarget as HTMLElement | null
-            // Every entry from outside resets the return target: the opener if
-            // it is a real element outside the stack, else none (never stale).
-            const validFrom = from && from !== document.body && from !== document.documentElement && !containerRef.current?.contains(from)
-            returnFocusRef.current = validFrom ? from : null
+            // Every entry from outside the whole stack resets the return target:
+            // the opener if it is a real element, else none (never stale). A move
+            // between sibling toasts keeps the saved opener.
+            if (!containerRef.current?.contains(from)) {
+              const validFrom = from && from !== document.body && from !== document.documentElement
+              returnFocusRef.current = validFrom ? from : null
+            }
             pauseTimer(item.id, 'focus')
           }}
           onBlur={(e) => {

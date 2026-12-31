@@ -94,6 +94,21 @@ describe('toast keyboard dismissal focus (#9751)', () => {
     expect(document.activeElement).toBe(screen.getByTestId('composer'))
   })
 
+  it('keeps the opener across sibling focus moves within the stack', () => {
+    render(<Harness initial={['a', 'b']} />)
+    const opener = screen.getByTestId('opener')
+    opener.focus()
+    const a = screen.getByTestId('toast-close-a')
+    a.focus()
+    fireEvent.focus(a, { relatedTarget: opener })
+    activateViaKeyboard(a)
+    // Focus moved to b's close button from inside the stack.
+    const b = screen.getByTestId('toast-close-b')
+    expect(document.activeElement).toBe(b)
+    activateViaKeyboard(b)
+    expect(document.activeElement).toBe(opener)
+  })
+
   it('falls back to the composer when the opener refuses focus', () => {
     render(<Harness initial={['a']} />)
     const opener = screen.getByTestId('opener') as HTMLButtonElement
@@ -150,32 +165,79 @@ describe('toast keyboard dismissal focus (#9751)', () => {
   })
 })
 
-function ModalStub() {
+function ModalStub({ id = 'modal' }: { id?: string }) {
   const { overlayProps } = useModalOverlay()
-  return <div {...overlayProps} data-testid="modal-stub" />
+  return <div {...overlayProps} data-testid={`modal-stub-${id}`} />
 }
 
 describe('context menu vs toast stack and modals (#9751)', () => {
+  const items = [{ id: 'x', label: 'X', onClick: vi.fn() }]
+  // Stable wrapper so the same menu instance sees each transition. The menu
+  // renders only after `menu` is set, so an `existing` modal is registered
+  // before it mounts (as when a menu is opened from inside a modal).
+  const Host = ({ onDismiss, open, existing, menu = true, swap }: { onDismiss: () => void; open?: boolean; existing?: boolean; menu?: boolean; swap?: boolean }) => (
+    <div>
+      {existing && !swap && <ModalStub id="first" />}
+      {swap && <ModalStub id="swapped" />}
+      {menu && <SessionContextMenu x={0} y={0} items={items} onDismiss={onDismiss} />}
+      {open && <ModalStub id="second" />}
+    </div>
+  )
+
   it('stacks above the toast container', () => {
-    render(<SessionContextMenu x={0} y={0} items={[{ id: 'x', label: 'X', onClick: vi.fn() }]} onDismiss={vi.fn()} />)
+    render(<SessionContextMenu x={0} y={0} items={items} onDismiss={vi.fn()} />)
     const z = Number(screen.getByTestId('session-context-menu').style.zIndex)
     expect(z).toBeGreaterThan(declaredZIndex('.toast-container'))
   })
 
   it('dismisses itself when a modal opens, so it never covers one', () => {
     const onDismiss = vi.fn()
-    const items = [{ id: 'x', label: 'X', onClick: vi.fn() }]
-    const { rerender } = render(<SessionContextMenu x={0} y={0} items={items} onDismiss={onDismiss} />)
+    const { rerender } = render(<Host onDismiss={onDismiss} open={false} />)
     expect(onDismiss).not.toHaveBeenCalled()
-    rerender(<><SessionContextMenu x={0} y={0} items={items} onDismiss={onDismiss} /><ModalStub /></>)
-    expect(onDismiss).toHaveBeenCalled()
+    rerender(<Host onDismiss={onDismiss} open />)
+    expect(onDismiss).toHaveBeenCalledTimes(1)
   })
 
   it('stays open when it was opened from inside an already-open modal', () => {
     const onDismiss = vi.fn()
-    const items = [{ id: 'x', label: 'X', onClick: vi.fn() }]
-    const { rerender } = render(<ModalStub />)
-    rerender(<><ModalStub /><SessionContextMenu x={0} y={0} items={items} onDismiss={onDismiss} /></>)
+    const { rerender } = render(<Host onDismiss={onDismiss} existing menu={false} />)
+    rerender(<Host onDismiss={onDismiss} existing />)
+    expect(screen.getByTestId('session-context-menu')).toBeTruthy()
+    expect(onDismiss).not.toHaveBeenCalled()
+  })
+
+  it('a menu in an existing modal is dismissed once by a later modal', () => {
+    const onDismiss = vi.fn()
+    const { rerender } = render(<Host onDismiss={onDismiss} existing menu={false} />)
+    rerender(<Host onDismiss={onDismiss} existing />)
+    expect(onDismiss).not.toHaveBeenCalled()
+    rerender(<Host onDismiss={onDismiss} existing open />)
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+  })
+
+  it('a later modal that closes again adds no further dismissal', () => {
+    const onDismiss = vi.fn()
+    const { rerender } = render(<Host onDismiss={onDismiss} existing menu={false} />)
+    rerender(<Host onDismiss={onDismiss} existing />)
+    rerender(<Host onDismiss={onDismiss} existing open />)
+    rerender(<Host onDismiss={onDismiss} existing />)
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+  })
+
+  it('a modal closing under the menu (count falls) does not dismiss it', () => {
+    const onDismiss = vi.fn()
+    const { rerender } = render(<Host onDismiss={onDismiss} existing open menu={false} />)
+    rerender(<Host onDismiss={onDismiss} existing open />)
+    rerender(<Host onDismiss={onDismiss} existing />)
+    expect(onDismiss).not.toHaveBeenCalled()
+  })
+
+  it('swapping the registered overlay without raising the count does not dismiss', () => {
+    const onDismiss = vi.fn()
+    const { rerender } = render(<Host onDismiss={onDismiss} existing menu={false} />)
+    rerender(<Host onDismiss={onDismiss} existing />)
+    // Same count (1): the first overlay unregisters as another registers.
+    rerender(<Host onDismiss={onDismiss} swap />)
     expect(onDismiss).not.toHaveBeenCalled()
   })
 })
