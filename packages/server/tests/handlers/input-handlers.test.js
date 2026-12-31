@@ -516,7 +516,7 @@ describe('input-handlers', () => {
       assert.equal(ctx.runtime.inputDedupRecords.get('s1').has('uncertain-replay'), true)
     })
 
-    it('forwards terminal uncertain admission after admission_pending without committing history or retrying', async () => {
+    it('records a terminal uncertain admission after admission_pending once, and never retries it (#10093)', async () => {
       const sessions = new Map(), session = createMockSession()
       let finish, admissionCallback
       session.sendMessage = createSpy(async (_prompt, _attachments, options) => {
@@ -532,6 +532,7 @@ describe('input-handlers', () => {
       }
       await inputHandlers.input(ws, client, message, ctx)
       assert.equal(ctx._sent.filter(m => m.type === 'input_ack').at(-1).reason, 'admission_pending')
+      assert.equal(ctx.sessions.sessionManager.recordUserInput.callCount, 0, 'the provisional state records nothing')
       finish(); await new Promise(resolve => setImmediate(resolve))
       const acks = ctx._sent.filter(m => m.type === 'input_ack')
       assert.deepEqual(acks.map(m => m.reason), ['admission_pending', 'turn_start_uncertain'])
@@ -545,12 +546,17 @@ describe('input-handlers', () => {
       assert.equal(final.context, undefined, 'uncertainty must never attest context acceptance')
       admissionCallback({ status: 'accepted', delivery: 'dispatch_started' })
       assert.equal(ctx._sent.filter(m => m.type === 'input_ack').length, 2, 'terminal result cannot later become definitely forwarded')
-      assert.equal(ctx.sessions.sessionManager.recordUserInput.callCount, 0)
-      assert.equal(ctx.transport.updatePrimary.callCount, 0)
-      assert.equal(ctx._broadcasts.filter(m => m.type === 'user_input').length, 0)
+      // It may have run, so its answer may arrive: the question is kept and shown to other devices.
+      const assertRecordedOnce = () => {
+        assert.equal(ctx.sessions.sessionManager.recordUserInput.callCount, 1)
+        assert.equal(ctx.transport.updatePrimary.callCount, 1)
+        assert.equal(ctx._broadcasts.filter(m => m.type === 'user_input').length, 1)
+      }
+      assertRecordedOnce()
       await inputHandlers.input(ws, client, message, ctx)
       assert.equal(session.sendMessage.callCount, 1, 'retained uncertainty must suppress same-id dispatch')
       assert.equal(ctx._sent.at(-1).reason, 'delivery_uncertain')
+      assertRecordedOnce()
     })
 
     it('reports an uninstrumented adapter as uncertain and suppresses automatic replay (#7822 review)', async () => {

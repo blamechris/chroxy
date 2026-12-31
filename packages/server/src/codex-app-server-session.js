@@ -31,6 +31,8 @@ import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_PERMISSION_MODES, NATIVE_RESUME_VER
 // question (store-core OTHER_OPTION_VALUE). Never a real answer.
 const OTHER_SENTINEL = '__chroxy_other__'
 
+export const TURN_START_ADMISSION_DEADLINE_MS = 30_000
+
 // Codex offers its question tool (`request_user_input`, which reaches Chroxy as
 // `item/tool/requestUserInput`) outside Plan mode only when this experimental
 // feature is on, and it is off by default. Every thread Chroxy starts, resumes
@@ -1503,14 +1505,27 @@ export class CodexAppServerSession extends BaseSession {
 
     ;(this._log || log).info(`codex app-server turn start (msg=${messageId} thread=${this._threadId} inputItems=${input.length})`)
     const dispatchedTurn = this._activeTurn
-    // Only this RPC reply can report admission. Notifications may finish the
-    // turn first; keep its outcome local so a late reply cannot report twice.
+    // Admission can settle before the RPC: ending or stopping an unacknowledged
+    // turn is uncertain, while completion proves it ran. Keep reply receipt
+    // separate so a late refusal still tears down this turn after the deadline.
     let admissionReported = false
+    let replyReceived = false
+    let admissionTimer = null
+    const uncertainAdmission = {
+      status: 'uncertain', delivery: 'unknown', retrySafe: false,
+      reason: 'turn_start_uncertain', message: 'The native turn acknowledgement was lost; it may have started. Check the original session before explicitly resending.',
+    }
     const reportAdmissionOnce = (admission) => {
       if (admissionReported) return
       admissionReported = true
+      clearTimeout(admissionTimer)
+      admissionTimer = null
       if (admission.status === 'accepted') this._skillsPrepended = true
       reportInputAdmission(sendOptions, admission)
+    }
+    dispatchedTurn.settleAdmission = (admission = uncertainAdmission) => {
+      try { reportAdmissionOnce(admission) }
+      catch (err) { (this._log || log).warn(`Input admission callback failed: ${err?.message || err}`) }
     }
     const turnParams = this._buildTurnParams(input)
     const previouslyUnverified = this._nativeSettingsUnverified
@@ -1522,23 +1537,23 @@ export class CodexAppServerSession extends BaseSession {
       // A crash between this write and a refusal forfeits restart resend rather
       // than offering a duplicate of a turn that may have run. Live refusals still offer resend.
       sendOptions.onDispatchWritten?.()
+      admissionTimer = setTimeout(() => dispatchedTurn.settleAdmission(), TURN_START_ADMISSION_DEADLINE_MS)
+      admissionTimer.unref?.()
       const res = await this._client.request('turn/start', turnParams)
-      reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
+      replyReceived = true
       // Also for a turn the daemon already gave up on: its id is how its end is recognized.
       if (!dispatchedTurn.turnId) dispatchedTurn.turnId = res?.turn?.id || null
+      reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
     } catch (err) {
       // An admission callback throwing after a reply must not report twice.
-      if (admissionReported) return
+      if (replyReceived) return
       const refused = typeof err?.jsonRpcCode === 'number'
       if (refused && this._activeTurn === dispatchedTurn) this._setNativeSettingsUnverified(previouslyUnverified)
       const admission = refused ? {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
         reason: 'turn_start_failed', message: 'The provider rejected the turn before it started.',
-      } : {
-        status: 'uncertain', delivery: 'unknown', retrySafe: false,
-        reason: 'turn_start_uncertain', message: 'The native turn acknowledgement was lost; it may have started. Check the original session before explicitly resending.',
-      }
-      reportAdmissionOnce(admission)
+      } : uncertainAdmission
+      dispatchedTurn.settleAdmission(admission)
       // A timeout or completion may already have drained the next queued turn.
       // Report this RPC outcome, but never fail that newer turn.
       if (this._activeTurn !== dispatchedTurn) return
@@ -2426,6 +2441,7 @@ export class CodexAppServerSession extends BaseSession {
   _finishTurn(turn, turnId = null) {
     if (!this._activeTurn) return
     const t = this._activeTurn
+    t.settleAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
     // #8710 — codex ended this turn: a straggler naming it is never taken for a
     // live turn, or for the next one.
     this._noteNativeTurnEnded(turnId ?? t.turnId)
@@ -2496,6 +2512,7 @@ export class CodexAppServerSession extends BaseSession {
   _failTurn(message, { code, nativeEnded = false, turnId = null } = {}) {
     this._clearResultTimeout()
     const t = this._activeTurn
+    t?.settleAdmission?.()
     // #7804 — a turn that ends here still spent what it spent. The usage rides
     // the terminal event the clients already get (`stopped` / `error`) instead
     // of a `result`, so a stopped or failed turn does not look completed; both
@@ -3125,6 +3142,7 @@ export class CodexAppServerSession extends BaseSession {
   // ------------------------------------------------------------------
 
   async interrupt() {
+    this._activeTurn?.settleAdmission?.()
     this.clearOutgoingQueue()
     this.markIntentionalStop()
     this._noteTurnStopRequested() // #9241: so a `turn/completed{interrupted}` takes the Stop path
@@ -3178,6 +3196,7 @@ export class CodexAppServerSession extends BaseSession {
 
   async destroy() {
     this._destroying = true
+    this._activeTurn?.settleAdmission?.()
     this._starting = false
     this.clearOutgoingQueue({ emit: false })
     this._clearIntentionalStop()
