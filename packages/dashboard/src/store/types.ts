@@ -21,7 +21,7 @@ import type { PermissionMode } from '@chroxy/store-core'
 // holds the latest `host_status_snapshot` so the Control Room section can render
 // the fleet table; the type is the protocol contract pinned in @chroxy/protocol.
 import type { ServerHostStatusSnapshotMessage, ServerRunnerStatusSnapshotMessage, ServerContainersStatusSnapshotMessage, ServerRepoRuntimeConfigSnapshotMessage, ServerByokPoolStatusSnapshotMessage, ServerFailedRestoresListMessage, ServerFailedRestoreHistoryEntry, ServerArchivedSessionsListMessage, ServerRestoreArchivedSessionResultMessage, ServerHostPruneStatusSnapshotMessage, ServerSimulatorStatusSnapshotMessage, ServerEmulatorStatusSnapshotMessage, ServerWslStatusSnapshotMessage, ServerIntegrationStatusSnapshotMessage, ServerSkillsInventorySnapshotMessage, ServerMailboxStatusSnapshotMessage, ServerExternalSessionsSnapshotMessage, ServerRepoEventsSnapshotMessage, ServerGithubWebhookConfigMessage, ServerSessionPrStatusMessage, ServerSessionPrThreadsMessage, ServerPermissionInputMessage, ServerSymbolsSnapshotMessage, ServerSearchResultsMessage, ServerReferencesResultMessage, IntegrationActionCounts, ServerPairPendingMessage, ServerSessionPresetFull, Attachment, InputContextEnvelope, ServerOrchestrationRunsSnapshot, ServerScheduledTasksMessage, ScheduledTaskInput, CodexSandboxMode, ServerDaemonUpdateStatusMessage, ServerDaemonUpdateConfirmRequiredMessage } from '@chroxy/protocol'
-import type { FolderTrustEntry, FolderTrustRequestOptions } from '@chroxy/store-core'
+import type { FolderTrustEntry, FolderTrustNotice, FolderTrustRequestOptions } from '@chroxy/store-core'
 import type { StartupRestoreReport } from '@chroxy/protocol'
 import type { HeldRunDetail } from '@chroxy/store-core'
 // #5184: header cost-badge display mode. Defined in a plain lib module
@@ -2076,7 +2076,7 @@ export interface ConnectionState {
   /** The last trust change's failure per session; cleared by the next attempt. */
   folderTrustError: Record<string, string>;
   /** What the last successful trust change leaves to say per session (worktrees that keep their own approval); cleared by the next attempt. */
-  folderTrustNotice: Record<string, string>;
+  folderTrustNotice: Record<string, FolderTrustNotice>;
 
   // Pairing refresh counter — incremented each time the server broadcasts
   // pairing_refreshed so the dashboard can auto-refresh the QR code (#2916).

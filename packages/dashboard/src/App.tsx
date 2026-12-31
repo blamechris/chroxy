@@ -3658,7 +3658,9 @@ export function App() {
                   entry={activeFolderTrust}
                   pending={activeFolderTrustPending}
                   error={activeFolderTrustError}
-                  notice={activeFolderTrustNotice}
+                  notice={activeFolderTrustNotice?.text ?? null}
+                  sessionId={activeSessionId}
+                  folderPath={activeSessionCwd ?? undefined}
                   onTrust={(digest, options) => { if (activeSessionId) trustFolder(activeSessionId, digest, options) }}
                   onUntrust={(scope) => { if (activeSessionId) untrustFolder(activeSessionId, scope) }}
                 />

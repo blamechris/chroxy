@@ -45,6 +45,7 @@ import {
   folderTrustReviewEntry,
   folderTrustReviewChanged,
   folderTrustApprovalOf,
+  folderTrustMainGoneText,
   folderTrustReviewText,
   folderTrustReviewFiles,
   folderTrustCopyRefusalNote,
@@ -72,8 +73,12 @@ export interface FolderTrustBannerProps {
   onTrust: (digest: string, options?: FolderTrustRequestOptions) => void
   /** No scope for a plain folder; a trusted worktree can stop trusting itself (`copy`) or its main folder (`main`). */
   onUntrust: (scope?: 'copy' | 'main') => void
-  /** What the last trust change leaves to say (worktrees that keep their own approval), or null. */
+  /** What the last trust change leaves to say (worktrees that keep their own approval, one per line), or null. */
   notice?: string | null
+  /** The session this banner is for: an open review is closed when it changes. */
+  sessionId?: string | null
+  /** The session's own folder: lets the main folder's name be told apart from it when both end the same. */
+  folderPath?: string
 }
 
 const BUTTON_STYLE: CSSProperties = {
@@ -202,15 +207,21 @@ function SummaryList({ entry }: { entry: FolderTrustEntry }) {
   )
 }
 
-export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, notice = null }: FolderTrustBannerProps) {
+export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, notice = null, sessionId = null, folderPath }: FolderTrustBannerProps) {
   // What the owner is looking at: the state when Review was clicked. The dialog renders
   // from it, and Trust sends ITS digest, whatever newer state has arrived since.
   // `target` says whose review it is: this folder's, or its main folder's (from a worktree).
   const [review, setReview] = useState<{ entry: FolderTrustEntry; target: FolderTrustReviewTarget } | null>(null)
   const status = entry?.status
   const applies = entry ? folderTrustAppliesFromText(entry.appliesFrom) : null
-  const copyTrusted = entry ? folderTrustCopyTrustedText(entry) : null
-  const copyLabels = entry ? folderTrustCopyUntrustLabels(entry) : null
+  const copyTrusted = entry ? folderTrustCopyTrustedText(entry, folderPath) : null
+  const copyLabels = entry ? folderTrustCopyUntrustLabels(entry, folderPath) : null
+  // A review belongs to one session: switching session closes it (set during render, so it never shows once).
+  const [seenSession, setSeenSession] = useState(sessionId)
+  if (seenSession !== sessionId) {
+    setSeenSession(sessionId)
+    setReview(null)
+  }
 
   // Approving moves the state to trusted: the dialog has done its job.
   useEffect(() => {
@@ -223,6 +234,9 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
     return (
       <div className="stream-stall-chip" data-testid="folder-trust-trusted" role="status">
         <span className="stream-stall-chip-text" data-testid={copyTrusted ? 'folder-trust-copy-trusted' : undefined}>{copyTrusted ?? 'Project settings for this folder are trusted.'}</span>
+        {copyTrusted && entry.copyOf && (
+          <code data-testid="folder-trust-copy-path" style={{ display: 'block', ...CODE_STYLE, overflowWrap: 'anywhere' }}>{entry.copyOf}</code>
+        )}
         {copyLabels ? (
           <>
             <button
@@ -259,7 +273,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           </button>
         )}
         {applies && <span data-testid="folder-trust-applies" style={{ marginLeft: 8, fontSize: '0.8em', opacity: 0.75 }}>{applies}</span>}
-        {notice && <span data-testid="folder-trust-notice" style={{ display: 'block', marginTop: 4, overflowWrap: 'anywhere' }}>{notice}</span>}
+        {notice && <span data-testid="folder-trust-notice" style={{ display: 'block', marginTop: 4, overflowWrap: 'anywhere', whiteSpace: 'pre-line' }}>{notice}</span>}
         {error && <span data-testid="folder-trust-error" role="alert" style={{ display: 'block', marginTop: 4 }}>{error}</span>}
       </div>
     )
@@ -270,21 +284,28 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   // The owner approves what they reviewed: needs the summary and its digest, and a
   // folder that could be reviewed completely.
   const target = review?.target ?? 'self'
-  const shown = (review ? folderTrustReviewEntry(review.entry, target) : null) ?? entry
+  // Main's review exists only while the daemon still offers it: when it is gone nothing of the worktree's
+  // stands in for it, and the dialog says so with only a close button.
+  const reviewView = review ? folderTrustReviewEntry(review.entry, target) : null
+  const mainGone = review !== null && reviewView === null
+  const shown = reviewView ?? entry
   const canTrust = canTrustFolderSnapshot(shown)
   const readOnlyReason = folderTrustReadOnlyReason(shown)
   const blocking = shown.summary ? folderTrustSplitWarnings(shown.summary).blocking : []
-  const copyNotice = folderTrustCopyNotice(entry)
+  const copyNotice = folderTrustCopyNotice(entry, folderPath)
   // The banner's own button must not promise a review-to-trust the dialog cannot give.
   const reviewable = canTrustFolderSnapshot(entry) || copyNotice?.mainAction != null
   // The digest AND the copy digest (the main folder's pair in its own review) must be the ones
   // on screen: a change in either blocks the approval until the new review is seen.
   const changed = review !== null && folderTrustReviewChanged(review.entry, target, entry)
-  const text = review ? folderTrustReviewText(review.entry, target) : null
-  const reviewFiles = review ? folderTrustReviewFiles(review.entry, target) : null
+  const text = review && !mainGone ? folderTrustReviewText(review.entry, target, folderPath) : null
+  const reviewFiles = review && !mainGone ? folderTrustReviewFiles(review.entry, target, folderPath) : null
   const refusalNote = review && canTrust ? folderTrustCopyRefusalNote(shown, target) : null
   const approve = () => {
-    const { digest, options } = folderTrustApprovalOf(shown, target)
+    if (!review) return
+    const approval = folderTrustApprovalOf(review.entry, target)
+    if (!approval) return
+    const { digest, options } = approval
     if (Object.keys(options).length > 0) onTrust(digest, options)
     else onTrust(digest)
   }
@@ -298,7 +319,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             Project settings stay loaded in this running session until it restarts.
           </span>
         )}
-        {notice && <span data-testid="folder-trust-notice" style={{ display: 'block', fontSize: '0.8em', overflowWrap: 'anywhere' }}>{notice}</span>}
+        {notice && <span data-testid="folder-trust-notice" style={{ display: 'block', fontSize: '0.8em', overflowWrap: 'anywhere', whiteSpace: 'pre-line' }}>{notice}</span>}
         <button
           type="button"
           onClick={() => setReview({ entry, target: 'self' })}
@@ -309,8 +330,19 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           {reviewable ? 'Review' : 'See why'}
         </button>
       </div>
-      <Modal open={review !== null} onClose={() => setReview(null)} title={canTrust && text ? text.title : "Project settings can't be trusted from here"}>
+      <Modal open={review !== null} onClose={() => setReview(null)} title={mainGone ? "The main folder can't be reviewed from here" : canTrust && text ? text.title : "Project settings can't be trusted from here"}>
         <div data-testid="folder-trust-dialog">
+          {mainGone && review ? (
+            <>
+              <p data-testid="folder-trust-main-gone" role="alert" style={{ overflowWrap: 'anywhere' }}>{folderTrustMainGoneText(review.entry.copyOf ? review.entry : entry, folderPath)}</p>
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                <button type="button" onClick={() => setReview(null)} data-testid="folder-trust-cancel" style={BUTTON_STYLE}>
+                  Close
+                </button>
+              </div>
+            </>
+          ) : (
+          <>
           {changed && (
             <p data-testid="folder-trust-changed" role="alert">
               This folder changed since you opened it. Review again.{' '}
@@ -380,7 +412,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
                 type="button"
                 onClick={() => setReview({ entry, target: 'main' })}
                 data-testid="folder-trust-review-main"
-                aria-label={`${copyNotice.mainAction.label}: ${copyNotice.mainPath}`}
+                aria-label={`${copyNotice.mainAction.label}, main folder ${copyNotice.mainPath}`}
                 style={BUTTON_STYLE}
               >
                 {copyNotice.mainAction.label}
@@ -392,6 +424,8 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
               </button>
             )}
           </div>
+          </>
+          )}
         </div>
       </Modal>
     </>

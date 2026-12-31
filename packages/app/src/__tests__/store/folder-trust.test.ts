@@ -433,14 +433,29 @@ describe('worktree trust requests (#10311)', () => {
     expect(Object.keys(lastSent()).sort()).toEqual(['requestId', 'sessionId', 'type']);
   });
 
-  it('keeps the worktrees that stay approved after stopping trust in main, until the next attempt', async () => {
+  it('keeps the worktrees that stay approved (one per line) after stopping trust in main, until the next attempt', async () => {
     await openSocket();
     seed({ s1: {} });
     useConnectionStore.getState().untrustFolder('s1', 'main');
     handle({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: ['/w/a', '/w/b'], requestId: lastSent().requestId });
-    expect(session('s1').folderTrustNotice).toBe('2 worktrees keep their own approval: /w/a, /w/b');
+    expect(session('s1').folderTrustNotice?.text).toBe('2 worktrees keep their own approval:\n/w/a\n/w/b');
+    // The frame that follows the change, and frames of the same state, do not end it.
+    handle({ ...untrustedFrame('s1') });
+    handle({ ...untrustedFrame('s1') });
+    expect(session('s1').folderTrustNotice).not.toBeNull();
     useConnectionStore.getState().untrustFolder('s1');
     expect(session('s1').folderTrustNotice).toBeNull();
+  });
+
+  it('a later frame that changes the status or via ends the note', () => {
+    for (const next of [{ status: 'trusted' }, { via: 'copy' }]) {
+      seed({ s1: { folderTrustPendingRequestId: 'r1' } });
+      handle({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: ['/w/a'], requestId: 'r1' });
+      handle({ ...untrustedFrame('s1') });
+      expect(session('s1').folderTrustNotice).not.toBeNull();
+      handle({ ...untrustedFrame('s1'), ...next });
+      expect(session('s1').folderTrustNotice).toBeNull();
+    }
   });
 
   it('says nothing about worktrees when none are listed or the reply failed', () => {

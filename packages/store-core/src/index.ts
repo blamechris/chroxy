@@ -1438,8 +1438,11 @@ export {
   folderTrustCopyRefusalNote,
   folderTrustDirectWorktreesText,
   folderTrustCopyUntrustLabels,
+  folderTrustMainGoneText,
+  folderTrustNoticeFromReply,
+  folderTrustNoticeAfterFrame,
 } from './folder-trust'
-export type { FolderTrustEntry, FolderTrustRequest, FolderTrustRequestOptions, FolderTrustReadOnlyReason, FolderTrustReviewTarget, FolderTrustCopyReason, FolderTrustCopyNotice } from './folder-trust'
+export type { FolderTrustEntry, FolderTrustRequest, FolderTrustRequestOptions, FolderTrustReadOnlyReason, FolderTrustReviewTarget, FolderTrustCopyReason, FolderTrustCopyNotice, FolderTrustNotice } from './folder-trust'
 
 export { fuzzyScore, fuzzyRank } from './fuzzy-match'
 

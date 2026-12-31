@@ -433,7 +433,8 @@ describe('<FolderTrustBanner> trusted worktree', () => {
     expect(onUntrust).toHaveBeenLastCalledWith('copy')
     const main = screen.getByTestId('folder-trust-untrust-main')
     expect(main).toHaveTextContent('Stop trusting chroxy')
-    expect(main.getAttribute('aria-label')).toBe(`Stop trusting the main folder ${MAIN}`)
+    expect(main.getAttribute('aria-label')).toBe(`Stop trusting chroxy, main folder ${MAIN}`)
+    expect(screen.getByTestId('folder-trust-copy-path')).toHaveTextContent(MAIN)
     fireEvent.click(main)
     expect(onUntrust).toHaveBeenLastCalledWith('main')
   })
@@ -656,5 +657,76 @@ describe('<FolderTrustBanner> copy refusals in a review', () => {
     expect(screen.queryByTestId('folder-trust-copy-refusals')).toBeNull()
     fireEvent.click(screen.getByTestId('folder-trust-review-main'))
     expect(screen.getByTestId('folder-trust-copy-refusals')).toBeInTheDocument()
+  })
+})
+
+describe('<FolderTrustBanner> main can no longer be reviewed (blocker)', () => {
+  const openMain = (onTrust = vi.fn(), over: Record<string, unknown> = {}) => {
+    const base = wt('approval_stale', over)
+    const view = render(<FolderTrustBanner {...props({ entry: base, onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    fireEvent.click(screen.getByTestId('folder-trust-review-main'))
+    return { ...view, base, onTrust }
+  }
+  const expectGone = (onTrust: ReturnType<typeof vi.fn>) => {
+    expect(screen.getByTestId('folder-trust-main-gone')).toHaveTextContent('chroxy can no longer be reviewed from here. Open a session in chroxy to approve it.')
+    expect(screen.queryByTestId('folder-trust-confirm')).toBeNull()
+    expect(screen.queryByTestId('folder-trust-reload')).toBeNull()
+    expect(screen.queryByTestId('folder-trust-summary')).toBeNull()
+    expect(screen.getByTestId('folder-trust-cancel')).toHaveTextContent('Close')
+    expect(onTrust).not.toHaveBeenCalled()
+  }
+
+  it('without a mainReview, Reload never shows the worktree\'s review under main\'s title', () => {
+    const { rerender, base, onTrust } = openMain()
+    rerender(<FolderTrustBanner {...props({ entry: { ...base, mainReview: undefined }, onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-reload'))
+    expectGone(onTrust)
+  })
+
+  it('when the reason becomes runs_commands, Reload offers no approval of main', () => {
+    const { rerender, base, onTrust } = openMain()
+    rerender(<FolderTrustBanner {...props({ entry: { ...base, copyMismatch: { reason: 'runs_commands', files: [], count: 0 } }, onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-reload'))
+    expectGone(onTrust)
+  })
+
+  it('Close closes the dialog', () => {
+    const { rerender, base, onTrust } = openMain()
+    rerender(<FolderTrustBanner {...props({ entry: { ...base, mainReview: undefined }, onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-reload'))
+    fireEvent.click(screen.getByTestId('folder-trust-cancel'))
+    expect(screen.queryByTestId('folder-trust-dialog')).toBeNull()
+  })
+})
+
+describe('<FolderTrustBanner> dead ends, short names, notice, session change', () => {
+  it.each(['approval_stale', 'policy_old', 'main_untrusted'])('%s without an approvable main says where to approve it', (reason) => {
+    render(<FolderTrustBanner {...props({ entry: wt(reason, { mainReview: undefined }) })} />)
+    expect(screen.getByTestId('folder-trust-banner')).toHaveTextContent('Open a session in chroxy to approve it.')
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.queryByTestId('folder-trust-review-main')).toBeNull()
+  })
+
+  it('tells two same-named folders apart in text and buttons', () => {
+    const entry = { ...trustedCopy, copyOf: '/Users/me/work/app' }
+    render(<FolderTrustBanner {...props({ entry, folderPath: '/Users/me/trees/app' })} />)
+    expect(screen.getByTestId('folder-trust-copy-trusted')).toHaveTextContent('Trusted: matches work/app')
+    expect(screen.getByTestId('folder-trust-untrust-main')).toHaveTextContent('Stop trusting work/app')
+    expect(screen.getByTestId('folder-trust-untrust-main').getAttribute('aria-label')).toBe('Stop trusting work/app, main folder /Users/me/work/app')
+  })
+
+  it('shows the worktrees that keep their own approval one per line', () => {
+    render(<FolderTrustBanner {...props({ entry: trusted, notice: '2 worktrees keep their own approval:\n/w/a\n/w/b' })} />)
+    expect(screen.getByTestId('folder-trust-notice').style.whiteSpace).toBe('pre-line')
+    expect(screen.getByTestId('folder-trust-notice').textContent).toBe('2 worktrees keep their own approval:\n/w/a\n/w/b')
+  })
+
+  it('closes an open review when the session changes', () => {
+    const { rerender } = render(<FolderTrustBanner {...props({ entry: untrusted, sessionId: 's1' })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.getByTestId('folder-trust-dialog')).toBeInTheDocument()
+    rerender(<FolderTrustBanner {...props({ entry: untrusted, sessionId: 's2' })} />)
+    expect(screen.queryByTestId('folder-trust-dialog')).toBeNull()
   })
 })

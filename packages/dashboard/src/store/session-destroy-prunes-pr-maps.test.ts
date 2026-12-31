@@ -256,7 +256,7 @@ function baseState(): Partial<ConnectionState> {
     },
     folderTrustPending: { [DEAD]: 'r-dead', [LIVE]: 'r-live' },
     folderTrustError: { [DEAD]: 'dead error', [LIVE]: 'live error' },
-    folderTrustNotice: { [DEAD]: 'dead notice', [LIVE]: 'live notice' },
+    folderTrustNotice: { [DEAD]: { text: 'dead notice', baseline: null }, [LIVE]: { text: 'live notice', baseline: null } },
   }
 }
 

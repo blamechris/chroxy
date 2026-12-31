@@ -234,7 +234,8 @@ import {
   rejectInputDeliveryForConflict,
   // Per-folder trust: shared with the mobile app.
   folderTrustEntryFromFrame,
-  folderTrustDirectWorktreesText,
+  folderTrustNoticeFromReply,
+  folderTrustNoticeAfterFrame,
   findFolderTrustReplySession,
   findFolderTrustErrorSession,
   FOLDER_TRUST_FALLBACK_ERROR,
@@ -8179,7 +8180,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // the authority; this is display state, replaced wholesale on every frame.
       const parsed = folderTrustEntryFromFrame(msg as unknown as ServerFolderTrustStateMessage);
       if (!parsed) break;
-      set({ folderTrust: { ...get().folderTrust, [parsed.sessionId]: parsed.entry } });
+      // A note about this session's state ends when a later frame changes its status or `via`.
+      const { [parsed.sessionId]: held, ...otherNotices } = get().folderTrustNotice ?? {};
+      const kept = folderTrustNoticeAfterFrame(held, parsed.entry);
+      set({
+        folderTrust: { ...get().folderTrust, [parsed.sessionId]: parsed.entry },
+        ...(held ? { folderTrustNotice: kept ? { ...otherNotices, [parsed.sessionId]: kept } : otherNotices } : {}),
+      });
       break;
     }
     case 'folder_trust_result': {
@@ -8196,7 +8203,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const { [settled]: _error, ...errors } = get().folderTrustError;
       const { [settled]: _notice, ...notices } = get().folderTrustNotice ?? {};
       // Stopping trust in a main folder leaves worktrees that were approved on their own: say which.
-      const directWorktrees = reply.ok === true ? folderTrustDirectWorktreesText(reply.directWorktrees) : null;
+      const directWorktrees = reply.ok === true ? folderTrustNoticeFromReply(reply.directWorktrees) : null;
       set({
         folderTrustPending: pending,
         folderTrustError: reply.ok === true ? errors : { ...errors, [settled]: reply.error || FOLDER_TRUST_FALLBACK_ERROR },

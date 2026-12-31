@@ -1643,7 +1643,9 @@ export function SessionScreen() {
           entry={folderTrust}
           pending={folderTrustPending}
           error={folderTrustError}
-          notice={folderTrustNotice}
+          notice={folderTrustNotice?.text ?? null}
+          sessionId={activeSessionId}
+          folderPath={activeSession?.cwd ?? undefined}
           onTrust={(digest, options) => trustFolder(activeSessionId!, digest, options)}
           onUntrust={(scope) => untrustFolder(activeSessionId!, scope)}
           acknowledged={folderTrustAcknowledged}

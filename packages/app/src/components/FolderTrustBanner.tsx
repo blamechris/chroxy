@@ -53,6 +53,7 @@ import {
   folderTrustReviewEntry,
   folderTrustReviewChanged,
   folderTrustApprovalOf,
+  folderTrustMainGoneText,
   folderTrustReviewText,
   folderTrustReviewFiles,
   folderTrustCopyRefusalNote,
@@ -75,8 +76,12 @@ export interface FolderTrustBannerProps {
   onTrust: (digest: string, options?: FolderTrustRequestOptions) => void;
   /** No scope for a plain folder; a trusted worktree can stop trusting itself (`copy`) or its main folder (`main`). */
   onUntrust: (scope?: 'copy' | 'main') => void;
-  /** What the last trust change leaves to say (worktrees that keep their own approval), or null. */
+  /** What the last trust change leaves to say (worktrees that keep their own approval, one per line), or null. */
   notice?: string | null;
+  /** The session this banner is for: an open dialog is closed when it changes. */
+  sessionId?: string | null;
+  /** The session's own folder: lets the main folder's name be told apart from it when both end the same. */
+  folderPath?: string;
   /**
    * #9594: the owner has seen this exact state on this device. The strip is then hidden
    * (the screen shows a status-row icon instead); the dialog stays reachable.
@@ -242,8 +247,8 @@ function CopyReviewHead({
 }
 
 /** "stop trusting <main>", for the sentence under the trusted dialog. */
-function folderTrustMainWords(entry: FolderTrustEntry): string {
-  return `stop trusting ${folderTrustCopyUntrustLabels(entry)?.main.replace(/^Stop trusting /, '') ?? 'its main folder'}`;
+function folderTrustMainWords(entry: FolderTrustEntry, ownPath?: string): string {
+  return `stop trusting ${folderTrustCopyUntrustLabels(entry, ownPath)?.main.replace(/^Stop trusting /, '') ?? 'its main folder'}`;
 }
 
 /** The dialog frame shared by the review and the Stop trusting dialogs. */
@@ -265,7 +270,7 @@ function TrustDialog({ visible, onClose, children }: { visible: boolean; onClose
   );
 }
 
-export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, acknowledged = false, onAcknowledge, openRequest = 0, trustChanged = false, onStripChange, notice = null }: FolderTrustBannerProps) {
+export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, acknowledged = false, onAcknowledge, openRequest = 0, trustChanged = false, onStripChange, notice = null, sessionId = null, folderPath }: FolderTrustBannerProps) {
   // What the owner is looking at: the state when Review was pressed. The dialog renders
   // from it, and Trust sends ITS digest, whatever newer state has arrived since.
   // `target` says whose review it is: this folder's, or its main folder's (from a worktree).
@@ -274,11 +279,19 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   const [detailsOpen, setDetailsOpen] = useState(false);
   const status = entry?.status;
   const applies = entry ? folderTrustAppliesFromText(entry.appliesFrom) : null;
-  const copyTrusted = entry ? folderTrustCopyTrustedText(entry) : null;
-  const copyLabels = entry ? folderTrustCopyUntrustLabels(entry) : null;
+  const copyTrusted = entry ? folderTrustCopyTrustedText(entry, folderPath) : null;
+  const copyLabels = entry ? folderTrustCopyUntrustLabels(entry, folderPath) : null;
 
   // #9907: the Stop trusting dialog, opened from the status-row icon of a trusted folder.
   const [trustedOpen, setTrustedOpen] = useState(false);
+  // A dialog belongs to one session: switching session closes it (set during render, so it never shows once).
+  const [seenSession, setSeenSession] = useState(sessionId);
+  if (seenSession !== sessionId) {
+    setSeenSession(sessionId);
+    setReview(null);
+    setTrustedOpen(false);
+    setDetailsOpen(false);
+  }
   // #9907: the trust state flipped to trusted while this session was on screen (the owner just
   // trusted it): confirm it with the strip until dismissed.
   const [justTrusted, setJustTrusted] = useState(false);
@@ -346,6 +359,9 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
         )}
         <TrustDialog visible={trustedOpen} onClose={() => setTrustedOpen(false)}>
           <Text style={styles.title} accessibilityRole="header">{copyTrusted ?? 'Project settings for this folder are trusted'}</Text>
+          {copyTrusted && entry.copyOf && (
+            <Text style={[styles.body, styles.code, styles.pathLine]} testID="folder-trust-copy-path">{entry.copyOf}</Text>
+          )}
           {entry.summary && (
             <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-summary-scroll">
               <SummaryList entry={entry} />
@@ -354,7 +370,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           <View style={styles.footer}>
             <Text style={styles.body} testID="folder-trust-untrust-note">
               {copyLabels
-                ? `Stop trusting this worktree, or ${folderTrustMainWords(entry)}, to stop loading these MCP servers, hooks and other project settings.`
+                ? `Stop trusting this worktree, or ${folderTrustMainWords(entry, folderPath)}, to stop loading these MCP servers, hooks and other project settings.`
                 : "Stop trusting to stop loading this folder's MCP servers, hooks and other project settings."}
             </Text>
             {applies && <Text style={styles.note} testID="folder-trust-applies">{applies}</Text>}
@@ -420,22 +436,29 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   // The owner approves what they reviewed: needs the summary and its digest, and a
   // folder that could be reviewed completely.
   const target = review?.target ?? 'self';
-  const shown = (review ? folderTrustReviewEntry(review.entry, target) : null) ?? entry;
+  // Main's review exists only while the daemon still offers it: when it is gone nothing of the worktree's
+  // stands in for it, and the dialog says so with only a close button.
+  const reviewView = review ? folderTrustReviewEntry(review.entry, target) : null;
+  const mainGone = review !== null && reviewView === null;
+  const shown = reviewView ?? entry;
   const canTrust = canTrustFolderSnapshot(shown);
   const readOnlyReason = folderTrustReadOnlyReason(shown);
   const blocking = shown.summary ? folderTrustSplitWarnings(shown.summary).blocking : [];
   // The strip's own button must not promise a review-to-trust the dialog cannot give.
-  const copyNotice = folderTrustCopyNotice(entry);
+  const copyNotice = folderTrustCopyNotice(entry, folderPath);
   const reviewable = canTrustFolderSnapshot(entry) || copyNotice?.mainAction != null;
   // The digest AND the copy digest (the main folder's pair in its own review) must be the ones
   // on screen: a change in either blocks the approval until the new review is seen.
   const changed = review !== null && folderTrustReviewChanged(review.entry, target, entry);
   const shownApplies = canTrust ? folderTrustAppliesFromText(shown.appliesFrom) : null;
-  const text = review ? folderTrustReviewText(review.entry, target) : null;
-  const reviewFiles = review ? folderTrustReviewFiles(review.entry, target) : null;
+  const text = review && !mainGone ? folderTrustReviewText(review.entry, target, folderPath) : null;
+  const reviewFiles = review && !mainGone ? folderTrustReviewFiles(review.entry, target, folderPath) : null;
   const refusalNote = review && canTrust ? folderTrustCopyRefusalNote(shown, target) : null;
   const approve = () => {
-    const { digest, options } = folderTrustApprovalOf(shown, target);
+    if (!review) return;
+    const approval = folderTrustApprovalOf(review.entry, target);
+    if (!approval) return;
+    const { digest, options } = approval;
     if (Object.keys(options).length > 0) onTrust(digest, options);
     else onTrust(digest);
   };
@@ -476,6 +499,26 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
       </View>
       )}
       <TrustDialog visible={review !== null} onClose={() => setReview(null)}>
+        {mainGone && review ? (
+          <>
+            <Text style={styles.title} accessibilityRole="header">The main folder can't be reviewed from here</Text>
+            <View style={styles.footer}>
+              <Text style={styles.body} accessibilityRole="alert" testID="folder-trust-main-gone">{folderTrustMainGoneText(review.entry.copyOf ? review.entry : entry, folderPath)}</Text>
+              <View style={styles.buttons}>
+                <TouchableOpacity
+                  style={styles.secondaryButton}
+                  onPress={() => setReview(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Close"
+                  testID="folder-trust-cancel"
+                >
+                  <Text style={styles.secondaryButtonText}>Close</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </>
+        ) : (
+        <>
         <Text style={styles.title} accessibilityRole="header">
           {canTrust && text ? text.title : "Project settings can't be trusted from here"}
         </Text>
@@ -566,6 +609,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             </Text>
           )}
           {shownApplies && <Text style={styles.note} testID="folder-trust-applies">{shownApplies}</Text>}
+          {notice && <Text style={styles.note} testID="folder-trust-notice-dialog">{notice}</Text>}
           {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
           <View style={styles.buttons}>
             <TouchableOpacity
@@ -582,7 +626,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
                 style={styles.secondaryButton}
                 onPress={() => { setDetailsOpen(false); setReview({ entry, target: 'main' }); }}
                 accessibilityRole="button"
-                accessibilityLabel={`${copyNotice.mainAction.label}: ${copyNotice.mainPath}`}
+                accessibilityLabel={`${copyNotice.mainAction.label}, main folder ${copyNotice.mainPath}`}
                 testID="folder-trust-review-main"
               >
                 <Text style={styles.secondaryButtonText}>{copyNotice.mainAction.label}</Text>
@@ -603,6 +647,8 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             )}
           </View>
         </View>
+        </>
+        )}
       </TrustDialog>
     </>
   );
@@ -648,6 +694,10 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     fontSize: 13,
     fontWeight: '600',
+  },
+  pathLine: {
+    paddingHorizontal: 12,
+    paddingTop: 8,
   },
   note: {
     color: COLORS.textMuted,

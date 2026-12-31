@@ -193,10 +193,16 @@ export type FolderTrustReviewTarget = 'self' | 'main'
 type CopyMismatch = NonNullable<FolderTrustEntry['copyMismatch']>
 export type FolderTrustCopyReason = CopyMismatch['reason']
 
-/** Last path segment, or the whole text when it has none. */
-export function folderTrustPathLabel(path: string): string {
+/**
+ * Last path segment, or the whole text when it has none. When `ownPath` (the worktree's own folder)
+ * ends in the same segment, the last two segments are used so the two names can be told apart.
+ */
+export function folderTrustPathLabel(path: string, ownPath?: string): string {
   const parts = path.split(/[\\/]+/).filter(Boolean)
-  return parts[parts.length - 1] ?? path
+  const last = parts[parts.length - 1] ?? path
+  const own = ownPath?.split(/[\\/]+/).filter(Boolean)
+  if (own && own[own.length - 1] === last && parts.length > 1) return parts.slice(-2).join('/')
+  return last
 }
 
 /** "2026-12-31" from an ISO timestamp (UTC, so both clients and every locale agree), or null. */
@@ -210,10 +216,10 @@ function approvedDate(approvedAt: string | undefined): string | null {
  * The trusted-copy line, or null unless this is a trusted linked worktree
  * (an older daemon, or direct trust, gives null and the plain trusted text applies).
  */
-export function folderTrustCopyTrustedText(entry: FolderTrustEntry): string | null {
+export function folderTrustCopyTrustedText(entry: FolderTrustEntry, ownPath?: string): string | null {
   if (entry.status !== 'trusted' || entry.via !== 'copy' || !entry.copyOf) return null
   const date = approvedDate(entry.approvedAt)
-  return `Trusted: matches ${folderTrustPathLabel(entry.copyOf)}${date ? ` (approved ${date})` : ''}`
+  return `Trusted: matches ${folderTrustPathLabel(entry.copyOf, ownPath)}${date ? ` (approved ${date})` : ''}`
 }
 
 export interface FolderTrustCopyNotice {
@@ -257,13 +263,13 @@ export function folderTrustMainReviewEntry(entry: FolderTrustEntry): FolderTrust
  * today's text) without a proved main folder (`copyOf`), without a mismatch, for
  * `not_a_worktree`, and for a reason this client does not know.
  */
-export function folderTrustCopyNotice(entry: FolderTrustEntry): FolderTrustCopyNotice | null {
+export function folderTrustCopyNotice(entry: FolderTrustEntry, ownPath?: string): FolderTrustCopyNotice | null {
   const mismatch = entry.copyMismatch
   if (entry.status !== 'untrusted' || !entry.copyOf || !mismatch) return null
   const reason = mismatch.reason
   if (reason === 'not_a_worktree' || !COPY_REASONS.includes(reason)) return null
   const mainPath = entry.copyOf
-  const main = folderTrustPathLabel(mainPath)
+  const main = folderTrustPathLabel(mainPath, ownPath)
   const mainReview = folderTrustMainReviewEntry(entry)
   const mainReviewable = mainReview !== null && canTrustFolderSnapshot(mainReview)
   const approve = (label: string) => (mainReviewable ? { label } : null)
@@ -304,6 +310,10 @@ export function folderTrustCopyNotice(entry: FolderTrustEntry): FolderTrustCopyN
     default:
       text = 'Not trusted: this worktree could not be checked.'
   }
+  // The text tells the owner to approve main: when that action is missing, say where it can be done.
+  if (mainAction === null && (reason === 'approval_stale' || reason === 'policy_old' || reason === 'main_untrusted')) {
+    text += ` Open a session in ${main} to approve it.`
+  }
   return { reason, text, main, mainPath, trustLabel, mainAction }
 }
 
@@ -320,8 +330,9 @@ function mismatchFileLines(mismatch: CopyMismatch): { lines: string[]; more: num
 export function folderTrustReviewFiles(
   entry: FolderTrustEntry,
   target: FolderTrustReviewTarget,
+  ownPath?: string,
 ): { heading: string; lines: string[]; more: number } | null {
-  const notice = folderTrustCopyNotice(entry)
+  const notice = folderTrustCopyNotice(entry, ownPath)
   const mismatch = entry.copyMismatch
   if (!notice || !mismatch || mismatch.files.length === 0) return null
   if (target === 'self' && notice.reason === 'copy_differs') {
@@ -333,9 +344,21 @@ export function folderTrustReviewFiles(
   return null
 }
 
-/** The entry a review of `target` is made from: the entry itself, or the main folder's review. */
+/**
+ * The entry a review of `target` is made from: the entry itself, or the main folder's review. Main's
+ * review exists only while the daemon sent a complete one AND approving main is something this
+ * state offers; otherwise null, and nothing about the worktree stands in for it.
+ */
 export function folderTrustReviewEntry(entry: FolderTrustEntry, target: FolderTrustReviewTarget): FolderTrustEntry | null {
-  return target === 'main' ? folderTrustMainReviewEntry(entry) : entry
+  if (target === 'self') return entry
+  return folderTrustCopyNotice(entry)?.mainAction ? folderTrustMainReviewEntry(entry) : null
+}
+
+/** What to say when main's review is no longer there to approve. */
+export function folderTrustMainGoneText(entry: FolderTrustEntry, ownPath?: string): string {
+  if (!entry.copyOf) return 'The main folder can no longer be reviewed from here.'
+  const main = folderTrustPathLabel(entry.copyOf, ownPath)
+  return `${main} can no longer be reviewed from here. Open a session in ${main} to approve it.`
 }
 
 /**
@@ -354,13 +377,19 @@ export function folderTrustReviewChanged(snapshot: FolderTrustEntry, target: Fol
   return reviewKey(snapshot, target) !== reviewKey(latest, target)
 }
 
-/** The approval for exactly the review shown: its digest, its copy digest when it has one, and the target. */
+/**
+ * The approval for exactly the review of `target` in `source`: its digest, its copy digest when it
+ * has one, and the target. An approval for main is built only from main's own review; null when
+ * there is none (or no digest), so nothing else can be sent in its place.
+ */
 export function folderTrustApprovalOf(
-  review: FolderTrustEntry,
+  source: FolderTrustEntry,
   target: FolderTrustReviewTarget,
-): { digest: string; options: FolderTrustRequestOptions } {
+): { digest: string; options: FolderTrustRequestOptions } | null {
+  const review = folderTrustReviewEntry(source, target)
+  if (!review || !review.digest) return null
   return {
-    digest: review.digest as string,
+    digest: review.digest,
     options: {
       ...(review.copyDigest ? { copyDigest: review.copyDigest } : {}),
       ...(target === 'main' ? { target: 'main' as const } : {}),
@@ -372,8 +401,9 @@ export function folderTrustApprovalOf(
 export function folderTrustReviewText(
   entry: FolderTrustEntry,
   target: FolderTrustReviewTarget,
+  ownPath?: string,
 ): { title: string; confirmLabel: string; warning: string } {
-  const notice = folderTrustCopyNotice(entry)
+  const notice = folderTrustCopyNotice(entry, ownPath)
   if (target === 'main' && notice) {
     const again = notice.reason === 'approval_stale' || notice.reason === 'policy_old'
     return {
@@ -408,22 +438,45 @@ export function folderTrustCopyRefusalNote(review: FolderTrustEntry, target: Fol
 
 const DIRECT_WORKTREES_SHOWN = 3
 
-/** After stopping trust in a main folder: which worktrees keep their own approval, or null. */
+/** After stopping trust in a main folder: which worktrees keep their own approval (one per line), or null. */
 export function folderTrustDirectWorktreesText(paths: readonly string[] | undefined): string | null {
   if (!Array.isArray(paths) || paths.length === 0) return null
-  const shown = paths.slice(0, DIRECT_WORKTREES_SHOWN).join(', ')
+  const lead = paths.length === 1 ? '1 worktree keeps its own approval:' : `${paths.length} worktrees keep their own approval:`
+  const lines = paths.slice(0, DIRECT_WORKTREES_SHOWN)
   const more = paths.length - DIRECT_WORKTREES_SHOWN
-  const lead = paths.length === 1 ? '1 worktree keeps its' : `${paths.length} worktrees keep their`
-  return `${lead} own approval: ${shown}${more > 0 ? ` and ${more} more` : ''}`
+  return [lead, ...lines, ...(more > 0 ? [`and ${more} more`] : [])].join('\n')
+}
+
+/**
+ * The note a session keeps after its main folder's trust was stopped. It belongs to the state the
+ * session was in right after the change (`baseline`, taken from the first state frame that follows):
+ * a later frame with another status or `via` ends it.
+ */
+export interface FolderTrustNotice {
+  text: string
+  baseline: { status: string; via: string | null } | null
+}
+
+export function folderTrustNoticeFromReply(directWorktrees: readonly string[] | undefined): FolderTrustNotice | null {
+  const text = folderTrustDirectWorktreesText(directWorktrees)
+  return text ? { text, baseline: null } : null
+}
+
+/** The notice after a state frame: kept while the state is the one it was made for, else dropped. */
+export function folderTrustNoticeAfterFrame(notice: FolderTrustNotice | null | undefined, entry: FolderTrustEntry): FolderTrustNotice | null {
+  if (!notice) return null
+  const now = { status: entry.status, via: entry.via ?? null }
+  if (notice.baseline === null) return { ...notice, baseline: now }
+  return notice.baseline.status === now.status && notice.baseline.via === now.via ? notice : null
 }
 
 /** What a trusted worktree's "Stop trusting" buttons say, or null for an ordinary trusted folder. */
-export function folderTrustCopyUntrustLabels(entry: FolderTrustEntry): {
+export function folderTrustCopyUntrustLabels(entry: FolderTrustEntry, ownPath?: string): {
   worktree: string
   main: string
   mainAria: string
 } | null {
   if (folderTrustCopyTrustedText(entry) === null || !entry.copyOf) return null
-  const main = folderTrustPathLabel(entry.copyOf)
-  return { worktree: 'Stop trusting this worktree', main: `Stop trusting ${main}`, mainAria: `Stop trusting the main folder ${entry.copyOf}` }
+  const main = folderTrustPathLabel(entry.copyOf, ownPath)
+  return { worktree: 'Stop trusting this worktree', main: `Stop trusting ${main}`, mainAria: `Stop trusting ${main}, main folder ${entry.copyOf}` }
 }

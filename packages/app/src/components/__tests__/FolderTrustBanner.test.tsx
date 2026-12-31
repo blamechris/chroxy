@@ -30,7 +30,7 @@ const untrusted = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => ({
   status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: D1, ...over,
 });
 
-interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number; trustChanged?: boolean; onStripChange?: (strip: 'untrusted' | 'trusted' | null) => void; notice?: string | null }
+interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number; trustChanged?: boolean; onStripChange?: (strip: 'untrusted' | 'trusted' | null) => void; notice?: string | null; sessionId?: string | null; folderPath?: string }
 function mount(props: Props) {
   const onTrust = jest.fn();
   const onUntrust = jest.fn();
@@ -575,10 +575,11 @@ describe('FolderTrustBanner worktrees', () => {
       expect(m.find('folder-trust-untrust')).toBeNull();
       m.press('folder-trust-untrust-copy');
       expect(m.onUntrust).toHaveBeenLastCalledWith('copy');
-      expect(m.find('folder-trust-untrust-main')!.props.accessibilityLabel).toBe(`Stop trusting the main folder ${MAIN}`);
+      expect(m.find('folder-trust-untrust-main')!.props.accessibilityLabel).toBe(`Stop trusting chroxy, main folder ${MAIN}`);
       m.press('folder-trust-untrust-main');
       expect(m.onUntrust).toHaveBeenLastCalledWith('main');
       expect(m.text('folder-trust-applies')).toBe('Restart the session to apply');
+      expect(m.text('folder-trust-copy-path')).toBe(MAIN);
     });
 
     it('the strip, shown when the state changed on this device, says the same', () => {
@@ -772,5 +773,84 @@ describe('FolderTrustBanner worktrees', () => {
       m.press('folder-trust-review-main');
       expect(m.find('folder-trust-copy-refusals')).not.toBeNull();
     });
+  });
+});
+
+describe('FolderTrustBanner worktrees: main can no longer be reviewed (blocker)', () => {
+  const MAIN = '/Users/me/Projects/chroxy';
+  const mainReview = () => ({
+    path: MAIN, digest: 'd'.repeat(64), copyDigest: 'e'.repeat(64), summary: summary(), copySummary: { counts: {}, copyRefusals: [] },
+  }) as NonNullable<FolderTrustEntry['mainReview']>;
+  const wt = (reason: string, over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => untrusted({
+    copyDigest: 'c'.repeat(64), copyOf: MAIN, mainReview: mainReview(),
+    copyMismatch: { reason, files: [], count: 0 } as FolderTrustEntry['copyMismatch'],
+    ...over,
+  });
+  const openMain = () => {
+    const base = wt('approval_stale');
+    const m = mount({ entry: base });
+    m.press('folder-trust-review');
+    m.press('folder-trust-review-main');
+    return { m, base };
+  };
+  const expectGone = (m: ReturnType<typeof mount>) => {
+    expect(m.text('folder-trust-main-gone')).toBe('chroxy can no longer be reviewed from here. Open a session in chroxy to approve it.');
+    expect(m.find('folder-trust-confirm')).toBeNull();
+    expect(m.find('folder-trust-reload')).toBeNull();
+    expect(m.find('folder-trust-summary')).toBeNull();
+    expect(m.text('folder-trust-cancel')).toBe('Close');
+    expect(m.onTrust).not.toHaveBeenCalled();
+  };
+
+  it('without a mainReview, Reload never shows the worktree\'s review under main\'s title', () => {
+    const { m, base } = openMain();
+    m.rerender({ entry: { ...base, mainReview: undefined } });
+    m.press('folder-trust-reload');
+    expectGone(m);
+  });
+
+  it('when the reason becomes runs_commands, Reload offers no approval of main', () => {
+    const { m, base } = openMain();
+    m.rerender({ entry: { ...base, copyMismatch: { reason: 'runs_commands', files: [], count: 0 } } });
+    m.press('folder-trust-reload');
+    expectGone(m);
+  });
+
+  it('Close closes the dialog', () => {
+    const { m, base } = openMain();
+    m.rerender({ entry: { ...base, mainReview: undefined } });
+    m.press('folder-trust-reload');
+    m.press('folder-trust-cancel');
+    expect(m.find('folder-trust-dialog')).toBeNull();
+  });
+
+  it.each(['approval_stale', 'policy_old', 'main_untrusted'])('%s without an approvable main says where to approve it', (reason) => {
+    const m = mount({ entry: wt(reason, { mainReview: undefined }) });
+    expect(m.text('folder-trust-copy-notice')).toContain('Open a session in chroxy to approve it.');
+    m.press('folder-trust-review');
+    expect(m.find('folder-trust-review-main')).toBeNull();
+  });
+
+  it('tells two same-named folders apart in text and buttons', () => {
+    const entry: FolderTrustEntry = { status: 'trusted', appliesFrom: 'restart', via: 'copy', copyOf: '/Users/me/work/app' };
+    const m = mount({ entry, trustChanged: true, folderPath: '/Users/me/trees/app' });
+    expect(m.text('folder-trust-copy-trusted')).toBe('Trusted: matches work/app');
+    m.rerender({ entry, openRequest: 1, folderPath: '/Users/me/trees/app' });
+    expect(m.find('folder-trust-untrust-main')!.props.accessibilityLabel).toBe('Stop trusting work/app, main folder /Users/me/work/app');
+  });
+
+  it('keeps the worktrees note in the review dialog after the strip was dismissed', () => {
+    const m = mount({ entry: untrusted(), acknowledged: true, notice: '1 worktree keeps its own approval:\n/w/a', openRequest: 0 });
+    expect(m.find('folder-trust-notice')).toBeNull();
+    m.rerender({ entry: untrusted(), acknowledged: true, notice: '1 worktree keeps its own approval:\n/w/a', openRequest: 1 });
+    expect(m.text('folder-trust-notice-dialog')).toBe('1 worktree keeps its own approval:\n/w/a');
+  });
+
+  it('closes an open dialog when the session changes', () => {
+    const m = mount({ entry: untrusted(), sessionId: 's1' });
+    m.press('folder-trust-review');
+    expect(m.find('folder-trust-dialog')).not.toBeNull();
+    m.rerender({ entry: untrusted(), sessionId: 's2' });
+    expect(m.find('folder-trust-dialog')).toBeNull();
   });
 });

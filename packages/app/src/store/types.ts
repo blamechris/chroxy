@@ -58,7 +58,7 @@ export type {
   DiffHunkLine,
 } from '@chroxy/store-core';
 
-import type { PermissionEditedInput, FolderTrustEntry, FolderTrustRequestOptions } from '@chroxy/store-core';
+import type { PermissionEditedInput, FolderTrustEntry, FolderTrustNotice, FolderTrustRequestOptions } from '@chroxy/store-core';
 // Import for local use in SessionState/ConnectionState definitions below
 import type {
   AgentInfo,
@@ -336,7 +336,7 @@ export interface SessionState extends BaseSessionState {
   folderTrustError: string | null;
   // What the last successful trust change leaves to say (worktrees that keep their own
   // approval after their main folder is no longer trusted); cleared by the next attempt.
-  folderTrustNotice: string | null;
+  folderTrustNotice: FolderTrustNotice | null;
 }
 
 export interface SessionNotification {
