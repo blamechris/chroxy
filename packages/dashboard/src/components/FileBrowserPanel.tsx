@@ -264,6 +264,7 @@ export function FileBrowserPanel() {
   const ideEnabled = useConnectionStore(s => s.serverCapabilities.ide === true)
   const activeSessionId = useConnectionStore(s => s.activeSessionId)
   const fileBrowserPendingOpen = useConnectionStore(s => s.fileBrowserPendingOpen)
+  const [appliedPendingOpen, setAppliedPendingOpen] = useState<typeof fileBrowserPendingOpen>(null)
   // Keep the mount's handoff through StrictMode's effect replay. A later real
   // remount must restore with a fresh read instead of replaying old content.
   const initialChatOpen = useRef(fileBrowserPendingOpen?.sessionId === activeSessionId && fileBrowserPendingOpen?.content && fileBrowserPendingOpen !== lastActedPendingOpen
@@ -609,6 +610,7 @@ export function FileBrowserPanel() {
     handleFileClick(fileBrowserPendingOpen.path, fileBrowserPendingOpen.content)
     // #6476 — remember the jump-to line; the scroll fires once content renders.
     pendingScrollLine.current = fileBrowserPendingOpen.line ?? null
+    setAppliedPendingOpen(fileBrowserPendingOpen)
   }, [fileBrowserPendingOpen, activeSessionId, handleFileClick, pauseFollow])
 
   const handleCloseFile = useCallback(() => {
@@ -737,13 +739,14 @@ export function FileBrowserPanel() {
   // #6476 — once an externally-opened file's content has rendered, scroll to the
   // requested jump-to line (symbol-search "jump to definition"). Deferred a tick
   // so the freshly-rendered `data-line` rows are in the DOM.
+  // #10254 — a new accepted open can target another line of unchanged text.
   useEffect(() => {
     if (pendingScrollLine.current == null || fileContent == null) return
     const line = pendingScrollLine.current
     pendingScrollLine.current = null
     const id = window.setTimeout(() => scrollToLine(line), 0)
     return () => window.clearTimeout(id)
-  }, [fileContent, scrollToLine])
+  }, [fileContent, appliedPendingOpen, scrollToLine])
 
   // #6475 — react to a go-to-definition result: on a hit, open the target file
   // at the declaration line (reusing the Cmd+P open plumbing); on a miss, flash a

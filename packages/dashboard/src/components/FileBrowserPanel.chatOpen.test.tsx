@@ -109,6 +109,52 @@ describe('chat-open handoffs stay in their originating session (#10253)', () => 
 })
 
 describe('chat open hands its content to the Files viewer (#9749)', () => {
+  it.each([false, true])('scrolls and highlights a new line when chat reopens unchanged content (StrictMode: %s, #10254)', strict => {
+    vi.useFakeTimers()
+    const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    const scroll = vi.fn()
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+    try {
+      render(strict ? <StrictMode><FileBrowserPanel /></StrictMode> : <FileBrowserPanel />)
+      const content = 'first line\nsecond line\nthird line'
+      act(() => get().openFileFromChat('/w/a.ts', 1, 'a.ts:1'))
+      answer(latestRead().requestId, content)
+      act(() => vi.advanceTimersByTime(0))
+      const firstLine = document.querySelector('[data-line="1"]')!
+      expect(scroll.mock.contexts[scroll.mock.contexts.length - 1]).toBe(firstLine)
+      expect(firstLine.classList.contains('file-viewer-line--active')).toBe(true)
+      scroll.mockClear()
+
+      act(() => get().openFileFromChat('/w/a.ts', 3, 'a.ts:3'))
+      answer(latestRead().requestId, content)
+      act(() => vi.advanceTimersByTime(0))
+
+      expect(reads()).toHaveLength(2) // one read per chat open; no viewer re-read
+      expect(scroll).toHaveBeenCalledTimes(1)
+      expect(scroll).toHaveBeenLastCalledWith({ block: 'center', behavior: 'smooth' })
+      const thirdLine = document.querySelector('[data-line="3"]')!
+      expect(scroll.mock.contexts[scroll.mock.contexts.length - 1]).toBe(thirdLine)
+      expect(thirdLine.classList.contains('file-viewer-line--active')).toBe(true)
+      act(() => vi.advanceTimersByTime(1400))
+      expect(thirdLine.classList.contains('file-viewer-line--active')).toBe(false)
+
+      // A changed reply must render its new rows before the deferred scroll.
+      scroll.mockClear()
+      act(() => get().openFileFromChat('/w/a.ts', 4, 'a.ts:4'))
+      answer(latestRead().requestId, `${content}\nfourth line`)
+      act(() => vi.advanceTimersByTime(0))
+      const fourthLine = document.querySelector('[data-line="4"]')!
+      expect(reads()).toHaveLength(3)
+      expect(scroll).toHaveBeenCalledTimes(1)
+      expect(scroll.mock.contexts[scroll.mock.contexts.length - 1]).toBe(fourthLine)
+      expect(fourthLine.classList.contains('file-viewer-line--active')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      if (previousScroll) Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+      else Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+    }
+  })
+
   it('uses one read when the Files view mounts after the reply', () => {
     open()
     render(<FileBrowserPanel />)
