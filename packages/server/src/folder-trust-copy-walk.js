@@ -176,7 +176,7 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     if (inClaude && actual.isFile() && omittedFile(basename(path), parts)) return
     if (name === '.claude-plugin' || name === 'plugin.json' || (inClaude && name === 'workflows')) refused('runs_commands', path)
     if (st.isSymbolicLink()) {
-      if (hasOtherSpelling(real)) refused('unverifiable', path)
+      if (hasOtherSpelling(real, path)) refused('unverifiable', path)
       // A copy link binds its repo-relative target AND loaded bytes. Outside links never qualify.
       if (!contained(root, real) || relativeKey(root, real).split('/').some((c) => fold(c) === '.git')) throw new Error('link outside comparison')
       if (stack.has(real)) throw new Error('link cycle')

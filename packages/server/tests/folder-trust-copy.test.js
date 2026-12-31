@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import { afterEach, beforeEach, describe, it as test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import cp from 'node:child_process'
@@ -20,6 +20,9 @@ import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 import { WebTaskManager } from '../src/web-task-manager.js'
 import { copyIO } from '../src/folder-trust-copy-io.js'
 import { classifyCopyDocument, COPY_LOAD_SURFACES, copyPolicy } from '../src/folder-trust-copy-policy.js'
+
+// Windows never inherits trust (folder-trust.test.js checks that there), so nothing here applies.
+const it = process.platform === 'win32' ? (name) => test(name, { skip: 'no worktree trust on Windows' }) : test
 
 let root, main, work, oldConfig
 const put = (base, path, value) => { fs.mkdirSync(dirname(join(base, path)), { recursive: true })

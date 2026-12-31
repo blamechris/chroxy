@@ -702,6 +702,23 @@ describe('scanFolderSettings: summary', () => {
 })
 
 describe('trust store', () => {
+  it('on Windows a matching worktree still needs its own approval, which can be stopped and given again', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd, stdio: 'pipe' })
+    write(join(cwd, '.claude', 'settings.json'), { model: 'sonnet' })
+    git('init', '-q')
+    git('add', '--', '.claude/settings.json')
+    git('commit', '-qm', 'x')
+    const copy = join(root, 'copy')
+    git('worktree', 'add', '-qb', 'copy', copy)
+    const { digest, copyDigest } = getFolderTrustState(cwd)
+    assert.equal((await trustFolder(cwd, digest, copyDigest)).ok, true)
+    assert.equal(getFolderTrustState(copy).status, 'untrusted')
+    assert.equal((await trust(copy)).status, 'trusted')
+    await untrustFolder(copy)
+    assert.equal(getFolderTrustState(copy).status, 'untrusted')
+    assert.equal((await trust(copy)).status, 'trusted')
+  })
+
   it('trusts the current digest and an edit makes the folder untrusted again', async () => {
     write(join(cwd, '.mcp.json'), { mcpServers: { a: { command: 'x' } } })
     assert.equal(isFolderTrusted(cwd), false)
