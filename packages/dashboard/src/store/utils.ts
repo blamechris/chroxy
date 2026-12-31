@@ -529,6 +529,7 @@ export function createEmptyDaemonSnapshots() {
  */
 export function createEmptyInFlightMarkers() {
   return {
+    failedRestoreActionPending: null as ConnectionState['failedRestoreActionPending'],
     // #9786/#9787: create request ids, confirmations and refusals belong to the socket that
     // sent them. An unanswered create must not claim an id-less error after a
     // reconnect, and an earlier refusal must not survive that connection.

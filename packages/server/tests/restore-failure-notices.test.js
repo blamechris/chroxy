@@ -438,9 +438,9 @@ describe('#9927 discarding parked failures', () => {
     // ~100 bytes: any record of this history is over it, so the archive skips it.
     const { sm, statePath } = bootDaemon([parkedEntry(0), parkedEntry(1)], { sessionArchive: { enabled: true, maxMegabytes: 0.0001 } })
     const one = sm.discardFailedRestores({ sessionId: hex(1) })
-    assert.deepEqual(one, { ...one, ok: false, count: 0, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
+    assert.deepEqual(one, { ...one, ok: false, count: 0, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' })
     const all = sm.discardFailedRestores({ all: true })
-    assert.deepEqual(all, { ...all, ok: false, count: 0, kept: 2, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
+    assert.deepEqual(all, { ...all, ok: false, count: 0, kept: 2, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' })
     assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...all }))
     assert.equal(sm.listArchivedSessions().sessions.length, 0, 'control: nothing was archived')
     assert.equal(sm.getFailedRestores().length, 2, 'both kept')
@@ -467,7 +467,7 @@ describe('#9927 discarding parked failures', () => {
     assert.deepEqual(sm.getFailedRestores(), [])
   })
 
-  it('a failed state write after the archive is reported, not claimed as persisted; discarding again after a restart is safe', () => {
+  it('a failed state write after the archive is reported, not claimed as persisted; discarding again after a restart is safe', async () => {
     const { sm, statePath } = bootDaemon([parkedEntry(0)])
     sm._flushPersist = () => false
     const result = sm.discardFailedRestores({ sessionId: hex(1) })
@@ -476,11 +476,18 @@ describe('#9927 discarding parked failures', () => {
     assert.equal(sm.listArchivedSessions().sessions.length, 1, 'the history is in the archive')
     assert.deepEqual(readDisk(statePath).sessions.map((s) => s.id), [hex(1)], 'the old state file still lists it')
     // A restart before any later write succeeds parks it again; discarding again
-    // finds the archived copy and writes no second record.
+    // writes and verifies its own complete record instead of reusing the first.
     const { sm: restarted } = reboot(statePath)
     assert.equal(restarted.getFailedRestores().length, 1)
     assert.deepEqual(restarted.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
-    assert.equal(restarted.listArchivedSessions().sessions.length, 1)
+    const copies = restarted.listArchivedSessions().sessions
+    assert.equal(copies.length, 2, 'a restarted parked move writes its own new record')
+    assert.equal(new Set(copies.map(row => row.archiveId)).size, 2)
+    for (const row of copies) {
+      const page = await restarted.getArchivedSessionHistory(row.archiveId)
+      assert.equal(page.ok, true)
+      assert.equal(page.entries[0].content, 'fixture 0')
+    }
     assert.deepEqual(readDisk(statePath).sessions, [])
   })
   it('a failed state write after a discard schedules a retry write', () => {
@@ -511,22 +518,22 @@ describe('#9927 discarding parked failures', () => {
       return booted
     }
 
-    it('does not spend the batch re-archiving entries it always keeps, so later entries are reached', () => {
+    it('stops bulk at archive_full and keeps every unprocessed entry for a later explicit choice', () => {
       const { sm } = boot()
-      const first = sm.discardFailedRestores({ all: true })
-      assert.deepEqual(first, { ...first, ok: false, count: 0, kept: 25, remaining: 5, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
       let asked = []
       const real = sm._sessionArchive.archiveOutcome.bind(sm._sessionArchive)
-      sm._sessionArchive.archiveOutcome = (saved, reason) => { asked.push(saved.id); return real(saved, reason) }
+      sm._sessionArchive.archiveOutcome = (saved, reason, options) => { asked.push(saved.id); return real(saved, reason, options) }
+      const first = sm.discardFailedRestores({ all: true })
+      assert.deepEqual(first, { ...first, ok: false, count: 0, kept: 30, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' })
+      assert.equal(asked.length, 1, 'full stops the bulk immediately')
       const second = sm.discardFailedRestores({ all: true })
-      assert.deepEqual(second, { ...second, ok: false, count: 5, kept: 25, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
-      assert.equal(asked.length, 5, 'only the five not yet tried were archived')
-      assert.ok(asked.every((id) => parseInt(id, 16) > 25), 'none of the kept entries was re-compressed')
-      assert.equal(sm.getFailedRestores().length, 25)
+      assert.equal(second.reason, 'archive_full')
+      assert.equal(asked.length, 2, 'capacity can be retried, but never bypassed')
+      assert.equal(sm.getFailedRestores().length, 30)
       assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...second }))
-      const third = sm.discardFailedRestores({ all: true })
-      assert.deepEqual(third, { ...third, count: 0, kept: 25, remaining: 0 })
-      assert.equal(asked.length, 5, 'nothing archived on the third call')
+      asked = []
+      assert.equal(sm.discardFailedRestores({ sessionId: hex(26) }).count, 1, 'an explicitly selected smaller record can still fit')
+      assert.equal(asked.length, 1)
     })
 
     it('a single-session discard always retries the archive', () => {
@@ -534,8 +541,8 @@ describe('#9927 discarding parked failures', () => {
       sm.discardFailedRestores({ all: true })
       let asked = 0
       const real = sm._sessionArchive.archiveOutcome.bind(sm._sessionArchive)
-      sm._sessionArchive.archiveOutcome = (saved, reason) => { asked++; return real(saved, reason) }
-      assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
+      sm._sessionArchive.archiveOutcome = (saved, reason, options) => { asked++; return real(saved, reason, options) }
+      assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_ARCHIVE_FULL')
       assert.equal(asked, 1)
     })
 

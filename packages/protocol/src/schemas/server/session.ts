@@ -567,6 +567,7 @@ export const ServerFailedRestoresListSchema = z.object({
   code: z.string().optional(),
   restores: z.array(z.object({
     sessionId: z.string(),
+    failureId: z.string().min(1).max(256).optional(),
     name: z.string(),
     provider: z.string(),
     agentConnection: AgentConnectionSchema.optional(),
@@ -582,6 +583,8 @@ export const ServerFailedRestoresListSchema = z.object({
      * still parked but no longer announced on connect. Absent from older daemons.
      */
     acknowledged: z.boolean().optional(),
+    /** Included in this daemon startup report; absent from older daemons. */
+    fromStartup: z.boolean().optional(),
   })),
 })
 
@@ -626,11 +629,13 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
  */
 export const ServerFailedRestoreActionResultSchema = z.object({
   type: z.literal('failed_restore_action_result'),
+  requestId: z.string().min(1).max(200).optional(),
   action: z.enum(['acknowledge', 'discard']).optional(),
   sessionId: z.string().optional(),
   ok: z.boolean(),
   count: z.number().int().nonnegative(),
   kept: z.number().int().nonnegative().optional(),
+  reason: z.enum(['archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large']).optional(),
   remaining: z.number().int().nonnegative().optional(),
   refused: z.boolean().optional(),
   code: z.string().optional(),

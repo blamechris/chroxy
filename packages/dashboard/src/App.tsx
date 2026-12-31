@@ -340,6 +340,10 @@ export function App() {
   // #8331 — the daily daemon's queued update. Null for every client but a
   // strict-primary one (the server only sends it to those).
   const daemonUpdate = useConnectionStore(s => s.daemonUpdate)
+  const failedRestoreActionsSupported = useConnectionStore(s => s.serverCapabilities?.failedRestoreActions === true)
+  const sendFailedRestoreAction = useConnectionStore(s => s.sendFailedRestoreAction)
+  const requestStartupFailedRestores = useConnectionStore(s => s.requestFailedRestores)
+  const failedRestoreRoster = useConnectionStore(s => s.failedRestores)
   const startupRestoreReport = useConnectionStore(s => s.startupRestoreReport)
   const daemonUpdateAction = useConnectionStore(s => s.daemonUpdateAction)
   const daemonUpdateConfirm = useConnectionStore(s => s.daemonUpdateConfirm)
@@ -3256,7 +3260,10 @@ export function App() {
           </div>
         )}
 
-        <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} />
+        <StartupRestoreNotice key={startupRestoreReport?.id} report={startupRestoreReport} onOpen={openControlRoomAt}
+          roster={failedRestoreRoster}
+          onRequestTargets={requestStartupFailedRestores}
+          onAcknowledge={failedRestoreActionsSupported ? targets => sendFailedRestoreAction('acknowledge', { targets }) : undefined} />
 
         {/* #5821 — billing-canary warnings (silent metered default; claude-tui
             reclassification tripwire) during the 2026-06-15 credit window. */}

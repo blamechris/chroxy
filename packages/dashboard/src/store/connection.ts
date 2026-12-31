@@ -1406,6 +1406,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   environments: [],
   environmentDestroyRefusals: {},
   // #7625: null = never asked; a snapshot with restores: [] = asked, nothing failed.
+  failedRestoreActionAmbiguous: false,
+  failedRestoresRetryAt: 0,
+  failedRestoreActionPending: null,
+  failedRestoreActionResult: null,
   failedRestores: null,
   failedRestoresLoading: false,
   retryingRestoreIds: new Set<string>(),
@@ -2406,18 +2410,37 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // #7625: the failed-restore roster. Same survey shape as
   // requestByokPoolStatus — flip the loading flag, send, let the reply clear it.
   requestFailedRestores: (): boolean => {
-    const { socket } = get();
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      set({ failedRestoresLoading: true });
-      wsSend(socket, { type: 'list_failed_restores' });
-      return true;
+    const { socket, failedRestoresRetryAt } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || Date.now() < failedRestoresRetryAt) {
+      set({ failedRestoresLoading: false });
+      return false;
     }
-    return false;
+    set({ failedRestoresLoading: true });
+    if (!wsSend(socket, { type: 'list_failed_restores' })) {
+      set({ failedRestoresLoading: false });
+      return false;
+    }
+    return true;
   },
 
-  // #7625: retry one parked failed restore. Mirrors sendByokPoolAction — mark
-  // the target pending and DROP its previous inline result, so a stale outcome
-  // cannot sit next to the spinner for the attempt now in flight.
+  // Serialize recovery actions and batch generation-scoped acknowledgements.
+  sendFailedRestoreAction: (action, target, totals): boolean => {
+    const { socket, serverCapabilities, failedRestoreActionPending, failedRestoreActionAmbiguous } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreActions !== true || failedRestoreActionPending || failedRestoreActionAmbiguous) return false;
+    const targets = 'targets' in target ? target.targets : undefined;
+    if (targets && (!targets.length || action !== 'acknowledge')) return false;
+    const batch = targets ? { targets: targets.slice(0, 200) } : target;
+    const requestId = `failed-restore-${nextMessageId()}`;
+    set({ failedRestoreActionPending: { action, sessionId: 'sessionId' in target ? target.sessionId : undefined, all: 'all' in target ? target.all : undefined, requestId, targets: targets?.slice(0, 200), remainingTargets: targets?.slice(200), totals }, ...(totals ? {} : { failedRestoreActionResult: null }) });
+    if (!wsSend(socket, { type: 'failed_restore_action', action, ...batch, requestId })) {
+      set({ failedRestoreActionPending: null });
+      get().requestFailedRestores();
+      return false;
+    }
+    return true;
+  },
+
+  // #7625: retry one parked failed restore; clear its previous inline result.
   sendRetryFailedRestore: (sessionId: string): boolean => {
     const { socket } = get();
     if (!sessionId) return false;
@@ -3982,6 +4005,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -4238,6 +4262,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `disconnect()` literal calls the pair "BOTH full-reset sites". The
       // transcript viewer is the same shape of omission: an overlay of a
       // conversation pulled from the old daemon, nulled by the other two.
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -4481,6 +4506,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -7239,3 +7265,38 @@ if (typeof document !== 'undefined') {
     }
   });
 }
+
+// One bounded timer follows the pending marker, so every settlement/reset/socket
+// close cancels it. A lost reply must not disable recovery controls indefinitely.
+let failedRestoreActionTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.failedRestoreActionPending === previous.failedRestoreActionPending) return;
+  if (failedRestoreActionTimer !== null) clearTimeout(failedRestoreActionTimer);
+  failedRestoreActionTimer = null;
+  const pending = state.failedRestoreActionPending;
+  if (!pending) return;
+  failedRestoreActionTimer = setTimeout(() => {
+    if (useConnectionStore.getState().failedRestoreActionPending !== pending) return;
+    useConnectionStore.setState({
+      failedRestoreActionPending: null,
+      failedRestoreActionAmbiguous: useConnectionStore.getState().serverCapabilities.failedRestoreActionRequestIdV1 !== true,
+      failedRestoreActionResult: { action: pending.action, ok: false, count: pending.totals?.count ?? 0, kept: pending.totals?.kept ?? 0, failed: (pending.totals?.failed ?? 0) + 1, code: 'FAILED_RESTORE_ACTION_TIMEOUT', message: 'The recovery action timed out. Refresh and try again.' },
+    });
+    useConnectionStore.getState().requestFailedRestores();
+  }, 30_000);
+});
+
+// Roster reads also settle when the send succeeds but no reply arrives.
+let failedRestoreRosterTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.socket !== previous.socket || (state.connectionPhase !== previous.connectionPhase && state.connectionPhase !== 'connected')) {
+    useConnectionStore.setState({ failedRestoreActionPending: null, failedRestoresRetryAt: 0, failedRestoreActionAmbiguous: false, failedRestoresLoading: false });
+    return;
+  }
+  if (state.failedRestoresLoading === previous.failedRestoresLoading) return;
+  if (failedRestoreRosterTimer !== null) clearTimeout(failedRestoreRosterTimer);
+  failedRestoreRosterTimer = null;
+  if (state.failedRestoresLoading) failedRestoreRosterTimer = setTimeout(() => {
+    useConnectionStore.setState({ failedRestoresLoading: false });
+  }, 30_000);
+});

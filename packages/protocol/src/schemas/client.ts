@@ -1884,10 +1884,13 @@ export const FailedRestoreActionSchema = z.object({
   type: z.literal('failed_restore_action'),
   action: z.enum(['acknowledge', 'discard']),
   sessionId: z.string().min(1).max(256).optional(),
+  targets: z.array(z.object({ sessionId: z.string().min(1).max(256), failureId: z.string().min(1).max(256) }).strict()).min(1).max(200).optional(),
   all: z.boolean().optional(),
-}).refine(
-  (m) => (m.sessionId !== undefined) !== (m.all === true),
-  { message: 'failed_restore_action requires exactly one of sessionId or all: true' },
+  requestId: z.string().min(1).max(200).optional(),
+}).strip().refine(
+  (m) => Number(m.sessionId !== undefined) + Number(m.targets !== undefined) + Number(m.all === true) === 1 &&
+    (m.targets === undefined || m.action === 'acknowledge'),
+  { message: 'failed_restore_action requires exactly one of sessionId, targets (acknowledge only), or all: true' },
 )
 
 // Provider-neutral session archive (the generalisation of #8860's failed-restore

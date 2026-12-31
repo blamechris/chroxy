@@ -925,6 +925,7 @@ export declare const ServerFailedRestoresListSchema: z.ZodObject<{
     code: z.ZodOptional<z.ZodString>;
     restores: z.ZodArray<z.ZodObject<{
         sessionId: z.ZodString;
+        failureId: z.ZodOptional<z.ZodString>;
         name: z.ZodString;
         provider: z.ZodString;
         agentConnection: z.ZodOptional<z.ZodObject<{
@@ -1011,6 +1012,7 @@ export declare const ServerFailedRestoresListSchema: z.ZodObject<{
         needsAttention: z.ZodOptional<z.ZodBoolean>;
         historyLength: z.ZodOptional<z.ZodNumber>;
         acknowledged: z.ZodOptional<z.ZodBoolean>;
+        fromStartup: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strip>>;
 }, z.core.$strip>;
 /**
@@ -1053,6 +1055,7 @@ export declare const ServerRetryFailedRestoreResultSchema: z.ZodObject<{
  */
 export declare const ServerFailedRestoreActionResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"failed_restore_action_result">;
+    requestId: z.ZodOptional<z.ZodString>;
     action: z.ZodOptional<z.ZodEnum<{
         acknowledge: "acknowledge";
         discard: "discard";
@@ -1061,6 +1064,12 @@ export declare const ServerFailedRestoreActionResultSchema: z.ZodObject<{
     ok: z.ZodBoolean;
     count: z.ZodNumber;
     kept: z.ZodOptional<z.ZodNumber>;
+    reason: z.ZodOptional<z.ZodEnum<{
+        archive_full: "archive_full";
+        archive_busy: "archive_busy";
+        archive_copy_mismatch: "archive_copy_mismatch";
+        archive_record_too_large: "archive_record_too_large";
+    }>>;
     remaining: z.ZodOptional<z.ZodNumber>;
     refused: z.ZodOptional<z.ZodBoolean>;
     code: z.ZodOptional<z.ZodString>;

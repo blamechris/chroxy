@@ -5261,6 +5261,30 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     return;
   }
 
+  const failedRestorePending = get().failedRestoreActionPending;
+  const recoveryError = ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type);
+  const actionError = failedRestorePending && msg.requestId === failedRestorePending.requestId && recoveryError;
+  if (recoveryError && (get().failedRestoresLoading || actionError)) {
+    set({ failedRestoresLoading: false });
+    if (msg.type === 'rate_limited') {
+      const delay = typeof msg.retryAfterMs === 'number' && Number.isFinite(msg.retryAfterMs) ? Math.max(0, msg.retryAfterMs) : 1000;
+      const socket = get().socket;
+      set({ failedRestoresRetryAt: Date.now() + delay });
+      setTimeout(() => { if (get().socket === socket) get().requestFailedRestores(); }, delay);
+    }
+  }
+  if (actionError) {
+    set({ failedRestoreActionPending: null, failedRestoreActionResult: {
+      action: failedRestorePending.action, ok: false,
+      count: failedRestorePending.totals?.count ?? 0, kept: failedRestorePending.totals?.kept ?? 0,
+      failed: (failedRestorePending.totals?.failed ?? 0) + 1,
+      code: typeof msg.code === 'string' ? msg.code : msg.type,
+      message: typeof msg.message === 'string' ? msg.message : 'The recovery action could not be completed.',
+    } });
+    if (msg.type !== 'rate_limited') get().requestFailedRestores();
+    return;
+  }
+
   if (['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type) &&
       get().settleChatOpenError(msg.requestId)) return;
 
@@ -7993,6 +8017,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // the flag set would disable its own Refresh button for good, since
         // refreshDisabled = loading || !connected and only a request clears it.
         failedRestoresLoading: false,
+        ...(snapshot.refused !== true && Array.isArray(snapshot.restores) ? { failedRestoreActionAmbiguous: false } : {}),
       });
       break;
     }
@@ -8162,6 +8187,29 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         folderTrustPending: pending,
         folderTrustError: reply.ok === true ? errors : { ...errors, [settled]: reply.error || FOLDER_TRUST_FALLBACK_ERROR },
       });
+      break;
+    }
+    case 'failed_restore_action_result': {
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreActionResult']> & { requestId?: string; sessionId?: string };
+      const pending = get().failedRestoreActionPending;
+      // No uncorrelated reply may settle a newer action or restart a bulk.
+      // A legacy server without correlation instead settles via timeout/refresh.
+      if (!pending || get().failedRestoreActionAmbiguous || reply.action !== pending.action || reply.sessionId !== pending.sessionId) break;
+      if (reply.requestId !== pending.requestId) break;
+      const totals = {
+        count: (pending.totals?.count ?? 0) + reply.count,
+        // The server recounts previously kept entries on each bulk call.
+        // They are never retried by this loop, so kept is a cumulative roster.
+        kept: Math.max(pending.totals?.kept ?? 0, reply.kept ?? 0),
+        failed: (pending.totals?.failed ?? 0) + (reply.ok ? 0 : 1),
+      };
+      set({ failedRestoreActionPending: null, failedRestoreActionResult: { ...reply, ...totals } });
+      get().requestFailedRestores();
+      if (pending.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && !reply.code && !['archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large'].includes(reply.reason ?? '') && (reply.remaining ?? 0) > 0) {
+        get().sendFailedRestoreAction('discard', { all: true }, totals);
+      } else if (pending.action === 'acknowledge' && pending.remainingTargets?.length && reply.ok) {
+        get().sendFailedRestoreAction('acknowledge', { targets: pending.remainingTargets }, totals);
+      }
       break;
     }
     case 'retry_failed_restore_result': {
