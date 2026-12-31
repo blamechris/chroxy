@@ -2539,7 +2539,11 @@ export class ClaudeByokSession extends BaseSession {
     const childUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     let childError = null
     let resolveDone
-    const done = new Promise((r) => { resolveDone = r })
+    // True once `done` settled from the child's own result/stream_end.
+    let doneSettled = false
+    // True when child.destroy() ended the child before it reported back.
+    let destroyedMidTurn = false
+    const done = new Promise((r) => { resolveDone = () => { doneSettled = true; r() } })
     // #10250: child.destroy() ends with removeAllListeners(), which can run
     // (parent teardown, or a cancel of this node) before the child's interrupted
     // turn emits its result/stream_end. Those events then reach no listener and
@@ -2547,6 +2551,10 @@ export class ClaudeByokSession extends BaseSession {
     // report again, so destroying it settles `done` too.
     const destroyChild = child.destroy.bind(child)
     child.destroy = async () => {
+      // Destroying after `done` settled from a real result is normal cleanup;
+      // destroying before it means the child was cut short.
+      if (!doneSettled) destroyedMidTurn = true
+      // The finally resolves `done` even if the child's destroy throws.
       try { return await destroyChild() } finally { resolveDone() }
     }
 
@@ -2716,6 +2724,20 @@ export class ClaudeByokSession extends BaseSession {
     this._subagentUsageThisTurn.cache_creation_input_tokens += childUsage.cache_creation_input_tokens
     this._subagentCostThisTurn += childCost
 
+    if (destroyedMidTurn && !childError) {
+      // Destruction (parent teardown, cascade, Stop) cut the child short: report
+      // an interrupted Task, not a success, and keep whatever it had produced.
+      const partial = textChunks.join('').trim()
+      const interrupted = this._interruptedTaskResult('finished')
+      const aborted = signal?.aborted === true || this._abortIsTeardownOrCascade()
+      return {
+        content: partial
+          ? `${interrupted.content}\n\nPartial output:\n${partial}`
+          : interrupted.content,
+        isError: true,
+        ...(aborted ? { terminatedReason: interrupted.terminatedReason } : {}),
+      }
+    }
     if (childError) {
       // Surface the child's error as the tool_result content so the
       // parent model can see what went wrong and decide whether to
