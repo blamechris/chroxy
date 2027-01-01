@@ -3267,6 +3267,12 @@ export class CodexAppServerSession extends BaseSession {
     // of leaving the turn wedged until the 5-min timeout (#6611 review).
     this._endTurnAbort()
     const interruptId = this._activeTurn?.turnId ?? this._activeTurn?.startedTurnId
+    if (this._activeTurn && !interruptId) {
+      // No native id exists to interrupt. End the local turn through the normal
+      // Stop path, retaining it as abandoned so a late reply cannot reopen it.
+      this._failTurn('Turn stopped before start confirmation.')
+      return
+    }
     if (this._client && interruptId) {
       try { await this._client.request('turn/interrupt', { threadId: this._threadId, turnId: interruptId }) }
       catch (err) { (this._log || log).debug(`turn/interrupt failed: ${err.message}`) }

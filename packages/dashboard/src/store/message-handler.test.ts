@@ -11298,3 +11298,48 @@ describe('declared status reaches the display without a new session_list (#8706)
     expect(shown('a')).toEqual(decl('t2', T + 20))
   })
 })
+
+
+describe('uncertain delivery after reconnect (#10354)', () => {
+  const uncertain = (id: string) => ({ type: 'input_ack', sessionId: 's1', clientMessageId: id, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
+  const row = (id: string, type: string) => ({ id, type, content: id, timestamp: 1 })
+  function seed() {
+    resetReplayFlags()
+    resetReplayReconcile()
+    const store = createMockStore(baseState({ activeSessionId: 's1', sessionStates: { s1: { ...createEmptySessionState(), messages: [row('old', 'user_input'), row('old-response', 'response'), row('new', 'user_input')] as any } } }))
+    setStore(store)
+    const frame = (m: Record<string, unknown>) => handleMessage(m as any, { url: 'wss://test', token: 'test', socket: createMockSocket(), isReconnect: true, silent: false } as any)
+    frame(uncertain('new'))
+    const record = () => (store.getState().sessionStates!.s1!.inputDeliveries!.new!)
+    return { store, frame, record }
+  }
+  for (const fullHistory of [false, true]) {
+    it(`a recovered reply resolves final uncertainty after the replay swap (full=${fullHistory})`, () => {
+      const { frame, record } = seed()
+      frame({ type: 'history_replay_start', sessionId: 's1', fullHistory, truncated: false })
+      frame({ type: 'message', sessionId: 's1', messageType: 'user_input', messageId: 'new', content: 'new', timestamp: 3, historySeq: 3 })
+      frame({ type: 'message', sessionId: 's1', messageType: 'response', messageId: 'new-response', content: 'Done', timestamp: 4, historySeq: 4 })
+      frame({ type: 'history_replay_end', sessionId: 's1', latestSeq: 4 })
+      expect(record().uncertainResolved).toBe(true)
+      expect(record().retrySafe).toBe(false)
+      frame({ type: 'session_activity', sessionId: 's1', isBusy: false })
+      expect(record().uncertainResolved).toBe(true)
+    })
+  }
+  it('old replay output cannot settle the newer send, even when the discarded prefix held its reply', () => {
+    const { store, frame, record } = seed()
+    updateSession('s1', ss => ({ messages: [...ss.messages, row('stale-new-response', 'response') as any] }))
+    frame({ type: 'history_replay_start', sessionId: 's1', fullHistory: true, truncated: false })
+    for (const [messageId, messageType] of [['old', 'user_input'], ['old-response', 'response'], ['new', 'user_input']]) {
+      frame({ type: 'message', sessionId: 's1', messageType, messageId, content: messageId, timestamp: 1, historySeq: 1 })
+    }
+    frame({ type: 'history_replay_end', sessionId: 's1', latestSeq: 3 })
+    expect(store.getState().sessionStates!.s1!.messages.some(m => m.id === 'stale-new-response')).toBe(false)
+    expect(record().uncertainResolved).toBeUndefined()
+    // Assert newly recovered evidence resolves the same record without a new acknowledgement.
+    frame({ type: 'history_replay_start', sessionId: 's1', fullHistory: false, truncated: false })
+    frame({ type: 'message', sessionId: 's1', messageType: 'error', messageId: 'new-error', content: 'Turn ended', timestamp: 5, historySeq: 5 })
+    frame({ type: 'history_replay_end', sessionId: 's1', latestSeq: 5 })
+    expect(record().uncertainResolved).toBe(true)
+  })
+})

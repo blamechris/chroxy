@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InputSchema } from '@chroxy/protocol/schemas'
 import {
+  resolveUncertainDeliveriesFromHistory,
   applyInputAcknowledgement,
   beginInputDelivery,
   cancelInputDelivery,
@@ -299,3 +300,18 @@ describe('uncertain delivery notice (#10324)', () => {
     })
   }
 })
+
+
+for (const type of ['response', 'error', 'result']) {
+  it(`reconciles final uncertainty against a replayed ${type} row without resolving a newer provisional send`, () => {
+    const records = applyInputAcknowledgement(beginInputDelivery({}, 'next'), {
+      type: 'input_ack', sessionId: 's1', clientMessageId: 'u', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain',
+    })
+    const after = resolveUncertainDeliveriesFromHistory(records, [
+      { id: 'u', type: 'user_input' }, { id: 'reply', type }, { id: 'next', type: 'user_input' }, { id: 'next-reply', type },
+    ])!
+    expect(isDeliveryUncertain(after.u)).toBe(false)
+    expect(after.u.retrySafe).toBe(false)
+    expect(after.next.uncertainResolved).toBeUndefined()
+  })
+}

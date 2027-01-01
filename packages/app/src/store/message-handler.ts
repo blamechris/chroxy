@@ -10,7 +10,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTr
  * Depends on the Zustand store via a late-bound reference (setStore) to
  * avoid circular imports.
  */
-import { retirePendingPlaceholder, holdsUnackedFakedTurn, markOwnQueuedOnInterruptedResult } from '@chroxy/store-core';
+import { resolveUncertainDeliveriesFromHistory, retirePendingPlaceholder, holdsUnackedFakedTurn, markOwnQueuedOnInterruptedResult } from '@chroxy/store-core';
 import { Alert, AppState, Platform } from 'react-native';
 import {
   createKeyPair,
@@ -3422,7 +3422,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         if (endTargetId) {
           updateSession(endTargetId, (ss) => {
             const swept = sweepUnansweredPromptsAtReplayEnd(endTargetId, ss.messages);
-            return swept ? { messages: swept } : {};
+            const inputDeliveries = isSessionReplaying(endTargetId) ? ss.inputDeliveries
+              : resolveUncertainDeliveriesFromHistory(ss.inputDeliveries, ss.messages);
+            return {
+              ...(swept ? { messages: swept } : {}),
+              ...(inputDeliveries !== ss.inputDeliveries ? { inputDeliveries } : {}),
+            };
           });
         }
       }

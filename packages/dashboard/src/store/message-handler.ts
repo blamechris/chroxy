@@ -20,6 +20,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureC
  */
 import {
   consoleAlert, noopHaptic, noopPush, createStorageAdapter,
+  resolveUncertainDeliveriesFromHistory,
   resolveSessionId,
   handleUserInput as sharedUserInput,
   handleMessage as sharedMessageHandler,
@@ -6773,7 +6774,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         if (endTargetId) {
           updateSession(endTargetId, (ss) => {
             const swept = sweepUnansweredPromptsAtReplayEnd(endTargetId, ss.messages);
-            return swept ? { messages: swept } : {};
+            const inputDeliveries = isSessionReplaying(endTargetId) ? ss.inputDeliveries
+              : resolveUncertainDeliveriesFromHistory(ss.inputDeliveries, ss.messages);
+            return {
+              ...(swept ? { messages: swept } : {}),
+              ...(inputDeliveries !== ss.inputDeliveries ? { inputDeliveries } : {}),
+            };
           });
         }
       }

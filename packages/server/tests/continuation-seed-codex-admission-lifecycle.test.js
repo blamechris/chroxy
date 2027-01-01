@@ -296,3 +296,26 @@ for (const ending of ['deadline, then success and completion', 'Stop before the 
     assert.equal(final.retrySafe, ending === 'refusal', 'an input that may have run is never offered as safe to resend')
   })
 }
+
+
+for (const expired of [false, true]) {
+  it(`Stop without a native turn id closes the turn once (deadline expired=${expired})`, async (tc) => {
+    tc.mock.timers.enable({ apis: ['setTimeout'] })
+    const h = boot()
+    const stopped = []
+    h.session.on('stopped', e => stopped.push(e))
+    const pending = h.send('stop-me')
+    if (expired) tc.mock.timers.tick(TURN_START_ADMISSION_DEADLINE_MS)
+    await h.session.interrupt()
+    assert.equal(stopped.length, 1, 'Stop emits the normal terminal signal without waiting for the missing reply')
+    assert.equal(h.session._activeTurn, null, 'the local turn is over')
+    assert.equal(h.session._isBusy, false)
+    assert.equal(h.admissions.length, 1, 'Stop never sends a second admission report')
+    assert.equal(h.admissions[0].reason, expired ? 'turn_start_uncertain' : 'stopped_before_ack')
+    h.rpcs[0].resolve({ turn: { id: 'late-stopped-turn' } })
+    await pending
+    assert.equal(h.session._activeTurn, null, 'a late reply cannot reopen the stopped turn')
+    assert.equal(h.admissions.length, 1)
+    assert.equal(stopped.length, 1)
+  })
+}

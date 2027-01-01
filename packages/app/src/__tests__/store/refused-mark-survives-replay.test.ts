@@ -412,3 +412,27 @@ describe('retry attempts from server-produced frames (#10152)', () => {
     });
   }
 });
+
+
+describe('uncertain delivery after reconnect (#10354)', () => {
+  const uncertain = () => send({ type: 'input_ack', sessionId: SID, clientMessageId: 'bad', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' });
+  for (const fullHistory of [false, true]) {
+    it(`resolves from the recovered reply after replay completes (full=${fullHistory})`, () => {
+      seed();
+      uncertain();
+      replay([...accepted(), entry('user_input', 'bad', 'the uncertain one', 3), entry('response', 'reply', 'Done', 4)], fullHistory);
+      expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+      expect(state().inputDeliveries!.bad.retrySafe).toBe(false);
+      send({ type: 'session_activity', sessionId: SID, isBusy: false });
+      expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+    });
+  }
+  it('old replay output leaves a newer note until its own replayed error arrives', () => {
+    seed();
+    uncertain();
+    replay([...accepted(), entry('user_input', 'bad', 'the uncertain one', 3)], true);
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+    replay([entry('error', 'new-error', 'Turn ended', 4)], false);
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+  });
+});

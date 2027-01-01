@@ -109,39 +109,69 @@ export function uncertainDeliveryIds(records: InputDeliveryMap | undefined): Set
 
 export const UNCERTAIN_DELIVERY_NOTICE = 'May not have been delivered. Check for a reply before sending it again.'
 
+/** A non-allocating check for the stream-delta hot path. */
+export function hasUnresolvedUncertainDeliveries(records: InputDeliveryMap | undefined): boolean {
+  for (const id in records) {
+    const record = records[id]!
+    if (record.status === 'uncertain' && record.delivery === 'unknown' && !record.uncertainResolved) return true
+  }
+  return false
+}
+
 /**
- * Resolve through the user message that owns this event. Existing response ids locate late
- * output before a newer send; a correlated client id wins. Untagged boundaries can only use
- * transcript order, excluding queued sends and an unacknowledged newer optimistic turn.
- * The record keeps its acknowledgement and retrySafe value for composer/replay semantics.
+ * A provisional send earns resolution only from its own client id or output located
+ * after it. Unseen output can belong to an older turn opening another response item.
+ * Final uncertainty can also settle at a turn boundary or authoritative idle snapshot.
+ * The acknowledgement and retry safety remain unchanged.
  */
 export function resolveUncertainDeliveries(
   records: InputDeliveryMap | undefined,
   messages: ReadonlyArray<{ id: string; type: string }>,
   event: Record<string, unknown>,
   pendingClientMessageId?: string | null,
-  queuedIds: ReadonlySet<string> = new Set(),
+  queuedIds?: ReadonlySet<string>,
 ): InputDeliveryMap | undefined {
-  if (!records || !Object.values(records).some(r => r.status === 'uncertain' && !r.uncertainResolved)) return records
-  const output = event.type === 'stream_start' || event.type === 'stream_delta' || event.type === 'tool_start'
-    || (event.type === 'message' && event.messageType === 'response')
+  if (!hasUnresolvedUncertainDeliveries(records)) return records
   const correlated = typeof event.clientMessageId === 'string' ? event.clientMessageId : undefined
   const eventIndex = typeof event.messageId === 'string' ? messages.findIndex(m => m.id === event.messageId) : -1
-  let boundary = correlated ? messages.findIndex(m => m.id === correlated) : eventIndex
+  const precedesId = (event.thinkingPrecedes as { messageId?: unknown } | null)?.messageId
+  const precedesIndex = typeof precedesId === 'string' ? messages.findIndex(m => m.id === precedesId) : -1
+  // Thinking belongs before the named response, even when its own row was appended later.
+  const locatedIndex = precedesIndex >= 0 ? precedesIndex : eventIndex
+  let boundary = correlated ? messages.findIndex(m => m.id === correlated) : locatedIndex
   if (correlated && boundary < 0) return records
   if (boundary < 0) boundary = messages.length - 1
-  let next = records
+  const finalOnly = event.type === 'history_replay_end' || event.type === 'session_activity'
+  let next = records!
   for (let i = 0; i <= boundary; i++) {
     const m = messages[i]!
-    const record = records[m.id]
-    if (m.type !== 'user_input' || !record || record.status !== 'uncertain' || record.uncertainResolved || queuedIds.has(m.id)) continue
-    // An old turn's trailing idle/result must not settle a new send that is still provisional.
-    if (!output && !correlated && eventIndex < 0 && m.id === pendingClientMessageId
-      && record.reason === 'admission_pending') continue
+    const record = records![m.id]
+    if (m.type !== 'user_input' || !record || record.status !== 'uncertain' || record.delivery !== 'unknown'
+      || record.uncertainResolved || queuedIds?.has(m.id)) continue
+    const tiedToSend = correlated === m.id || locatedIndex > i
+    if (record.reason === 'admission_pending' && (finalOnly || !tiedToSend)) continue
+    // A trailing idle event may belong to the previous turn; the idle activity
+    // snapshot, unlike this event, states that the session has no running turn.
+    if (event.type === 'agent_idle' && m.id === pendingClientMessageId && !tiedToSend) continue
     if (next === records) next = { ...records }
     next[m.id] = { ...record, uncertainResolved: true }
   }
   return next
+}
+
+/** Reconcile only after the replay's authoritative transcript has replaced its old prefix. */
+export function resolveUncertainDeliveriesFromHistory(
+  records: InputDeliveryMap | undefined,
+  messages: ReadonlyArray<{ id: string; type: string }>,
+): InputDeliveryMap | undefined {
+  if (!hasUnresolvedUncertainDeliveries(records)) return records
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = messages[i]!
+    if (row.type === 'response' || row.type === 'error' || row.type === 'result') {
+      return resolveUncertainDeliveries(records, messages, { type: 'history_replay_end', messageId: row.id })
+    }
+  }
+  return records
 }
 
 function bounded(records: InputDeliveryMap): InputDeliveryMap {
@@ -221,6 +251,7 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
       ...(ack.retentionExpiresAt === undefined ? {} : { retentionExpiresAt: ack.retentionExpiresAt }),
       ...(ack.reason === undefined ? {} : { reason: ack.reason }),
       ...(ack.message === undefined ? {} : { message: ack.message }),
+      // A provisional resolution is kept only after the resolver tied output to this send.
       ...(previous?.uncertainResolved ? { uncertainResolved: true as const } : {}),
       ...(admitted ? { admitted: true as const } : {}),
       ...(wasQueued ? { wasQueued: true as const } : {}),
