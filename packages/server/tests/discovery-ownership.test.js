@@ -176,7 +176,7 @@ describe('discovery ownership wiring', () => {
     check('recovered.example', newToken)
     child.emit('exit', 1, null)
     assert.equal(existsSync(conn()), false)
-    assert.equal(existsSync(pid()), false)
+    assert.equal(readFileSync(pid(), 'utf8'), String(process.pid), 'the supervisor is still running')
     recover(s, 'during-restart.example')
     await tick()
     assert.equal(existsSync(conn()), false)
@@ -187,6 +187,44 @@ describe('discovery ownership wiring', () => {
     replacement.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'replacement-token' } })
     assert.equal(read().apiToken, 'replacement-token')
     assert.equal(read().wsUrl, 'wss://during-restart.example')
+  })
+
+  it('a failed publish does not stop a ready child from resetting the restart state', async () => {
+    const s = setup()
+    await s.start()
+    s._restartCount = 3
+    let ready = 0
+    s.on('child_ready', () => { ready++ })
+    mkdirSync(conn())
+    s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
+    assert.equal(ready, 1)
+    assert.equal(s._restartCount, 0)
+    rmSync(conn(), { recursive: true })
+    s._child.emit('message', { type: 'connection_info', info: { apiToken: 'initial-test-token' } })
+    assert.equal(read().pid, process.pid, 'the next publish succeeds')
+  })
+
+  it('giving up removes the PID file before the supervisor exits', async () => {
+    const s = setup()
+    await s.start()
+    s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
+    assert.equal(existsSync(pid()), true)
+    s._terminalDownGraceMs = 1
+    const exited = new Promise((resolve) => { s._exit = (code) => resolve({ code, pidFile: existsSync(pid()) }) })
+    s._serveTerminalDown()
+    assert.deepEqual(await exited, { code: 1, pidFile: false })
+  })
+
+  it('a failed rollback removes the PID file before the supervisor exits', async () => {
+    const s = setup()
+    await s.start()
+    s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
+    s._lastDeployTimestamp = Date.now()
+    s._deployFailureCount = 2
+    s._rollbackToKnownGood = () => false
+    const exited = new Promise((resolve) => { s._exit = (code) => resolve({ code, pidFile: existsSync(pid()) }) })
+    s._child.emit('exit', 1, null)
+    assert.deepEqual(await exited, { code: 1, pidFile: false })
   })
 
   it('runs the actual forked child entry with display startup, refresh and rotation IPC', async () => {

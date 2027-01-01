@@ -132,18 +132,24 @@ export class Supervisor extends EventEmitter {
     if (this._legacyDiscoveryWatcher) this._readLegacyDiscovery(this._child)
     const info = this._childConnectionInfo || { apiToken: this._apiToken }
     this._apiToken = info.apiToken
-    writeConnectionInfo(connectionForEndpoint(info, {
-      wsUrl: this._tunnelDegraded ? null : this._currentWsUrl,
-      httpUrl: this._tunnelDegraded ? null : this._currentHttpUrl,
-      port: this._port,
-      tunnelMode: this._modeLabel,
-      tunnelDegraded: this._tunnelDegraded,
-      startedAt: new Date(this._metrics.startedAt).toISOString(),
-      pid: process.pid,
-    }))
-    mkdirSync(dirname(this._pidFilePath), { recursive: true })
-    writeFileRestricted(this._pidFilePath, String(process.pid))
-    this._pidPublication = lstatSync(this._pidFilePath, { bigint: true })
+    // A failed write must not stop the caller: the child is serving either way,
+    // and the next publish tries again.
+    try {
+      writeConnectionInfo(connectionForEndpoint(info, {
+        wsUrl: this._tunnelDegraded ? null : this._currentWsUrl,
+        httpUrl: this._tunnelDegraded ? null : this._currentHttpUrl,
+        port: this._port,
+        tunnelMode: this._modeLabel,
+        tunnelDegraded: this._tunnelDegraded,
+        startedAt: new Date(this._metrics.startedAt).toISOString(),
+        pid: process.pid,
+      }))
+      mkdirSync(dirname(this._pidFilePath), { recursive: true })
+      writeFileRestricted(this._pidFilePath, String(process.pid))
+      this._pidPublication = lstatSync(this._pidFilePath, { bigint: true })
+    } catch (err) {
+      this._log.error(`Failed to publish connection info: ${err?.message || err}`)
+    }
   }
 
   _removeDiscovery() {
@@ -634,7 +640,8 @@ export class Supervisor extends EventEmitter {
         this._ownsDiscovery = false
         this._legacyDiscoveryWatcher?.()
         this._legacyDiscoveryWatcher = null
-        this._removeDiscovery()
+        // The PID file stays: this supervisor is still running.
+        removeConnectionInfo(process.pid)
         stdoutRl?.close()
         stderrRl?.close()
         if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }
@@ -673,6 +680,7 @@ export class Supervisor extends EventEmitter {
               return
             }
             this._log.error('Rollback failed — exiting to prevent crash loop')
+            this._removeDiscovery()
             this._exit(1)
             return
           }
@@ -860,6 +868,7 @@ export class Supervisor extends EventEmitter {
     this._terminalDownTimer = setTimeout(() => {
       this._terminalDownTimer = null
       this._stopStandbyServer()
+      this._removeDiscovery()
       this._exit(1)
     }, this._terminalDownGraceMs)
     // Do NOT unref: this timer is the supervisor's last responsibility — the
