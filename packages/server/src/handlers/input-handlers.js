@@ -15,7 +15,7 @@ import { usesStoredClaudeApiKey } from '../utils/claude-api-key-route.js'
 import { evaluateDraft as defaultEvaluateDraft, shouldSkipEvaluator, shouldSkipEvaluatorAsync } from '../prompt-evaluator.js'
 import { PushManager } from '../push.js'
 import { isBoundClient } from '../environments/authority.js'
-import { isPrincipalClient, refusePrincipalHandler, sendPrincipalRefusal } from '../principal-policy.js'
+import { isPrincipalClient, principalMaySee, principalPolicyOptsFromCtx, refusePrincipalHandler, sendPrincipalRefusal } from '../principal-policy.js'
 import { createLogger, sessionLogger } from '../logger.js'
 import { answerDigest } from '../question-route-map.js'
 import { RESOLVED_BY } from '../permission-resolved-by.js'
@@ -208,6 +208,91 @@ function getInputDedupRecords(ctx) {
   return ctx.runtime.inputDedupRecords
 }
 
+// Credential stamps come from authentication, never a connection/device id.
+// A primary credential intentionally groups the owner's devices; paired devices
+// remain separate. The bound session is part of the identity as well as access.
+function inputOwnerKey(client) {
+  if (isPrincipalClient(client)) return typeof client.principal?.principalId === 'string' && client.principal.principalId.length > 0
+    ? `principal:${client.principal.principalId}` : null
+  let credential
+  if (typeof client.pairingCredential === 'string' && client.pairingCredential.length > 0) {
+    credential = `pair:${createHash('sha256').update(client.pairingCredential).digest('hex')}`
+  } else if (client.isPrimaryToken === true) {
+    credential = 'primary'
+  } else {
+    return null
+  }
+  return JSON.stringify([credential, client.boundSessionId ?? null])
+}
+
+function mayQueryInputStatus(client, sessionId, ctx) {
+  if (!stillAuthorized(authorizedFor(ctx, client))) return false
+  if (isPrincipalClient(client)) {
+    return principalMaySee(client, sessionId, 'observe', principalPolicyOptsFromCtx(ctx)).ok
+  }
+  return (client.boundSessionId == null || client.boundSessionId === sessionId) &&
+    !!ctx.sessions.sessionManager?.getSession(sessionId)
+}
+
+function handleInputStatusQuery(ws, client, msg, ctx) {
+  // The normal WS router rate limit applies to this read. Repeat the size bound
+  // here because direct dispatch must be bounded too. Misses are all silent.
+  if (client.clientCapabilities?.has?.('input_status_query_v1') !== true ||
+      !stillAuthorized(authorizedFor(ctx, client)) ||
+      typeof msg.sessionId !== 'string' || msg.sessionId.length === 0 || msg.sessionId.length > 128 ||
+      !Array.isArray(msg.requests) || msg.requests.length === 0 || msg.requests.length > 64) return
+  if (!mayQueryInputStatus(client, msg.sessionId, ctx)) return
+  const ownerKey = inputOwnerKey(client)
+  if (ownerKey === null) return
+  const records = getInputDedupRecords(ctx).get(msg.sessionId)
+  const now = typeof ctx.now === 'function' ? ctx.now() : Date.now()
+  const sent = new Set()
+  for (const request of msg.requests) {
+    if (!request || !isWellFormedClientMessageId(request.clientMessageId) ||
+        (request.attempt !== undefined && (!Number.isSafeInteger(request.attempt) || request.attempt < 1))) continue
+    const record = records?.get(request.clientMessageId)
+    if (!record || record.ownerKey !== ownerKey || now > record.expiresAt ||
+        (request.attempt !== undefined && request.attempt !== record.attempt) ||
+        sent.has(request.clientMessageId)) continue
+    sent.add(request.clientMessageId)
+    if (record.finalAck) sendInputAck(ws, ctx, record, record.finalAck, { replay: true })
+    // One-shot recovery can race the admission deadline. Keep the pull until
+    // settlement (or post-queue settlement), without retaining dead sockets or
+    // credentials. At most 64 concurrent connections may wait on one record;
+    // records themselves retain their existing session cap and TTL.
+    if (!record.released && (!record.finalAck || record.finalAck.delivery === 'queued' || record.finalAck.delivery === 'evaluation_held')) {
+      record.statusQueries ??= new Map()
+      for (const [id, pull] of record.statusQueries) {
+        const socket = pull.ws.deref()
+        if (!socket || (socket.readyState !== undefined && socket.readyState !== 1) || !pull.client.deref()) record.statusQueries.delete(id)
+      }
+      if (record.statusQueries.has(client.id) || record.statusQueries.size < 64) {
+        record.statusQueries.set(client.id, { ws: new WeakRef(ws), client: new WeakRef(client), attempt: request.attempt })
+      }
+    }
+  }
+}
+
+function answerPendingInputStatusQueries(ctx, record) {
+  const pulls = record.statusQueries
+  if (!pulls || !record.finalAck) return
+  const awaitingQueue = record.finalAck.delivery === 'queued' || record.finalAck.delivery === 'evaluation_held'
+  if (!awaitingQueue) record.statusQueries = null
+  const now = typeof ctx.now === 'function' ? ctx.now() : Date.now()
+  if (now > record.expiresAt ||
+      getInputDedupRecords(ctx).get(record.sessionId)?.get(record.clientMessageId) !== record) return
+  for (const pull of pulls.values()) {
+    const ws = pull.ws.deref()
+    const client = pull.client.deref()
+    if (!ws || !client || (ws.readyState !== undefined && ws.readyState !== 1) ||
+        inputOwnerKey(client) !== record.ownerKey || !mayQueryInputStatus(client, record.sessionId, ctx) ||
+        (pull.attempt !== undefined && pull.attempt !== record.finalAck.attempt)) continue
+    // The same sender and outbound policy as the live acknowledgement. This is
+    // the answer to that socket's pull; the live ack still targets only ws.
+    sendInputAck(ws, ctx, record, record.finalAck, { replay: true })
+  }
+}
+
 // #9695: the session's provider says `attachments: false` in its capabilities.
 function providerRefusesAttachments(entry) {
   let ProviderClass = null
@@ -220,7 +305,7 @@ function providerRefusesAttachments(entry) {
   return ProviderClass?.capabilities?.attachments === false
 }
 
-function sendInputAck(ws, ctx, record, overrides = {}) {
+function sendInputAck(ws, ctx, record, overrides = {}, { replay = false, deliver = true } = {}) {
   if (!record) return
   const status = overrides.status ?? record.status
   const delivery = overrides.delivery ?? record.delivery
@@ -234,7 +319,7 @@ function sendInputAck(ws, ctx, record, overrides = {}) {
         supportedLifetimes: [...INPUT_CONTEXT_CAPABILITIES.lifetimes],
       }
     : undefined
-  ctx.transport.send(ws, {
+  const ack = {
     type: 'input_ack',
     sessionId: record.sessionId,
     clientMessageId: record.clientMessageId,
@@ -247,7 +332,17 @@ function sendInputAck(ws, ctx, record, overrides = {}) {
     dedupScope: 'process',
     ...(context ? { context } : {}),
     ...overrides,
-  })
+  }
+  // Store the actual wire verdict before attempting delivery, even to a closed
+  // socket. Provisional/duplicate replies must never replace the final verdict.
+  const retain = !replay && record.ownerKey != null &&
+      getInputDedupRecords(ctx).get(record.sessionId)?.get(record.clientMessageId) === record &&
+      overrides.reason !== 'admission_pending' && overrides.reason !== 'delivery_uncertain'
+  if (retain) {
+    record.finalAck = ack
+  }
+  if (deliver) ctx.transport.send(ws, ack)
+  if (retain) answerPendingInputStatusQueries(ctx, record)
 }
 
 function sendInputRejectionAck(ws, ctx, sessionId, msg, reason, message, attempt) {
@@ -263,7 +358,7 @@ function sendInputRejectionAck(ws, ctx, sessionId, msg, reason, message, attempt
   }, { reason, message })
 }
 
-function reserveInputRequest(ctx, sessionId, msg) {
+function reserveInputRequest(ctx, sessionId, msg, client) {
   if (!isWellFormedClientMessageId(msg.clientMessageId)) return { record: null, duplicate: false }
   const now = typeof ctx.now === 'function' ? ctx.now() : Date.now()
   const ttlMs = Number.isFinite(ctx.inputDedupTtlMs) ? ctx.inputDedupTtlMs : INPUT_DEDUP_TTL_MS
@@ -282,16 +377,17 @@ function reserveInputRequest(ctx, sessionId, msg) {
 
   const hash = inputPayloadHash(msg)
   const existing = records.get(msg.clientMessageId)
-  if (existing) {
+  if (existing && !existing.released) {
     if (existing.hash !== hash) return { record: existing, mismatch: true }
     if (now > existing.expiresAt) return { record: existing, expired: true }
     return { record: existing, duplicate: true }
   }
-  if (records.size >= INPUT_DEDUP_MAX_PER_SESSION) return { record: null, capacity: true }
+  if (!existing && records.size >= INPUT_DEDUP_MAX_PER_SESSION) return { record: null, capacity: true }
 
   const record = {
     sessionId,
     clientMessageId: msg.clientMessageId,
+    ownerKey: inputOwnerKey(client),
     hash,
     // Retain only bounded identifiers, never image/text payload bytes. The
     // payload hash is sufficient for duplicate/mismatch decisions.
@@ -307,6 +403,12 @@ function reserveInputRequest(ctx, sessionId, msg) {
 
 function releaseInputRequest(ctx, record) {
   if (!record) return
+  // A definite refusal permits another explicit send, but its verdict still
+  // belongs to the reconnecting sender until replacement or normal expiry.
+  if (record.finalAck) {
+    record.released = true
+    return
+  }
   const records = getInputDedupRecords(ctx).get(record.sessionId)
   if (records?.get(record.clientMessageId) === record) records.delete(record.clientMessageId)
   if (records?.size === 0) getInputDedupRecords(ctx).delete(record.sessionId)
@@ -532,7 +634,7 @@ async function handleInput(ws, client, msg, ctx) {
   // them. Only a new request (including a released retry-safe refusal) allocates.
   const retained = getInputDedupRecords(ctx).get(targetSessionId)?.get(msg.clientMessageId)
   const now = typeof ctx.now === 'function' ? ctx.now() : Date.now()
-  const retainedRecord = retained && now <= retained.tombstoneExpiresAt ? retained : null
+  const retainedRecord = retained && !retained.released && now <= retained.tombstoneExpiresAt ? retained : null
   let attempt = retainedRecord?.attempt
   function getAttempt() {
     if (retainedRecord) return retainedRecord.attempt
@@ -701,7 +803,7 @@ async function handleInput(ws, client, msg, ctx) {
   }
 
   const reservation = supportsInputAck
-    ? reserveInputRequest(ctx, targetSessionId, msg)
+    ? reserveInputRequest(ctx, targetSessionId, msg, client)
     : { record: null, duplicate: false }
   if (reservation.mismatch) {
     sendInputAck(ws, ctx, {
@@ -1174,7 +1276,6 @@ async function handleInput(ws, client, msg, ctx) {
       // that does not has `queued` as its last word. Either way the wait ends here, so a
       // `rejected` that follows it is ignored for both (#10095).
       awaitingQueuedOutcome = false
-      if (uncertain && !queuedOutcomeAcks) return
     } else if (status === 'queued') {
       awaitingQueuedOutcome = true
     }
@@ -1189,8 +1290,8 @@ async function handleInput(ws, client, msg, ctx) {
     }
     if (accepted) {
       inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
+      sendInputAck(ws, ctx, inputRecord, afterQueued ? { afterQueued: true } : {}, { deliver: !afterQueued || queuedOutcomeAcks })
       if (afterQueued && !queuedOutcomeAcks) return
-      sendInputAck(ws, ctx, inputRecord, afterQueued ? { afterQueued: true } : {})
       commitForwardedEffects()
       return
     }
@@ -1205,14 +1306,14 @@ async function handleInput(ws, client, msg, ctx) {
         message: typeof admission.message === 'string'
           ? admission.message
           : 'Provider admission is uncertain; inspect the original session before explicitly resending.',
-      })
+      }, { deliver: !afterQueued || queuedOutcomeAcks })
       // #10093: the input may have run, and its answer may still arrive: record it and show it to
       // the other devices, or a replay would show the answer without its question.
       commitForwardedEffects()
       return
     }
 
-    if (!(afterQueued && !queuedOutcomeAcks)) sendInputAck(ws, ctx, inputRecord, {
+    sendInputAck(ws, ctx, inputRecord, {
       ...(afterQueued ? { afterQueued: true } : {}),
       status: 'rejected',
       delivery: 'not_dispatched',
@@ -1221,7 +1322,7 @@ async function handleInput(ws, client, msg, ctx) {
       message: typeof admission.message === 'string'
         ? admission.message
         : 'The provider rejected the input before admission.',
-    })
+    }, { deliver: !afterQueued || queuedOutcomeAcks })
     releaseInputRequest(ctx, inputRecord)
   }
   let sent
@@ -2019,6 +2120,7 @@ function handleTerminalInput(ws, client, msg, ctx) {
 
 export const inputHandlers = {
   input: handleInput,
+  input_status_query: handleInputStatusQuery,
   interrupt: handleInterrupt,
   cancel_queued: handleCancelQueued,
   terminal_input: handleTerminalInput,

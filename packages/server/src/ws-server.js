@@ -432,6 +432,7 @@ function _isSecureRequest(req) {
  * Client -> Server:
  *   { type: 'auth',      token: '...', deviceInfo? }   — authenticate (deviceInfo: { deviceId, deviceName, deviceType, platform })
  *   { type: 'input',     data: '...' }               — send text to active session
+ *   { type: 'input_status_query', sessionId, requests: [{ clientMessageId, attempt? }] } — #10357 pull retained final input_ack for this credential, at most 64 ids; a still-pending owned record replies when admission settles
  *   { type: 'interrupt' }                             — interrupt active session (also cancels the WHOLE outgoing queue)
  *   { type: 'cancel_queued', clientMessageId, sessionId? } — cancel ONE queued send-while-busy follow-up (#5943); server emits message_dequeued(reason: 'cancelled')
  *   { type: 'set_model', model: '...' }              — change model on active session

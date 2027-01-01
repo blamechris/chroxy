@@ -221,6 +221,15 @@ export const InputSchema = z.object({
   }
 })
 
+export const InputStatusQuerySchema = z.object({
+  type: z.literal('input_status_query'),
+  sessionId: z.string().min(1).max(128),
+  requests: z.array(z.object({
+    clientMessageId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+    attempt: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  })).min(1).max(64),
+}).passthrough()
+
 export const InterruptSchema = z.object({
   type: z.literal('interrupt'),
 }).passthrough()
@@ -2463,6 +2472,7 @@ export const EncryptedEnvelopeSchema = z.object({
 // the main switch in ws-server.js and are not included in this union.
 export const ClientMessageSchema = z.discriminatedUnion('type', [
   InputSchema,
+  InputStatusQuerySchema,
   InterruptSchema,
   CancelActivitySchema,
   CancelQueuedSchema,
@@ -2640,6 +2650,7 @@ export type PairRequestMessage = z.infer<typeof PairRequestSchema>
 export type PairApproveMessage = z.infer<typeof PairApproveSchema>
 export type PairDenyMessage = z.infer<typeof PairDenySchema>
 export type InputMessage = z.infer<typeof InputSchema>
+export type InputStatusQueryMessage = z.infer<typeof InputStatusQuerySchema>
 export type InterruptMessage = z.infer<typeof InterruptSchema>
 export type CancelActivityMessage = z.infer<typeof CancelActivitySchema>
 export type CancelQueuedMessage = z.infer<typeof CancelQueuedSchema>

@@ -39,6 +39,7 @@ const log = createLogger('bound-client-policy')
 export const BOUND_ALLOWED_MESSAGE_TYPES = Object.freeze({
   // -- session-local: input and control of the connection's own session --
   input: 'session-local: sends to the resolved (bound) session only',
+  input_status_query: 'session-local: retained input acknowledgements for the same credential and bound session only',
   interrupt: 'session-local: refuses a sessionId other than the bound one',
   cancel_queued: 'session-local: refuses a sessionId other than the bound one',
   cancel_activity: 'session-local: refuses a sessionId other than the bound one',

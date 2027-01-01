@@ -383,6 +383,14 @@ export declare const InputSchema: z.ZodObject<{
         }, z.core.$strip>], "kind">>;
     }, z.core.$strip>>;
 }, z.core.$loose>;
+export declare const InputStatusQuerySchema: z.ZodObject<{
+    type: z.ZodLiteral<"input_status_query">;
+    sessionId: z.ZodString;
+    requests: z.ZodArray<z.ZodObject<{
+        clientMessageId: z.ZodString;
+        attempt: z.ZodOptional<z.ZodNumber>;
+    }, z.core.$strip>>;
+}, z.core.$loose>;
 export declare const InterruptSchema: z.ZodObject<{
     type: z.ZodLiteral<"interrupt">;
 }, z.core.$loose>;
@@ -1761,6 +1769,13 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
         }, z.core.$strip>], "kind">>;
     }, z.core.$strip>>;
 }, z.core.$loose>, z.ZodObject<{
+    type: z.ZodLiteral<"input_status_query">;
+    sessionId: z.ZodString;
+    requests: z.ZodArray<z.ZodObject<{
+        clientMessageId: z.ZodString;
+        attempt: z.ZodOptional<z.ZodNumber>;
+    }, z.core.$strip>>;
+}, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"interrupt">;
 }, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"cancel_activity">;
@@ -2666,6 +2681,7 @@ export type PairRequestMessage = z.infer<typeof PairRequestSchema>;
 export type PairApproveMessage = z.infer<typeof PairApproveSchema>;
 export type PairDenyMessage = z.infer<typeof PairDenySchema>;
 export type InputMessage = z.infer<typeof InputSchema>;
+export type InputStatusQueryMessage = z.infer<typeof InputStatusQuerySchema>;
 export type InterruptMessage = z.infer<typeof InterruptSchema>;
 export type CancelActivityMessage = z.infer<typeof CancelActivitySchema>;
 export type CancelQueuedMessage = z.infer<typeof CancelQueuedSchema>;

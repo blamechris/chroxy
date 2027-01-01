@@ -1157,6 +1157,8 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
   // when shipping a dashboard-facing feature whose handler depends on
   // a specific server build and could run against mixed versions.
   const capabilities = {
+    // #10357: pull retained final acknowledgements after a socket reconnect.
+    inputStatusQuery: true,
     // #3235/#3269 — `skill_trust_accept` handler + `skill_trust_accepted`
     // broadcast. Gates the SkillsPanel 'Accept new content' button (#3270).
     skillTrustAccept: true,

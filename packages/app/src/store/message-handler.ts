@@ -1,3 +1,4 @@
+import { InputStatusRecovery } from '@chroxy/store-core';
 import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, folderTrustNoticeFromReply, folderTrustNoticeAfterFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
@@ -2327,6 +2328,8 @@ function endQuestionCard(toolUseId: string, kind: 'superseded' | 'notDelivered',
  * module-level helpers (updateSession, updateActiveSession, nextMessageId, etc).
  * The few variables that were closured in connect() are accessed via _connectionContext.
  */
+const inputStatusRecoveries = new WeakMap<WebSocket, InputStatusRecovery>();
+
 export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
   // #7519 — one dispatched frame, one provenance scope. Every append the frame
   // causes (through ANY handler, including ones added later) is recorded by
@@ -2342,6 +2345,17 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
   beginReplayFrame(raw);
   try {
     dispatchFrame(raw, ctxOverride, encryptedFrame);
+    const ctx = ctxOverride ?? _connectionContext;
+    if (ctx?.socket && isWireMessage(raw)) {
+      let recovery = inputStatusRecoveries.get(ctx.socket);
+      if (!recovery) {
+        recovery = new InputStatusRecovery();
+        inputStatusRecoveries.set(ctx.socket, recovery);
+      }
+      for (const query of recovery.afterFrame(raw, getStore().getState().sessionStates)) {
+        wsSend(ctx.socket, query);
+      }
+    }
   } finally {
     endReplayFrame();
   }
