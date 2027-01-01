@@ -458,6 +458,8 @@ export const ServerContextOccupancySnapshotSchema = z.object({
 export const ServerResultSchema = z.object({
   type: z.literal('result'),
   clientMessageId: z.string().max(128).optional(),
+  // Dispatch identity for matching delivery evidence after reconnect/restart.
+  attempt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   // #5630: `null` means "cost unknown" (pricing/usage couldn't be computed) —
   // distinct from a genuine $0 turn. Subscription runs and any turn whose model
   // pricing is unknown emit `null`; the dashboard renders "n/a" for it.

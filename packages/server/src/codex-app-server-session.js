@@ -435,6 +435,11 @@ export class CodexAppServerSession extends BaseSession {
     // oldest first and bounded (`_abandonedNativeTurn` is the newest). Each may
     // still get its id late, from its own `turn/start` reply.
     this._abandonedNativeTurns = []
+    // #10362: an abandoned turn evicted past the cap while its id was unknown may
+    // still be running, and no later event can prove it ended. From then on a
+    // `turn/started` never names the open turn; only a turn's own turn/start
+    // reply does. It takes more than the cap of abandoned turns in a row.
+    this._unnamedAbandonedEvicted = false
     // #10361: stopped turns awaiting an identity temporarily hold new dispatch.
     this._stopIdHolds = new Set()
     // #7769 — per-TURN, and reset in sendMessage(). It used to live for the
@@ -1506,6 +1511,7 @@ export class CodexAppServerSession extends BaseSession {
     }
     const messageId = this._openTurn()
     if (typeof sendOptions.clientMessageId === 'string') this._activeTurn.clientMessageId = sendOptions.clientMessageId
+    if (Number.isSafeInteger(sendOptions.attempt) && sendOptions.attempt > 0) this._activeTurn.attempt = sendOptions.attempt
 
     // #6606 review — mirror the exec path: prepend the combined skills prefix on
     // the FIRST turn so runtime skills reach codex. An acknowledgement or a
@@ -1785,7 +1791,7 @@ export class CodexAppServerSession extends BaseSession {
         // ITS start: the open turn takes its id from its own `turn/start` reply.
         if (!t.turnId) {
           const startedId = params?.turn?.id || params?.turnId || null
-          if (this._abandonedNativeTurns.some((a) => !a.turnId)) t.startedTurnId = startedId // Stop may interrupt it
+          if (this._unnamedAbandonedEvicted || this._abandonedNativeTurns.some((a) => !a.turnId)) t.startedTurnId = startedId // Stop may interrupt it
           else t.turnId = startedId
         }
         break
@@ -2662,7 +2668,7 @@ export class CodexAppServerSession extends BaseSession {
       {
         cost: null,
         duration: turn?.durationMs ?? null,
-        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+        ...(clientMessageId !== undefined ? { clientMessageId, ...(t.attempt ? { attempt: t.attempt } : {}) } : {}),
         declarationEligible: turn?.status === 'completed' && !turn?.error,
         usage,
         // #6692: single-model split (codex runs one model per session; cost
@@ -2759,6 +2765,7 @@ export class CodexAppServerSession extends BaseSession {
         const evicted = list.shift()
         this._releaseStopIdHold(evicted)
         if (evicted.turnId) this._noteNativeTurnEnded(evicted.turnId)
+        else this._unnamedAbandonedEvicted = true
       }
       this._abandonedNativeTurn = t
     }

@@ -225,6 +225,7 @@ export declare const ServerContextOccupancySnapshotSchema: z.ZodObject<{
 export declare const ServerResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"result">;
     clientMessageId: z.ZodOptional<z.ZodString>;
+    attempt: z.ZodOptional<z.ZodNumber>;
     cost: z.ZodOptional<z.ZodNullable<z.ZodNumber>>;
     duration: z.ZodOptional<z.ZodNullable<z.ZodNumber>>;
     usage: z.ZodOptional<z.ZodAny>;
