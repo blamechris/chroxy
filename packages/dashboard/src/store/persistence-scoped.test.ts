@@ -10,6 +10,10 @@ import {
   persistActiveSession,
   persistSessionMessages,
   persistSessionList,
+  persistSessionTabOrder,
+  persistSidebarRepoOrder,
+  persistSidebarSessionOrder,
+  persistSidebarRepoNames,
   loadPersistedState,
   loadSessionMessages,
   loadSessionList,
@@ -125,6 +129,53 @@ describe('server-scoped persistence (#1647)', () => {
 
     const state = loadPersistedState()
     expect(state.activeSessionId).toBe('legacy-session')
+  })
+})
+
+describe('exact server cache clearing (#10337)', () => {
+  it('clears tab and sidebar preferences only on the selected server', () => {
+    for (const scope of ['a_x', 'a']) {
+      setServerScope(scope)
+      persistSessionTabOrder(['s_1'])
+      persistSidebarRepoOrder(['repo'])
+      persistSidebarSessionOrder({ repo: ['s_1'] })
+      persistSidebarRepoNames({ repo: scope })
+    }
+    clearPersistedState()
+    for (const suffix of ['session_tab_order', 'sidebar_repo_order', 'sidebar_session_order', 'sidebar_repo_names']) {
+      expect(localStorage.getItem(`chroxy_persist_a_${suffix}`)).toBeNull()
+      expect(localStorage.getItem(`chroxy_persist_a_x_${suffix}`)).not.toBeNull()
+    }
+    setServerScope('a_x')
+    clearPersistedState()
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('leaves unknown keys and keys with two possible owners untouched', () => {
+    const keys = [
+      'chroxy_persist_a_messages_x_messages_s_1',
+      'chroxy_persist_a_messages_x_session_list',
+      'chroxy_persist_messages_x_messages_s_1',
+      'chroxy_persist_a_unknown',
+    ]
+    for (const key of keys) localStorage.setItem(key, '[]')
+    for (const scope of ['a', 'a_messages_x', 'messages_x', '']) {
+      setServerScope(scope)
+      clearPersistedState()
+      for (const key of keys) expect(localStorage.getItem(key), key).toBe('[]')
+    }
+  })
+
+  it('keeps legacy reads and clears migrated messages without needing a cached roster', () => {
+    const messages = [{ id: 'm', type: 'response' as const, content: 'legacy', timestamp: 1 }]
+    persistSessionMessages('s_1', messages)
+    setServerScope('a')
+    clearPersistedState()
+    setServerScope('a_x')
+    expect(loadSessionMessages('s_1')).toEqual(messages)
+    expect(localStorage.getItem('chroxy_persist_messages_s_1')).toBeNull()
+    clearPersistedState()
+    expect(loadSessionMessages('s_1')).toEqual([])
   })
 })
 

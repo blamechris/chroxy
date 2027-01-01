@@ -498,14 +498,16 @@ describe('review fixes (#9699)', () => {
     expect(localStorage.getItem('chroxy_persist_a_messages_s1')).toBeNull()
   })
 
-  it('the srv_A_extra repro: clearing srv_A keeps the other scope\'s pending write', () => {
+  it.each(['before', 'after'])('clearing srv_A keeps srv_A_extra when storage recovers %s the switch (#10337)', (when) => {
     const recover = failing()
     setServerScope('srv_A_extra')
     persistSessionMessages('s1', msg('keep'))
     vi.advanceTimersByTime(600)
+    if (when === 'before') recover()
     setServerScope('srv_A')
+    if (when === 'before') expect(localStorage.getItem('chroxy_persist_srv_A_extra_messages_s1')).toContain('keep')
     clearPersistedState()
-    recover()
+    if (when === 'after') recover()
     flushPendingWrites()
     expect(localStorage.getItem('chroxy_persist_srv_A_extra_messages_s1')).toContain('keep')
   })
