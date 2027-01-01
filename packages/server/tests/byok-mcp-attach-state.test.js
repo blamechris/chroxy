@@ -37,11 +37,20 @@ function fixture() {
   })
   const lists = []
   const errors = []
-  session.on('mcp_servers', ({ servers }) => lists.push(servers))
+  const frames = []
+  session.on('mcp_servers', payload => {
+    // Mirror BaseSession's snapshot listener on this constructor-free fixture.
+    session._lastMcpServers = payload
+    lists.push(payload.servers)
+    frames.push({ type: 'mcp_servers', ...payload })
+  })
   const serializeState = mock.fn()
   const ctx = nsCtx({
     sessionManager: { getSession: () => ({ session }), serializeState },
-    send: (_, frame) => errors.push(frame),
+    send: (_, frame) => {
+      frames.push(frame)
+      if (frame.type !== 'mcp_servers') errors.push(frame)
+    },
   })
   const client = { id: 'client', isPrimaryToken: true, activeSessionId: 'session-a' }
   const request = (type, msg) => settingsHandlers[type]({ readyState: 1 }, client, msg, ctx)
@@ -50,7 +59,7 @@ function fixture() {
   })
   const disable = (server) => request('set_mcp_server_enabled', { requestId: 'toggle', server, enabled: false })
   const remove = name => request('remove_mcp_server', { requestId: 'remove', name, scope: 'user' })
-  return { session, fleet, lists, errors, serializeState, add, disable, remove }
+  return { session, fleet, lists, errors, frames, serializeState, add, disable, remove }
 }
 
 for (const partial of [false, true]) {
@@ -112,11 +121,12 @@ it('#10307 a parked replacement stays off after attachment fails and a sibling i
 })
 
 it('#10307 a successfully attached but failed client stays visible', async () => {
-  const { fleet, lists, errors, add } = fixture()
+  const { fleet, lists, errors, frames, add } = fixture()
   fleet._makeClient = ({ name }) => ({ name, state: 'dead', async start() {} })
   await add('target')
   assert.deepEqual(errors, [])
   assert.deepEqual(lists.at(-1).map(s => [s.name, s.status]), [['target', 'failed']])
+  assert.deepEqual(frames.filter(f => f.requestId).map(f => f.requestId), ['user/target'])
 })
 
 it('#10307 a failed predecessor removal is not retried as attachment cleanup', async (t) => {
@@ -192,7 +202,7 @@ function holdShutdown(fleet) {
 
 for (const overlap of [true, false]) {
   it(`#10307 same-name handler adds ${overlap ? 'overlap during' : 'straddle'} shutdown`, async () => {
-    const { session, fleet, lists, errors, add } = fixture()
+    const { session, fleet, lists, errors, frames, add } = fixture()
     await fleet.addServer({ name: 'target' })
     const release = holdShutdown(fleet)
     const first = add('target')
@@ -209,6 +219,9 @@ for (const overlap of [true, false]) {
     await (second || add('target', 'project'))
     assert.deepEqual(errors, [])
     assert.deepEqual(lists.map(rows => rows[0].scope), overlap ? ['project'] : ['user', 'project'])
+    // Both writes succeeded, even if one was superseded before the first
+    // broadcast. Each requester gets just its own receipt.
+    assert.deepEqual(frames.filter(f => f.requestId).map(f => f.requestId).sort(), ['project/target', 'user/target'])
     assert.deepEqual(fleet.getServerStatuses().map(s => s.scope), ['project'])
     assert.equal(fleet.clients.length, 1)
     assert.equal(session.mcpServers[0].command, 'stub-project')
@@ -243,7 +256,7 @@ it('#10307 a pending fleet attachment wins the slot before a newer add can attac
 for (const delayed of [false, true]) {
   it(`#10379 a restored definition cannot revive its superseded add (${delayed ? 'delayed' : 'immediate'} start)`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] })
-    const { session, fleet, lists, errors, add, disable } = fixture()
+    const { session, fleet, lists, errors, frames, add, disable } = fixture()
     const start = Promise.withResolvers()
     const attach = fleet.addServer.bind(fleet)
     let predecessor, release
@@ -272,12 +285,13 @@ for (const delayed of [false, true]) {
     await second
     assert.deepEqual(errors.map(e => [e.requestId, e.code]), [['project/target', 'MCP_SERVER_ADD_NOT_APPLIED']])
     assert.ok(session._mcpServerConfigs[0] === original)
-    assert.equal(lists.length, 0, 'a matching row would already have acknowledged the failed add')
+    assert.equal(lists.length, 0, 'do not broadcast the superseded row to legacy clients before refusal')
     t.mock.timers.tick(25)
     assert.deepEqual(lists.map(rows => rows.map(s => s.scope)), [['user']])
     start.resolve()
     await first
     assert.equal(lists.length, 1, 'late completion must not publish a second row')
+    assert.deepEqual(frames.filter(f => f.type === 'mcp_servers' && f.requestId).map(f => f.requestId), ['user/target'])
     assert.equal(fleet.clients.length, 1)
     assert.deepEqual([...saved.keys()], ['user/target', 'project/target'])
     await disable('target')
@@ -311,6 +325,71 @@ for (const reAdd of [false, true]) {
     assert.equal(fleet.clients.length, 1)
   })
 }
+
+it('#10379 a sibling can publish the blocked row but acknowledges only its own add', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { session, fleet, frames, add, remove } = fixture()
+  await add('target')
+  const shutdown = Promise.withResolvers()
+  fleet.clients[0].destroy = () => shutdown.promise
+  const removing = remove('target')
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const make = fleet._makeClient
+  fleet._makeClient = cfg => cfg.name === 'other'
+    ? { ...make(cfg), start() { started.resolve(); return finish.promise } }
+    : make(cfg)
+  const sibling = add('other')
+  await started.promise
+  t.mock.timers.tick(fleet._removeTimeoutMs)
+  await removing
+  frames.length = 0
+  const reAdd = add('target')
+  finish.resolve()
+  await Promise.all([reAdd, sibling])
+  shutdown.resolve()
+
+  const blocked = frames.findIndex(frame => frame.servers?.some(s => s.name === 'target' && s.status.startsWith('blocked')))
+  const refusal = frames.findIndex(frame => frame.requestId === 'user/target' && frame.code === 'MCP_SERVER_ADD_NOT_APPLIED')
+  assert.ok(blocked >= 0 && blocked < refusal, 'the sibling publishes before the refusal')
+  assert.deepEqual(frames[blocked].servers.map(s => s.name), ['other', 'target'])
+  const snapshot = session.getMcpServersSnapshot()
+  assert.equal(snapshot.requestId, undefined)
+  assert.deepEqual(snapshot.servers, frames[blocked].servers)
+  assert.deepEqual(frames.filter(f => f.type === 'mcp_servers' && f.requestId),
+    [{ ...snapshot, sessionId: 'session-a', requestId: 'user/other' }])
+})
+
+it('#10252 a timed-out re-add is visible on return and recovers when shutdown finishes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { session, fleet, lists } = fixture()
+  const cfg = { name: 'target', command: 'original', source: 'user' }
+  saved.set('user/target', cfg.command)
+  session._mcpServerConfigs = [cfg]
+  await fleet.addServer(cfg)
+  fleet.on('state', () => session._scheduleMcpServersEmit())
+  const shutdown = Promise.withResolvers()
+  const stopping = Promise.withResolvers()
+  fleet.clients[0].destroy = () => { stopping.resolve(); return shutdown.promise }
+  const removing = session.removeMcpServer('target')
+  await stopping.promise
+  const adding = session.addMcpServer('target', { command: 'replacement' })
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(fleet._removeTimeoutMs)
+  const [result] = await Promise.all([adding, removing])
+  assert.equal(result.code, 'MCP_SHUTDOWN_TIMEOUT')
+  assert.equal(fleet.clients.length, 0)
+  const row = session.getMcpServersSnapshot()?.servers[0]
+  assert.equal(row?.status, 'blocked: previous client is still shutting down')
+  assert.equal(row.enabled, true)
+  assert.deepEqual(lists.at(-1), [row])
+  shutdown.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(25)
+  assert.equal(fleet.clients.length, 1)
+  assert.equal(fleet._definitionForName('target').command, 'replacement')
+  assert.deepEqual(lists.at(-1).map(s => [s.name, s.status]), [['target', 'connected']])
+})
 
 it('#10379 adding a different name does not supersede a pending add', async () => {
   const { fleet, lists, errors, add } = fixture()

@@ -793,6 +793,15 @@ export class ClaudeByokSession extends BaseSession {
     })
   }
 
+  // A saved add may have been superseded before the first broadcast. Its
+  // private receipt needs the current list, without publishing as the winner
+  // or changing the last-broadcast cache used for subscription replay.
+  getMcpServersSnapshot({ current = false } = {}) {
+    if (!current) return super.getMcpServersSnapshot()
+    if (this._destroying) return null
+    return { type: 'mcp_servers', servers: this._buildMcpServersPayload() }
+  }
+
   /**
    * #6824: emit the current MCP server list to all subscribers. Best-effort —
    * a throwing listener must not escape the ready / toggle paths this is called
@@ -1010,7 +1019,7 @@ export class ClaudeByokSession extends BaseSession {
    * duplicate name from a generic validation failure; `code: 'TRUST_DENIED'`
    * distinguishes "the user said no" from a failure.
    */
-  async addMcpServer(name, config, scope = 'user', { isAuthorized } = {}) {
+  async addMcpServer(name, config, scope = 'user', { isAuthorized, deferBlockedSnapshot = false } = {}) {
     const valid = validateNewMcpServerName(name)
     if (!valid.ok) return { ok: false, error: valid.error }
 
@@ -1140,8 +1149,7 @@ export class ClaudeByokSession extends BaseSession {
             this._diskOnlyMcpNames.add(valid.name)
           }
           this._refreshMcpServerMetadata()
-          // A same-name broadcast acknowledges the add on the dashboard.
-          // Let the handler send the correlated failure first.
+          // Give legacy dashboards the correlated failure first when possible.
           if (held) this._scheduleMcpServersEmit()
           else this._emitMcpServers({ force: true })
           return notAttached
@@ -1167,8 +1175,11 @@ export class ClaudeByokSession extends BaseSession {
           removingPredecessor = false
           await this._deferMcpServerAttachment(valid.name, fleet)
           if (!isCurrent()) return result
-          // Even a blocked row acknowledges the name. Send the refusal first.
-          this._scheduleMcpServersEmit()
+          // Direct callers need the blocked row on return (#10252). The WS
+          // handler still coalesces it for legacy clients. Only the request
+          // stamp can disambiguate a sibling's intervening broadcast.
+          if (deferBlockedSnapshot) this._scheduleMcpServersEmit()
+          else this._emitMcpServers()
           failure.error += ' ' + err.message
           return failure
         } catch {
@@ -1299,8 +1310,7 @@ export class ClaudeByokSession extends BaseSession {
       try {
         await fleet.removeServer(name)
       } catch (err) {
-        // A re-add can be waiting on this same shutdown. Its failed add
-        // must reach the requester before the shared blocked row is visible.
+        // A re-add waiting on the same shutdown publishes the blocked row.
         const pendingAdd = this._pendingMcpAdds?.has(name)
         if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(name, fleet)
         if (pendingAdd && this._mcpServerConfigs.some(c => c.name === name)) this._scheduleMcpServersEmit()
