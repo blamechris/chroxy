@@ -13,6 +13,7 @@ import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import Constants from 'expo-constants';
 import * as Clipboard from 'expo-clipboard';
+import { utf16Prefix } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { forgetWithFailureAlert } from '../store/rejected-credential';
@@ -307,7 +308,7 @@ export function SettingsScreen() {
 
   const truncatedUrl = wsUrl
     ? wsUrl.length > 40
-      ? wsUrl.slice(0, 37) + '...'
+      ? utf16Prefix(wsUrl, 37) + '...'
       : wsUrl
     : null;
 
