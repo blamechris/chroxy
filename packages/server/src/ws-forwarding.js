@@ -189,11 +189,16 @@ function setupSessionForwarding(normalizer, ctx) {
   // until the child exits. The session states this itself; it is not guessed
   // from `isRunning`, which is also true for a restarted queued turn and for
   // background shells, where the list is correct and wanted.
-  const queueTurnEndSessionList = (sessionId, { afterBusyCleared = false } = {}) => {
+  const dispatchAwaitingEnd = new Set()
+
+  const queueTurnEndSessionList = (sessionId, { afterBusyCleared = false, liveSession } = {}) => {
     if (turnEndListQueued.has(sessionId)) return
     turnEndListQueued.add(sessionId)
     queueMicrotask(() => {
       turnEndListQueued.delete(sessionId)
+      const entry = sessionManager.getSession?.(sessionId)
+      if (liveSession && entry?.session !== liveSession) return
+      if (sessionManager._destroying || entry?._destroying || entry?.session?._destroying) return
       if (!afterBusyCleared && sessionManager.getSession?.(sessionId)?.session?.busyClearedOwed === true) return
       try {
         executeSideEffects([{ type: 'session_list' }], sessionId, ctx)
@@ -240,11 +245,15 @@ function setupSessionForwarding(normalizer, ctx) {
     try {
     // #10361: the dispatch edge precedes stream_start, which can be delayed or
     // never arrive. Use its existing busy audience and payloads, without its
-    // session-list churn. Turn-end idling stays with the terminal paths below.
+    // session-list churn. A silent preparation exit refreshes the true state
+    // through the same list as a terminal event.
     if (event === 'turn_state') {
       if (data?.active === true) {
+        dispatchAwaitingEnd.add(sessionId)
         broadcast({ type: 'session_activity', sessionId, isBusy: true, lastCost: null })
         broadcastToSession(sessionId, { type: 'agent_busy', sessionId })
+      } else if (dispatchAwaitingEnd.delete(sessionId)) {
+        queueTurnEndSessionList(sessionId, { liveSession: sessionManager.getSession?.(sessionId)?.session })
       }
       return
     }
@@ -359,6 +368,8 @@ function setupSessionForwarding(normalizer, ctx) {
       queueTurnEndSessionList(sessionId, { afterBusyCleared: true })
       return
     }
+
+    if (event === 'result' || event === 'stopped' || event === 'error') dispatchAwaitingEnd.delete(sessionId)
 
     // Sidebar activity feed: lightweight status broadcast to ALL authenticated clients.
     // #7393: not for a `late` thinking stream_start (claude-tui shows a reasoning
@@ -636,6 +647,7 @@ function setupSessionForwarding(normalizer, ctx) {
 
   // Dev server preview: cleanup on session destroy
   sessionManager.on('session_destroyed', safeForward('session_destroyed', ({ sessionId }) => {
+    dispatchAwaitingEnd.delete(sessionId)
     devPreview.closeSession(sessionId)
   }))
 

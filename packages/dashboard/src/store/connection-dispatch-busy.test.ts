@@ -33,3 +33,19 @@ for (const ending of ['agent_idle', 'session_activity']) {
     expect(inputBarBusyProps(state())).toEqual({ isStreaming: false, isBusy: false })
   })
 }
+
+// A preparation refusal is private to its sender. Watchers are idled by the
+// server's true-state list even though no result/stopped/error was emitted.
+it('a watching client becomes idle on the list after silent preparation refusal', () => {
+  useConnectionStore.setState({
+    activeSessionId: 's1',
+    sessions: [{ sessionId: 's1', name: 'Test', provider: 'claude-byok', isBusy: false }] as never,
+    sessionStates: { s1: { ...createEmptySessionState(), isIdle: true } },
+  })
+  receive({ type: 'session_activity', sessionId: 's1', isBusy: true, lastCost: null })
+  receive({ type: 'agent_busy', sessionId: 's1' })
+  expect(state().isIdle).toBe(false)
+  receive({ type: 'session_list', sessions: [{ sessionId: 's1', name: 'Test', provider: 'claude-byok', isBusy: false }] })
+  expect(state().isIdle).toBe(true)
+  expect(inputBarBusyProps(state())).toEqual({ isStreaming: false, isBusy: false })
+})

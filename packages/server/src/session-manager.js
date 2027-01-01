@@ -8064,13 +8064,13 @@ export class SessionManager extends EventEmitter {
           // A real turn can start before CLI system.init confirms the resumed
           // process. Failures from this point belong to live work.
           entry._bootRestoring = false
-          // #10361: dispatch is busy even before a provider opens its stream.
-          // Relay synchronously on this edge, never after a terminal event. This
-          // transient signal has no history entry or session-list side effect.
-          if (!this._destroying && !entry._destroying && !session._destroying) {
-            this.emit('session_event', { sessionId, event: 'turn_state', data: { active: true } })
-          }
         }
+      }
+      // Relay both dispatch edges. A provider can clear busy after preparation
+      // is refused without ever emitting result, stopped or error.
+      const entry = this._sessions.get(sessionId)
+      if (entry?.session === session && !this._destroying && !entry._destroying && !session._destroying) {
+        this.emit('session_event', { sessionId, event: 'turn_state', data: { active: active === true } })
       }
       this._setTurnInFlight(sessionId, session, active === true)
       // #8857: both edges of a turn (start and end) check the worktree is still there.

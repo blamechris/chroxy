@@ -53,6 +53,7 @@ describe('App wiring of the early-interrupt gate (#8703)', () => {
     render(<App />)
     fireEvent.click(screen.getByTestId('interrupt-button'))
     expect(screen.getByText('Stop this turn?')).toBeInTheDocument()
+    expect(screen.getByText('Nothing has come back yet. Stop ends this turn here and asks the provider to stop it if it has already started.')).toBeInTheDocument()
     expect(interrupts()).toHaveLength(0)
   })
 

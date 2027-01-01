@@ -189,3 +189,118 @@ it('an ambiguous unnamed abandoned turn prevents identity adoption', async tc =>
   assert.equal(h.interrupts().length, 0, 'the start might belong to the older abandoned turn')
   assert.equal(h.s._abandonedNativeTurns.every(t => !t.turnId), true)
 })
+
+const usage = {
+  total: { totalTokens: 110, inputTokens: 100, outputTokens: 10, cachedInputTokens: 0 },
+  last: { totalTokens: 110, inputTokens: 100, outputTokens: 10 },
+  modelContextWindow: 258400,
+}
+
+for (const method of ['thread/tokenUsage/updated', 'model/rerouted']) {
+  for (const identity of ['ended', 'arbitrary']) {
+    it(`${method} with ${identity} identity never adopts or interrupts a stopped turn`, async tc => {
+      const h = boot(tc)
+      const prior = h.send('prior')
+      h.replies[0].resolve({ turn: { id: 'prior' } })
+      await prior
+      h.ended('prior')
+      h.send('A')
+      await h.s.interrupt()
+      h.note(method, identity === 'ended' ? 'prior' : 'zzz', { tokenUsage: usage })
+      assert.equal(h.s._abandonedNativeTurns[0].turnId, null)
+      assert.equal(h.interrupts().length, 0)
+      const before = h.events.length
+      h.note('turn/started', 'native-A')
+      h.note('item/agentMessage/delta', 'native-A', { delta: 'stopped text' })
+      assert.equal(h.s._activeTurn, null)
+      assert.equal(h.events.length, before)
+      assert.deepEqual(h.interrupts().map(r => r.params.turnId), ['native-A'])
+    })
+  }
+}
+
+it('session usage for the stopped id updates totals, occupancy and the next result', async tc => {
+  const h = boot(tc)
+  const pending = h.send('A')
+  await h.s.interrupt()
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await pending
+  h.note('thread/tokenUsage/updated', 'native-A', { tokenUsage: usage })
+  assert.equal(h.s._threadTotals?.inputTokens, 100)
+  assert.deepEqual(h.s._lastOccupancy, { totalTokens: 110, maxTokens: 258400 })
+  h.ended('native-A')
+  const b = h.send('B')
+  h.replies[1].resolve({ turn: { id: 'native-B' } })
+  await b
+  h.ended('native-B')
+  assert.equal(h.events.filter(e => e.event === 'result').at(-1).data.usage.input_tokens, 100)
+})
+
+it('the stopped dispatch reply overrides a previously adopted notification identity', async tc => {
+  const h = boot(tc)
+  const pending = h.send('A')
+  await h.s.interrupt()
+  h.note('turn/started', 'guess')
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await pending
+  assert.equal(h.s._abandonedNativeTurns[0].turnId, 'native-A')
+  assert.deepEqual(h.interrupts().map(r => r.params.turnId), ['guess', 'native-A'])
+  h.note('item/agentMessage/delta', 'native-A', { delta: 'late' })
+  assert.equal(h.interrupts().length, 2)
+  assert.equal(h.s._activeTurn, null)
+})
+
+it('ambiguous timed-out and stopped turns stay quiet until the Stop hold releases', async tc => {
+  const h = boot(tc)
+  h.send('older')
+  h.s._failTurn('result timeout')
+  h.send('A')
+  await h.s.interrupt()
+  const before = h.events.length
+  for (const id of ['native-A', 'native-older']) {
+    h.note('turn/started', id)
+    h.note('item/agentMessage/delta', id, { delta: 'ambiguous text' })
+    assert.equal(h.s._activeTurn, null, 'neither ambiguous turn may be followed during the hold')
+    assert.equal(h.events.length, before)
+  }
+  assert.equal(h.interrupts().length, 0)
+  assert.equal(h.s._stopIdHolds.size, 1)
+})
+
+it('a native id interrupted through B is not interrupted again by the late stopped A reply', async tc => {
+  const h = boot(tc)
+  const a = h.send('A')
+  await h.s.interrupt()
+  await h.send('B')
+  tc.mock.timers.tick(DEADLINE)
+  await tick()
+  h.note('turn/started', 'native-A')
+  await h.s.interrupt()
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await a
+  assert.deepEqual(h.interrupts().map(r => r.params.turnId), ['native-A'])
+})
+
+it('an active Stop hold prevents dequeue and message_dequeued churn until release', async tc => {
+  const h = boot(tc)
+  h.send('A')
+  await h.s.interrupt()
+  await h.send('B')
+  const dequeued = []
+  h.s.on('message_dequeued', data => dequeued.push(data))
+  for (let i = 0; i < 3; i++) {
+    h.s._maybeDequeue()
+    await tick()
+    assert.equal(h.s._outgoingQueue.length, 1)
+    assert.equal(h.replies.length, 1)
+    assert.equal(dequeued.length, 0)
+  }
+  h.note('turn/started', 'native-A')
+  await tick()
+  assert.equal(h.s._outgoingQueue.length, 0)
+  assert.equal(h.replies.length, 2)
+  assert.equal(dequeued.length, 1)
+  h.s._maybeDequeue()
+  await tick()
+  assert.equal(dequeued.length, 1)
+})

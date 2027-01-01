@@ -1378,6 +1378,8 @@ export class ClaudeByokSession extends BaseSession {
 
     // Claim busy up front so the async MCP-prompt resolution below can't race a
     // second concurrent send (isRunning stays true across the await window).
+    this._stopRequestedThisTurn = false
+    this._abortCascaded = false
     this._isBusy = true
     // #8430: a new turn starts with no user Stop in flight, whatever the last one left.
     this._permissions.clearUserStopInFlight()
@@ -1410,7 +1412,17 @@ export class ClaudeByokSession extends BaseSession {
           reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
           return
         }
+        // Stop can land while prompts/get is pending, before an AbortController
+        // exists. Use the turn's record: another path may consume intentional Stop.
+        if (this._stopRequestedThisTurn) {
+          this._finishStoppedBeforeDispatch(sendOptions)
+          return
+        }
       } catch (err) {
+        if (this._stopRequestedThisTurn) {
+          this._finishStoppedBeforeDispatch(sendOptions)
+          return
+        }
         this._isBusy = false
         this._permissions.clearUserStopInFlight() // #8430: this turn ends here, off the _finishTurn path
         this.emit('error', {
@@ -3516,6 +3528,18 @@ export class ClaudeByokSession extends BaseSession {
       code,
       ...(partials ? { usage: partials.usage, cost: partials.cost, modelUsage: partials.modelUsage ?? null } : {}),
     })
+  }
+
+  _finishStoppedBeforeDispatch(sendOptions) {
+    this._consumeIntentionalStop()
+    this._finishTurn()
+    // No model turn exists: acknowledge quietly, without a history marker.
+    this.emit('stopped', {})
+    reportInputAdmission(sendOptions, {
+      status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+      reason: 'stopped_before_dispatch', message: 'The turn was stopped before it was sent.',
+    })
+    this._continueDrainAfterRefusal()
   }
 
   _finishTurn() {

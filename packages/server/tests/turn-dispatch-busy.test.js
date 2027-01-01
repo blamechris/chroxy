@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
+import { ClaudeByokSession } from '../src/byok-session.js'
 import { BaseSession } from '../src/base-session.js'
 import { SessionManager } from '../src/session-manager.js'
 import { setupForwarding } from '../src/ws-forwarding.js'
@@ -12,11 +13,11 @@ import { frameForPrincipalBroadcast } from '../src/principal-policy.js'
 import { frameForBoundClient } from '../src/outgoing-policy.js'
 import { principalClient } from './principal-test-helpers.js'
 
-function boot(tc) {
+function boot(tc, Session = BaseSession) {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-busy-'))
   const mgr = new SessionManager({ skipPreflight: true, stateFilePath: join(dir, 'state.json') })
-  const s = new BaseSession({ cwd: dir, skillsDir: dir, repoSkillsDir: null })
-  s.destroy = () => { s._destroyPendingBackgroundShells(); s.removeAllListeners() }
+  const s = new Session({ cwd: dir, skillsDir: dir, repoSkillsDir: null })
+  if (Session === BaseSession) s.destroy = () => { s._destroyPendingBackgroundShells(); s.removeAllListeners() }
   const entry = { session: s, name: 'Test', cwd: dir, provider: 'codex', _bootRestoring: true }
   mgr._sessions.set('sess-1', entry)
   mgr._wireSessionEvents('sess-1', s)
@@ -46,7 +47,7 @@ for (const end of ['result', 'stopped', 'error']) {
     h.s._isBusy = false
     assert.equal(h.frames.length, 2, 'the false edge must add no idle frame')
     h.s.emit(end, end === 'error' ? { message: 'failed' } : {})
-    assert.deepEqual(h.events, ['turn_state', end], 'dispatch precedes the terminal event on the same path')
+    assert.deepEqual(h.events, ['turn_state', 'turn_state', end], 'dispatch precedes the terminal event on the same path')
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(busy(h.frames).length, 2, 'no late busy after a terminal event')
   })
@@ -81,4 +82,78 @@ it('dispatch busy has the same principal policy projection as stream_start busy'
   assert.deepEqual(dispatch.map(frameForBoundClient), stream.map(frameForBoundClient))
   const other = principalClient({ principal: { constraints: { sessionIds: ['other'] } } })
   assert.deepEqual(dispatch.map(f => frameForPrincipalBroadcast(other, f)), [null, null])
+})
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+it('BYOK preparation refusal refreshes the true idle state for every watching client', async tc => {
+  const h = boot(tc, ClaudeByokSession)
+  h.s._processReady = true
+  h.s._client = {}
+  h.s._matchMcpPromptCommand = () => ({ prefixedName: 'mcp__stub__test' })
+  h.s._resolveMcpPromptToText = async () => 'expanded'
+  const admissions = []
+  await h.s.sendMessage('/mcp__stub__test', undefined, {
+    admitAtFlush: () => false, onInputAdmission: a => admissions.push(a),
+  })
+  await tick()
+  assert.equal(h.s._isBusy, false)
+  assert.equal(admissions.at(-1).status, 'rejected')
+  const lists = h.frames.filter(f => f.type === 'session_list')
+  assert.equal(lists.length, 1, 'silent busy clear must publish idle')
+  assert.equal(lists[0].sessions.find(s => s.sessionId === 'sess-1').isBusy, false)
+  assert.deepEqual(h.events, ['turn_state', 'turn_state'])
+})
+
+for (const end of ['result', 'stopped', 'error']) {
+  for (const clearFirst of [false, true]) {
+    it(`${end} (busy clear first=${clearFirst}) has byte-identical frames with and without dispatch`, async tc => {
+      const run = async dispatch => {
+        const h = boot(tc)
+        h.s._isBusy = true
+        h.frames.length = 0
+        if (!dispatch) {
+          // Control: legacy terminal forwarding with no outstanding dispatch edge.
+          // The prior end settles that edge; discard its frames and queued list.
+          h.s.emit('error', { message: 'prior' })
+          await tick()
+          h.frames.length = 0
+        }
+        if (clearFirst) h.s._isBusy = false
+        h.s.emit(end, end === 'error' ? { message: 'failed', timestamp: 123 } : {})
+        if (!clearFirst) h.s._isBusy = false
+        await tick()
+        return h.frames.map(f => f.type === 'session_list'
+          ? { type: f.type, sessions: f.sessions.map(({ sessionId, isBusy }) => ({ sessionId, isBusy })) }
+          : f)
+      }
+      assert.deepEqual(await run(true), await run(false))
+    })
+  }
+}
+
+for (const teardown of ['manager', 'entry', 'session', 'replaced']) {
+  it(`silent busy clear does not forward during ${teardown} teardown`, async tc => {
+    const h = boot(tc)
+    h.s._isBusy = true
+    h.frames.length = 0
+    if (teardown === 'manager') h.mgr._destroying = true
+    else if (teardown === 'entry') h.entry._destroying = true
+    else if (teardown === 'session') h.s._destroying = true
+    else h.mgr._sessions.delete('sess-1')
+    h.s._isBusy = false
+    await tick()
+    assert.equal(h.frames.length, 0)
+    if (teardown === 'replaced') h.s.destroy()
+  })
+}
+
+it('a silent clear queued before removal does not publish after teardown', async tc => {
+  const h = boot(tc)
+  h.s._isBusy = true
+  h.frames.length = 0
+  h.s._isBusy = false
+  h.mgr._sessions.delete('sess-1')
+  await tick()
+  assert.equal(h.frames.length, 0)
+  h.s.destroy()
 })
