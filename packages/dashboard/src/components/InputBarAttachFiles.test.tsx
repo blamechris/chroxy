@@ -129,6 +129,16 @@ describe('InputBar picking files', () => {
     expect(within(first as HTMLElement).getByTestId('chip-size').textContent).toBe('7 B')
   })
 
+  it('uses the same intact filename for the chip, tooltip and Remove button when truncated', async () => {
+    render(<Harness />)
+    const prefix = 'a'.repeat(58)
+    pick([fileOf(prefix + '😀more.txt', 'text/plain')])
+    const chip = await screen.findByTestId('document-chip')
+    expect(within(chip).getByTestId('chip-filename').textContent).toBe(prefix + '…')
+    expect(chip).toHaveAttribute('title', prefix + '…')
+    expect(within(chip).getByRole('button', { name: `Remove ${prefix}…` })).toBeInTheDocument()
+  })
+
   it('resets the input so the same file can be picked twice', async () => {
     render(<Harness />)
     const input = screen.getByTestId('attach-file-input') as HTMLInputElement

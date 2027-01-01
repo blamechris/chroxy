@@ -63,7 +63,7 @@ export function serverSeenSize(bytes: number): number {
 /** Human-readable list of the accepted kinds, for rejection messages. */
 export const ACCEPTED_KINDS_TEXT = 'images (jpeg, png, gif, webp), PDF, txt, md, csv, json'
 
-/** Longest file name shown in a message or chip before it is truncated. */
+/** Maximum UTF-16 units in a displayed file name, including the ellipsis. */
 const MAX_NAME_CHARS = 60
 
 /**
@@ -78,7 +78,11 @@ export function displayFileName(name: string): string {
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim() || 'file'
-  return clean.length > MAX_NAME_CHARS ? `${clean.slice(0, MAX_NAME_CHARS - 1)}…` : clean
+  if (clean.length <= MAX_NAME_CHARS) return clean
+  let end = MAX_NAME_CHARS - 1
+  // Back up if the last retained unit starts a surrogate pair.
+  if (clean.codePointAt(end - 1)! > 0xffff) end--
+  return `${clean.slice(0, end)}…`
 }
 
 /** "1.2 MB" / "340 KB" / "12 B". */
