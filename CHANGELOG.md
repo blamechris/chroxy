@@ -7,15 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In Codex sessions, a late reply from a turn that already timed out, or whose start was not confirmed, no longer ends or fails the next turn. It still can when Codex never reported which turn either message belongs to, or after more than 64 turns in a row timed out with none finishing (#10325).
+
 ## [0.11.19] - 2027-01-01
 
 ### Changed
 
 - The folder trust review of a linked git worktree covers the main checkout's `.claude/agents`, `.claude/commands` and `.claude/skills`, also for worktrees of bare repositories and submodules. If the main checkout has agents or commands, a worktree you approved directly needs approving once more (#10346).
-
-### Fixed
-
-- In Codex sessions, a late reply from a turn that already timed out, or whose start was not confirmed, no longer ends or fails the next turn. It still can when Codex never reported which turn either message belongs to (#10325).
 
 ## [0.11.18] - 2027-01-01
 
