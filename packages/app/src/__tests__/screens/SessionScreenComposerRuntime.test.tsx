@@ -8,6 +8,8 @@ import { useDictationComposer } from '../../hooks/useDictationComposer';
 import { ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, applyInputAcknowledgement, beginInputDelivery } from '@chroxy/store-core';
 import { rememberTextOnlySend } from '../../utils/edit-queued';
 import { toWireAttachments, MAX_ATTACHMENTS, type Attachment } from '../../utils/attachments';
+import { handleMessage, setStore, _testResetStore } from '../../store/message-handler';
+import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 const noop = () => { };
 const styles: any = {};
 let api: any;
@@ -30,6 +32,7 @@ import ts from 'typescript';
 import { Alert } from 'react-native';
 import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
 const SpeechModule = require('expo-speech-recognition').ExpoSpeechRecognitionModule;
+jest.mock('../../notifications', () => ({ registerForPushNotifications: jest.fn() }));
 jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(() => Promise.resolve(null)), setItemAsync: jest.fn(() => Promise.resolve()), deleteItemAsync: jest.fn(() => Promise.resolve()) }));
 const launchWebTask = jest.fn();
 // Focused native caller render: real InputBar, dictation hook, Zustand subscriptions
@@ -57,45 +60,14 @@ const body = `
   ${section('  type PastedTextBlock =', '  const handleInspectPastedText =')}
   ${section('  const handleRemoveAttachment =', '  const handleKeyPress =')}
   ${section('  const addAttachment =', '  const handleCamera =')}
-  ${section('  const handleSendImpl =', '  // Refresh the live implementation')}
+  ${section('  const handleSendImpl =', '  const addAttachment =')}
   ${section('  const handleRestoreNotSent =', '  const toggleSelection =')}
   publishApi({handleRestoreNotSent,setActiveSessionId,setTranscript,handleMicPress,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
 `;
-const ui = `  return <View>      {composerRecovery && (
-        <View style={styles.composerRecovery} testID="composer-recovery" accessibilityRole="alert">
-          <Text style={styles.composerRecoveryText}>
-            {composerRecoveryOriginalExists
-              ? 'Message was not sent; the draft was kept for its original session.'
-              : 'Message was not sent and its session closed; restore the kept draft here.'}
-          </Text>
-          <TouchableOpacity
-            style={styles.composerRecoveryButton}
-            onPress={restoreComposerRecovery}
-            disabled={!activeSessionId
-              || (composerRecoveryOriginalExists && activeSessionId !== composerRecovery.sessionId)
-              || recoveryComposerOccupied || pendingAttachments.length > 0}
-            accessibilityRole="button"
-            accessibilityLabel={composerRecoveryOriginalExists ? 'Restore unsent draft' : 'Restore draft here'}
-          >
-            <Text style={styles.composerRecoveryButtonText}>
-              {composerRecoveryOriginalExists ? 'Restore' : 'Restore here'}
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.composerRecoveryButton}
-            onPress={() => {
-              recoveredComposersRef.current.dismiss(composerRecovery.clientMessageId);
-              setComposerRecovery(recoveredComposersRef.current.offer);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss unsent draft"
-          >
-            <Text style={styles.composerRecoveryButtonText}>Dismiss</Text>
-          </TouchableOpacity>
-        </View>
-      )}
-
-<InputBar ref={inputRef} {...baseProps} onChangeText={handleChangeText} onValueChange={handleComposerValueChange} attachments={pendingAttachments as any} onRemoveAttachment={handleRemoveAttachment} pastedTextBlocks={pastedTextBlocks} onRemovePastedText={handleRemovePastedText}/></View>;`;
+const ui = `  return <View>
+  ${section('      {composerRecovery && (', '      {/* Input area */}')}
+  <InputBar ref={inputRef} {...baseProps} onSend={handleSend} onChangeText={handleChangeText} onValueChange={handleComposerValueChange} attachments={pendingAttachments as any} onRemoveAttachment={handleRemoveAttachment} pastedTextBlocks={pastedTextBlocks} onRemovePastedText={handleRemovePastedText}/>
+</View>;`;
 const javascript = ts.transpileModule(`function Host(){${body}${ui}}`, {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText;
@@ -113,6 +85,71 @@ function submitAttachment(id: string) { act(() => api.setPendingAttachments([att
     throw new Error('Attachment-only caller refused real submission'); }); return sent[sent.length - 1].options.clientMessageId; }
 const snapshot = (id: string, attachments: any[] = [], draft = 'rejected original') => ({ clientMessageId: id, sessionId: 's1', draft, attachments, pastedBlocks: [], isVoice: false });
 const draft = (tree: any, text: string) => act(() => tree.root.findByProps({ testID: 'chat-message-input' }).props.onChangeText(text));
+it.each(['', 'Newer draft'])('#9695 restores a refused document and text once with draft "%s"', async (newer) => {
+    const tree = mount();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const context = createMockConnectionContext();
+    const receive = (frame: unknown) => act(() => handleMessage(frame, context));
+    const attachment: Attachment = {
+        id: 'doc', type: 'document', uri: 'memory:doc', name: 'example.txt', mediaType: 'text/plain', data: 'eA==', size: 1,
+    };
+    const value = () => api.inputRef.current.getValue();
+    const chips = () => tree.root.findByType(InputBar).props.attachments;
+    const offers = () => tree.root.findAllByProps({ testID: 'composer-recovery' });
+    setStore(ackStore);
+    try {
+        await act(async () => { await api.addAttachment(async () => attachment); });
+        draft(tree, 'Original');
+        act(() => { tree.root.findByProps({ testID: 'chat-send-button' }).props.onPress(); });
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toMatchObject({ text: 'Original', attachments: [{ name: attachment.name, data: attachment.data }] });
+        expect(value()).toBe('');
+        if (newer) draft(tree, newer);
+
+        const message = 'This provider does not support attachments.';
+        receive({ type: 'session_error', message });
+        expect(alert).toHaveBeenCalledWith('Session Error', message);
+        expect(value()).toBe(newer);
+        expect(chips()).toEqual([]);
+        expect(offers()).toHaveLength(0);
+
+        const ack = {
+            type: 'input_ack', sessionId: 's1', clientMessageId: sent[0].options.clientMessageId, attempt: 1,
+            status: 'rejected', delivery: 'not_dispatched', retrySafe: true, dedupScope: 'process',
+            retentionExpiresAt: Date.now() + 60_000, reason: 'unsupported_attachments', message,
+        };
+        if (newer) {
+            receive({ ...ack, clientMessageId: 'other' });
+            expect(offers()).toHaveLength(0);
+        }
+        receive(ack);
+        if (newer) {
+            expect(value()).toBe(newer);
+            expect(chips()).toEqual([]);
+            const restore = () => tree.root.findByProps({ accessibilityLabel: 'Restore unsent draft' });
+            expect(restore().props.disabled).toBe(true);
+            receive(ack);
+            expect(value()).toBe(newer);
+            draft(tree, '');
+            expect(restore().props.disabled).toBe(false);
+            act(() => { restore().props.onPress(); });
+        }
+        expect(value()).toBe('Original');
+        expect(chips()).toEqual([attachment]);
+        expect(offers()).toHaveLength(0);
+        act(() => { tree.root.findByProps({ accessibilityLabel: 'Remove example.txt' }).props.onPress(); });
+        draft(tree, '');
+        receive(ack);
+        expect(value()).toBe('');
+        expect(chips()).toEqual([]);
+        expect(offers()).toHaveLength(0);
+        expect(sent).toHaveLength(1);
+    } finally {
+        act(() => tree.unmount());
+        alert.mockRestore();
+        _testResetStore();
+    }
+});
 // Checks intentionally assert observed behavior; risk scenarios are followed by controls.
 it('real chip button silent chip removal enables recovery without an extra text edit', () => {
     const t = mount();
