@@ -238,6 +238,16 @@ function setupSessionForwarding(normalizer, ctx) {
     // Contain it: wrap the body, log with the session id, and swallow so a
     // single malformed event can't bring down the process.
     try {
+    // #10361: the dispatch edge precedes stream_start, which can be delayed or
+    // never arrive. Use its existing busy audience and payloads, without its
+    // session-list churn. Turn-end idling stays with the terminal paths below.
+    if (event === 'turn_state') {
+      if (data?.active === true) {
+        broadcast({ type: 'session_activity', sessionId, isBusy: true, lastCost: null })
+        broadcastToSession(sessionId, { type: 'agent_busy', sessionId })
+      }
+      return
+    }
     if (event === 'provider_runtime_info_changed') {
       broadcastProviderRuntimeInfo(broadcastToSession, sessionId, sessionManager.getSession(sessionId))
       return

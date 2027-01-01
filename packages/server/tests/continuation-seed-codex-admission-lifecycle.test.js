@@ -98,7 +98,14 @@ for (const ending of ['Stop alone', 'Stop then terminal error', 'destroy', 'dead
       const stop = h.session.interrupt()
       assert.equal(h.mgr.continuationSeedClaimPending('s1'), false, 'Stop settles before any await or terminal error')
       await stop
-      if (ending === 'Stop then terminal error') h.session._failTurn('terminal error')
+      if (ending === 'Stop then terminal error') {
+        h.session._onNotification({ method: 'error', params: { threadId: h.session._threadId,
+          turnId: 'stopped-first', willRetry: false, error: { message: 'terminal error' } } })
+      } else {
+        // #10361: the local turn ended, but the unknown native identity holds
+        // the next dispatch for one bounded admission window after Stop.
+        tc.mock.timers.tick(TURN_START_ADMISSION_DEADLINE_MS)
+      }
     } else if (ending === 'destroy') await h.session.destroy()
     else if (ending === 'notification failure') h.session._failTurn('terminal error')
     else {
@@ -299,7 +306,7 @@ for (const ending of ['deadline, then success and completion', 'Stop before the 
 
 
 for (const expired of [false, true]) {
-  it(`Stop keeps the unacknowledged turn open until its real completion (deadline expired=${expired})`, async tc => {
+  it(`Stop ends locally and holds dispatch until the abandoned turn is named (deadline expired=${expired})`, async tc => {
     tc.mock.timers.enable({ apis: ['setTimeout'] })
     const h = boot()
     const pendingA = h.send('A')
@@ -308,18 +315,22 @@ for (const expired of [false, true]) {
     const stopped = []
     h.session.on('stopped', e => stopped.push(e))
     await h.session.interrupt()
-    assert.equal(h.session._activeTurn, turnA, 'Stop cannot claim the unknown native turn ended')
-    assert.equal(stopped.length, 0)
+    assert.equal(h.session._activeTurn, null, 'Stop ends the local turn immediately')
+    assert.equal(h.session._abandonedNativeTurn, turnA, 'the native turn may still run')
+    assert.equal(stopped.length, 1)
     assert.equal(h.admissions.length, 1)
     assert.equal(h.admissions[0].reason, expired ? 'turn_start_uncertain' : 'stopped_before_ack')
     await h.send('B')
     await h.send('C')
     assert.equal(h.rpcs.length, 1, 'B and C wait behind A')
     h.session._onNotification({ method: 'turn/started', params: { threadId: h.session._threadId, turn: { id: 'turn-A' } } })
-    assert.equal(h.session._activeTurn, turnA, 'a late start belongs to A, not B')
+    assert.equal(h.session._activeTurn, null, 'a late start must not reopen A')
+    await tick()
+    assert.equal(h.rpcs.length, 2, 'naming A releases B after the interrupt is written')
     h.session._onNotification({ method: 'turn/completed', params: { threadId: h.session._threadId, turn: { id: 'turn-A', status: 'interrupted' } } })
     await tick()
-    assert.equal(h.rpcs.length, 2, 'only B dispatches when A actually ends; C still waits')
+    assert.equal(h.rpcs.length, 2, 'A ending cannot end B or dispatch C')
+    assert.equal(stopped.length, 1, 'no second Stop from A')
     const turnB = h.session._activeTurn
     h.rpcs[0].resolve({ turn: { id: 'turn-A' } })
     await pendingA

@@ -433,6 +433,8 @@ export class CodexAppServerSession extends BaseSession {
     // oldest first and bounded (`_abandonedNativeTurn` is the newest). Each may
     // still get its id late, from its own `turn/start` reply.
     this._abandonedNativeTurns = []
+    // #10361: stopped turns awaiting an identity temporarily hold new dispatch.
+    this._stopIdHolds = new Set()
     // #7769 — per-TURN, and reset in sendMessage(). It used to live for the
     // lifetime of the session, so a turn that carried no
     // `thread/tokenUsage/updated` re-reported the PREVIOUS turn's numbers and
@@ -1485,12 +1487,12 @@ export class CodexAppServerSession extends BaseSession {
     }
     // A native notification can open a turn after the drain shifts an item but
     // before its deferred send. Return that older item to the front, not the tail.
-    if (own && this._isBusy) {
+    if (own && (this._isBusy || this._stopIdHolds.size)) {
       this._requeueDequeuedFirst({ prompt, attachments, sendOptions })
       reportInputAdmission(sendOptions, { status: 'queued', delivery: 'queued' })
       return
     }
-    if (this._isBusy || this._mustWaitForDequeue(own) || (this._starting && !this._destroying)) {
+    if (this._isBusy || this._stopIdHolds.size || this._mustWaitForDequeue(own) || (this._starting && !this._destroying)) {
       const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
       reportInputAdmission(sendOptions, queued
         ? { status: 'queued', delivery: 'queued' }
@@ -1557,11 +1559,13 @@ export class CodexAppServerSession extends BaseSession {
       replyReceived = true
       // Also for a turn the daemon already gave up on: its id is how its end is recognized.
       if (!dispatchedTurn.turnId) dispatchedTurn.turnId = res?.turn?.id || null
+      this._interruptStoppedAbandoned(dispatchedTurn)
       reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
     } catch (err) {
       // An admission callback throwing after a reply must not report twice.
       if (replyReceived) return
       const refused = typeof err?.jsonRpcCode === 'number'
+      if (!refused) this._releaseAllStopIdHolds() // transport loss cannot resolve an identity
       if (refused && this._activeTurn === dispatchedTurn) this._setNativeSettingsUnverified(previouslyUnverified)
       const admission = refused ? {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
@@ -1750,6 +1754,7 @@ export class CodexAppServerSession extends BaseSession {
     }
     if (turnId && !sessionHandler && this._activeTurn && this._isOtherTurnStraggler(method, params, turnId)) return
     if (!this._activeTurn) {
+      if (this._consumeStoppedAbandonedNotification(method, params, turnId)) return
       // #7729 — a reroute and a usage update both describe the SESSION, not the
       // turn, so they are consumed here.
       if (sessionHandler) { sessionHandler(this, params); return }
@@ -1900,6 +1905,7 @@ export class CodexAppServerSession extends BaseSession {
     const last = list.findLastIndex((a) => a.turnId === turnId)
     if (last < 0) return false
     for (const older of list.splice(0, last + 1)) {
+      this._releaseStopIdHold(older)
       if (older.turnId && older.turnId !== turnId) this._noteNativeTurnEnded(older.turnId)
     }
     this._abandonedNativeTurn = list.at(-1) ?? null
@@ -1910,7 +1916,10 @@ export class CodexAppServerSession extends BaseSession {
   _clearAbandoned() {
     const list = this._abandonedNativeTurns.splice(0)
     this._abandonedNativeTurn = null
-    for (const a of list) if (a.turnId) this._noteNativeTurnEnded(a.turnId)
+    for (const a of list) {
+      this._releaseStopIdHold(a)
+      if (a.turnId) this._noteNativeTurnEnded(a.turnId)
+    }
   }
 
   // #10325 — a turn the daemon gave up on that codex then refused never ran.
@@ -1919,6 +1928,62 @@ export class CodexAppServerSession extends BaseSession {
     if (i < 0) return
     this._abandonedNativeTurns.splice(i, 1)
     this._abandonedNativeTurn = this._abandonedNativeTurns.at(-1) ?? null
+    this._releaseStopIdHold(turn)
+  }
+
+  // #10361: write the interrupt exactly once, before releasing queued work. A
+  // late reply after native end, eviction or teardown must never stop a new turn.
+  _interruptStoppedAbandoned(turn) {
+    if (this._destroying || !this._client || !turn?.stopRequested || !turn.turnId ||
+        turn.stopInterruptSent || !this._abandonedNativeTurns.includes(turn) ||
+        this._endedNativeTurnIds.has(turn.turnId)) return
+    turn.stopInterruptSent = true
+    try {
+      Promise.resolve(this._client.request('turn/interrupt', { threadId: this._threadId, turnId: turn.turnId }))
+        .catch(err => (this._log || log).debug(`turn/interrupt failed: ${err.message}`))
+    } catch (err) { (this._log || log).debug(`turn/interrupt failed: ${err.message}`) }
+    this._releaseStopIdHold(turn)
+  }
+
+  _holdStoppedTurnId(turn) {
+    this._stopIdHolds.add(turn)
+    turn.stopIdTimer = setTimeout(() => {
+      // Bounded from Stop, not dispatch. Beyond this bound an unnamed residual
+      // has the same attribution ambiguity as result timeout (#10352).
+      this._releaseStopIdHold(turn)
+    }, TURN_START_ADMISSION_DEADLINE_MS)
+    turn.stopIdTimer.unref?.()
+  }
+
+  _releaseStopIdHold(turn) {
+    clearTimeout(turn.stopIdTimer)
+    turn.stopIdTimer = null
+    if (this._stopIdHolds.delete(turn)) this._maybeDequeue()
+  }
+
+  _releaseAllStopIdHolds() {
+    for (const turn of this._stopIdHolds) this._releaseStopIdHold(turn)
+  }
+
+  _consumeStoppedAbandonedNotification(method, params, turnId) {
+    if (!turnId) return false
+    let turn = this._abandonedNativeTurns.find(a => a.turnId === turnId)
+    if (!turn) {
+      // Adopt only when there is no daemon turn (caller guarantees this) and
+      // no other unnamed abandoned turn could own the notification (#10325).
+      const unnamed = this._abandonedNativeTurns.filter(a => !a.turnId)
+      if (unnamed.length !== 1 || !unnamed[0].stopRequested) return false
+      turn = unnamed[0]
+      turn.turnId = turnId
+    }
+    if (!turn.stopRequested) return false
+    const ended = method === 'turn/completed' ||
+      (method === 'error' && !this._codexWillRetry(params, this._errorPayload(params)))
+    if (ended) {
+      this._noteNativeTurnEnded(turnId)
+      this._observeAfterNativeEnd(turnId)
+    } else this._interruptStoppedAbandoned(turn)
+    return true
   }
 
   // #8710 — remember a turn codex itself ended, so a straggler for it is not
@@ -2649,6 +2714,7 @@ export class CodexAppServerSession extends BaseSession {
       // is still unknown is the known residual.
       if (list.length > MAX_ABANDONED_NATIVE_TURNS) {
         const evicted = list.shift()
+        this._releaseStopIdHold(evicted)
         if (evicted.turnId) this._noteNativeTurnEnded(evicted.turnId)
       }
       this._abandonedNativeTurn = t
@@ -2720,7 +2786,7 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   _maybeDequeue() {
-    if (this._processReady && !this._isBusy && !this.hasDequeueInFlight && !this._destroying && this._outgoingQueue.length) {
+    if (this._processReady && !this._isBusy && !this._stopIdHolds.size && !this.hasDequeueInFlight && !this._destroying && this._outgoingQueue.length) {
       this.dequeueNextOutgoing()
     }
   }
@@ -3232,6 +3298,7 @@ export class CodexAppServerSession extends BaseSession {
     const detail = error ? error.message : `code=${code}${signal ? ` signal=${signal}` : ''}`
     ;(this._log || log).warn(`codex app-server exited unexpectedly (${detail})`)
     this._processReady = false
+    this._releaseAllStopIdHolds()
     // Close startup input admission before any terminal event can reenter
     // sendMessage. Keep whether the held-input startup notice is still owed.
     const wasStarting = this._starting
@@ -3279,6 +3346,12 @@ export class CodexAppServerSession extends BaseSession {
     // of leaving the turn wedged until the 5-min timeout (#6611 review).
     this._endTurnAbort()
     const interruptId = this._activeTurn?.turnId ?? this._activeTurn?.startedTurnId
+    if (this._activeTurn && !interruptId) {
+      this._activeTurn.stopRequested = true
+      this._holdStoppedTurnId(this._activeTurn)
+      this._failTurn('Turn stopped before the provider confirmed its identity')
+      return
+    }
     if (this._client && interruptId) {
       try { await this._client.request('turn/interrupt', { threadId: this._threadId, turnId: interruptId }) }
       catch (err) { (this._log || log).debug(`turn/interrupt failed: ${err.message}`) }
@@ -3325,6 +3398,7 @@ export class CodexAppServerSession extends BaseSession {
 
   async destroy() {
     this._destroying = true
+    this._releaseAllStopIdHolds()
     this._activeTurn?.settleAdmission?.()
     this._starting = false
     this.clearOutgoingQueue({ emit: false })

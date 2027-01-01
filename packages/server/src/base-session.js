@@ -1167,8 +1167,8 @@ export class BaseSession extends EventEmitter {
    * flushes) and BaseSession clears it at every turn end, so this accessor is the
    * ONE place a turn starting or ending is observable. A change emits
    * `turn_state` `{ active }` (internal: not in the proxied event list) so the
-   * SessionManager can persist "a turn was in flight" and, after a daemon
-   * restart, tell a turn that was cut off from one that merely has no `result`
+   * SessionManager can announce dispatch busy and persist "a turn was in flight"
+   * and, after a daemon restart, tell a turn that was cut off from one that merely has no `result`
    * in its history.
    */
   get _isBusy() {

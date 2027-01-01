@@ -8064,6 +8064,12 @@ export class SessionManager extends EventEmitter {
           // A real turn can start before CLI system.init confirms the resumed
           // process. Failures from this point belong to live work.
           entry._bootRestoring = false
+          // #10361: dispatch is busy even before a provider opens its stream.
+          // Relay synchronously on this edge, never after a terminal event. This
+          // transient signal has no history entry or session-list side effect.
+          if (!this._destroying && !entry._destroying && !session._destroying) {
+            this.emit('session_event', { sessionId, event: 'turn_state', data: { active: true } })
+          }
         }
       }
       this._setTurnInFlight(sessionId, session, active === true)
