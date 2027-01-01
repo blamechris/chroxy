@@ -24,6 +24,7 @@ import {
   settlePendingRestoreNotice,
   QUESTION_NOT_DELIVERED_CODE,
   handleQuestionNotDelivered,
+  handleRateLimited,
   markQuestionEnded,
   questionEndedNotice,
   OTHER_OPTION_VALUE,
@@ -635,6 +636,47 @@ describe('shared dispatch table', () => {
       expectHealed(env)
       reconcileReplayEnd('s2', [])
       resetReplayReconcile({ clearCursors: true })
+    })
+  })
+
+  describe('rate_limited (#10366)', () => {
+    const fallback = 'Rate limited. Please slow down.'
+    const cases = [
+      [{ retryAfterMs: 1 }, fallback + ' Retry in 1s.'],
+      [{ retryAfterMs: 1000 }, fallback + ' Retry in 1s.'],
+      [{ retryAfterMs: 1001, message: 'Slow down.' }, 'Slow down. Retry in 2s.'],
+      [{ retryAfterMs: 3_599_999 }, fallback + ' Retry in 3600s.'],
+      [{ retryAfterMs: 3_600_000 }, fallback + ' Retry in 3600s.'],
+      [{ retryAfterMs: 3_600_001, message: 'Please wait.' }, 'Please wait.'],
+      [{ retryAfterMs: Number.MAX_VALUE }, fallback],
+      [{ retryAfterMs: Infinity }, fallback],
+      [{ retryAfterMs: -Infinity }, fallback],
+      [{ retryAfterMs: NaN }, fallback],
+      [{ retryAfterMs: 0 }, fallback],
+      [{ retryAfterMs: -1 }, fallback],
+      [{ retryAfterMs: '2000' }, fallback],
+      [{ retryAfterMs: null }, fallback],
+      [{ message: '  ' }, fallback],
+    ] as const
+
+    it.each(cases)('formats the system notice for %o', (fields, content) => {
+      expect(handleRateLimited(fields).chatMessage).toMatchObject({ type: 'system', content })
+    })
+
+    it.each(cases)('dispatches one active-session notice for %o', (fields, content) => {
+      const env = makeAdapter({
+        activeSessionId: 's1',
+        sessions: { s1: { sessionId: 's1', messages: [] } },
+      })
+      expect(dispatch(env, { type: 'rate_limited', ...fields })).toBe(true)
+      expect(env.sessions.s1.messages).toMatchObject([{ type: 'system', content }])
+      expect(env.addedMessages).toHaveLength(0)
+    })
+
+    it('keeps the custom message without an excessive wait when no session is active', () => {
+      const env = makeAdapter()
+      dispatch(env, { type: 'rate_limited', retryAfterMs: 3_600_001, message: 'Try again later.' })
+      expect(env.addedMessages).toMatchObject([{ type: 'system', content: 'Try again later.' }])
     })
   })
 

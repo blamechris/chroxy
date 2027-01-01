@@ -361,6 +361,10 @@ export interface RateLimitedPayload {
   chatMessage: ChatMessage
 }
 
+// Match the file-open notice's one-hour display limit. Clamping a longer
+// wait would suggest retrying before the server's delay has elapsed.
+const MAX_RETRY_HINT_MS = 60 * 60 * 1000
+
 /**
  * Build the system-typed ChatMessage for a `rate_limited` throttle notice (#6334).
  *
@@ -368,8 +372,8 @@ export interface RateLimitedPayload {
  * permission/question or general message rate limiter. Both clients surface it as
  * a brief `system` bubble so the user gets feedback (the throttle itself is
  * enforced server-side). The `retryAfterMs` is appended as a human "retry in Ns"
- * hint (ceil to whole seconds, min 1) when positive; a missing/blank `message`
- * falls back to a generic notice.
+ * hint (ceil to whole seconds, min 1) for positive waits up to one hour.
+ * A missing or blank `message` falls back to a generic notice.
  */
 export function handleRateLimited(
   msg: Record<string, unknown>,
@@ -380,7 +384,7 @@ export function handleRateLimited(
       : 'Rate limited. Please slow down.'
   const retryAfterMs = typeof msg.retryAfterMs === 'number' ? msg.retryAfterMs : 0
   const content =
-    retryAfterMs > 0
+    retryAfterMs > 0 && retryAfterMs <= MAX_RETRY_HINT_MS
       ? `${baseMessage} Retry in ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s.`
       : baseMessage
   const chatMessage: ChatMessage = {
