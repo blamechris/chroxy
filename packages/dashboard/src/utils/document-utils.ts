@@ -8,6 +8,8 @@
  * constants and fails in BOTH directions when any of them drifts.
  */
 
+import { utf16Prefix } from '@chroxy/store-core'
+
 /** The document media types the server accepts (`ALLOWED_DOC_TYPES`). */
 export const ALLOWED_DOCUMENT_TYPES = [
   'application/pdf',
@@ -79,10 +81,7 @@ export function displayFileName(name: string): string {
     .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim() || 'file'
   if (clean.length <= MAX_NAME_CHARS) return clean
-  let end = MAX_NAME_CHARS - 1
-  // Back up if the last retained unit starts a surrogate pair.
-  if (clean.codePointAt(end - 1)! > 0xffff) end--
-  return `${clean.slice(0, end)}…`
+  return `${utf16Prefix(clean, MAX_NAME_CHARS - 1)}…`
 }
 
 /** "1.2 MB" / "340 KB" / "12 B". */

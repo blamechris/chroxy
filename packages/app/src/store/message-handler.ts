@@ -212,6 +212,7 @@ import {
   mergePermissionModesByProvider,
   // #9035 — a refused input resolves its delivery record so the composer restores it.
   rejectInputDeliveryForConflict,
+  utf16Prefix,
 } from '@chroxy/store-core';
 import type {
   DeltaFlusher,
@@ -1779,8 +1780,8 @@ function truncateInput(input: Record<string, unknown>): string {
     str(input.content) ??
     str(input.query) ??
     '';
-  if (preview.length > 120) return preview.slice(0, 117) + '...';
-  return preview || JSON.stringify(input).slice(0, 120);
+  if (preview.length > 120) return utf16Prefix(preview, 117) + '...';
+  return preview || utf16Prefix(JSON.stringify(input), 120);
 }
 
 // ---------------------------------------------------------------------------
