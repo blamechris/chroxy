@@ -1,6 +1,6 @@
 import React from 'react';
 import { View, Text, TouchableOpacity } from 'react-native';
-import { formatPlatform, formatRelativeTime } from '@chroxy/store-core';
+import { formatPlatform, formatRelativeTime, utf16Prefix } from '@chroxy/store-core';
 import { styles } from './styles';
 
 /**
@@ -12,7 +12,7 @@ import { styles } from './styles';
 function truncateDeviceLabel(key: string): string {
   const MAX = 24;
   if (key.length <= MAX) return key;
-  return `${key.slice(0, MAX)}…`;
+  return `${utf16Prefix(key, MAX)}…`;
 }
 
 /**

@@ -9,6 +9,7 @@
  */
 import { redactValue } from '@chroxy/protocol/redaction'
 import { INPUT_DATA_MAX_CHARS } from '@chroxy/protocol'
+import { utf16Prefix } from '@chroxy/store-core'
 
 /**
  * The most selected characters one excerpt may carry.
@@ -56,7 +57,7 @@ export function formatCaptureTime(at: Date): string {
 /** A terminal name that cannot break the one-line header: no line breaks or quotes, bounded. */
 export function sanitizeTerminalName(name: string): string {
   const flat = name.replace(/[\r\n\t"]+/g, ' ').replace(/\s+/g, ' ').trim()
-  const bounded = flat.length > NAME_MAX ? `${flat.slice(0, NAME_MAX - 1)}…` : flat
+  const bounded = flat.length > NAME_MAX ? `${utf16Prefix(flat, NAME_MAX - 1)}…` : flat
   return bounded || 'terminal'
 }
 

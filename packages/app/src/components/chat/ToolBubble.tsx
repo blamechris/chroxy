@@ -7,7 +7,7 @@ import {
   Platform,
   LayoutAnimation,
 } from 'react-native';
-import { getPartialSummary, tryParseCompleteJson, shouldSuppressRawToolInput, TOOL_OUTPUT_COLLAPSE_LINE_THRESHOLD, TOOL_OUTPUT_COLLAPSE_HEAD_LINES } from '@chroxy/store-core';
+import { getPartialSummary, tryParseCompleteJson, shouldSuppressRawToolInput, TOOL_OUTPUT_COLLAPSE_LINE_THRESHOLD, TOOL_OUTPUT_COLLAPSE_HEAD_LINES, utf16Prefix } from '@chroxy/store-core';
 import type { ChatMessage, ToolResultImage } from '../../store/connection';
 import { Icon } from '../Icon';
 import { COLORS } from '../../constants/colors';
@@ -177,7 +177,7 @@ export function ToolBubble({ message, isSelected, isSelecting, onToggleSelection
   const previewSource = partialSummary && isPlaceholderContent
     ? partialSummary
     : (contentSummary || (suppressRawInput ? '' : content));
-  const preview = previewSource.length > 60 ? previewSource.slice(0, 60) + '...' : previewSource;
+  const preview = previewSource.length > 60 ? utf16Prefix(previewSource, 60) + '...' : previewSource;
 
   // #4180: TodoWrite tool_result is rendered as a structured checklist
   // when expanded. Parse once (only when expanded + tool matches + the

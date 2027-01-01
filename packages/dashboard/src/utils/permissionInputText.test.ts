@@ -38,6 +38,21 @@ describe('permissionInputText', () => {
     expect(permissionInputText('Bash', { command: cmd })).toBe(cmd)
   })
 
+  it('drops only the high surrogate at a truncated body boundary, preserving flags and spaces (#10368)', () => {
+    const flag = 'run_in_background: true'
+    const budget = PERMISSION_INPUT_MAX_CHARS - flag.length
+    const base = 'x'.repeat(budget - 2)
+    const prefix = base + ' '
+    const marker = '… (truncated)'
+    const parts = (command: string) => permissionInputParts('Bash', { command, run_in_background: true })
+    expect(parts(prefix + '\ud800')).toEqual({ safetyFlags: [flag], body: prefix + '\ud800' })
+    expect(parts(prefix + '\ud800x')).toEqual({ safetyFlags: [flag], body: prefix + marker })
+    expect(parts(prefix + '😀')).toEqual({ safetyFlags: [flag], body: prefix + marker })
+    expect(parts(base + '😀x')).toEqual({ safetyFlags: [flag], body: base + '😀' + marker })
+    const malformed = base + '\ud800'
+    expect(parts(malformed + '😀')).toEqual({ safetyFlags: [flag], body: malformed + marker })
+  })
+
   it('returns markup verbatim as text (escaping is the renderer\'s job, and React does it)', () => {
     expect(permissionInputText('Bash', { command: '<img src=x onerror=alert(1)>' })).toBe('<img src=x onerror=alert(1)>')
   })
@@ -159,6 +174,17 @@ describe('permissionInputText', () => {
 
     it('hidden and bidi characters in a flag KEY are replaced too', () => {
       expect(permissionInputText('Bash', { command: 'ls', 'a\u202eb': 1 })).toBe('ls\na\ufffdb: 1')
+    })
+
+    it('keeps whole characters in compact flag values and displayed keys (#10368)', () => {
+      const value = 'v'.repeat(59)
+      const key = 'k'.repeat(79)
+      const input = { command: 'example', run_in_background: value + '😀', [key + '😀']: true }
+      expect(permissionInputParts('Bash', input, { compact: true })).toEqual({
+        safetyFlags: [`run_in_background: "${value}…"`],
+        body: `example\n${key}…: true`,
+      })
+      expect(permissionInputParts('Bash', input)?.safetyFlags).toEqual([`run_in_background: "${value}😀"`])
     })
 
     it('a long string on a safety flag is cut for the compact group line, so both safety lines fit; the full record keeps the bounded value', () => {

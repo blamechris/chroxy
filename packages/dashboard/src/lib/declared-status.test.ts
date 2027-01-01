@@ -97,6 +97,11 @@ describe('formatAge', () => {
 })
 
 describe('boundText', () => {
+  it('reserves the ellipsis without splitting a character in flattened text (#10368)', () => {
+    expect(boundText('a\nb😀x', 5)).toBe('a b…')
+    expect(boundText('a\nb😀', 5)).toBe('a b😀')
+  })
+
   it('flattens control characters and caps length', () => {
     expect(boundText('a\nb\t c\u0000d')).toBe('a b c d')
     expect(boundText('abcdef', 4)).toBe('abc…')

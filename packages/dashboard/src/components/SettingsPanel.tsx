@@ -29,6 +29,7 @@ import {
   buildQuietHoursTimezoneList,
   formatPlatform,
   formatRelativeTime,
+  utf16Prefix,
   // #4853: shared runtime guard for `VoiceInputMode` — replaces the
   // inline `Record<VoiceInputMode, true>` literal previously rebuilt
   // on every change-handler call.
@@ -520,7 +521,7 @@ function QuietHoursEditor(props: {
 function truncateDeviceLabel(key: string): string {
   const MAX = 24
   if (key.length <= MAX) return key
-  return `${key.slice(0, MAX)}…`
+  return `${utf16Prefix(key, MAX)}…`
 }
 
 /**

@@ -40,6 +40,14 @@ describe('limits against the real wire schema', () => {
 })
 
 describe('buildTerminalExcerpt', () => {
+  it('keeps the terminal name whole in the chip and header without clipping the selection (#10368)', () => {
+    const prefix = 't'.repeat(78)
+    const r = built('😀text', prefix + '😀x')
+    expect(r.label).toBe(`${prefix}… · ${formatCaptureTime(AT)}`)
+    expect(r.content).toBe(`[Terminal output from "${prefix}…", captured ${formatCaptureTime(AT)}]\n😀text`)
+    expect(sanitizeTerminalName(prefix + '😀')).toBe(prefix + '😀')
+  })
+
   it('puts the terminal name and capture time in a plain one-line header above the text', () => {
     const r = built('ls: cannot access /nonexistent: No such file or directory')
     expect(r.content).toBe(

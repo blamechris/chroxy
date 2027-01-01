@@ -19,6 +19,7 @@
  * its session binding + age.
  */
 import { useCallback, useEffect, useState } from 'react'
+import { utf16Prefix } from '@chroxy/store-core'
 import { getAuthToken } from '../utils/auth'
 
 /**
@@ -63,7 +64,7 @@ function formatAge(ms: number | null): string {
 
 /** A short, readable session handle for display. */
 function shortSession(sessionId: string): string {
-  return sessionId.length > 12 ? `${sessionId.slice(0, 12)}…` : sessionId
+  return sessionId.length > 12 ? `${utf16Prefix(sessionId, 12)}…` : sessionId
 }
 
 function DeviceCard({
