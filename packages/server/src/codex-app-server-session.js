@@ -75,6 +75,12 @@ const MAX_ENDED_NATIVE_TURN_IDS = 32
 
 // #10325: cap on the turns the daemon gave up on that codex may still be running.
 const MAX_ABANDONED_NATIVE_TURNS = MAX_ENDED_NATIVE_TURN_IDS
+// Bound: an evicted id moves to the ended set, which holds as many, so a turn
+// abandoned with a known id is rejected until more than twice this many later
+// turns were abandoned with no completion in between (each needs a result
+// timeout or a stall, so that is out of practical reach). Beyond it, the oldest
+// id's late completion can end the open turn. Like an id that was never known,
+// that is a known residual.
 
 // #8752: cap on the sub-agent threads whose cumulative token totals are tracked
 // (`_childBaselines`). Oldest-touched is evicted first; a delegating run spawns a
@@ -1871,16 +1877,15 @@ export class CodexAppServerSession extends BaseSession {
     if (t.turnId === turnId) return false
     const abandoned = this._abandonedNativeTurns.find((a) => a !== t && a.turnId === turnId)
     const isAbandoned = !!abandoned
-    // An unfamiliar id is only a straggler for a turn end, and only once the
-    // open turn's own id is known to differ from it.
-    if (!isAbandoned && !(method === 'turn/completed' && t.turnId)) return false
+    const terminalError = method === 'error' && !this._codexWillRetry(params, this._errorPayload(params))
+    // An unfamiliar id is only a straggler for a turn end (`turn/completed` or a
+    // terminal `error`), and only once the open turn's own id is known to differ
+    // from it. A transient error or any other notification naming one is not.
+    if (!isAbandoned && !(t.turnId && (method === 'turn/completed' || terminalError))) return false
     const tlog = this._log || log
-    if (method === 'turn/completed') {
-      this._noteNativeTurnEnded(turnId)
-    } else if (method === 'error' && isAbandoned && !this._codexWillRetry(params, this._errorPayload(params))) {
-      // Terminal: the `turn/completed` that follows is a straggler too.
-      this._noteNativeTurnEnded(turnId)
-    }
+    // A terminal `error` ends its turn: the `turn/completed` that follows is a
+    // straggler too.
+    if (method === 'turn/completed' || terminalError) this._noteNativeTurnEnded(turnId)
     tlog.debug(`codex app-server ${method} for turn ${turnId}, not the open turn ${t.turnId ?? '(unacknowledged)'} — ignored`)
     return true
   }

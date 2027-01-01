@@ -4542,7 +4542,8 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
     s._processReady = true
     s._threadId = THREAD
     let n = 0
-    s._client = { request: async () => ({ turn: { id: `tu-${++n}` } }) }
+    // Only `turn/start` mints a turn id: the `turn/interrupt` reply must not skip one.
+    s._client = { request: async (m) => (m === 'turn/start' ? { turn: { id: `tu-${++n}` } } : {}) }
     const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
     const ctx = { sessionId: 'sess-1', mode: 'multi', getSessionEntry: () => ({ session: { model: 'gpt-5-codex', permissionMode: 'approve' }, name: 'Codex', cwd: '/tmp' }) }
     const frames = []
@@ -5459,6 +5460,28 @@ describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)',
         assert.equal(r.s._activeTurn.turnId, null, 'not adopted')
         await r.s.interrupt()
         assert.ok(reqs.some(([m, p]) => m === 'turn/interrupt' && p.turnId === 'turn-B'))
+      } finally { r.cleanup() }
+    })
+
+    it('a terminal error naming an unlisted turn does not fail an open turn whose id is known', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a'); await tick()
+        r.replies[0].reject(new Error('socket closed')) // transport loss: A abandoned, id never known
+        await tick()
+        void r.s.sendMessage('b'); r.replies[1].resolve({ turn: { id: 'turn-B' } }); await tick()
+        const before = r.ev.length
+        r.note(errorNote(PARENT, 'turn-A', limitError()))
+        assert.equal(r.s.turnActive, true, 'A\'s error does not fail B')
+        assert.equal(r.ev.length, before)
+        assert.equal(r.s._endedNativeTurnIds.has('turn-A'), true, 'and A\'s completion that follows is a straggler')
+        r.note(turnCompleted(PARENT, 'turn-A', 'failed', limitError()))
+        assert.equal(r.s.turnActive, true)
+        // Its own error, and a transient one naming another id, still behave as before.
+        r.note(errorNote(PARENT, 'turn-other', limitError(), true))
+        assert.equal(r.s.turnActive, true)
+        r.note(errorNote(PARENT, 'turn-B', limitError()))
+        assert.equal(r.s.turnActive, false, 'B\'s own terminal error still fails it')
       } finally { r.cleanup() }
     })
 
