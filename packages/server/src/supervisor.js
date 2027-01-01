@@ -943,18 +943,17 @@ export class Supervisor extends EventEmitter {
     const child = this._child
     this._preflighting = true
     try {
-      const report = await (this._preflight ?? (() => probeRuntime({
-        exe: process.execPath, keeper: join(__dirname, 'state-keeper.js'), nodeOptions: process.env.NODE_OPTIONS, nodeArgs: this._nodeArgs,
-      })))()
+      this._probeAbort = new AbortController()
+      const report = await (this._preflight ?? (() => (this._runtimeProbe = probeRuntime({
+        exe: process.execPath, keeper: join(__dirname, 'state-keeper.js'), nodeOptions: process.env.NODE_OPTIONS, nodeArgs: this._nodeArgs, signal: this._probeAbort.signal,
+      }))))()
       if (this._shuttingDown || this._child !== child) return
       if (!report.ok) {
-        this._lastDeployTimestamp = 0
         this._log.error(formatRuntimeRefusal(report, 'supervisor'))
         return
       }
     } catch (error) {
       if (!this._shuttingDown && this._child === child) {
-        this._lastDeployTimestamp = 0
         this._log.error(formatRuntimeRefusal({
           ok: false, code: 'unexpected', exe: process.execPath, detail: error.message,
         }, 'supervisor'))
@@ -962,6 +961,8 @@ export class Supervisor extends EventEmitter {
       return
     } finally {
       this._preflighting = false
+      this._runtimeProbe = null
+      this._probeAbort = null
     }
 
     this._lastDeployTimestamp = Date.now()
@@ -1101,6 +1102,8 @@ export class Supervisor extends EventEmitter {
   async shutdown(signal) {
     if (this._shuttingDown) return
     this._shuttingDown = true
+    this._probeAbort?.abort()
+    if (this._runtimeProbe) await this._runtimeProbe
     if (this._heartbeatInterval) clearInterval(this._heartbeatInterval)
     if (this._restartTimer) clearTimeout(this._restartTimer)
     if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }

@@ -8,11 +8,19 @@
  */
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { registerDeployCommand } from '../../src/cli/deploy-cmd.js'
 import { runCli, makeTempHome } from './__helpers/spawn-cli.js'
 
 describe('chroxy deploy', () => {
   const { home, cleanup } = makeTempHome()
   after(cleanup)
+
+  it('reports a request and explains the supervisor runtime check', () => {
+    const text = registerDeployCommand.toString()
+    assert.ok(text.includes('Deploy restart requested.'))
+    assert.ok(text.includes('if it refuses, the reason is in its log'))
+    assert.ok(!text.includes('Server restarted successfully'))
+  })
 
   it('--help advertises --dry-run and --skip-tests', async () => {
     const r = await runCli(['deploy', '--help'], { home })

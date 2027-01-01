@@ -39,7 +39,7 @@ import { countUserLevelChroxyHooks, userSettingsPath } from './permission-hook.j
 import { defaultClaudeConfigDir } from './utils/claude-config-dir.js'
 import { satisfiesNodeRange, NODE_RANGE_TEXT } from './node-runtime-range.js'
 import { probeRuntimeSync, formatRuntimeRefusal } from './runtime-preflight.js'
-import { loadServiceState, probeServiceRuntime, inspectInstalledService } from './service.js'
+import { loadServiceState, probeServiceRuntime, inspectInstalledService, SERVICE_OPTIONS_NOTICE } from './service.js'
 
 const log = createLogger('doctor')
 
@@ -620,9 +620,17 @@ export function checkStrandedDefaultHook({ activePath, defaultPath } = {}) {
   }
 }
 
+export function checkNodeVersion(nodeVersion = process.versions.node) {
+  return {
+    name: 'Node.js',
+    status: satisfiesNodeRange(nodeVersion) ? 'pass' : 'fail',
+    message: satisfiesNodeRange(nodeVersion) ? `v${nodeVersion}` : `v${nodeVersion} — Node.js ${NODE_RANGE_TEXT} required`,
+  }
+}
+
 export function checkRuntimeSupport({
-  probe = probeRuntimeSync, serviceState = loadServiceState(), platform = process.platform,
-  serviceProbe = probeServiceRuntime, serviceInstalled = serviceState !== null || inspectInstalledService().installed,
+  probe = probeRuntimeSync, includeService = false, platform = process.platform,
+  serviceState, serviceProbe = probeServiceRuntime, serviceInstalled,
 } = {}) {
   const runtime = probe({ exe: process.execPath, keeper: join(dirname(__filename), 'state-keeper.js') })
   const checks = [{
@@ -630,12 +638,16 @@ export function checkRuntimeSupport({
     status: runtime.ok ? 'pass' : 'fail',
     message: runtime.ok ? `${process.execPath} — exclusive SQLite lock and file write passed` : formatRuntimeRefusal(runtime, 'doctor'),
   }]
-  if (serviceInstalled) {
-    const service = serviceProbe({ _state: serviceState, _platform: platform, _probe: probe })
+  if (includeService) {
+    serviceState ??= loadServiceState()
+    serviceInstalled ??= serviceState !== null || inspectInstalledService().installed
+  }
+  if (includeService && serviceInstalled) {
+    const service = serviceProbe({ _state: serviceState, _platform: platform, _probe: probe, _warn: () => {} })
     checks.push({
       name: 'Service runtime',
-      status: service.ok ? 'pass' : 'fail',
-      message: service.ok ? `${service.exe} — service Node flags and NODE_OPTIONS checked; exclusive SQLite lock and file write passed` : formatRuntimeRefusal(service, 'service'),
+      status: service.ok ? (service.optionsUnchecked ? 'warn' : 'pass') : 'fail',
+      message: (service.ok ? `${service.exe} — exclusive SQLite lock and file write passed` : formatRuntimeRefusal(service, 'doctor')) + (service.optionsUnchecked ? `; ${SERVICE_OPTIONS_NOTICE}` : ''),
     })
   }
   return checks
@@ -726,18 +738,13 @@ export async function runDoctorChecks({
   checkUserLevelHook = false,
   userHookSettingsPath,
   strandedHookSettingsPath,
-  runtimeDeps,
+  runtimeDeps, includeServiceRuntime = false,
 } = {}) {
   const checks = []
 
   // 1. Node.js version
-  const nodeVersion = process.versions.node
-  checks.push({
-    name: 'Node.js',
-    status: satisfiesNodeRange(nodeVersion) ? 'pass' : 'fail',
-    message: satisfiesNodeRange(nodeVersion) ? `v${nodeVersion}` : `v${nodeVersion} — Node.js ${NODE_RANGE_TEXT} required`,
-  })
-  checks.push(...checkRuntimeSupport({ platform, ...runtimeDeps }))
+  checks.push(checkNodeVersion())
+  checks.push(...checkRuntimeSupport({ platform, ...runtimeDeps, includeService: includeServiceRuntime }))
 
   // 2. Load config (once) — used for the Config check, provider resolution,
   // AND (#8041) the binary-provenance gate below. Moved ahead of the

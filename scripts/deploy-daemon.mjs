@@ -74,14 +74,14 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
-  appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
+  appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
   renameSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { isEntryPoint } from './lib/is-entry-point.mjs'
-import { parseNodeLaunch, wrapperLaunch, launchctlDefinitionLaunch } from '../packages/server/src/service-launch.js'
+import { parseWrapperExecTarget, hasServiceOptions, SERVICE_OPTIONS_NOTICE } from '../packages/server/src/service.js'
 import { probeRuntimeSync, probeNodeVersionSync, formatRuntimeRefusal } from '../packages/server/src/runtime-preflight.js'
 import { isGitShaRef } from '../packages/server/src/utils/argv-safety.js'
 // The ONE bounded reader / atomic writer for the banner's small files; the daemon
@@ -233,7 +233,7 @@ export function defaultDeps() {
     },
     fetch: globalThis.fetch,
     fs: {
-      appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
+      appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
       renameSync, unlinkSync, writeFileSync, writeSync,
     },
     now: () => Date.now(),
@@ -698,7 +698,7 @@ async function deployOnce(opts, d, meta) {
    * the remote (local commits) is refused rather than reset away.
    * @returns {{ ok: boolean, refused?: boolean, reason?: string }}
    */
-  function convergeTree(desired, { allowReset, checkRuntime = false }) {
+  function convergeTree(desired, { allowReset }) {
     if (!isGitShaRef(desired)) return { ok: false, refused: true, reason: 'desired is not a SHA' }
     const head = gitOut(['rev-parse', 'HEAD'])
     let how = 'none'
@@ -708,6 +708,8 @@ async function deployOnce(opts, d, meta) {
       else if (isAncestor(desired, head)) how = 'reset'
       else return { ok: false, refused: true, reason: `${short(desired)} is neither HEAD, an ancestor nor a descendant of ${short(head)}` }
     }
+    const buildRuntime = probeNodeVersionSync({ exe: process.execPath, spawnSync: runtimeRun })
+    if (!buildRuntime.ok) return { ok: false, refusedRuntime: buildRuntime, reason: `The deploy job's own Node.js at ${process.execPath} is too old or unavailable; select its Node.js executable in the deploy job configuration.` }
     const prev = readStamp()
     deleteStamp() // mandatory, before ANY change
     if (how === 'ff') {
@@ -716,10 +718,6 @@ async function deployOnce(opts, d, meta) {
     } else if (how === 'reset') {
       const m = git(['reset', '--hard', desired])
       if (m.status !== 0) return { ok: false, reason: `git reset --hard failed: ${tail(m.stderr || m.error)}` }
-    }
-    if (checkRuntime) {
-      const runtime = probeReplacement(opts.checkout, { legacyRollback: allowReset && isLegacyRollback(desired) })
-      if (!runtime.ok) return { ok: false, refusedRuntime: runtime }
     }
     const lockHash = computeLockHash()
     if (!prev || prev.lockHash !== lockHash) {
@@ -732,46 +730,57 @@ async function deployOnce(opts, d, meta) {
     return { ok: true }
   }
 
-  function probeReplacement(treeDir, { legacyRollback = false } = {}) {
+  function probeReplacement(desired, { beforeBuild = false } = {}) {
     const job = d.run('launchctl', ['print', `gui/${d.uid}/${opts.label}`], { timeoutMs: 5000, maxBuffer: 64 * 1024, killSignal: 'SIGKILL' })
-    if (job.status !== 0) return { ok: false, code: 'service-unresolved' }
-    const definition = launchctlDefinitionLaunch(job.stdout)
-    if (!definition.ok) return definition
-    const { args, nodeOptions } = definition
-    let target
-    if (/\/node(?:js)?$/.test(args[0])) {
-      target = parseNodeLaunch(args, nodeOptions)
-      if (!target) return { ok: false, code: 'service-unresolved' }
-    } else {
-      const wrapper = ['/bin/sh', '/bin/bash', '/bin/zsh'].includes(args[0]) ? args[1] : args[0]
-      if (!wrapper) return { ok: false, code: 'service-unresolved' }
+    if (job.status !== 0) return { ok: false, code: 'service-unresolved', tree: opts.checkout }
+    const args = job.stdout.match(/^\s*arguments = \{\r?\n([\s\S]*?)^\s*\}/m)?.[1]?.split(/\r?\n/).map(s => s.trim()).filter(Boolean) || []
+    const program = job.stdout.match(/^\s*program = (.+)$/m)?.[1]?.trim() || args[0]
+    if (!program?.startsWith('/')) return { ok: false, code: 'service-unresolved', tree: opts.checkout }
+    let optionsUnchecked = hasServiceOptions(job.stdout)
+    let target = { nodePath: program }
+    if (!/\/node(?:js)?$/.test(program)) {
+      const wrapper = ['/bin/sh', '/bin/bash', '/bin/zsh'].includes(program) ? args[1] : program
       let canonical
-      try { canonical = fs.realpathSync(wrapper) } catch { return { ok: false, code: 'wrapper-unreadable' } }
+      try { canonical = fs.realpathSync(wrapper) } catch { return { ok: false, code: 'wrapper-unreadable', wrapper } }
       const content = readBoundedFile(canonical, { fs, cap: STATE_FILE_CAP })
-      if (content.state !== 'ok') return { ok: false, code: 'wrapper-unreadable' }
-      target = wrapperLaunch(content.raw, nodeOptions)
-      if (!target.ok) return target
+      if (content.state !== 'ok') return { ok: false, code: 'wrapper-unreadable', wrapper }
+      optionsUnchecked ||= hasServiceOptions(content.raw)
+      target = parseWrapperExecTarget(content.raw, { requireAbsoluteCli: false })
+      if (!target) return { ok: false, code: 'wrapper-unparseable', wrapper }
     }
-    const launch = { exe: target.nodePath, nodeArgs: target.nodeArgs || [], nodeOptions: target.nodeOptions, spawnSync: runtimeRun }
-    const keeper = join(treeDir, 'packages/server/src/state-keeper.js')
-    try {
-      fs.lstatSync(keeper)
-    } catch (error) {
-      if (error.code === 'ENOENT' && legacyRollback) {
-        const report = probeNodeVersionSync(launch)
-        return { ...report, legacyVersionOnly: true }
+    if (optionsUnchecked && !optionsNoticeLogged) {
+      event(SERVICE_OPTIONS_NOTICE, { key: state.lastKey, force: true })
+      optionsNoticeLogged = true
+    }
+    const launch = { exe: target.nodePath, spawnSync: runtimeRun }
+    const path = 'packages/server/src/state-keeper.js'
+    const keeper = join(opts.checkout, path)
+    const entry = git(['ls-tree', desired, '--', path])
+    if (entry.status !== 0) return { ok: false, code: 'probe-script-missing', exe: launch.exe, keeper }
+    if (!entry.stdout.trim()) {
+      const report = probeNodeVersionSync(launch)
+      if (report.ok && !legacyNoticeLogged) {
+        event(`runtime: target ${short(desired)} contains no state-keeper.js; checked Node.js version only.`, { key: state.lastKey, force: true })
+        legacyNoticeLogged = true
       }
-      return { ok: false, code: 'probe-script-missing', exe: launch.exe, keeper, version: null }
+      return report
     }
-    return probeRuntimeSync({ ...launch, keeper })
+    if (!beforeBuild) return probeRuntimeSync({ ...launch, keeper })
+    const source = git(['show', `${desired}:${path}`], { maxBuffer: 256 * 1024 })
+    if (source.status !== 0) return { ok: false, code: 'probe-script-missing', exe: launch.exe, keeper }
+    let dir
+    try {
+      dir = fs.mkdtempSync(join(tmpdir(), 'chroxy-deploy-probe-'))
+      const script = join(dir, 'state-keeper.mjs')
+      fs.writeFileSync(script, source.stdout, { mode: 0o600 })
+      return { ...probeRuntimeSync({ ...launch, keeper: script }), keeper }
+    } finally {
+      if (dir) fs.rmSync(dir, { recursive: true, force: true })
+    }
   }
 
+  let optionsNoticeLogged = false, legacyNoticeLogged = false
   const runtimeRun = (cmd, args, options) => d.run(cmd, args, { ...options, timeoutMs: options.timeout })
-  function isLegacyRollback(desired) {
-    const added = git(['log', '--all', '--diff-filter=A', '--format=%H', '--', 'packages/server/src/state-keeper.js'])
-    const introductions = added.stdout?.trim().split(/\r?\n/) || []
-    return added.status === 0 && introductions.length > 0 && introductions.every(sha => FULL_SHA.test(sha) && desired !== sha && isAncestor(desired, sha))
-  }
 
   function signalDaemon() {
     const r = d.run('launchctl', ['kill', 'SIGTERM', `gui/${d.uid}/${opts.label}`])
@@ -821,11 +830,10 @@ async function deployOnce(opts, d, meta) {
    * ok:false with signalled:true is a LOCAL failure (never the tunnel's fault).
    */
   async function restartAndVerify(desired, prevPid, { tolerateSignalFailure, beforeSignal }) {
-    const runtime = probeReplacement(opts.checkout, { legacyRollback: tolerateSignalFailure && isLegacyRollback(desired) })
-    if (!runtime.ok) return { ok: false, signalled: false, refusedRuntime: runtime }
-    if (runtime.legacyVersionOnly) event('runtime: legacy rollback checked Node.js version only; this tree predates the SQLite probe.')
     const ready = await beforeSignal()
     if (ready.result) return { ok: false, signalled: false, beforeSignalResult: ready.result }
+    const runtime = probeReplacement(desired)
+    if (!runtime.ok) return { ok: false, signalled: false, refusedRuntime: runtime }
     prevPid = ready.prevPid
     const sig = signalDaemon()
     if (!sig.ok && !tolerateSignalFailure) return { ok: false, signalled: false, reason: sig.reason }
@@ -1024,6 +1032,9 @@ async function deployOnce(opts, d, meta) {
         d.log(`[dry-run] ${commits.split('\n').filter(Boolean).length} commit(s) ahead:`)
         if (commits) d.log(commits.split('\n').map((l) => `  ${l}`).join('\n'))
       }
+      const runtime = probeReplacement(desired, { beforeBuild: true })
+      d.log(`[dry-run] replacement runtime: ${runtime.ok ? 'passed' : formatRuntimeRefusal(runtime, 'doctor')}`)
+      if (!runtime.ok) return { exitCode: 1, outcome: 'refused-runtime' }
       d.log('[dry-run] steps, in order:')
       const steps = ['check the build Node.js version before dependency installation', `delete ${p.stamp}`, `git -C ${opts.checkout} ${head === desired ? '(HEAD already there)' : `move HEAD to ${desired}`}`,
         `${npmBin} ci --no-audit --no-fund   (only if the package-lock.json hash differs from the stamp's)`, `${npmBin} run build -w @chroxy/dashboard`, `write ${p.stamp}`]
@@ -1134,6 +1145,14 @@ async function deployOnce(opts, d, meta) {
       // A rollback's range reads bad..good, not good..good.
       const range = isForward ? rangeOf(head, want) : rangeOf(fwdTarget || pre.commit || head, want)
 
+      function refuseRuntime(report, prefix = '') {
+        const why = `${prefix ? prefix + ' ' : ''}${formatRuntimeRefusal(report, 'deploy')}`
+        const owedNote = !isForward ? ` Rollback to ${short(want)} is still owed.${initiator === 'forward' ? ' The running server failed its health check.' : ''}` : ''
+        pendingWant = { reason: 'unknown', target: fwdTarget || want, from: old || pre.commit }
+        deferral(`refused-runtime: ${why}${owedNote}`, { range, key: `runtime:${want}:${report.exe}:${report.code}`, reasons: why + owedNote })
+        return { exitCode: 1, outcome: 'refused-runtime' }
+      }
+
       // The gates are passed: this forward deploy is now BUILDING and about to
       // restart. Say so on disk at once (the build takes minutes) so the banner stops
       // offering Restart now / Postpone, which can no longer take effect, and the
@@ -1163,23 +1182,13 @@ async function deployOnce(opts, d, meta) {
         return { exitCode: 0, outcome: 'postponed' }
       }
 
-      const buildRuntime = probeNodeVersionSync({ exe: process.execPath, spawnSync: runtimeRun })
-      if (!buildRuntime.ok) {
-        event(`refused-runtime: build ${formatRuntimeRefusal(buildRuntime, 'deploy')}`, { range, key: `build-runtime:${want}` })
-        return { exitCode: 1, outcome: 'refused-runtime' }
-      }
-      const built = convergeTree(want, { allowReset: !isForward, checkRuntime: true })
-      if (built.refusedRuntime) {
-        const restore = isForward ? old : pre.commit
-        const back = restore && restore !== want ? convergeTree(restore, { allowReset: true }) : { ok: true }
-        if (!back.ok) {
-          if (isForward) setRollbackTo(old)
-          event(`ROLLBACK-FAILED after runtime refusal: ${back.reason}.`, { range })
-          return { exitCode: 1, outcome: 'rollback-failed' }
-        }
-        event(`refused-runtime: ${formatRuntimeRefusal(built.refusedRuntime, 'deploy')}`, { range, key: `runtime:${want}:${built.refusedRuntime.exe}` })
-        return { exitCode: 1, outcome: 'refused-runtime' }
-      }
+      const runtime = probeReplacement(want, { beforeBuild: true })
+      // A booted-out job cannot be restarted. Restore an owed rollback for a
+      // down daemon, then leave the existing manual-restart outcome in charge.
+      const bootedOut = !isForward && pre.kind === 'down' && runtime.code === 'service-unresolved'
+      if (!runtime.ok && !bootedOut) return refuseRuntime(runtime)
+      const built = convergeTree(want, { allowReset: !isForward })
+      if (built.refusedRuntime) return refuseRuntime(built.refusedRuntime, built.reason)
       if (!built.ok) {
         if (built.refused) {
           pendingWant = 'remove'
@@ -1209,6 +1218,10 @@ async function deployOnce(opts, d, meta) {
       const heldAfterBuild = holdForPostpone('during the build')
       if (heldAfterBuild) return heldAfterBuild
 
+      if (bootedOut) {
+        event(`restored checkout to ${short(want)}; service is not loaded, no signal sent. Rollback stays owed until a manual restart.`, { range })
+        return { exitCode: 1, outcome: 'rollback-manual-restart' }
+      }
       const v = await restartAndVerify(want, pre.pid ?? null, {
         tolerateSignalFailure: !isForward,
         async beforeSignal() {
@@ -1264,13 +1277,11 @@ async function deployOnce(opts, d, meta) {
           const back = convergeTree(restore, { allowReset: true })
           if (!back.ok) {
             if (isForward) setRollbackTo(old)
-            event(`ROLLBACK-FAILED after runtime refusal: ${back.reason}. Rollback to ${short(isForward ? old : want)} stays owed.`, { range })
+            event(`ROLLBACK-FAILED after runtime refusal: ${formatRuntimeRefusal(v.refusedRuntime, 'deploy')} Restoring the checkout failed: ${back.reason}. Rollback to ${short(isForward ? old : want)} stays owed.`, { range })
             return { exitCode: 1, outcome: 'rollback-failed' }
           }
         }
-        pendingWant = 'remove'
-        event(`refused-runtime: ${formatRuntimeRefusal(v.refusedRuntime, 'deploy')}`, { range, key: `runtime:${want}:${v.refusedRuntime.exe}` })
-        return { exitCode: 1, outcome: 'refused-runtime' }
+        return refuseRuntime(v.refusedRuntime)
       }
 
       if (v.ok) {

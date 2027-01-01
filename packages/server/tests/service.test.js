@@ -34,7 +34,6 @@ import {
   checkChroxyTree,
   assertChroxyTreeReady,
 } from '../src/service.js'
-import { wrapperLaunch, serviceDefinitionLaunch } from '../src/service-launch.js'
 import { statSync } from 'fs'
 import { satisfiesNodeRange } from '../src/node-runtime-range.js'
 
@@ -607,11 +606,11 @@ describe('service', () => {
       })
       assert.equal(selected, '/path/node')
       assert.deepEqual(seen, [
-        '/opt/homebrew/opt/node@22/bin/node', '/usr/local/opt/node@22/bin/node', '/running/node',
+        '/opt/homebrew/opt/node@22/bin/node', '/usr/local/opt/node@22/bin/node',
         join(tmpDir, '.nvm/versions/node/v22.13.0/bin/node'),
         join(tmpDir, '.nvm/versions/node/v22.9.0/bin/node'),
         join(tmpDir, '.nvm/versions/node/v24.1.0/bin/node'),
-        join(tmpDir, '.nvm/versions/node/v23.4.0/bin/node'), '/path/node',
+        join(tmpDir, '.nvm/versions/node/v23.4.0/bin/node'), '/running/node', '/path/node',
       ])
     })
 
@@ -630,7 +629,7 @@ describe('service', () => {
       assert.throws(() => resolveNode22Path({
         _candidates: ['/old/node', '/broken/node'],
         _probe: ({ exe }) => ({ ok: false, exe, code: exe.includes('old') ? 'unsupported-version' : 'lock-failed' }),
-      }), err => /old\/node: unsupported-version/.test(err.message) && /broken\/node: lock-failed/.test(err.message))
+      }), err => /old\/node: unsupported version/.test(err.message) && /broken\/node: lock failed/.test(err.message))
     })
   })
 
@@ -639,7 +638,7 @@ describe('service', () => {
 
     for (const plat of ['darwin', 'linux', 'win32']) {
       for (const reinstall of [false, true]) {
-        it(`install runtime refusal leaves ${plat} ${reinstall ? 'reinstall' : 'fresh install'} untouched`, { skip: plat === 'darwin' ? posixOnly : false }, () => {
+        it(`install runtime refusal leaves ${plat} ${reinstall ? 'reinstall' : 'fresh install'} untouched`, { skip: plat !== 'win32' ? posixOnly : false }, () => {
           const stateDir = join(tmpDir, 'state')
           const servicePath = join(tmpDir, 'service.def')
           const wrapperPath = join(stateDir, plat === 'win32' ? 'service-wrapper.cmd' : 'service-wrapper.sh')
@@ -665,7 +664,7 @@ describe('service', () => {
         })
       }
 
-      it(`start runtime refusal preserves ${plat} wrapper and never stops or starts the service`, { skip: plat === 'darwin' ? posixOnly : false }, () => {
+      it(`start runtime refusal preserves ${plat} wrapper and never stops or starts the service`, { skip: plat !== 'win32' ? posixOnly : false }, () => {
         const stateDir = join(tmpDir, 'state')
         mkdirSync(stateDir)
         const servicePath = join(tmpDir, 'service.def')
@@ -698,33 +697,24 @@ describe('service', () => {
       for (const relative of relativePaths) {
         for (const field of ['nodePath', 'chroxyBin']) {
           const target = { nodePath: absoluteNode, chroxyBin: absoluteBin, [field]: relative }
-          it(`${plat} install refuses relative ${field} ${relative} before probing or writing`, () => {
-            const calls = []
-            assert.throws(() => installService({
-              ...target, _platform: plat, _stateDir: join(tmpDir, 'state'),
-              _servicePath: join(tmpDir, 'service.def'), _wrapperPath: join(tmpDir, 'wrapper'),
-              _logDir: join(tmpDir, 'logs'), _exec: () => calls.push('exec'),
-              _probe: () => { calls.push('probe'); return passingProbe({ exe: relative }) },
-            }), /paths must be absolute/)
-            assert.deepEqual(calls, [])
-            assert.deepEqual(readdirSync(tmpDir), [])
-          })
-
-          it(`${plat} start refuses relative ${field} ${relative} without probing, stopping or writing`, () => {
-            const wrapperPath = join(tmpDir, 'wrapper')
-            const generate = plat === 'win32' ? generateWindowsServiceWrapper : generateServiceWrapper
-            const wrapper = generate({ ...target, pathValue: '/usr/bin' })
-            writeFileSync(wrapperPath, wrapper)
-            const calls = []
-            assert.throws(() => startService({
-              _platform: plat, _wrapperPath: wrapperPath, _stateDir: tmpDir,
-              _exec: () => calls.push('exec'),
-              _probe: () => { calls.push('probe'); return passingProbe({ exe: relative }) },
-            }), err => err.report?.code === 'wrapper-unparseable')
-            assert.deepEqual(calls, [])
-            assert.deepEqual(readdirSync(tmpDir), ['wrapper'])
-            assert.equal(readFileSync(wrapperPath, 'utf8'), wrapper)
-          })
+          for (const mode of ['install', 'start']) {
+            it(`${plat} ${mode} refuses relative ${field} ${relative} before effects`, () => {
+              const calls = []
+              const wrapperPath = join(tmpDir, 'wrapper')
+              const wrapper = (plat === 'win32' ? generateWindowsServiceWrapper : generateServiceWrapper)({ ...target, pathValue: '/usr/bin' })
+              if (mode === 'start') writeFileSync(wrapperPath, wrapper)
+              const config = {
+                ...target, _platform: plat, _stateDir: tmpDir, _wrapperPath: wrapperPath,
+                _servicePath: join(tmpDir, 'service.def'), _logDir: join(tmpDir, 'logs'),
+                _exec: () => calls.push('exec'), _probe: () => { calls.push('probe'); return passingProbe({ exe: relative }) },
+              }
+              assert.throws(() => (mode === 'start' ? startService : installService)(config),
+                err => mode === 'start' ? err.report?.code === 'wrapper-unparseable' : /paths must be absolute/.test(err.message))
+              assert.deepEqual(calls, [])
+              assert.deepEqual(readdirSync(tmpDir), mode === 'start' ? ['wrapper'] : [])
+              if (mode === 'start') assert.equal(readFileSync(wrapperPath, 'utf8'), wrapper)
+            })
+          }
         }
       }
     }
@@ -761,45 +751,36 @@ describe('service', () => {
       }
     })
 
-    it('reads only literal Node launch settings and ignores keychain exports', () => {
-      const wrapper = `export IGNORED='NODE_OPTIONS is unrelated here'\nexport API_TOKEN="$(keychain)"\nexport NODE_OPTIONS='--require /literal/preload.cjs'\nexec '/node' --no-experimental-sqlite '/tree/cli.js' start --no-supervisor`
-      assert.deepEqual(wrapperLaunch(wrapper), { ok: true, nodePath: '/node', chroxyBin: '/tree/cli.js', nodeArgs: ['--no-experimental-sqlite'], nodeOptions: '--require /literal/preload.cjs' })
-      for (const line of ['export NODE_OPTIONS="$OPTIONS"', 'export NODE_OPTIONS=$(keychain)', 'export NODE_OPTIONS', '. /dynamic-options', "if true; then\nexport NODE_OPTIONS='--no-experimental-sqlite'\nfi"]) {
-        assert.equal(wrapperLaunch(line + "\nexec /node /cli.js start").code, 'node-options-unreadable')
+    it('resolves one unconditional executable and ignores service options', () => {
+      for (const settings of ['export A=1 NODE_OPTIONS="$(private-options)"', '. /options', 'unset NODE_OPTIONS']) {
+        const content = `${settings}\nexec >>log 2>&1\nexec /node --require /preload.cjs /tree/cli.js start\nif false; then\nexec /wrong/node /wrong/cli.js start\nfi`
+        assert.deepEqual(parseWrapperExecTarget(content), { nodePath: '/node', chroxyBin: '/tree/cli.js' })
       }
-      assert.equal(wrapperLaunch(generateServiceWrapper({ nodePath: '/node', chroxyBin: '/cli.js', pathValue: '/usr/bin' })).ok, true)
     })
 
-    for (const plat of ['darwin', 'linux']) {
-      it(`probes the effective ${plat} definition and wrapper settings`, () => {
+    for (const plat of ['darwin', 'linux', 'win32']) {
+      it(`probes only the ${plat} executable, warning without printing options`, { skip: plat !== 'win32' && process.platform === 'win32' }, () => {
         const servicePath = join(tmpDir, 'service')
         const wrapperPath = join(tmpDir, 'wrapper')
-        const config = { nodePath: '/node', chroxyBin: '/tree/cli.js', wrapperPath, pathValue: '/bin', cwd: tmpDir, logDir: tmpDir }
-        let definition = (plat === 'darwin' ? generateLaunchdPlist : generateSystemdUnit)(config)
-        definition = plat === 'darwin'
-          ? definition.replace('<key>EnvironmentVariables</key>\n  <dict>', '<key>EnvironmentVariables</key>\n  <dict><key>NODE_OPTIONS</key><string>--no-experimental-sqlite</string>')
-          : definition + '\nEnvironment="NODE_OPTIONS=--no-experimental-sqlite"\n'
-        writeFileSync(servicePath, definition)
-        writeFileSync(wrapperPath, `export API_TOKEN="$(keychain)"\nexec /node --require /preload.cjs /tree/cli.js start --no-supervisor`)
-        const seen = []
-        probeServiceRuntime({ _platform: plat, _stateDir: tmpDir, _servicePath: servicePath, _keeper: '/fixture/keeper', _probe: launch => { seen.push(launch); return { ok: true } } })
-        assert.deepEqual(seen, [{ exe: '/node', keeper: '/fixture/keeper', nodeArgs: ['--require', '/preload.cjs'], nodeOptions: '--no-experimental-sqlite' }])
-        assert.equal(serviceDefinitionLaunch(definition, plat).nodeOptions, '--no-experimental-sqlite')
+        const nodePath = plat === 'win32' ? 'C:\\node.exe' : '/node'
+        const chroxyBin = plat === 'win32' ? 'C:\\tree\\cli.js' : '/tree/cli.js'
+        const config = { nodePath, chroxyBin, wrapperPath, pathValue: '/bin', cwd: tmpDir, logDir: tmpDir }
+        if (plat !== 'win32') writeFileSync(servicePath, (plat === 'darwin' ? generateLaunchdPlist : generateSystemdUnit)(config))
+        writeFileSync(wrapperPath, (plat === 'win32' ? 'set "NODE_OPTIONS=%PRIVATE%"\r\n' + generateWindowsServiceWrapper(config) : 'export NODE_OPTIONS="$(private-options)"\nexec /node --require /private-preload /tree/cli.js start'))
+        const seen = [], warnings = []
+        const report = probeServiceRuntime({ _platform: plat, _stateDir: tmpDir, _servicePath: servicePath, _wrapperPath: wrapperPath, _keeper: '/fixture/keeper', _warn: text => warnings.push(text), _probe: launch => { seen.push(launch); return { ok: true } } })
+        assert.equal(report.ok, true)
+        assert.deepEqual(seen, [{ exe: nodePath, keeper: '/fixture/keeper' }])
+        assert.deepEqual(warnings, ['Node.js options set in the service are not checked'])
       })
     }
 
-    it('refuses unreadable service option sources and nonliteral Windows options', () => {
-      assert.equal(serviceDefinitionLaunch('ExecStart=/node /cli.js start\nEnvironmentFile=/dynamic', 'linux').code, 'node-options-unreadable')
-      assert.equal(serviceDefinitionLaunch('ExecStart=/node /cli.js start\nEnvironment=NODE_OPTIONS=$DYNAMIC', 'linux').code, 'node-options-unreadable')
-      const wrapperPath = join(tmpDir, 'options.cmd')
-      const body = generateWindowsServiceWrapper({ nodePath: 'C:\\node.exe', chroxyBin: 'C:\\cli.js' })
-      for (const value of ['--no-experimental-sqlite', '--require %DYNAMIC%']) {
-        writeFileSync(wrapperPath, `set "NODE_OPTIONS=${value}"\r\n${body}`)
-        const seen = []
-        const report = probeServiceRuntime({ _platform: 'win32', _wrapperPath: wrapperPath, _stateDir: tmpDir, _keeper: '/keeper', _probe: launch => { seen.push(launch); return { ok: true } } })
-        if (value.includes('%')) assert.equal(report.code, 'node-options-unreadable')
-        else assert.equal(seen[0].nodeOptions, value)
-      }
+    it('does not refuse a known executable when optional job text cannot be read', () => {
+      const wrapperPath = join(tmpDir, 'wrapper')
+      writeFileSync(wrapperPath, 'exec /node /tree/cli.js start')
+      const report = probeServiceRuntime({ _platform: 'linux', _wrapperPath: wrapperPath, _servicePath: tmpDir, _keeper: '/fixture/keeper', _warn: () => {}, _probe: passingProbe })
+      assert.equal(report.ok, true)
+      assert.equal(report.exe, '/node')
     })
 
     it('parses Windows wrapper paths literally and refuses ambiguous batch syntax', () => {

@@ -6,30 +6,35 @@ import { satisfiesNodeRange } from './node-runtime-range.js'
 import { isEntryPoint } from './utils/is-entry-point.js'
 
 const OUTPUT_LIMIT = 64 * 1024
-
 export function keeperScriptFor(chroxyBin) {
   return join(dirname(realpathSync(chroxyBin)), 'state-keeper.js')
 }
 
 // Inspector switches belong to the replacement, not the short-lived probe.
 export function probeNodeArgs(args) {
-  return args.filter((arg, i) => !/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(arg) && !(i > 0 && /^--(?:inspect|debug)-port$/.test(args[i - 1]) && !arg.startsWith('-')))
+  const words = args.map(arg => arg.replace(/^"(.*)"$/, '$1'))
+  return args.filter((arg, i) => !/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(words[i]) && !(i > 0 && /^--(?:inspect|debug)-port$/.test(words[i - 1]) && !arg.startsWith('-')))
 }
 
 function probeNodeOptions(options) {
-  // NODE_OPTIONS uses double quotes for whitespace; keep all other options intact.
-  return options?.replace(/(?:^|\s)--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=(?:"[^"\n]*"|[^\s]+))?(?=\s|$)/g, ' ')
+  // Node tokenizes NODE_OPTIONS with double quotes and backslash escapes.
+  // Never strip text inside a quoted preload filename.
+  const tokens = options?.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g)
+  return tokens ? probeNodeArgs(tokens).join(' ') : undefined
 }
 
 function cleanEnv(nodeOptions) {
   const env = {}
-  if (nodeOptions) env.NODE_OPTIONS = nodeOptions
-  if (process.platform === 'win32') {
-    for (const key of ['SystemRoot', 'windir']) {
-      if (process.env[key]) env[key] = process.env[key]
-    }
+  for (const key of ['HOME', 'PATH', 'TMPDIR', 'TEMP', 'TMP', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH', 'SystemRoot', 'SYSTEMROOT', 'windir', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']) {
+    if (process.env[key]) env[key] = process.env[key]
   }
+  if (nodeOptions) env.NODE_OPTIONS = nodeOptions
   return env
+}
+
+function probeArgs(nodeArgs, keeper, dir) {
+  // Warning switches must precede a preserved end-of-options delimiter.
+  return ['--disable-warning=ExperimentalWarning', ...probeNodeArgs(nodeArgs), keeper, '--probe', '--dir', dir]
 }
 
 function spawnOptions(timeout, nodeOptions) {
@@ -96,7 +101,7 @@ export function probeRuntimeSync({ exe, keeper, nodeArgs = [], nodeOptions, spaw
     dir = mkdtempSync(join(tmpdir(), 'chroxy-runtime-'))
     let result
     try {
-      result = run(exe, [...probeNodeArgs(nodeArgs), '--disable-warning=ExperimentalWarning', keeper, '--probe', '--dir', dir], spawnOptions(15000, probeNodeOptions(nodeOptions)))
+      result = run(exe, probeArgs(nodeArgs, keeper, dir), spawnOptions(15000, probeNodeOptions(nodeOptions)))
     } catch (error) { result = { error } }
     return probeReport({ ...base, stage: 'probe', timeoutMs: 15000 }, result)
   } catch (error) {
@@ -106,7 +111,7 @@ export function probeRuntimeSync({ exe, keeper, nodeArgs = [], nodeOptions, spaw
   }
 }
 
-function runAsync(exe, args, timeout, start, nodeOptions) {
+function runAsync(exe, args, timeout, start, nodeOptions, signal) {
   return new Promise((done) => {
     let child
     const { timeout: _timeout, ...options } = spawnOptions(timeout, nodeOptions)
@@ -122,6 +127,9 @@ function runAsync(exe, args, timeout, start, nodeOptions) {
       child.stdout.destroy()
       child.stderr.destroy()
     }
+    const abort = () => { result.error = { code: 'ABORT_ERR' }; stop() }
+    signal?.addEventListener('abort', abort, { once: true })
+    if (signal?.aborted) abort()
     const timer = setTimeout(() => {
       result.timedOut = true
       stop()
@@ -137,21 +145,22 @@ function runAsync(exe, args, timeout, start, nodeOptions) {
     child.stdout.on('data', collect('stdout'))
     child.stderr.on('data', collect('stderr'))
     child.on('error', (error) => { result.error = error })
-    child.on('close', (status, signal) => {
+    child.on('close', (status, exitSignal) => {
       clearTimeout(timer)
-      done({ ...result, status, signal })
+      signal?.removeEventListener('abort', abort)
+      done({ ...result, status, signal: exitSignal })
     })
   })
 }
 
-export async function probeRuntime({ exe, keeper, spawn: start = spawn, nodeOptions, nodeArgs = [] }) {
+export async function probeRuntime({ exe, keeper, spawn: start = spawn, nodeOptions, nodeArgs = [], signal }) {
   if (!keeper || !existsSync(keeper)) return missingScript(exe, keeper)
-  const base = { ...versionReport(exe, await runAsync(exe, ['--version'], 5000, start)), keeper }
+  const base = { ...versionReport(exe, await runAsync(exe, ['--version'], 5000, start, undefined, signal)), keeper }
   if (!base.ok) return base
   let dir
   try {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-runtime-'))
-    return probeReport({ ...base, stage: 'probe', timeoutMs: 15000 }, await runAsync(exe, [...probeNodeArgs(nodeArgs), '--disable-warning=ExperimentalWarning', keeper, '--probe', '--dir', dir], 15000, start, probeNodeOptions(nodeOptions)))
+    return probeReport({ ...base, stage: 'probe', timeoutMs: 15000 }, await runAsync(exe, probeArgs(nodeArgs, keeper, dir), 15000, start, probeNodeOptions(nodeOptions), signal))
   } catch (error) {
     return { ...base, ok: false, code: 'write-failed', detail: error.message }
   } finally {
@@ -170,19 +179,18 @@ export function formatRuntimeRefusal(report, site) {
     'not-executable': 'Node.js could not start. Check executable permissions, Node flags and startup preloads.',
     'probe-script-missing': 'This Chroxy tree is missing state-keeper.js. Restore the complete installation in this tree.',
     'wrapper-unreadable': 'The service wrapper could not be read. Check its path and read permissions.',
-    'wrapper-unparseable': 'The service wrapper has no literal Node.js launch. Use absolute paths and literal Node flags.',
-    'node-options-unreadable': 'NODE_OPTIONS could not be read literally. Set it to a literal value in the service definition or wrapper.',
+    'wrapper-unparseable': 'The service wrapper has no literal Node.js launch. Use a literal, absolute Node.js executable path.',
     'service-unresolved': 'The service launch could not be resolved. Check its program and arguments.',
     'bad-output': 'The runtime check returned an invalid probe result. Check startup preloads and restore the check script in this tree.',
   }
-  const subject = report.exe ? `Node.js at ${report.exe} (${report.version || 'version unknown'})` : 'the configured service launch'
+  const subject = report.exe ? `Node.js at ${report.exe} (${report.version || 'version unknown'})` : `the configured service launch${report.wrapper ? ` at ${report.wrapper}` : report.tree ? ` in ${report.tree}` : ''}`
   const repair = site === 'service'
     ? ' If reinstalling, run chroxy service install --force from the intended tree.'
     : site === 'deploy' ? ' The next deploy tick will retry.'
       : site === 'preview' && ['not-found', 'not-executable', 'unsupported-version'].includes(report.code)
         ? ' Select that Node.js directory with PREVIEW_DAEMON_NODE_DIR.' : ''
   const running = ['service', 'deploy', 'supervisor', 'preview'].includes(site) ? ' This attempt stopped no running Chroxy server.' : ''
-  return `Chroxy cannot validate ${subject}. ${reasons[report.code] || 'The runtime check failed. Check Node flags and startup preloads.'}${repair}${running}`
+  return `Chroxy cannot validate ${subject}. ${reasons[report.code] || 'The runtime check failed. Check Node flags and startup preloads.'}${report.keeper ? ` Check script: ${report.keeper}.` : ''}${repair}${running}`
 }
 
 export class RuntimeRefusedError extends Error {

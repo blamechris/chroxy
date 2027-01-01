@@ -356,41 +356,27 @@ jobs:
 
   server-tests-min-node:
     name: Server Tests (Minimum Node)
-    # Exercise the lowest supported runtime on a fresh hosted VM.
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
     timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: packages/server
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.13.0
-          # hosted VM, empty ~/.npm — see LONG JOBS ON GITHUB-HOSTED RUNNERS
           cache: npm
           cache-dependency-path: '**/package-lock.json'
-
       - name: Install dependencies
         run: npm ci
         working-directory: .
-
       - name: Build @chroxy/protocol
         run: npm run build
         working-directory: packages/protocol
-
       - name: "Ensure ripgrep is installed for the minimum Node suite"
         uses: ./.github/actions/ensure-ripgrep
-
       - name: Run tests
+        working-directory: packages/server
         run: npm test
         env:
-          # #5579: arm the reverse-index drift assert (#5563) so the production
-          # assert path runs across the full server suite, not just the
-          # in-test parity oracle. Cheap O(clients × sessions) check per
-          # mutation; surfaces a desync between the per-client Sets and the
-          # sessionId→clients reverse index immediately.
           CHROXY_WS_INDEX_ASSERT: '1'
 
   changes:

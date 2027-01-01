@@ -254,7 +254,7 @@ Run one tick on demand: `launchctl kickstart gui/$UID/com.chroxy.deploy`.
 | `rolled-back to <sha12>` / `rollback completed to <sha12>` | A rollback was verified (right after a failed deploy / on a later tick). |
 | `ROLLBACK-FAILED (...)` | A rollback step failed (tree, build or verify). The rollback stays owed and the next tick retries. Go and look at launchd and the checkout. |
 | `ROLLBACK-FAILED after a failed build ...` / `... after the daemon turned ...` | The same, while restoring the tree after a failed build or a busy re-check. |
-| `refused-runtime: ...` | The build runtime, service launch resolution, or replacement runtime check failed. The reason names the repair; this refused attempt sent no restart signal and does not mark the target failed. The checkout is restored when needed, and the next tick retries. An owed rollback remains owed. Only a verified rollback to a tree predating the probe uses version-only validation; its log says so. |
+| `refused-runtime: ...` | The exact replacement executable or the deploy job's own Node.js failed preflight. Before-build refusal preserves HEAD, dependencies and the build stamp, sends no restart signal, and retries on later ticks with a visible pending state and daily reminder. A failure after build is checked again before signalling. An owed rollback stays owed; after failed health, the running server remains unhealthy until rollback succeeds. Targets without state-keeper.js in git use a clearly logged version-only check in either direction; a tracked keeper missing on disk refuses. Service Node options are not checked. |
 | `refused: ...` | Not a git checkout, dirty tree, wrong branch, unresolvable refs, or the target is not a fast-forward (diverged or ahead). Fix the checkout; the script will not. |
 | `fetch failed: ...` | `git fetch` failed (offline, auth). Retried next tick. |
 | `deploy-state.json unreadable; keeping a copy at <path>` | A corrupt state file was moved aside and treated as empty. |
@@ -278,3 +278,5 @@ launchctl kill SIGTERM gui/$UID/com.chroxy.server
 ```
 
 Resetting by hand leaves the checkout behind `origin/main`, so a running agent would deploy `main` again on its next tick; that is why it is stopped first. When you start it again, a tick that finds the daemon on the right commit but no stamp simply rebuilds (`repaired checkout ...`). If `deploy-state.json` carries a `rollbackTo` or `failedTarget` you no longer want, delete the file.
+
+A rollback to source predating this runtime preflight requires restarting the supervisor to load that older implementation.

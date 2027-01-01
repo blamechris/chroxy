@@ -47,6 +47,13 @@ describe('assert.match payload guard — verdicts are unchanged (#7401)', () => 
     )
   })
 
+  it('preserves both directions on small subjects, including Node 22.13', () => {
+    assert.match('abc', /abc/)
+    assert.doesNotMatch('abc', /xyz/)
+    assert.throws(() => assert.match('abc', /xyz/), { code: 'ERR_ASSERTION' })
+    assert.throws(() => assert.doesNotMatch('abc', /abc/), { code: 'ERR_ASSERTION' })
+  })
+
   it('a large subject that MATCHES still passes', () => {
     assert.doesNotThrow(() => assert.match(`${BIG}NEEDLE`, /NEEDLE/))
   })

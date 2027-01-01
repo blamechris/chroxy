@@ -167,14 +167,18 @@ usage() {
 
 # --- Node runtime ---------------------------------------------------------
 resolve_node_dir() {
-  local cand
+  local cand version major minor
   if [ -n "${PREVIEW_DAEMON_NODE_DIR:-}" ]; then
-    [ -x "$PREVIEW_DAEMON_NODE_DIR/node" ] || return 1
+    [ -x "$PREVIEW_DAEMON_NODE_DIR/node" ] || { echo "preview-daemon: no executable node at $PREVIEW_DAEMON_NODE_DIR/node" >&2; return 1; }
     ( cd "$PREVIEW_DAEMON_NODE_DIR" && pwd -P ); return $?
   fi
   for cand in "$(dirname "$(command -v node 2>/dev/null || echo /nonexistent/node)")" \
               /opt/homebrew/opt/node@22/bin; do
     [ -x "$cand/node" ] || continue
+    version="$(env -u NODE_OPTIONS "$cand/node" --version 2>/dev/null)" || continue
+    [[ "$version" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || continue
+    major="${BASH_REMATCH[1]}"; minor="${BASH_REMATCH[2]}"
+    (( (major == 22 && minor >= 13) || (major == 23 && minor >= 4) || major > 23 )) || continue
     ( cd "$cand" && pwd -P ); return $?
   done
   return 1

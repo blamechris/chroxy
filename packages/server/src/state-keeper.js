@@ -78,5 +78,5 @@ async function probe(args) {
 }
 
 const { report, exitCode } = await probe(process.argv.slice(2))
-process.stdout.write(JSON.stringify(report) + '\n')
+process.stdout.write('\n' + JSON.stringify(report) + '\n')
 process.exitCode = exitCode

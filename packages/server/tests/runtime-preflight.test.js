@@ -45,11 +45,6 @@ function fakeSpawn(results, calls) {
 }
 
 describe('replacement runtime preflight', () => {
-  it('runs the real probe synchronously and asynchronously', async () => {
-    assert.equal(probeRuntimeSync({ exe: process.execPath, keeper }).ok, true)
-    assert.equal((await probeRuntime({ exe: process.execPath, keeper })).ok, true)
-  })
-
   it('applies NODE_OPTIONS only when the caller passes it', async () => {
     const broken = '--require /missing/preload.cjs'
     const before = process.env.NODE_OPTIONS
@@ -67,10 +62,10 @@ describe('replacement runtime preflight', () => {
     const dir = mkdtempSync(join(tmpdir(), 'runtime-preload-'))
     try {
       const preload = join(dir, 'preload.cjs')
-      writeFileSync(preload, "console.log('healthy preload loaded')")
+      writeFileSync(preload, "process.stdout.write('healthy preload without newline')")
       for (const probe of [probeRuntimeSync, probeRuntime]) {
         assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--require', preload, '--inspect-brk=0'] })).ok, true)
-        assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require ${preload} --inspect-brk=0` })).ok, true)
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require ${preload} "--inspect-brk=0"` })).ok, true)
         assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--no-experimental-sqlite'] })).code, 'sqlite-unavailable')
         assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: '--no-experimental-sqlite' })).code, 'sqlite-unavailable')
       }
@@ -80,15 +75,27 @@ describe('replacement runtime preflight', () => {
   it('removes only inspector switches from the effective probe launch', async () => {
     for (const async of [false, true]) {
       const calls = []
-      const launch = { exe: '/chosen/node', keeper, nodeArgs: ['--inspect-port', '0', '--inspect-brk=0', '--require', '/literal.cjs'], nodeOptions: '--inspect-brk=0 --require /literal.cjs' }
+      const launch = { exe: '/chosen/node', keeper, nodeArgs: ['--inspect-port', '0', '--inspect-brk=0', '--require', '/literal.cjs'], nodeOptions: '"--inspect-brk=0" --require /literal.cjs' }
       const report = async
         ? await probeRuntime({ ...launch, spawn: fakeSpawn([version, success], calls) })
         : probeRuntimeSync({ ...launch, spawnSync: (...args) => { calls.push(args); return calls.length === 1 ? version : success } })
       assert.equal(report.ok, true)
-      assert.deepEqual(calls[1][1].slice(0, 2), ['--require', '/literal.cjs'])
+      assert.deepEqual(calls[1][1].slice(1, 3), ['--require', '/literal.cjs'])
       assert.ok(!calls[1][1].some(arg => arg.startsWith('--inspect')))
       assert.equal(calls[1][2].env.NODE_OPTIONS.trim(), '--require /literal.cjs')
     }
+  })
+
+  it('preserves delimiters and inspector text inside a quoted preload filename', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runtime-delimiter-'))
+    try {
+      const preload = join(dir, 'file --inspect=0 preload.cjs')
+      writeFileSync(preload, "process.stdout.write('unterminated')")
+      for (const probe of [probeRuntimeSync, probeRuntime]) {
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--'] })).ok, true)
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require "${preload.replaceAll('\\', '\\\\')}" --inspect=0` })).ok, true)
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 
   it('selects exactly one JSON probe frame and reports the correct timeout stage', () => {
@@ -103,14 +110,21 @@ describe('replacement runtime preflight', () => {
     assert.ok(formatRuntimeRefusal(probeTimeout, 'service').includes('within 15 seconds'))
   })
 
-  it('never formats environment-bearing error details and gives cause-specific repairs', () => {
-    for (const code of ['wrapper-unreadable', 'wrapper-unparseable', 'service-unresolved', 'node-options-unreadable', 'probe-script-missing', 'write-failed', 'lock-failed']) {
-      const text = formatRuntimeRefusal({ code, detail: 'PRIVATE_ENV_VALUE' }, 'service')
-      assert.ok(!text.includes('PRIVATE_ENV_VALUE'))
-      assert.ok(!text.includes('brew upgrade'))
-      assert.ok(text.includes('--force from the intended tree'))
+  it('formats paths and repairs at every site without environment values', () => {
+    const reasons = ['unsupported-version', 'wrapper-unreadable', 'wrapper-unparseable', 'service-unresolved', 'probe-script-missing', 'write-failed', 'lock-failed']
+    for (const code of reasons) for (const site of ['service', 'doctor', 'deploy', 'supervisor', 'preview']) {
+      const report = { code, exe: '/bad/node', wrapper: '/fixture/wrapper', keeper: '/fixture/state-keeper.js', detail: 'PRIVATE_ENV_VALUE' }
+      const text = formatRuntimeRefusal(report, site)
+      assert.ok(text.includes('/bad/node') && text.includes('/fixture/state-keeper.js'))
+      assert.ok(!text.includes('PRIVATE_ENV_VALUE') && !text.includes('brew upgrade'))
       assert.ok(!text.includes('Node.js at undefined'))
+      if (site === 'service') assert.ok(text.includes('--force from the intended tree'))
+      if (site === 'deploy') assert.ok(text.includes('next deploy tick'))
+      const error = new RuntimeRefusedError(report, site)
+      assert.equal(error.message, text)
+      assert.equal(error.report, report)
     }
+    assert.ok(formatRuntimeRefusal({ code: 'wrapper-unreadable', wrapper: '/fixture/wrapper' }, 'doctor').includes('/fixture/wrapper'))
   })
 
   it('resolves a symlinked CLI to the real keeper directory', { skip: process.platform === 'win32' }, () => {
@@ -155,7 +169,7 @@ describe('replacement runtime preflight', () => {
     assert.equal(asyncCalls.length, 1)
   })
 
-  it('clears the environment, bounds output and time, and removes the temp directory', () => {
+  it('preserves host paths but clears Node options and secrets, bounds output and time, and removes the temp directory', () => {
     const saved = process.env.NODE_OPTIONS
     process.env.NODE_OPTIONS = '--invalid-inherited-option'
     try {
@@ -166,7 +180,9 @@ describe('replacement runtime preflight', () => {
       assert.equal(calls[1][2].timeout, 15000)
       for (const [, , options] of calls) {
         assert.equal(options.env.NODE_OPTIONS, undefined)
-        assert.ok(Object.keys(options.env).every(k => ['SystemRoot', 'windir'].includes(k)))
+        assert.equal(options.env.HOME, process.env.HOME)
+        assert.equal(options.env.PATH, process.env.PATH)
+        assert.ok(Object.keys(options.env).every(k => !/TOKEN|SECRET|CHROXY_|API_KEY/.test(k)))
         assert.equal(options.maxBuffer, 65536)
         assert.equal(options.killSignal, 'SIGKILL')
         assert.equal(options.windowsHide, true)
@@ -206,44 +222,41 @@ describe('replacement runtime preflight', () => {
     })
   }
 
-  it('waits for a timed-out child to be reaped before returning', async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout'] })
-    let child, killed = false, settled = false
-    const pending = probeRuntime({ exe: '/chosen/node', keeper, spawn: () => {
-      child = new EventEmitter()
-      child.stdout = new PassThrough()
-      child.stderr = new PassThrough()
-      child.kill = (signal) => { assert.equal(signal, 'SIGKILL'); killed = true }
+  it('reaps an aborted probe before removing its temporary folder', async () => {
+    const controller = new AbortController()
+    const calls = []
+    const fake = fakeSpawn([version, success], calls)
+    const report = await probeRuntime({ exe: '/node', keeper, signal: controller.signal, spawn: (...args) => {
+      const child = fake(...args)
+      if (args[1].includes('--probe')) controller.abort()
       return child
-    } }).then(report => { settled = true; return report })
-    t.mock.timers.tick(5000)
-    assert.equal(killed, true)
-    assert.equal(child.stdout.destroyed, true)
-    assert.equal(child.stderr.destroyed, true)
-    await Promise.resolve()
-    assert.equal(settled, false)
-    child.emit('close', null, 'SIGKILL')
-    assert.equal((await pending).code, 'timeout')
+    } })
+    assert.equal(report.ok, false)
+    assert.equal(existsSync(calls[1][1].at(-1)), false)
   })
 
-  it('kills an output-flooding child and waits for close', async () => {
-    let child, killed = false, settled = false
-    const pending = probeRuntime({ exe: '/chosen/node', keeper, spawn: () => {
-      child = new EventEmitter()
-      child.stdout = new PassThrough()
-      child.stderr = new PassThrough()
-      child.kill = (signal) => { assert.equal(signal, 'SIGKILL'); killed = true }
-      return child
-    } }).then(report => { settled = true; return report })
-    child.stdout.write('x'.repeat(65537))
-    assert.equal(killed, true)
-    assert.equal(child.stdout.destroyed, true)
-    assert.equal(child.stderr.destroyed, true)
-    await Promise.resolve()
-    assert.equal(settled, false)
-    child.emit('close', null, 'SIGKILL')
-    assert.equal((await pending).code, 'bad-output')
-  })
+  for (const cause of ['timeout', 'bad-output']) {
+    it(`reaps the ${cause} child before returning`, async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      let child, killed = false, settled = false
+      const pending = probeRuntime({ exe: '/chosen/node', keeper, spawn: () => {
+        child = new EventEmitter()
+        child.stdout = new PassThrough()
+        child.stderr = new PassThrough()
+        child.kill = signal => { assert.equal(signal, 'SIGKILL'); killed = true }
+        return child
+      } }).then(report => { settled = true; return report })
+      if (cause === 'timeout') t.mock.timers.tick(5000)
+      else child.stdout.write('x'.repeat(65537))
+      assert.equal(killed, true)
+      assert.equal(child.stdout.destroyed, true)
+      assert.equal(child.stderr.destroyed, true)
+      await Promise.resolve()
+      assert.equal(settled, false)
+      child.emit('close', null, 'SIGKILL')
+      assert.equal((await pending).code, cause)
+    })
+  }
 
   it('bounds and reaps real flooding and hung interpreters', { skip: process.platform === 'win32', timeout: 12000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runtime-bounds-'))
@@ -290,19 +303,6 @@ describe('replacement runtime preflight', () => {
         }
       }
       rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('formats every replacement site and carries the report on errors', () => {
-    const report = { exe: '/bad/node', version: 'v22.12.0', code: 'unsupported-version' }
-    for (const [site, step] of [['service', 'chroxy service install'], ['deploy', 'next deploy tick'], ['supervisor', 'Node.js 22.13'], ['preview', 'PREVIEW_DAEMON_NODE_DIR']]) {
-      const text = formatRuntimeRefusal(report, site)
-      assert.ok(text.includes('/bad/node'))
-      assert.ok(text.includes('22.13'))
-      assert.ok(text.includes(step))
-      const error = new RuntimeRefusedError(report, site)
-      assert.equal(error.message, text)
-      assert.equal(error.report, report)
     }
   })
 

@@ -43,7 +43,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=362
+EXPECTED_CASES=364
 
 PASS=0
 FAIL=0
@@ -499,6 +499,14 @@ else fail "runtime driver clears caller NODE_OPTIONS" "$(cat "$WORK/check.out")"
 if ( ROOT="$REPO_ROOT"; NODE_BIN="$(dirname "$(command -v node)")"; source "$WORK/check-runtime.sh"; check_runtime "$WORK/linked-cli.js" ) >"$WORK/check.out" 2>&1; then
   pass "runtime guard finds keeper beside canonical CLI"
 else fail "runtime guard finds keeper beside canonical CLI" "$(cat "$WORK/check.out")"; fi
+
+sed -n '/^resolve_node_dir() {$/,/^}$/p' "$PD" | sed "s|/opt/homebrew/opt/node@22/bin|$WORK/resolver-good|" >"$WORK/resolve-node.sh"
+mkdir "$WORK/resolver-old" "$WORK/resolver-good"
+printf '#!/bin/sh\necho v22.12.0\n' >"$WORK/resolver-old/node"
+printf '#!/bin/sh\necho v22.13.0\n' >"$WORK/resolver-good/node"
+chmod +x "$WORK/resolver-old/node" "$WORK/resolver-good/node"
+if [ "$( PATH="$WORK/resolver-old:$PATH"; unset PREVIEW_DAEMON_NODE_DIR; source "$WORK/resolve-node.sh"; resolve_node_dir )" = "$WORK/resolver-good" ]; then pass "node resolver skips out-of-range PATH candidate"; else fail "node resolver skips out-of-range PATH candidate"; fi
+if ( PREVIEW_DAEMON_NODE_DIR="$WORK/no-node"; source "$WORK/resolve-node.sh"; resolve_node_dir ) >"$WORK/resolve.out" 2>"$WORK/resolve.err"; then fail "node resolver names an empty explicit directory"; else grep -q "$WORK/no-node/node" "$WORK/resolve.err" && pass "node resolver names an empty explicit directory" || fail "node resolver names an empty explicit directory"; fi
 
 printf '%s\n' v22.13.0 >"$WORK/runtime-version"
 cat >"$WORK/old-node/node" <<SH

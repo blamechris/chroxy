@@ -776,7 +776,7 @@ describe('the rule reads the real workflow tree, and goes red when the step is r
   it('removing the minimum-Node suite ripgrep step is reported', async () => {
     const wf = await mutated('ci.yml', [[
       '      - name: "Ensure ripgrep is installed for the minimum Node suite"\n' +
-        '        uses: ./.github/actions/ensure-ripgrep\n\n',
+        '        uses: ./.github/actions/ensure-ripgrep\n',
       '',
     ]])
     assert.deepEqual(ripgrepGaps(serverTestInvocations(wf)).missing, ['Server Tests (Minimum Node) (ci.yml)'])
