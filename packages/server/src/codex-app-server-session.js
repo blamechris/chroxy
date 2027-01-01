@@ -435,6 +435,11 @@ export class CodexAppServerSession extends BaseSession {
     // oldest first and bounded (`_abandonedNativeTurn` is the newest). Each may
     // still get its id late, from its own `turn/start` reply.
     this._abandonedNativeTurns = []
+    // #10362: an abandoned turn evicted past the cap while its id was unknown may
+    // still be running, and no later event can prove it ended. From then on a
+    // `turn/started` never names the open turn; only a turn's own turn/start
+    // reply does. It takes more than the cap of abandoned turns in a row.
+    this._unnamedAbandonedEvicted = false
     // #10361: stopped turns awaiting an identity temporarily hold new dispatch.
     this._stopIdHolds = new Set()
     // #7769 — per-TURN, and reset in sendMessage(). It used to live for the
@@ -1506,6 +1511,7 @@ export class CodexAppServerSession extends BaseSession {
     }
     const messageId = this._openTurn()
     if (typeof sendOptions.clientMessageId === 'string') this._activeTurn.clientMessageId = sendOptions.clientMessageId
+    if (Number.isSafeInteger(sendOptions.attempt) && sendOptions.attempt > 0) this._activeTurn.attempt = sendOptions.attempt
 
     // #6606 review — mirror the exec path: prepend the combined skills prefix on
     // the FIRST turn so runtime skills reach codex. An acknowledgement or a
@@ -1785,7 +1791,7 @@ export class CodexAppServerSession extends BaseSession {
         // ITS start: the open turn takes its id from its own `turn/start` reply.
         if (!t.turnId) {
           const startedId = params?.turn?.id || params?.turnId || null
-          if (this._abandonedNativeTurns.some((a) => !a.turnId)) t.startedTurnId = startedId // Stop may interrupt it
+          if (this._unnamedAbandonedEvicted || this._abandonedNativeTurns.some((a) => !a.turnId)) t.startedTurnId = startedId // Stop may interrupt it
           else t.turnId = startedId
         }
         break
@@ -1880,21 +1886,18 @@ export class CodexAppServerSession extends BaseSession {
    * it is compared here, when the notification arrives. A notification with no
    * turn id is not filtered (it is read as the open turn, as before), and
    * neither is one naming a turn when the open turn's id is not known yet and
-   * no abandoned turn matches it. Known residual: if an abandoned turn's id is
-   * never known and the open turn's id is not known yet either, that turn's
-   * completion still ends the open one; nothing names it.
+   * no abandoned turn matches it. #10352: before identification a lost reply
+   * or an evicted id can still leave attribution ambiguous. This filter does
+   * not infer how a followed turn ended from another turn's completion.
    * Returns true when the notification is consumed.
    */
   _isOtherTurnStraggler(method, params, turnId) {
     const t = this._activeTurn
     if (t.turnId === turnId) return false
-    const abandoned = this._abandonedNativeTurns.find((a) => a !== t && a.turnId === turnId)
-    const isAbandoned = !!abandoned
+    // A known mismatch is enough to keep text, tools and retry timers separate.
+    // Without an id for the open turn, only a tracked abandonment proves this.
+    if (!t.turnId && !this._abandonedNativeTurns.some(a => a !== t && a.turnId === turnId)) return false
     const terminalError = method === 'error' && !this._codexWillRetry(params, this._errorPayload(params))
-    // An unfamiliar id is only a straggler for a turn end (`turn/completed` or a
-    // terminal `error`), and only once the open turn's own id is known to differ
-    // from it. A transient error or any other notification naming one is not.
-    if (!isAbandoned && !(t.turnId && (method === 'turn/completed' || terminalError))) return false
     const tlog = this._log || log
     // A terminal `error` ends its turn: the `turn/completed` that follows is a
     // straggler too.
@@ -2662,7 +2665,7 @@ export class CodexAppServerSession extends BaseSession {
       {
         cost: null,
         duration: turn?.durationMs ?? null,
-        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+        ...(clientMessageId !== undefined ? { clientMessageId, ...(t.attempt ? { attempt: t.attempt } : {}) } : {}),
         declarationEligible: turn?.status === 'completed' && !turn?.error,
         usage,
         // #6692: single-model split (codex runs one model per session; cost
@@ -2759,6 +2762,7 @@ export class CodexAppServerSession extends BaseSession {
         const evicted = list.shift()
         this._releaseStopIdHold(evicted)
         if (evicted.turnId) this._noteNativeTurnEnded(evicted.turnId)
+        else this._unnamedAbandonedEvicted = true
       }
       this._abandonedNativeTurn = t
     }
@@ -3382,7 +3386,9 @@ export class CodexAppServerSession extends BaseSession {
       reason: 'stopped_before_ack', message: 'The turn was stopped before the provider confirmed it started.',
     })
     this.clearOutgoingQueue()
-    this.markIntentionalStop()
+    // A repeat Stop after an unnamed turn ended can still clear queued input.
+    // Only an active turn can consume the marker before the next turn fails.
+    if (this._activeTurn) this.markIntentionalStop()
     this._noteTurnStopRequested() // #9241: so a `turn/completed{interrupted}` takes the Stop path
     // Stop must not wait on a prompt: abort this turn's approval scope so a
     // pending permission_request resolves (deny → decline) immediately, instead

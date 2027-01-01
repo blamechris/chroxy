@@ -5121,6 +5121,66 @@ describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)',
     }
   })
 
+  it('#10352 another turn cannot supply tools or consume the final-text fallback', async () => {
+    const r = mkThreadRunner()
+    try {
+      const responses = capture(r.s, ['assistant_response'])
+      await r.s.sendMessage('current')
+      assert.equal(r.s._activeTurn.turnId, PARENT_TURN)
+      r.note(delta(PARENT, 'other', 'old', 'other text'))
+      r.note(itemStarted(PARENT, 'other', { type: 'commandExecution', id: 'old-tool' }))
+      r.note(itemCompleted(PARENT, 'other', { type: 'commandExecution', id: 'old-tool', aggregatedOutput: 'old' }))
+      r.note(itemCompleted(PARENT, 'other', { type: 'agentMessage', id: 'old', text: 'other text' }))
+      r.note(itemCompleted(PARENT, PARENT_TURN, { type: 'agentMessage', id: 'current', text: 'only this reply' }))
+      r.note(turnCompleted(PARENT, PARENT_TURN))
+      assert.deepEqual(r.ev.filter(([e]) => e === 'stream_delta').map(([, p]) => p.delta), ['only this reply'])
+      assert.deepEqual(responses.map(([, p]) => p.responseId), ['current'])
+      assert.deepEqual(r.names(), ['stream_start', 'stream_delta', 'stream_end', 'result'])
+    } finally { r.cleanup() }
+  })
+
+  it('#10352 a different turn cannot start or clear the current reconnect timers', async () => {
+    const r = mkThreadRunner()
+    try {
+      await r.s.sendMessage('current')
+      const timeout = r.s._resultTimeout
+      const retry = { message: 'Reconnecting... 1/5' }
+      r.note(errorNote(PARENT, 'other', retry, true))
+      assert.equal(r.s._reconnectWatchdog, null)
+      assert.equal(r.s._reconnectDeadline, null)
+      assert.equal(r.s._resultTimeout, timeout)
+      assert.ok(!r.s._endedNativeTurnIds.has('other'), 'a retry is not a terminal error')
+
+      r.note(errorNote(PARENT, PARENT_TURN, retry, true))
+      const watchdog = r.s._reconnectWatchdog
+      const deadline = r.s._reconnectDeadline
+      assert.ok(watchdog && deadline)
+      r.note(delta(PARENT, 'other', 'old', 'unrelated'))
+      assert.equal(r.s._reconnectWatchdog, watchdog)
+      assert.equal(r.s._reconnectDeadline, deadline)
+      r.note(delta(PARENT, PARENT_TURN, 'current', 'recovered'))
+      assert.equal(r.s._reconnectWatchdog, null)
+      assert.equal(r.s._reconnectDeadline, null)
+      r.note(turnCompleted(PARENT, PARENT_TURN))
+      assert.deepEqual(r.names(), ['stream_start', 'stream_delta', 'stream_end', 'result'])
+    } finally { r.cleanup() }
+  })
+
+  it('#10352 thread updates with another turn id and untagged text are still handled', async () => {
+    const r = mkThreadRunner()
+    try {
+      await r.s.sendMessage('current')
+      const total = { totalTokens: 10, inputTokens: 8, outputTokens: 2 }
+      r.note({ method: 'thread/tokenUsage/updated', params: { threadId: PARENT, turnId: 'other', tokenUsage: { total, last: total } } })
+      r.note({ method: 'model/rerouted', params: { threadId: PARENT, turnId: 'other', toModel: 'rerouted' } })
+      assert.deepEqual(r.s._threadTotals, total)
+      assert.equal(r.s.bootedModel, 'rerouted')
+      r.note(delta(PARENT, undefined, 'untagged', 'still visible'))
+      r.note(turnCompleted(PARENT, PARENT_TURN))
+      assert.deepEqual(r.ev.filter(([e]) => e === 'stream_delta').map(([, p]) => p.delta), ['still visible'])
+    } finally { r.cleanup() }
+  })
+
   // #10325 — the daemon gave up on turn A (result timeout) while codex kept
   // running it, and opened turn B. A's own `turn/completed` must not end B.
   describe('a late turn/completed from an abandoned turn (#10325)', () => {

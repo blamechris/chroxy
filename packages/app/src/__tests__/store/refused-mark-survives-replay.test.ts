@@ -415,7 +415,39 @@ describe('retry attempts from server-produced frames (#10152)', () => {
 
 
 describe('exact delivery evidence after reconnect (#10354)', () => {
-  const uncertain = (reason = 'turn_start_uncertain') => send({ type: 'input_ack', sessionId: SID, clientMessageId: 'bad', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason });
+  const uncertain = (reason = 'turn_start_uncertain') => send({ type: 'input_ack', sessionId: SID, clientMessageId: 'bad', attempt: 1, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason });
+  for (const fullHistory of [false, true]) {
+    for (const mark of [{ historySeq: 5 }, { replayed: true }]) {
+      it(`reconnect resolves only the matching result (${JSON.stringify(mark)}, full=${fullHistory})`, () => {
+        seed();
+        uncertain();
+        send({ type: 'input_ack', sessionId: SID, clientMessageId: 'newer', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' });
+        send({ type: 'history_replay_start', sessionId: SID, fullHistory, truncated: false });
+        for (const clientMessageId of [undefined, 'peer']) {
+          send({ type: 'result', sessionId: SID, messageId: 'reply', clientMessageId, ...mark });
+          expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+        }
+        send({ type: 'result', sessionId: SID, messageId: 'reply', clientMessageId: 'bad', attempt: 1, ...mark });
+        send({ type: 'history_replay_end', sessionId: SID, latestSeq: 5 });
+        expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+        uncertain();
+        send({ type: 'agent_idle', sessionId: SID, replayed: true });
+        expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+        expect(state().inputDeliveries!.bad.retrySafe).toBe(false);
+        expect(state().inputDeliveries!.newer.uncertainResolved).toBeUndefined();
+      });
+    }
+  }
+  it('a replayed result cannot resolve a later dispatch of the same id', () => {
+    seed();
+    send({ type: 'input_ack', sessionId: SID, clientMessageId: 'bad', attempt: 2, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' });
+    for (const attempt of [1, undefined]) {
+      send({ type: 'result', sessionId: SID, clientMessageId: 'bad', attempt, replayed: true });
+      expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+    }
+    send({ type: 'result', sessionId: SID, clientMessageId: 'bad', attempt: 2, replayed: true });
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+  });
   it('an older item rendered after a provisional send cannot resolve that send on its next delta', () => {
     seed();
     uncertain('admission_pending');

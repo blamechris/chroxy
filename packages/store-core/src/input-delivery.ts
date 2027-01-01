@@ -119,15 +119,16 @@ export function hasUnresolvedUncertainDeliveries(records: InputDeliveryMap | und
 }
 
 /**
- * Only an exact live client id proves this input produced output. Transcript
- * positions and replayed rows cannot identify which turn produced a response.
+ * Only an exact provider-correlated client id proves this input produced output,
+ * including when that evidence arrives on replay. Transcript positions alone
+ * cannot identify which turn produced a response.
  * Local idle/timeout/Stop state cannot prove that Codex received or ended a turn.
  */
 export function resolveUncertainDeliveries(
   records: InputDeliveryMap | undefined,
   event: Record<string, unknown>,
 ): InputDeliveryMap | undefined {
-  if (!hasUnresolvedUncertainDeliveries(records) || event.replayed === true || typeof event.historySeq === 'number') return records
+  if (!hasUnresolvedUncertainDeliveries(records)) return records
   const clientMessageId = typeof event.clientMessageId === 'string' ? event.clientMessageId : undefined
   if (!clientMessageId || (event.type !== 'stream_start' && event.type !== 'result')) return records
   let next = records!
@@ -135,6 +136,10 @@ export function resolveUncertainDeliveries(
     const record = records[id]!
     if (record.status !== 'uncertain' || record.delivery !== 'unknown' || record.uncertainResolved) continue
     if (id !== clientMessageId) continue
+    // History may describe an earlier dispatch of this same client id. Older
+    // history without a dispatch identity cannot prove the current attempt ran.
+    if ((event.replayed === true || typeof event.historySeq === 'number') && event.type === 'result'
+      && (!Number.isSafeInteger(event.attempt) || (event.attempt as number) <= 0 || event.attempt !== record.attempt)) continue
     if (next === records) next = { ...records }
     next[id] = { ...record, uncertainResolved: true }
   }
