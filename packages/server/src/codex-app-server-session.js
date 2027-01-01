@@ -1912,7 +1912,7 @@ export class CodexAppServerSession extends BaseSession {
     const last = list.findLastIndex((a) => a.turnId === turnId)
     if (last < 0) return false
     for (const older of list.splice(0, last + 1)) {
-      this._turnInterruptRequests.delete(older.turnId)
+      this._turnInterruptRequests?.delete(older.turnId)
       this._releaseStopIdHold(older)
       if (older.turnId && older.turnId !== turnId) this._noteNativeTurnEnded(older.turnId)
     }
@@ -2034,7 +2034,7 @@ export class CodexAppServerSession extends BaseSession {
   // now forgotten, with the abandoned turns older than it).
   _noteNativeTurnEnded(turnId) {
     if (typeof turnId !== 'string' || turnId === '') return false
-    this._turnInterruptRequests.delete(turnId)
+    this._turnInterruptRequests?.delete(turnId)
     this._endedNativeTurnIds.delete(turnId)
     this._endedNativeTurnIds.add(turnId)
     if (this._endedNativeTurnIds.size > MAX_ENDED_NATIVE_TURN_IDS) {
@@ -3440,7 +3440,7 @@ export class CodexAppServerSession extends BaseSession {
 
   async destroy() {
     this._destroying = true
-    this._turnInterruptRequests.clear()
+    this._turnInterruptRequests?.clear()
     this._releaseAllStopIdHolds()
     this._activeTurn?.settleAdmission?.()
     this._starting = false

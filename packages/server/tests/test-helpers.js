@@ -111,6 +111,20 @@ export async function rmDirRobustAsync(
   await _rm(dir, RM_RETRY)
 }
 
+// Context refreshes run git in the fixture directory. Windows needs those
+// reads to finish before teardown can remove the directory. Return each
+// original promise to its caller and wait for settlement only in teardown.
+export function trackContextReads(manager) {
+  const reads = []
+  const getSessionContext = manager.getSessionContext.bind(manager)
+  manager.getSessionContext = (...args) => {
+    const read = getSessionContext(...args)
+    reads.push(read.catch(() => {}))
+    return read
+  }
+  return () => Promise.all(reads)
+}
+
 // Re-export the ctx-shape assert so handler tests can guard their mocks.
 export { assertCtxShape } from '../src/ws-handler-context.js'
 

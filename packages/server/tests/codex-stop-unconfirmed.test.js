@@ -385,14 +385,19 @@ it('automatic interrupts share one in-flight RPC and suppress resends after succ
   assert.equal(h.interrupts().length, 1)
 })
 
-it('an unanswered explicit Stop does not block an automatic interrupt', async tc => {
-  const h = boot(tc)
+function deferInterrupts(tc, h) {
   const replies = [Promise.withResolvers(), Promise.withResolvers()]
   tc.after(() => replies.forEach(r => r.resolve({})))
   h.s._client.request = (method, params) => {
     h.requests.push({ method, params })
     return replies[h.interrupts().length - 1].promise
   }
+  return replies
+}
+
+it('an unanswered explicit Stop does not block an automatic interrupt', async tc => {
+  const h = boot(tc)
+  const replies = deferInterrupts(tc, h)
   const explicit = h.s._requestTurnInterrupt('native-A', { explicit: true })
   const automatic = h.s._requestTurnInterrupt('native-A')
   assert.equal(h.interrupts().length, 2)
@@ -403,6 +408,51 @@ it('an unanswered explicit Stop does not block an automatic interrupt', async tc
   assert.equal(h.interrupts().length, 2)
   replies[1].resolve({})
   await Promise.all([automatic, overlapping])
+})
+
+it('explicit Stop during an automatic interrupt sends and awaits its own RPC', async tc => {
+  const h = boot(tc)
+  const first = h.send('A')
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await first
+  const replies = deferInterrupts(tc, h)
+  const automatic = h.s._requestTurnInterrupt('native-A')
+  const tracked = h.s._turnInterruptRequests.get('native-A')
+  assert.ok(tracked)
+  const overlapping = h.s._requestTurnInterrupt('native-A')
+  assert.equal(h.interrupts().length, 1, 'another automatic interrupt shares the pending request')
+
+  let explicitSettled = false
+  const explicit = h.s.interrupt().then(() => { explicitSettled = true })
+  assert.deepEqual(h.interrupts().map(r => r.params), Array(2).fill({ threadId: 'thread', turnId: 'native-A' }))
+  assert.equal(h.s._turnInterruptRequests.get('native-A'), tracked)
+  await tick()
+  assert.equal(explicitSettled, false, 'Stop still awaits its own reply')
+  replies[1].resolve({})
+  await tick()
+  assert.equal(explicitSettled, true, 'Stop settles without the automatic reply')
+  assert.equal(h.s._turnInterruptRequests.get('native-A'), tracked, 'Stop cannot retire the automatic request')
+  replies[0].resolve({})
+  assert.deepEqual(await Promise.all([automatic, overlapping]), [true, true])
+  await explicit
+  assert.equal(h.s._turnInterruptRequests.size, 0)
+})
+
+it('a prototype fixture without an interrupt tracker still retires abandoned turns', () => {
+  const s = Object.create(CodexAppServerSession.prototype)
+  s._endedNativeTurnIds = new Set()
+  s._abandonedNativeTurns = [{ turnId: 'native-A' }, { turnId: 'native-B' }]
+  assert.equal(s._noteNativeTurnEnded('native-B'), true)
+  assert.deepEqual(s._endedNativeTurnIds, new Set(['native-A', 'native-B']))
+  assert.deepEqual(s._abandonedNativeTurns, [])
+  assert.equal(s._abandonedNativeTurn, null)
+})
+
+it('destroy still releases the client without an interrupt tracker', async tc => {
+  const { s } = boot(tc)
+  s._turnInterruptRequests = undefined
+  await s.destroy()
+  assert.equal(s._client, null)
 })
 
 for (const ending of ['active completion', 'abandoned completion', 'newer abandoned completion', 'destroy']) {

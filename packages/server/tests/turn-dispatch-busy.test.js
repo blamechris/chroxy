@@ -12,22 +12,13 @@ import { EventNormalizer } from '../src/event-normalizer.js'
 import { frameForPrincipalBroadcast } from '../src/principal-policy.js'
 import { frameForBoundClient } from '../src/outgoing-policy.js'
 import { principalClient } from './principal-test-helpers.js'
-import { RM_RETRY } from './test-helpers.js'
+import { RM_RETRY, trackContextReads } from './test-helpers.js'
 
 function boot(tc, Session = BaseSession) {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-busy-'))
   const mgr = new SessionManager({ skipPreflight: true, stateFilePath: join(dir, 'state.json') })
   const s = new Session({ cwd: dir, skillsDir: dir, repoSkillsDir: null })
-  // A result refreshes session context, which runs git with cwd = dir. Windows
-  // cannot remove a directory that a running process uses as its cwd, so the
-  // teardown waits for those reads instead of racing them.
-  const contextReads = []
-  const getSessionContext = mgr.getSessionContext.bind(mgr)
-  mgr.getSessionContext = (...args) => {
-    const read = getSessionContext(...args)
-    contextReads.push(read.catch(() => {}))
-    return read
-  }
+  const waitForContextReads = trackContextReads(mgr)
   if (Session === BaseSession) s.destroy = () => { s._destroyPendingBackgroundShells(); s.removeAllListeners() }
   const entry = { session: s, name: 'Test', cwd: dir, provider: 'codex', _bootRestoring: true }
   mgr._sessions.set('sess-1', entry)
@@ -43,7 +34,7 @@ function boot(tc, Session = BaseSession) {
   tc.after(async () => {
     mgr.destroyAll()
     normalizer.destroy()
-    await Promise.all(contextReads)
+    await waitForContextReads()
     rmSync(dir, RM_RETRY)
   })
   return { s, mgr, entry, frames, events }
