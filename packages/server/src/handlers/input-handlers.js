@@ -123,6 +123,10 @@ const MAX_CLIENT_MESSAGE_ID_LEN = 128
 export const INPUT_DEDUP_TTL_MS = 10 * 60 * 1000
 export const INPUT_DEDUP_TOMBSTONE_TTL_MS = 60 * 60 * 1000
 export const INPUT_DEDUP_MAX_PER_SESSION = 4096
+// Released refusals are kept only so a reconnecting sender can learn the
+// verdict. They never count toward admission capacity and have their own,
+// smaller bound; the oldest is dropped first when it is reached.
+export const INPUT_RELEASED_MAX_PER_SESSION = 256
 const INPUT_HASH_STRING_CHUNK_CODE_UNITS = 64 * 1024
 // IDs the clients treat specially in their stores (e.g. the "thinking"
 // placeholder shown while waiting for the first stream_delta). Never let a
@@ -371,23 +375,31 @@ function reserveInputRequest(ctx, sessionId, msg, client) {
     records = new Map()
     bySession.set(sessionId, records)
   }
+  let admitted = 0
   for (const [id, record] of records) {
-    if (now > record.tombstoneExpiresAt) records.delete(id)
+    // A released refusal is recoverable only inside the status window.
+    if (now > record.tombstoneExpiresAt || (record.released && now > record.expiresAt)) records.delete(id)
+    else if (!record.released) admitted++
   }
 
   const hash = inputPayloadHash(msg)
+  const ownerKey = inputOwnerKey(client)
   const existing = records.get(msg.clientMessageId)
   if (existing && !existing.released) {
+    // Another credential's id: refuse without any field of that record.
+    if (existing.ownerKey !== ownerKey) return { record: null, foreign: true }
     if (existing.hash !== hash) return { record: existing, mismatch: true }
     if (now > existing.expiresAt) return { record: existing, expired: true }
     return { record: existing, duplicate: true }
   }
-  if (!existing && records.size >= INPUT_DEDUP_MAX_PER_SESSION) return { record: null, capacity: true }
+  // Only admission reservations count; a released refusal (even one this send
+  // replaces) does not hold a slot.
+  if (admitted >= INPUT_DEDUP_MAX_PER_SESSION) return { record: null, capacity: true }
 
   const record = {
     sessionId,
     clientMessageId: msg.clientMessageId,
-    ownerKey: inputOwnerKey(client),
+    ownerKey,
     hash,
     // Retain only bounded identifiers, never image/text payload bytes. The
     // payload hash is sufficient for duplicate/mismatch decisions.
@@ -405,11 +417,21 @@ function releaseInputRequest(ctx, record) {
   if (!record) return
   // A definite refusal permits another explicit send, but its verdict still
   // belongs to the reconnecting sender until replacement or normal expiry.
-  if (record.finalAck) {
+  const records = getInputDedupRecords(ctx).get(record.sessionId)
+  if (record.finalAck && records?.get(record.clientMessageId) === record) {
+    if (!record.released) {
+      let released = 0
+      let oldest = null
+      for (const [id, other] of records) {
+        if (!other.released) continue
+        released++
+        oldest ??= id
+      }
+      if (released >= INPUT_RELEASED_MAX_PER_SESSION && oldest !== null) records.delete(oldest)
+    }
     record.released = true
     return
   }
-  const records = getInputDedupRecords(ctx).get(record.sessionId)
   if (records?.get(record.clientMessageId) === record) records.delete(record.clientMessageId)
   if (records?.size === 0) getInputDedupRecords(ctx).delete(record.sessionId)
 }
@@ -634,7 +656,8 @@ async function handleInput(ws, client, msg, ctx) {
   // them. Only a new request (including a released retry-safe refusal) allocates.
   const retained = getInputDedupRecords(ctx).get(targetSessionId)?.get(msg.clientMessageId)
   const now = typeof ctx.now === 'function' ? ctx.now() : Date.now()
-  const retainedRecord = retained && !retained.released && now <= retained.tombstoneExpiresAt ? retained : null
+  const retainedRecord = retained && !retained.released && now <= retained.tombstoneExpiresAt &&
+    retained.ownerKey === inputOwnerKey(client) ? retained : null
   let attempt = retainedRecord?.attempt
   function getAttempt() {
     if (retainedRecord) return retainedRecord.attempt
@@ -805,6 +828,11 @@ async function handleInput(ws, client, msg, ctx) {
   const reservation = supportsInputAck
     ? reserveInputRequest(ctx, targetSessionId, msg, client)
     : { record: null, duplicate: false }
+  if (reservation.foreign) {
+    sendInputRejectionAck(ws, ctx, targetSessionId, msg, 'payload_mismatch',
+      'This clientMessageId is already in use. Generate a new id.', attempt)
+    return
+  }
   if (reservation.mismatch) {
     sendInputAck(ws, ctx, {
       ...reservation.record,

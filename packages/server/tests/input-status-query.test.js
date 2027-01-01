@@ -4,6 +4,9 @@ import { handleSessionMessage } from '../src/ws-message-handlers.js'
 import { createMockSession, nsCtx } from './test-helpers.js'
 import { principalClient } from './principal-test-helpers.js'
 import { CodexAppServerSession, TURN_START_ADMISSION_DEADLINE_MS } from '../src/codex-app-server-session.js'
+import { WsServer } from '../src/ws-server.js'
+import { PRINCIPAL_OUTGOING_ALLOWED } from '../src/principal-policy.js'
+import { INPUT_DEDUP_MAX_PER_SESSION, INPUT_RELEASED_MAX_PER_SESSION } from '../src/handlers/input-handlers.js'
 
 function fixture(overrides = {}) {
   let now = 1_000
@@ -32,17 +35,20 @@ function fixture(overrides = {}) {
     ...overrides,
   }
   const ws = {}
+  let register = () => {}
   const query = async (who = { ...client, id: 'new' }, requests = [{ clientMessageId: 'm1' }], sessionId = 's1') => {
     const socket = {}
     querySocket = socket
+    register(socket, who)
     await handleSessionMessage(socket, who, { type: 'input_status_query', sessionId, requests }, ctx)
     return frames.filter((row) => row.ws === socket).map((row) => row.frame)
   }
   return {
     ctx, client, ws, frames, query,
     get querySocket() { return querySocket },
+    onSocket: (fn) => { register = fn },
     replaceSession: (value) => { ctx.sessions.sessionManager.getSession = (id) => id === 's1' ? { session: value, cwd: '/tmp' } : null },
-    send: () => handleSessionMessage(ws, client, { type: 'input', sessionId: 's1', data: 'hello', clientMessageId: 'm1' }, ctx),
+    send: (clientMessageId = 'm1') => handleSessionMessage(ws, client, { type: 'input', sessionId: 's1', data: 'hello', clientMessageId }, ctx),
     finish: (admission) => finish(admission),
     advance: () => { now += 101 },
   }
@@ -250,5 +256,154 @@ describe('input status recovery after reconnect', () => {
     assert.equal((await f.query(client)).length, 1)
     assert.deepEqual(await f.query({ ...client, principal: { ...client.principal, principalId: 'pr-2' } }), [])
     assert.deepEqual(await f.query({ ...client, principal: { ...client.principal, constraints: { sessionIds: ['s2'] } } }), [])
+  })
+
+  function seedAdmitted(f, count) {
+    const records = new Map()
+    for (let i = 0; i < count; i++) {
+      records.set(`seed-${i}`, { sessionId: 's1', clientMessageId: `seed-${i}`, hash: 'seed', status: 'uncertain', delivery: 'unknown', expiresAt: 1e12, tombstoneExpiresAt: 1e12 })
+    }
+    f.ctx.runtime.inputDedupRecords = new Map([['s1', records]])
+    return records
+  }
+  const capacityAcks = (f) => f.frames.filter(row => row.frame.reason === 'dedup_capacity')
+
+  it('does not let a retained refusal take an admission slot', async () => {
+    const f = fixture()
+    const records = seedAdmitted(f, INPUT_DEDUP_MAX_PER_SESSION - 1)
+    await f.send('m1')
+    f.finish(refused)
+    assert.equal(records.get('m1')?.released, true, 'the refusal stays recoverable')
+    await f.send('m2')
+    assert.deepEqual(capacityAcks(f), [], 'a new send is admitted as on main')
+    assert.equal(records.get('m2')?.released, undefined)
+    assert.equal((await f.query(f.client, [{ clientMessageId: 'm1' }]))[0]?.status, 'rejected')
+  })
+
+  it('still refuses a new send once admission reservations are full', async () => {
+    const f = fixture()
+    seedAdmitted(f, INPUT_DEDUP_MAX_PER_SESSION)
+    await f.send('m1')
+    assert.equal(capacityAcks(f).length, 1)
+  })
+
+  it('does not let a resend of a released id exceed admission capacity', async () => {
+    const f = fixture()
+    const records = seedAdmitted(f, INPUT_DEDUP_MAX_PER_SESSION - 1)
+    await f.send('m1')
+    f.finish(refused)
+    records.set('filler', { sessionId: 's1', clientMessageId: 'filler', hash: 'seed', status: 'uncertain', delivery: 'unknown', expiresAt: 1e12, tombstoneExpiresAt: 1e12 })
+    await f.send('m1')
+    assert.equal(capacityAcks(f).length, 1)
+  })
+
+  it('bounds retained refusals separately and drops the oldest first', async () => {
+    const f = fixture()
+    f.ctx.inputDedupTtlMs = 60_000
+    for (let i = 0; i <= INPUT_RELEASED_MAX_PER_SESSION; i++) {
+      await f.send(`r${i}`)
+      f.finish(refused)
+    }
+    const records = f.ctx.runtime.inputDedupRecords.get('s1')
+    const released = [...records.values()].filter(record => record.released)
+    assert.equal(released.length, INPUT_RELEASED_MAX_PER_SESSION)
+    assert.equal(records.has('r0'), false)
+    assert.equal(records.get(`r${INPUT_RELEASED_MAX_PER_SESSION}`)?.released, true)
+  })
+
+  it('forgets a retained refusal when its recovery window ends', async () => {
+    const f = fixture()
+    await f.send('m1')
+    f.finish(refused)
+    f.advance()
+    await f.send('m2')
+    assert.equal(f.ctx.runtime.inputDedupRecords.get('s1').has('m1'), false)
+  })
+
+  // The production outbound choke point (WsServer._send and its connection
+  // check), in place of the fixture's pass-through send.
+  function productionSend(f, { live = () => true, principalState = () => 'live' } = {}) {
+    const server = Object.create(WsServer.prototype)
+    server.clients = new Map([[f.ws, f.client]])
+    server.sessionManager = f.ctx.sessions.sessionManager
+    server._principalLeases = null
+    server._pairingManager = { isSessionTokenLive: (credential) => live(credential) }
+    server._principalState = (client) => principalState(client)
+    server._clientSend = (ws, _client, frame) => { if (!ws.closed) f.frames.push({ ws, frame }); return true }
+    server._endCredentialConnection = (ws) => { ws.closed = true }
+    f.ctx.transport.send = (ws, frame) => server._send(ws, frame)
+    f.ctx.transport.isConnectionAuthorized = (client) => server._isConnectionAuthorized(client)
+    f.onSocket((socket, who) => server.clients.set(socket, who))
+    return server
+  }
+
+  it('delivers a recovered acknowledgement to a bound paired client through the production send', async () => {
+    const f = fixture({ isPrimaryToken: false, pairingCredential: 'cred-a', boundSessionId: 's1' })
+    productionSend(f)
+    await f.send()
+    f.ws.closed = true
+    f.finish(uncertain)
+    const acks = await f.query()
+    assert.equal(acks.length, 1)
+    assert.equal(acks[0].type, 'input_ack')
+    assert.equal(acks[0].status, 'uncertain')
+  })
+
+  it('suppresses a delayed recovered acknowledgement once the pairing credential is no longer live', async () => {
+    let live = true
+    const f = fixture({ isPrimaryToken: false, pairingCredential: 'cred-a', boundSessionId: 's1' })
+    productionSend(f, { live: () => live })
+    await f.send()
+    f.ws.closed = true
+    assert.deepEqual(await f.query(), [])
+    const socket = f.querySocket
+    live = false
+    f.finish(uncertain)
+    assert.deepEqual(f.frames.filter(row => row.ws === socket), [])
+    assert.equal(socket.closed, true, 'the production check also ends the stale connection')
+  })
+
+  it('filters a recovered acknowledgement for a principal through frameForPrincipal', async () => {
+    let state = 'live'
+    const f = fixture()
+    productionSend(f, { principalState: () => state })
+    await f.send()
+    f.ws.closed = true
+    // Principal input is gated elsewhere, so seed ownership to reach the read path.
+    f.ctx.runtime.inputDedupRecords.get('s1').get('m1').ownerKey = 'principal:pr-1'
+    const granted = principalClient({ id: 'p-granted', clientCapabilities: f.client.clientCapabilities, principal: { constraints: { sessionIds: ['s1'] } } })
+    assert.deepEqual(await f.query(granted), [])
+    const socket = f.querySocket
+    f.finish(uncertain)
+    const acks = f.frames.filter(row => row.ws === socket).map(row => row.frame)
+    assert.equal(acks.length, 1)
+    for (const key of Object.keys(acks[0])) assert.ok(PRINCIPAL_OUTGOING_ALLOWED.input_ack.includes(key), key)
+    const narrow = principalClient({ id: 'p-narrow', clientCapabilities: f.client.clientCapabilities, principal: { constraints: { sessionIds: ['s2'] } } })
+    assert.deepEqual(await f.query(narrow), [])
+    state = 'revoked'
+    assert.deepEqual(await f.query(granted), [])
+  })
+
+  it('refuses another credential\'s input id without any field of the retained record', async () => {
+    const f = fixture({ isPrimaryToken: false, pairingCredential: 'cred-a' })
+    await f.send()
+    f.finish({ status: 'accepted', delivery: 'dispatch_started' })
+    const record = structuredClone({ ...f.ctx.runtime.inputDedupRecords.get('s1').get('m1'), statusQueries: undefined, finalAck: undefined })
+    const other = {}
+    const sendAs = (who, socket) => handleSessionMessage(socket, who, { type: 'input', sessionId: 's1', data: 'hello', clientMessageId: 'm1' }, f.ctx)
+    await sendAs({ ...f.client, id: 'b', pairingCredential: 'cred-b' }, other)
+    const acks = f.frames.filter(row => row.ws === other).map(row => row.frame)
+    assert.equal(acks.length, 1)
+    assert.equal(acks[0].status, 'rejected')
+    assert.equal(acks[0].reason, 'payload_mismatch')
+    assert.equal(acks[0].acceptedAt, undefined)
+    assert.notEqual(acks[0].attempt, record.attempt)
+    const after = f.ctx.runtime.inputDedupRecords.get('s1').get('m1')
+    assert.equal(after.delivery, 'dispatch_started')
+    assert.equal(after.attempt, record.attempt)
+    // The same credential on another device still deduplicates.
+    const same = {}
+    await sendAs({ ...f.client, id: 'a2' }, same)
+    assert.equal(f.frames.find(row => row.ws === same)?.frame.status, 'duplicate')
   })
 })
