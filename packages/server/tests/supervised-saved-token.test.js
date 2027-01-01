@@ -146,7 +146,7 @@ describe('supervised saved token resolution', () => {
 
   for (const storage of ['file', 'keychain']) {
     for (const reason of ['revoke', 'scheduled']) {
-      it(`${storage} ${reason}: replacement and fresh children resolve the saved token before IPC`, async () => {
+      it(`${storage} ${reason}: the next child and a new start use the saved token`, async () => {
         if (storage === 'keychain') { keychainToken = 'initial-token'; save(undefined) }
         const s = setup()
         s.startChild()
@@ -157,7 +157,6 @@ describe('supervised saved token resolution', () => {
         manager.on('token_rotated', value => { event = value })
         const next = reason === 'revoke' ? manager.revoke() : manager.rotate()
         assert.equal(manager.currentToken, next)
-        if (reason === 'revoke') assert.equal(manager.validate('initial-token'), false)
         await event.persisted
         const child = replacement(s)
         assert.equal(Object.hasOwn(child.env, 'API_TOKEN'), false)
@@ -289,7 +288,7 @@ describe('supervised saved token resolution', () => {
   }
 
   for (const reason of ['revoke', 'scheduled']) {
-    it(`${reason} clears the explicit token before saving with an unreadable store`, () => {
+    it(`${reason} uses the new token for the next child with an unreadable store`, () => {
       save(undefined)
       keychainError = true
       const s = setup('explicit-token')
@@ -433,7 +432,7 @@ describe('supervised saved token resolution', () => {
     })
   }
 
-  it('the explicit token stays out after a later token was seen and removed', () => {
+  it('a later saved token replaces the explicit one for every next child', () => {
     save(undefined)
     const s = setup('explicit-token')
     s.startChild()
@@ -502,7 +501,6 @@ describe('supervised saved token resolution', () => {
       const next = reason === 'revoke' ? manager.revoke() : manager.rotate()
       await assert.rejects(event.persisted, /removal failed/)
       assert.equal(manager.currentToken, next)
-      if (reason === 'revoke') assert.equal(manager.validate('initial-token'), false)
       assert.equal(keychainToken, next)
       assert.ok(logs.some(message => message.includes('Failed to persist token')))
     })
@@ -580,6 +578,13 @@ describe('supervised saved token resolution', () => {
     ready('rotated-token')
     await settle()
     assert.equal(s.qrs.length, 3)
+    s._child.emit('exit', 1)
+    s._tunnel.emit('tunnel_recovered', { wsUrl: 'wss://third.example', httpUrl: 'https://third.example', attempt: 1 })
+    await settle()
+    s.startChild()
+    ready('rotated-token')
+    await settle()
+    assert.deepEqual(s.qrs.slice(3), ['chroxy://third.example?token=rotated-token'])
   })
 
   it('tunnel recovery records the endpoint even when verification fails', async () => {

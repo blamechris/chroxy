@@ -491,6 +491,8 @@ export class Supervisor extends EventEmitter {
         this._tunnelDegraded = false
         this._publishDiscovery()
         process.stdout.write('\nNew tunnel URL:\n\n')
+        // Without a ready child there is nothing to show yet; its next ready shows the new URL.
+        if (!this._childReady) this._shownToken = null
         await this._showCurrentConnection()
         process.stdout.write(`\n   URL:   ${this._urlForStdout(newWsUrl)}\n`)
         process.stdout.write('\n')
