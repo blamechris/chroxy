@@ -105,11 +105,14 @@ function removeRecordedConnectionInfo(pid, publication) {
     const stat = lstatSync(path, { bigint: true })
     if (publication && (stat.dev !== publication.dev || stat.ino !== publication.ino || stat.mtimeNs !== publication.mtimeNs)) return
     unlinkSync(path)
-  } catch {}
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return err
+  }
 }
 
 // A matching PID alone could be a previous process with a reused PID.
+// Returns the error when this process's own record could not be removed.
 export function removeConnectionInfo(pid) {
   const publication = publications.get(getConnectionInfoPath())
-  if (publication) removeRecordedConnectionInfo(pid, publication)
+  return publication ? removeRecordedConnectionInfo(pid, publication) : undefined
 }

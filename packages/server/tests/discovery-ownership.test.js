@@ -151,7 +151,7 @@ describe('discovery ownership wiring', () => {
     display.wireReRenderListeners()
     assert.equal(existsSync(conn()), false, 'child never publishes before ready')
     assert.equal(existsSync(pid()), false)
-    channel.ready()
+    child.emit('message', { type: 'ready', ...channel.ready() })
     const check = (host, token) => {
       const info = read()
       assert.equal(info.pid, process.pid)
@@ -228,6 +228,53 @@ describe('discovery ownership wiring', () => {
       rename.mock.restore()
       syncBuiltinESMExports()
     }
+  })
+
+  for (const which of ['connection file', 'PID file']) {
+    it(`a publish retry leaves the ${which} of another owner alone`, async () => {
+      const s = setup()
+      s._publishRetryMs = 20
+      await s.start()
+      mkdirSync(conn())
+      s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
+      rmSync(conn(), { recursive: true })
+      const other = '{"pid":98765}'
+      if (which === 'PID file') writeFileSync(pid(), '98765')
+      else writeFileSync(conn(), other)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      if (which === 'PID file') {
+        assert.equal(readFileSync(pid(), 'utf8'), '98765')
+        assert.equal(existsSync(conn()), false)
+      } else {
+        assert.equal(readFileSync(conn(), 'utf8'), other)
+      }
+    })
+  }
+
+  it('a publish retry waits while a file cannot be read', async () => {
+    const s = setup()
+    s._publishRetryMs = 20
+    await s.start()
+    mkdirSync(conn())
+    s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    rmSync(conn(), { recursive: true })
+    await until(() => existsSync(conn()))
+    assert.equal(read().apiToken, 'initial-test-token')
+  })
+
+  it('reports when the earlier record cannot be removed', async () => {
+    writeConnectionInfo({ pid: process.pid, apiToken: 'initial-test-token' })
+    const unlink = mock.method(fs, 'unlinkSync', () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) })
+    syncBuiltinESMExports()
+    try {
+      assert.equal(removeConnectionInfo(process.pid).code, 'EACCES')
+    } finally {
+      unlink.mock.restore()
+      syncBuiltinESMExports()
+    }
+    assert.equal(removeConnectionInfo(process.pid), undefined)
+    assert.equal(removeConnectionInfo(process.pid), undefined, 'a missing record is not a failure')
   })
 
   it('a child exit cancels a pending publish retry', async () => {
@@ -358,15 +405,12 @@ describe('discovery ownership wiring', () => {
   it('new child bridges an old parent, including its stale-token recovery write', async () => {
     const parentPid = 23456
     writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://old.example', httpUrl: 'https://old.example', apiToken: 'old-token' })
-    const sent = []
-    const channel = createChildDiscovery({ env: {}, parentPid, send: (msg) => sent.push(msg) })
+    const channel = createChildDiscovery({ env: {}, parentPid, send() {} })
     closers.push(() => channel.close())
     const info = { pid: process.pid, port: 54321, apiToken: 'rotated-token', connectionUrl: 'chroxy://localhost:54321?pair=PAIRCODE&key=identity' }
     channel.publish(info)
     assert.equal(read().apiToken, 'old-token', 'no early child write')
-    channel.ready()
-    assert.equal(sent[0].type, 'ready')
-    assert.equal(sent[0].discoveryProtocol, undefined, 'old parent has not negotiated ownership')
+    assert.equal(channel.ready().discoveryProtocol, undefined, 'old parent has not negotiated ownership')
     assert.equal(read().apiToken, 'rotated-token')
     assert.equal(read().pid, parentPid)
     assert.equal(read().connectionUrl, 'chroxy://old.example?pair=PAIRCODE&key=identity')
@@ -474,7 +518,7 @@ describe('discovery ownership wiring', () => {
     const display = new StartupDisplay({ supervised: true, apiToken: 'child-token', port: 54321, logger: { info() {} } })
     closers.push(() => display._discovery.close())
     await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
-    display.notifyReady()
+    display.discoveryReady()
     assert.equal(watcherTimers.length, 1, 'old parent installs the child bridge watcher')
     const timer = watcherTimers[0]
     assert.equal(clearedTimers.has(timer), false)

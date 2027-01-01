@@ -112,7 +112,7 @@ export class StartupDisplay {
     this._currentTunnelMode = 'none'
   }
 
-  notifyReady() { this._discovery?.ready() }
+  discoveryReady() { return this._discovery?.ready() }
 
   get currentWsUrl() { return this._currentWsUrl }
   set currentWsUrl(v) { this._currentWsUrl = v }

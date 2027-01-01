@@ -124,7 +124,9 @@ async function main() {
   }
 
   // Notify supervisor that we're ready
-  refs?.startupDisplay?.notifyReady()
+  if (process.send) {
+    process.send({ type: 'ready', ...refs?.startupDisplay?.discoveryReady() })
+  }
 }
 
 /**

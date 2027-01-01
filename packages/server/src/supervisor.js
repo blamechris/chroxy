@@ -151,10 +151,31 @@ export class Supervisor extends EventEmitter {
       }))
     } catch (err) {
       this._log.error(`Failed to publish connection info: ${err?.message || err}`)
-      removeConnectionInfo(process.pid)
-      this._publishRetryTimer = setTimeout(() => this._publishDiscovery(), this._publishRetryMs)
-      this._publishRetryTimer.unref?.()
+      const removeErr = removeConnectionInfo(process.pid)
+      if (removeErr) this._log.error(`Failed to remove the earlier connection info: ${removeErr.message}`)
+      this._schedulePublishRetry()
     }
+  }
+
+  _schedulePublishRetry() {
+    this._publishRetryTimer = setTimeout(() => {
+      const owner = this._discoveryOwner()
+      if (owner === 'free') this._publishDiscovery()
+      else if (owner === 'unknown') this._schedulePublishRetry()
+      // Another process published in the meantime: its files stay.
+    }, this._publishRetryMs)
+    this._publishRetryTimer.unref?.()
+  }
+
+  // 'free' when both files are missing or carry this supervisor's PID.
+  _discoveryOwner() {
+    const own = String(process.pid)
+    const pids = [
+      readBoundedFile(this._pidFilePath),
+      readBoundedJson(getConnectionInfoPath()),
+    ].map((r) => r.state === 'none' ? own : r.state === 'ok' ? String(r.value ? r.value.pid : r.raw.trim()) : null)
+    if (pids.some((pid) => pid !== null && pid !== own)) return 'other'
+    return pids.includes(null) ? 'unknown' : 'free'
   }
 
   // Writes the PID file unless the one this supervisor wrote is still in place.

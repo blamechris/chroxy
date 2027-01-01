@@ -55,13 +55,14 @@ export function createChildDiscovery({ env = process.env, send = process.send?.b
       if (parentPublishes) send({ type: 'connection_info', info })
       else updateLegacy()
     },
+    // Returns what the child adds to its ready message.
     ready() {
       ready = true
       if (!parentPublishes) {
         updateLegacy()
         stopWatching = watchDiscovery(updateLegacy)
       }
-      send?.({ type: 'ready', discoveryProtocol: parentPublishes ? DISCOVERY_PROTOCOL : undefined, connectionInfo: current })
+      return { discoveryProtocol: parentPublishes ? DISCOVERY_PROTOCOL : undefined, connectionInfo: current }
     },
     close() { stopWatching?.() },
   }
