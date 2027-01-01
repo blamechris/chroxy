@@ -21,6 +21,8 @@ function createMockCtx(sessionManager, opts = {}) {
   return nsCtx({
     sessionManager,
     broadcast: broadcastSpy,
+    // The input echo is session-scoped (#10392); record it on the same spy.
+    broadcastToSession: (_sid, msg, filter) => broadcastSpy(msg, filter),
     send: sendSpy,
     updatePrimary: updatePrimarySpy,
     getPrimary: (sid) => primaryMap.get(sid),
@@ -67,7 +69,8 @@ describe('cross-device input echo (#1119)', () => {
 
       // Filter should exclude the sending client
       assert.equal(filterFn({ id: 'client-A' }), false)
-      assert.equal(filterFn({ id: 'client-B' }), true)
+      assert.equal(filterFn({ id: 'client-B', activeSessionId: 'sess-1' }), true)
+      assert.equal(filterFn({ id: 'client-B', activeSessionId: 'sess-2' }), false)
     })
 
     it('does not broadcast for empty messages', async () => {
@@ -197,7 +200,7 @@ describe('cross-device input echo (#1119)', () => {
 
       // Filter excludes sending client
       assert.equal(filterFn({ id: 'client-X' }), false)
-      assert.equal(filterFn({ id: 'client-Y' }), true)
+      assert.equal(filterFn({ id: 'client-Y', activeSessionId: 'default' }), true)
     })
 
     it('does not broadcast for empty messages', () => {

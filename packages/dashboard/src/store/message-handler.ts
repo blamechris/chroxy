@@ -23,6 +23,7 @@ import {
   consoleAlert, noopHaptic, noopPush, createStorageAdapter,
   utf16Prefix,
   resolveSessionId,
+  isServerAssignedMessageId,
   handleUserInput as sharedUserInput,
   handleMessage as sharedMessageHandler,
   // #7603: shared release path for the container-lost state (see `case 'result'`).
@@ -2588,6 +2589,8 @@ function handleEvaluatorClarify(msg: Record<string, unknown>, get: MsgGet, _set:
   if (!targetId || !get().sessionStates[targetId]) return;
 
   const pending: PendingEvaluatorClarify = {
+    ...(typeof msg.messageId === 'string' && msg.messageId ? { messageId: msg.messageId } : {}),
+    ...(typeof msg.attempt === 'number' && Number.isSafeInteger(msg.attempt) && msg.attempt > 0 ? { attempt: msg.attempt } : {}),
     evaluatorIterationId,
     evaluatorIteration,
     originalDraft,
@@ -2601,6 +2604,18 @@ function handleEvaluatorClarify(msg: Record<string, unknown>, get: MsgGet, _set:
     if (state.pendingEvaluatorClarify?.evaluatorIterationId === evaluatorIterationId) return {};
     return { pendingEvaluatorClarify: pending };
   });
+}
+
+// Missing identity or an evicted anchor cannot prove that the question was answered.
+export function clarifyAnsweredInHistory(ss: SessionState): boolean {
+  const pending = ss.pendingEvaluatorClarify;
+  if (!pending?.messageId) return false;
+  const held = ss.messages.findIndex((m) => m.type === 'user_input' && m.id === pending.messageId
+    && (pending.attempt === undefined || m.attempt === pending.attempt));
+  return held !== -1 && ss.messages.slice(held + 1).some(
+    (m) => m.type === 'user_input' && !m.notSent && m.source !== 'daemon'
+      && !isServerAssignedMessageId(m.id),
+  );
 }
 
 // #3298: community skill is awaiting first-activation trust grant. Add
@@ -6744,6 +6759,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             return withNotice ? { messages: withNotice as SessionState['messages'] } : {};
           });
         }
+        // #10392: the echo that retires a clarify card only reaches viewers of the
+        // session, so one answered while this client was away shows up only here.
+        // While another replay is open the list can hold the history twice; wait for the last end.
+        if (endTargetId && !isSessionReplaying(endTargetId)) {
+          updateSession(endTargetId, (ss) =>
+            clarifyAnsweredInHistory(ss) ? { pendingEvaluatorClarify: null } : {});
+        }
         // Mark replayed prompts as answered — the premise being that any prompt
         // in history has already been resolved by the server.
         //
@@ -6783,7 +6805,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!userInput) break;
       // #8301: the daemon wrote this turn (the CI wake), not a person. Optional on
       // the wire: absent for typed input and for an older server.
-      const fromDaemon = msg.source === 'daemon';
+      const fromDaemon = msg.source === 'daemon' || isServerAssignedMessageId(userInput.chatMessage.id);
       // Write user message to terminal buffer for Output view. `appendTerminalData`
       // writes to the ACTIVE session's buffer whatever session the input belongs
       // to, so a turn for a background session (a wake, or another client typing
@@ -6805,7 +6827,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         };
         // A daemon turn answers nothing: the server still holds the clarify
         // question, so the card must stay until a person responds to it.
-        if (ss.pendingEvaluatorClarify && !fromDaemon) patch.pendingEvaluatorClarify = null;
+        const pending = ss.pendingEvaluatorClarify;
+        const isHeldInput = pending?.messageId === userInput.chatMessage.id
+          && (pending.attempt === undefined || pending.attempt === userInput.chatMessage.attempt);
+        if (pending && !fromDaemon && !isHeldInput) patch.pendingEvaluatorClarify = null;
         return patch;
       });
       break;
