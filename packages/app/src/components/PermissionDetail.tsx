@@ -13,6 +13,7 @@ import {
   ASK_USER_QUESTION_TOOL,
   readAskUserQuestions,
   askUserQuestionHeadline,
+  utf16Prefix,
 } from '@chroxy/store-core';
 import { ChatMessage } from '../store/types';
 import { ICON_CHECK, ICON_CLOSE } from '../constants/icons';
@@ -575,7 +576,7 @@ export function getPermissionSummary(tool?: string, toolInput?: Record<string, u
 
   if (name === 'bash' && typeof toolInput?.command === 'string') {
     const cmd = toolInput.command.length > 40
-      ? toolInput.command.slice(0, 40) + '...'
+      ? utf16Prefix(toolInput.command, 40) + '...'
       : toolInput.command;
     return `Bash(${cmd})`;
   }
@@ -599,9 +600,9 @@ export function getPermissionSummary(tool?: string, toolInput?: Record<string, u
     }
   }
   if (name === 'websearch' && typeof toolInput?.query === 'string') {
-    const q = (toolInput.query as string).length > 30
-      ? (toolInput.query as string).slice(0, 30) + '...'
-      : toolInput.query as string;
+    const q = toolInput.query.length > 30
+      ? utf16Prefix(toolInput.query, 30) + '...'
+      : toolInput.query;
     return `WebSearch(${q})`;
   }
   if (name === 'task') {
@@ -611,7 +612,7 @@ export function getPermissionSummary(tool?: string, toolInput?: Record<string, u
         ? toolInput.description as string
         : null;
     if (prompt) {
-      const preview = prompt.length > 30 ? prompt.slice(0, 30) + '...' : prompt;
+      const preview = prompt.length > 30 ? utf16Prefix(prompt, 30) + '...' : prompt;
       return `Task(${preview})`;
     }
     return 'Task';
