@@ -123,6 +123,7 @@ import {
   setPendingPairingIdentityKey,
   setPendingPairingId,
   resetReplayFlags,
+  clearPendingCompletionMarks,
   clearPermissionSplits,
   clearTerminalWriteBatching,
   appendPendingTerminalWrite,
@@ -2199,6 +2200,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   discardCachedState: () => {
     _cacheLoadGeneration++;
     discardCachedStateStorage();
+    clearPendingCompletionMarks();
     set({
       terminalBuffer: '',
       terminalRawBuffer: '',
