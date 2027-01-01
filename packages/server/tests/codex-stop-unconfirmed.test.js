@@ -304,3 +304,98 @@ it('an active Stop hold prevents dequeue and message_dequeued churn until releas
   await tick()
   assert.equal(dequeued.length, 1)
 })
+
+// D3: deduplication is for automatic late identification, never a fresh Stop.
+it('a failed interrupt permits an explicit Stop retry on the same native id', async tc => {
+  const h = boot(tc)
+  const first = h.send('A')
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await first
+  const request = h.s._client.request
+  h.s._client.request = (method, params) => {
+    if (method !== 'turn/interrupt') return request(method, params)
+    h.requests.push({ method, params })
+    if (h.interrupts().length === 1) return Promise.reject(Object.assign(new Error('temporary refusal'), { jsonRpcCode: -32603 }))
+    return Promise.resolve({})
+  }
+  await h.s.interrupt()
+  assert.equal(h.s._interruptedNativeTurnIds.has('native-A'), false, 'failure must permit automatic retry too')
+  await h.s.interrupt()
+  assert.equal(h.interrupts().length, 2)
+  await h.s.interrupt()
+  assert.equal(h.interrupts().length, 3, 'an explicit Stop retries even a previously successful RPC')
+  await h.s._requestTurnInterrupt('native-A')
+  assert.equal(h.interrupts().length, 3, 'automatic late adoption/reply remains deduplicated')
+})
+
+it('overlapping explicit Stops send at most one interrupt at a time', async tc => {
+  const h = boot(tc)
+  const first = h.send('A')
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await first
+  const pending = Promise.withResolvers()
+  h.s._client.request = (method, params) => { h.requests.push({ method, params }); return pending.promise }
+  const stop1 = h.s.interrupt()
+  const stop2 = h.s.interrupt()
+  assert.equal(h.interrupts().length, 1)
+  pending.resolve({})
+  await Promise.all([stop1, stop2])
+})
+
+// D4: ambiguity is withheld only while Stop's bounded identity hold is live.
+it('ambiguous older timed-out activity resumes after the Stop hold expires', async tc => {
+  const h = boot(tc)
+  h.send('older')
+  h.s._failTurn('result timeout')
+  h.send('A')
+  await h.s.interrupt()
+  const before = h.events.length
+  h.note('turn/started', 'native-older')
+  h.note('item/agentMessage/delta', 'native-older', { delta: 'ambiguous' })
+  assert.equal(h.s._activeTurn, null, 'ambiguous activity stays quiet during the hold')
+  assert.equal(h.events.length, before)
+  tc.mock.timers.tick(DEADLINE)
+  await tick()
+  assert.equal(h.s._stopIdHolds.size, 0)
+  h.note('turn/started', 'native-older')
+  h.note('item/agentMessage/delta', 'native-older', { delta: 'older legitimate progress' })
+  assert.equal(h.s._activeTurn?.turnId, 'native-older', 'normal #8710 following resumes after expiry')
+  assert.ok(h.events.some(e => e.event === 'stream_delta' && e.data.delta === 'older legitimate progress'))
+})
+
+// D6: keep the bounded native-id dedup from corrective 1b.
+it('automatic interrupts retain at most 512 ids and deduplicate retained ids', async tc => {
+  const h = boot(tc)
+  for (let i = 0; i < 2000; i++) await h.s._requestTurnInterrupt(`id-${i}`)
+  assert.ok(h.s._interruptedNativeTurnIds.size <= 512)
+  const before = h.interrupts().length
+  await h.s._requestTurnInterrupt('id-1999')
+  assert.equal(h.interrupts().length, before)
+})
+
+
+it('automatic late identification retries after a refused interrupt, then deduplicates success', async tc => {
+  const h = boot(tc)
+  const first = h.send('A')
+  await h.s.interrupt()
+  const request = h.s._client.request
+  h.s._client.request = (method, params) => {
+    if (method !== 'turn/interrupt') return request(method, params)
+    h.requests.push({ method, params })
+    return h.interrupts().length === 1
+      ? Promise.reject(Object.assign(new Error('temporary refusal'), { jsonRpcCode: -32603 }))
+      : Promise.resolve({})
+  }
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await first
+  await tick()
+  assert.equal(h.s._interruptedNativeTurnIds.has('native-A'), false)
+  h.note('item/agentMessage/delta', 'native-A', { delta: 'retry identification' })
+  await tick()
+  assert.equal(h.interrupts().length, 2)
+  h.note('turn/started', 'native-A')
+  h.note('item/agentMessage/delta', 'native-A', { delta: 'discard' })
+  await tick()
+  assert.equal(h.interrupts().length, 2)
+  assert.equal(h.events.filter(e => e.event === 'stream_delta').length, 0)
+})

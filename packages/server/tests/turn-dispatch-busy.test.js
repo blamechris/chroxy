@@ -157,3 +157,20 @@ it('a silent clear queued before removal does not publish after teardown', async
   assert.equal(h.frames.length, 0)
   h.s.destroy()
 })
+
+// D1 (D5 control): an unrelated error must not consume the silent exit refresh.
+for (const secondSend of [false, true]) {
+  it(`pending BYOK preparation refusal publishes idle after nonterminal error=${secondSend}`, async () => {
+    const { byokPreparationFrames } = await import('./helpers/byok-preparation-frames.js')
+    const h = await byokPreparationFrames({ secondSend })
+    assert.equal(h.isRunning, false)
+    const lists = h.frames.filter(f => f.type === 'session_list')
+    assert.equal(lists.length, secondSend ? 2 : 1)
+    if (secondSend) {
+      assert.equal(lists[0].sessions[0].isBusy, true, 'nonterminal Already processing error cannot end preparation')
+      assert.equal(h.events.filter(e => e === 'error').length, 1)
+    }
+    assert.equal(lists.at(-1).sessions[0].isBusy, false, 'silent refusal must refresh watching clients to idle')
+    assert.equal(h.frames.slice(h.pendingFrames).filter(f => f.type === 'session_list').length, 1)
+  })
+}

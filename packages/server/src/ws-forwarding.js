@@ -369,7 +369,9 @@ function setupSessionForwarding(normalizer, ctx) {
       return
     }
 
-    if (event === 'result' || event === 'stopped' || event === 'error') dispatchAwaitingEnd.delete(sessionId)
+    // An error may leave preparation running (for example, a second send while
+    // prompts/get is pending). Its later false edge must still refresh idle.
+    if (event === 'result' || event === 'stopped') dispatchAwaitingEnd.delete(sessionId)
 
     // Sidebar activity feed: lightweight status broadcast to ALL authenticated clients.
     // #7393: not for a `late` thinking stream_start (claude-tui shows a reasoning

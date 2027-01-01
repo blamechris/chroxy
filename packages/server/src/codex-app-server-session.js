@@ -427,6 +427,7 @@ export class CodexAppServerSession extends BaseSession {
     // `error`); a notification still naming one is a straggler, not a live turn.
     this._endedNativeTurnIds = new Set()
     this._interruptedNativeTurnIds = new Set()
+    this._turnInterruptRequests = new Map()
     // #10245 — the last turn the daemon gave up on without codex ending it (a
     // timeout, a stall, a lost acknowledgement). Codex may still be running it.
     this._abandonedNativeTurn = null
@@ -1937,26 +1938,39 @@ export class CodexAppServerSession extends BaseSession {
     this._releaseStopIdHold(turn)
   }
 
-  // #10361: write the interrupt exactly once, before releasing queued work. A
-  // late reply after native end, eviction or teardown must never stop a new turn.
+  // #10361: send the interrupt before releasing queued work; failed requests
+  // may retry on later identification. A late reply after native end, eviction
+  // or teardown must never stop a new turn.
   _interruptStoppedAbandoned(turn) {
     if (this._destroying || !this._client || !turn?.stopRequested || !turn.turnId ||
         turn.stopInterruptSent || !this._abandonedNativeTurns.includes(turn) ||
         this._endedNativeTurnIds.has(turn.turnId)) return
     turn.stopInterruptSent = true
-    this._requestTurnInterrupt(turn.turnId)
+    this._requestTurnInterrupt(turn.turnId).then(sent => {
+      if (!sent) turn.stopInterruptSent = false
+    })
     this._releaseStopIdHold(turn)
   }
 
-  async _requestTurnInterrupt(turnId) {
-    // Objects may be abandoned more than once after the identity hold expires
-    // (#10352). Deduplicate by native id as well as by stopped-turn object.
-    const sent = this._interruptedNativeTurnIds ??= new Set()
-    if (sent.has(turnId)) return
+  async _requestTurnInterrupt(turnId, { explicit = false } = {}) {
+    // Automatic late-adoption/reply paths deduplicate successful requests by id
+    // (#10352). A fresh Stop always retries, with at most one RPC in flight.
+    const pending = this._turnInterruptRequests
+    if (pending.has(turnId)) return pending.get(turnId)
+    const sent = this._interruptedNativeTurnIds
+    if (!explicit && sent.has(turnId)) return true
     sent.add(turnId)
     if (sent.size > MAX_ENDED_NATIVE_TURN_IDS) sent.delete(sent.values().next().value)
-    try { await this._client.request('turn/interrupt', { threadId: this._threadId, turnId }) }
-    catch (err) { (this._log || log).debug(`turn/interrupt failed: ${err.message}`) }
+    let request
+    try { request = this._client.request('turn/interrupt', { threadId: this._threadId, turnId }) }
+    catch (err) { request = Promise.reject(err) }
+    const outcome = Promise.resolve(request).then(() => true, err => {
+      sent.delete(turnId)
+      ;(this._log || log).debug(`turn/interrupt failed: ${err.message}`)
+      return false
+    }).finally(() => pending.delete(turnId))
+    pending.set(turnId, outcome)
+    return outcome
   }
 
   _holdStoppedTurnId(turn) {
@@ -1981,7 +1995,6 @@ export class CodexAppServerSession extends BaseSession {
 
   _consumeStoppedAbandonedNotification(method, params, turnId) {
     if (!turnId || SESSION_SCOPED_HANDLERS.has(method)) return false
-    if (this._endedNativeTurnIds.has(turnId)) return true
     let turn = this._abandonedNativeTurns.find(a => a.turnId === turnId)
     if (!turn) {
       // Adopt only when there is no daemon turn (caller guarantees this) and
@@ -1990,7 +2003,7 @@ export class CodexAppServerSession extends BaseSession {
       if (unnamed.length !== 1 || !unnamed[0].stopRequested) {
         // During a Stop hold, even a timed-out non-stopped turn's ambiguous
         // activity must stay quiet: following it could resurrect stopped work.
-        if (unnamed.some(a => a.stopRequested)) {
+        if (unnamed.some(a => a.stopRequested && this._stopIdHolds.has(a))) {
           ;(this._log || log).debug(`codex app-server ${method} for ambiguous turn ${turnId} during Stop hold — ignored`)
           return true
         }
@@ -3376,7 +3389,7 @@ export class CodexAppServerSession extends BaseSession {
       return
     }
     if (this._client && interruptId) {
-      await this._requestTurnInterrupt(interruptId)
+      await this._requestTurnInterrupt(interruptId, { explicit: true })
     }
   }
 

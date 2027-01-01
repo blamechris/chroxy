@@ -1395,6 +1395,12 @@ export class ClaudeByokSession extends BaseSession {
     if (mcpPromptMatch) {
       try {
         promptText = await this._resolveMcpPromptToText(mcpPromptMatch)
+        // Stop can land while prompts/get is pending, before an AbortController
+        // exists. Use the turn's record: another path may consume intentional Stop.
+        if (this._stopRequestedThisTurn) {
+          this._finishStoppedBeforeDispatch(sendOptions)
+          return
+        }
         if (!stillAuthorized(sendOptions.isAuthorized)) {
           this._isBusy = false
           this._permissions.clearUserStopInFlight()
@@ -1410,12 +1416,6 @@ export class ClaudeByokSession extends BaseSession {
           this._isBusy = false
           this._permissions.clearUserStopInFlight()
           reportInputAdmission(sendOptions, NOT_ADMITTED_ADMISSION)
-          return
-        }
-        // Stop can land while prompts/get is pending, before an AbortController
-        // exists. Use the turn's record: another path may consume intentional Stop.
-        if (this._stopRequestedThisTurn) {
-          this._finishStoppedBeforeDispatch(sendOptions)
           return
         }
       } catch (err) {
@@ -3531,10 +3531,17 @@ export class ClaudeByokSession extends BaseSession {
   }
 
   _finishStoppedBeforeDispatch(sendOptions) {
-    this._consumeIntentionalStop()
-    this._finishTurn()
-    // No model turn exists: acknowledge quietly, without a history marker.
-    this.emit('stopped', {})
+    // Settle every turn listener, including a Task parent waiting for result /
+    // stream_end. BaseSession supplies the quiet Stop confirmation and, for a
+    // user Stop, the stop-before-output marker. No unsent prompt enters history.
+    try {
+      this._emitTurnResult({
+        interrupted: true, stopRequested: true,
+        turnStartedAt: Date.now(), turnUsage: null, turnCostKnown: false,
+      })
+    } finally {
+      this._finishTurn()
+    }
     reportInputAdmission(sendOptions, {
       status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
       reason: 'stopped_before_dispatch', message: 'The turn was stopped before it was sent.',
