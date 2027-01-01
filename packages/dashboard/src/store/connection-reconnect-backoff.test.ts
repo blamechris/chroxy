@@ -462,6 +462,7 @@ const ALL_SESSION_STATE_KEYS = {
   stoppedCode: true,
   // #9272: describes the last turn, not the connection; the sweep leaves it.
   lastTurnStoppedAt: true,
+  notificationTurn: true,
   containerLostAt: true,
   containerReattachError: true,
   activeAgents: true,

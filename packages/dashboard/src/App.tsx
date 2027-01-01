@@ -3121,6 +3121,13 @@ export function App() {
       return out
     }),
   )
+  const notificationTurnById = useConnectionStore(
+    useShallow((s) => {
+      const out: Record<string, TurnCompleteSession['notificationTurn']> = {}
+      for (const id in s.sessionStates) out[id] = s.sessionStates[id]!.notificationTurn
+      return out
+    }),
+  )
   const turnCompleteSessions = useMemo<TurnCompleteSession[]>(
     () =>
       sessions.map(s => ({
@@ -3129,8 +3136,9 @@ export function App() {
         busy: sessionBusyById[s.sessionId] ?? false,
         awaitingPermission: (pendingPermissionCounts[s.sessionId] ?? 0) > 0,
         stopStamp: sessionStopStampById[s.sessionId] ?? 0,
+        notificationTurn: notificationTurnById[s.sessionId],
       })),
-    [sessions, sessionBusyById, sessionStopStampById, pendingPermissionCounts],
+    [sessions, sessionBusyById, sessionStopStampById, notificationTurnById, pendingPermissionCounts],
   )
   useTurnCompleteNotification(turnCompleteSessions, {
     enabled: turnCompleteNotificationEnabled,

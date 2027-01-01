@@ -858,6 +858,8 @@ export interface SessionState extends BaseSessionState {
    * unfocused-window "Finished" notification.
    */
   lastTurnStoppedAt?: number;
+  /** Replaced on a busy edge or Stop, even if React batches those frames. */
+  notificationTurn?: { stopped: boolean };
   // Per-session auto-approval rules (mirrors server-side sessionRules, updated
   // via permission_rules_updated). Used by the "Allow for Session" flow to
   // append new rules without losing existing ones. Optional: undefined until

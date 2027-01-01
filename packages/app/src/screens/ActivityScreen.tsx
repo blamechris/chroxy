@@ -22,10 +22,16 @@ function formatTimestamp(ts: number): string {
 }
 
 function ActivityItem({ item }: { item: ActivityEntry }) {
+  // Older rows predate the flag. Only recognize the exact legacy completion
+  // label, never arbitrary text in a question or permission request.
+  const interrupted = item.eventType === 'completed' &&
+    (item.interrupted ?? (item.message === 'Task interrupted'));
   return (
     <View style={styles.item}>
       <View style={styles.iconContainer}>
-        <Text style={styles.icon}>{EVENT_ICONS[item.eventType] || '?'}</Text>
+        <Text style={styles.icon} accessibilityLabel={interrupted ? 'Interrupted' : undefined}>
+          {interrupted ? '!' : EVENT_ICONS[item.eventType] || '?'}
+        </Text>
       </View>
       <View style={styles.content}>
         <Text style={styles.sessionName} numberOfLines={1}>{item.sessionName}</Text>

@@ -1859,6 +1859,14 @@ export function updateSession(sessionId: string, updater: (session: SessionState
   // session with no replay window open, which is nearly always.
   if (patch.messages) noteReplayMessagesUpdate(sessionId, current.messages, patch.messages);
   const updated = { ...current, ...patch };
+  // React can observe busy → busy when an interruption, idle and the next
+  // start arrive together. Use frame order, even for identical timestamps.
+  // Only a new busy edge resets a Stop, never another busy ping or a replayed result.
+  if (patch.lastTurnStoppedAt != null || patch.stoppedAt != null) {
+    updated.notificationTurn = { stopped: true };
+  } else if (current.isIdle !== false && updated.isIdle === false) {
+    updated.notificationTurn = { stopped: false };
+  }
   const newSessionStates = { ...state.sessionStates, [sessionId]: updated };
 
   if (sessionId === state.activeSessionId) {

@@ -119,9 +119,15 @@ function sessionsFromStore(): TurnCompleteSession[] {
     busy: ss.isIdle === false,
     awaitingPermission: false,
     stopStamp: sessionStopStamp(ss),
+    notificationTurn: ss.notificationTurn,
   }]
 }
 const sync = () => act(() => hook.rerender({ sessions: sessionsFromStore() }))
+// The store sees every frame, but React can commit only the final snapshot.
+const batch = (...frames: Record<string, unknown>[]) => {
+  for (const m of frames) handleMessage({ sessionId: SESSION_ID, ...m }, ctxRef() as any)
+  sync()
+}
 const frame = (m: Record<string, unknown>) => {
   vi.advanceTimersByTime(2) // distinct stamps per frame
   handleMessage({ sessionId: SESSION_ID, ...m }, ctxRef() as any)
@@ -196,6 +202,59 @@ describe('dashboard — Finished notification vs a Stop, from real frames (#9272
     busy()
     frame({ type: 'result', cost: 0.01, duration: 10 })
     idle()
+    settle()
+    expect(mockSend).toHaveBeenCalledOnce()
+  })
+
+  it('announces just the fast success when the previous interruption and restart render together', () => {
+    busy()
+    batch(
+      { type: 'result', interrupted: true },
+      { type: 'session_activity', isBusy: false },
+      { type: 'agent_idle' },
+      { type: 'session_activity', isBusy: true },
+    )
+    expect(sessionsFromStore()[0]!.busy).toBe(true)
+    batch({ type: 'result', interrupted: true, replayed: true }, { type: 'result', cost: 0.01 }, { type: 'agent_idle' })
+    expect(mockSend).not.toHaveBeenCalled()
+    settle()
+    settle()
+    expect(mockSend).toHaveBeenCalledOnce()
+  })
+
+  it('does not reset the baseline on a repeated busy signal or a replayed result', () => {
+    busy()
+    batch({ type: 'result', interrupted: true }, { type: 'session_activity', isBusy: true })
+    batch({ type: 'result', replayed: true }, { type: 'agent_idle' })
+    settle()
+    expect(mockSend).not.toHaveBeenCalled()
+  })
+
+  it('keeps a second interruption silent even in the same millisecond', () => {
+    busy()
+    batch({ type: 'result', interrupted: true }, { type: 'agent_idle' }, { type: 'agent_busy' })
+    batch({ type: 'result', interrupted: true }, { type: 'agent_idle' })
+    settle()
+    expect(mockSend).not.toHaveBeenCalled()
+  })
+
+  it('honors a trailing Stop stamped in the same millisecond as the previous interruption', () => {
+    busy()
+    batch({ type: 'result', interrupted: true }, { type: 'agent_idle' }, { type: 'agent_busy' })
+    batch({ type: 'result' }, { type: 'agent_idle' })
+    batch({ type: 'session_stopped', code: 0 })
+    settle()
+    expect(mockSend).not.toHaveBeenCalled()
+  })
+
+  it('drops the preceding grace timer if a second turn finishes within the grace period', () => {
+    busy()
+    idle()
+    act(() => { vi.advanceTimersByTime(100) })
+    busy()
+    idle()
+    act(() => { vi.advanceTimersByTime(STOP_SIGNAL_GRACE_MS - 100) })
+    expect(mockSend).not.toHaveBeenCalled()
     settle()
     expect(mockSend).toHaveBeenCalledOnce()
   })
