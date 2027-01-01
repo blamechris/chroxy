@@ -416,6 +416,12 @@ export class ProviderModelNotSupportedError extends SessionError {
   }
 }
 
+// A fresh worktree is named after its session. The async error can reach
+// other subscribers, so identify the folder without sending a host path.
+function startFailureWithWorktree(message, sessionId) {
+  return `${message}\nChroxy skipped worktree removal. Check folder ${sessionId} in the host's Chroxy worktrees directory.`
+}
+
 /**
  * Default base directory for session worktrees.
  * @type {string}
@@ -423,6 +429,10 @@ export class ProviderModelNotSupportedError extends SessionError {
 function defaultWorktreeBase() {
   return configPath('worktrees')
 }
+
+// #10423: key by the entry, not its mutable provider, worktree path or reusable id.
+// A provider can still write after destroy() returns, even if status looked clean.
+const retainedOnAutomaticClose = new WeakSet()
 
 /**
  * Manages the lifecycle of multiple CLI sessions.
@@ -2818,8 +2828,8 @@ export class SessionManager extends EventEmitter {
       // #5316 (WP-2.2) — marks a session created by restoreState(). When a
       // provider's start() rejects ASYNCHRONOUSLY (claude-tui spawns its PTY in
       // an async start()), the .catch() below must preserve the restored history
-      // + worktree binding instead of destroying them. Fresh sessions (false)
-      // have nothing to preserve and take the full-destroy path.
+      // + worktree binding instead of destroying them. A fresh start failure
+      // drops the session but also keeps its worktree.
       _isRestore: isRestore === true,
       // Boot recovery can reject after restoreState() returns. Keep the
       // provenance on the attempt until the provider has actually started.
@@ -2993,6 +3003,8 @@ export class SessionManager extends EventEmitter {
       }
     } catch (err) {
       // Clean up phantom session on start() failure (Guardian FM-03)
+      const keepFreshWorktree = worktreePath && !isRestore && !restoreWorktreePath
+      if (keepFreshWorktree) this._rememberFailedStartWorktree(sessionId, entry)
       // Mirror destroySession() teardown order: detach listeners before destroy
       session.removeAllListeners()
       session.on('error', () => {})
@@ -3002,16 +3014,12 @@ export class SessionManager extends EventEmitter {
         log.error(`Failed to destroy session ${sessionId} during start() failure cleanup: ${destroyErr?.stack || destroyErr}`)
       }
       this._cleanupSessionMaps(sessionId)
-      // Clean up the worktree ONLY if we freshly created it this call. #5310:
-      // on a restore-rebind, worktreePath points at a PRE-EXISTING worktree
-      // (with possibly uncommitted work) that we must NOT delete just because
-      // the provider's start() failed — destroying it would lose the user's
-      // work, and the retry #2954 preserves could only recreate a fresh
-      // checkout of the repo's HEAD in its place (#8856). Only the fresh-create
-      // branch should roll back its own creation. Use worktreeRepoDir (the
-      // original repo) for the remove, consistent with the destroy paths.
-      if (worktreePath && !restoreWorktreePath) {
-        this._removeWorktree(worktreePath, worktreeRepoDir, sessionId, { entry })
+      // #10426: even a newly created worktree can contain provider writes.
+      // Keep restore errors unchanged for the existing retry path (#5310).
+      if (keepFreshWorktree) {
+        const failure = new Error(startFailureWithWorktree(err?.message || String(err), sessionId), { cause: err })
+        if (err?.code) failure.code = err.code
+        throw failure
       }
       throw err
     }
@@ -3046,13 +3054,22 @@ export class SessionManager extends EventEmitter {
     return sessionId
   }
 
+  // Preserve the same isolation bookkeeping as _removeWorktree, but before
+  // provider teardown can change the metadata. Never inspect or remove files.
+  _rememberFailedStartWorktree(sessionId, entry) {
+    if (!sessionRunsIsolated(entry)) return
+    try { this._rememberGitBoundary(entry) } catch (err) {
+      log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+    }
+  }
+
   /**
    * Handle a provider start() that rejects ASYNCHRONOUSLY (#1141 guard path).
    * claude-tui spawns its PTY in an async start() that, as of #5316 (WP-2.2),
    * rejects when the PTY fails to come up.
    *
-   * For a FRESH session there is no history worth keeping, so fully destroy it
-   * (removes the worktree it created this call) — the pre-#5316 behaviour.
+   * For a FRESH session, drop the failed session without archiving it,
+   * but keep the worktree in case the provider wrote files (#10426).
    *
    * For a RESTORED session, destroySession() would erase the restored history
    * AND remove the pre-existing worktree it rebound to (losing uncommitted work
@@ -3074,31 +3091,25 @@ export class SessionManager extends EventEmitter {
     log.error(`Async start() rejected for session ${sessionId}: ${message}${err?.stack ? '\n' + err.stack : ''}`)
 
     if (!entry._isRestore) {
-      // #5731 T6: a fresh session whose async start() rejects (claude-tui's
-      // PTY failing to spawn is the main case) would otherwise vanish with
-      // only a `session_destroyed` — the client that just received
-      // `session_created` + a success ack for createSession gets no reason for
-      // the disappearance. Surface the failure FIRST so the client shows an
-      // error toast, THEN tear down. There's no history worth preserving, so
-      // this stays a full destroy (unlike the restore-rebind path below, which
-      // round-trips history for a retry). Stamp a default code so the message
-      // is consistent with the restore path's START_FAILED.
+      // #5731: surface the failure while subscribers can still see the session.
+      // Pin retention before listeners or teardown can change the worktree.
       if (err && !err.code) err.code = 'START_FAILED'
-      this.emit('session_create_failed', {
-        sessionId,
-        name: entry.name,
-        provider: entry.provider || this._providerType,
-        cwd: entry.cwd,
-        model: entry.session?.model || null,
-        errorCode: err?.code || 'START_FAILED',
-        errorMessage: message,
-      })
-      // Full teardown (removes the freshly-created worktree). The emit above
-      // ran synchronously, so subscribers received the error while the session
-      // was still mapped, before this broadcasts `session_destroyed`.
-      // Not archived: a session whose start() never succeeded has no history
-      // worth keeping (the "no history worth preserving" note above).
-      this.destroySession(sessionId, { archive: false })
+      retainedOnAutomaticClose.add(entry)
+      try {
+        if (entry.worktreePath) this._rememberFailedStartWorktree(sessionId, entry)
+        this.emit('session_create_failed', {
+          sessionId,
+          name: entry.name,
+          provider: entry.provider || this._providerType,
+          cwd: entry.cwd,
+          model: entry.session?.model || null,
+          errorCode: err?.code || 'START_FAILED',
+          errorMessage: entry.worktreePath ? startFailureWithWorktree(message, sessionId) : message,
+        })
+        if (this._sessions.get(sessionId) === entry) this.destroySession(sessionId, { archive: false })
+      } finally {
+        retainedOnAutomaticClose.delete(entry)
+      }
       return
     }
 
@@ -3363,6 +3374,7 @@ export class SessionManager extends EventEmitter {
    * @param {{ force?: boolean }} [options] - Keep the worktree if Git refuses a guarded removal.
    */
   _removeWorktree(worktreePath, repoDir, sessionId, { force = true, entry } = {}) {
+    if (retainedOnAutomaticClose.has(entry)) return
     // Provider teardown may finish asynchronously; keep its files until then.
     if (sessionRunsIsolated(entry)) {
       try { rememberSessionGitBoundary({ ...entry, worktreePath }) } catch (err) {
@@ -3371,6 +3383,10 @@ export class SessionManager extends EventEmitter {
       log.info(`Kept worktree for isolated session ${sessionId}; host git cleanup is unavailable`)
       return
     }
+    this._removeWorktreeFiles(worktreePath, repoDir, sessionId, force)
+  }
+
+  _removeWorktreeFiles(worktreePath, repoDir, sessionId, force) {
     try {
       assertHostGitAllowed(worktreePath)
       assertHostGitAllowed(repoDir)
