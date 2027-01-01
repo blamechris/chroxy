@@ -276,3 +276,27 @@ it('the end of a listed, named abandoned turn lifts the barrier (in-order)', asy
   h.note('turn/completed', 'native-old-1', { turn: { id: 'native-old-1', status: 'completed' } })
   assert.equal(h.session._unnamedAbandonedEvicted, false, 'old-1 ended, so evicted old-0 ended before it')
 })
+for (const end of ['completed', 'error']) {
+  it(`with no send open, following evicted old-0 to its ${end} keeps the barrier`, async tc => {
+    const h = boot(tc)
+    abandonUnnamed(h, 33)
+    h.note('turn/started', 'native-old-0') // no send open: Chroxy follows codex's turn (#8710)
+    if (end === 'completed') h.note('turn/completed', 'native-old-0', { turn: { id: 'native-old-0', status: 'completed' } })
+    else h.note('error', 'native-old-0', { error: { message: 'boom' }, willRetry: false })
+    assert.equal(h.session._unnamedAbandonedEvicted, true, 'a followed turn never proves an evicted one ended')
+    h.send('C', 1) // no reply
+    h.note('turn/started', 'native-old-1')
+    h.note('item/agentMessage/delta', 'native-old-1', { delta: 'old-1 output' })
+    h.note('turn/completed', 'native-old-1', { turn: { id: 'native-old-1', status: 'completed' } })
+    assert.equal(h.starts.some(s => s.clientMessageId === 'C'), false)
+    assert.equal(h.results.some(r => r.clientMessageId === 'C'), false)
+  })
+}
+it("a terminal error matched only by the open send's ambiguous start keeps the barrier", async tc => {
+  const h = boot(tc)
+  abandonUnnamed(h, 33)
+  h.send('B') // no reply
+  h.note('turn/started', 'native-old-0')
+  h.note('error', 'native-old-0', { error: { message: 'boom' }, willRetry: false })
+  assert.equal(h.session._unnamedAbandonedEvicted, true)
+})
