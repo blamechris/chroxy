@@ -216,3 +216,40 @@ for (const attempt of [undefined, 2]) {
     assert.equal(h.results.at(-1).attempt, attempt)
   })
 }
+
+// #10362: an unnamed abandoned turn evicted past the cap may still be running, so a
+// later turn/started cannot name the open send until a native end proves it ended.
+function abandonUnnamed(h, n) {
+  for (let i = 0; i < n; i += 1) { h.send(`old-${i}`); h.session._failTurn('result timeout') }
+}
+it('after an unnamed abandoned turn is evicted, turn/started does not name the open send', async tc => {
+  const h = boot(tc)
+  abandonUnnamed(h, 33) // one past the cap: old-0 is evicted with no id
+  assert.equal(h.session._unnamedAbandonedEvicted, true)
+  for (let i = 1; i < 33; i += 1) h.rpcs[i].resolve({ turn: { id: `native-old-${i}` } }) // listed ones get named
+  await tick()
+  assert.equal(h.session._abandonedNativeTurns.some(a => !a.turnId), false, 'every listed turn is named; only evicted old-0 is unknown')
+  const b = h.send('B', 1)
+  h.note('turn/started', 'maybe-old-0')
+  assert.equal(h.session._activeTurn.turnId, null)
+  assert.equal(h.session._activeTurn.startedTurnId, 'maybe-old-0')
+  h.note('item/agentMessage/delta', 'maybe-old-0', { delta: 'whose?' })
+  assert.equal(h.starts.at(-1).clientMessageId, undefined, 'ambiguous output is never stamped')
+  h.rpcs.at(-1).resolve({ turn: { id: 'native-B' } }); await b
+  h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
+  assert.equal(h.results.at(-1).clientMessageId, 'B', "B's own reply still proves B")
+  assert.equal(h.results.at(-1).attempt, 1)
+})
+it('a native end of a proven turn lifts the eviction barrier', async tc => {
+  const h = boot(tc)
+  abandonUnnamed(h, 33)
+  for (let i = 1; i < 33; i += 1) h.rpcs[i].resolve({ turn: { id: `native-old-${i}` } }) // listed ones get named
+  await tick()
+  const c = h.send('C')
+  h.rpcs.at(-1).resolve({ turn: { id: 'native-C' } }); await c
+  h.note('turn/completed', 'native-C', { turn: { id: 'native-C', status: 'completed' } })
+  assert.equal(h.session._unnamedAbandonedEvicted, false)
+  h.send('D')
+  h.note('turn/started', 'native-D')
+  assert.equal(h.session._activeTurn.turnId, 'native-D')
+})

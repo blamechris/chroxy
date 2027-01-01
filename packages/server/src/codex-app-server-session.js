@@ -435,6 +435,10 @@ export class CodexAppServerSession extends BaseSession {
     // oldest first and bounded (`_abandonedNativeTurn` is the newest). Each may
     // still get its id late, from its own `turn/start` reply.
     this._abandonedNativeTurns = []
+    // #10362: an abandoned turn evicted past the cap while its id was unknown may
+    // still be running, so a later `turn/started` cannot name the open turn until
+    // a native end proves every older turn finished.
+    this._unnamedAbandonedEvicted = false
     // #10361: stopped turns awaiting an identity temporarily hold new dispatch.
     this._stopIdHolds = new Set()
     // #7769 — per-TURN, and reset in sendMessage(). It used to live for the
@@ -1786,7 +1790,7 @@ export class CodexAppServerSession extends BaseSession {
         // ITS start: the open turn takes its id from its own `turn/start` reply.
         if (!t.turnId) {
           const startedId = params?.turn?.id || params?.turnId || null
-          if (this._abandonedNativeTurns.some((a) => !a.turnId)) t.startedTurnId = startedId // Stop may interrupt it
+          if (this._unnamedAbandonedEvicted || this._abandonedNativeTurns.some((a) => !a.turnId)) t.startedTurnId = startedId // Stop may interrupt it
           else t.turnId = startedId
         }
         break
@@ -1917,6 +1921,7 @@ export class CodexAppServerSession extends BaseSession {
       this._releaseStopIdHold(older)
       if (older.turnId && older.turnId !== turnId) this._noteNativeTurnEnded(older.turnId)
     }
+    this._unnamedAbandonedEvicted = false // codex runs turns in order: every evicted one ended first
     this._abandonedNativeTurn = list.at(-1) ?? null
     return true
   }
@@ -1925,6 +1930,7 @@ export class CodexAppServerSession extends BaseSession {
   _clearAbandoned() {
     const list = this._abandonedNativeTurns.splice(0)
     this._abandonedNativeTurn = null
+    this._unnamedAbandonedEvicted = false
     for (const a of list) {
       this._releaseStopIdHold(a)
       if (a.turnId) this._noteNativeTurnEnded(a.turnId)
@@ -2760,6 +2766,7 @@ export class CodexAppServerSession extends BaseSession {
         const evicted = list.shift()
         this._releaseStopIdHold(evicted)
         if (evicted.turnId) this._noteNativeTurnEnded(evicted.turnId)
+        else this._unnamedAbandonedEvicted = true
       }
       this._abandonedNativeTurn = t
     }
