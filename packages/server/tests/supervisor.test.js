@@ -121,6 +121,7 @@ class TestSupervisor extends Supervisor {
     this._rollbackResult = false
     this._pushCalls = []
     this._pushShouldThrow = false
+    this._preflight = async () => ({ ok: true })
   }
 
   _fork(script, args, opts) {
@@ -881,13 +882,13 @@ describe('Supervisor', () => {
   })
 
   describe('graceful restart (drain)', () => {
-    it('sends drain message to child', () => {
+    it('sends drain message to child', async () => {
       const { supervisor } = setup()
       supervisor.startChild()
       const child = supervisor.lastChild
       child.simulateReady()
 
-      supervisor.restartChild()
+      await supervisor.restartChild()
 
       assert.ok(supervisor._draining)
       const sendCalls = child.send.mock.calls
@@ -899,13 +900,13 @@ describe('Supervisor', () => {
       child.simulateExit(0, 'SIGTERM')
     })
 
-    it('kills child after drain_complete', () => {
+    it('kills child after drain_complete', async () => {
       const { supervisor } = setup()
       supervisor.startChild()
       const child = supervisor.lastChild
       child.simulateReady()
 
-      supervisor.restartChild()
+      await supervisor.restartChild()
       child.simulateDrainComplete()
 
       assert.equal(supervisor._draining, false)
@@ -917,17 +918,17 @@ describe('Supervisor', () => {
       child.simulateExit(0, 'SIGTERM')
     })
 
-    it('ignores restart when already draining', () => {
+    it('ignores restart when already draining', async () => {
       const { supervisor } = setup()
       supervisor.startChild()
       const child = supervisor.lastChild
       child.simulateReady()
 
-      supervisor.restartChild()
+      await supervisor.restartChild()
       assert.ok(supervisor._draining)
 
       // Second restart should be ignored
-      supervisor.restartChild()
+      await supervisor.restartChild()
       const sendCalls = child.send.mock.calls
       assert.equal(sendCalls.length, 1) // only one drain sent
 
@@ -936,33 +937,160 @@ describe('Supervisor', () => {
       child.simulateExit(0, 'SIGTERM')
     })
 
-    it('accepts a later restart after the child dies mid-drain', () => {
+    it('accepts a later restart after the child dies mid-drain', async () => {
       const { supervisor } = setup()
       supervisor.startChild()
       const first = supervisor.lastChild
       first.simulateReady()
 
-      supervisor.restartChild()
+      await supervisor.restartChild()
       first.simulateExit(1, null) // no drain_complete
       assert.equal(supervisor._draining, false, 'the dead child cannot still be draining')
 
       supervisor.startChild()
       const second = supervisor.lastChild
       second.simulateReady()
-      supervisor.restartChild()
+      await supervisor.restartChild()
       assert.deepEqual(second.send.mock.calls.map((c) => c.arguments[0].type), ['drain'])
 
       second.simulateDrainComplete()
       second.simulateExit(0, 'SIGTERM')
     })
 
-    it('starts fresh child when no child running', () => {
+    it('keeps the child when its NODE_OPTIONS would stop a replacement from starting', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      child.simulateReady()
+      supervisor._preflight = undefined // use the real probe
+      const before = process.env.NODE_OPTIONS
+      process.env.NODE_OPTIONS = '--require /missing/preload.cjs'
+      try {
+        await supervisor.restartChild()
+      } finally {
+        if (before === undefined) delete process.env.NODE_OPTIONS
+        else process.env.NODE_OPTIONS = before
+      }
+      assert.equal(child.send.mock.calls.length, 0, 'the running child must not be drained')
+      assert.equal(supervisor._draining, false)
+    })
+
+    it('starts fresh child when no child running', async () => {
       const { supervisor } = setup()
       supervisor._child = null
 
-      supervisor.restartChild()
+      await supervisor.restartChild()
 
       assert.equal(supervisor._mockChildren.length, 1)
+    })
+
+    it('refuses an unsupported replacement without draining or stopping the live child', async () => {
+      const { supervisor, tmpDir } = setup()
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      child.simulateReady()
+      supervisor._lastDeployTimestamp = Date.now()
+      const before = existsSync(join(tmpDir, 'known-good-ref'))
+      supervisor._preflight = async () => ({ ok: false, exe: '/bad/node', version: 'v22.12.0', code: 'unsupported-version' })
+      await supervisor.restartChild()
+      assert.equal(child.send.mock.calls.length, 0, 'refusal must send no drain')
+      assert.equal(child.kill.mock.calls.length, 0, 'refusal must not kill the child')
+      assert.equal(supervisor._child, child)
+      assert.equal(supervisor._draining, false)
+      assert.equal(supervisor._lastDeployTimestamp, 0)
+      assert.equal(existsSync(join(tmpDir, 'known-good-ref')), before)
+    })
+
+    it('allows only one concurrent restart while preflight is pending', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      child.simulateReady()
+      let finish, probes = 0
+      supervisor._preflight = () => {
+        probes++
+        return new Promise(resolve => { finish = resolve })
+      }
+      const first = supervisor.restartChild()
+      await supervisor.restartChild()
+      assert.equal(probes, 1)
+      assert.equal(child.send.mock.calls.length, 0)
+      finish({ ok: true })
+      await first
+      assert.equal(child.send.mock.calls.length, 1)
+      child.simulateDrainComplete()
+      child.simulateExit(0, 'SIGTERM')
+    })
+
+    it('does nothing after shutdown starts during preflight', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      let finish
+      supervisor._preflight = () => new Promise(resolve => { finish = resolve })
+      const pending = supervisor.restartChild()
+      supervisor._shuttingDown = true
+      finish({ ok: true })
+      await pending
+      assert.equal(child.send.mock.calls.length, 0)
+      assert.equal(child.kill.mock.calls.length, 0)
+      assert.equal(supervisor._draining, false)
+    })
+
+    it('leaves normal crash handling in charge if the child dies during preflight', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      child.simulateReady()
+      let finish
+      supervisor._preflight = () => new Promise(resolve => { finish = resolve })
+      const pending = supervisor.restartChild()
+      child.simulateExit(1, null)
+      const restart = supervisor._restartTimer
+      assert.ok(restart, 'normal crash restart was scheduled')
+      finish({ ok: true })
+      await pending
+      assert.equal(supervisor._restartTimer, restart)
+      assert.equal(supervisor._restartCount, 1)
+      assert.equal(supervisor._child, null)
+      assert.equal(supervisor._draining, false)
+      assert.equal(child.send.mock.calls.length, 0)
+      assert.equal(child.kill.mock.calls.length, 0)
+    })
+
+    it('does not drain a new child that starts while the old child is being probed', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const oldChild = supervisor.lastChild
+      let finish
+      supervisor._preflight = () => new Promise(resolve => { finish = resolve })
+      const pending = supervisor.restartChild()
+      oldChild.simulateExit(1, null)
+      supervisor.startChild()
+      const newChild = supervisor.lastChild
+      finish({ ok: true })
+      await pending
+      assert.equal(newChild.send.mock.calls.length, 0)
+      assert.equal(oldChild.send.mock.calls.length, 0)
+      assert.equal(supervisor._child, newChild)
+      assert.equal(supervisor._draining, false)
+    })
+
+    it('refuses safely when preflight throws and permits a later retry', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      supervisor._lastDeployTimestamp = Date.now()
+      supervisor._preflight = async () => { throw new Error('test probe exception') }
+      await supervisor.restartChild()
+      assert.equal(child.send.mock.calls.length, 0)
+      assert.equal(child.kill.mock.calls.length, 0)
+      assert.equal(supervisor._lastDeployTimestamp, 0)
+      supervisor._preflight = async () => ({ ok: true })
+      await supervisor.restartChild()
+      assert.equal(child.send.mock.calls.length, 1)
+      child.simulateDrainComplete()
+      child.simulateExit(0, 'SIGTERM')
     })
   })
 

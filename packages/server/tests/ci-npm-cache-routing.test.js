@@ -251,7 +251,8 @@ describe('CI npm cache routing (#7383)', () => {
     // release.yml's windows-latest image. It needs its own npm restore and can
     // produce the Windows cache on main. ci-long-jobs-hosted.test.js pins the
     // runner, unconditional execution and cache/key; routed rules stay intact.
-    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'dashboard-tests', 'scripts-tests', 'server-tests-windows'])
+    // The minimum-Node server suite also runs on a fresh hosted VM for every event.
+    const ALLOWED_HARDCODED_CACHE = new Set(['dashboard-smoke', 'server-tests', 'server-tests-min-node', 'dashboard-tests', 'scripts-tests', 'server-tests-windows'])
 
     const offenders = setupNodeSteps
       .filter(({ job, step }) => stepInput(step, 'cache') === 'npm' && !ALLOWED_HARDCODED_CACHE.has(job.id))

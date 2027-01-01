@@ -19,6 +19,7 @@ import { PushManager } from './push.js'
 import { configPath } from './config-dir.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
+import { probeRuntime, formatRuntimeRefusal } from './runtime-preflight.js'
 
 // #6566: the StartupDisplay connect-block lines that carry the API token —
 // `   Token: <token>` and `   Dashboard: …?token=<token>`. Under --show-token the
@@ -90,6 +91,7 @@ export class Supervisor extends EventEmitter {
         : 15000
     this._shuttingDown = false
     this._draining = false
+    this._preflighting = false
     this._childReady = false
     this._ownsDiscovery = false
     this._childConnectionInfo = null
@@ -371,7 +373,7 @@ export class Supervisor extends EventEmitter {
     if (!isWindows) {
       // Windows does not support SIGUSR2 — deploy restart is not available
       process.on('SIGUSR2', () => {
-        if (this._draining) {
+        if (this._draining || this._preflighting) {
           this._log.info('SIGUSR2 received but drain already in progress, ignoring')
           return
         }
@@ -926,8 +928,8 @@ export class Supervisor extends EventEmitter {
    * Graceful restart: drain the child, wait for completion, then restart.
    * Used by the deploy command via SIGUSR2.
    */
-  restartChild() {
-    if (this._draining || this._shuttingDown) {
+  async restartChild() {
+    if (this._draining || this._preflighting || this._shuttingDown) {
       this._log.info('Restart requested but already draining/shutting down, ignoring')
       return
     }
@@ -935,6 +937,30 @@ export class Supervisor extends EventEmitter {
       this._log.info('Restart requested but no child running, starting fresh')
       this.startChild()
       return
+    }
+
+    const child = this._child
+    this._preflighting = true
+    try {
+      const report = await (this._preflight ?? (() => probeRuntime({
+        exe: process.execPath, keeper: join(__dirname, 'state-keeper.js'), nodeOptions: process.env.NODE_OPTIONS,
+      })))()
+      if (this._shuttingDown || this._child !== child) return
+      if (!report.ok) {
+        this._lastDeployTimestamp = 0
+        this._log.error(formatRuntimeRefusal(report, 'supervisor'))
+        return
+      }
+    } catch (error) {
+      if (!this._shuttingDown && this._child === child) {
+        this._lastDeployTimestamp = 0
+        this._log.error(formatRuntimeRefusal({
+          ok: false, code: 'unexpected', exe: process.execPath, detail: error.message,
+        }, 'supervisor'))
+      }
+      return
+    } finally {
+      this._preflighting = false
     }
 
     this._draining = true

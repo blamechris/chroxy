@@ -191,7 +191,8 @@ export function registerDeployCommand(program) {
 
         console.log(`[deploy] Signaling supervisor (pid ${supervisorPid}) to restart...`)
         process.kill(supervisorPid, 'SIGUSR2')
-        console.log('[deploy] Deploy signal sent. Server will restart momentarily.\n')
+        console.log('[deploy] Deploy signal sent. Server will restart momentarily.')
+        console.log('The supervisor checks the Node.js runtime before it restarts; if it refuses, the reason is in its log.\n')
 
       } finally {
         if (lockAcquired) {

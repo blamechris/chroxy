@@ -63,7 +63,7 @@ the workflow you changed and verify which CI jobs run them.
 `main` is protected. Every PR is expected to clear these gates before merging:
 
 - **Required status checks must be green.** These checks block the merge:
-  `Server Tests`, `Server Lint`, `Server Windows Tests`, `Protocol Tests`,
+  `Server Tests`, `Server Tests (Minimum Node)`, `Server Lint`, `Server Windows Tests`, `Protocol Tests`,
   `Store Core Tests`, `Store Core Type Check`, `Dashboard Tests`,
   `Dashboard Type Check`, `Design Tokens Tests`, `App Tests`, `App Type Check`,
   `App Expo Doctor`, `Desktop Rust Tests`, `Scripts Tests`, `Release PR Subject`,

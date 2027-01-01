@@ -5,7 +5,7 @@ verifying it end to end. Every command here is copy-pasteable; each smoke-test
 step has an **expected output** block and a tick-box so you can confirm a healthy
 setup yourself.
 
-> **Node 22 is required.** On macOS with Homebrew, prefix every `chroxy` command
+> **Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support is required.** On macOS with Homebrew, prefix every `chroxy` command
 > with the Node 22 path so you don't accidentally run an older Node:
 > ```bash
 > PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx chroxy <command>
@@ -19,7 +19,7 @@ setup yourself.
 
 | Dependency | Why | Install (macOS) |
 |-----------|-----|-----------------|
-| **Node.js ≥ 22** | Runs the daemon | `brew install node@22` |
+| **Node.js `^22.13.0 \|\| >=23.4.0`** | Runs the daemon | `brew install node@22` |
 | **cloudflared** | Secure tunnel (only if you use `--tunnel quick`/`named`) | `brew install cloudflared` |
 | **An AI CLI** | The session backend. Default is `claude-sdk` (Claude Code through the Agent SDK, which runs the `claude` binary). | `claude` (Claude Code), or `gemini` / `codex` for those providers |
 
@@ -76,7 +76,7 @@ PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx chroxy doctor
 ```
 Chroxy Doctor
 
-  [ OK ] Node.js            v22.x
+  [ OK ] Node.js            v22.13.0
   [ OK ] cloudflared        cloudflared version 2026.x
   [ OK ] Config             /Users/you/.chroxy/config.json
   [ OK ] Credential storage OS keychain

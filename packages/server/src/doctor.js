@@ -37,6 +37,9 @@ import { BinaryProvenanceLedger } from './binary-provenance-trust.js'
 import { createLogger } from './logger.js'
 import { countUserLevelChroxyHooks, userSettingsPath } from './permission-hook.js'
 import { defaultClaudeConfigDir } from './utils/claude-config-dir.js'
+import { satisfiesNodeRange, NODE_RANGE_TEXT } from './node-runtime-range.js'
+import { probeRuntimeSync, formatRuntimeRefusal } from './runtime-preflight.js'
+import { loadServiceState, probeServiceRuntime, inspectInstalledService } from './service.js'
 
 const log = createLogger('doctor')
 
@@ -617,6 +620,27 @@ export function checkStrandedDefaultHook({ activePath, defaultPath } = {}) {
   }
 }
 
+export function checkRuntimeSupport({
+  probe = probeRuntimeSync, serviceState = loadServiceState(), platform = process.platform,
+  serviceProbe = probeServiceRuntime, serviceInstalled = serviceState !== null || inspectInstalledService().installed,
+} = {}) {
+  const runtime = probe({ exe: process.execPath, keeper: join(dirname(__filename), 'state-keeper.js') })
+  const checks = [{
+    name: 'Runtime lock support',
+    status: runtime.ok ? 'pass' : 'fail',
+    message: runtime.ok ? `${process.execPath} — exclusive SQLite lock and file write passed` : formatRuntimeRefusal(runtime, 'doctor'),
+  }]
+  if (serviceInstalled) {
+    const service = serviceProbe({ _state: serviceState, _platform: platform, _probe: probe })
+    checks.push({
+      name: 'Service runtime',
+      status: service.ok ? 'pass' : 'fail',
+      message: service.ok ? `${service.exe} — exclusive SQLite lock and file write passed` : formatRuntimeRefusal(service, 'service'),
+    })
+  }
+  return checks
+}
+
 /**
  * Run all preflight dependency checks and return results.
  *
@@ -702,19 +726,18 @@ export async function runDoctorChecks({
   checkUserLevelHook = false,
   userHookSettingsPath,
   strandedHookSettingsPath,
+  runtimeDeps,
 } = {}) {
   const checks = []
 
   // 1. Node.js version
   const nodeVersion = process.versions.node
-  const major = parseInt(nodeVersion.split('.')[0], 10)
-  if (major === 22) {
-    checks.push({ name: 'Node.js', status: 'pass', message: `v${nodeVersion}` })
-  } else if (major > 22) {
-    checks.push({ name: 'Node.js', status: 'warn', message: `v${nodeVersion} — Node 22 is recommended` })
-  } else {
-    checks.push({ name: 'Node.js', status: 'fail', message: `v${nodeVersion} — Node 22 required` })
-  }
+  checks.push({
+    name: 'Node.js',
+    status: satisfiesNodeRange(nodeVersion) ? 'pass' : 'fail',
+    message: satisfiesNodeRange(nodeVersion) ? `v${nodeVersion}` : `v${nodeVersion} — Node.js ${NODE_RANGE_TEXT} required`,
+  })
+  checks.push(...checkRuntimeSupport({ platform, ...runtimeDeps }))
 
   // 2. Load config (once) — used for the Config check, provider resolution,
   // AND (#8041) the binary-provenance gate below. Moved ahead of the

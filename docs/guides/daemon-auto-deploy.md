@@ -254,6 +254,7 @@ Run one tick on demand: `launchctl kickstart gui/$UID/com.chroxy.deploy`.
 | `rolled-back to <sha12>` / `rollback completed to <sha12>` | A rollback was verified (right after a failed deploy / on a later tick). |
 | `ROLLBACK-FAILED (...)` | A rollback step failed (tree, build or verify). The rollback stays owed and the next tick retries. Go and look at launchd and the checkout. |
 | `ROLLBACK-FAILED after a failed build ...` / `... after the daemon turned ...` | The same, while restoring the tree after a failed build or a busy re-check. |
+| `refused-runtime: ...` | The exact replacement Node.js failed the version or SQLite lock check. The running daemon was left running and the checkout restored to its commit; this target is not marked failed. Fix the runtime; the next tick retries. An owed rollback remains owed. |
 | `refused: ...` | Not a git checkout, dirty tree, wrong branch, unresolvable refs, or the target is not a fast-forward (diverged or ahead). Fix the checkout; the script will not. |
 | `fetch failed: ...` | `git fetch` failed (offline, auth). Retried next tick. |
 | `deploy-state.json unreadable; keeping a copy at <path>` | A corrupt state file was moved aside and treated as empty. |

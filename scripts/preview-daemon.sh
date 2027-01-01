@@ -165,18 +165,46 @@ usage() {
   exit 2
 }
 
-# --- Node 22 --------------------------------------------------------------
-# The daemon requires Node 22. Resolve a directory whose `node` is v22.
+# --- Node runtime ---------------------------------------------------------
 resolve_node_dir() {
-  local cand v
-  for cand in "${PREVIEW_DAEMON_NODE_DIR:-}" \
-              "$(dirname "$(command -v node 2>/dev/null || echo /nonexistent/node)")" \
+  local cand
+  if [ -n "${PREVIEW_DAEMON_NODE_DIR:-}" ]; then
+    [ -x "$PREVIEW_DAEMON_NODE_DIR/node" ] || return 1
+    ( cd "$PREVIEW_DAEMON_NODE_DIR" && pwd -P ); return $?
+  fi
+  for cand in "$(dirname "$(command -v node 2>/dev/null || echo /nonexistent/node)")" \
               /opt/homebrew/opt/node@22/bin; do
-    [ -n "$cand" ] && [ -x "$cand/node" ] || continue
-    v="$("$cand/node" -v 2>/dev/null || true)"
-    case "$v" in v22.*) ( cd "$cand" && pwd -P ); return 0 ;; esac
+    [ -x "$cand/node" ] || continue
+    ( cd "$cand" && pwd -P ); return $?
   done
   return 1
+}
+
+# Bound the driver too: a broken interpreter may never start the JS guard.
+check_runtime() {
+  local output child deadline rc
+  output="$(mktemp "${TMPDIR:-/tmp}/chroxy-runtime.XXXXXX")" || return 1
+  ( ulimit -f 64; exec "$NODE_BIN/node" "$ROOT/packages/server/src/runtime-preflight.js" \
+      --exe "$NODE_BIN/node" --keeper "$(dirname "$1")/state-keeper.js" --site preview ) >"$output" 2>&1 &
+  child=$!
+  deadline=$((SECONDS + 22))
+  while kill -0 "$child" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      kill -KILL "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+      rm -f "$output"
+      echo 'preview-daemon: runtime check did not finish within 22 seconds' >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  wait "$child"; rc=$?
+  cat "$output" >&2
+  rm -f "$output"
+  if [ "$rc" -ne 0 ]; then
+    echo 'preview-daemon: replacement runtime check failed; set PREVIEW_DAEMON_NODE_DIR to a supported Node.js' >&2
+    return 1
+  fi
 }
 
 # A missing lsof must never read as "port free": refuse up front.
@@ -382,7 +410,7 @@ remove_registry_entry() { rm -f -- "$REGISTRY_DIR/$(basename "$1").json"; }
 cmd_stop() {
   local smoke pid port rc i
   smoke="$(canonical_dir "${1:-${PREVIEW_DAEMON_DIR:-}}")" || exit $?
-  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found (set PREVIEW_DAEMON_NODE_DIR)" 1
+  NODE_BIN="$(resolve_node_dir)" || die "no Node.js found (set PREVIEW_DAEMON_NODE_DIR)" 1
   acquire_lock "$smoke"
   [ -f "$smoke/preview.json" ] || die "no preview.json in $smoke; nothing to stop" 1
   pid="$(rec "$smoke" pid)" || die "preview.json has no pid" 1
@@ -472,7 +500,7 @@ guard_removable() {
 cmd_clean() {
   local smoke
   smoke="$(canonical_dir "${1:-${PREVIEW_DAEMON_DIR:-}}")" || exit $?
-  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found" 1
+  NODE_BIN="$(resolve_node_dir)" || die "no Node.js found" 1
   acquire_lock "$smoke"
   guard_removable "$smoke"
   cmd_stop "$smoke"   # exits non-zero (leaving $smoke) if the daemon cannot be stopped
@@ -486,7 +514,7 @@ cmd_clean() {
 cmd_remove_dead() {
   local smoke
   smoke="$(canonical_dir "${1:-}")" || exit $?
-  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found" 1
+  NODE_BIN="$(resolve_node_dir)" || die "no Node.js found" 1
   acquire_lock "$smoke"
   guard_removable "$smoke"
   rm -rf -- "$smoke" || die "could not remove $smoke" 1
@@ -511,7 +539,7 @@ cmd_sweep() {
   minage="${PREVIEW_DAEMON_FORCE_MIN_AGE:-1800}"
   case "$minage" in ''|*[!0-9]*) die "PREVIEW_DAEMON_FORCE_MIN_AGE is not a number: $minage" 2 ;; esac
   [ "$minage" -ge 1 ] || die "PREVIEW_DAEMON_FORCE_MIN_AGE must be at least 1: $minage" 2
-  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found (set PREVIEW_DAEMON_NODE_DIR)" 1
+  NODE_BIN="$(resolve_node_dir)" || die "no Node.js found (set PREVIEW_DAEMON_NODE_DIR)" 1
   parent="${PREVIEW_DAEMON_PARENT:-${HOME:-/nonexistent}/chroxy-previews}"
   if [ ! -d "$parent" ]; then echo "no previews root at $parent; nothing to sweep"; return 0; fi
   parent="$(cd "$parent" && pwd -P)" || die "cannot enter $parent" 1
@@ -599,7 +627,7 @@ cmd_sweep() {
 cmd_url() {
   local smoke port
   smoke="$(canonical_dir "${1:-${PREVIEW_DAEMON_DIR:-}}")" || exit $?
-  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found" 1
+  NODE_BIN="$(resolve_node_dir)" || die "no Node.js found" 1
   port="$(rec "$smoke" port)" || die "preview.json has no port" 1
   echo "http://127.0.0.1:$port"
 }
@@ -607,7 +635,7 @@ cmd_url() {
 cmd_status() {
   local smoke pid port head listener rc health=down
   smoke="$(canonical_dir "${1:-${PREVIEW_DAEMON_DIR:-}}")" || exit $?
-  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found" 1
+  NODE_BIN="$(resolve_node_dir)" || die "no Node.js found" 1
   [ -f "$smoke/preview.json" ] || die "no preview.json in $smoke" 1
   pid="$(rec "$smoke" pid)"; port="$(rec "$smoke" port)"; head="$(rec "$smoke" head)"
   pid_ownership "$pid" "$smoke"; rc=$?
@@ -940,7 +968,10 @@ cmd_start() {
   timeout="${PREVIEW_DAEMON_HEALTH_TIMEOUT:-60}"
   case "$timeout" in ''|*[!0-9]*) die "PREVIEW_DAEMON_HEALTH_TIMEOUT is not a number: $timeout" 2 ;; esac
   validate_port_override
-  NODE_BIN="$(resolve_node_dir)" || die "no Node 22 found (install node@22 or set PREVIEW_DAEMON_NODE_DIR)" 1
+  NODE_BIN="$(resolve_node_dir)" || die "no Node.js found (requires ^22.13.0 || >=23.4.0; set PREVIEW_DAEMON_NODE_DIR)" 1
+  cli="${PREVIEW_DAEMON_CLI:-$ROOT/packages/server/src/cli.js}"
+  [ -f "$cli" ] || die "daemon entry point not found: $cli" 1
+  check_runtime "$cli" || exit 1
   [ -z "$patch" ] || check_patch "$patch"
   if [ -n "$RESTART_DIR" ]; then
     smoke="$RESTART_DIR"
@@ -990,9 +1021,6 @@ cmd_start() {
     "$home_real"/*) ;;
     *) die "scratch parent $parent is not under \$HOME ($home_real); Browse could not list it" 2 ;;
   esac
-
-  cli="${PREVIEW_DAEMON_CLI:-$ROOT/packages/server/src/cli.js}"
-  [ -f "$cli" ] || die "daemon entry point not found: $cli" 1
 
   if [ "${PREVIEW_DAEMON_SKIP_BUILD:-0}" != 1 ]; then
     echo "building protocol + dashboard at $head ..." >&2

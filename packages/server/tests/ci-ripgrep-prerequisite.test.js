@@ -409,14 +409,14 @@ describe('every workflow job that runs the server test suite installs ripgrep fi
     )
   })
 
-  it('discovers exactly the three real server-test-running jobs — no more, no less (#8164 second review)', () => {
+  it('discovers exactly the four real server-test-running jobs — no more, no less (#8164 second review)', () => {
     // The PRECISE version of the floor above: the widened NPM_TEST_RE and
     // SCOPE_SERVER_RE must not have picked up anything ELSE in the real tree
     // (a lint step mentioning "test" in prose, a differently-scoped `npm
     // test` elsewhere, …). If this ever needs to change, it should change on
     // PURPOSE, in the same PR that adds or removes a real job.
     const discovered = invocations.map(i => `${i.job} (${i.workflow})`).sort()
-    assert.deepEqual(discovered, ['Server Tests (ci.yml)', 'Server Windows Tests (ci.yml)', 'Test Suite (release.yml)'])
+    assert.deepEqual(discovered, ['Server Tests (Minimum Node) (ci.yml)', 'Server Tests (ci.yml)', 'Server Windows Tests (ci.yml)', 'Test Suite (release.yml)'])
   })
 
   it('excludes the k8s integration job, which runs a single unrelated file, not the server suite', () => {
@@ -773,4 +773,13 @@ describe('the rule reads the real workflow tree, and goes red when the step is r
     const invocations = serverTestInvocations(wf)
     assert.deepEqual(ripgrepGaps(invocations).missing, ['Server Tests (ci.yml)'])
   })
+  it('removing the minimum-Node suite ripgrep step is reported', async () => {
+    const wf = await mutated('ci.yml', [[
+      '      - name: "Ensure ripgrep is installed for the minimum Node suite"\n' +
+        '        uses: ./.github/actions/ensure-ripgrep\n\n',
+      '',
+    ]])
+    assert.deepEqual(ripgrepGaps(serverTestInvocations(wf)).missing, ['Server Tests (Minimum Node) (ci.yml)'])
+  })
+
 })

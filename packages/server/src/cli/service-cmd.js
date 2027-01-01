@@ -31,7 +31,7 @@ export function registerServiceCommand(program) {
       try {
         nodePath = resolveNode22Path()
       } catch (err) {
-        console.error(`Error: ${err.message}`)
+        console.error(err.message)
         process.exit(1)
       }
 
