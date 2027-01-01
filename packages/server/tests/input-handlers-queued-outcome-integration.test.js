@@ -84,7 +84,11 @@ describe('a queued send turned away at flush, through a real BaseSession (#10095
     })
     client = { id: 'c1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1', 'queued_outcome_v1']) }
   })
-  afterEach(() => { mgr.destroyAll() })
+  afterEach(async () => {
+    mgr.destroyAll()
+    // destroyAll() supersedes an in-flight queue write without waiting for it to finish.
+    await mgr._persistence.whenIdle()
+  })
 
   const send = (data, clientMessageId) => handleSessionMessage({}, client, { type: 'input', data, clientMessageId }, ctx)
   const acks = (id) => sent.filter((m) => m.type === 'input_ack' && m.clientMessageId === id)
