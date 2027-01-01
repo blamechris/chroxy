@@ -8066,6 +8066,12 @@ export class SessionManager extends EventEmitter {
           entry._bootRestoring = false
         }
       }
+      // Relay both dispatch edges. A provider can clear busy after preparation
+      // is refused without ever emitting result, stopped or error.
+      const entry = this._sessions.get(sessionId)
+      if (entry?.session === session && !this._destroying && !entry._destroying && !session._destroying) {
+        this.emit('session_event', { sessionId, event: 'turn_state', data: { active: active === true } })
+      }
       this._setTurnInFlight(sessionId, session, active === true)
       // #8857: both edges of a turn (start and end) check the worktree is still there.
       this._checkWorktreeStillExists(sessionId, session)

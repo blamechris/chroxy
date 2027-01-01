@@ -1378,6 +1378,8 @@ export class ClaudeByokSession extends BaseSession {
 
     // Claim busy up front so the async MCP-prompt resolution below can't race a
     // second concurrent send (isRunning stays true across the await window).
+    this._stopRequestedThisTurn = false
+    this._abortCascaded = false
     this._isBusy = true
     // #8430: a new turn starts with no user Stop in flight, whatever the last one left.
     this._permissions.clearUserStopInFlight()
@@ -1393,6 +1395,12 @@ export class ClaudeByokSession extends BaseSession {
     if (mcpPromptMatch) {
       try {
         promptText = await this._resolveMcpPromptToText(mcpPromptMatch)
+        // Stop can land while prompts/get is pending, before an AbortController
+        // exists. Use the turn's record: another path may consume intentional Stop.
+        if (this._stopRequestedThisTurn) {
+          this._finishStoppedBeforeDispatch(sendOptions)
+          return
+        }
         if (!stillAuthorized(sendOptions.isAuthorized)) {
           this._isBusy = false
           this._permissions.clearUserStopInFlight()
@@ -1411,6 +1419,10 @@ export class ClaudeByokSession extends BaseSession {
           return
         }
       } catch (err) {
+        if (this._stopRequestedThisTurn) {
+          this._finishStoppedBeforeDispatch(sendOptions)
+          return
+        }
         this._isBusy = false
         this._permissions.clearUserStopInFlight() // #8430: this turn ends here, off the _finishTurn path
         this.emit('error', {
@@ -3516,6 +3528,25 @@ export class ClaudeByokSession extends BaseSession {
       code,
       ...(partials ? { usage: partials.usage, cost: partials.cost, modelUsage: partials.modelUsage ?? null } : {}),
     })
+  }
+
+  _finishStoppedBeforeDispatch(sendOptions) {
+    // Settle every turn listener, including a Task parent waiting for result /
+    // stream_end. BaseSession supplies the quiet Stop confirmation and, for a
+    // user Stop, the stop-before-output marker. No unsent prompt enters history.
+    try {
+      this._emitTurnResult({
+        interrupted: true, stopRequested: true,
+        turnStartedAt: Date.now(), turnUsage: null, turnCostKnown: false,
+      })
+    } finally {
+      this._finishTurn()
+    }
+    reportInputAdmission(sendOptions, {
+      status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+      reason: 'stopped_before_dispatch', message: 'The turn was stopped before it was sent.',
+    })
+    this._continueDrainAfterRefusal()
   }
 
   _finishTurn() {

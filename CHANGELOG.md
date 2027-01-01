@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The dashboard and app keep offering Stop while a turn is starting, instead of dropping it 5 seconds after sending when the provider has not begun replying. The server now reports a session busy as soon as it sends a turn to the provider (#10361).
+- In Codex sessions, Stop now ends a turn whose start Codex has not confirmed, instead of leaving it open until the 30-minute result timeout. If Codex later names that turn, Chroxy interrupts it and shows none of its output. A message sent meanwhile waits until then, or at most 30 seconds after Stop. During that wait, activity Chroxy cannot attribute to a turn is not shown (#10361).
+- In BYOK sessions, Stop while an MCP prompt is being expanded now ends the turn before anything is sent (#10361).
 - In Codex sessions, messages whose delivery cannot be confirmed now show a note in the dashboard and app until their reply starts or Codex reports the turn finished. Stopping before confirmation shows no delivery warning. Stop after confirmation has timed out, or a turn Chroxy ends locally on a timeout, keeps the note (#10324).
 - In Codex sessions, a late reply from a turn that already timed out, or whose start was not confirmed, no longer ends or fails the next turn. It still can when Codex never reported which turn either message belongs to, or after more than 64 turns in a row timed out with none finishing (#10325).
 
