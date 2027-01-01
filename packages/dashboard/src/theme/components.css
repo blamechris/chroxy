@@ -6453,6 +6453,10 @@ button.sidebar-token-view-session-row:hover {
   border-left-color: var(--accent-green, #4c4);
 }
 
+.notification-banner--interrupted {
+  border-left-color: var(--accent-orange);
+}
+
 .notification-banner-content {
   display: flex;
   align-items: center;

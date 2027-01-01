@@ -309,11 +309,11 @@ export function NotificationBanners({
         return (
         <div
           key={n.id}
-          className={`notification-banner notification-banner--${n.eventType}`}
+          className={`notification-banner notification-banner--${n.interrupted ? 'interrupted' : n.eventType}`}
         >
           <div className="notification-banner-content">
             <span className="notification-banner-type">
-              {EVENT_LABELS[n.eventType]}
+              {n.interrupted ? 'Interrupted' : EVENT_LABELS[n.eventType]}
             </span>
             {isSessionListed(n.sessionId) && !isSessionStarting(n.sessionId) ? (
               <button

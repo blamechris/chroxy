@@ -490,7 +490,7 @@ export function NotificationsWidget({
                       onKeyDown={handleKeyDown}
                     >
                       <span className="notifications-widget-item-type">
-                        {EVENT_LABELS[n.eventType]}
+                        {n.interrupted ? 'Interrupted' : EVENT_LABELS[n.eventType]}
                       </span>
                       <span className="notifications-widget-item-session">
                         {n.sessionName}

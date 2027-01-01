@@ -183,6 +183,23 @@ describe('dashboard — Finished notification vs a Stop, from real frames (#9272
     expect(mockSend).toHaveBeenCalledOnce()
   })
 
+  it('does not announce a provider interruption as finished, but announces the next success (#10399)', () => {
+    busy()
+    frame({ type: 'message', messageType: 'error', content: 'Turn failed', timestamp: Date.now() })
+    expect(store.getState().sessionStates[SESSION_ID]!.messages).toContainEqual(expect.objectContaining({ content: 'Turn failed' }))
+    frame({ type: 'result', cost: null, duration: 10, interrupted: true })
+    idle()
+    expect(sessionsFromStore()[0]!.busy).toBe(false)
+    settle()
+    expect(mockSend).not.toHaveBeenCalled()
+
+    busy()
+    frame({ type: 'result', cost: 0.01, duration: 10 })
+    idle()
+    settle()
+    expect(mockSend).toHaveBeenCalledOnce()
+  })
+
   it('a user Stop after output (plain result, idle, THEN session_stopped) does not', () => {
     busy()
     frame({ type: 'result', cost: 0.01, duration: 10 })
@@ -224,6 +241,14 @@ describe('dashboard — Finished notification vs a Stop, from real frames (#9272
     expect(mockSend).toHaveBeenCalledOnce()
   })
 
+  it.each(['completed', 'truncated', 'refused'])('explicit %s wins over the interruption flag', (turnOutcome) => {
+    busy()
+    frame({ type: 'result', interrupted: true, turnOutcome })
+    idle()
+    settle()
+    expect(mockSend).toHaveBeenCalledOnce()
+  })
+
   it('a Stop, then a next turn through agent_busy that completes normally, notifies', () => {
     busy()
     frame({ type: 'result', cost: null, duration: null, turnOutcome: 'stopped_before_output', timestamp: 1700000000003 })
@@ -259,6 +284,8 @@ describe('dashboard — Finished notification vs a Stop, from real frames (#9272
 
   it('a replayed stop result during a live turn does not suppress its completion', () => {
     busy()
+    frame({ type: 'result', interrupted: true, replayed: true })
+    frame({ type: 'result', interrupted: true, historySeq: 3 })
     frame({ type: 'result', cost: null, duration: null, turnOutcome: 'interrupted', timestamp: 1700000000006, replayed: true })
     frame({ type: 'result', cost: null, duration: null, turnOutcome: 'stopped_before_output', timestamp: 1700000000007, historySeq: 4 })
     frame({ type: 'result', cost: 0.01, duration: 10 })

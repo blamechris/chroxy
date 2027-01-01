@@ -61,6 +61,7 @@ import {
   settleReplayedDiscardNoticesAtReplayEnd,
   // #7326 — the chip for a truncated / refused / stopped turn (turn-outcome-marker.ts).
   appendTurnOutcomeMarker,
+  isInterruptedResult,
   handleAuthOk as sharedAuthOk,
   parseConnectedClients as sharedParseConnectedClients,
   handleAuthFail as sharedAuthFail,
@@ -1804,7 +1805,7 @@ function pushSessionNotification(
   eventType: SessionNotification['eventType'],
   message: string,
   requestId?: string,
-  extra?: { tool?: string; description?: string; inputPreview?: string },
+  extra?: { tool?: string; description?: string; inputPreview?: string; interrupted?: boolean },
 ): void {
   const state = getStore().getState();
   if (sessionId === state.activeSessionId) return;
@@ -1821,6 +1822,7 @@ function pushSessionNotification(
     ...(extra?.tool ? { tool: extra.tool } : {}),
     ...(extra?.description ? { description: extra.description } : {}),
     ...(extra?.inputPreview ? { inputPreview: extra.inputPreview } : {}),
+    ...(extra?.interrupted ? { interrupted: true } : {}),
   };
   getStore().setState((s) => {
     const filtered = s.sessionNotifications.filter(
@@ -3903,7 +3905,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // #10061: the text follows how the turn ended (null = raise nothing).
       const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
       if (targetId && sawLiveTurn && noticeText !== null) {
-        pushSessionNotification(targetId, 'completed', noticeText);
+        pushSessionNotification(targetId, 'completed', noticeText, undefined, { interrupted: isInterruptedResult(msg) });
       }
       {
         const effectiveId = (targetId && get().sessionStates[targetId]) ? targetId : get().activeSessionId;

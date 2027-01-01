@@ -6,7 +6,8 @@
  *    quiet confirmation that trails a plain `result` on claude-sdk / claude-cli,
  *    #8461). The shared handlers clear it on `agent_busy` / `claude_ready`.
  *  - `lastTurnStoppedAt` — stamped by a LIVE `result` whose `turnOutcome` is
- *    `stopped`, `stopped_before_output` or `interrupted`. Never cleared.
+ *    `stopped`, `stopped_before_output` or `interrupted`, or which reports an
+ *    interruption without an explicit outcome (#10399). Never cleared.
  *
  * Neither is cleared reliably at the start of a turn (`agent_busy` is only sent
  * with a non-thinking `stream_start`, so a turn that goes busy through

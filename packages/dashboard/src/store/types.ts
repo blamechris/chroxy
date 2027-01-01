@@ -648,6 +648,8 @@ export interface SessionNotification {
   sessionId: string;
   sessionName: string;
   eventType: 'permission' | 'question' | 'completed' | 'error';
+  /** Display variant of 'completed' so a later completion replaces the same row. */
+  interrupted?: boolean;
   message: string;
   timestamp: number;
   requestId?: string;
@@ -851,7 +853,7 @@ export interface SessionState extends BaseSessionState {
   effectiveThinkingLevel?: ThinkingLevel | null;
   /**
    * #9272 — wall-clock time of the latest LIVE `result` that ended its turn as
-   * stopped or interrupted (`isStopTurnOutcome`); replayed results never write
+   * stopped or interrupted (including a bare interruption flag); replayed results never write
    * it. Dashboard-only; read through `sessionStopStamp` to gate the
    * unfocused-window "Finished" notification.
    */
