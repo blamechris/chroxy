@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { sessionHandlers } from '../../src/handlers/session-handlers.js'
+import { SessionManager } from '../../src/session-manager.js'
 import { createSpy, createMockSession, waitFor, makeSessionIndexCtx, nsCtx } from '../test-helpers.js'
 import { DEFAULT_PROVIDER, CLAUDE_TUI_PTY_SIZE } from '@chroxy/protocol'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -864,6 +865,68 @@ describe('session-handlers', () => {
   })
 
   describe('destroy_session', () => {
+    describe('worktree preservation (#10415)', () => {
+      // Use the actual locked guard, with no filesystem, provider or cleanup.
+      function setup({ running = false, unsafe = true } = {}) {
+        const ctx = makeCtx()
+        const manager = ctx.sessions.sessionManager
+        ctx._sessions.set('task', { session: { isRunning: running }, worktreePath: 'synthetic' })
+        manager.listSessions = () => [{ sessionId: 'task' }, { sessionId: 'other' }]
+        Object.assign(manager, {
+          _sessions: ctx._sessions,
+          _locks: { acquire: async () => () => {} },
+          getSession: SessionManager.prototype.getSession,
+          destroySessionLocked: SessionManager.prototype.destroySessionLocked,
+          _releaseDestroyMark: SessionManager.prototype._releaseDestroyMark,
+          hasUnsavedWorktreeWork: createSpy(() => unsafe),
+        })
+        return { ctx, manager }
+      }
+
+      for (const force of [false, true]) {
+        it(`keeps an unsafe worktree open even without a client guard (force=${force})`, async () => {
+          const { ctx, manager } = setup({ running: force })
+          const client = makeClient({ activeSessionId: 'task' })
+          await sessionHandlers.destroy_session(makeWs(), client, { sessionId: 'task', ...(force && { force }) }, ctx)
+
+          assert.equal(manager.destroySession.callCount, 0)
+          assert.deepEqual(manager.hasUnsavedWorktreeWork.calls, [['task']])
+          assert.ok(manager.getSession('task'))
+          assert.equal(client.activeSessionId, 'task')
+          assert.equal(ctx._broadcasts.length, 0)
+          assert.equal(ctx.transport.broadcastSessionList.callCount, 0)
+          assert.equal(ctx._sent.length, 1)
+          assert.equal(ctx._sent[0].type, 'session_error')
+          assert.match(ctx._sent[0].message, /kept open.*worktree.*could not be checked/i)
+          assert.match(ctx._sent[0].message, /unpushed commits.*branch/i)
+        })
+
+        it(`passes the guard through to non-forced cleanup on a clean worktree (force=${force})`, async () => {
+          const { ctx, manager } = setup({ running: force, unsafe: false })
+          await sessionHandlers.destroy_session(makeWs(), makeClient(), { sessionId: 'task', ...(force && { force }) }, ctx)
+          assert.deepEqual(manager.destroySession.calls, [['task', { requireCleanWorktree: true }]])
+          assert.deepEqual(ctx._broadcasts, [{ type: 'session_destroyed', sessionId: 'task' }])
+        })
+      }
+
+      it('still refuses an ordinary close on a running session before checking the worktree', async () => {
+        const { ctx, manager } = setup({ running: true, unsafe: false })
+        await sessionHandlers.destroy_session(makeWs(), makeClient(), { sessionId: 'task', requireCleanWorktree: true }, ctx)
+        assert.match(ctx._sent[0].message, /running/)
+        assert.equal(manager.hasUnsavedWorktreeWork.callCount, 0)
+        assert.equal(manager.destroySession.callCount, 0)
+      })
+
+      it('refuses an unchecked worktree when locked cleanup is unavailable', async () => {
+        const { ctx, manager } = setup()
+        manager.destroySessionLocked = undefined
+        await sessionHandlers.destroy_session({ readyState: 1 }, makeClient(), { sessionId: 'task', requestId: 'close' }, ctx)
+        assert.equal(manager.destroySession.callCount, 0)
+        assert.equal(ctx._sent[0].requestId, 'close')
+        assert.equal(ctx._sent[0].code, 'UNSAVED_WORKTREE_WORK')
+      })
+    })
+
     it('sends session_error when session not found', async () => {
       const ctx = makeCtx()
       ctx.sessions.sessionManager.listSessions = createSpy(() => [
