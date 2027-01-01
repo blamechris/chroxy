@@ -1508,7 +1508,7 @@ a.dev-preview-chip__link:focus-visible {
 }
 
 .sidebar-session-dot.status-stale {
-  background: var(--warning-fg, #fbbf24);
+  background: var(--warning-indicator, var(--warning-fg, #fbbf24));
 }
 
 /* #8872 — the provider's start has not settled: a hollow dot and a dimmed,
@@ -3039,7 +3039,7 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .tab-status-dot.status-stale {
-  background: var(--warning-fg, #fbbf24);
+  background: var(--warning-indicator, var(--warning-fg, #fbbf24));
   animation: none;
 }
 
