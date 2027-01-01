@@ -575,3 +575,73 @@ describe('dashboard message-handler — auto-evaluator (#3188)', () => {
     })
   })
 })
+
+// #10392: the input echo reaches only the session's viewers, so a client that
+// left the session learns from the replay that the held draft was answered.
+describe('evaluator clarify card after a replay (#10392)', () => {
+  let store: ReturnType<typeof createMockStore>
+  const draft = { messageType: 'user_input', content: 'fix it', messageId: 'u1' }
+
+  const ctx = () => ({
+    url: 'wss://test',
+    token: 'tok',
+    isReconnect: false,
+    silent: false,
+    socket: createMockSocket(),
+  })
+
+  beforeEach(() => {
+    store = createMockStore(baseStateWithSession('s1'))
+    setStore(store)
+    clearDeltaBuffers()
+    clearPermissionSplits()
+    resetReplayFlags()
+    handleMessage({
+      type: 'evaluator_clarify',
+      sessionId: 's1',
+      originalDraft: 'fix it',
+      clarification: 'Which file?',
+      reasoning: '',
+      evaluatorIterationId: 'iter-replay',
+      evaluatorIteration: 1,
+    }, ctx() as any)
+  })
+
+  afterEach(() => {
+    stopHeartbeat()
+  })
+
+  function replay(entries: Record<string, unknown>[]) {
+    handleMessage({ type: 'history_replay_start', sessionId: 's1', fullHistory: true }, ctx() as any)
+    entries.forEach((entry, i) => {
+      handleMessage({ type: 'message', sessionId: 's1', timestamp: i + 1, historySeq: i + 1, ...entry }, ctx() as any)
+    })
+    handleMessage({ type: 'history_replay_end', sessionId: 's1' }, ctx() as any)
+    return (store.getState() as any).sessionStates.s1 as SessionState
+  }
+
+  it('is cleared by a later human input in the history', () => {
+    const session = replay([draft, { messageType: 'user_input', content: 'src/a.ts', messageId: 'u2' }])
+    expect(session.messages.map((m) => m.id)).toEqual(['u1', 'u2'])
+    expect(session.pendingEvaluatorClarify).toBeNull()
+  })
+
+  it('stays when the held draft is the last input', () => {
+    const earlier = { messageType: 'user_input', content: 'hello', messageId: 'u0' }
+    expect(replay([earlier, draft]).pendingEvaluatorClarify).not.toBeNull()
+  })
+
+  it('stays when only a daemon turn or an unsent follow-up comes later', () => {
+    const session = replay([
+      draft,
+      { messageType: 'user_input', content: 'CI finished', messageId: 'srv-wake-1' },
+      { messageType: 'user_input', content: 'never sent', messageId: 'u3', notSentReason: 'interrupted' },
+    ])
+    expect(session.pendingEvaluatorClarify).not.toBeNull()
+  })
+
+  it('stays when the history does not hold the draft', () => {
+    const session = replay([{ messageType: 'user_input', content: 'something else', messageId: 'u9' }])
+    expect(session.pendingEvaluatorClarify).not.toBeNull()
+  })
+})

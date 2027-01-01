@@ -463,6 +463,14 @@ function buildInputConflictError(sessionId, clientMessageId, message = INPUT_CON
   return err
 }
 
+// #10392: the echo goes to the session's viewers, never the sender. A filter
+// replaces broadcastToSession's recipient selection, so it restates the viewer test.
+function echoUserInput(ctx, sender, sessionId, { text, messageId, attempt }) {
+  ctx.transport.broadcastToSession(sessionId,
+    { type: 'user_input', sessionId, clientId: sender.id, text, messageId, ...(attempt ? { attempt } : {}), timestamp: Date.now() },
+    (c) => c.id !== sender.id && isSessionViewer(c, sessionId))
+}
+
 /**
  * #9912: a typed `/model <id>` in a session whose provider runs Claude Code
  * (`nativeModelCommand`; see model-command.js for why). It is a SETTING, not a
@@ -568,10 +576,7 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
   sm.recordUserInput(sessionId, text, messageId, { autoLabel: false, attempt: inputRecord?.attempt })
   sm.touchActivity(sessionId)
   ctx.transport.updatePrimary(sessionId, client.id)
-  ctx.transport.broadcast(
-    { type: 'user_input', sessionId, clientId: client.id, text, messageId, ...(inputRecord?.attempt ? { attempt: inputRecord.attempt } : {}), timestamp: Date.now() },
-    (c) => c.id !== client.id,
-  )
+  echoUserInput(ctx, client, sessionId, { text, messageId, attempt: inputRecord?.attempt })
   const notice = changed
     ? `Model set to ${model} for this session. The next turn uses it.`
     : `This session already uses ${model}. Nothing changed.`
@@ -1191,10 +1196,7 @@ async function handleInput(ws, client, msg, ctx) {
         // on should reflect that. Without this, two paired clients can
         // both have stale "you're primary" views during a clarify cycle.
         ctx.transport.updatePrimary(targetSessionId, client.id)
-        ctx.transport.broadcast(
-          { type: 'user_input', sessionId: targetSessionId, clientId: client.id, text: trimmed, messageId, attempt, timestamp: Date.now() },
-          (c) => c.id !== client.id,
-        )
+        echoUserInput(ctx, client, targetSessionId, { text: trimmed, messageId, attempt })
         if (inputRecord) {
           inputRecord.status = 'accepted'
           inputRecord.delivery = 'evaluation_held'
@@ -1286,10 +1288,7 @@ async function handleInput(ws, client, msg, ctx) {
     forwardedEffectsCommitted = true
     recordHistoryEntry(textToSend)
     ctx.transport.updatePrimary(targetSessionId, client.id)
-    ctx.transport.broadcast(
-      { type: 'user_input', sessionId: targetSessionId, clientId: client.id, text: trimmed, messageId, attempt, timestamp: Date.now() },
-      (c) => c.id !== client.id
-    )
+    echoUserInput(ctx, client, targetSessionId, { text: trimmed, messageId, attempt })
   }
   const onInputAdmission = (admission) => {
     if (!inputRecord || !admission || typeof admission !== 'object') return

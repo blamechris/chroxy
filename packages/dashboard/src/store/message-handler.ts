@@ -2603,6 +2603,17 @@ function handleEvaluatorClarify(msg: Record<string, unknown>, get: MsgGet, _set:
   });
 }
 
+// #10392: true when a person sent something after the held draft. A follow-up that
+// was never sent answers nothing; daemon turns are already gone at replay end.
+function clarifyAnsweredInHistory(ss: SessionState): boolean {
+  const draft = ss.pendingEvaluatorClarify?.originalDraft;
+  if (draft === undefined) return false;
+  const held = ss.messages.map((m) => m.type === 'user_input' && m.content === draft).lastIndexOf(true);
+  return held !== -1 && ss.messages.slice(held + 1).some(
+    (m) => m.type === 'user_input' && !m.notSent,
+  );
+}
+
 // #3298: community skill is awaiting first-activation trust grant. Add
 // an entry to `pendingCommunitySkills` on the active (or target) session
 // so the SkillsPanel "Pending review" section renders a Trust button.
@@ -6743,6 +6754,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             const withNotice = settlePendingRestoreNotice(endTargetId, ss.messages);
             return withNotice ? { messages: withNotice as SessionState['messages'] } : {};
           });
+        }
+        // #10392: the echo that retires a clarify card only reaches viewers of the
+        // session, so one answered while this client was away shows up only here.
+        if (endTargetId) {
+          updateSession(endTargetId, (ss) =>
+            clarifyAnsweredInHistory(ss) ? { pendingEvaluatorClarify: null } : {});
         }
         // Mark replayed prompts as answered — the premise being that any prompt
         // in history has already been resolved by the server.

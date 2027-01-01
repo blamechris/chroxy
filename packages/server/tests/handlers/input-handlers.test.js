@@ -24,7 +24,8 @@ function makeCtx(sessions = new Map(), overrides = {}) {
   return nsCtx({
     send: createSpy((ws, msg) => { sent.push(msg) }),
     broadcast: createSpy((msg) => { broadcasts.push(msg) }),
-    broadcastToSession: createSpy(),
+    // The user_input echo is session-scoped (#10392); it lands in `_broadcasts` too.
+    broadcastToSession: createSpy((sid, msg) => { if (msg.type === 'user_input') broadcasts.push(msg) }),
     updatePrimary,
     getPrimary: (sid) => primaryClients.get(sid),
     isPrimary: (sid, cid) => primaryClients.get(sid) === cid,
@@ -132,7 +133,8 @@ function makeAutoEvalCtx({ promptEvaluator = false, evaluator } = {}) {
   const broadcastToSessionCalls = []
   const ctx = makeCtx(sessions, {
     broadcastToSession: createSpy((sid, msg, filter) => {
-      broadcastToSessionCalls.push({ sid, msg, filter })
+      if (msg.type === 'user_input') ctx._broadcasts.push(msg)
+      else broadcastToSessionCalls.push({ sid, msg, filter })
     }),
     evaluateDraft: evaluator,
   })
