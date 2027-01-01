@@ -32,6 +32,7 @@ import {
   deriveComposerReadiness,
   providerInputReadinessFallback,
   recoverRejectedComposer,
+  uncertainDeliveryIds as uncertainDeliveryIdsOf,
   restorableNotSentIds as restorableNotSentIdsOf,
   ComposerRecoveryQueue,
   nextMessageId,
@@ -478,6 +479,7 @@ export function App() {
   // (`onCancelQueued` is derived below, once the store action is bound.)
   // #10088: the bubbles that may offer Edit: this client's own queued sends turned away retry-safe.
   const activeInputDeliveries = useConnectionStore(s => (s.activeSessionId ? s.sessionStates[s.activeSessionId]?.inputDeliveries : undefined))
+  const uncertainDeliveryIds = useMemo(() => uncertainDeliveryIdsOf(activeInputDeliveries), [activeInputDeliveries])
   const restorableNotSentIds = useMemo(() => restorableNotSentIdsOf(activeInputDeliveries), [activeInputDeliveries])
   const queuedIds = useMemo(
     () => new Set((queuedMessages || []).map(m => m.clientMessageId).filter((id): id is string => !!id)),
@@ -3703,6 +3705,7 @@ export function App() {
                         queuedEditableIds={textOnlySendIdsRef.current}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
+                        uncertainDeliveryIds={uncertainDeliveryIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}
@@ -3769,6 +3772,7 @@ export function App() {
                         queuedEditableIds={textOnlySendIdsRef.current}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
+                        uncertainDeliveryIds={uncertainDeliveryIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}

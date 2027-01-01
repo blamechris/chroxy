@@ -174,3 +174,18 @@ describe('MessageBubble "Not sent" label (#9795)', () => {
     expect(textOf(queued).includes('Not sent')).toBe(false);
   });
 });
+
+
+describe('uncertain delivery note (#10324)', () => {
+  it('shows accessible plain text without retry controls and removes it when resolved', () => {
+    let tree!: renderer.ReactTestRenderer;
+    const bubble = (uncertain: boolean) => <MessageBubble message={makeQueuedUserMessage()} deliveryUncertain={uncertain} isSelected={false} isSelecting={false} onLongPress={() => {}} onPress={() => {}} onOpenDetail={() => {}} onSelectOption={() => {}} />;
+    act(() => { tree = renderer.create(bubble(true)); });
+    const note = tree.root.findByProps({ testID: 'msg-delivery-uncertain-uin-1' });
+    expect(note.props.accessibilityLabel).toBe('May not have been delivered. Check for a reply before sending it again.');
+    expect(JSON.stringify(tree.toJSON())).toContain('May not have been delivered. Check for a reply before sending it again.');
+    expect(tree.root.findAllByProps({ testID: 'msg-not-sent-restore-uin-1' })).toHaveLength(0);
+    act(() => { tree.update(bubble(false)); });
+    expect(tree.root.findAllByProps({ testID: 'msg-delivery-uncertain-uin-1' })).toHaveLength(0);
+  });
+});

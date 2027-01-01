@@ -4,7 +4,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, act, waitFor } from '@testing-library/react'
 import { ChatView, type ChatViewMessage } from './ChatView'
-import { buildChatViewMessages, THINKING_WINDOW_LINES } from '@chroxy/store-core'
+import { applyInputAcknowledgement, uncertainDeliveryIds, buildChatViewMessages, THINKING_WINDOW_LINES } from '@chroxy/store-core'
 import { ThinkingDots } from './ThinkingDots'
 import { writeText } from '../utils/clipboard'
 import * as fs from 'fs'
@@ -2356,3 +2356,33 @@ describe('visible queue numbering (#10147)', () => {
     expect(screen.getByTestId('msg-queued-position-b')).toHaveTextContent('#2')
   })
 })
+
+
+describe('uncertain delivery note (#10324)', () => {
+  it('shows the note only on the named user bubble and removes it when resolved', () => {
+    const messages: ChatViewMessage[] = [
+      { id: 'u1', type: 'user_input', content: 'Check the build', timestamp: 1 },
+      { id: 'u2', type: 'user_input', content: 'Pending or stopped', timestamp: 2 },
+      { id: 'r1', type: 'response', content: 'Reply', timestamp: 3 },
+    ]
+    const { rerender } = render(<ChatView messages={messages} isStreaming={false} uncertainDeliveryIds={new Set(['u1', 'r1'])} />)
+    expect(screen.getByTestId('msg-delivery-uncertain-u1')).toHaveTextContent('May not have been delivered. Check for a reply before sending it again.')
+    expect(screen.queryByTestId('msg-delivery-uncertain-u2')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('msg-delivery-uncertain-r1')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('msg-not-sent-restore-u1')).not.toBeInTheDocument()
+    rerender(<ChatView messages={messages} isStreaming={false} uncertainDeliveryIds={new Set()} />)
+    expect(screen.queryByTestId('msg-delivery-uncertain-u1')).not.toBeInTheDocument()
+  })
+})
+
+
+for (const reason of ['turn_start_uncertain', 'connection_lost', 'admission_pending', 'stopped_before_ack', undefined]) {
+  it(`renders uncertain delivery with the shared predicate (${reason})`, () => {
+    const records = applyInputAcknowledgement({}, {
+      type: 'input_ack', sessionId: 's1', clientMessageId: 'u',
+      status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+    })
+    render(<ChatView messages={[{ id: 'u', type: 'user_input', content: 'Check the build', timestamp: 1 }]} isStreaming={false} uncertainDeliveryIds={uncertainDeliveryIds(records)} />)
+    expect(screen.queryByTestId('msg-delivery-uncertain-u') !== null).toBe(reason !== 'admission_pending' && reason !== 'stopped_before_ack')
+  })
+}

@@ -47,6 +47,7 @@
  * same per-entry narrowing without pulling the whole protocol in.
  */
 
+import { resolveUncertainDeliveries } from './input-delivery'
 import { inputAttempt, applyAttemptState } from './input-attempt'
 import type {
   ChatMessage,
@@ -3289,6 +3290,21 @@ export function runDispatch<S extends DispatchSessionBase>(
 ): boolean {
   const type = msg.type
   if (typeof type !== 'string') return false
+  // These events prove output or end a turn in both clients. Observe them here even
+  // when rendering/cost bookkeeping still belongs to a platform-local handler.
+  if (msg.replayed !== true && typeof msg.historySeq !== 'number'
+    && (['stream_start', 'stream_delta', 'tool_start', 'result', 'agent_idle', 'session_stopped', 'server_error'].includes(type)
+      || (type === 'message' && (msg.messageType === 'response' || msg.messageType === 'error')))) {
+    const sessionId = resolveSessionId(msg, adapter.getActiveSessionId())
+    // Untagged server errors may be connection-level; they do not prove a turn ended.
+    if (sessionId && adapter.hasSession(sessionId) && (type !== 'server_error' || typeof msg.sessionId === 'string')) {
+      adapter.updateSession(sessionId, ss => {
+        const inputDeliveries = resolveUncertainDeliveries(ss.inputDeliveries, ss.messages, msg,
+          ss.pendingClientMessageId, new Set(ss.queuedMessages?.flatMap(q => q.clientMessageId ? [q.clientMessageId] : [])))
+        return inputDeliveries === ss.inputDeliveries ? {} : { inputDeliveries } as Partial<S>
+      })
+    }
+  }
   if (!Object.prototype.hasOwnProperty.call(table, type)) return false
   const handler = table[type as DispatchMessageType] as DispatchHandler<DispatchMessageType, S>
   // A handler returning `false` DECLINES — fall through to the caller's switch.

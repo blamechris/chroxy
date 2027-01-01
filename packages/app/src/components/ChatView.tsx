@@ -104,6 +104,8 @@ export interface ChatViewProps {
   queuedEditableIds?: ReadonlySet<string>;
   /** #10088 — put a not-sent message's text back in the composer (only when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void;
+  /** #10324 — user bubbles whose delivery remains uncertain. */
+  uncertainDeliveryIds?: ReadonlySet<string>;
   /** #10088 — the not-sent bubbles this client may offer Edit on (its own queued sends turned away retry-safe). */
   restorableNotSentIds?: ReadonlySet<string>;
   isPlanPending?: boolean;
@@ -243,6 +245,7 @@ function ChatViewForSession({
   queuedEditableIds,
   onRestoreNotSent,
   restorableNotSentIds,
+  uncertainDeliveryIds,
   isPlanPending,
   planAllowedPrompts,
   onApprovePlan,
@@ -718,6 +721,7 @@ function ChatViewForSession({
               onCancelQueued={onCancelQueued}
               onEditQueued={queuedEditableIds?.has(msg.id) && !msg.attachments?.length ? onEditQueued : undefined}
               editQueuedUnavailable={!!onEditQueued && !(queuedEditableIds?.has(msg.id) && !msg.attachments?.length)}
+              deliveryUncertain={uncertainDeliveryIds?.has(msg.id)}
               onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
               onSelectOption={onSelectOption}
               onSubmitMultiQuestion={onSubmitMultiQuestion}
@@ -770,6 +774,7 @@ function ChatViewForSession({
       queuedEditableIds,
       onRestoreNotSent,
       restorableNotSentIds,
+      uncertainDeliveryIds,
       chatTailMessageId,
       lastUserInputContent,
       sendInput,

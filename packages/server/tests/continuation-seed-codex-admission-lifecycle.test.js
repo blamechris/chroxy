@@ -292,6 +292,7 @@ for (const ending of ['deadline, then success and completion', 'Stop before the 
     assert.deepEqual(peers.filter((m) => m.type === 'user_input').map((m) => m.text), expected, 'other devices are shown the same')
     const final = acks.filter((m) => m.type === 'input_ack' && m.clientMessageId === 'u1').at(-1)
     assert.equal(final.status, ending === 'refusal' ? 'rejected' : 'uncertain')
+    if (ending !== 'refusal') assert.equal(final.reason, ending.startsWith('Stop') ? 'stopped_before_ack' : 'turn_start_uncertain')
     assert.equal(final.retrySafe, ending === 'refusal', 'an input that may have run is never offered as safe to resend')
   })
 }

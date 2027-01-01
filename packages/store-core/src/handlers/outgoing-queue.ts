@@ -751,6 +751,8 @@ export function holdsUnackedFakedTurn(ss: PendingTurnState): boolean {
   const record = ss.inputDeliveries?.[owner]
   // The daemon announces a queued send (`message_queued`) before it acknowledges it `queued`, so a
   // send that was ever acknowledged queued has been through its echo: it is past this rule.
+  // #10324: output or a terminal frame resolved the uncertain send's turn.
+  if (record?.uncertainResolved === true) return false
   if (record?.wasQueued === true) return false
   return record === undefined || record.status === 'uncertain'
 }

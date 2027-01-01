@@ -6,6 +6,8 @@ import {
   cancelInputDelivery,
   canRestoreNotSent,
   restorableNotSentIds,
+  isDeliveryUncertain,
+  uncertainDeliveryIds,
   isRetrySafeNotDispatched,
   rejectInputDeliveryForConflict,
 } from './input-delivery'
@@ -272,3 +274,28 @@ for (const status of ['accepted', 'queued', 'duplicate'] as const) {
     })
   }
 }
+
+
+describe('uncertain delivery notice (#10324)', () => {
+  for (const reason of ['turn_start_uncertain', 'connection_lost', 'dispatch_threw', 'provider_admission_uncertain', undefined]) {
+    it(`shows final uncertainty (${reason}) without offering recovery`, () => {
+      const records = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'u1',
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+      })
+      expect(isDeliveryUncertain(records.u1)).toBe(true)
+      expect([...uncertainDeliveryIds(records)]).toEqual(['u1'])
+      expect(isRetrySafeNotDispatched(records.u1)).toBe(false)
+      expect(canRestoreNotSent(records.u1)).toBe(false)
+    })
+  }
+  for (const reason of ['admission_pending', 'stopped_before_ack']) {
+    it(`hides ${reason}`, () => {
+      const records = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'u1',
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+      })
+      expect(isDeliveryUncertain(records.u1)).toBe(false)
+    })
+  }
+})

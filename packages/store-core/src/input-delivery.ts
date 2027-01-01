@@ -44,6 +44,8 @@ export interface InputDeliveryRecord {
    * retry-safe. Unlike `wasQueued` it is not sticky, so a later refusal of a re-used id clears it.
    */
   rejectedAfterQueued?: true
+  /** Output or a turn boundary settled this notice; this never grants retry permission. */
+  uncertainResolved?: true
   updatedAt: number
 }
 
@@ -94,6 +96,54 @@ export function restorableNotSentIds(records: InputDeliveryMap | undefined): Set
   return ids
 }
 
+/** Final uncertainty needs a visible warning, except for a deliberate Stop. */
+export function isDeliveryUncertain(record: InputDeliveryRecord | undefined): boolean {
+  return record?.status === 'uncertain' && record.delivery === 'unknown'
+    && record.uncertainResolved !== true
+    && record.reason !== 'admission_pending' && record.reason !== 'stopped_before_ack'
+}
+
+export function uncertainDeliveryIds(records: InputDeliveryMap | undefined): Set<string> {
+  return new Set(Object.entries(records ?? {}).filter(([, record]) => isDeliveryUncertain(record)).map(([id]) => id))
+}
+
+export const UNCERTAIN_DELIVERY_NOTICE = 'May not have been delivered. Check for a reply before sending it again.'
+
+/**
+ * Resolve through the user message that owns this event. Existing response ids locate late
+ * output before a newer send; a correlated client id wins. Untagged boundaries can only use
+ * transcript order, excluding queued sends and an unacknowledged newer optimistic turn.
+ * The record keeps its acknowledgement and retrySafe value for composer/replay semantics.
+ */
+export function resolveUncertainDeliveries(
+  records: InputDeliveryMap | undefined,
+  messages: ReadonlyArray<{ id: string; type: string }>,
+  event: Record<string, unknown>,
+  pendingClientMessageId?: string | null,
+  queuedIds: ReadonlySet<string> = new Set(),
+): InputDeliveryMap | undefined {
+  if (!records || !Object.values(records).some(r => r.status === 'uncertain' && !r.uncertainResolved)) return records
+  const output = event.type === 'stream_start' || event.type === 'stream_delta' || event.type === 'tool_start'
+    || (event.type === 'message' && event.messageType === 'response')
+  const correlated = typeof event.clientMessageId === 'string' ? event.clientMessageId : undefined
+  const eventIndex = typeof event.messageId === 'string' ? messages.findIndex(m => m.id === event.messageId) : -1
+  let boundary = correlated ? messages.findIndex(m => m.id === correlated) : eventIndex
+  if (correlated && boundary < 0) return records
+  if (boundary < 0) boundary = messages.length - 1
+  let next = records
+  for (let i = 0; i <= boundary; i++) {
+    const m = messages[i]!
+    const record = records[m.id]
+    if (m.type !== 'user_input' || !record || record.status !== 'uncertain' || record.uncertainResolved || queuedIds.has(m.id)) continue
+    // An old turn's trailing idle/result must not settle a new send that is still provisional.
+    if (!output && !correlated && eventIndex < 0 && m.id === pendingClientMessageId
+      && record.reason === 'admission_pending') continue
+    if (next === records) next = { ...records }
+    next[m.id] = { ...record, uncertainResolved: true }
+  }
+  return next
+}
+
 function bounded(records: InputDeliveryMap): InputDeliveryMap {
   const entries = Object.entries(records)
   if (entries.length <= MAX_INPUT_DELIVERY_RECORDS) return records
@@ -116,6 +166,7 @@ export function beginInputDelivery(
       clientMessageId,
       sessionId,
       status: 'uncertain',
+      reason: 'admission_pending',
       delivery: 'unknown',
       retrySafe: false,
       pendingContextItemIds: context?.items.filter((item) => item.lifetime === 'one_turn').map((item) => item.id) ?? [],
@@ -170,6 +221,7 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
       ...(ack.retentionExpiresAt === undefined ? {} : { retentionExpiresAt: ack.retentionExpiresAt }),
       ...(ack.reason === undefined ? {} : { reason: ack.reason }),
       ...(ack.message === undefined ? {} : { message: ack.message }),
+      ...(previous?.uncertainResolved ? { uncertainResolved: true as const } : {}),
       ...(admitted ? { admitted: true as const } : {}),
       ...(wasQueued ? { wasQueued: true as const } : {}),
       ...(ack.status === 'rejected' && ack.afterQueued === true ? { rejectedAfterQueued: true as const } : {}),

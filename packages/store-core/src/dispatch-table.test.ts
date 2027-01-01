@@ -6,7 +6,7 @@ import {
   DISPATCH_TABLE_TYPES,
   type ClientStoreAdapter,
 } from './dispatch-table'
-import { isRefusedNotSent, canRestoreNotSent, restorableNotSentIds, MAX_INPUT_DELIVERY_RECORDS } from './input-delivery'
+import { isDeliveryUncertain, isRefusedNotSent, canRestoreNotSent, restorableNotSentIds, MAX_INPUT_DELIVERY_RECORDS } from './input-delivery'
 import { restoreRefusedNotSent, makeThinkingPlaceholder, isOwnArming } from './handlers/outgoing-queue'
 import type {
   ChatMessage,
@@ -4554,4 +4554,58 @@ it('an invalid ack cannot change a refused bubble or consume its pending badge',
   expect(env.sessions.s1.messages).toBe(before.messages)
   expect(env.sessions.s1.queuedMessages).toBe(before.queuedMessages)
   expect(env.sessions.s1.busyReason).toBe(before.busyReason)
+})
+
+
+describe('uncertain delivery resolution (#10324)', () => {
+  const user = (id: string): ChatMessage => ({ id, type: 'user_input', content: id, timestamp: 1 })
+  function seed() {
+    const env = makeAdapter({ activeSessionId: 's1', sessions: { s1: { sessionId: 's1', messages: [user('old')], streamingMessageId: 'pending', pendingClientMessageId: 'old' } } })
+    dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'old', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
+    return env
+  }
+  for (const type of ['stream_start', 'stream_delta', 'result', 'agent_idle', 'session_stopped', 'server_error', 'message']) {
+    it(`${type} clears a final uncertain note, including late completion`, () => {
+      const env = seed()
+      const records = () => env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap
+      expect(isDeliveryUncertain(records().old)).toBe(true)
+      dispatch(env, { type, sessionId: 's1', messageId: 'response', delta: 'hello', message: 'Turn failed', messageType: 'error', content: 'Turn failed' })
+      expect(isDeliveryUncertain(records().old)).toBe(false)
+      expect(records().old.retrySafe).toBe(false)
+      expect(records().old.status).toBe('uncertain')
+      if (type === 'agent_idle' || type === 'session_stopped') expect(env.sessions.s1.pendingClientMessageId).toBeNull()
+      expect(canRestoreNotSent(records().old)).toBe(false)
+    })
+  }
+  it('an older response delta clears only the older send, not a newer uncertain one', () => {
+    const env = seed()
+    env.sessions.s1.messages.push({ id: 'old-response', type: 'response', content: 'hello', timestamp: 2 }, user('new'))
+    dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'new', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
+    dispatch(env, { type: 'stream_delta', sessionId: 's1', messageId: 'old-response', delta: 'late' })
+    const records = env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap
+    expect(isDeliveryUncertain(records.old)).toBe(false)
+    expect(isDeliveryUncertain(records.new)).toBe(true)
+  })
+  it('a later provisional ack does not revive a resolved note', () => {
+    const env = seed()
+    dispatch(env, { type: 'result', sessionId: 's1' })
+    dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'old', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
+    expect(isDeliveryUncertain((env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap).old)).toBe(false)
+  })
+})
+
+
+describe('uncertain resolution ignores unrelated evidence (#10324)', () => {
+  for (const frame of [
+    { type: 'result', historySeq: 1 },
+    { type: 'stream_start', replayed: true, messageId: 'old-output' },
+    { type: 'server_error', category: 'tunnel', sessionId: undefined },
+  ]) {
+    it(`keeps the notice for ${JSON.stringify(frame)}`, () => {
+      const env = makeAdapter({ activeSessionId: 's1', sessions: { s1: { sessionId: 's1', messages: [{ id: 'u', type: 'user_input', content: 'hi', timestamp: 1 }] } } })
+      dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'u', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
+      dispatch(env, { sessionId: 's1', ...frame })
+      expect(isDeliveryUncertain((env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap).u)).toBe(true)
+    })
+  }
 })

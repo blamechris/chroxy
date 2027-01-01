@@ -3255,7 +3255,10 @@ export class CodexAppServerSession extends BaseSession {
   // ------------------------------------------------------------------
 
   async interrupt() {
-    this._activeTurn?.settleAdmission?.()
+    this._activeTurn?.settleAdmission?.({
+      status: 'uncertain', delivery: 'unknown', retrySafe: false,
+      reason: 'stopped_before_ack', message: 'The turn was stopped before the provider confirmed it started.',
+    })
     this.clearOutgoingQueue()
     this.markIntentionalStop()
     this._noteTurnStopRequested() // #9241: so a `turn/completed{interrupted}` takes the Stop path
