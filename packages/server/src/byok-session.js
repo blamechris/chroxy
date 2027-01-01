@@ -1098,6 +1098,11 @@ export class ClaudeByokSession extends BaseSession {
     // also cannot claim that its definition is running.
     const result = { ok: true, status: 'configured' }
     if (written.warning) result.warning = written.warning
+    const notAttached = {
+      ok: false,
+      error: 'MCP config was saved, but the server could not be attached to this session.',
+      ...(written.warning ? { warning: written.warning } : {}),
+    }
     let fleet = this._mcpFleet
     let removingPredecessor = Boolean(fleet)
     // Both teardown and attachment yield. A newer definition or a new fleet
@@ -1115,6 +1120,26 @@ export class ClaudeByokSession extends BaseSession {
         const index = this._mcpServerConfigs.indexOf(persistedCfg)
         const attached = await fleet.addServer(persistedCfg, { parked, index })
         if (!isCurrent()) return result
+        if (attached.added === false) {
+          // An earlier waiter can take the slot, or shutdown can decline it.
+          // We own no insertion to undo. Never remove the winner by name.
+          const held = fleet._definitionForName(valid.name)
+          // Shutdown can decline after insertion, while start() is pending.
+          // Leave disposal to shutdown and don't announce this client as live.
+          if (held === persistedCfg) return notAttached
+          if (held) {
+            this._mcpServerConfigs = this._mcpServerConfigs.map(c => c === persistedCfg ? held : c)
+          } else {
+            this._mcpServerConfigs = this._mcpServerConfigs.filter(c => c !== persistedCfg)
+            this._diskOnlyMcpNames.add(valid.name)
+          }
+          this._refreshMcpServerMetadata()
+          // A same-name broadcast acknowledges the add on the dashboard.
+          // Let the handler send the correlated failure first.
+          if (held) this._scheduleMcpServersEmit()
+          else this._emitMcpServers({ force: true })
+          return notAttached
+        }
         if (attached.status) result.status = attached.status
       } else if (this._processReady) {
         // #7012: the first add installs the fleet synchronously, including
@@ -1130,12 +1155,7 @@ export class ClaudeByokSession extends BaseSession {
       }
     } catch (err) {
       if (!isCurrent()) return result
-      const failure = {
-        ok: false,
-        code: err?.code,
-        error: 'MCP config was saved, but the server could not be attached to this session.',
-        ...(written.warning ? { warning: written.warning } : {}),
-      }
+      const failure = { ...notAttached, code: err?.code }
       if (err?.code === 'MCP_SHUTDOWN_TIMEOUT' && fleet) {
         try {
           removingPredecessor = false
