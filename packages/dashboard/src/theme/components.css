@@ -8985,10 +8985,16 @@ button.sidebar-token-view-session-row:hover {
   padding: 8px 10px;
   border-radius: 6px;
   background: var(--warning-bg-subtle, #fbbf2422);
-  border-left: 3px solid var(--warning-fg, #fbbf24);
+  border-left: 3px solid;
   color: var(--text-secondary);
   font-size: var(--text-sm);
   line-height: 1.45;
+}
+
+/* Keep decorative stripes on the original palette independently of text contrast. */
+.provider-fix-hint,
+.child-agent-warning {
+  border-left-color: var(--warning-indicator, var(--warning-fg, #fbbf24));
 }
 
 /* #8265: one-time notice that a legacy saved default was cleared. The

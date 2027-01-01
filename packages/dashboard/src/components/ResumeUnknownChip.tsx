@@ -80,7 +80,7 @@ const ID_SUBTEXT_STYLE: CSSProperties = {
   marginTop: 4,
   fontSize: '0.8em',
   fontFamily: "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace",
-  opacity: 0.75,
+  opacity: 0.85,
 }
 
 export function ResumeUnknownChip({
