@@ -567,6 +567,10 @@ export function createAcpSessionClass(rawEntry) {
         // request() has synchronously admitted the prompt to the persistent
         // transport. The promise represents the whole turn, so do not delay
         // admission until the model response completes.
+        // #10319: consuming the continuation seed here is intentional. ACP / SDK
+        // 1.4.0 has no prompt-scoped refusal signal; SDK-local errors (including
+        // invalidRequest for a malformed reply) share RequestError with peer
+        // errors, and `refusal` is an end-of-turn outcome, not proof of no dispatch.
         reportInputAdmission(sendOptions, { status: 'accepted', delivery: 'dispatch_started' })
         res = await request
         if (willPrependFirstTurn) this._skillsPrepended = true
