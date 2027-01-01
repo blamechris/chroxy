@@ -480,8 +480,8 @@ fn probe_cli_with(name: &str, path_env: &str) -> (bool, Option<String>) {
 async fn check_dependencies(
     settings_state: tauri::State<'_, Mutex<DesktopSettings>>,
 ) -> Result<serde_json::Value, String> {
-    let node_path = lock_or_recover(&settings_state).node_path.clone();
-    run_dependency_check(move || check_dependencies_blocking(node_path)).await
+    let settings = lock_or_recover(&settings_state).clone();
+    run_dependency_check(move || check_dependencies_blocking(settings)).await
 }
 
 async fn run_dependency_check(
@@ -491,20 +491,27 @@ async fn run_dependency_check(
         .await.map_err(|e| format!("Dependency check failed: {e}"))
 }
 
-fn check_dependencies_blocking(node_path: Option<String>) -> serde_json::Value {
+fn check_dependencies_blocking(settings: DesktopSettings) -> serde_json::Value {
+    let node_path = settings.node_path;
     let until = std::time::Instant::now() + runtime_probe::SELECTION_BUDGET;
     let mut manager = ServerManager::new();
-    manager.set_node_path(node_path.as_deref());
+    let cloudflared_found = ServerManager::check_cloudflared();
+    manager.set_tunnel_mode(if settings.tunnel_mode != "none" && !cloudflared_found { "none" } else { &settings.tunnel_mode });
+    manager.set_expose_on_lan(settings.expose_on_lan);
     let custom = node_path.as_deref().map(str::trim).filter(|p| !p.is_empty())
-        .map(std::path::PathBuf::from).filter(|p| p.exists());
+        .map(std::path::PathBuf::from);
     let candidates = if custom.is_some() { Vec::new() } else { node::candidates_until(until) };
     let discovered = custom.or_else(|| candidates.first().cloned());
-    let node_result = manager.select_and_probe_until(until, || candidates);
-    let node_status = node_dependency_status(node_result, discovered, until);
+    let (node_result, server_error) = manager.with_node_path(node_path.as_deref(), |m| m.select_dependency_runtime_until(until, || candidates));
+    let runtime_not_checked = node_result.as_ref().err().is_some_and(|e| Some(e) == server_error.as_ref());
+    let version = node_result.as_ref().ok().and_then(|s| manager.runtime_version_until(&s.node_path, until));
+    let mut node_status = node_dependency_status(node_result, discovered, until);
+    node_status["version"] = serde_json::json!(version);
+    if runtime_not_checked {
+        node_status["checked"] = serde_json::json!(false);
+        node_status["error"] = serde_json::Value::Null;
+    }
     let node_path = node_status["path"].as_str();
-
-    // Check cloudflared
-    let cloudflared_found = server::ServerManager::check_cloudflared();
 
     // Provider CLIs (any one is enough; none is required by the daemon itself)
     let node_bin = node_path
@@ -517,6 +524,7 @@ fn check_dependencies_blocking(node_path: Option<String>) -> serde_json::Value {
 
     serde_json::json!({
         "node22": node_status,
+        "serverError": server_error,
         "cloudflared": { "found": cloudflared_found },
         "claude": { "found": claude_found, "version": claude_version },
         "codex": { "found": codex_found, "version": codex_version },
@@ -527,17 +535,12 @@ fn check_dependencies_blocking(node_path: Option<String>) -> serde_json::Value {
 fn node_dependency_status(
     node_result: Result<server::LaunchSelection, String>,
     discovered: Option<std::path::PathBuf>,
-    until: std::time::Instant,
+    _until: std::time::Instant,
 ) -> serde_json::Value {
     match node_result {
         Ok(selection) => {
             let path = &selection.node_path;
-            let version = runtime_probe::remaining(until).ok().and_then(|left| runtime_probe::run_command(
-                std::process::Command::new(path).arg("--version"),
-                runtime_probe::VERSION_DEADLINE.min(left),
-            ).ok())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-            serde_json::json!({ "found": true, "path": path, "version": version, "error": null })
+            serde_json::json!({ "found": true, "path": path, "version": null, "error": null })
         }
         Err(error) => serde_json::json!({
             "found": discovered.is_some(), "path": discovered, "version": null, "error": error,
@@ -2357,13 +2360,17 @@ fn spawn_port_watcher(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         // Consecutive refused handoffs to the daemon the tray is showing (#9078).
         let mut state = tray_state::WatchState::default();
+        let mut owned_recovery = tray_state::WatchState::default();
         loop {
             // One iteration is `tray_state::watch_step`, so the sequencing (and the
             // handoff to a daemon that comes up after the launch adopt gave up) is
             // driven by a test with closures.
             tray_state::watch_step(
                 app_server_active(&app),
-                || update_port_state(&app, PortState::Free),
+                || {
+                    update_port_state(&app, PortState::Free);
+                    observe_owned_recovery(&app, &mut owned_recovery);
+                },
                 || tray_state::probe_port(config::load_port(), std::time::Duration::from_millis(1500)),
                 |observed| observe_port_folded(&app, observed),
                 || tray_state::WindowView {
@@ -2385,6 +2392,32 @@ fn spawn_port_watcher(app: tauri::AppHandle) {
     });
 }
 
+// The startup monitor may have timed out, including after a manual Restart.
+fn observe_owned_recovery(app: &tauri::AppHandle, state: &mut tray_state::WatchState) {
+    let (status, live, port) = {
+        let manager = app.state::<Mutex<ServerManager>>();
+        let mut manager = lock_or_recover(&manager);
+        (manager.status(), manager.has_live_child(), manager.port())
+    };
+    if watch_owned_recovery(&status, live, port,
+        || tray_state::WindowView {
+            awaiting: window::awaiting_daemon(), on_app_page: main_window_on_app_page(app),
+            first_run: IS_FIRST_RUN.load(Ordering::Relaxed), user_attempts: window::user_attempts(),
+        },
+        |port| match window::claim_awaiting() {
+            None => true,
+            Some(generation) => window::emit_server_ready_for_attempt(app, port, generation),
+        }, state) {
+        update_menu_state(app, MenuState::Running);
+    }
+}
+
+fn watch_owned_recovery(status: &ServerStatus, live: bool, port: u16, view: impl FnOnce() -> tray_state::WindowView, handoff: impl FnOnce(u16) -> bool, state: &mut tray_state::WatchState) -> bool {
+    let healthy = live && *status == ServerStatus::Running;
+    tray_state::watch_step(false, || {}, || if healthy { PortState::Chroxy(port) } else { PortState::Free }, |p| p, view, handoff, state);
+    healthy
+}
+
 /// How many times `monitor_startup` asks for the handoff before it shows a refusal.
 const HANDOFF_ATTEMPTS: u32 = 3;
 const HANDOFF_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2398,8 +2431,8 @@ enum StartupContext {
 /// Poll `ServerStatus` every 1s for up to 60 seconds after a start or restart.
 ///
 /// On `Running`: emits `server_ready`, updates menu to Running.
-/// On `Error`: emits `server_error`, sends a notification, updates menu to Stopped.
-/// On timeout (60 seconds): emits `server_error`, sends a timeout notification.
+/// Errors and timeouts retain live children as unresponsive and show a notice.
+/// A later healthy answer is picked up by the port watcher.
 ///
 /// Returns `true` if the server reached `Running`, `false` otherwise.
 fn monitor_startup(app: &tauri::AppHandle, context: StartupContext) -> bool {
@@ -2447,9 +2480,9 @@ fn monitor_startup(app: &tauri::AppHandle, context: StartupContext) -> bool {
                 return true;
             }
             ServerStatus::Error(ref msg) => {
-                update_menu_state(app, MenuState::Stopped);
-                window::emit_server_error(app, msg);
-                send_notification(app, error_title, msg);
+                let live = lock_or_recover(&state).has_live_child();
+                update_menu_state(app, restart_failure_menu(&status, live));
+                report_server_failure(app, error_title, msg, live);
                 return false;
             }
             ServerStatus::Stopped => return false,
@@ -2458,9 +2491,10 @@ fn monitor_startup(app: &tauri::AppHandle, context: StartupContext) -> bool {
     }
 
     // Timeout
-    update_menu_state(app, MenuState::Stopped);
-    window::emit_server_error(app, &timeout_msg);
-    send_notification(app, timeout_title, &timeout_msg);
+    let state = app.state::<Mutex<ServerManager>>();
+    let live = lock_or_recover(&state).has_live_child();
+    update_menu_state(app, if live { MenuState::Unresponsive } else { MenuState::Stopped });
+    report_server_failure(app, timeout_title, &timeout_msg, live);
     false
 }
 
@@ -2637,7 +2671,7 @@ fn main_window_on_app_page(app: &tauri::AppHandle) -> bool {
 
 /// Show `msg` on the bundled loading page, only when the main window is on it. A
 /// `server_error` sent to a dashboard disconnects it (#9078), so a refusal that
-/// happens while the window shows a dashboard stays a notification.
+/// happens while the window shows a dashboard uses a separate notice event.
 fn show_on_bundled_page(app: &tauri::AppHandle, msg: &str) {
     if main_window_on_app_page(app) {
         window::emit_server_error(app, msg);
@@ -2793,8 +2827,10 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                 let reached_running = monitor_startup(&app_handle, StartupContext::Start);
 
                 if !reached_running {
-                    return;
+                    let state = app_handle.state::<Mutex<ServerManager>>();
+                    if !lock_or_recover(&state).has_live_child() { return; }
                 }
+                let mut ready = reached_running;
 
                 // Phase 2: Monitor for crashes and auto-restart
                 loop {
@@ -2803,14 +2839,14 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                     let state = app_handle.state::<Mutex<ServerManager>>();
                     let mut mgr = lock_or_recover(&state);
                     let status = mgr.status();
+                    if status != ServerStatus::Running { ready = false; }
                     let decision = mgr.restart_decision();
                     if let server::RestartDecision::Exhausted(ref message) = decision {
                         let live = mgr.has_live_child();
                         drop(mgr);
                         update_menu_state(&app_handle, if live { MenuState::Unresponsive } else { MenuState::Stopped });
                         let message = format!("{message}. Use the tray menu to restart manually.");
-                        if !live { window::emit_server_error(&app_handle, &message); }
-                        send_notification(&app_handle, "Restart Failed", &message);
+                        report_server_failure(&app_handle, "Restart Failed", &message, live);
                         if live { continue; } else { return; }
                     }
                     drop(mgr);
@@ -2840,11 +2876,17 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                 }
                             }
 
+                            let live = {
+                                let state = app_handle.state::<Mutex<ServerManager>>();
+                                let mut mgr = lock_or_recover(&state);
+                                mgr.has_live_child()
+                            };
+                            update_menu_state(&app_handle, restart_backoff_menu(live));
                             send_notification(
                                 &app_handle,
-                                "Server Crashed",
+                                if live { "Server Not Responding" } else { "Server Crashed" },
                                 &format!(
-                                    "Auto-restarting in {}s (attempt {}/{})",
+                                    "Runtime check in {}s (attempt {}/{}). Restart requires a passing check.",
                                     backoff.as_secs(),
                                     attempt,
                                     ServerManager::MAX_RESTART_ATTEMPTS
@@ -2962,10 +3004,7 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                     let msg = format!(
                                         "Auto-restart failed: {} Use tray menu to restart manually.", e
                                     );
-                                    if !live {
-                                        window::emit_server_error(&app_handle, &msg);
-                                    }
-                                    send_notification(&app_handle, "Restart Failed", &msg);
+                                    report_server_failure(&app_handle, "Restart Failed", &msg, live);
                                     if !live {
                                         return;
                                     }
@@ -2987,10 +3026,13 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                 continue; // Observe recovery without retrying the refused runtime.
                             }
                             update_menu_state(&app_handle, MenuState::Stopped);
-                            window::emit_server_error(&app_handle, message);
+                            window::emit_server_error(&app_handle, &format!("The Chroxy server process exited. Previous error: {message}"));
                             return;
                         }
-                        (ServerStatus::Running, _) => update_menu_state(&app_handle, MenuState::Running),
+                        (ServerStatus::Running, _) => {
+                            if !ready { ready = monitor_startup(&app_handle, StartupContext::Start); }
+                            update_menu_state(&app_handle, MenuState::Running);
+                        }
                         _ => {} // Starting, Restarting — keep monitoring
                     }
                 }
@@ -2998,9 +3040,13 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
         }
         Err(e) => {
             eprintln!("[tray] Failed to start server: {}", e);
-            update_menu_state(app, MenuState::Stopped);
-            window::emit_server_error(app, &e);
-            send_notification(app, "Server Error", &e);
+            let (live, menu) = {
+                let mut mgr = lock_or_recover(&state);
+                let live = mgr.has_live_child();
+                (live, restart_failure_menu(&mgr.status(), live))
+            };
+            update_menu_state(app, menu);
+            report_server_failure(app, "Server Error", &e, live);
         }
     }
 }
@@ -3060,6 +3106,22 @@ fn handle_stop(app: &tauri::AppHandle) {
             window::emit_server_stopped(app);
         },
     );
+}
+
+fn report_server_failure(app: &tauri::AppHandle, title: &str, message: &str, live: bool) {
+    route_server_failure(live,
+        || { let _ = app.emit("server_notice", message); show_on_bundled_page(app, message); },
+        || window::emit_server_error(app, message));
+    let brief = if live { "The existing Chroxy server was left running. See the app for details." } else { "See the app for details." };
+    send_notification(app, title, brief);
+}
+
+fn route_server_failure(live: bool, notice: impl FnOnce(), error: impl FnOnce()) {
+    if live { notice(); } else { error(); }
+}
+
+fn restart_backoff_menu(live: bool) -> MenuState {
+    if live { MenuState::Unresponsive } else { MenuState::Restarting }
 }
 
 fn restart_failure_menu(status: &ServerStatus, live: bool) -> MenuState {
@@ -3142,8 +3204,7 @@ fn restart_own_server(app: &tauri::AppHandle) {
     let state = app.state::<Mutex<ServerManager>>();
     let result = {
         let mut mgr = lock_or_recover(&state);
-        mgr.set_node_path(node_path.as_deref());
-        mgr.restart(StartOrigin::User)
+        mgr.with_node_path(node_path.as_deref(), |m| m.restart(StartOrigin::User))
     };
 
     match result {
@@ -3167,10 +3228,7 @@ fn restart_own_server(app: &tauri::AppHandle) {
                 (live, restart_failure_menu(&mgr.status(), live))
             };
             update_menu_state(app, menu);
-            if !live {
-                window::emit_server_error(app, &e);
-            }
-            send_notification(app, "Restart Failed", &e);
+            report_server_failure(app, "Restart Failed", &e, live);
         }
     }
 }
@@ -3904,7 +3962,7 @@ mod tests {
     #[test]
     fn node_dependency_keeps_existing_runtime_and_specific_failure() {
         let until = std::time::Instant::now() + runtime_probe::SELECTION_BUDGET;
-        for reason in ["Its node:sqlite module could not be loaded.", "Could not find chroxy server."] {
+        for reason in ["Its node:sqlite module could not be loaded.", "Node startup options failed."] {
             let status = node_dependency_status(Err(reason.into()), Some("/installed/node".into()), until);
             assert_eq!(status["found"], true);
             assert_eq!(status["path"], "/installed/node");
@@ -3913,6 +3971,36 @@ mod tests {
         let status = node_dependency_status(Err("No Node.js candidates were found.".into()), None, until);
         assert_eq!(status["found"], false);
         assert_eq!(status["error"], "No Node.js candidates were found.");
+    }
+
+    #[test]
+    fn owned_watcher_recovers_after_timeout_and_caps_refused_handoffs() {
+        let mut state = tray_state::WatchState::default();
+        let handoffs = std::cell::Cell::new(0);
+        let view = || tray_state::WindowView { awaiting: true, on_app_page: true, first_run: false, user_attempts: 0 };
+        for (status, live) in [(ServerStatus::Error("startup timeout".into()), true), (ServerStatus::Running, false)] {
+            assert!(!watch_owned_recovery(&status, live, 18765, view, |_| panic!("not a healthy owned child"), &mut state));
+        }
+        for _ in 0..5 {
+            assert!(watch_owned_recovery(&ServerStatus::Running, true, 18765, view, |port| {
+                assert_eq!(port, 18765); handoffs.set(handoffs.get() + 1); false
+            }, &mut state));
+        }
+        assert_eq!(handoffs.get(), tray_state::WATCH_HANDOFF_REFUSAL_CAP);
+        let dashboard = || tray_state::WindowView { on_app_page: false, ..view() };
+        watch_owned_recovery(&ServerStatus::Running, true, 18765, dashboard, |_| panic!("dashboard reconnects itself"), &mut state);
+    }
+
+    #[test]
+    fn failure_routing_preserves_live_connections_and_reports_dead_servers() {
+        for live in [true, false] {
+            let notices = std::cell::Cell::new(0);
+            let errors = std::cell::Cell::new(0);
+            route_server_failure(live, || notices.set(notices.get() + 1), || errors.set(errors.get() + 1));
+            assert_eq!(notices.get(), i32::from(live));
+            assert_eq!(errors.get(), i32::from(!live));
+            assert_eq!(restart_backoff_menu(live), if live { MenuState::Unresponsive } else { MenuState::Restarting });
+        }
     }
 
     #[test]

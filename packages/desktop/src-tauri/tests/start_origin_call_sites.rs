@@ -41,6 +41,14 @@ fn fn_body(src: &str, name: &str) -> String {
     squash(&rest[..end])
 }
 
+fn method_body(src: &str, name: &str) -> String {
+    let header = format!("fn {}(", name);
+    let start = src.find(&header).expect("method header");
+    let rest = &src[start..];
+    let end = rest.find("\n    }\n").expect("method closing brace");
+    squash(&rest[..end])
+}
+
 /// The top-level, whitespace-squashed arguments of the call that `src` starts at.
 fn call_args(src: &str) -> Vec<String> {
     let call = balanced_call(src);
@@ -93,7 +101,7 @@ fn every_user_entry_point_starts_as_user() {
     assert!(!checked.contains("StartOrigin::Launch"), "handle_start_checked must never start as Launch");
 
     let restart = fn_body(&lib, "restart_own_server");
-    assert!(restart.contains("mgr.restart(StartOrigin::User)"), "restart_own_server must restart as User");
+    assert!(restart.contains("m.restart(StartOrigin::User)"), "restart_own_server must restart as User");
     assert!(!restart.contains("StartOrigin::Launch"), "restart_own_server must never restart as Launch");
 }
 
@@ -550,7 +558,7 @@ fn the_detector_itself_is_what_reaches_every_decision() {
         restart.contains("if tray_state::restart_plan(&service) == tray_state::RestartPlan::HandOffToService {"),
         "the restart plan must drive the branch (not a constant or a bare condition)"
     );
-    assert!(restart.find("restart_plan(").unwrap() < restart.find("mgr.restart(StartOrigin::User)").unwrap());
+    assert!(restart.find("restart_plan(").unwrap() < restart.find("m.restart(StartOrigin::User)").unwrap());
     assert!(restart.contains("stop_for_service_handoff()"));
 }
 
@@ -575,7 +583,9 @@ fn the_start_reads_tunnel_and_host_leniently_and_before_settling_the_port() {
     let server = squash(&read("src/server.rs"));
     let start = server.find("fn start_server_process_with(").expect("start_server_process_with");
     let body = &server[start..];
-    let read_at = body.find("self.apply_launch_overrides(config::load_launch_overrides())?;").expect("the lenient read must refuse on Err");
+    let selection = method_body(&read("src/server.rs"), "select_and_probe_until");
+    assert!(selection.contains("manager.apply_launch_overrides(config::load_launch_overrides())?;"), "invalid config must refuse before runtime selection");
+    let read_at = body.find("match &selection").expect("reuse the already checked selection");
     let settle_at = body.find("self.start_selected_with(").expect("validated port preparation");
     assert!(read_at < settle_at, "the config read must come before the port is settled");
     let lib = read("src/lib.rs");
@@ -596,4 +606,26 @@ fn refused_auto_restart_keeps_observing_a_live_child_without_retry_or_disconnect
     assert!(idle.find("continue;").unwrap() < idle.find("window::emit_server_error(").expect("dead child error"), "live child must not disconnect the dashboard");
     assert!(body.find("mgr.try_auto_restart(StartOrigin::Launch)").unwrap() < body.find("window::emit_server_restarting(").unwrap(), "restart progress must wait for a validated spawn");
     assert!(fn_body(&lib, "app_server_active").contains("mgr.has_live_child()"), "the watcher must not treat a retained child as external");
+}
+
+#[test]
+fn live_failure_routes_and_node_settings_are_wired_at_app_boundaries() {
+    let lib = read("src/lib.rs");
+    for (name, expected) in [("handle_start", 3), ("restart_own_server", 1)] {
+        let body = fn_body(&lib, name);
+        assert_eq!(body.matches("report_server_failure(").count(), expected, "{name}: failures must use the tested live-child route");
+        for (at, _) in body.match_indices("report_server_failure(") {
+            assert_eq!(call_args(&body[at..]).last().map(String::as_str), Some("live"), "{name}: route must use observed child liveness");
+        }
+    }
+    let restart = fn_body(&lib, "restart_own_server");
+    let deps = fn_body(&lib, "check_dependencies_blocking");
+    for body in [&restart, &deps] {
+        assert!(body.contains("with_node_path(node_path.as_deref(),"), "settings must reach the tested Node selection path");
+    }
+    let server = read("src/server.rs");
+    let start = method_body(&server, "start_server_process_with");
+    assert!(!start.contains("resolve_cli_js"), "selection failures must not start a fresh CLI lookup");
+    let resolve = method_body(&server, "resolve_cli_js_until");
+    assert!(resolve.contains("runtime_probe::run_lookup(Command::new(which_cmd).arg(\"chroxy\"), until)"), "CLI lookup must use the tested shared deadline");
 }

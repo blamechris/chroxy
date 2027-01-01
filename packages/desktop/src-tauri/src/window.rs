@@ -297,12 +297,12 @@ pub fn emit_server_error(app: &AppHandle, message: &str) {
         message: message.to_string(),
     };
     let _ = app.emit("server_error", payload);
-    let escaped = message.replace('\\', "\\\\").replace('\'', "\\'");
+    let escaped = serde_json::to_string(message).unwrap_or_default();
     if let Some(window) = app.get_webview_window(MAIN_LABEL) {
         let _ = window.eval(&format!(
             "try {{ \
                 var s = document.getElementById('status'); \
-                if (s) {{ s.textContent = '{}'; s.className = 'status error'; }} \
+                if (s) {{ s.textContent = {}; s.className = 'status error'; }} \
                 var sp = document.getElementById('spinner'); \
                 if (sp) sp.style.display = 'none'; \
             }} catch(e) {{}}",

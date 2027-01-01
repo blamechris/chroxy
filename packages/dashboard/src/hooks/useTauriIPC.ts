@@ -30,6 +30,7 @@ export interface SetupState {
 
 /** One dependency's found/version probe, as returned by `check_dependencies` (#6787). */
 export interface DependencyStatus {
+  checked?: boolean
   found: boolean
   path?: string | null
   version?: string | null
@@ -38,6 +39,7 @@ export interface DependencyStatus {
 
 /** Payload returned by the Rust `check_dependencies` command (#6787). */
 export interface DependencyCheckResult {
+  serverError?: string | null
   node22: DependencyStatus
   cloudflared: DependencyStatus
   claude: DependencyStatus

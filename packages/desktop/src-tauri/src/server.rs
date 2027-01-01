@@ -614,6 +614,7 @@ pub struct ServerManager {
     auto_restart_pending: Arc<AtomicBool>,
     /// Consecutive auto-restart attempts; reset when server reaches Running.
     restart_count: Arc<AtomicU32>,
+    restart_exhaustion_notified: AtomicBool,
 }
 
 /// The port a production Chroxy daemon (and its cloudflared tunnel) listens on
@@ -663,6 +664,22 @@ fn test_build_skips_real_reap(_port: u16, _log_buf: &Arc<Mutex<VecDeque<String>>
     false
 }
 
+struct LaunchRuntimeProbe<'a> {
+    manager: &'a ServerManager,
+    probe: &'a dyn RuntimeProbe,
+    cli: &'a Path,
+}
+
+impl RuntimeProbe for LaunchRuntimeProbe<'_> {
+    fn check(&self, node: &Path, keeper: Option<&Path>) -> Result<String, String> {
+        self.check_until(node, keeper, Instant::now() + runtime_probe::SELECTION_BUDGET)
+    }
+    fn check_until(&self, node: &Path, keeper: Option<&Path>, until: Instant) -> Result<String, String> {
+        let environment = self.manager.server_command(&LaunchSelection { node_path: node.into(), cli_js: self.cli.into() })?;
+        self.probe.check_in_environment(node, keeper, until, &environment)
+    }
+}
+
 impl ServerManager {
     /// Maximum auto-restart attempts before giving up.
     pub const MAX_RESTART_ATTEMPTS: u32 = 3;
@@ -688,6 +705,7 @@ impl ServerManager {
             user_stopped: Arc::new(AtomicBool::new(false)),
             auto_restart_pending: Arc::new(AtomicBool::new(false)),
             restart_count: Arc::new(AtomicU32::new(0)),
+            restart_exhaustion_notified: AtomicBool::new(false),
         }
     }
 
@@ -749,16 +767,32 @@ impl ServerManager {
     }
 
     /// Set a custom Node binary path from settings.
-    /// An existing custom path must pass validation; it never falls back silently.
+    /// A non-empty custom path must pass validation; it never falls back silently.
     /// Empty/whitespace-only strings are treated as None.
-    /// Non-existent paths are ignored (fall back to auto-discovery).
     pub fn set_node_path(&mut self, path: Option<&str>) {
         self.node_path = path
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.exists());
+            .map(PathBuf::from);
         self.node_path_is_custom = self.node_path.is_some();
+    }
+
+    pub(crate) fn with_node_path<T>(&mut self, path: Option<&str>, work: impl FnOnce(&mut Self) -> T) -> T {
+        self.set_node_path(path);
+        work(self)
+    }
+
+    pub(crate) fn runtime_version_until(&self, path: &Path, until: Instant) -> Option<String> {
+        let cmd = self.server_command(&LaunchSelection { node_path: path.into(), cli_js: PathBuf::new() }).ok()?;
+        // Only the environment is reused; the version command has no server args.
+        let mut version = Command::new(path);
+        for (key, value) in cmd.get_envs() {
+            match value { Some(v) => { version.env(key, v); }, None => { version.env_remove(key); } }
+        }
+        let output = runtime_probe::run_command(version.arg("--version"), runtime_probe::VERSION_DEADLINE.min(runtime_probe::remaining(until).ok()?)).ok()?;
+        if !output.status.success() { return None; }
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        node::satisfies_range(&version).then_some(version)
     }
 
     /// Return buffered server log lines (stdout + stderr + health-poll).
@@ -822,6 +856,7 @@ impl ServerManager {
     /// Reset consecutive restart count (called by monitoring thread after recovery).
     pub fn reset_restart_count(&self) {
         self.restart_count.store(0, Ordering::Relaxed);
+        self.restart_exhaustion_notified.store(false, Ordering::Relaxed);
     }
 
     /// Re-signal that auto-restart should be attempted.
@@ -1347,6 +1382,8 @@ impl ServerManager {
             .unwrap_or(false)
     }
 
+    // Selection holds the manager lock. Its budget is cooperative: spawn and
+    // filesystem calls cannot be interrupted.
     pub fn select_and_probe_launch(&mut self) -> Result<LaunchSelection, String> {
         let until = Instant::now() + runtime_probe::SELECTION_BUDGET;
         self.select_and_probe_until(until, || node::candidates_until(until))
@@ -1357,11 +1394,19 @@ impl ServerManager {
         until: Instant,
         discover: impl FnOnce() -> Vec<PathBuf>,
     ) -> Result<LaunchSelection, String> {
-        let result = Self::resolve_cli_js_until(until)
-            .and_then(|cli| self.select_launch_until(cli, &RealRuntimeProbe, discover, until));
-        result.map_err(|e| if self.node_path_is_custom {
-            format!("{e} {}", node::recovery(true, true))
-        } else { e })
+        self.select_with_config(config::load_config(), |manager| {
+            manager.apply_launch_overrides(config::load_launch_overrides())?;
+            manager.launch_resolutions()?;
+            let cli = Self::resolve_cli_js_until(until)?;
+            manager.select_launch_until(cli, &RealRuntimeProbe, discover, until)
+        })
+    }
+
+    fn select_with_config(&mut self, config: ChroxyConfig, work: impl FnOnce(&mut Self) -> Result<LaunchSelection, String>) -> Result<LaunchSelection, String> {
+        let previous = std::mem::replace(&mut self.config, config);
+        let result = work(self);
+        if result.is_err() && self.has_live_child() { self.config = previous; }
+        result
     }
 
     #[cfg(test)]
@@ -1386,8 +1431,30 @@ impl ServerManager {
         let cli_js = cli_js.canonicalize()
             .map_err(|e| format!("The Chroxy server file could not be resolved ({e})."))?;
         let keeper = cli_js.with_file_name("state-keeper.js");
+        self.select_node_until(cli_js, Some(&keeper), probe, discover, until)
+    }
+
+    pub(crate) fn select_dependency_runtime_until(&mut self, until: Instant, discover: impl FnOnce() -> Vec<PathBuf>) -> (Result<LaunchSelection, String>, Option<String>) {
+        self.config = config::load_config();
+        if let Err(e) = self.apply_launch_overrides(config::load_launch_overrides()).and_then(|_| self.launch_resolutions().map(|_| ())) {
+            return (Err(e.clone()), Some(e));
+        }
+        self.select_dependency_runtime_with(until, Self::resolve_cli_js_until(until), discover)
+    }
+
+    fn select_dependency_runtime_with(&mut self, until: Instant, cli: Result<PathBuf, String>, discover: impl FnOnce() -> Vec<PathBuf>) -> (Result<LaunchSelection, String>, Option<String>) {
+        #[cfg(unix)]
+        let cli = cli.and_then(|path| path.canonicalize().map_err(|e| format!("The Chroxy server file could not be resolved ({e}).")));
+        match cli {
+            Ok(cli) => (self.select_launch_until(cli, &RealRuntimeProbe, discover, until), None),
+            Err(error) => (self.select_node_until(PathBuf::new(), None, &RealRuntimeProbe, discover, until), Some(error)),
+        }
+    }
+
+    fn select_node_until(&mut self, cli_js: PathBuf, keeper: Option<&Path>, probe: &dyn RuntimeProbe, discover: impl FnOnce() -> Vec<PathBuf>, until: Instant) -> Result<LaunchSelection, String> {
         if let Some(path) = self.node_path.clone() {
-            let result = probe.check_until(&path, Some(&keeper), until);
+            let result = LaunchRuntimeProbe { manager: self, probe, cli: &cli_js }
+                .check_until(&path, keeper, until);
             if result.is_err() && !self.node_path_is_custom {
                 self.node_path = None;
             }
@@ -1399,11 +1466,12 @@ impl ServerManager {
                         cli_js,
                     })
                 }
-                Err(e) if self.node_path_is_custom => return Err(e),
+                Err(e) if runtime_probe::is_setup_failure(&e) => return Err(e),
+                Err(e) if self.node_path_is_custom => return Err(format!("{}\n{}\n{}", node::requirement(keeper), e, node::recovery(true, true))),
                 Err(_) => self.node_path = None,
             }
         }
-        let node_path = node::resolve_with_until(discover(), Some(&keeper), probe, until)?;
+        let node_path = node::resolve_with_until(discover(), keeper, &LaunchRuntimeProbe { manager: self, probe, cli: &cli_js }, until)?;
         self.node_path = Some(node_path.clone());
         Ok(LaunchSelection { node_path, cli_js })
     }
@@ -1418,7 +1486,7 @@ impl ServerManager {
     fn runtime_refused(&mut self, error: String) -> String {
         self.auto_restart_pending.store(false, Ordering::Relaxed);
         if self.has_live_child() {
-            format!("{} The running Chroxy server was left running.", error)
+            format!("The existing Chroxy server was left running.\n{error}")
         } else {
             self.health_generation.fetch_add(1, Ordering::SeqCst);
             *lock_or_recover(&self.status) = ServerStatus::Error(error.clone());
@@ -1431,14 +1499,23 @@ impl ServerManager {
     /// `origin` says who is asking (see [`StartOrigin`]); it is required so that
     /// no caller can inherit another caller's answer.
     pub fn start(&mut self, origin: StartOrigin) -> Result<StartOutcome, String> {
+        self.start_with(origin, Self::start_server_process)
+    }
+
+    fn start_with(&mut self, origin: StartOrigin, start: impl FnOnce(&mut Self, StartOrigin) -> Result<StartOutcome, String>) -> Result<StartOutcome, String> {
+        if self.has_live_child() && !matches!(self.status(), ServerStatus::Running | ServerStatus::Starting) {
+            return Err("Chroxy is still running but not responding; use Restart.".into());
+        }
         let count = self.restart_count();
+        let notified = self.restart_exhaustion_notified.load(Ordering::Relaxed);
         self.prepare_for_start()?;
-        let result = self.start_server_process(origin);
+        let result = start(self, origin);
         if result.is_err()
             && matches!(self.status(), ServerStatus::Error(_))
             && !self.is_auto_restart_pending()
         {
             self.restart_count.store(count, Ordering::Relaxed);
+            self.restart_exhaustion_notified.store(notified, Ordering::Relaxed);
         }
         result
     }
@@ -1456,7 +1533,7 @@ impl ServerManager {
         // Reset auto-restart state on user-initiated start
         self.user_stopped.store(false, Ordering::Relaxed);
         self.auto_restart_pending.store(false, Ordering::Relaxed);
-        self.restart_count.store(0, Ordering::Relaxed);
+        self.reset_restart_count();
         Ok(())
     }
 
@@ -1505,13 +1582,12 @@ impl ServerManager {
         lock_or_recover(&self.log_buffer).clear();
 
         let prepared = (|| {
-            self.config = config::load_config();
-            // Refuse bad config before any port effects.
-            self.apply_launch_overrides(config::load_launch_overrides())?;
+            // Recheck readability without changing the environment already tested.
+            config::load_launch_overrides()?;
             self.launch_resolutions()?;
             match &selection {
                 Ok(sel) => Ok(Some(sel.cli_js.clone())),
-                Err(_) => Ok(Self::resolve_cli_js().ok()),
+                Err(_) => Ok(None),
             }
         })();
         let cli_js = match prepared {
@@ -1720,7 +1796,7 @@ impl ServerManager {
                 return Err(self.runtime_refused(e.clone()));
             }
             self.auto_restart_pending.store(false, Ordering::Relaxed);
-            self.kill_child(); // Only a reaped child can reach this branch.
+            self.release_for_service(); // Retain ownership until its tunnel is reaped.
             return spawn(self, origin, selection).map_err(|e| self.runtime_refused(e));
         }
         self.stop_process();
@@ -1735,38 +1811,9 @@ impl ServerManager {
 
         // Build command
         let mut cmd = Command::new(node_path);
-        runtime_probe::apply_node_options(&mut cmd);
+        runtime_probe::apply_runtime_environment(&mut cmd, node_path);
         cmd.arg(cli_js).arg("start");
 
-        // Build a comprehensive PATH. macOS GUI apps launched via launchd
-        // (including this Tauri tray binary) inherit a minimal PATH
-        // (`/usr/bin:/bin:/usr/sbin:/sbin`) that misses Homebrew, nvm,
-        // npm-global, pipx, `~/.claude/local/node_modules/.bin`, and
-        // cloudflared. Without enrichment, every subprocess the server
-        // spawns (claude CLI, git, hooks, MCP servers) will silently fail
-        // to resolve common tools. See issue #2893 for the defense-in-depth
-        // rationale — this is the root-cause fix, complementing per-binary
-        // `resolveBinary()` fallback lists in the Node server.
-        let node_bin = node_path
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let base_path = std::env::var("PATH").unwrap_or_default();
-        let home_dir = dirs::home_dir();
-        #[cfg(unix)]
-        let path_sep = ":";
-        #[cfg(windows)]
-        let path_sep = ";";
-        let full_path =
-            build_enriched_path(&base_path, &node_bin, home_dir.as_deref(), path_sep);
-        cmd.env("PATH", &full_path);
-        // Ensure HOME is set — macOS GUI apps may not inherit it. Reuse the
-        // already-resolved `home_dir` so PATH and HOME are derived from the
-        // same value rather than risking a second, potentially divergent
-        // `dirs::home_dir()` lookup.
-        if let Some(ref home) = home_dir {
-            cmd.env("HOME", home);
-        }
         // Pass config as env vars (same pattern as supervisor.js)
         if let Some(ref token) = self.config.api_token {
             cmd.env("API_TOKEN", token);
@@ -1845,7 +1892,7 @@ impl ServerManager {
                 return Err(self.runtime_refused(e.clone()));
             }
             self.auto_restart_pending.store(false, Ordering::Relaxed);
-            self.kill_child(); // Only a reaped child can reach this branch.
+            self.release_for_service(); // Retain ownership until its tunnel is reaped.
             return spawn(self, origin, selection).map_err(|e| self.runtime_refused(e));
         }
         self.restart_count.fetch_add(1, Ordering::Relaxed);
@@ -1887,7 +1934,9 @@ impl ServerManager {
             return RestartDecision::Observe;
         }
         if let Err(message) = self.check_restart_cap() {
-            return RestartDecision::Exhausted(message);
+            return if self.restart_exhaustion_notified.swap(true, Ordering::Relaxed) {
+                RestartDecision::Observe
+            } else { RestartDecision::Exhausted(message) };
         }
         RestartDecision::Retry { attempt: self.restart_count() + 1, backoff: self.restart_backoff() }
     }
@@ -1971,8 +2020,8 @@ impl ServerManager {
         true
     }
 
-    /// Poll the health endpoint every 2s until Running or timeout (60s),
-    /// then monitor continuously. Signals auto-restart on crash detection.
+    /// Poll every 2s during startup, then every 5s after a timeout or recovery.
+    /// Keep observing a late-healthy child until its generation is retired. Signals auto-restart on crash detection.
     /// Uses a generation counter to ensure old threads exit when a new poll starts.
     fn start_health_poll(&self) {
         self.start_health_poll_with(
@@ -1998,6 +2047,10 @@ impl ServerManager {
         probe: Arc<dyn Fn(u16) -> PortState + Send + Sync>,
         service_blocks_spawn: Arc<dyn Fn() -> bool + Send + Sync>,
     ) {
+        self.start_health_poll_timed(probe, service_blocks_spawn, Duration::from_secs(60), Duration::from_secs(2), Duration::from_secs(5));
+    }
+
+    fn start_health_poll_timed(&self, probe: Arc<dyn Fn(u16) -> PortState + Send + Sync>, service_blocks_spawn: Arc<dyn Fn() -> bool + Send + Sync>, startup_timeout: Duration, startup_interval: Duration, monitor_interval: Duration) {
         let status = self.status.clone();
         let port = self.config.port;
         let generation = self.health_generation.clone();
@@ -2032,7 +2085,7 @@ impl ServerManager {
                     return;
                 }
 
-                if start.elapsed() > Duration::from_secs(60) {
+                if start.elapsed() > startup_timeout {
                     let mut s = lock_or_recover(&status);
                     if *s == ServerStatus::Starting {
                         let msg = format!(
@@ -2046,7 +2099,6 @@ impl ServerManager {
                             attempts, non200, network_errors
                         ));
                     }
-                    return;
                 }
 
                 attempts += 1;
@@ -2079,7 +2131,8 @@ impl ServerManager {
                     PortState::Free => network_errors += 1,
                 }
 
-                if !Self::sleep_interruptible(Duration::from_secs(2), &generation, my_gen) {
+                let interval = if start.elapsed() > startup_timeout { monitor_interval } else { startup_interval };
+                if !Self::sleep_interruptible(interval, &generation, my_gen) {
                     return;
                 }
             }
@@ -2090,7 +2143,7 @@ impl ServerManager {
                     return;
                 }
 
-                if !Self::sleep_interruptible(Duration::from_secs(5), &generation, my_gen) {
+                if !Self::sleep_interruptible(monitor_interval, &generation, my_gen) {
                     return;
                 }
 
@@ -2140,10 +2193,6 @@ impl ServerManager {
     /// Resolve the chroxy CLI entry point (cli.js).
     /// Checks: bundled resources (next-to-exe on Windows/Linux, Contents/Resources
     /// on macOS), monorepo relative, CHROXY_SERVER_PATH env, `which`/`where chroxy`.
-    fn resolve_cli_js() -> Result<PathBuf, String> {
-        Self::resolve_cli_js_until(Instant::now() + runtime_probe::SELECTION_BUDGET)
-    }
-
     fn resolve_cli_js_until(until: Instant) -> Result<PathBuf, String> {
         // Strategy 1: Bundled with the installed desktop app. Tauri v2 stages
         // `bundle.resources` next to the executable on Windows (MSI) and Linux
@@ -2956,39 +3005,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn preload_refusal_preserves_child_and_matches_real_server_command() {
-        const TEST: &str = "server::tests::preload_refusal_preserves_child_and_matches_real_server_command";
-        if std::env::var_os("CHROXY_PRELOAD_TEST").is_none() {
-            let dir = tempfile::tempdir().unwrap();
-            let preload = dir.path().join("missing-preload.cjs");
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env("CHROXY_PRELOAD_TEST", "1")
-                .env("NODE_OPTIONS", format!("--require={}", preload.display()))
-                .status().unwrap();
-            assert!(status.success(), "isolated NODE_OPTIONS regression failed");
-            return;
-        }
-        let mut mgr = manager_on(18765);
-        let until = Instant::now() + runtime_probe::SELECTION_BUDGET;
-        let node = node::candidates_until(until).into_iter().next().expect("test needs installed Node.js");
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.js");
-        let keeper = dir.path().join("state-keeper.js");
+        let node = dir.path().join("node");
         std::fs::write(&cli, "").unwrap();
-        std::fs::write(&keeper, "console.log('{\"ok\":true,\"probe\":1}')").unwrap();
-        let selection = LaunchSelection { node_path: node.clone(), cli_js: cli.clone() };
-        let cmd = mgr.server_command(&selection).unwrap();
-        assert_eq!(cmd.get_envs().find(|(k, _)| *k == "NODE_OPTIONS").unwrap().1,
-            std::env::var_os("NODE_OPTIONS").as_deref());
-        mgr.node_path = Some(node);
-        mgr.node_path_is_custom = true;
-        mgr.child = Some(Command::new("/bin/sleep").arg("30").spawn().unwrap());
-        let selected = mgr.select_launch_with(cli, &RealRuntimeProbe, || panic!("custom node"));
-        assert!(selected.is_err(), "missing preload must refuse before replacement");
-        let result = mgr.restart_with(StartOrigin::User, selected, |_, _, _| panic!("must not stop/spawn"));
-        assert!(result.unwrap_err().contains("left running"));
-        assert!(mgr.has_live_child());
-        mgr.kill_child();
+        std::fs::write(&node, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v22.13.0; exit 0; fi\necho 'Cannot find preload fixture' >&2; exit 9\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for keeper in [false, true] {
+            if keeper { std::fs::write(dir.path().join("state-keeper.js"), "fixture").unwrap(); }
+            let mut mgr = manager_on(18765);
+            mgr.set_node_path(node.to_str());
+            mgr.child = Some(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+            let selected = mgr.select_launch_with(cli.clone(), &RealRuntimeProbe, || panic!("custom node"));
+            let error = selected.as_ref().unwrap_err();
+            assert!(error.contains("Cannot find preload fixture") && error.contains("9"), "{error}");
+            let result = mgr.restart_with(StartOrigin::User, selected, |_, _, _| panic!("must not stop/spawn"));
+            assert!(result.unwrap_err().starts_with("The existing Chroxy server was left running."));
+            assert!(mgr.has_live_child());
+            mgr.kill_child();
+        }
     }
 
     #[cfg(unix)]
@@ -3061,6 +3097,10 @@ mod tests {
         let mut terminal_notifications = 0;
         let mut probes = 0;
         for _ in 0..4 {
+            *lock_or_recover(&mgr.status) = ServerStatus::Running;
+            assert_eq!(mgr.restart_decision(), RestartDecision::Observe);
+            *lock_or_recover(&mgr.status) = ServerStatus::Error("unresponsive again".into());
+            mgr.signal_auto_restart();
             match mgr.restart_decision() {
                 RestartDecision::Exhausted(message) => {
                     terminal_notifications += 1;
@@ -3082,6 +3122,136 @@ mod tests {
         assert!(matches!(mgr.restart_decision(), RestartDecision::Retry { attempt: 3, .. }));
         *lock_or_recover(&mgr.status) = ServerStatus::Running;
         assert_eq!(mgr.restart_decision(), RestartDecision::Observe);
+        mgr.kill_child();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_start_with_live_error_child_never_replaces_its_handle() {
+        let mut mgr = manager_on(18765);
+        mgr.child = Some(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let pid = mgr.child.as_ref().unwrap().id();
+        *lock_or_recover(&mgr.status) = ServerStatus::Error("timeout".into());
+        mgr.restart_count.store(2, Ordering::Relaxed);
+        let error = mgr.start_with(StartOrigin::User, |_, _| panic!("must not replace a live child")).unwrap_err();
+        assert_eq!(error, "Chroxy is still running but not responding; use Restart.");
+        assert_eq!(mgr.child.as_ref().unwrap().id(), pid);
+        assert!(mgr.has_live_child());
+        assert_eq!(mgr.restart_count(), 2);
+        mgr.kill_child();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_runtime_preserves_the_live_childs_configuration() {
+        let mut mgr = manager_on(18765);
+        mgr.child = Some(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let next = ChroxyConfig { port: 18766, ..Default::default() };
+        assert!(mgr.select_with_config(next, |m| {
+            assert_eq!(m.port(), 18766);
+            Err("fixture refusal".into())
+        }).is_err());
+        assert_eq!(mgr.port(), 18765);
+        mgr.kill_child();
+    }
+
+    #[test]
+    fn node_settings_reach_dependency_and_restart_work_even_for_a_missing_file() {
+        let mut mgr = manager_on(18765);
+        mgr.with_node_path(Some("/missing/custom-node"), |m| {
+            assert!(m.node_path_is_custom);
+            let error = m.select_launch_with(test_cli(), &RefusingProbe, || panic!("custom path cannot discover")).unwrap_err();
+            assert!(error.contains("/missing/custom-node") && error.contains("nodePath"), "{error}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_cli_is_reported_separately_and_still_checks_node_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v22.13.0; else exit 0; fi").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut mgr = manager_on(18765);
+        mgr.set_node_path(node.to_str());
+        let (result, server_error) = mgr.select_dependency_runtime_with(Instant::now() + runtime_probe::SELECTION_BUDGET, Err("Could not find chroxy server.".into()), || panic!("custom node"));
+        assert_eq!(result.unwrap().node_path, node);
+        assert_eq!(server_error.as_deref(), Some("Could not find chroxy server."));
+    }
+
+    #[test]
+    fn setup_failures_never_recommend_changing_node() {
+        struct SetupFailure;
+        impl RuntimeProbe for SetupFailure {
+            fn check(&self, _: &Path, _: Option<&Path>) -> Result<String, String> { Err(runtime_probe::TEMP_FOLDER_ERROR.into()) }
+        }
+        for custom in [false, true] {
+            let mut mgr = manager_on(18765);
+            if custom { mgr.set_node_path(Some("custom-node")); }
+            let error = mgr.select_launch_with(test_cli(), &SetupFailure, || vec!["found-node".into()]).unwrap_err();
+            assert_eq!(error, runtime_probe::TEMP_FOLDER_ERROR);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_dead_child_releases_owned_tunnel_before_dropping_identity() {
+        for auto in [false, true] {
+            let mut mgr = manager_on(18765);
+            let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+            child.wait().unwrap();
+            mgr.child = Some(child);
+            let spawn = |m: &mut ServerManager, _, selection: Result<LaunchSelection, String>| {
+                assert!(m.child.is_none());
+                assert!(m.get_logs().iter().any(|l| l.contains("test build: not reaping real cloudflared")), "owned tunnel cleanup did not run");
+                selection.map(|_| StartOutcome::Spawned)
+            };
+            let result = if auto { mgr.auto_restart_with(StartOrigin::Launch, Err("fixture refusal".into()), spawn) } else { mgr.restart_with(StartOrigin::User, Err("fixture refusal".into()), spawn) };
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn refused_user_start_restores_recovery_episode() {
+        let mut mgr = manager_on(18765);
+        mgr.restart_count.store(2, Ordering::Relaxed);
+        mgr.restart_exhaustion_notified.store(true, Ordering::Relaxed);
+        let error = mgr.start_with(StartOrigin::User, |m, _| Err(m.runtime_refused("fixture refusal".into()))).unwrap_err();
+        assert_eq!(error, "fixture refusal");
+        assert_eq!(mgr.restart_count(), 2);
+        assert!(mgr.restart_exhaustion_notified.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn all_runtime_checks_use_the_real_server_environment() {
+        struct EnvironmentProbe<'a>(&'a ServerManager);
+        impl RuntimeProbe for EnvironmentProbe<'_> {
+            fn check(&self, _: &Path, _: Option<&Path>) -> Result<String, String> { panic!("environment required") }
+            fn check_in_environment(&self, node: &Path, _: Option<&Path>, _: Instant, actual: &Command) -> Result<String, String> {
+                let expected = self.0.server_command(&LaunchSelection { node_path: node.into(), cli_js: test_cli() }).unwrap();
+                assert_eq!(actual.get_envs().collect::<Vec<_>>(), expected.get_envs().collect::<Vec<_>>());
+                assert!(actual.get_envs().any(|(k, _)| k == "PATH"));
+                assert!(actual.get_envs().any(|(k, _)| k == "HOME"));
+                Ok("v22.13.0".into())
+            }
+        }
+        let mut mgr = manager_on(18765);
+        mgr.config.model = Some("fixture-model".into());
+        let mut expected = manager_on(18765);
+        expected.config.model = Some("fixture-model".into());
+        mgr.select_launch_with(test_cli(), &EnvironmentProbe(&expected), || vec!["fixture-node".into()]).unwrap();
+    }
+
+    #[test]
+    fn startup_timeout_keeps_probing_and_recognises_late_health() {
+        let mut mgr = polling_manager(18765);
+        let healthy = flag(false);
+        let view = healthy.clone();
+        mgr.start_health_poll_timed(Arc::new(move |port| if view.load(Ordering::SeqCst) { PortState::Chroxy(port) } else { PortState::Free }), no_service(), Duration::ZERO, Duration::from_millis(10), Duration::from_millis(10));
+        assert!(wait_for(&mgr, |s| matches!(s, ServerStatus::Error(_)), 3));
+        healthy.store(true, Ordering::SeqCst);
+        assert!(wait_for(&mgr, |s| *s == ServerStatus::Running, 3), "late health was not recognised");
         mgr.kill_child();
     }
 
@@ -3143,7 +3313,7 @@ mod tests {
             }
             .unwrap_err();
             assert!(
-                err.contains("The running Chroxy server was left running."),
+                err.contains("The existing Chroxy server was left running."),
                 "{err}"
             );
             assert_eq!(mgr.child.as_mut().unwrap().try_wait().unwrap(), None);
@@ -3300,7 +3470,10 @@ mod tests {
         assert_eq!(
             mgr.start_selected_with(StartOrigin::User, Ok(custom), &rec, |_, actual| {
                 assert_eq!(actual.node_path, Path::new("good-node"));
+                #[cfg(unix)]
                 assert_eq!(actual.cli_js, test_cli().canonicalize().unwrap());
+                #[cfg(windows)]
+                assert_eq!(actual.cli_js, test_cli());
                 Ok(StartOutcome::Spawned)
             }),
             Ok(StartOutcome::Spawned)
@@ -4586,10 +4759,11 @@ mod tests {
     }
 
     #[test]
-    fn set_node_path_nonexistent_path_treated_as_none() {
+    fn set_node_path_nonexistent_path_stays_custom() {
         let mut mgr = ServerManager::new();
         mgr.set_node_path(Some("/this/path/does/not/exist/node"));
-        assert!(mgr.node_path.is_none());
+        assert_eq!(mgr.node_path, Some("/this/path/does/not/exist/node".into()));
+        assert!(mgr.node_path_is_custom);
     }
 
     // -- cloudflared_pids_to_kill: pure filter (#2835) --

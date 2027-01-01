@@ -43,7 +43,7 @@ const TUNNEL_MODE_OPTIONS: { value: string; label: string }[] = [
   { value: 'named', label: 'Named — stable URL, requires a Cloudflare account' },
 ]
 
-type DepStatus = 'checking' | 'unknown' | 'pass' | 'fail'
+type DepStatus = 'checking' | 'unknown' | 'error' | 'pass' | 'fail'
 
 /**
  * Spoken state for a dependency row (#6814 review). The visual pass/fail
@@ -53,6 +53,7 @@ type DepStatus = 'checking' | 'unknown' | 'pass' | 'fail'
 const DEP_STATUS_TEXT: Record<DepStatus, string> = {
   checking: 'checking',
   unknown: 'not checked',
+  error: 'check failed',
   pass: 'found',
   fail: 'missing',
 }
@@ -94,18 +95,21 @@ interface DependencyRowProps {
   detail?: string | null
   hint: string
   checking: boolean
+  checkFailed?: boolean
   statusText?: Record<DepStatus, string>
   isDefault?: boolean
 }
 
-function DependencyRow({ testId, label, found, detail, hint, checking, statusText = DEP_STATUS_TEXT, isDefault }: DependencyRowProps) {
+function DependencyRow({ testId, label, found, detail, hint, checking, checkFailed, statusText = DEP_STATUS_TEXT, isDefault }: DependencyRowProps) {
   const status: DepStatus = checking
     ? 'checking'
-    : found === undefined
-      ? 'unknown'
-      : found
-        ? 'pass'
-        : 'fail'
+    : checkFailed
+      ? 'error'
+      : found === undefined
+        ? 'unknown'
+        : found
+          ? 'pass'
+          : 'fail'
   const icon = status === 'checking' ? '…' : status === 'pass' ? '✓' : status === 'unknown' ? '?' : '✕'
   return (
     <li className={`setup-wizard-dep-row setup-wizard-dep-row--${status}`} data-testid={testId}>
@@ -128,6 +132,7 @@ export function SetupWizard() {
   const [port, setPort] = useState(8765)
   const [tunnelMode, setTunnelMode] = useState('none')
   const [deps, setDeps] = useState<DependencyCheckResult | null>(null)
+  const [depsError, setDepsError] = useState<string | null>(null)
   const [depsChecking, setDepsChecking] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -145,8 +150,13 @@ export function SetupWizard() {
 
   const runDependencyCheck = useCallback(() => {
     setDepsChecking(true)
+    setDepsError(null)
     checkDependencies()
-      .then((result) => setDeps(result))
+      .then((result) => {
+        setDeps(result)
+        if (!result) setDepsError('Dependency check failed. Try Re-check.')
+      })
+      .catch(() => { setDeps(null); setDepsError('Dependency check failed. Try Re-check.') })
       .finally(() => setDepsChecking(false))
   }, [])
 
@@ -205,6 +215,9 @@ export function SetupWizard() {
           Let&apos;s check your setup before the daemon starts.
         </p>
 
+        {(depsError || deps?.serverError) && (
+          <div className="setup-wizard-error" role="alert">{depsError || deps?.serverError}</div>
+        )}
         <section className="setup-wizard-section">
           <div className="setup-wizard-section-header">
             <h3>Required to run Chroxy</h3>
@@ -226,6 +239,7 @@ export function SetupWizard() {
               detail={deps?.node22.version}
               hint={deps?.node22.error || 'Install Node.js 22.13 or later in the 22 line, or 23.4 or later. Then try again.'}
               statusText={deps?.node22.found && deps.node22.error ? { ...DEP_STATUS_TEXT, fail: 'check failed' } : DEP_STATUS_TEXT}
+              checkFailed={!!depsError || deps?.node22.checked === false}
               checking={depsChecking}
             />
             <DependencyRow
@@ -239,6 +253,7 @@ export function SetupWizard() {
               hint={isMacPlatform()
                 ? 'Install with: brew install cloudflared'
                 : 'See the cloudflared install docs: https://pkg.cloudflare.com/'}
+              checkFailed={!!depsError}
               checking={depsChecking}
             />
           </ul>
@@ -260,6 +275,7 @@ export function SetupWizard() {
                   found={status?.found}
                   detail={status?.version}
                   hint={p.hint}
+                  checkFailed={!!depsError}
                   checking={depsChecking}
                   statusText={PROVIDER_STATUS_TEXT}
                   isDefault={p.key === defaultKey}

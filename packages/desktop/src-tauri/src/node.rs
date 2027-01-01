@@ -45,10 +45,15 @@ pub fn recovery(custom: bool, found: bool) -> String {
         let path = crate::settings::DesktopSettings::path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "~/.chroxy/desktop-settings.json".into());
-        format!("Change or remove nodePath in `{path}`. Then reopen Chroxy.")
+        format!("Change or remove nodePath in {path}. Then reopen Chroxy.")
     } else {
         format!("{} Node.js with {}. Then try again.", if found { "Install or upgrade" } else { "Install" }, install_step(found))
     }
+}
+
+pub fn requirement(keeper: Option<&Path>) -> String {
+    let capability = if keeper.is_some_and(|p| p.is_file()) { ", with the built-in node:sqlite module working" } else { " and working startup options" };
+    format!("Chroxy needs {NODE_RANGE_TEXT}{capability}.")
 }
 
 fn sort_versions(paths: &mut [PathBuf]) {
@@ -150,11 +155,12 @@ pub fn resolve_with_until(
         remaining(until)?;
         match result {
             Ok(_) => return Ok(path),
-            Err(e) => failures.push(format!("{}: {}", path.display(), e)),
+            Err(e) if crate::runtime_probe::is_setup_failure(&e) => return Err(e),
+            Err(e) => failures.push(e),
         }
     }
-    Err(format!("Could not find {} with the built-in node:sqlite module working. {}{}",
-        NODE_RANGE_TEXT, recovery(false, !failures.is_empty()),
+    Err(format!("{} {}{}",
+        requirement(keeper), recovery(false, !failures.is_empty()),
         if failures.is_empty() { " No Node.js candidates were found.".into() } else { format!("\nCandidates checked:\n{}", failures.join("\n")) }))
 }
 
@@ -191,6 +197,13 @@ mod tests {
             assert!(!satisfies_range(invalid));
         }
         assert!(satisfies_range("  v22.13.0 \n"));
+    }
+
+    #[test]
+    fn sqlite_requirement_is_only_shown_with_an_available_keeper() {
+        assert!(!requirement(None).contains("sqlite"));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(requirement(Some(file.path())).contains("sqlite"));
     }
 
     #[test]

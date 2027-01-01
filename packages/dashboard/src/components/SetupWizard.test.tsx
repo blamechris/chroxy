@@ -108,8 +108,8 @@ describe('SetupWizard', () => {
 
   it.each([
     'Its node:sqlite module could not be loaded.',
-    'Could not find chroxy server.',
-    'Change or remove nodePath in `/custom/desktop-settings.json`. Then reopen Chroxy.',
+    'Node startup options failed.',
+    'Change or remove nodePath in /custom/desktop-settings.json. Then reopen Chroxy.',
   ])('shows the specific refusal for an installed Node.js: %s', async (error) => {
     setupTauriMock({
       setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false },
@@ -122,6 +122,35 @@ describe('SetupWizard', () => {
     expect(row).toHaveTextContent(error)
     expect(row).not.toHaveTextContent('missing')
     expect(row).not.toHaveTextContent('Settings → Node.js path')
+  })
+
+  it('shows dependency-command failure without install advice', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: null })
+    render(<SetupWizard />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Dependency check failed. Try Re-check.')
+    const row = screen.getByTestId('setup-wizard-dep-node')
+    expect(row).toHaveTextContent('check failed')
+    expect(row).not.toHaveTextContent('Install')
+    expect(row).not.toHaveTextContent('not checked')
+  })
+
+  it('shows a server-file error separately from a successful Node check', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: { ...PASSING_DEPS, serverError: 'Could not find chroxy server.' } })
+    render(<SetupWizard />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not find chroxy server.')
+    const row = screen.getByTestId('setup-wizard-dep-node')
+    expect(row).toHaveClass('setup-wizard-dep-row--pass')
+    expect(row).not.toHaveTextContent('Could not find chroxy server.')
+  })
+
+  it('keeps an infrastructure refusal off the Node row and gives no install advice', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: { ...PASSING_DEPS, serverError: 'The Chroxy server file could not be resolved.', node22: { found: true, checked: false } } })
+    render(<SetupWizard />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('The Chroxy server file could not be resolved.')
+    const row = screen.getByTestId('setup-wizard-dep-node')
+    expect(row).toHaveTextContent('check failed')
+    expect(row).not.toHaveTextContent('Install')
+    expect(row).not.toHaveTextContent('could not be resolved')
   })
 
   it('uses install wording when Node.js was not found', async () => {

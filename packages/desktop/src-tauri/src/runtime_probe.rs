@@ -71,12 +71,15 @@ fn read_available(
     pipe.read(&mut buf[..count])
 }
 
-/// Keep Node startup options identical in probes and server commands.
-pub fn apply_node_options(cmd: &mut Command) {
-    match std::env::var_os("NODE_OPTIONS") {
-        Some(value) => { cmd.env("NODE_OPTIONS", value); }
-        None => { cmd.env_remove("NODE_OPTIONS"); }
-    }
+/// Match the server's inherited environment, enriched PATH and HOME.
+pub fn apply_runtime_environment(cmd: &mut Command, node: &Path) {
+    let node_bin = node.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let home = dirs::home_dir();
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    cmd.env("PATH", crate::server::build_enriched_path(
+        &std::env::var("PATH").unwrap_or_default(), &node_bin, home.as_deref(), separator,
+    ));
+    if let Some(home) = home { cmd.env("HOME", home); }
 }
 
 pub fn remaining(until: Instant) -> Result<Duration, String> {
@@ -85,48 +88,34 @@ pub fn remaining(until: Instant) -> Result<Duration, String> {
         .ok_or_else(|| "The Node.js check ran out of time. Try again.".into())
 }
 
-/// No blocking readers; only Node startup options survive the cleared environment.
+/// Read pipes without waiting for descendants to close them; preserve the caller's environment.
 pub fn run_command(cmd: &mut Command, deadline: Duration) -> Result<Output, String> {
-    run_with_path(cmd, deadline, None)
+    run_with_spawn(cmd, deadline, Command::spawn)
 }
 
 pub(crate) fn run_lookup(cmd: &mut Command, until: Instant) -> Result<Output, String> {
-    run_with_path(cmd, VERSION_DEADLINE.min(remaining(until)?), std::env::var_os("PATH").as_deref())
-}
-
-fn run_with_path(
-    cmd: &mut Command,
-    deadline: Duration,
-    path: Option<&std::ffi::OsStr>,
-) -> Result<Output, String> {
-    run_with_spawn(cmd, deadline, path, Command::spawn)
+    run_command(cmd, VERSION_DEADLINE.min(remaining(until)?))
 }
 
 fn run_with_spawn(
     cmd: &mut Command,
     deadline: Duration,
-    path: Option<&std::ffi::OsStr>,
     spawn: impl FnOnce(&mut Command) -> io::Result<std::process::Child>,
 ) -> Result<Output, String> {
     let start = Instant::now();
-    cmd.env_clear()
-        .stdin(Stdio::null())
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        for key in ["SystemRoot", "windir"] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
     }
-    if let Some(path) = path {
-        cmd.env("PATH", path);
-    }
-    apply_node_options(cmd);
     let mut child = spawn(cmd)
         .map_err(|e| format!("That file does not exist / cannot be run ({e})."))?;
     let result = (|| {
@@ -185,13 +174,15 @@ fn run_with_spawn(
         }
     })();
     // Also reap after output overflow or a pipe error, not just a timeout.
+    #[cfg(unix)]
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
     let _ = child.kill();
     let _ = child.wait();
     result
 }
 
 pub trait RuntimeProbe {
-    /// Missing keeper means a pre-A1 installation: check only the version.
+    /// Without a keeper, validate the version and execute an empty script.
     fn check(&self, node: &Path, keeper: Option<&Path>) -> Result<String, String>;
     fn check_until(&self, node: &Path, keeper: Option<&Path>, until: Instant) -> Result<String, String> {
         remaining(until)?;
@@ -199,29 +190,37 @@ pub trait RuntimeProbe {
         remaining(until)?;
         result
     }
+    fn check_in_environment(&self, node: &Path, keeper: Option<&Path>, until: Instant, _: &Command) -> Result<String, String> {
+        self.check_until(node, keeper, until)
+    }
+
 }
 
 pub struct RealRuntimeProbe;
 
+pub const TEMP_FOLDER_ERROR: &str = "The runtime check could not create a temporary folder";
+
+pub fn is_setup_failure(error: &str) -> bool { error.starts_with(TEMP_FOLDER_ERROR) }
+
 pub fn refusal(node: &Path, version: Option<&str>, reason: &str) -> String {
-    format!(
-        "Chroxy cannot use the Node.js at `{}` (`{}`). It needs {}, with the built-in node:sqlite module working. {}",
-        node.display(), version.unwrap_or("version unknown"), crate::node::NODE_RANGE_TEXT,
-        reason
-    )
+    format!("{} ({}): {}", node.display(), version.unwrap_or("version unknown"), reason)
+}
+
+fn exit_reason(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stderr.lines().find(|s| !s.trim().is_empty()).unwrap_or("no stderr");
+    format!("The check exited {}: {}", output.status, first.chars().take(300).collect::<String>())
 }
 
 fn classify(output: &Output) -> Result<(), String> {
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "The check printed something unexpected.".to_string())?;
-    if text.trim().lines().count() != 1 {
-        return Err("The check printed something unexpected.".into());
+    let values: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout).lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v["probe"] == 1).collect();
+    if values.len() != 1 {
+        return Err(if output.status.success() { "The check printed something unexpected.".into() } else { exit_reason(output) });
     }
-    let value: serde_json::Value = serde_json::from_str(text.trim())
-        .map_err(|_| "The check printed something unexpected.".to_string())?;
-    if output.status.success() && value["ok"] == true && value["probe"] == 1 {
-        return Ok(());
-    }
+    let value = &values[0];
+    if output.status.success() && value["ok"] == true { return Ok(()); }
     let reason = match output.status.code() {
         Some(3) => "Its node:sqlite module could not be loaded.",
         Some(4) => "It could not take an exclusive SQLite lock in a temporary folder.",
@@ -229,10 +228,8 @@ fn classify(output: &Output) -> Result<(), String> {
         _ => "The check printed something unexpected.",
     };
     let detail = value["detail"].as_str().filter(|s| !s.is_empty());
-    Err(match detail {
-        Some(d) => format!("{reason} ({d})"),
-        None => reason.into(),
-    })
+    let reason = match detail { Some(d) => format!("{reason} ({d})"), None => reason.into() };
+    Err(if output.status.success() { reason } else { format!("{reason} {}", exit_reason(output)) })
 }
 
 impl RuntimeProbe for RealRuntimeProbe {
@@ -241,8 +238,19 @@ impl RuntimeProbe for RealRuntimeProbe {
     }
 
     fn check_until(&self, node: &Path, keeper: Option<&Path>, until: Instant) -> Result<String, String> {
-        check_until_with(node, keeper, until, run_command)
+        let mut environment = Command::new(node);
+        apply_runtime_environment(&mut environment, node);
+        self.check_in_environment(node, keeper, until, &environment)
     }
+    fn check_in_environment(&self, node: &Path, keeper: Option<&Path>, until: Instant, environment: &Command) -> Result<String, String> {
+        check_until_with(node, keeper, until, |cmd, deadline| {
+            for (key, value) in environment.get_envs() {
+                match value { Some(v) => { cmd.env(key, v); }, None => { cmd.env_remove(key); } }
+            }
+            run_command(cmd, deadline)
+        })
+    }
+
 }
 
 fn check_until_with(
@@ -254,11 +262,12 @@ fn check_until_with(
     let output = run(Command::new(node).arg("--version"), VERSION_DEADLINE.min(remaining(until)?))
         .map_err(|e| refusal(node, None, &e))?;
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() || !crate::node::satisfies_range(&version) {
+    if !output.status.success() { return Err(refusal(node, None, &exit_reason(&output))); }
+    if !crate::node::satisfies_range(&version) {
         return Err(refusal(
             node,
             Some(&version),
-            "This version is older than that or is not a stable Node.js version.",
+            if crate::node::parse_version(&version).is_some() { "This version is older than the required range." } else { "This is not a stable Node.js version." },
         ));
     }
     let keeper = match keeper {
@@ -276,13 +285,7 @@ fn check_until_with(
         None => None,
     };
     if let Some(keeper) = keeper {
-        let dir = tempfile::tempdir().map_err(|e| {
-            refusal(
-                node,
-                Some(&version),
-                &format!("It could not create a temporary folder ({e})."),
-            )
-        })?;
+        let dir = tempfile::tempdir().map_err(|e| format!("{TEMP_FOLDER_ERROR} ({e}). Check the temporary-folder permissions and try again."))?;
         let output = run(
             Command::new(node)
                 .arg("--disable-warning=ExperimentalWarning")
@@ -294,6 +297,10 @@ fn check_until_with(
         )
         .map_err(|e| refusal(node, Some(&version), &e))?;
         classify(&output).map_err(|e| refusal(node, Some(&version), &e))?;
+    } else {
+        let output = run(Command::new(node).args(["-e", ""]), PROBE_DEADLINE.min(remaining(until)?))
+            .map_err(|e| refusal(node, Some(&version), &e))?;
+        if !output.status.success() { return Err(refusal(node, Some(&version), &exit_reason(&output))); }
     }
     Ok(version)
 }
@@ -329,7 +336,7 @@ mod tests {
             (0, "{\"ok\":true,\"probe\":2}"),
             (0, "{}"),
             (0, "garbage"),
-            (0, "{\"ok\":true,\"probe\":1}\n{}"),
+            (0, "{\"ok\":true,\"probe\":1}\n{\"ok\":true,\"probe\":1}"),
         ] {
             assert!(classify(&output(code, text)).is_err(), "{code}: {text}");
         }
@@ -347,6 +354,76 @@ mod tests {
             .unwrap_err();
             assert!(err.contains(reason) && err.contains("test detail"), "{err}");
         }
+    }
+
+    #[test]
+    fn noisy_probe_stdout_requires_exactly_one_framed_record() {
+        assert!(classify(&output(0, "preload\n{}\n{\"probe\":1,\"ok\":true}\nmore output")).is_ok());
+        assert!(classify(&output(0, "preload\n{\"probe\":1,\"ok\":true}\n{\"probe\":1,\"ok\":true}")).is_err());
+    }
+
+    #[test]
+    fn nonzero_version_reports_exit_and_first_stderr_line() {
+        let error = check_until_with(Path::new("node"), None, Instant::now() + SELECTION_BUDGET, |_, _| {
+            let mut o = output(9, "");
+            o.stderr = b"bad startup option\nsecond line".to_vec();
+            Ok(o)
+        }).unwrap_err();
+        assert!(error.contains("9") && error.contains("bad startup option"), "{error}");
+        assert!(!error.contains("older") && !error.contains("second line"), "{error}");
+    }
+
+    #[test]
+    fn no_keeper_requires_successful_empty_script_and_does_not_claim_sqlite() {
+        for code in [0, 9] {
+            let mut calls = 0;
+            let result = check_until_with(Path::new("node"), None, Instant::now() + SELECTION_BUDGET, |cmd, _| {
+                calls += 1;
+                if calls == 1 { return Ok(output(0, "v22.13.0")); }
+                assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-e", ""]);
+                let mut o = output(code, "");
+                o.stderr = b"missing preload".to_vec();
+                Ok(o)
+            });
+            assert_eq!(calls, 2);
+            if code == 0 { assert!(result.is_ok()); } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("missing preload") && error.contains("9"), "{error}");
+                assert!(!error.contains("sqlite"), "{error}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lookup_keeps_pathext_and_finds_cmd() {
+        let output = run_lookup(Command::new("where.exe").arg("cmd"), Instant::now() + SELECTION_BUDGET).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).to_ascii_lowercase().contains("cmd.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipes_keep_systemroot_capture_both_streams_and_enforce_limits() {
+        let out = run_command(Command::new("cmd.exe").args(["/D", "/C", "echo %SystemRoot% & echo stderr-line 1>&2"]), VERSION_DEADLINE).unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&std::env::var("SystemRoot").unwrap()));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("stderr-line"));
+        for stream in ["1", "2"] {
+            let error = run_command(Command::new("cmd.exe").args(["/D", "/C", &format!("for /L %i in (1,1,10000) do @echo 0123456789012345678901234567890123456789 1>&{stream}")]), VERSION_DEADLINE).unwrap_err();
+            assert!(error.contains("64 KB"), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("wait.cmd");
+        std::fs::write(&script, "@echo off\r\necho ready\r\n:wait\r\ngoto wait\r\n").unwrap();
+        let error = run_command(Command::new("cmd.exe").args(["/D", "/C"]).arg(&script), Duration::from_secs(1)).unwrap_err();
+        assert!(error.contains("ran out of time"), "{error}");
+    }
+
+    #[test]
+    fn expired_lookup_never_spawns() {
+        let error = run_lookup(Command::new("nonexistent-lookup-fixture").arg("chroxy"), Instant::now() - Duration::from_secs(1)).unwrap_err();
+        assert!(error.contains("ran out of time"), "{error}");
     }
 
     #[cfg(unix)]
@@ -402,12 +479,12 @@ exit 3
 
     #[cfg(unix)]
     #[test]
-    fn missing_probe_is_range_only_but_old_nodes_never_run_probe() {
+    fn missing_probe_executes_empty_script_but_old_nodes_never_run_it() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("state-keeper.js");
         let node = script(
             dir.path(),
-            "if [ \"$1\" = '--version' ]; then echo v22.13.0; else exit 99; fi",
+            "if [ \"$1\" = '--version' ]; then echo v22.13.0; elif [ \"$1\" = '-e' ] && [ \"$2\" = '' ]; then exit 0; else exit 99; fi",
         );
         assert_eq!(
             RealRuntimeProbe.check(&node, Some(&missing)),
@@ -431,7 +508,7 @@ exit 3
 
     #[cfg(unix)]
     #[test]
-    fn bounded_command_clears_env_and_closes_stdin() {
+    fn bounded_command_preserves_environment_and_closes_stdin() {
         let output = run_command(
             Command::new("/bin/sh")
                 .args([
@@ -443,8 +520,7 @@ exit 3
             VERSION_DEADLINE,
         )
         .unwrap();
-        let options = std::env::var("NODE_OPTIONS").unwrap_or_else(|_| "unset".into());
-        assert_eq!(output.stdout, format!("{options}:unset").as_bytes());
+        assert_eq!(output.stdout, b"--bad:/bad");
     }
 
     #[cfg(unix)]
@@ -453,7 +529,6 @@ exit 3
         let error = run_with_spawn(
             &mut Command::new("/usr/bin/true"),
             Duration::from_millis(20),
-            None,
             |cmd| {
                 let mut child = cmd.spawn()?;
                 child.wait()?;
@@ -503,7 +578,7 @@ exit 3
     #[test]
     fn bounded_command_caps_both_pipes_and_never_waits_for_grandchild_eof() {
         for fd in ["1", "2"] {
-            let error = run_command(Command::new("/bin/sh").args(["-c", &format!("while :; do printf '0123456789012345678901234567890123456789012345678901234567890123456789' >&{fd}; done")]), VERSION_DEADLINE).unwrap_err();
+            let error = run_command(Command::new("/bin/sh").args(["-c", &format!("i=0; while [ \"$i\" -lt 1100 ]; do i=$((i+1)); printf '0123456789012345678901234567890123456789012345678901234567890123456789' >&{fd}; done")]), VERSION_DEADLINE).unwrap_err();
             assert!(error.contains("64 KB"), "{error}");
         }
         let start = Instant::now();
@@ -525,13 +600,13 @@ exit 3
         let err = run_command(
             Command::new("/bin/sh").args([
                 "-c",
-                &format!("echo $$ > '{}'; exec /bin/sleep 1", pid_file.display()),
+                &format!("echo $$ > '{}'; exec /bin/sleep 30", pid_file.display()),
             ]),
-            Duration::from_millis(150),
+            Duration::from_secs(1),
         )
         .unwrap_err();
         assert!(err.contains("ran out of time"), "{err}");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
         let pid: i32 = std::fs::read_to_string(pid_file)
             .unwrap()
             .trim()
