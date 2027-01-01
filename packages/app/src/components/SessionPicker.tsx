@@ -390,7 +390,8 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
             }
             Alert.alert(
               'Delete Session',
-              `Delete "${session.name}"? This will stop its Claude process.`,
+              `Delete "${session.name}"? This will end the session on all connected devices.` +
+                (session.worktree ? ' Save any worktree changes first.' : ''),
               [
                 { text: 'Cancel', style: 'cancel' },
                 {
