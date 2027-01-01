@@ -391,7 +391,9 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
             Alert.alert(
               'Delete Session',
               `Delete "${session.name}"? This will end the session on all connected devices.` +
-                (session.worktree ? ' Save any worktree changes first.' : ''),
+                (session.worktree
+                  ? '\n\nClosing can remove the working folder, including saved files. Before closing, copy any files you want to keep to a location outside that folder.'
+                  : ''),
               [
                 { text: 'Cancel', style: 'cancel' },
                 {

@@ -117,7 +117,9 @@ it.each([false, true])('confirms deleting an Ollama session across devices (work
     const [title, message, buttons] = alert.mock.calls[1]!;
     expect(title).toBe('Delete Session');
     expect(message).toBe('Delete "Name s2"? This will end the session on all connected devices.' +
-      (worktree ? ' Save any worktree changes first.' : ''));
+      (worktree
+        ? '\n\nClosing can remove the working folder, including saved files. Before closing, copy any files you want to keep to a location outside that folder.'
+        : ''));
 
     const cancel = buttons!.find(button => button.text === 'Cancel')!;
     expect(cancel.style).toBe('cancel');
