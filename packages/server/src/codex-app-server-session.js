@@ -73,6 +73,9 @@ const MAX_MCP_RESULT_CHARS = 10_000
 // `_noteNativeTurnEnded`). Stragglers only trail the last turn or two.
 const MAX_ENDED_NATIVE_TURN_IDS = 32
 
+// #10325: cap on the turns the daemon gave up on that codex may still be running.
+const MAX_ABANDONED_NATIVE_TURNS = 8
+
 // #8752: cap on the sub-agent threads whose cumulative token totals are tracked
 // (`_childBaselines`). Oldest-touched is evicted first; a delegating run spawns a
 // handful, and one evicted while still active is re-baselined on its next update.
@@ -420,6 +423,10 @@ export class CodexAppServerSession extends BaseSession {
     // #10245 — the last turn the daemon gave up on without codex ending it (a
     // timeout, a stall, a lost acknowledgement). Codex may still be running it.
     this._abandonedNativeTurn = null
+    // #10325 — every turn the daemon gave up on that codex has not yet ended,
+    // oldest first and bounded (`_abandonedNativeTurn` is the newest). Each may
+    // still get its id late, from its own `turn/start` reply.
+    this._abandonedNativeTurns = []
     // #7769 — per-TURN, and reset in sendMessage(). It used to live for the
     // lifetime of the session, so a turn that carried no
     // `thread/tokenUsage/updated` re-reported the PREVIOUS turn's numbers and
@@ -1010,7 +1017,7 @@ export class CodexAppServerSession extends BaseSession {
   _observeAfterNativeEnd(turnId = null) {
     if (this._abandonedNativeTurn) {
       if (!turnId || this._abandonedNativeTurn.turnId !== turnId) return
-      this._abandonedNativeTurn = null
+      this._dropAbandonedThrough(this._abandonedNativeTurn)
     }
     this._observeNativeSettings()
   }
@@ -1752,7 +1759,9 @@ export class CodexAppServerSession extends BaseSession {
     const t = this._activeTurn
     switch (method) {
       case 'turn/started':
-        if (!t.turnId) t.turnId = params?.turn?.id || params?.turnId || null
+        // #10325 — with an abandoned turn whose id is still unknown, this may be
+        // ITS start: the open turn takes its id from its own `turn/start` reply.
+        if (!t.turnId && !this._abandonedNativeTurns.some((a) => !a.turnId)) t.turnId = params?.turn?.id || params?.turnId || null
         break
       case 'item/agentMessage/delta': {
         const delta = params?.delta ?? params?.text ?? ''
@@ -1845,27 +1854,41 @@ export class CodexAppServerSession extends BaseSession {
    * it is compared here, when the notification arrives. A notification with no
    * turn id is not filtered (it is read as the open turn, as before), and
    * neither is one naming a turn when the open turn's id is not known yet and
-   * no abandoned turn matches it. Returns true when the notification is consumed.
+   * no abandoned turn matches it. Known residual: if an abandoned turn's id is
+   * never known and the open turn's id is not known yet either, that turn's
+   * completion still ends the open one; nothing names it.
+   * Returns true when the notification is consumed.
    */
   _isOtherTurnStraggler(method, params, turnId) {
     const t = this._activeTurn
     if (t.turnId === turnId) return false
-    const abandoned = this._abandonedNativeTurn
-    const isAbandoned = !!abandoned && abandoned !== t && abandoned.turnId === turnId
+    const abandoned = this._abandonedNativeTurns.find((a) => a !== t && a.turnId === turnId)
+    const isAbandoned = !!abandoned
     // An unfamiliar id is only a straggler for a turn end, and only once the
     // open turn's own id is known to differ from it.
     if (!isAbandoned && !(method === 'turn/completed' && t.turnId)) return false
     const tlog = this._log || log
     if (method === 'turn/completed') {
       this._noteNativeTurnEnded(turnId)
-      if (isAbandoned) this._abandonedNativeTurn = null
+      if (isAbandoned) this._dropAbandonedThrough(abandoned)
     } else if (method === 'error' && isAbandoned && !this._codexWillRetry(params, this._errorPayload(params))) {
       // Terminal: the `turn/completed` that follows is a straggler too.
       this._noteNativeTurnEnded(turnId)
-      this._abandonedNativeTurn = null
+      this._dropAbandonedThrough(abandoned)
     }
     tlog.debug(`codex app-server ${method} for turn ${turnId}, not the open turn ${t.turnId ?? '(unacknowledged)'} — ignored`)
     return true
+  }
+
+  // #10325 — codex runs a thread's turns in order, so when an abandoned turn
+  // ends, every older abandoned turn has ended too: forget them with it.
+  _dropAbandonedThrough(turn) {
+    const i = this._abandonedNativeTurns.indexOf(turn)
+    if (i < 0) return
+    for (const older of this._abandonedNativeTurns.splice(0, i + 1)) {
+      if (older !== turn) this._noteNativeTurnEnded(older.turnId)
+    }
+    this._abandonedNativeTurn = this._abandonedNativeTurns.at(-1) ?? null
   }
 
   // #8710 — remember a turn codex itself ended, so a straggler for it is not
@@ -2532,6 +2555,7 @@ export class CodexAppServerSession extends BaseSession {
       this.emit('error', payload)
     }
     this._abandonedNativeTurn = null // codex runs a thread's turns in order
+    this._abandonedNativeTurns = []
     this._observeNativeSettings()
     this._maybeDequeue()
   }
@@ -2560,7 +2584,11 @@ export class CodexAppServerSession extends BaseSession {
     this._endTurnAbort()
     this._clearMessageState()
     if (nativeEnded) this._observeAfterNativeEnd(turnId)
-    else if (t) this._abandonedNativeTurn = t
+    else if (t) {
+      this._abandonedNativeTurns.push(t)
+      if (this._abandonedNativeTurns.length > MAX_ABANDONED_NATIVE_TURNS) this._abandonedNativeTurns.shift()
+      this._abandonedNativeTurn = t
+    }
     this._maybeDequeue()
   }
 

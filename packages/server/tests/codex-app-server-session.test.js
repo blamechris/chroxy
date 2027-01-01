@@ -5124,8 +5124,8 @@ describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)',
   // running it, and opened turn B. A's own `turn/completed` must not end B.
   describe('a late turn/completed from an abandoned turn (#10325)', () => {
     // A runner whose `turn/start` replies are held until the test resolves them.
-    function mkHeldRunner() {
-      const r = mkThreadRunner()
+    function mkHeldRunner(opts) {
+      const r = mkThreadRunner(opts)
       const replies = []
       r.s._client = { request: (m) => new Promise((resolve) => { replies.push({ m, resolve }) }) }
       return { ...r, replies }
@@ -5200,6 +5200,72 @@ describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)',
         assert.equal(r.s.turnActive, true)
         assert.equal(r.ev.length, before)
       } finally { r.cleanup() }
+    })
+
+    it('older abandoned turns are still recognised after a later one is abandoned too', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a')
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b') // reply never arrives
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('c')
+        await new Promise((res) => setImmediate(res))
+        assert.equal(r.s._activeTurn.turnId, null)
+
+        r.note(turnCompleted(PARENT, 'turn-A'))
+        assert.equal(r.s.turnActive, true, 'A\'s completion does not end C')
+        assert.equal(results(r).length, 0)
+        r.replies[2].resolve({ turn: { id: 'turn-C' } })
+        await new Promise((res) => setImmediate(res))
+        r.note(turnCompleted(PARENT, 'turn-C'))
+        assert.equal(r.s.turnActive, false)
+        assert.equal(results(r).length, 1, 'C ends once, on its own completion')
+      } finally { r.cleanup() }
+    })
+
+    it('a turn/started while an abandoned turn has no id is not adopted by the open turn', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a') // reply pending: A has no id
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b')
+        await new Promise((res) => setImmediate(res))
+        r.note(turnStarted(PARENT, 'turn-A')) // A's start, not B's
+        assert.equal(r.s._activeTurn.turnId, null)
+        r.replies[1].resolve({ turn: { id: 'turn-B' } })
+        await new Promise((res) => setImmediate(res))
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s.turnActive, false, 'B ends on its own completion instead of hanging')
+        assert.equal(results(r).length, 1)
+      } finally { r.cleanup() }
+    })
+
+    it('the open turn\'s result timeout still fires after a straggler error was dropped', async () => {
+      const r = mkHeldRunner({ resultTimeoutMs: 40 })
+      let guard
+      const guardTimeout = new Promise((_, reject) => { guard = setTimeout(() => reject(new Error('the result timeout never fired')), 5000) })
+      try {
+        void r.s.sendMessage('a')
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b')
+        await new Promise((res) => setImmediate(res))
+        const ended = new Promise((resolve) => r.s.once('error', resolve))
+        r.note(errorNote(PARENT, 'turn-A', limitError()))
+        assert.equal(r.s.turnActive, true)
+        const err = await Promise.race([ended, guardTimeout])
+        assert.equal(err.message, 'Codex turn timed out with no result')
+        assert.equal(r.s.turnActive, false)
+      } finally {
+        clearTimeout(guard)
+        r.cleanup()
+      }
     })
 
     it('a notification with no turn id still ends the open turn', async () => {
