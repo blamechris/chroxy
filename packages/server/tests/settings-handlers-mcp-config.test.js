@@ -207,6 +207,8 @@ describe('handleAddMcpServer (#6974)', () => {
 
       assert.equal(session.addMcpServer.mock.callCount(), 1)
       assert.equal(ctx.transport.send.mock.callCount(), 0)
+      assert.equal(ctx.transport.broadcast.mock.callCount(), 0)
+      assert.equal(ctx.transport.broadcastToSession.mock.callCount(), 0)
     })
   })
 
