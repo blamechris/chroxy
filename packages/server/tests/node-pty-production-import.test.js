@@ -25,6 +25,7 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import * as nodeModule from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname, sep } from 'node:path'
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, realpathSync, unlinkSync } from 'node:fs'
@@ -136,7 +137,10 @@ function runChild(target) {
   return JSON.parse(lines[lines.length - 1])
 }
 
-describe("production import('node-pty') failure — real child process, no _ptyModOverride (#8151 round-2 Critical 1)", () => {
+// The fixture hooks use module.registerHooks, which Node.js 22.13 and 22.14 do not have.
+const NEEDS_REGISTER_HOOKS = typeof nodeModule.registerHooks === 'function' ? false : 'module.registerHooks is not available'
+
+describe("production import('node-pty') failure — real child process, no _ptyModOverride (#8151 round-2 Critical 1)", { skip: NEEDS_REGISTER_HOOKS }, () => {
   it('ClaudeTuiSession.start() rejects with the actionable message when the REAL import(\'node-pty\') rejects', () => {
     const result = runChild('claude-tui')
     assert.equal(result.unexpectedSuccess, undefined, 'the real import must actually fail under the resolve hook')

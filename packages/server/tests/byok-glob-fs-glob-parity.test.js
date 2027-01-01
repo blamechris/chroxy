@@ -125,6 +125,7 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { executeBuiltinTool, __setGlobWalkStartHookForTest } from '../src/byok-tool-executor.js'
 import { validateRawPathWithinCwd } from '../src/ws-file-ops/common.js'
+import { compareNodeVersions } from '../src/node-runtime-range.js'
 
 // This fixture leans heavily on symlinks (in-workspace, self-referential,
 // escaping the workspace). `symlinkSync` needs a privilege the Windows CI
@@ -659,6 +660,12 @@ const KNOWN_DIFFERENCE_BUCKETS = [
 // table so they still get exercised (never silently dropped).
 if (!FS_GLOB_NOCASE) PATTERNS.push(...KNOWN_DIFFERENCE_7899.patterns)
 
+// Before Node.js 22.22.2, fs.glob throws on `**/*` over some links and misses
+// `**/.hidden/*`, so it can't serve as the reference for these patterns there.
+const RAW_GLOB_SKIP_REASON = /^22\./.test(process.versions.node) && compareNodeVersions(process.versions.node, '22.22.2') < 0
+  ? 'fs.glob before Node.js 22.22.2 is not a usable reference'
+  : false
+
 describe('walkGlob/runGlob vs raw fs.glob — permanent differential parity (#7910 review round 3)', { skip: SYMLINK_SKIP_REASON || false }, () => {
   it('runs parity cases with a Glob deadline wider than a host stall (#9343)', () => {
     // The product default is 30 s; a parity case must not inherit it.
@@ -686,7 +693,7 @@ describe('walkGlob/runGlob vs raw fs.glob — permanent differential parity (#79
   })
 
   for (const pattern of PATTERNS) {
-    it(`agrees with confinement-filtered fs.glob for ${JSON.stringify(pattern)}`, { timeout: GLOB_PARITY_CASE_TIMEOUT_MS }, async () => {
+    it(`agrees with confinement-filtered fs.glob for ${JSON.stringify(pattern)}`, { skip: RAW_GLOB_SKIP_REASON, timeout: GLOB_PARITY_CASE_TIMEOUT_MS }, async () => {
       const actual = await toolGlobList(pattern)
       const expected = await confinedRawGlobList(pattern)
       assert.equal(actual.error, undefined, `tool errored for ${JSON.stringify(pattern)}: ${actual.error}`)
