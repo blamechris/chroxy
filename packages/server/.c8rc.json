@@ -1,5 +1,6 @@
 {
   "all": true,
+  "merge-async": true,
   "src": ["src/", "hooks/", "sidecar/"],
   "exclude": [
     "src/cli.js",
