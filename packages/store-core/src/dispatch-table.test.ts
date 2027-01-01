@@ -4635,7 +4635,7 @@ describe('exact uncertain delivery resolution (#10354)', () => {
         expect(isDeliveryUncertain(records(env).old)).toBe(true)
         expect(isDeliveryUncertain(records(env).new)).toBe(true)
       }
-      dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', clientMessageId: 'old', ...replay })
+      dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', clientMessageId: 'old', attempt: 1, ...replay })
       expect(isDeliveryUncertain(records(env).old)).toBe(false)
       expect(isDeliveryUncertain(records(env).new)).toBe(true)
       const resolved = records(env).old
@@ -4645,6 +4645,20 @@ describe('exact uncertain delivery resolution (#10354)', () => {
       expect(records(env).old.uncertainResolved).toBe(true)
       expect(records(env).old.retrySafe).toBe(resolved.retrySafe)
       expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    })
+  }
+  for (const replay of [{ historySeq: 1 }, { replayed: true }]) {
+    it(`dispatch protects a reused id but accepts replayed stream_start (${JSON.stringify(replay)})`, () => {
+      const env = seed()
+      dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'new', attempt: 2,
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' })
+      for (const attempt of [1, undefined]) {
+        dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new', attempt, ...replay })
+        expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      }
+      dispatch(env, { type: 'stream_start', sessionId: 's1', clientMessageId: 'new', messageId: 'response', ...replay })
+      expect(isDeliveryUncertain(records(env).new)).toBe(false)
+      expect(isDeliveryUncertain(records(env).old)).toBe(true)
     })
   }
   it('an acknowledgement never resolves itself, and Stop before the deadline shows no note', () => {

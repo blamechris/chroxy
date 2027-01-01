@@ -42,7 +42,7 @@ describe('SessionMessageHistory: replay parity (#6630)', () => {
       assert.equal(persisted[1].clientMessageId, 'send-1')
     })
     it('keeps result identity through persistence, restore and replay', () => {
-      history.recordHistory(S, 'result', { clientMessageId: 'send-1', cost: null, duration: 10 })
+      history.recordHistory(S, 'result', { clientMessageId: 'send-1', attempt: 12, cost: null, duration: 10 })
       const persisted = JSON.parse(JSON.stringify(history.getHistory(S).map(e => history.truncateEntry(e))))
       const restored = new SessionMessageHistory({ maxHistory: 50 })
       restored.setHistory(S, persisted)
@@ -51,8 +51,23 @@ describe('SessionMessageHistory: replay parity (#6630)', () => {
       const result = frames.find(f => f.type === 'result')
       assert.equal(persisted[0].clientMessageId, 'send-1')
       assert.equal(result.clientMessageId, 'send-1')
+      assert.equal(persisted[0].attempt, 12)
+      assert.equal(result.attempt, 12)
       assert.equal(result.replayed, true)
       assert.ok(typeof result.historySeq === 'number')
+    })
+    it('normalizes live result attempt evidence with the same positive safe-integer bound as history', () => {
+      const normalizer = new EventNormalizer()
+      for (const attempt of [undefined, null, 0, -1, 1.5, '12', Number.MAX_SAFE_INTEGER + 1, 12, Number.MAX_SAFE_INTEGER]) {
+        const data = { clientMessageId: 'send-1', attempt }
+        const live = normalizer.normalize('result', data, { sessionId: S })
+        const frame = live.messages.find(({ msg }) => msg.type === 'result').msg
+        history.recordHistory(S, 'result', data)
+        const entry = history.getHistory(S).at(-1)
+        const expected = Number.isSafeInteger(attempt) && attempt > 0 ? attempt : undefined
+        assert.equal(frame.attempt, expected)
+        assert.equal(entry.attempt, expected)
+      }
     })
     for (const id of [undefined, null, 42, 'x'.repeat(129), 'x'.repeat(128)]) {
       it(`records only bounded result identity (${typeof id}, length=${id?.length})`, () => {

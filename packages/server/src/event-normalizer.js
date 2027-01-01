@@ -643,6 +643,7 @@ Object.assign(EVENT_MAP, {
           type: 'result',
           ...(typeof data.clientMessageId === 'string' && data.clientMessageId.length <= 128
             ? { clientMessageId: data.clientMessageId } : {}),
+          ...(Number.isSafeInteger(data.attempt) && data.attempt > 0 ? { attempt: data.attempt } : {}),
           cost: data.cost,
           duration: data.duration,
           usage: data.usage,

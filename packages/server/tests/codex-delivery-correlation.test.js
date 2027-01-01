@@ -5,8 +5,9 @@ import { CodexAppServerSession, TURN_START_ADMISSION_DEADLINE_MS } from '../src/
 const tick = () => new Promise(resolve => setImmediate(resolve))
 function boot(tc) {
   const session = new CodexAppServerSession({ cwd: '/tmp', skillsDir: '/tmp', repoSkillsDir: null })
-  const rpcs = [], starts = [], results = [], errors = [], stopped = []
-  session._client = { kill() {}, request(method) {
+  const rpcs = [], starts = [], results = [], errors = [], stopped = [], interrupts = []
+  session._client = { kill() {}, request(method, params) {
+    if (method === 'turn/interrupt') interrupts.push(params.turnId)
     if (method !== 'turn/start') return Promise.resolve({})
     const rpc = Promise.withResolvers()
     rpcs.push(rpc)
@@ -25,8 +26,8 @@ function boot(tc) {
     rpcs.forEach((rpc, i) => rpc.resolve({ turn: { id: `cleanup-${i}` } }))
     await tick()
   })
-  return { session, rpcs, starts, results, errors, stopped,
-    send: id => session.sendMessage(id, undefined, { clientMessageId: id }),
+  return { session, rpcs, starts, results, errors, stopped, interrupts,
+    send: (id, attempt) => session.sendMessage(id, undefined, { clientMessageId: id, attempt }),
     note: (method, turnId, extra = {}) => session._onNotification({ method, params: { threadId: 'thread', turnId, ...extra } }),
   }
 }
@@ -125,7 +126,7 @@ for (const seeded of [false, true]) {
   })
 }
 
-for (const resolution of ['named', 'ended', 'refused']) {
+for (const resolution of ['named', 'ended']) {
   for (const output of ['delta', 'completion']) {
     it(`adopts a previously ambiguous start after A is ${resolution} (${output})`, async tc => {
       const h = boot(tc)
@@ -135,13 +136,8 @@ for (const resolution of ['named', 'ended', 'refused']) {
       h.note('turn/started', 'native-B')
       assert.equal(h.session._activeTurn.startedTurnId, 'native-B')
       assert.equal(h.session._activeTurn.turnId, null)
-      if (resolution === 'refused') {
-        h.rpcs[0].reject(Object.assign(new Error('refused'), { jsonRpcCode: -1 }))
-        await a
-      } else {
-        h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
-        if (resolution === 'ended') h.note('turn/completed', 'native-A', { turn: { id: 'native-A', status: 'completed' } })
-      }
+      h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
+      if (resolution === 'ended') h.note('turn/completed', 'native-A', { turn: { id: 'native-A', status: 'completed' } })
       if (output === 'delta') {
         h.note('item/agentMessage/delta', 'native-B', { delta: 'B reply' })
         assert.equal(h.starts.at(-1).clientMessageId, 'B')
@@ -207,3 +203,78 @@ for (const barrier of ['unnamed', 'owned', 'ended', 'different id']) {
     assert.equal(h.session._activeTurn.turnId, 'candidate')
   })
 }
+
+for (const removal of ['forgotten', 'evicted', 'refused']) {
+  it(`retains unnamed ambiguity after A is ${removal}, then trusts B's own reply`, async tc => {
+    const h = boot(tc)
+    const a = h.send('A')
+    h.session._failTurn('result timeout')
+    const middle = h.send('C')
+    h.rpcs[1].resolve({ turn: { id: 'native-C' } }); await middle
+    h.session._failTurn('result timeout')
+    const b = h.send('B')
+    h.note('turn/started', 'native-A')
+    if (removal === 'forgotten') {
+      h.note('turn/completed', 'native-C', { turn: { id: 'native-C', status: 'completed' } })
+    } else if (removal === 'evicted') {
+      // Exercise the real bounded-list eviction path without abandoning B.
+      const activeB = h.session._activeTurn
+      const cap = 32
+      for (let i = 0; i < cap; i++) {
+        h.session._activeTurn = { turnId: `filler-${i}` }
+        h.session._failTurn('result timeout')
+      }
+      h.session._activeTurn = activeB
+      h.session._isBusy = true
+    } else {
+      h.rpcs[0].reject(Object.assign(new Error('refused'), { jsonRpcCode: -1 })); await a
+      h.note('turn/completed', 'native-C', { turn: { id: 'native-C', status: 'completed' } })
+    }
+    assert.equal(h.session._abandonedNativeTurns.some(t => !t.turnId), false)
+    h.note('item/agentMessage/delta', 'native-A', { delta: 'late A' })
+    assert.equal(h.starts.at(-1).clientMessageId, undefined, 'absence must not prove delivery')
+    assert.equal(h.session._activeTurn.turnId, null)
+    h.rpcs[2].resolve({ turn: { id: 'native-B' } }); await b
+    assert.equal(h.session._activeTurn.turnId, 'native-B')
+    await h.session.interrupt()
+    assert.equal(h.interrupts.at(-1), 'native-B')
+    h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
+    assert.equal(h.session._activeTurn, null)
+    assert.equal(h.results.at(-1).clientMessageId, 'B')
+  })
+}
+
+it('B reply replaces an adopted mismatch for Stop and completion', async tc => {
+  const h = boot(tc)
+  const a = h.send('A')
+  h.session._failTurn('result timeout')
+  const b = h.send('B')
+  h.note('turn/started', 'candidate')
+  h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
+  h.note('item/agentMessage/delta', 'candidate', { delta: 'reply' })
+  assert.equal(h.session._activeTurn.turnId, 'candidate')
+  assert.equal(h.starts.at(-1).clientMessageId, 'B')
+  h.rpcs[1].resolve({ turn: { id: 'native-B' } }); await b
+  assert.equal(h.session._activeTurn.turnId, 'native-B')
+  await h.session.interrupt()
+  assert.equal(h.interrupts.at(-1), 'native-B')
+  h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
+  assert.equal(h.session._activeTurn, null)
+  assert.equal(h.results.at(-1).clientMessageId, 'B')
+})
+
+it('an already-open ambiguous stream gains matching dispatch evidence at its result', async tc => {
+  const h = boot(tc)
+  const a = h.send('A', 1)
+  h.session._failTurn('result timeout')
+  h.send('B', 2)
+  h.note('turn/started', 'native-B')
+  h.note('item/agentMessage/delta', 'native-B', { delta: 'first' })
+  assert.equal(h.starts.at(-1).clientMessageId, undefined)
+  h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
+  h.note('item/agentMessage/delta', 'native-B', { delta: 'second' })
+  assert.equal(h.starts.length, 1)
+  h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
+  assert.equal(h.results.at(-1).clientMessageId, 'B')
+  assert.equal(h.results.at(-1).attempt, 2)
+})

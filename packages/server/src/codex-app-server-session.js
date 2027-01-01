@@ -1506,6 +1506,7 @@ export class CodexAppServerSession extends BaseSession {
     }
     const messageId = this._openTurn()
     if (typeof sendOptions.clientMessageId === 'string') this._activeTurn.clientMessageId = sendOptions.clientMessageId
+    if (Number.isSafeInteger(sendOptions.attempt) && sendOptions.attempt > 0) this._activeTurn.attempt = sendOptions.attempt
 
     // #6606 review — mirror the exec path: prepend the combined skills prefix on
     // the FIRST turn so runtime skills reach codex. An acknowledgement or a
@@ -1561,11 +1562,12 @@ export class CodexAppServerSession extends BaseSession {
       replyReceived = true
       // Also for a turn the daemon already gave up on: its id is how its end is recognized.
       const replyTurnId = res?.turn?.id || null
-      if (dispatchedTurn.stopRequested && replyTurnId && replyTurnId !== dispatchedTurn.turnId) {
+      if ((dispatchedTurn.stopRequested || dispatchedTurn.turnIdAdopted) && replyTurnId && replyTurnId !== dispatchedTurn.turnId) {
         // The RPC reply owns this dispatch; a notification only guessed its id.
         dispatchedTurn.turnId = replyTurnId
         dispatchedTurn.stopInterruptSent = false
       } else if (!dispatchedTurn.turnId) dispatchedTurn.turnId = replyTurnId
+      if (replyTurnId) dispatchedTurn.turnIdAdopted = false
       this._interruptStoppedAbandoned(dispatchedTurn)
       reportAdmissionOnce({ status: 'accepted', delivery: 'dispatch_started' })
     } catch (err) {
@@ -1785,8 +1787,13 @@ export class CodexAppServerSession extends BaseSession {
         // ITS start: the open turn takes its id from its own `turn/start` reply.
         if (!t.turnId) {
           const startedId = params?.turn?.id || params?.turnId || null
-          if (this._abandonedNativeTurns.some((a) => !a.turnId)) t.startedTurnId = startedId // Stop may interrupt it
-          else t.turnId = startedId
+          const unnamed = this._abandonedNativeTurns.filter((a) => !a.turnId)
+          if (unnamed.length || t.startedTurnAmbiguities?.length) {
+            t.startedTurnId = startedId // Stop may interrupt it
+            // Keep the records themselves: forgetting/evicting an unnamed turn
+            // cannot turn its absence into evidence about this start (#10325).
+            t.startedTurnAmbiguities = [...new Set([...(t.startedTurnAmbiguities ?? []), ...unnamed])]
+          } else t.turnId = startedId
         }
         break
       case 'item/agentMessage/delta': {
@@ -2287,13 +2294,16 @@ export class CodexAppServerSession extends BaseSession {
 
   // Only Codex naming this turn's known id proves the output belongs to this send.
   // A previously ambiguous start becomes usable only once every abandoned turn
-  // is named or gone. Never borrow an ended or abandoned turn's identity (#10325).
+  // in its start snapshot is named differently, even after forgetting/eviction.
+  // Never borrow an ended or abandoned turn's identity (#10325).
   _correlatedClientMessageId(turnId) {
     const t = this._activeTurn
     if (turnId && t && !t.turnId && t.startedTurnId === turnId &&
         !this._endedNativeTurnIds.has(turnId) &&
+        (t.startedTurnAmbiguities ?? []).every(a => a.turnId && a.turnId !== turnId) &&
         !this._abandonedNativeTurns.some(a => !a.turnId || a.turnId === turnId)) {
       t.turnId = turnId
+      t.turnIdAdopted = true
     }
     return turnId && t?.turnId === turnId ? t.clientMessageId : undefined
   }
@@ -2668,7 +2678,7 @@ export class CodexAppServerSession extends BaseSession {
       {
         cost: null,
         duration: turn?.durationMs ?? null,
-        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+        ...(clientMessageId !== undefined ? { clientMessageId, ...(t.attempt ? { attempt: t.attempt } : {}) } : {}),
         declarationEligible: turn?.status === 'completed' && !turn?.error,
         usage,
         // #6692: single-model split (codex runs one model per session; cost

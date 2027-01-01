@@ -1197,6 +1197,7 @@ export class SessionMessageHistory extends EventEmitter {
           // Exact delivery evidence must survive reconnect, with the live bound.
           ...(typeof data.clientMessageId === 'string' && data.clientMessageId.length <= 128
             ? { clientMessageId: data.clientMessageId } : {}),
+          ...(Number.isSafeInteger(data.attempt) && data.attempt > 0 ? { attempt: data.attempt } : {}),
           cost: data.cost,
           duration: data.duration,
           usage: data.usage,

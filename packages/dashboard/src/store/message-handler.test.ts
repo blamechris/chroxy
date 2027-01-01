@@ -11308,7 +11308,7 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
     const store = createMockStore(baseState({ activeSessionId: 's1', sessionStates: { s1: { ...createEmptySessionState(), messages: [row('old', 'user_input'), row('old-response', 'response'), row('new', 'user_input')] as any } } }))
     setStore(store)
     const frame = (m: Record<string, unknown>) => handleMessage({ sessionId: 's1', ...m } as any, { url: 'wss://test', token: 'test', socket: createMockSocket(), isReconnect: true, silent: false } as any)
-    const ack = (reason = 'turn_start_uncertain') => frame({ type: 'input_ack', clientMessageId: 'new', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason })
+    const ack = (reason = 'turn_start_uncertain') => frame({ type: 'input_ack', clientMessageId: 'new', attempt: 1, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason })
     ack()
     const record = () => store.getState().sessionStates!.s1!.inputDeliveries!.new!
     return { frame, record, ack, store }
@@ -11323,7 +11323,7 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
           frame({ type: 'result', messageId: 'reply', clientMessageId, ...replay })
           expect(record().uncertainResolved).toBeUndefined()
         }
-        frame({ type: 'result', messageId: 'reply', clientMessageId: 'new', ...replay })
+        frame({ type: 'result', messageId: 'reply', clientMessageId: 'new', attempt: 1, ...replay })
         frame({ type: 'history_replay_end', latestSeq: 5 })
         expect(record().uncertainResolved).toBe(true)
         ack()
@@ -11334,6 +11334,16 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
       })
     }
   }
+  it('a replayed result cannot resolve a later dispatch of the same id', () => {
+    const { frame, record } = seed()
+    frame({ type: 'input_ack', clientMessageId: 'new', attempt: 2, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' })
+    for (const attempt of [1, undefined]) {
+      frame({ type: 'result', clientMessageId: 'new', attempt, replayed: true })
+      expect(record().uncertainResolved).toBeUndefined()
+    }
+    frame({ type: 'result', clientMessageId: 'new', attempt: 2, replayed: true })
+    expect(record().uncertainResolved).toBe(true)
+  })
   it('an older unseen stream item and its next delta never resolve a newer provisional send', () => {
     const { frame, record, ack } = seed()
     ack('admission_pending')

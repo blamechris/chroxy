@@ -3274,7 +3274,8 @@ export const DISPATCH_TABLE_TYPES: readonly DispatchMessageType[] = [
   'terminal_output',
 ]
 
-// These events can carry provider-proven input identity; results also survive replay.
+// Both events can resolve exact-id delivery on replay; results also require a matching
+// dispatch attempt. Only results are persisted by the server.
 const DELIVERY_RESOLUTION_EVENTS = new Set(['stream_start', 'result'])
 
 /**

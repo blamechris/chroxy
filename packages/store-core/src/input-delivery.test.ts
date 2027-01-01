@@ -323,19 +323,36 @@ describe('replayed delivery proof (#10362)', () => {
   for (const replay of [{ replayed: true }, { historySeq: 7 }]) {
     it(`resolves exact result only, monotonically (${JSON.stringify(replay)})`, () => {
       const uncertain = (id: string) => applyInputAcknowledgement({}, {
-        type: 'input_ack', sessionId: 's1', clientMessageId: id,
+        type: 'input_ack', sessionId: 's1', clientMessageId: id, attempt: 1,
         status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process',
       })
       const records = { ...uncertain('old'), ...uncertain('new') }
       for (const clientMessageId of [undefined, '', 'peer']) {
         expect(resolveUncertainDeliveries(records, { type: 'result', clientMessageId, ...replay })).toBe(records)
       }
-      const resolved = resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'old', ...replay })!
+      const resolved = resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'old', attempt: 1, ...replay })!
       expect(resolved.old.uncertainResolved).toBe(true)
       expect(resolved.new).toBe(records.new)
       expect(resolved.old.retrySafe).toBe(false)
-      expect(resolveUncertainDeliveries(resolved, { type: 'result', clientMessageId: 'old', ...replay })).toBe(resolved)
+      expect(resolveUncertainDeliveries(resolved, { type: 'result', clientMessageId: 'old', attempt: 1, ...replay })).toBe(resolved)
       expect(resolveUncertainDeliveries(resolved, { type: 'result', ...replay })).toBe(resolved)
     })
   }
 })
+
+for (const replay of [{ replayed: true }, { historySeq: 7 }]) {
+  for (const attempt of [11, undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    it(`replayed result requires the current dispatch attempt (${JSON.stringify(replay)}, attempt=${attempt})`, () => {
+      const records = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'reused', attempt: 12,
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process',
+      })
+      expect(resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'reused', attempt, ...replay })).toBe(records)
+      const resolved = resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'reused', attempt: 12, ...replay })!
+      expect(resolved.reused.uncertainResolved).toBe(true)
+      expect(resolved.reused.retrySafe).toBe(false)
+      // Old clients/servers still get live exact-id resolution.
+      expect(resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'reused' })!.reused.uncertainResolved).toBe(true)
+    })
+  }
+}

@@ -136,6 +136,10 @@ export function resolveUncertainDeliveries(
     const record = records[id]!
     if (record.status !== 'uncertain' || record.delivery !== 'unknown' || record.uncertainResolved) continue
     if (id !== clientMessageId) continue
+    // History may describe an earlier dispatch of this same client id. Older
+    // history without a dispatch identity cannot prove the current attempt ran.
+    if ((event.replayed === true || typeof event.historySeq === 'number') && event.type === 'result'
+      && (!Number.isSafeInteger(event.attempt) || (event.attempt as number) <= 0 || event.attempt !== record.attempt)) continue
     if (next === records) next = { ...records }
     next[id] = { ...record, uncertainResolved: true }
   }
