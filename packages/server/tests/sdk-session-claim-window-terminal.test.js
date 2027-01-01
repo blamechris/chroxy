@@ -354,7 +354,173 @@ it('cleanup retry preserves a newer claim started by the throwing busy-release l
   f.session.clearOutgoingQueue()
   verifications[1](false)
   await cDone
+  assert.equal(f.session._isBusy, false)
+  assert.deepEqual(f.events.map(e => e.name), ['stopped'], 'C refused, so B is still owed one notice')
+  assert.equal(f.session._owedStopNotice, false)
+
+  const refused = f.send('D', { admitAtFlush: () => false })
+  verifications[2](false)
+  await refused
+  assert.deepEqual(f.events.map(e => e.name), ['stopped'], 'later refusals do not repeat the notice')
+  assert.equal(f.calls, 0)
 })
+
+it('an admitted successor retires the Stop owed by a throwing busy release (#10312)', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const failure = new Error('busy release failed')
+  const rejected = assert.rejects(f.send('B'), err => err === failure)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  let cDone
+  f.session.once('turn_state', ({ active }) => {
+    assert.equal(active, false)
+    cDone = f.send('C')
+    throw failure
+  })
+  verifications[0](false)
+  await rejected
+  assert.equal(f.session._isBusy, true)
+  assert.deepEqual(f.events, [])
+  assert.equal(f.session._owedStopNotice, true, 'the notice stays pending until C is admitted')
+  verifications[1](false)
+  await until(() => f.calls === 1)
+  assert.equal(f.session._owedStopNotice, false, 'C now owns the turn')
+  assert.equal(f.session._isBusy, true)
+  f.endA.release() // C is the first query in this fixture.
+  await cDone
+  assert.equal(f.session._isBusy, false)
+  assert.deepEqual(f.events.filter(e => e.name === 'result').map(e => e.turnOutcome), ['completed'])
+  assert.equal(f.events.some(e => e.name === 'stopped'), false)
+})
+
+it('a throwing synthetic result listener still allows stopped to dispatch once per Stop (#10312)', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  for (const label of ['B', 'C']) {
+    const failure = new Error('synthetic result failed')
+    const rejected = assert.rejects(f.send(label), err => err === failure)
+    f.session.markStopRequested()
+    await f.session.interrupt()
+    f.session.once('result', () => { throw failure })
+    verify(false)
+    await rejected
+    assert.deepEqual(f.events.map(e => e.name), ['result', 'stopped'])
+    assert.equal(f.events[0].turnOutcome, 'stopped_before_output')
+    assert.equal(f.session._isBusy, false)
+    assert.equal(f.session._owedStopNotice, false)
+    f.events.length = 0
+  }
+  assert.equal(f.calls, 0)
+})
+
+it('a throwing stopped listener during recovery cannot hide the original result failure (#10312)', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const resultFailure = new Error('synthetic result failed')
+  const stoppedFailure = new Error('stopped failed')
+  const rejected = assert.rejects(f.send('B'), err => {
+    assert.equal(err.cause, resultFailure)
+    assert.deepEqual(err.errors, [resultFailure, stoppedFailure])
+    return true
+  })
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  f.session.once('result', () => { throw resultFailure })
+  f.session.once('stopped', () => { throw stoppedFailure })
+  verify(false)
+  await rejected
+  assert.deepEqual(f.events.map(e => e.name), ['result', 'stopped'])
+  assert.equal(f.session._owedStopNotice, false)
+  assert.equal(f.session._isBusy, false)
+})
+
+for (const [first, second] of [['turn_state', 'result'], ['result', 'stopped']]) {
+  it(`finishes Stop and flushes once when ${first} then ${second} listeners throw (#10312)`, async (t) => {
+    const f = lateTerminalFixture(t)
+    holdVerification = true
+    const failure = new Error(first)
+    const recoveryFailure = new Error(second)
+    const rejected = assert.rejects(f.send('B'), err => {
+      assert.equal(err.cause, failure)
+      assert.deepEqual(err.errors, [failure, recoveryFailure])
+      return true
+    })
+    f.session.markStopRequested()
+    await f.session.interrupt()
+    const admissions = []
+    const send = id => f.send(id, {
+      clientMessageId: id,
+      onInputAdmission: ({ status }) => admissions.push([id, status]),
+    })
+    await send('C')
+    const dequeue = mock.method(f.session, 'dequeueNextOutgoing')
+    const flushed = []
+    f.session.on('message_dequeued', ({ clientMessageId, reason }) => {
+      flushed.push([clientMessageId, reason])
+      if (clientMessageId === 'C') send('D') // reentrant input waits behind C
+    })
+    f.session.once(first, () => { throw failure })
+    f.session.once(second, () => { throw recoveryFailure })
+    holdVerification = false
+    verify(false)
+    await rejected
+
+    assert.deepEqual(f.events.map(e => e.name), ['result', 'stopped'])
+    assert.equal(f.events[0].turnOutcome, 'stopped_before_output')
+    assert.equal(f.session._owedStopNotice, false)
+    assert.equal(dequeue.mock.callCount(), 1, 'cleanup flushes C once')
+    await until(() => f.calls === 1)
+    assert.deepEqual(flushed, [['C', 'flush']])
+    assert.deepEqual(admissions, [['C', 'queued'], ['D', 'queued'], ['C', 'accepted']])
+    f.endA.release() // C owns the first query, D the second.
+    await until(() => f.calls === 2)
+    f.endB.release()
+    await until(() => f.session._liveTurnIds.size === 0)
+    assert.deepEqual(flushed, [['C', 'flush'], ['D', 'flush']])
+    assert.deepEqual(admissions.filter(([, status]) => status === 'accepted'), [['C', 'accepted'], ['D', 'accepted']])
+    assert.equal(f.calls, 2)
+    assert.equal(f.session._isBusy, false)
+    assert.equal(f.events.filter(e => e.name === 'stopped').length, 1)
+  })
+}
+
+for (const admitted of [false, true]) {
+  it(`leaves a successor started by a throwing recovery listener in charge (admitted=${admitted})`, async (t) => {
+    const f = lateTerminalFixture(t)
+    holdVerification = true
+    const failure = new Error('busy release failed')
+    const recoveryFailure = new Error('result failed')
+    const rejected = assert.rejects(f.send('B'), err => {
+      assert.equal(err.cause, failure)
+      assert.deepEqual(err.errors, [failure, recoveryFailure])
+      return true
+    })
+    f.session.markStopRequested()
+    await f.session.interrupt()
+    let cDone
+    f.session.once('turn_state', () => { throw failure })
+    f.session.once('result', () => {
+      cDone = f.send('C', { admitAtFlush: () => admitted })
+      throw recoveryFailure
+    })
+    verify(false)
+    await rejected
+    assert.equal(f.session._isBusy, true)
+    assert.equal(f.session._claimOwner, f.session._claimSeq)
+    assert.equal(f.session._owedStopNotice, true)
+    assert.deepEqual(f.events.map(e => e.name), ['result'])
+
+    verifications[1](false)
+    f.endA.release()
+    await cDone
+    assert.equal(f.calls, admitted ? 1 : 0)
+    assert.equal(f.events.filter(e => e.name === 'stopped').length, admitted ? 0 : 1)
+    assert.equal(f.events.filter(e => e.turnOutcome === 'stopped_before_output').length, 1)
+    assert.equal(f.session._owedStopNotice, false)
+    assert.equal(f.session._isBusy, false)
+  })
+}
 
 it('a throwing stopped listener ends the claim only once', async (t) => {
   const f = lateTerminalFixture(t)
@@ -371,6 +537,8 @@ it('a throwing stopped listener ends the claim only once', async (t) => {
   await rejected
 
   assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1, 'a thrown listener must not re-emit stopped')
+  assert.deepEqual(f.events.map(e => e.name), ['result', 'stopped'])
+  assert.equal(f.session._owedStopNotice, false)
   assert.equal(clearStop.mock.callCount() - clearsBeforeEnd, 1, 'claim cleanup runs once')
   assert.equal(f.session._pendingDecisions.size, 0)
   assert.equal(f.session._isBusy, false)

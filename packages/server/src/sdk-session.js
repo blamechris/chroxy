@@ -1384,7 +1384,6 @@ export class SdkSession extends BaseSession {
     let cleanupDone = false
     let cleanupReleased = false
     let cleanupSnapshot
-    let stoppedDelivered = false
     let dequeueAttempted = false
     const canReleaseCleanup = () => !cleanupSnapshot.anotherStarting
       && this._claimSeq === cleanupSnapshot.claimSeq
@@ -1395,6 +1394,12 @@ export class SdkSession extends BaseSession {
     // this claim releases them, as the end of a turn does, and its caller sends a
     // Stop's owed `stopped` (`_owedStopNotice`). Returns whether it released them.
     const endWithoutTurn = async () => {
+      // Record the debt before releasing busy. A turn_state listener can start
+      // another claim and throw. Its admission retires the debt, or the last
+      // refusal delivers it. Never re-arm it on a cleanup retry (#10312).
+      if (!cleanupSnapshot && stoppedDuringCheck && !this._destroying && this._turnSeq === turnSeqAtClaim) {
+        this._owedStopNotice = true
+      }
       // Keep busy and the queue while the old turn settles a held terminal
       // (container-error classification may await). A new claim/admission made
       // by a terminal listener owns its own busy state when we resume.
@@ -1439,11 +1444,16 @@ export class SdkSession extends BaseSession {
     }
     const finishWithoutTurn = () => {
       if (!cleanupReleased || !canReleaseCleanup()) return
-      if (!stoppedDelivered && (this._owedStopNotice || stoppedDuringCheck)) {
-        this._owedStopNotice = false
-        // Delivery begins before listeners run, even when one of them throws.
-        stoppedDelivered = true
-        this.emit('stopped', { stopRequested: true })
+      if (this._owedStopNotice) {
+        // A pre-query Stop skips markIntentionalStop. Reset the dispatch marker
+        // unless a result already acknowledged the Stop. BaseSession sets it
+        // AFTER any synthetic result, just before calling stopped listeners.
+        if (!this._stopAckedByResult) this._stoppedSinceStopRequest = false
+        try {
+          this.emit('stopped', { stopRequested: true })
+        } finally {
+          if (this._stoppedSinceStopRequest) this._owedStopNotice = false
+        }
       }
       if (!dequeueAttempted && canReleaseCleanup() && this._outgoingQueue.length) {
         dequeueAttempted = true
@@ -1491,8 +1501,6 @@ export class SdkSession extends BaseSession {
           // A send that arrived during the verification was queued: deliver it now, as the
           // end of a stopped turn does.
           finishWithoutTurn()
-        } else {
-          this._owedStopNotice = true
         }
         return
       }
@@ -1513,9 +1521,29 @@ export class SdkSession extends BaseSession {
     } catch (err) {
       // Verification and admission can throw before a turn exists. Release the
       // claim just as a refusal does, including any old terminal waiting on it.
-      // A listener or dequeue can throw after that cleanup already ran.
-      if (!cleanupDone) await endWithoutTurn()
-      finishWithoutTurn()
+      // Busy release, the synthetic result and stopped can each dispatch and
+      // then throw. Resume only after progress and only for the same owner.
+      // At most those three stages and one dequeue attempt remain (#10312).
+      const errors = [err]
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const busy = this._isBusy
+        const hadResult = this._turnResultEmitted
+        const owedStop = this._owedStopNotice
+        try {
+          if (!cleanupDone) await endWithoutTurn()
+          finishWithoutTurn()
+          break
+        } catch (cleanupError) {
+          errors.push(cleanupError)
+          const progressed = (busy && !this._isBusy)
+            || (!hadResult && this._turnResultEmitted)
+            || (owedStop && !this._owedStopNotice)
+          if (!progressed || dequeueAttempted || !canReleaseCleanup()) break
+        }
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, 'Failed to finish SDK claim cleanup', { cause: err })
+      }
       throw err
     }
     // #7376: a turn starts with no Stop requested, whatever the last one did.
