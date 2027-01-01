@@ -1328,7 +1328,7 @@ export function App() {
     const session = sessions.find(s => s.sessionId === sessionId)
     if (session?.isBusy) {
       const ok = typeof window !== 'undefined' && typeof window.confirm === 'function'
-        ? window.confirm('This session is still running. Closing it will interrupt the current turn. Close anyway?')
+        ? window.confirm('Closing this running session will interrupt the current turn. Back up any uncommitted work first. Close anyway?')
         : true
       if (!ok) return
       performCloseSession(sessionId, true)

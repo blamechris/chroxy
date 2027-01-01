@@ -1013,6 +1013,7 @@ describe('App', () => {
         close()
         if (isBusy) {
           expect(window.confirm).toHaveBeenCalledTimes(1)
+          expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/interrupt the current turn.*back up any uncommitted work/i))
           vi.mocked(window.confirm).mockReturnValueOnce(true)
         } else {
           expect(screen.getByTestId('confirm-dialog-message')).toHaveTextContent('Two')
