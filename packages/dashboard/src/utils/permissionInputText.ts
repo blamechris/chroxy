@@ -126,13 +126,13 @@ function otherFlagLines(toolInput: Record<string, unknown>): string[] {
   return lines
 }
 
-/** Cut at the cap without leaving the first half of a surrogate pair (an emoji) before the marker. */
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text
-  let end = max
-  const last = text.charCodeAt(end - 1)
-  if (last >= 0xd800 && last <= 0xdbff) end--
-  return `${text.slice(0, end)}… (truncated)`
+  const prefix = utf16Prefix(text, max)
+  // The body also drops a lone high surrogate at the original cut. If the
+  // helper already backed up for a pair, keep the preceding unit intact.
+  const body = prefix.length === max ? prefix.replace(/[\ud800-\udbff]$/u, '') : prefix
+  return `${body}… (truncated)`
 }
 
 /**

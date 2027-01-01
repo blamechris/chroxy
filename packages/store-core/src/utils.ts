@@ -6,7 +6,11 @@
 
 import type { BaseSessionState } from './types'
 
-/** Like slice(0, end), but keep a surrogate pair together at a UTF-16 display boundary. */
+/**
+ * Like slice(0, end), backing up one UTF-16 unit only if the cut splits a
+ * valid surrogate pair. This preserves code points. A grapheme with combining
+ * marks or a zero-width joiner (ZWJ) can still span the boundary.
+ */
 export function utf16Prefix(text: string, end: number): string {
   const prefix = text.slice(0, end);
   // In the original text, only the first unit of a pair starts a non-BMP code point.

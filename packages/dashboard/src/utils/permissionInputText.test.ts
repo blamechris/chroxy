@@ -38,6 +38,21 @@ describe('permissionInputText', () => {
     expect(permissionInputText('Bash', { command: cmd })).toBe(cmd)
   })
 
+  it('drops only the high surrogate at a truncated body boundary, preserving flags and spaces (#10368)', () => {
+    const flag = 'run_in_background: true'
+    const budget = PERMISSION_INPUT_MAX_CHARS - flag.length
+    const base = 'x'.repeat(budget - 2)
+    const prefix = base + ' '
+    const marker = '… (truncated)'
+    const parts = (command: string) => permissionInputParts('Bash', { command, run_in_background: true })
+    expect(parts(prefix + '\ud800')).toEqual({ safetyFlags: [flag], body: prefix + '\ud800' })
+    expect(parts(prefix + '\ud800x')).toEqual({ safetyFlags: [flag], body: prefix + marker })
+    expect(parts(prefix + '😀')).toEqual({ safetyFlags: [flag], body: prefix + marker })
+    expect(parts(base + '😀x')).toEqual({ safetyFlags: [flag], body: base + '😀' + marker })
+    const malformed = base + '\ud800'
+    expect(parts(malformed + '😀')).toEqual({ safetyFlags: [flag], body: malformed + marker })
+  })
+
   it('returns markup verbatim as text (escaping is the renderer\'s job, and React does it)', () => {
     expect(permissionInputText('Bash', { command: '<img src=x onerror=alert(1)>' })).toBe('<img src=x onerror=alert(1)>')
   })
