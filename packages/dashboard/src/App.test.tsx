@@ -2806,7 +2806,7 @@ describe('App', () => {
       expect(document.activeElement).toBe(row)
     })
 
-    it.each(['?', 'shift+?'])('keeps focus in Shortcut Help when %s dismisses the menu (#10341)', (binding) => {
+    it.each(['?', 'shift+?'])('keeps focus in Shortcut Help when %s dismisses the menu and returns it to the row on Escape (#10341)', (binding) => {
       // KeybindCapture records Shift+/ as shift+? on a US keyboard.
       if (binding === 'shift+?') {
         const registry = createShortcutRegistry(DEFAULT_SHORTCUTS)
@@ -2815,7 +2815,8 @@ describe('App', () => {
       }
       stateOverrides = connectedState
       render(<App />)
-      fireEvent.contextMenu(screen.getByTestId('session-item-s1'))
+      const row = screen.getByTestId('session-item-s1')
+      fireEvent.contextMenu(row)
       const item = within(screen.getByRole('menu')).getAllByRole('menuitem')[0]!
       expect(item).toHaveFocus()
 
@@ -2823,7 +2824,38 @@ describe('App', () => {
 
       expect(screen.queryByRole('menu')).not.toBeInTheDocument()
       const help = screen.getByRole('dialog', { name: 'Keyboard Shortcuts' })
-      expect(within(help).getByRole('button', { name: 'Close shortcuts' })).toHaveFocus()
+      const close = within(help).getByRole('button', { name: 'Close shortcuts' })
+      expect(close).toHaveFocus()
+      fireEvent.keyDown(close, { key: 'Escape' })
+      expect(help).not.toBeInTheDocument()
+      expect(row).toHaveFocus()
+    })
+
+    it('returns to the control that had focus if it left the menu before Help opened (#10341)', () => {
+      stateOverrides = connectedState
+      render(<App />)
+      fireEvent.contextMenu(screen.getByTestId('session-item-s1'))
+      const toggle = screen.getByTestId('sidebar-toggle')
+      toggle.focus()
+      fireEvent.keyDown(toggle, { key: '?' })
+      const close = screen.getByRole('button', { name: 'Close shortcuts' })
+      expect(close).toHaveFocus()
+      fireEvent.keyDown(close, { key: 'Escape' })
+      expect(toggle).toHaveFocus()
+    })
+
+    it('leaves deliberately moved focus alone when Shortcut Help closes (#10341)', () => {
+      stateOverrides = connectedState
+      render(<App />)
+      fireEvent.contextMenu(screen.getByTestId('session-item-s1'))
+      fireEvent.keyDown(document.activeElement!, { key: '?' })
+      const close = screen.getByRole('button', { name: 'Close shortcuts' })
+      expect(close).toHaveFocus()
+      const input = screen.getByRole('textbox', { name: /message input/i })
+      input.focus()
+      fireEvent.click(close)
+      expect(close).not.toBeInTheDocument()
+      expect(input).toHaveFocus()
     })
 
     it('returns focus to the row on an outside press without a modal (#10341)', () => {
