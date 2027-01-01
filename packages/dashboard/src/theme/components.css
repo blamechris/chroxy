@@ -12918,7 +12918,9 @@ button.sidebar-token-view-session-row:hover {
   min-width: 0;
 }
 
-.server-item-main:hover { background: var(--bg-secondary); border-radius: 4px; }
+.server-item-main:hover:not(:disabled) { background: var(--bg-secondary); border-radius: 4px; }
+.server-item-main:disabled { cursor: default; }
+.server-item-main:disabled .server-item-status { color: var(--text-primary); }
 
 .server-item-info {
   flex: 1;

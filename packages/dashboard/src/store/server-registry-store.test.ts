@@ -80,7 +80,7 @@ describe('#10353 saved server with an empty ID', () => {
       serverRegistry: loadServerRegistry(), activeServerId: 'srv_A', activeSessionId: 'a-session',
       connectionPhase: 'disconnected', socket: null, wsUrl: null,
     })
-    persistSessionMessages('a-session', [{ id: 'm', type: 'user', content: 'pending', timestamp: 1 }])
+    persistSessionMessages('a-session', [{ id: 'm', type: 'user_input', content: 'pending', timestamp: 1 }])
   })
 
   afterEach(() => {
