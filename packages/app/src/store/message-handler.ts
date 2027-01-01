@@ -475,6 +475,12 @@ function createDefaultContext(): MessageHandlerContext {
 
 let _ctx: MessageHandlerContext = createDefaultContext();
 
+// Session IDs can be reused after a full roster reset. A reconnect that
+// retains the roster must also retain the marks for its live turns.
+export function clearPendingCompletionMarks(): void {
+  _ctx.liveTurnSessions.clear();
+}
+
 /**
  * Reset all resettable handler state to defaults.
  * Clears timers, drains buffers, and resets all per-connection flags.
@@ -2526,6 +2532,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (ctx.isReconnect) {
         set(connectedState);
       } else {
+        clearPendingCompletionMarks();
         set({
           ...connectedState,
           terminalBuffer: '',
