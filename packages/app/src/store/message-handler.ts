@@ -3853,11 +3853,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // `historySeq`, which appears only on replayed entries (older daemons).
       const replayedResult = msg.replayed === true || typeof msg.historySeq === 'number';
       // #9241: a turn stopped before any reply is not a success to buzz about.
-      // #10078: nor is a replayed result, a Stop the user asked for, or a stall
-      // the server recovered from (`interrupted`); refused/truncated keep today's buzz.
+      // #10078/#10399: either interruption signal suppresses the buzz, even
+      // when an explicit outcome takes precedence over the flag for notice text.
       if (
         !replayedResult
         && msg.turnOutcome !== 'stopped_before_output'
+        && msg.turnOutcome !== 'interrupted'
         && msg.endedByStop !== true
         && msg.interrupted !== true
       ) hapticSuccess();

@@ -92,6 +92,14 @@ describe('result success haptic (#10078)', () => {
     result({ interrupted: true });
     expect(hapticSuccess).not.toHaveBeenCalled();
   });
+  it('does not buzz for an explicit interruption without the legacy flag (#10399)', () => {
+    result({ turnOutcome: 'interrupted' });
+    expect(hapticSuccess).not.toHaveBeenCalled();
+  });
+  it('keeps the legacy no-buzz flag even when an explicit outcome determines the notice', () => {
+    result({ turnOutcome: 'refused', interrupted: true });
+    expect(hapticSuccess).not.toHaveBeenCalled();
+  });
   it('does not buzz for a turn stopped before output', () => {
     result({ turnOutcome: 'stopped_before_output' });
     expect(hapticSuccess).not.toHaveBeenCalled();
