@@ -14,6 +14,7 @@
  * chip, so a hostile name cannot add a line to the header or hide in the label.
  */
 import { MCP_RESOURCE_TEXT_MAX_CHARS } from '@chroxy/protocol'
+import { utf16Prefix } from '@chroxy/store-core'
 import { SERVER_INPUT_MAX_CHARS } from './terminal-excerpt'
 
 export { MCP_RESOURCE_TEXT_MAX_CHARS }
@@ -26,7 +27,7 @@ const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u206
 /** One line of plain text, no control, bidi or quote characters, bounded; never empty. */
 export function sanitizeResourcePart(value: string | null | undefined, max: number, fallback: string): string {
   const flat = (typeof value === 'string' ? value : '').replace(UNSAFE_CHARS, ' ').replace(/\s+/g, ' ').trim()
-  const bounded = flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+  const bounded = flat.length > max ? `${utf16Prefix(flat, max - 1)}…` : flat
   return bounded || fallback
 }
 

@@ -9,8 +9,18 @@ import {
   clearTransientSessionState,
   TRANSIENT_SESSION_SWEEP_FIELDS,
   isSessionStarting,
+  utf16Prefix,
 } from './utils'
 import type { BaseSessionState } from './types'
+
+describe('utf16Prefix', () => {
+  it('backs up only when the boundary separates a pair', () => {
+    const text = '😀😀x'
+    expect([0, 1, 2, 3, 4, 5].map(end => utf16Prefix(text, end)))
+      .toEqual(['', '', '😀', '😀', '😀😀', text])
+    expect(utf16Prefix('a\ud800b', 2)).toBe('a\ud800')
+  })
+})
 
 describe('createEmptyBaseSessionState', () => {
   it('returns an object with all expected fields', () => {

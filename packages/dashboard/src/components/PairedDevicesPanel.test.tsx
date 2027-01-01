@@ -73,6 +73,14 @@ describe('PairedDevicesPanel', () => {
     }))
   })
 
+  it('keeps the visible session label whole at its 12-unit boundary (#10368)', async () => {
+    const prefix = 's'.repeat(11)
+    const fetchImpl = makeFetch({ list: listOf([makeDevice({ id: 'example', sessionId: prefix + '😀' })]) })
+    render(<PairedDevicesPanel fetchImpl={fetchImpl as unknown as typeof fetch} getToken={() => 'tok'} />)
+    const card = await screen.findByTestId('paired-device-card-example')
+    expect(card.textContent).toContain(prefix + '…')
+  })
+
   it('renders one card per device with access and last-seen', async () => {
     const fetchImpl = makeFetch({
       list: listOf([

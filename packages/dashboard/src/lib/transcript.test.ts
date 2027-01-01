@@ -45,6 +45,24 @@ describe('formatTranscript (#3073)', () => {
     expect(out).toContain('[Tool result] total 0\n.\n..')
   })
 
+  it.each([
+    ['ab😀', 'ab😀', false],
+    ['ab😀x', 'ab😀…', true],
+    ['abc😀', 'abc…', true],
+    ['abcd😀', 'abcd…', true],
+    ['ab 😀', 'ab…', true],
+    ['abcde', 'abcd…', true],
+  ] as const)('exports whole characters at the tool result boundary for %s (#10368)', (toolResult, preview, truncated) => {
+    const messages = [msg({ type: 'tool_use', tool: 'Read', toolResult })]
+    const label = '[Tool result]' + (truncated ? ' (truncated)' : '')
+    expect(formatTranscript(messages, { toolResultPreviewChars: 4 })).toBe(
+      `[Tool: Read]\n\n${label} ${preview}`,
+    )
+    expect(formatTranscript(messages, { toolResultPreviewChars: 4, markdown: true })).toBe(
+      `[Tool: Read]\n\n${label}\n\`\`\`\n${preview}\n\`\`\``,
+    )
+  })
+
   it('truncates long tool results and marks them', () => {
     const long = 'x'.repeat(500)
     const out = formatTranscript(

@@ -407,6 +407,7 @@ export {
 } from './key-pinning'
 
 export {
+  utf16Prefix,
   stripAnsi,
   nextMessageId,
   withJitter,

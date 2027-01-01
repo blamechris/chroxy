@@ -11,7 +11,7 @@
  * Nothing is shown for a tool whose raw input is suppressed everywhere in chat
  * (`shouldSuppressRawToolInput`: AskUserQuestion has its own card).
  */
-import { shouldSuppressRawToolInput } from '@chroxy/store-core'
+import { shouldSuppressRawToolInput, utf16Prefix } from '@chroxy/store-core'
 
 /** Cap on the characters shown. The broadcast input is itself capped near 10K; an audit line needs the head, not the lot. */
 export const PERMISSION_INPUT_MAX_CHARS = 1000
@@ -86,7 +86,7 @@ function flagValue(value: unknown, maxChars = FLAG_VALUE_MAX_CHARS): string | nu
     // Quoted (JSON-escaped) so a value can never read as a bare `key: value` flag of its own.
     if (value.length > FLAG_VALUE_MAX_CHARS) return '<string>'
     const line = oneLine(value)
-    return JSON.stringify(line.length > maxChars ? `${line.slice(0, maxChars)}…` : line)
+    return JSON.stringify(line.length > maxChars ? `${utf16Prefix(line, maxChars)}…` : line)
   }
   if (Array.isArray(value)) return '<array>'
   if (value !== null && typeof value === 'object') return '<object>'
@@ -96,7 +96,7 @@ function flagValue(value: unknown, maxChars = FLAG_VALUE_MAX_CHARS): string | nu
 function flagLine(key: string, value: unknown, maxChars?: number): string | null {
   const shown = flagValue(value, maxChars)
   if (shown === null) return null
-  return `${oneLine(key.length > FLAG_KEY_MAX_CHARS ? `${key.slice(0, FLAG_KEY_MAX_CHARS)}…` : key)}: ${shown}`
+  return `${oneLine(key.length > FLAG_KEY_MAX_CHARS ? `${utf16Prefix(key, FLAG_KEY_MAX_CHARS)}…` : key)}: ${shown}`
 }
 
 const SAFETY_KEY_SET = new Set<string>(SAFETY_FLAG_KEYS)

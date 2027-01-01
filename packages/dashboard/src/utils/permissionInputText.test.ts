@@ -161,6 +161,17 @@ describe('permissionInputText', () => {
       expect(permissionInputText('Bash', { command: 'ls', 'a\u202eb': 1 })).toBe('ls\na\ufffdb: 1')
     })
 
+    it('keeps whole characters in compact flag values and displayed keys (#10368)', () => {
+      const value = 'v'.repeat(59)
+      const key = 'k'.repeat(79)
+      const input = { command: 'example', run_in_background: value + '😀', [key + '😀']: true }
+      expect(permissionInputParts('Bash', input, { compact: true })).toEqual({
+        safetyFlags: [`run_in_background: "${value}…"`],
+        body: `example\n${key}…: true`,
+      })
+      expect(permissionInputParts('Bash', input)?.safetyFlags).toEqual([`run_in_background: "${value}😀"`])
+    })
+
     it('a long string on a safety flag is cut for the compact group line, so both safety lines fit; the full record keeps the bounded value', () => {
       const long = 'v'.repeat(150)
       const input = { command: 'ls', run_in_background: long, dangerouslyDisableSandbox: long }
