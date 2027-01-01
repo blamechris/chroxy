@@ -5758,10 +5758,13 @@ describe('ClaudeByokSession', () => {
         'STREAM_ERROR must carry partial cost')
       assert.ok(Math.abs(streamErr.payload.cost - expectedCost) < 1e-9,
         `expected partial cost ~= ${expectedCost}, got ${streamErr.payload.cost}`)
-      // No result event fires on the error path — usage/cost surface
-      // exclusively via the error event.
-      assert.equal(captured.filter((e) => e.name === 'result').length, 0,
-        'no result event on error path')
+      // Usage/cost surface exclusively via the error event. The turn's terminal
+      // result is only the failure marker and carries none, so nothing bills twice.
+      const failedResults = captured.filter((e) => e.name === 'result')
+      assert.equal(failedResults.length, 1, 'one terminal result marks the failed turn')
+      assert.equal(failedResults[0].payload.interrupted, true)
+      assert.equal(failedResults[0].payload.cost, null, 'terminal result carries no cost')
+      assert.equal(failedResults[0].payload.usage, null, 'terminal result carries no usage')
       // Accumulators must reset for the next turn (existing #4049 contract).
       assert.equal(session._subagentCostThisTurn, 0,
         'subagent cost accumulator resets after the failed turn')
