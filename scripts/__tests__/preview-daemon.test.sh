@@ -43,7 +43,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=360
+EXPECTED_CASES=362
 
 PASS=0
 FAIL=0
@@ -490,6 +490,16 @@ restart_refused() {
 # Keep the interpreter path fixed so no neighbouring path guard can mask this.
 mkdir "$WORK/old-node"
 REAL_NODE="$(command -v node)"
+# Exercise the real guard with hostile caller options and a symlinked CLI.
+sed -n '/^check_runtime() {$/,/^}$/p' "$PD" >"$WORK/check-runtime.sh"
+ln -s "$STUB_OK" "$WORK/linked-cli.js"
+if ( ROOT="$REPO_ROOT"; NODE_BIN="$(dirname "$(command -v node)")"; export NODE_OPTIONS='--require /missing/caller.cjs'; source "$WORK/check-runtime.sh"; check_runtime "$STUB_OK" ) >"$WORK/check.out" 2>&1; then
+  pass "runtime driver clears caller NODE_OPTIONS"
+else fail "runtime driver clears caller NODE_OPTIONS" "$(cat "$WORK/check.out")"; fi
+if ( ROOT="$REPO_ROOT"; NODE_BIN="$(dirname "$(command -v node)")"; source "$WORK/check-runtime.sh"; check_runtime "$WORK/linked-cli.js" ) >"$WORK/check.out" 2>&1; then
+  pass "runtime guard finds keeper beside canonical CLI"
+else fail "runtime guard finds keeper beside canonical CLI" "$(cat "$WORK/check.out")"; fi
+
 printf '%s\n' v22.13.0 >"$WORK/runtime-version"
 cat >"$WORK/old-node/node" <<SH
 #!/usr/bin/env bash

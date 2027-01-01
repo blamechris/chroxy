@@ -117,6 +117,7 @@ export class Supervisor extends EventEmitter {
     this._log = createLogger('supervisor')
 
     // Deploy rollback tracking
+    this._nodeArgs = [...process.execArgv]
     this._lastDeployTimestamp = 0
     this._deployFailureCount = 0
 
@@ -374,7 +375,7 @@ export class Supervisor extends EventEmitter {
       // Windows does not support SIGUSR2 — deploy restart is not available
       process.on('SIGUSR2', () => {
         if (this._draining || this._preflighting) {
-          this._log.info('SIGUSR2 received but drain already in progress, ignoring')
+          this._log.info('SIGUSR2 received during runtime check or drain, ignoring')
           return
         }
         if (!this._childReady) {
@@ -382,7 +383,6 @@ export class Supervisor extends EventEmitter {
           return
         }
         this._log.info('SIGUSR2 received (deploy restart)')
-        this._lastDeployTimestamp = Date.now()
         this.restartChild()
       })
     }
@@ -600,6 +600,7 @@ export class Supervisor extends EventEmitter {
 
     this._child = this._fork(childScript, [], {
       env: childEnv,
+      execArgv: this._nodeArgs,
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     })
 
@@ -930,7 +931,7 @@ export class Supervisor extends EventEmitter {
    */
   async restartChild() {
     if (this._draining || this._preflighting || this._shuttingDown) {
-      this._log.info('Restart requested but already draining/shutting down, ignoring')
+      this._log.info('Restart requested during runtime check, drain or shutdown, ignoring')
       return
     }
     if (!this._child) {
@@ -943,7 +944,7 @@ export class Supervisor extends EventEmitter {
     this._preflighting = true
     try {
       const report = await (this._preflight ?? (() => probeRuntime({
-        exe: process.execPath, keeper: join(__dirname, 'state-keeper.js'), nodeOptions: process.env.NODE_OPTIONS,
+        exe: process.execPath, keeper: join(__dirname, 'state-keeper.js'), nodeOptions: process.env.NODE_OPTIONS, nodeArgs: this._nodeArgs,
       })))()
       if (this._shuttingDown || this._child !== child) return
       if (!report.ok) {
@@ -963,6 +964,7 @@ export class Supervisor extends EventEmitter {
       this._preflighting = false
     }
 
+    this._lastDeployTimestamp = Date.now()
     this._draining = true
     this._log.info('Graceful restart: sending drain to child')
     this._child.send({ type: 'drain', timeout: DRAIN_TIMEOUT })

@@ -635,7 +635,7 @@ export function checkRuntimeSupport({
     checks.push({
       name: 'Service runtime',
       status: service.ok ? 'pass' : 'fail',
-      message: service.ok ? `${service.exe} — exclusive SQLite lock and file write passed` : formatRuntimeRefusal(service, 'service'),
+      message: service.ok ? `${service.exe} — service Node flags and NODE_OPTIONS checked; exclusive SQLite lock and file write passed` : formatRuntimeRefusal(service, 'service'),
     })
   }
   return checks

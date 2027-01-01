@@ -63,6 +63,56 @@ describe('replacement runtime preflight', () => {
     }
   })
 
+  it('uses explicit launch flags in both probes and tolerates noisy preloads', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runtime-preload-'))
+    try {
+      const preload = join(dir, 'preload.cjs')
+      writeFileSync(preload, "console.log('healthy preload loaded')")
+      for (const probe of [probeRuntimeSync, probeRuntime]) {
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--require', preload, '--inspect-brk=0'] })).ok, true)
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require ${preload} --inspect-brk=0` })).ok, true)
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--no-experimental-sqlite'] })).code, 'sqlite-unavailable')
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: '--no-experimental-sqlite' })).code, 'sqlite-unavailable')
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it('removes only inspector switches from the effective probe launch', async () => {
+    for (const async of [false, true]) {
+      const calls = []
+      const launch = { exe: '/chosen/node', keeper, nodeArgs: ['--inspect-port', '0', '--inspect-brk=0', '--require', '/literal.cjs'], nodeOptions: '--inspect-brk=0 --require /literal.cjs' }
+      const report = async
+        ? await probeRuntime({ ...launch, spawn: fakeSpawn([version, success], calls) })
+        : probeRuntimeSync({ ...launch, spawnSync: (...args) => { calls.push(args); return calls.length === 1 ? version : success } })
+      assert.equal(report.ok, true)
+      assert.deepEqual(calls[1][1].slice(0, 2), ['--require', '/literal.cjs'])
+      assert.ok(!calls[1][1].some(arg => arg.startsWith('--inspect')))
+      assert.equal(calls[1][2].env.NODE_OPTIONS.trim(), '--require /literal.cjs')
+    }
+  })
+
+  it('selects exactly one JSON probe frame and reports the correct timeout stage', () => {
+    assert.equal(syncProbe({ ...success, stdout: 'startup noise\n{}\n' + success.stdout + 'after noise\n' }).report.ok, true)
+    assert.equal(syncProbe({ ...success, stdout: 'noise\n{"probe":1,broken}\n' + success.stdout }).report.code, 'bad-output')
+    assert.equal(syncProbe({ ...success, stdout: 'x'.repeat(65536) + '\n' + success.stdout }).report.code, 'bad-output')
+    const timeout = syncProbe(success, { error: { code: 'ETIMEDOUT' } }).report
+    assert.equal(timeout.timeoutMs, 5000)
+    assert.ok(formatRuntimeRefusal(timeout, 'service').includes('within 5 seconds'))
+    const probeTimeout = syncProbe({ error: { code: 'ETIMEDOUT' } }).report
+    assert.equal(probeTimeout.timeoutMs, 15000)
+    assert.ok(formatRuntimeRefusal(probeTimeout, 'service').includes('within 15 seconds'))
+  })
+
+  it('never formats environment-bearing error details and gives cause-specific repairs', () => {
+    for (const code of ['wrapper-unreadable', 'wrapper-unparseable', 'service-unresolved', 'node-options-unreadable', 'probe-script-missing', 'write-failed', 'lock-failed']) {
+      const text = formatRuntimeRefusal({ code, detail: 'PRIVATE_ENV_VALUE' }, 'service')
+      assert.ok(!text.includes('PRIVATE_ENV_VALUE'))
+      assert.ok(!text.includes('brew upgrade'))
+      assert.ok(text.includes('--force from the intended tree'))
+      assert.ok(!text.includes('Node.js at undefined'))
+    }
+  })
+
   it('resolves a symlinked CLI to the real keeper directory', { skip: process.platform === 'win32' }, () => {
     const dir = mkdtempSync(join(tmpdir(), 'runtime-symlink-'))
     try {
@@ -245,7 +295,7 @@ describe('replacement runtime preflight', () => {
 
   it('formats every replacement site and carries the report on errors', () => {
     const report = { exe: '/bad/node', version: 'v22.12.0', code: 'unsupported-version' }
-    for (const [site, step] of [['service', 'chroxy service install'], ['deploy', 'next deploy tick'], ['supervisor', 'chroxy start'], ['preview', 'PREVIEW_DAEMON_NODE_DIR']]) {
+    for (const [site, step] of [['service', 'chroxy service install'], ['deploy', 'next deploy tick'], ['supervisor', 'Node.js 22.13'], ['preview', 'PREVIEW_DAEMON_NODE_DIR']]) {
       const text = formatRuntimeRefusal(report, site)
       assert.ok(text.includes('/bad/node'))
       assert.ok(text.includes('22.13'))

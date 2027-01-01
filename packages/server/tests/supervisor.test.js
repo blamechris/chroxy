@@ -1,7 +1,7 @@
 import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert'
 import { EventEmitter } from 'events'
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'fs'
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, unlinkSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { Readable } from 'stream'
@@ -975,6 +975,27 @@ describe('Supervisor', () => {
       assert.equal(supervisor._draining, false)
     })
 
+    it('shares explicit fork flags with preflight and keeps inspector out of the probe', async () => {
+      const { supervisor, tmpDir } = setup()
+      const preload = join(tmpDir, 'preload.cjs')
+      writeFileSync(preload, "console.log('healthy preload')")
+      supervisor._nodeArgs = ['--require', preload, '--inspect-brk=0']
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      child.simulateReady()
+      assert.deepEqual(supervisor._lastForkOpts.execArgv, supervisor._nodeArgs)
+      supervisor._preflight = undefined
+      unlinkSync(preload)
+      await supervisor.restartChild()
+      assert.equal(child.send.mock.calls.length, 0, 'missing inherited preload refuses before drain')
+      writeFileSync(preload, "console.log('healthy preload')")
+      await supervisor.restartChild()
+      assert.equal(child.send.mock.calls.length, 1, 'healthy noisy preload and inspector permit drain')
+      assert.ok(supervisor._lastDeployTimestamp > 0, 'authorized drain starts deploy crash window')
+      child.simulateDrainComplete()
+      child.simulateExit(0, 'SIGTERM')
+    })
+
     it('starts fresh child when no child running', async () => {
       const { supervisor } = setup()
       supervisor._child = null
@@ -1037,6 +1058,34 @@ describe('Supervisor', () => {
       assert.equal(supervisor._draining, false)
     })
 
+    it('charges no deploy failure when SIGUSR2 preflight loses the existing child', async (t) => {
+      const { supervisor } = setup()
+      const events = ['SIGUSR2', 'SIGINT', 'SIGTERM', 'uncaughtException', 'unhandledRejection']
+      const before = new Map(events.map(event => [event, process.listeners(event)]))
+      t.after(() => {
+        for (const event of events) for (const listener of process.listeners(event)) {
+          if (!before.get(event).includes(listener)) process.removeListener(event, listener)
+        }
+      })
+      Supervisor.prototype._registerSignals.call(supervisor)
+      supervisor.startChild()
+      const child = supervisor.lastChild
+      child.simulateReady()
+      let finish, pending
+      supervisor._preflight = () => new Promise(resolve => { finish = resolve })
+      const restart = supervisor.restartChild.bind(supervisor)
+      supervisor.restartChild = () => { pending = restart(); return pending }
+      process.emit('SIGUSR2')
+      assert.equal(supervisor._lastDeployTimestamp, 0, 'signal does not start the deploy crash window')
+      child.simulateExit(1, null)
+      finish({ ok: false, code: 'sqlite-unavailable', exe: '/node' })
+      await pending
+      assert.equal(supervisor._lastDeployTimestamp, 0)
+      assert.equal(supervisor._deployFailureCount, 0)
+      assert.equal(supervisor._rollbackCalls.length, 0)
+      assert.equal(child.send.mock.calls.length, 0)
+    })
+
     it('leaves normal crash handling in charge if the child dies during preflight', async () => {
       const { supervisor } = setup()
       supervisor.startChild()
@@ -1045,7 +1094,10 @@ describe('Supervisor', () => {
       let finish
       supervisor._preflight = () => new Promise(resolve => { finish = resolve })
       const pending = supervisor.restartChild()
+      assert.equal(supervisor._lastDeployTimestamp, 0, 'preflight has not authorized a deploy')
       child.simulateExit(1, null)
+      assert.equal(supervisor._deployFailureCount, 0)
+      assert.equal(supervisor._rollbackCalls.length, 0)
       const restart = supervisor._restartTimer
       assert.ok(restart, 'normal crash restart was scheduled')
       finish({ ok: true })

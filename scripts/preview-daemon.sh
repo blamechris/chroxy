@@ -184,8 +184,8 @@ resolve_node_dir() {
 check_runtime() {
   local output child deadline rc
   output="$(mktemp "${TMPDIR:-/tmp}/chroxy-runtime.XXXXXX")" || return 1
-  ( ulimit -f 64; exec "$NODE_BIN/node" "$ROOT/packages/server/src/runtime-preflight.js" \
-      --exe "$NODE_BIN/node" --keeper "$(dirname "$1")/state-keeper.js" --site preview ) >"$output" 2>&1 &
+  ( ulimit -f 64; exec env -i "$NODE_BIN/node" "$ROOT/packages/server/src/runtime-preflight.js" \
+      --exe "$NODE_BIN/node" --cli "$1" --site preview ) >"$output" 2>&1 &
   child=$!
   deadline=$((SECONDS + 22))
   while kill -0 "$child" 2>/dev/null; do
@@ -202,7 +202,7 @@ check_runtime() {
   cat "$output" >&2
   rm -f "$output"
   if [ "$rc" -ne 0 ]; then
-    echo 'preview-daemon: replacement runtime check failed; set PREVIEW_DAEMON_NODE_DIR to a supported Node.js' >&2
+    echo 'preview-daemon: replacement runtime check failed; see the reason above' >&2
     return 1
   fi
 }

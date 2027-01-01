@@ -77,6 +77,7 @@ PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx chroxy doctor
 Chroxy Doctor
 
   [ OK ] Node.js            v22.13.0
+  [ OK ] Runtime lock support /path/to/node — exclusive SQLite lock and file write passed
   [ OK ] cloudflared        cloudflared version 2026.x
   [ OK ] Config             /Users/you/.chroxy/config.json
   [ OK ] Credential storage OS keychain

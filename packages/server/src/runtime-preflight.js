@@ -11,8 +11,16 @@ export function keeperScriptFor(chroxyBin) {
   return join(dirname(realpathSync(chroxyBin)), 'state-keeper.js')
 }
 
-// nodeOptions: pass it when the checked Node.js will later run with this process's
-// environment, so a NODE_OPTIONS that stops it from starting is caught here.
+// Inspector switches belong to the replacement, not the short-lived probe.
+export function probeNodeArgs(args) {
+  return args.filter((arg, i) => !/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(arg) && !(i > 0 && /^--(?:inspect|debug)-port$/.test(args[i - 1]) && !arg.startsWith('-')))
+}
+
+function probeNodeOptions(options) {
+  // NODE_OPTIONS uses double quotes for whitespace; keep all other options intact.
+  return options?.replace(/(?:^|\s)--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=(?:"[^"\n]*"|[^\s]+))?(?=\s|$)/g, ' ')
+}
+
 function cleanEnv(nodeOptions) {
   const env = {}
   if (nodeOptions) env.NODE_OPTIONS = nodeOptions
@@ -39,11 +47,12 @@ function failureCode(result) {
 
 function versionReport(exe, result) {
   const code = failureCode(result)
-  const version = String(result.stdout || '').trim()
+  const text = String(result.stdout || '').trim()
+  const version = /^v?\d+\.\d+\.\d+$/.test(text) ? text : null
   if (code || result.status !== 0) {
-    return { ok: false, code: code || 'not-executable', exe, version: null, detail: result.error?.message || '' }
+    return { ok: false, code: code || 'not-executable', exe, version: null, detail: '', stage: 'version', timeoutMs: 5000 }
   }
-  return { ok: satisfiesNodeRange(version), code: satisfiesNodeRange(version) ? 'ok' : 'unsupported-version', exe, version, detail: '' }
+  return { ok: satisfiesNodeRange(version), code: satisfiesNodeRange(version) ? 'ok' : 'unsupported-version', exe, version, detail: '', stage: 'version', timeoutMs: 5000 }
 }
 
 export function probeNodeVersionSync({ exe, spawnSync: run = spawnSync }) {
@@ -54,12 +63,14 @@ export function probeNodeVersionSync({ exe, spawnSync: run = spawnSync }) {
 
 function probeReport(base, result) {
   const failed = failureCode(result)
-  if (failed) return { ...base, ok: false, code: failed, detail: result.error?.message || '' }
+  if (failed) return { ...base, ok: false, code: failed, detail: '' }
   let output
   try {
-    const text = String(result.stdout || '').trim()
-    if (text.includes('\n')) throw new Error('Expected one JSON line')
-    output = JSON.parse(text)
+    const text = String(result.stdout || '')
+    if (Buffer.byteLength(text) > OUTPUT_LIMIT) throw new Error('Oversized output')
+    const frames = text.split(/\r?\n/).filter(line => /"probe"\s*:/.test(line))
+    if (frames.length !== 1) throw new Error('Expected one probe frame')
+    output = JSON.parse(frames[0])
     if (!output || output.probe !== 1 || typeof output.ok !== 'boolean') throw new Error('Invalid probe result')
   } catch {
     return { ...base, ok: false, code: 'bad-output', detail: '' }
@@ -67,6 +78,7 @@ function probeReport(base, result) {
   if (result.status === 0 && output.ok === true) {
     return { ...base, ...output, exe: base.exe, ok: true, code: 'ok' }
   }
+  if (output.ok !== false) return { ...base, ok: false, code: 'bad-output' }
   const code = { 1: 'unexpected', 2: 'usage', 3: 'sqlite-unavailable', 4: 'lock-failed', 5: 'write-failed' }[result.status]
   return { ...base, ok: false, code: code || 'bad-output', detail: typeof output.detail === 'string' ? output.detail : '' }
 }
@@ -75,7 +87,7 @@ function missingScript(exe, keeper) {
   return { ok: false, code: 'probe-script-missing', exe, keeper, version: null, detail: '' }
 }
 
-export function probeRuntimeSync({ exe, keeper, spawnSync: run = spawnSync }) {
+export function probeRuntimeSync({ exe, keeper, nodeArgs = [], nodeOptions, spawnSync: run = spawnSync }) {
   if (!keeper || !existsSync(keeper)) return missingScript(exe, keeper)
   const base = { ...probeNodeVersionSync({ exe, spawnSync: run }), keeper }
   if (!base.ok) return base
@@ -84,9 +96,9 @@ export function probeRuntimeSync({ exe, keeper, spawnSync: run = spawnSync }) {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-runtime-'))
     let result
     try {
-      result = run(exe, ['--disable-warning=ExperimentalWarning', keeper, '--probe', '--dir', dir], spawnOptions(15000))
+      result = run(exe, [...probeNodeArgs(nodeArgs), '--disable-warning=ExperimentalWarning', keeper, '--probe', '--dir', dir], spawnOptions(15000, probeNodeOptions(nodeOptions)))
     } catch (error) { result = { error } }
-    return probeReport(base, result)
+    return probeReport({ ...base, stage: 'probe', timeoutMs: 15000 }, result)
   } catch (error) {
     return { ...base, ok: false, code: 'write-failed', detail: error.message }
   } finally {
@@ -132,14 +144,14 @@ function runAsync(exe, args, timeout, start, nodeOptions) {
   })
 }
 
-export async function probeRuntime({ exe, keeper, spawn: start = spawn, nodeOptions }) {
+export async function probeRuntime({ exe, keeper, spawn: start = spawn, nodeOptions, nodeArgs = [] }) {
   if (!keeper || !existsSync(keeper)) return missingScript(exe, keeper)
-  const base = { ...versionReport(exe, await runAsync(exe, ['--version'], 5000, start, nodeOptions)), keeper }
+  const base = { ...versionReport(exe, await runAsync(exe, ['--version'], 5000, start)), keeper }
   if (!base.ok) return base
   let dir
   try {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-runtime-'))
-    return probeReport(base, await runAsync(exe, ['--disable-warning=ExperimentalWarning', keeper, '--probe', '--dir', dir], 15000, start, nodeOptions))
+    return probeReport({ ...base, stage: 'probe', timeoutMs: 15000 }, await runAsync(exe, [...probeNodeArgs(nodeArgs), '--disable-warning=ExperimentalWarning', keeper, '--probe', '--dir', dir], 15000, start, probeNodeOptions(nodeOptions)))
   } catch (error) {
     return { ...base, ok: false, code: 'write-failed', detail: error.message }
   } finally {
@@ -149,28 +161,28 @@ export async function probeRuntime({ exe, keeper, spawn: start = spawn, nodeOpti
 
 export function formatRuntimeRefusal(report, site) {
   const reasons = {
-    'unsupported-version': 'This version is older than that.',
-    'sqlite-unavailable': 'Its node:sqlite module could not be loaded.',
-    'lock-failed': 'It could not take an exclusive SQLite lock in a temporary folder.',
-    'write-failed': 'It could not write a test file in a temporary folder.',
-    timeout: 'The check did not finish within 15 seconds.',
-    'not-found': 'That file does not exist.',
-    'not-executable': 'That file cannot be run.',
-    'probe-script-missing': `The check script ${report.keeper} is missing from this Chroxy installation.`,
-    'wrapper-unreadable': 'The configured service wrapper could not be read.',
-    'wrapper-unparseable': 'The configured service wrapper could not be parsed.',
+    'unsupported-version': 'Use Node.js 22.13 or later in the 22 line, or 23.4 or later.',
+    'sqlite-unavailable': 'The built-in node:sqlite module could not load. Remove options that disable SQLite or use a Node.js build with SQLite.',
+    'lock-failed': 'The SQLite lock check failed in a temporary folder. Check that the temporary filesystem supports exclusive SQLite locks.',
+    'write-failed': 'The temporary-file check failed. Check temporary-folder permissions and free space.',
+    timeout: `The ${report.stage === 'version' ? 'version' : 'runtime'} check did not finish within ${(report.timeoutMs || 15000) / 1000} seconds. Check the executable and startup preloads.`,
+    'not-found': 'The Node.js executable is missing. Select an existing Node.js executable.',
+    'not-executable': 'Node.js could not start. Check executable permissions, Node flags and startup preloads.',
+    'probe-script-missing': 'This Chroxy tree is missing state-keeper.js. Restore the complete installation in this tree.',
+    'wrapper-unreadable': 'The service wrapper could not be read. Check its path and read permissions.',
+    'wrapper-unparseable': 'The service wrapper has no literal Node.js launch. Use absolute paths and literal Node flags.',
+    'node-options-unreadable': 'NODE_OPTIONS could not be read literally. Set it to a literal value in the service definition or wrapper.',
+    'service-unresolved': 'The service launch could not be resolved. Check its program and arguments.',
+    'bad-output': 'The runtime check returned an invalid probe result. Check startup preloads and restore the check script in this tree.',
   }
-  const install = process.platform === 'darwin' ? 'brew upgrade node@22 (or nvm install 22)' : process.platform === 'win32' ? 'winget upgrade OpenJS.NodeJS.LTS' : 'nvm install 22'
-  const steps = {
-    service: 'run chroxy service install again.',
-    deploy: 'the next deploy tick will retry.',
-    supervisor: 'restart with chroxy start.',
-    preview: 'set PREVIEW_DAEMON_NODE_DIR.',
-  }
-  const reason = reasons[report.code] || 'The check printed something unexpected.'
-  const running = ['service', 'deploy', 'supervisor', 'preview'].includes(site) ? ' No running Chroxy server was stopped.' : ''
-  const detail = report.detail ? ` (${report.detail})` : ''
-  return `Chroxy cannot use the Node.js at ${report.exe} (${report.version || 'version unknown'}). It needs Node.js 22.13 or later in the 22 line, or 23.4 or later, with the built-in node:sqlite module working. ${reason}${detail}${running} To fix: ${install}, then ${steps[site] || 'retry the command.'}`
+  const subject = report.exe ? `Node.js at ${report.exe} (${report.version || 'version unknown'})` : 'the configured service launch'
+  const repair = site === 'service'
+    ? ' If reinstalling, run chroxy service install --force from the intended tree.'
+    : site === 'deploy' ? ' The next deploy tick will retry.'
+      : site === 'preview' && ['not-found', 'not-executable', 'unsupported-version'].includes(report.code)
+        ? ' Select that Node.js directory with PREVIEW_DAEMON_NODE_DIR.' : ''
+  const running = ['service', 'deploy', 'supervisor', 'preview'].includes(site) ? ' This attempt stopped no running Chroxy server.' : ''
+  return `Chroxy cannot validate ${subject}. ${reasons[report.code] || 'The runtime check failed. Check Node flags and startup preloads.'}${repair}${running}`
 }
 
 export class RuntimeRefusedError extends Error {
@@ -187,10 +199,12 @@ if (isEntryPoint(import.meta.url)) {
   let valid = args.length === 6
   for (let i = 0; i < args.length; i += 2) {
     const key = args[i]
-    if (!['--exe', '--keeper', '--site'].includes(key) || !args[i + 1] || values[key]) valid = false
+    if (!['--exe', '--keeper', '--cli', '--site'].includes(key) || !args[i + 1] || values[key]) valid = false
     values[key] = args[i + 1]
   }
-  const report = valid ? probeRuntimeSync({ exe: values['--exe'], keeper: values['--keeper'] }) : { ok: false, code: 'usage', exe: values['--exe'] || 'unknown' }
+  let keeper = values['--keeper']
+  try { if (values['--cli']) keeper = keeperScriptFor(values['--cli']) } catch {}
+  const report = valid ? probeRuntimeSync({ exe: values['--exe'], keeper }) : { ok: false, code: 'usage', exe: values['--exe'] || 'unknown' }
   if (!report.ok) process.stderr.write(formatRuntimeRefusal(report, values['--site']) + '\n')
   process.exitCode = report.ok ? 0 : 1
 }

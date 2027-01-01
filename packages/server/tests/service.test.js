@@ -34,6 +34,7 @@ import {
   checkChroxyTree,
   assertChroxyTreeReady,
 } from '../src/service.js'
+import { wrapperLaunch, serviceDefinitionLaunch } from '../src/service-launch.js'
 import { statSync } from 'fs'
 import { satisfiesNodeRange } from '../src/node-runtime-range.js'
 
@@ -668,12 +669,12 @@ describe('service', () => {
         const stateDir = join(tmpDir, 'state')
         mkdirSync(stateDir)
         const servicePath = join(tmpDir, 'service.def')
-        writeFileSync(servicePath, '<plist/>')
         const wrapperPath = join(stateDir, plat === 'win32' ? 'service-wrapper.cmd' : 'service-wrapper.sh')
         const generator = plat === 'win32' ? generateWindowsServiceWrapper : generateServiceWrapper
         const nodePath = plat === 'win32' ? 'C:\\wrapper\\node.exe' : '/wrapper/node'
         const chroxyBin = plat === 'win32' ? 'C:\\wrapper\\cli.js' : '/wrapper/cli.js'
         const wrapper = generator({ nodePath, chroxyBin, pathValue: '/usr/bin' })
+        writeFileSync(servicePath, plat === 'darwin' ? generateLaunchdPlist({ nodePath, chroxyBin, wrapperPath, cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }) : generateSystemdUnit({ nodePath, chroxyBin, wrapperPath, cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
         writeFileSync(wrapperPath, wrapper)
         saveServiceState({ platform: plat, servicePath, wrapperPath, nodePath: '/running/node', chroxyBin: '/running/cli.js' }, stateDir)
         const calls = []
@@ -757,6 +758,47 @@ describe('service', () => {
       assert.deepEqual(parseWrapperExecTarget('exec "/node path/node" "/tree path/cli.js" start'), { nodePath: '/node path/node', chroxyBin: '/tree path/cli.js' })
       for (const line of ['exec "$NODE" cli.js start', 'exec node cli.js start; reboot', "exec 'unclosed cli.js start", 'exec node cli.js start | sh']) {
         assert.equal(parseWrapperExecTarget(line), null, line)
+      }
+    })
+
+    it('reads only literal Node launch settings and ignores keychain exports', () => {
+      const wrapper = `export IGNORED='NODE_OPTIONS is unrelated here'\nexport API_TOKEN="$(keychain)"\nexport NODE_OPTIONS='--require /literal/preload.cjs'\nexec '/node' --no-experimental-sqlite '/tree/cli.js' start --no-supervisor`
+      assert.deepEqual(wrapperLaunch(wrapper), { ok: true, nodePath: '/node', chroxyBin: '/tree/cli.js', nodeArgs: ['--no-experimental-sqlite'], nodeOptions: '--require /literal/preload.cjs' })
+      for (const line of ['export NODE_OPTIONS="$OPTIONS"', 'export NODE_OPTIONS=$(keychain)', 'export NODE_OPTIONS', '. /dynamic-options', "if true; then\nexport NODE_OPTIONS='--no-experimental-sqlite'\nfi"]) {
+        assert.equal(wrapperLaunch(line + "\nexec /node /cli.js start").code, 'node-options-unreadable')
+      }
+      assert.equal(wrapperLaunch(generateServiceWrapper({ nodePath: '/node', chroxyBin: '/cli.js', pathValue: '/usr/bin' })).ok, true)
+    })
+
+    for (const plat of ['darwin', 'linux']) {
+      it(`probes the effective ${plat} definition and wrapper settings`, () => {
+        const servicePath = join(tmpDir, 'service')
+        const wrapperPath = join(tmpDir, 'wrapper')
+        const config = { nodePath: '/node', chroxyBin: '/tree/cli.js', wrapperPath, pathValue: '/bin', cwd: tmpDir, logDir: tmpDir }
+        let definition = (plat === 'darwin' ? generateLaunchdPlist : generateSystemdUnit)(config)
+        definition = plat === 'darwin'
+          ? definition.replace('<key>EnvironmentVariables</key>\n  <dict>', '<key>EnvironmentVariables</key>\n  <dict><key>NODE_OPTIONS</key><string>--no-experimental-sqlite</string>')
+          : definition + '\nEnvironment="NODE_OPTIONS=--no-experimental-sqlite"\n'
+        writeFileSync(servicePath, definition)
+        writeFileSync(wrapperPath, `export API_TOKEN="$(keychain)"\nexec /node --require /preload.cjs /tree/cli.js start --no-supervisor`)
+        const seen = []
+        probeServiceRuntime({ _platform: plat, _stateDir: tmpDir, _servicePath: servicePath, _keeper: '/fixture/keeper', _probe: launch => { seen.push(launch); return { ok: true } } })
+        assert.deepEqual(seen, [{ exe: '/node', keeper: '/fixture/keeper', nodeArgs: ['--require', '/preload.cjs'], nodeOptions: '--no-experimental-sqlite' }])
+        assert.equal(serviceDefinitionLaunch(definition, plat).nodeOptions, '--no-experimental-sqlite')
+      })
+    }
+
+    it('refuses unreadable service option sources and nonliteral Windows options', () => {
+      assert.equal(serviceDefinitionLaunch('ExecStart=/node /cli.js start\nEnvironmentFile=/dynamic', 'linux').code, 'node-options-unreadable')
+      assert.equal(serviceDefinitionLaunch('ExecStart=/node /cli.js start\nEnvironment=NODE_OPTIONS=$DYNAMIC', 'linux').code, 'node-options-unreadable')
+      const wrapperPath = join(tmpDir, 'options.cmd')
+      const body = generateWindowsServiceWrapper({ nodePath: 'C:\\node.exe', chroxyBin: 'C:\\cli.js' })
+      for (const value of ['--no-experimental-sqlite', '--require %DYNAMIC%']) {
+        writeFileSync(wrapperPath, `set "NODE_OPTIONS=${value}"\r\n${body}`)
+        const seen = []
+        const report = probeServiceRuntime({ _platform: 'win32', _wrapperPath: wrapperPath, _stateDir: tmpDir, _keeper: '/keeper', _probe: launch => { seen.push(launch); return { ok: true } } })
+        if (value.includes('%')) assert.equal(report.code, 'node-options-unreadable')
+        else assert.equal(seen[0].nodeOptions, value)
       }
     })
 
@@ -1990,7 +2032,7 @@ describe('service', () => {
       const serviceDir = join(tmpDir, 'LaunchAgents')
       mkdirSync(serviceDir, { recursive: true })
       const servicePath = join(serviceDir, 'com.chroxy.server.plist')
-      writeFileSync(servicePath, '<plist/>')
+      writeFileSync(servicePath, generateLaunchdPlist({ wrapperPath: join(tmpDir, 'state', 'service-wrapper.sh'), nodePath: '/n/node', chroxyBin: '/c/cli.js', cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
       const stateDir = join(tmpDir, 'state')
       saveServiceState({
         installedAt: new Date().toISOString(),
@@ -2019,7 +2061,7 @@ describe('service', () => {
       const serviceDir = join(tmpDir, 'LaunchAgents')
       mkdirSync(serviceDir, { recursive: true })
       const servicePath = join(serviceDir, 'com.chroxy.server.plist')
-      writeFileSync(servicePath, '<plist/>')
+      writeFileSync(servicePath, generateLaunchdPlist({ wrapperPath: join(tmpDir, 'state', 'service-wrapper.sh'), nodePath: '/n/node', chroxyBin: '/c/cli.js', cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
       const stateDir = join(tmpDir, 'state')
       saveServiceState({
         installedAt: new Date().toISOString(),
@@ -2045,7 +2087,7 @@ describe('service', () => {
       const serviceDir = join(tmpDir, 'LaunchAgents')
       mkdirSync(serviceDir, { recursive: true })
       const servicePath = join(serviceDir, 'com.chroxy.server.plist')
-      writeFileSync(servicePath, '<plist/>')
+      writeFileSync(servicePath, generateLaunchdPlist({ wrapperPath: join(tmpDir, 'state', 'service-wrapper.sh'), nodePath: '/n/node', chroxyBin: '/c/cli.js', cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
       const stateDir = join(tmpDir, 'state')
       saveServiceState({
         installedAt: new Date().toISOString(),
