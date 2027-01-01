@@ -69,13 +69,13 @@ export declare const ServerMcpServersSchema: z.ZodObject<{
 /**
  * Whether a session folder's project settings (`.mcp.json`, `.claude/settings.json`,
  * project `CLAUDE.md`, skills, agents, commands) are loaded. Nothing loads without
- * an owner decision: `untrusted` is the starting state of every folder, `trusted`
- * means the owner approved the folder's current files. `summary` (display only;
+ * an owner decision: `trusted` means direct approval or a verified linked copy
+ * of the main checkout's reviewed configuration. `summary` (display only;
  * environment values are never included) says what would run: its
  * `hasCommandBearingFiles` is false for a folder with nothing command-bearing, and
  * `untrustable` is true when the folder could not be reviewed completely (it cannot
  * be trusted). `digest` identifies the reviewed snapshot and is sent back by
- * `trust_folder`; both are removed for a session-bound client. `appliesFrom` says when
+ * `trust_folder`; these and all copy paths/review details are removed for a session-bound client. `appliesFrom` says when
  * a change reaches the running session: `next_turn` (claude-sdk), `restart`
  * (claude-cli, claude-tui and their docker variants) or `n/a` (a provider that does
  * not run claude).
@@ -118,6 +118,96 @@ export declare const FolderTrustSummarySchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const ServerFolderTrustStateSchema: z.ZodObject<{
     type: z.ZodLiteral<"folder_trust_state">;
+    via: z.ZodOptional<z.ZodEnum<{
+        copy: "copy";
+        direct: "direct";
+    }>>;
+    copyOf: z.ZodOptional<z.ZodString>;
+    copyMismatch: z.ZodOptional<z.ZodObject<{
+        reason: z.ZodEnum<{
+            main_untrusted: "main_untrusted";
+            approval_stale: "approval_stale";
+            copy_differs: "copy_differs";
+            not_a_worktree: "not_a_worktree";
+            runs_commands: "runs_commands";
+            unverifiable: "unverifiable";
+            policy_old: "policy_old";
+            denied: "denied";
+            scan_error: "scan_error";
+        }>;
+        files: z.ZodArray<z.ZodObject<{
+            ns: z.ZodEnum<{
+                rel: "rel";
+                anc: "anc";
+                abs: "abs";
+            }>;
+            path: z.ZodString;
+            change: z.ZodEnum<{
+                changed: "changed";
+                added: "added";
+                removed: "removed";
+            }>;
+        }, z.core.$strip>>;
+        count: z.ZodNumber;
+    }, z.core.$strip>>;
+    copyDigest: z.ZodOptional<z.ZodString>;
+    copyPolicy: z.ZodOptional<z.ZodNumber>;
+    copySummary: z.ZodOptional<z.ZodObject<{
+        counts: z.ZodRecord<z.ZodString, z.ZodNumber>;
+        copyRefusals: z.ZodArray<z.ZodObject<{
+            reason: z.ZodString;
+            path: z.ZodOptional<z.ZodString>;
+        }, z.core.$strip>>;
+    }, z.core.$strip>>;
+    approvedAt: z.ZodOptional<z.ZodString>;
+    mainReview: z.ZodOptional<z.ZodObject<{
+        path: z.ZodString;
+        digest: z.ZodString;
+        copyDigest: z.ZodString;
+        summary: z.ZodObject<{
+            files: z.ZodArray<z.ZodObject<{
+                path: z.ZodString;
+                linkTarget: z.ZodOptional<z.ZodString>;
+            }, z.core.$strip>>;
+            mcpServers: z.ZodArray<z.ZodObject<{
+                file: z.ZodString;
+                name: z.ZodString;
+                command: z.ZodOptional<z.ZodString>;
+                args: z.ZodOptional<z.ZodArray<z.ZodString>>;
+                url: z.ZodOptional<z.ZodString>;
+                type: z.ZodOptional<z.ZodString>;
+                envKeys: z.ZodOptional<z.ZodArray<z.ZodString>>;
+            }, z.core.$strip>>;
+            hooks: z.ZodArray<z.ZodObject<{
+                file: z.ZodString;
+                event: z.ZodString;
+                commands: z.ZodArray<z.ZodString>;
+            }, z.core.$strip>>;
+            statusLine: z.ZodArray<z.ZodObject<{
+                file: z.ZodString;
+                command: z.ZodString;
+            }, z.core.$strip>>;
+            enabledPlugins: z.ZodArray<z.ZodObject<{
+                file: z.ZodString;
+                plugin: z.ZodString;
+            }, z.core.$strip>>;
+            counts: z.ZodObject<{
+                agents: z.ZodNumber;
+                skills: z.ZodNumber;
+                commands: z.ZodNumber;
+            }, z.core.$strip>;
+            warnings: z.ZodArray<z.ZodString>;
+            hasCommandBearingFiles: z.ZodBoolean;
+            untrustable: z.ZodBoolean;
+        }, z.core.$strip>;
+        copySummary: z.ZodObject<{
+            counts: z.ZodRecord<z.ZodString, z.ZodNumber>;
+            copyRefusals: z.ZodArray<z.ZodObject<{
+                reason: z.ZodString;
+                path: z.ZodOptional<z.ZodString>;
+            }, z.core.$strip>>;
+        }, z.core.$strip>;
+    }, z.core.$strip>>;
     sessionId: z.ZodString;
     status: z.ZodEnum<{
         trusted: "trusted";
@@ -170,6 +260,7 @@ export declare const ServerFolderTrustStateSchema: z.ZodObject<{
 /** Reply to `trust_folder` / `untrust_folder`. `error` is set when `ok` is false. */
 export declare const ServerFolderTrustResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"folder_trust_result">;
+    directWorktrees: z.ZodOptional<z.ZodArray<z.ZodString>>;
     sessionId: z.ZodString;
     ok: z.ZodBoolean;
     status: z.ZodEnum<{

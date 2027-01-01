@@ -304,7 +304,8 @@ export class WebTaskManager extends EventEmitter {
 
     try {
       const bin = this._verifyBinary()
-      const projectAllowed = await projectSettingsAllowedAsync(task.cwd)
+      // Copy trust stays off until cloud --teleport settings behavior is verified.
+      const projectAllowed = await projectSettingsAllowedAsync(task.cwd, { allowCopy: false })
       // The manager may have been destroyed while the folder was being verified.
       if (this._destroyed) throw new Error('the task manager was shut down')
       const stdout = await this._execTracked(bin, ['--setting-sources', claudeSettingSourcesValueFor(projectAllowed), '--teleport', task.taskId], { cwd: task.cwd, env: buildClaudeLaunchEnv() })
@@ -367,12 +368,12 @@ export class WebTaskManager extends EventEmitter {
     }
     // One project-settings decision per launch. A folder with no trust record is decided
     // at once; a trusted one is verified by a fresh scan off the main thread first.
-    const decided = projectSettingsDecidedWithoutScan(task.cwd)
+    const decided = projectSettingsDecidedWithoutScan(task.cwd, { allowCopy: false })
     if (decided !== null) {
       this._execRemoteTask(task, bin, decided)
       return
     }
-    projectSettingsAllowedAsync(task.cwd).then((allowed) => {
+    projectSettingsAllowedAsync(task.cwd, { allowCopy: false }).then((allowed) => {
       // Not if the manager was destroyed, or the task was removed or is no longer pending.
       if (this._destroyed || this._tasks.get(task.taskId) !== task || task.status !== 'pending') return
       this._execRemoteTask(task, bin, allowed)

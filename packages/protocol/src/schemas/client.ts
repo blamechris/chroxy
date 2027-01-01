@@ -562,6 +562,8 @@ export const RemoveMcpServerSchema = z.object({
 // session-bound client or an agent principal. The reply is `folder_trust_result`.
 export const TrustFolderSchema = z.object({
   type: z.literal('trust_folder'),
+  target: z.literal('main').optional(),
+  copyDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   sessionId: z.string().min(1).max(256),
   digest: z.string().regex(/^[0-9a-f]{64}$/),
   requestId: z.string().max(256).optional(),
@@ -569,6 +571,11 @@ export const TrustFolderSchema = z.object({
 
 export const UntrustFolderSchema = z.object({
   type: z.literal('untrust_folder'),
+  target: z.literal('main').optional(),
+  // Omitted scope denies inheritance for a proved worktree, like copy. Both
+  // remove its direct approval and persist the deny atomically; main preserves
+  // direct worktree approvals and revokes only the server-derived main folder.
+  scope: z.enum(['copy', 'main']).optional(),
   sessionId: z.string().min(1).max(256),
   requestId: z.string().max(256).optional(),
 })

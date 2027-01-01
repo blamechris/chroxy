@@ -139,13 +139,13 @@ export const ServerMcpServersSchema = z.object({
 /**
  * Whether a session folder's project settings (`.mcp.json`, `.claude/settings.json`,
  * project `CLAUDE.md`, skills, agents, commands) are loaded. Nothing loads without
- * an owner decision: `untrusted` is the starting state of every folder, `trusted`
- * means the owner approved the folder's current files. `summary` (display only;
+ * an owner decision: `trusted` means direct approval or a verified linked copy
+ * of the main checkout's reviewed configuration. `summary` (display only;
  * environment values are never included) says what would run: its
  * `hasCommandBearingFiles` is false for a folder with nothing command-bearing, and
  * `untrustable` is true when the folder could not be reviewed completely (it cannot
  * be trusted). `digest` identifies the reviewed snapshot and is sent back by
- * `trust_folder`; both are removed for a session-bound client. `appliesFrom` says when
+ * `trust_folder`; these and all copy paths/review details are removed for a session-bound client. `appliesFrom` says when
  * a change reaches the running session: `next_turn` (claude-sdk), `restart`
  * (claude-cli, claude-tui and their docker variants) or `n/a` (a provider that does
  * not run claude).
@@ -170,8 +170,30 @@ export const FolderTrustSummarySchema = z.object({
   untrustable: z.boolean(),
 })
 
+const CopySummarySchema = z.object({
+  counts: z.record(z.string(), z.number()),
+  copyRefusals: z.array(z.object({ reason: z.string(), path: z.string().optional() })),
+})
+const CopyMismatchSchema = z.object({
+  reason: z.enum(['main_untrusted', 'approval_stale', 'copy_differs', 'not_a_worktree', 'runs_commands', 'unverifiable', 'policy_old', 'denied', 'scan_error']),
+  files: z.array(z.object({ ns: z.enum(['rel', 'anc', 'abs']), path: z.string(), change: z.enum(['changed', 'added', 'removed']) })).max(10),
+  count: z.number().int().nonnegative(),
+})
+
 export const ServerFolderTrustStateSchema = z.object({
   type: z.literal('folder_trust_state'),
+  via: z.enum(['direct', 'copy']).optional(),
+  copyOf: z.string().optional(),
+  copyMismatch: CopyMismatchSchema.optional(),
+  // Copy review can be absent on failure while direct trust remains valid.
+  copyDigest: z.string().optional(),
+  copyPolicy: z.number().int().optional(),
+  copySummary: CopySummarySchema.optional(),
+  approvedAt: z.string().optional(),
+  mainReview: z.object({
+    path: z.string(), digest: z.string(), copyDigest: z.string(),
+    summary: FolderTrustSummarySchema, copySummary: CopySummarySchema,
+  }).optional(),
   sessionId: z.string(),
   status: z.enum(['trusted', 'untrusted']),
   summary: FolderTrustSummarySchema.optional(),
@@ -185,6 +207,7 @@ export const ServerFolderTrustStateSchema = z.object({
 /** Reply to `trust_folder` / `untrust_folder`. `error` is set when `ok` is false. */
 export const ServerFolderTrustResultSchema = z.object({
   type: z.literal('folder_trust_result'),
+  directWorktrees: z.array(z.string()).optional(),
   sessionId: z.string(),
   ok: z.boolean(),
   status: z.enum(['trusted', 'untrusted']),
