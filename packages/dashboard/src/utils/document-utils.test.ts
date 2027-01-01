@@ -121,6 +121,18 @@ describe('serverSeenSize', () => {
 })
 
 describe('display helpers', () => {
+  it('keeps whole characters on either side of the filename ellipsis boundary', () => {
+    expect(displayFileName('a'.repeat(58) + '😀more.png')).toBe('a'.repeat(58) + '…')
+    expect(displayFileName('a'.repeat(57) + '😀more.png')).toBe('a'.repeat(57) + '😀…')
+    expect(displayFileName('a'.repeat(59) + '😀more.png')).toBe('a'.repeat(59) + '…')
+  })
+
+  it('leaves filenames at or below 60 UTF-16 units intact', () => {
+    for (const name of ['😀.png', 'a'.repeat(60), 'a'.repeat(58) + '😀']) {
+      expect(displayFileName(name)).toBe(name)
+    }
+  })
+
   it('truncates long names and strips control characters', () => {
     expect(displayFileName('x'.repeat(200)).length).toBeLessThanOrEqual(60)
     expect(displayFileName('a\nb\u0000c.txt')).toBe('a b c.txt')
