@@ -1731,6 +1731,7 @@ export class CodexAppServerSession extends BaseSession {
       ;(this._log || log).debug(`codex app-server ${method} for ended turn ${turnId} — ignored`)
       return
     }
+    if (turnId && !sessionHandler && this._activeTurn && this._isOtherTurnStraggler(method, params, turnId)) return
     if (!this._activeTurn) {
       // #7729 — a reroute and a usage update both describe the SESSION, not the
       // turn, so they are consumed here.
@@ -1833,6 +1834,38 @@ export class CodexAppServerSession extends BaseSession {
   _notificationTurnId(params) {
     const id = params?.turnId ?? params?.turn?.id
     return typeof id === 'string' && id !== '' ? id : null
+  }
+
+  /**
+   * #10325 — a notification naming a turn that is not the open one. The daemon
+   * can give up on a turn codex still runs (result timeout, stall, lost
+   * `turn/start` reply) and open the next; the abandoned turn's own end then
+   * arrives while the next is open, and must not end it. Its id may only be
+   * known late (the `turn/start` reply sets it on the abandoned turn object), so
+   * it is compared here, when the notification arrives. A notification with no
+   * turn id is not filtered (it is read as the open turn, as before), and
+   * neither is one naming a turn when the open turn's id is not known yet and
+   * no abandoned turn matches it. Returns true when the notification is consumed.
+   */
+  _isOtherTurnStraggler(method, params, turnId) {
+    const t = this._activeTurn
+    if (t.turnId === turnId) return false
+    const abandoned = this._abandonedNativeTurn
+    const isAbandoned = !!abandoned && abandoned !== t && abandoned.turnId === turnId
+    // An unfamiliar id is only a straggler for a turn end, and only once the
+    // open turn's own id is known to differ from it.
+    if (!isAbandoned && !(method === 'turn/completed' && t.turnId)) return false
+    const tlog = this._log || log
+    if (method === 'turn/completed') {
+      this._noteNativeTurnEnded(turnId)
+      if (isAbandoned) this._abandonedNativeTurn = null
+    } else if (method === 'error' && isAbandoned && !this._codexWillRetry(params, this._errorPayload(params))) {
+      // Terminal: the `turn/completed` that follows is a straggler too.
+      this._noteNativeTurnEnded(turnId)
+      this._abandonedNativeTurn = null
+    }
+    tlog.debug(`codex app-server ${method} for turn ${turnId}, not the open turn ${t.turnId ?? '(unacknowledged)'} — ignored`)
+    return true
   }
 
   // #8710 — remember a turn codex itself ended, so a straggler for it is not

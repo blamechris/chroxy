@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The folder trust review of a linked git worktree covers the main checkout's `.claude/agents`, `.claude/commands` and `.claude/skills`, also for worktrees of bare repositories and submodules. If the main checkout has agents or commands, a worktree you approved directly needs approving once more.
 
+### Fixed
+
+- In Codex sessions, a reply that arrives late for a turn that already timed out no longer ends the next turn early (#10325).
+
 ## [0.11.18] - 2027-01-01
 
 ### Added
