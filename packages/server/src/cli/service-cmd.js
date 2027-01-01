@@ -196,10 +196,6 @@ export function registerServiceCommand(program) {
         console.error('Chroxy service is not installed.')
         process.exit(1)
       }
-      if (!status.running) {
-        console.error('Chroxy service is not running.')
-        process.exit(1)
-      }
 
       try {
         stopService()

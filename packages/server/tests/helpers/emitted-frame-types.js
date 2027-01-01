@@ -24,6 +24,8 @@ const SEND_CALLEES = new Set(Object.keys(FRAME_ARG))
 
 function frameArgs(call, name) {
   const pos = FRAME_ARG[name]
+  // send(frame, callback), as process.send takes it, or send(client, frame).
+  if (pos === 'send' && call.arguments[0]?.type === 'ObjectExpression') return call.arguments.slice(0, 1)
   if (pos === 'send') return call.arguments.length >= 2 ? [call.arguments[1]] : call.arguments.slice(0, 1)
   return call.arguments[pos] ? [call.arguments[pos]] : []
 }

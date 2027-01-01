@@ -1,17 +1,19 @@
 import { execFileWithGitConfigSync } from './git-hardening.js'
 import { fork } from 'child_process'
-import { isWindows, forceKill } from './platform.js'
+import { isWindows, forceKill, writeFileRestricted } from './platform.js'
 import { createServer } from 'http'
 import { dirname, resolve, join } from 'path'
 import { createInterface } from 'readline'
 import { fileURLToPath } from 'url'
-import { writeFileSync, readFileSync, unlinkSync, existsSync, mkdirSync } from 'fs'
+import { readFileSync, unlinkSync, existsSync, mkdirSync, lstatSync } from 'fs'
 import { EventEmitter } from 'events'
 import { createTunnel, parseTunnelArg } from './tunnel/index.js'
 import { QUICK_TUNNEL_DNS_SETTLE_MS, waitForTunnel } from './tunnel-check.js'
 import { createLogger } from './logger.js'
 import QRCode from 'qrcode'
-import { writeConnectionInfo, removeConnectionInfo } from './connection-info.js'
+import { DISCOVERY_PROTOCOL, connectionForEndpoint, watchDiscovery } from './discovery-publisher.js'
+import { readBoundedFile, readBoundedJson } from './utils/small-file.js'
+import { writeConnectionInfo, removeConnectionInfo, getConnectionInfoPath } from './connection-info.js'
 import { NON_TERMINAL_PAIRING_NOTE, maskToken, urlForNonTerminal } from './server-cli/startup-display.js'
 import { PushManager } from './push.js'
 import { configPath } from './config-dir.js'
@@ -37,6 +39,7 @@ function defaultPidFile() {
 }
 
 const DRAIN_TIMEOUT = 30000
+const PUBLISH_RETRY_MS = 5000
 const RESTART_BACKOFFS = [2000, 2000, 3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000]
 const DEPLOY_CRASH_WINDOW = 60000
 const MAX_DEPLOY_FAILURES = 3
@@ -88,6 +91,12 @@ export class Supervisor extends EventEmitter {
     this._shuttingDown = false
     this._draining = false
     this._childReady = false
+    this._ownsDiscovery = false
+    this._childConnectionInfo = null
+    this._legacyDiscoveryWatcher = null
+    this._pidPublication = null
+    this._publishRetryTimer = null
+    this._publishRetryMs = PUBLISH_RETRY_MS
     this._tunnel = null
     this._heartbeatInterval = null
     this._currentWsUrl = null
@@ -119,6 +128,105 @@ export class Supervisor extends EventEmitter {
     }
 
     this._pushStoragePath = config.pushStoragePath || configPath('push-tokens.json')
+  }
+
+  _publishDiscovery() {
+    if (!this._ownsDiscovery || !this._childReady || this._shuttingDown) return
+    if (this._legacyDiscoveryWatcher) this._readLegacyDiscovery(this._child)
+    const info = this._childConnectionInfo || { apiToken: this._apiToken }
+    this._apiToken = info.apiToken
+    clearTimeout(this._publishRetryTimer)
+    this._publishPid()
+    // A failed write must not stop the caller: the child is serving either way.
+    // The previous record is no longer current, so it goes, and the write is retried.
+    try {
+      writeConnectionInfo(connectionForEndpoint(info, {
+        wsUrl: this._tunnelDegraded ? null : this._currentWsUrl,
+        httpUrl: this._tunnelDegraded ? null : this._currentHttpUrl,
+        port: this._port,
+        tunnelMode: this._modeLabel,
+        tunnelDegraded: this._tunnelDegraded,
+        startedAt: new Date(this._metrics.startedAt).toISOString(),
+        pid: process.pid,
+      }))
+    } catch (err) {
+      this._log.error(`Failed to publish connection info: ${err?.message || err}`)
+      const removeErr = removeConnectionInfo(process.pid)
+      if (removeErr) this._log.error(`Failed to remove the earlier connection info: ${removeErr.message}`)
+      this._schedulePublishRetry()
+    }
+  }
+
+  _schedulePublishRetry() {
+    clearTimeout(this._publishRetryTimer)
+    this._publishRetryTimer = setTimeout(() => {
+      const owner = this._discoveryOwner()
+      if (owner === 'free') this._publishDiscovery()
+      else if (owner === 'unknown') this._schedulePublishRetry()
+      // Another process published in the meantime: its files stay.
+    }, this._publishRetryMs)
+    this._publishRetryTimer.unref?.()
+  }
+
+  // 'free' when both files are missing or carry this supervisor's PID.
+  _discoveryOwner() {
+    const own = String(process.pid)
+    const pids = [
+      readBoundedFile(this._pidFilePath),
+      readBoundedJson(getConnectionInfoPath()),
+    ].map((r) => r.state === 'none' ? own : r.state === 'ok' ? String(r.value ? r.value.pid : r.raw.trim()) : null)
+    if (pids.some((pid) => pid !== null && pid !== own)) return 'other'
+    return pids.includes(null) ? 'unknown' : 'free'
+  }
+
+  // Writes the PID file unless the one this supervisor wrote is still in place.
+  _publishPid() {
+    try {
+      if (this._ownsPidFile()) return
+      mkdirSync(dirname(this._pidFilePath), { recursive: true })
+      writeFileRestricted(this._pidFilePath, String(process.pid))
+      this._pidPublication = lstatSync(this._pidFilePath, { bigint: true })
+    } catch (err) {
+      this._log.error(`Failed to write PID file ${this._pidFilePath}: ${err?.message || err}`)
+      this._schedulePublishRetry()
+    }
+  }
+
+  _ownsPidFile() {
+    const ours = this._pidPublication
+    if (!ours) return false
+    try {
+      const record = readBoundedFile(this._pidFilePath)
+      const stat = lstatSync(this._pidFilePath, { bigint: true })
+      return record.state === 'ok' && record.raw === String(process.pid) &&
+        stat.dev === ours.dev && stat.ino === ours.ino && stat.mtimeNs === ours.mtimeNs
+    } catch { return false }
+  }
+
+  _removeDiscovery() {
+    clearTimeout(this._publishRetryTimer)
+    removeConnectionInfo(process.pid)
+    try {
+      if (this._ownsPidFile()) unlinkSync(this._pidFilePath)
+    } catch {}
+    this._pidPublication = null
+  }
+
+  _readLegacyDiscovery(child) {
+    if (!this._ownsDiscovery || !child || this._child !== child) return false
+    const record = readBoundedJson(getConnectionInfoPath())
+    if (record.state !== 'ok' || record.value.pid !== child.pid) return false
+    const query = new URLSearchParams(record.value.connectionUrl?.split('?')[1])
+    const pairing = new URLSearchParams()
+    for (const key of ['pair', 'idk']) {
+      if (query.has(key)) pairing.set(key, query.get(key))
+    }
+    this._childConnectionInfo = {
+      ...this._childConnectionInfo,
+      apiToken: this._apiToken,
+      connectionUrl: pairing.has('pair') ? `chroxy://localhost?${pairing}` : null,
+    }
+    return true
   }
 
   /** Override point: fork a child process */
@@ -313,6 +421,7 @@ export class Supervisor extends EventEmitter {
 
     const { wsUrl, httpUrl } = await this._tunnel.start()
     this._currentWsUrl = wsUrl
+    this._currentHttpUrl = httpUrl
 
     // Compute modeLabel early so tunnel_recovered handler can reference it
     const tunnelArg = parseTunnelArg(this._tunnelMode)
@@ -328,24 +437,15 @@ export class Supervisor extends EventEmitter {
 
       if (newWsUrl !== this._currentWsUrl) {
         this._currentWsUrl = newWsUrl
+        this._currentHttpUrl = newHttpUrl
+        this._tunnelDegraded = false
+        this._publishDiscovery()
         const connectionUrl = `chroxy://${newWsUrl.replace('wss://', '')}?token=${this._apiToken}`
         process.stdout.write('\nNew tunnel URL:\n\n')
         await this._showConnectQr(connectionUrl, '')
         process.stdout.write(`\n   URL:   ${this._urlForStdout(newWsUrl)}\n`)
         process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         process.stdout.write('\n')
-
-        // Update connection info file with new tunnel URL
-        writeConnectionInfo({
-          wsUrl: newWsUrl,
-          httpUrl: newHttpUrl,
-          port: this._port, // #5683 — local loopback port for the CLI
-          apiToken: this._apiToken,
-          connectionUrl,
-          tunnelMode: this._modeLabel,
-          startedAt: new Date().toISOString(),
-          pid: process.pid,
-        })
       }
       } catch (err) {
         this._log.error(`tunnel_recovered handler failed (will retry on next recovery): ${err?.message || err}`)
@@ -394,7 +494,7 @@ export class Supervisor extends EventEmitter {
       )
     }
 
-    // 3. Display + persist connection info. The QR is shown ONLY for a routable
+    // 3. Display connection info. The QR is shown ONLY for a routable
     // tunnel — a QR to a not-yet-routable endpoint just hangs the app (the exact
     // failure #6641 addresses), so in degraded mode we advertise local/LAN only.
     // A throw in this block (QR encode / disk write) still routes to _failBoot().
@@ -420,37 +520,9 @@ export class Supervisor extends EventEmitter {
         process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         process.stdout.write('   For remote (phone) access, restart once the tunnel is routable, or use --tunnel named.\n\n')
       }
-
-      // 3b. Write connection info file for programmatic access. In degraded mode
-      // OMIT the public wsUrl/httpUrl/connectionUrl (they're not routable) so no
-      // consumer advertises a dead endpoint — notably the dashboard /qr route
-      // falls back to connectionUrl, which would otherwise resurface the exact
-      // dead QR #6641 kills, just in the dashboard modal (#6641 review). The
-      // local `port` is still written so loopback CLIs (chroxy publish / pages)
-      // hit the right port even in tunnel mode (#5683).
-      writeConnectionInfo({
-        wsUrl: tunnelRoutable ? wsUrl : null,
-        httpUrl: tunnelRoutable ? httpUrl : null,
-        port: this._port,
-        apiToken: this._apiToken,
-        connectionUrl: tunnelRoutable ? connectionUrl : null,
-        tunnelMode: this._modeLabel,
-        tunnelDegraded: !tunnelRoutable,
-        startedAt: new Date().toISOString(),
-        pid: process.pid,
-      })
     } catch (err) {
       await this._failBoot(err)
       return
-    }
-
-    // 4. Write PID file
-    try {
-      mkdirSync(dirname(this._pidFilePath), { recursive: true })
-      writeFileSync(this._pidFilePath, String(process.pid))
-      this._log.info(`PID file written: ${this._pidFilePath} (pid: ${process.pid})`)
-    } catch (err) {
-      this._log.error(`Failed to write PID file ${this._pidFilePath}: ${err.message}`)
     }
 
     // 5. Start the first child
@@ -498,10 +570,14 @@ export class Supervisor extends EventEmitter {
     // listening socket; the standby has no keep-alive clients to drain.
     this._stopStandbyServer()
 
+    this._legacyDiscoveryWatcher?.()
+    this._legacyDiscoveryWatcher = null
+
     const childScript = resolve(__dirname, 'server-cli-child.js')
     const childEnv = {
       ...process.env,
       CHROXY_SUPERVISED: '1',
+      CHROXY_DISCOVERY_PROTOCOL: DISCOVERY_PROTOCOL,
       CHROXY_TUNNEL: 'none',
     }
 
@@ -525,6 +601,8 @@ export class Supervisor extends EventEmitter {
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     })
 
+    const child = this._child
+    this._childConnectionInfo = null
     let stdoutRl, stderrRl
     if (this._child.stdout) {
       stdoutRl = createInterface({ input: this._child.stdout })
@@ -552,9 +630,25 @@ export class Supervisor extends EventEmitter {
     }
 
     this._child.on('message', (msg) => {
+      if (this._child !== child || this._shuttingDown) return
+      if (msg.type === 'connection_info') {
+        this._childConnectionInfo = msg.info
+        this._publishDiscovery()
+      }
       if (msg.type === 'ready') {
         this._log.info('Server child is ready')
         this._childReady = true
+        this._ownsDiscovery = true
+        if (msg.connectionInfo) this._childConnectionInfo = msg.connectionInfo
+        if (msg.discoveryProtocol !== DISCOVERY_PROTOCOL) {
+          this._readLegacyDiscovery(child)
+          this._legacyDiscoveryWatcher?.()
+          // The legacy bridge repairs discovery after the child's write.
+          this._legacyDiscoveryWatcher = watchDiscovery(() => {
+            if (this._readLegacyDiscovery(child)) this._publishDiscovery()
+          })
+        }
+        this._publishDiscovery()
         this._restartCount = 0
         this._restartScheduledAt = null
         this._restartDelayMs = null
@@ -589,6 +683,12 @@ export class Supervisor extends EventEmitter {
       // any uncaught throw in the handler is logged rather than becoming an
       // unhandled promise rejection (EventEmitter does not observe returned promises).
       void (async () => {
+        this._ownsDiscovery = false
+        this._legacyDiscoveryWatcher?.()
+        this._legacyDiscoveryWatcher = null
+        clearTimeout(this._publishRetryTimer)
+        // The PID file stays: this supervisor is still running.
+        removeConnectionInfo(process.pid)
         stdoutRl?.close()
         stderrRl?.close()
         if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }
@@ -627,6 +727,7 @@ export class Supervisor extends EventEmitter {
               return
             }
             this._log.error('Rollback failed — exiting to prevent crash loop')
+            this._removeDiscovery()
             this._exit(1)
             return
           }
@@ -814,6 +915,7 @@ export class Supervisor extends EventEmitter {
     this._terminalDownTimer = setTimeout(() => {
       this._terminalDownTimer = null
       this._stopStandbyServer()
+      this._removeDiscovery()
       this._exit(1)
     }, this._terminalDownGraceMs)
     // Do NOT unref: this timer is the supervisor's last responsibility — the
@@ -979,9 +1081,10 @@ export class Supervisor extends EventEmitter {
     if (this._terminalDownTimer) { clearTimeout(this._terminalDownTimer); this._terminalDownTimer = null }
     this._log.info(`${signal} received, shutting down...`)
 
-    // Remove PID file
-    try { unlinkSync(this._pidFilePath) } catch {}
-    removeConnectionInfo()
+    this._ownsDiscovery = false
+    this._legacyDiscoveryWatcher?.()
+    this._legacyDiscoveryWatcher = null
+    this._removeDiscovery()
 
     this._stopStandbyServer()
 

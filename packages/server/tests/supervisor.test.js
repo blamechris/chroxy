@@ -213,6 +213,7 @@ describe('Supervisor', () => {
     // Force all supervisors into shutdown state to prevent lingering timers
     for (const s of supervisors) {
       s._shuttingDown = true
+      s._legacyDiscoveryWatcher?.()
       if (s._heartbeatInterval) clearInterval(s._heartbeatInterval)
       // #6027: a child that went ready (deploy window) but never exited leaves
       // _deployResetTimer pending; the exit handler that would clear it never ran.
@@ -259,6 +260,7 @@ describe('Supervisor', () => {
       mock.method(process.stdout, 'write', stringWritesInto(chunks))
       try {
         await supervisor.start()
+        supervisor.lastChild.simulateReady()
       } finally {
         mock.restoreAll()
         supervisor._shuttingDown = true
@@ -391,10 +393,12 @@ describe('Supervisor', () => {
       if (supervisor._heartbeatInterval) clearInterval(supervisor._heartbeatInterval)
     })
 
-    it('writes PID file on start', async () => {
+    it('writes PID file only after ready', async () => {
       const { supervisor, config } = setup()
       await supervisor.start()
 
+      assert.equal(existsSync(config.pidFilePath), false)
+      supervisor.lastChild.simulateReady()
       assert.ok(existsSync(config.pidFilePath))
       const pidContent = readFileSync(config.pidFilePath, 'utf-8')
       assert.equal(pidContent, String(process.pid))
@@ -984,6 +988,8 @@ describe('Supervisor', () => {
       const { supervisor, config } = setup()
       await supervisor.start()
 
+      assert.equal(existsSync(config.pidFilePath), false)
+      supervisor.lastChild.simulateReady()
       assert.ok(existsSync(config.pidFilePath))
 
       const child = supervisor.lastChild

@@ -112,7 +112,7 @@ export const BOUND_OUTGOING_SCHEMALESS_DENIED = Object.freeze([
  * @type {readonly string[]}
  */
 export const NOT_CLIENT_FRAMES = Object.freeze([
-  'budget_cap_reached', 'drain', 'drain_complete', 'input', 'interrupt', 'list_sessions',
+  'budget_cap_reached', 'connection_info', 'drain', 'drain_complete', 'input', 'interrupt', 'list_sessions',
   'permission_response', 'ping', 'ready', 'response', 'set_thinking_level', 'shutdown', 'stdin', 'stdin_end',
   'subscribe_sessions', 'system',
 ])
