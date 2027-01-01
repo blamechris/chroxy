@@ -3,6 +3,7 @@
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { mcpPromptArgumentMetadata } from '@chroxy/protocol'
 import { SlashCommandPicker } from './SlashCommandPicker'
 
 afterEach(cleanup)
@@ -28,6 +29,15 @@ describe('SlashCommandPicker', () => {
     expect(row).toHaveTextContent(`Arguments: file (required), focus, ${'x'.repeat(40)}... (required), arg0, arg1, arg2, arg3, arg4, and 2 more`)
     expect(row).not.toHaveTextContent('x'.repeat(41))
     expect(row).not.toHaveTextContent('arg5')
+  })
+
+  it('shows one clipping suffix for a server label cut before an emoji (#10246)', () => {
+    const prefix = 'a'.repeat(39)
+    const metadata = mcpPromptArgumentMetadata([{ name: prefix + '😀more', required: true }])
+    render(<SlashCommandPicker commands={[{
+      name: 'mcp__stub__review', description: '', source: 'mcp', ...metadata,
+    }]} filter="" onSelect={vi.fn()} onClose={vi.fn()} />)
+    expect(screen.getByRole('option')).toHaveTextContent(`Arguments: ${prefix}... (required)`)
   })
 
   it('shows the true remaining count from bounded server metadata', () => {
