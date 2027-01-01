@@ -42,6 +42,7 @@ const denied = Object.keys(PRINCIPAL_DENIED_MESSAGE_TYPES)
 // so changing the v1 surface is a visible change to this file too.
 const EXPECTED_EXEMPT = ['auth', 'key_exchange', 'ping']
 const EXPECTED_ALLOWED_TIERS = {
+  input_status_query: 'observe',
   principal_subscribe: 'observe',
   principal_unsubscribe: 'observe',
   principal_events_read: 'observe',
@@ -179,7 +180,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
 
   it('has a fixture for every allowed type (so none can be skipped); the observe journal types are covered below', () => {
     const observeTypes = allowed.filter((t) => PRINCIPAL_ALLOWED_MESSAGE_TYPES[t].tier === 'observe')
-    assert.deepEqual(observeTypes.sort(), ['principal_events_read', 'principal_pending_permissions', 'principal_sessions_snapshot', 'principal_subscribe', 'principal_unsubscribe'])
+    assert.deepEqual(observeTypes.sort(), ['input_status_query', 'principal_events_read', 'principal_pending_permissions', 'principal_sessions_snapshot', 'principal_subscribe', 'principal_unsubscribe'])
     assert.deepEqual(Object.keys(FIXTURES).sort(), allowed.filter((t) => !observeTypes.includes(t)).sort())
   })
 
@@ -247,6 +248,7 @@ describe('refusePrincipalMessage / dispatchPolicyFor', () => {
     return { refused, sent }
   }
   const fullFields = {
+    input_status_query: { type: 'input_status_query', sessionId: 'sess-1', requests: [{ clientMessageId: 'm1', attempt: 1 }] },
     input: { type: 'input', sessionId: 'sess-1', clientMessageId: 'm1', data: 'hi', leaseId: 'L1', gen: 1 },
     interrupt: { type: 'interrupt', sessionId: 'sess-1', requestId: 'r1', leaseId: 'L1', gen: 1 },
     permission_response: { type: 'permission_response', sessionId: 'sess-1', requestId: 'r1', decision: 'deny', leaseId: 'L1', gen: 1 },
@@ -368,7 +370,7 @@ describe('refusePrincipalMessage / dispatchPolicyFor', () => {
   })
 
   describe('tier', () => {
-    const JOURNAL_TYPES = ['principal_subscribe', 'principal_unsubscribe', 'principal_events_read', 'principal_pending_permissions', 'principal_sessions_snapshot']
+    const JOURNAL_TYPES = ['input_status_query', 'principal_subscribe', 'principal_unsubscribe', 'principal_events_read', 'principal_pending_permissions', 'principal_sessions_snapshot']
     const TIER_CAN_SEND = {
       observe: JOURNAL_TYPES,
       steer: [...JOURNAL_TYPES, 'input'],

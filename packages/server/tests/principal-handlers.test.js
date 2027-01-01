@@ -52,9 +52,9 @@ const spySubs = () => {
   return { calls, subscribe: (r) => calls.push(['subscribe', r]), unsubscribe: (...a) => calls.push(['unsubscribe', ...a]), size: 0 }
 }
 
-describe('the observe types are covered by this file', () => {
-  it('every observe-tier allowed type is exercised below (so none can be skipped)', () => {
-    assert.deepEqual([...OBSERVE].sort(), ['principal_events_read', 'principal_pending_permissions', 'principal_sessions_snapshot', 'principal_subscribe', 'principal_unsubscribe'])
+describe('the observe types have handler coverage', () => {
+  it('every observe-tier type is covered here or in input-status-query.test.js', () => {
+    assert.deepEqual([...OBSERVE].sort(), ['input_status_query', 'principal_events_read', 'principal_pending_permissions', 'principal_sessions_snapshot', 'principal_subscribe', 'principal_unsubscribe'])
     for (const t of OBSERVE) assert.equal(typeof REAL_HANDLERS[t], 'function', t)
   })
 })

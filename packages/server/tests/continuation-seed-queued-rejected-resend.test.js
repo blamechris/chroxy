@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { ReadableStream, WritableStream } from 'node:stream/web'
+import * as acp from '@agentclientprotocol/sdk'
 import { outcomeRecorder, assertSeedInvariant, assertSeedOutcome } from './helpers/continuation-seed-assertions.js'
 
 // A fake child drives the real spawn/close/respawn handlers; no provider runs.
@@ -198,6 +200,163 @@ const notPending = (t, id, label) => {
   if (!['D1', 'E'].includes(label) || id !== 'u2') assert.ok(a.some((x) => x === 'accepted' || x === 'queued'), `${label}: next input is admitted`)
   assert.ok(!a.some((x) => x.includes('continuation_seed_pending')), `${label}: ${id} refused: ${JSON.stringify(a)}`)
 }
+
+describe('continuation seed #10395 ACP admission controls', () => {
+  function bootAcp(request) {
+    const Acp = createAcpSessionClass({ id: 'acp-seed-controls', command: 'unused-test-command' })
+    const mgr = new SessionManager({ skipPreflight: true, stateFilePath: join(root, 'acp-controls.json') })
+    const session = new Acp({ cwd: root, skillsDir: root, repoSkillsDir: null })
+    sessions.push(session)
+    const errors = []
+    session.on('error', (e) => errors.push(e))
+    session._processReady = true
+    session._sessionId = 'acp-native'
+    session._buildFirstTurnPrefix = () => ''
+    session._connectionIsDown = async () => false
+    session._connection = { close() {}, agent: { request } }
+    return wire(mgr, session, errors)
+  }
+
+  // A scripted peer on an in-memory transport drives the real SDK's request /
+  // matched-reply handling. No child or live provider is needed for these controls.
+  function bootAcpWire(onFirstPrompt) {
+    const h = bootAcp()
+    let peer
+    let prompts = 0
+    const reply = (message) => peer.enqueue({ jsonrpc: '2.0', ...message })
+    const notifications = []
+    const sdkErrors = []
+    const deltas = []
+    const results = []
+    const stopped = []
+    h.session.on('stream_delta', (p) => deltas.push(p.delta))
+    h.session.on('result', (p) => results.push(p))
+    h.session.on('stopped', (p) => stopped.push(p))
+    const connection = acp.client({ name: 'seed-controls' })
+      .onNotification(acp.CLIENT_METHODS.session_update, (ctx) => h.session._onSessionUpdate(ctx.params))
+      .connect({
+        readable: new ReadableStream({ start(controller) { peer = controller } }),
+        writable: new WritableStream({ write(message) {
+          if (message.method !== acp.AGENT_METHODS.session_prompt) {
+            notifications.push(message)
+            return
+          }
+          h.recorder.write(message.params.prompt.map((i) => i.text).join(''))
+          if (++prompts === 1) onFirstPrompt(message, reply)
+          else reply({ id: message.id, result: { stopReason: 'end_turn' } })
+        } }),
+      })
+    const request = connection.agent.request.bind(connection.agent)
+    connection.agent.request = (...args) => {
+      const pending = request(...args)
+      pending.catch((err) => sdkErrors.push(err))
+      return pending
+    }
+    h.session._connection = connection
+    delete h.session._connectionIsDown
+    return { ...h, notifications, sdkErrors, deltas, results, stopped }
+  }
+
+  it('returns the seed on a synchronous pre-dispatch failure; resend carries it exactly once', async () => {
+    let calls = 0
+    const h = bootAcp((_method, params) => {
+      if (++calls === 1) throw new Error('synchronous failure before dispatch')
+      h.recorder.write(params.prompt.map((i) => i.text).join(''))
+      return Promise.resolve({ stopReason: 'end_turn' })
+    })
+    try {
+      await h.send('first', 'u1')
+      assert.equal(calls, 1, 'the request threw before admitting or writing the prompt')
+      assert.equal(h.recorder.writes.length, 0)
+      assert.equal(h.recorder.attempts[0].outcomes.length, 0, 'no admission was reported')
+      assert.ok(h.errors.some((e) => e.message.includes('synchronous failure before dispatch')))
+      assert.equal(h.claimPending(), false)
+      assert.equal(h.held()?.claimed, false, 'the pre-dispatch failure returned the seed')
+      await h.send('resend', 'u2')
+      notPending(h, 'u2', 'ACP pre-dispatch')
+      assert.ok(h.recorder.writes[0].text.endsWith('User request:\nresend'))
+      await h.send('later plain input', 'u3')
+      assert.equal(h.recorder.writes.length, 2)
+      assertSeedOutcome(h, { seedText: h.seedText })
+    } finally { await h.session.destroy() }
+  })
+
+  it('consumes the seed on the SDK-local invalidRequest for a malformed matched reply after admission', async () => {
+    let malformed
+    const h = bootAcpWire((message, reply) => {
+      // Both result and error make this a response-shaped but invalid reply.
+      // Its matching id routes it to SDK handleResponse, which constructs -32600.
+      malformed = { jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' }, error: { code: -32000, message: 'ambiguous reply' } }
+      reply(malformed)
+    })
+    try {
+      await h.send('first', 'u1')
+      assert.equal(h.sdkErrors.length, 1, 'the real SDK rejected the matched reply')
+      assert.ok(h.sdkErrors[0] instanceof acp.RequestError)
+      assert.equal(h.sdkErrors[0].code, -32600, 'SDK-local invalidRequest, not the peer error code')
+      assert.deepEqual(h.sdkErrors[0].data, malformed)
+      assert.ok(h.errors.some((e) => e.message.includes('Invalid request')))
+      assert.equal(h.results.length, 0)
+      assert.equal(h.held(), undefined, 'admission consumed the seed before the malformed reply')
+      await h.send('resend', 'u2')
+      notPending(h, 'u2', 'ACP malformed reply')
+      assert.equal(h.recorder.writes.length, 2)
+      assert.equal(h.recorder.writes[1].text, 'resend')
+      assertSeedOutcome(h, { seedText: h.seedText })
+    } finally { await h.session.destroy() }
+  })
+
+  it('consumes the seed when output is followed by a refusal stop reason', async () => {
+    const h = bootAcpWire((message, reply) => {
+      reply({ method: acp.CLIENT_METHODS.session_update, params: {
+        sessionId: message.params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } },
+      } })
+      reply({ id: message.id, result: { stopReason: 'refusal' } })
+    })
+    try {
+      await h.send('first', 'u1')
+      assert.deepEqual(h.deltas, ['Partial answer'], 'the refusal follows real streamed output')
+      assert.equal(h.results.length, 1)
+      assert.equal(h.results[0].turnOutcome, 'refused')
+      assert.equal(h.errors.length, 0)
+      assert.equal(h.held(), undefined, 'a refusal is an admitted end-of-turn outcome')
+      await h.send('resend', 'u2')
+      notPending(h, 'u2', 'ACP refusal')
+      assert.equal(h.recorder.writes.length, 2)
+      assert.equal(h.recorder.writes[1].text, 'resend')
+      assertSeedOutcome(h, { seedText: h.seedText })
+    } finally { await h.session.destroy() }
+  })
+
+  it('consumes the seed on a late prompt failure after Stop', async () => {
+    let failAfterStop
+    const h = bootAcpWire((message, reply) => {
+      failAfterStop = () => reply({ id: message.id, error: { code: -32000, message: 'late failure after Stop' } })
+    })
+    try {
+      await h.send('first', 'u1')
+      assert.equal(h.recorder.writes.length, 1)
+      assert.equal(h.recorder.pending, true, 'the admitted prompt is still running')
+      await h.session.interrupt()
+      assert.deepEqual(h.notifications.map((m) => m.method), [acp.AGENT_METHODS.session_cancel])
+      assert.equal(h.stopped.length, 0, 'Stop precedes the late failure, which ends the turn')
+      failAfterStop()
+      await until(() => !h.recorder.pending, 'late prompt failure after Stop')
+      assert.equal(h.sdkErrors.length, 1)
+      assert.equal(h.sdkErrors[0].message, 'late failure after Stop')
+      assert.equal(h.stopped.length, 1)
+      assert.equal(h.errors.length, 0, 'the failure after Stop is reported as stopped')
+      assert.equal(h.results.length, 0)
+      assert.equal(h.held(), undefined, 'the late failure must not return the seed')
+      await h.send('resend', 'u2')
+      notPending(h, 'u2', 'ACP Stop then failure')
+      assert.equal(h.recorder.writes.length, 2)
+      assert.equal(h.recorder.writes[1].text, 'resend')
+      assertSeedOutcome(h, { seedText: h.seedText })
+    } finally { await h.session.destroy() }
+  })
+})
 
 describe('continuation seed #10093 A: queued first input rejected not_dispatched at dispatch', () => {
   const modes = {

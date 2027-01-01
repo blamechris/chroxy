@@ -100,6 +100,44 @@ describe('PushNotificationHandler — a turn stopped before any reply is not ann
   })
 })
 
+describe('PushNotificationHandler — a failed turn is announced once, as an error', () => {
+  it('error then a failure result sends exactly one push: the error, no "Session idle"', () => {
+    const ws = fakeWsServer({ authenticatedClientCount: 0 })
+    const { sessionManager, sends, logs } = makeFakes({ wsServer: ws })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'error', data: { message: 'HTTP 500: overloaded' } })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'result', data: { interrupted: true, failureMessage: 'HTTP 500: overloaded', cost: null, usage: null } })
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0].category, 'activity_error')
+    assert.equal(sends[0].data.state, 'error')
+    assert.ok(logs.debug.some((m) => m.includes('turn failed')))
+  })
+
+  it('a failure result arriving before its error (stall order) is not announced as idle either', () => {
+    const ws = fakeWsServer({ authenticatedClientCount: 0 })
+    const { sessionManager, sends } = makeFakes({ wsServer: ws })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'result', data: { interrupted: true, failureMessage: 'stalled' } })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'error', data: { message: 'stalled' } })
+    assert.deepEqual(sends.map((s) => s.category), ['activity_error'])
+  })
+
+  it('does not latch the dedupe: the next real completion still pings', () => {
+    const ws = fakeWsServer({ authenticatedClientCount: 0 })
+    const { sessionManager, sends } = makeFakes({ wsServer: ws })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'result', data: { interrupted: true, failureMessage: 'x' } })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'result', data: { turnOutcome: 'completed', duration: 5 } })
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0].data.state, 'idle')
+  })
+
+  it('CONTROL: an interrupted result without a failure message still pings idle', () => {
+    const ws = fakeWsServer({ authenticatedClientCount: 0 })
+    const { sessionManager, sends } = makeFakes({ wsServer: ws })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'result', data: { interrupted: true } })
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0].data.state, 'idle')
+  })
+})
+
 describe('PushNotificationHandler — #3870 synchronous latch', () => {
   it('two results in the SAME tick fire only one push (latched before send resolves)', () => {
     const ws = fakeWsServer({ authenticatedClientCount: 0 })

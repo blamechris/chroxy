@@ -48,9 +48,7 @@ name: All E2E flows
 # 'show-webfetch' trigger; source URL as a gated link + markdown body.
 - runFlow: chat-webfetch.yaml
 
-# Flow 10: ToolBubble collapsed-preview field-priority (#4260) —
-# exercises the #4243 partial-summary extraction via mock-server
-# 'show-bash-partial' trigger (tool_start + streaming tool_input_delta).
+# Flow 10: Expand the activity group to find the pending Bash entry (#4260).
 - runFlow: chat-tool-partial-summary.yaml
 
 # Flow 11: StreamStallChip render + retry (#4507) — exercises the

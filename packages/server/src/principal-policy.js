@@ -73,6 +73,10 @@ export const PRINCIPAL_TRANSPORT_EXEMPT = Object.freeze(['auth', 'key_exchange',
  * @type {Readonly<Record<string, { tier: string, reason: string }>>}
  */
 export const PRINCIPAL_ALLOWED_MESSAGE_TYPES = Object.freeze({
+  input_status_query: Object.freeze({
+    tier: 'observe',
+    reason: 'observe: retained acknowledgements for the same principal only, resolved through principalMaySee',
+  }),
   principal_subscribe: Object.freeze({
     tier: 'observe',
     reason: 'observe: a correlated subscribe to the normalized event journal; the handler resolves EVERY explicit session id through principalMaySee and refuses the whole request scope_denied when any one is not granted',
@@ -320,6 +324,9 @@ export const PRINCIPAL_DENIED_MESSAGE_TYPES = Object.freeze({
  * @type {Readonly<Record<string, { fields: readonly string[], values?: Readonly<Record<string, readonly unknown[]>> }>>}
  */
 export const PRINCIPAL_ENVELOPES = Object.freeze({
+  input_status_query: Object.freeze({
+    fields: Object.freeze(['type', 'sessionId', 'requests']),
+  }),
   principal_subscribe: Object.freeze({
     fields: Object.freeze(['type', 'requestId', 'sessionIds', 'cursors']),
   }),

@@ -1,3 +1,4 @@
+import { InputStatusRecovery } from '@chroxy/store-core';
 import { routeDirectoryListing } from './directory-listing-requests';
 import { retirePendingPlaceholder, holdsUnackedFakedTurn, markOwnQueuedOnInterruptedResult } from '@chroxy/store-core';
 import { settleMcpResourceRead } from './mcp-resource-reads';
@@ -5080,6 +5081,8 @@ const HANDLERS: Record<string, Handler> = {
  * module-level helpers (updateSession, updateActiveSession, nextMessageId, etc).
  * The few variables that were closured in connect() are accessed via _connectionContext.
  */
+const inputStatusRecoveries = new WeakMap<WebSocket, InputStatusRecovery>();
+
 export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
   // #7519 — one dispatched frame, one provenance scope. Every append the frame
   // causes (through ANY handler, including ones added later) is recorded by
@@ -5095,6 +5098,17 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
   beginReplayFrame(raw);
   try {
     dispatchFrame(raw, ctxOverride, encryptedFrame);
+    const ctx = ctxOverride ?? _connectionContext;
+    if (ctx?.socket && isWireMessage(raw)) {
+      let recovery = inputStatusRecoveries.get(ctx.socket);
+      if (!recovery) {
+        recovery = new InputStatusRecovery();
+        inputStatusRecoveries.set(ctx.socket, recovery);
+      }
+      for (const query of recovery.afterFrame(raw, getStore().getState().sessionStates)) {
+        wsSend(ctx.socket, query);
+      }
+    }
   } finally {
     endReplayFrame();
   }

@@ -2173,7 +2173,7 @@ export class ClaudeByokSession extends BaseSession {
           turnUsage,
           turnCostKnown ? turnCost : null,
         ),
-      })
+      }, turnStartedAt)
     } finally {
       // #4080: per-turn isolation guarantee. The per-round clear after
       // finalMessage() above runs on the success path; an iteration or
@@ -2738,7 +2738,9 @@ export class ClaudeByokSession extends BaseSession {
       this._emitAgentEvent(toolUseId, 'stream_delta', e)
     })
     child.on('result', (e) => {
-      if (e?.interrupted || e?.turnOutcome === 'stopped') {
+      // A provider failure also ends in an `interrupted` result (`failureMessage`), but it is
+      // the child's error, reported below as "Subagent failed", not a cancellation.
+      if ((e?.interrupted && typeof e.failureMessage !== 'string') || e?.turnOutcome === 'stopped') {
         childTerminatedReason = e.terminatedReason || child._toolAbortReason()
       }
       const u = e?.usage || {}
@@ -3567,7 +3569,7 @@ export class ClaudeByokSession extends BaseSession {
     })
   }
 
-  _emitTurnError(messageId, err, fallbackCode, partials) {
+  _emitTurnError(messageId, err, fallbackCode, partials, turnStartedAt) {
     // #4057: SDK v0.81+ throws `APIUserAbortError` (not the generic
     // `AbortError`) when an in-flight messages.stream sees its signal
     // aborted. Primary check is `instanceof` — the SDK class itself
@@ -3604,6 +3606,21 @@ export class ClaudeByokSession extends BaseSession {
       message,
       code,
       ...(partials ? { usage: partials.usage, cost: partials.cost, modelUsage: partials.modelUsage ?? null } : {}),
+    })
+    // A provider failure ends the turn the way the SDK's stream-stall recovery does:
+    // `error` for the message, then a terminal `result` marked `interrupted` with the
+    // reason in `failureMessage`. Without it nothing tells a consumer that waits on a
+    // turn end (agent_idle, an agent-control caller, an orchestration TurnDriver) that
+    // the turn is over. Its spend stays on the `error` above, so usage and cost are
+    // null here and the turn is never billed twice.
+    this.emit('result', {
+      sessionId: null,
+      messageId,
+      cost: null,
+      duration: Number.isFinite(turnStartedAt) ? Date.now() - turnStartedAt : 0,
+      usage: null,
+      interrupted: true,
+      failureMessage: message,
     })
   }
 

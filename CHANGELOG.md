@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In BYOK sessions (including Anthropic-compatible and OpenAI-compatible providers), a turn that fails at the provider (an HTTP error after retries, a cut stream, an unreachable server) now ends with a terminal `result` marked interrupted after the error, so the session returns to idle and agent-control callers see the turn end instead of waiting until their own timeout. A failed turn sends one push notification (the error), not an extra "Session idle" one; this also applies to stalled SDK turns.
+- The dashboard and phone app recover a message's delivery status after reconnecting, including messages the provider could not confirm or refused while the connection was down (#10357).
+
 - In Codex sessions, the "May not have been delivered" note now clears when the reply to that message reaches a client that was away and reconnects. Replayed replies clear it only for the same send attempt (#10362).
 - The dashboard and app keep offering Stop while a turn is starting, instead of dropping it 5 seconds after sending when the provider has not begun replying. The server now reports a session busy as soon as it sends a turn to the provider (#10361).
 - In Codex sessions, Stop now ends a turn whose start Codex has not confirmed, instead of leaving it open until the 30-minute result timeout. If Codex later names that turn, Chroxy interrupts it and shows none of its output. A message sent meanwhile waits until then, or at most 30 seconds after Stop. During that wait, activity Chroxy cannot attribute to a turn is not shown (#10361).

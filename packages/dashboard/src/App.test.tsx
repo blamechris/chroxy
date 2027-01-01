@@ -961,6 +961,78 @@ describe('App', () => {
       })
     })
 
+    describe.each([false, true])('#9224 pending session tab (isBusy=%s)', (isBusy) => {
+      beforeEach(({ onTestFinished }) => {
+        const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+        onTestFinished(() => { confirm.mockRestore() })
+      })
+
+      function setup() {
+        const switchSession = vi.fn(() => true)
+        const destroySession = vi.fn()
+        stateOverrides = {
+          connectionPhase: 'connected', activeSessionId: 's1', switchSession, destroySession,
+          sessions: twoSessions.map(s => s.sessionId === 's2' ? { ...s, isBusy } : s),
+          sessionStates: { s2: { activeAgents: [], messages: [{
+            id: 'pending', type: 'prompt', content: 'Example request', requestId: 'req-2', expiresAt: Date.now() + 60_000,
+          }] } },
+        }
+        const { rerender } = render(<App />)
+        const tab = () => screen.getByTestId('session-tab-s2')
+        return { tab, rerender, switchSession, destroySession }
+      }
+
+      it.each(['badge', 'name', 'Enter'])('activating by %s only selects, even when already active', (target) => {
+        const { tab, rerender, switchSession, destroySession } = setup()
+        const activate = () => {
+          const badge = within(tab()).getByTestId('tab-pending-permission')
+          if (target === 'Enter') {
+            tab().focus()
+            expect(tab()).toHaveFocus()
+            fireEvent.keyDown(tab(), { key: 'Enter' })
+          } else {
+            fireEvent.click(target === 'badge' ? badge : within(tab()).getByText('Two'))
+          }
+          expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+          expect(window.confirm).not.toHaveBeenCalled()
+          expect(destroySession).not.toHaveBeenCalled()
+        }
+        activate()
+        expect(switchSession).toHaveBeenCalledExactlyOnceWith('s2')
+        // Simulate the store confirming the switch while the request is still pending.
+        stateOverrides = { ...stateOverrides, activeSessionId: 's2' }
+        rerender(<App />)
+        expect(tab()).toHaveAttribute('aria-selected', 'true')
+        activate()
+        expect(switchSession).toHaveBeenCalledTimes(1)
+      })
+
+      it('cancels Close, then confirms only the named background tab', () => {
+        const { tab, switchSession, destroySession } = setup()
+        const close = () => fireEvent.click(within(tab()).getByRole('button', { name: 'Close session Two' }))
+        close()
+        if (isBusy) {
+          expect(window.confirm).toHaveBeenCalledTimes(1)
+          vi.mocked(window.confirm).mockReturnValueOnce(true)
+        } else {
+          expect(screen.getByTestId('confirm-dialog-message')).toHaveTextContent('Two')
+          fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+        }
+        expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+        expect(destroySession).not.toHaveBeenCalled()
+        close()
+        if (isBusy) {
+          expect(window.confirm).toHaveBeenCalledTimes(2)
+          expect(destroySession).toHaveBeenCalledExactlyOnceWith('s2', true)
+        } else {
+          fireEvent.click(screen.getByTestId('confirm-dialog-confirm'))
+          expect(window.confirm).not.toHaveBeenCalled()
+          expect(destroySession).toHaveBeenCalledExactlyOnceWith('s2')
+        }
+        expect(switchSession).not.toHaveBeenCalled()
+      })
+    })
+
     describe('#5206 session-close confirmation', () => {
       it('clicking a tab × opens the confirm dialog instead of destroying immediately (default on)', () => {
         const destroySession = vi.fn()

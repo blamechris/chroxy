@@ -1,3 +1,4 @@
+import { InputStatusRecovery } from '@chroxy/store-core';
 import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, folderTrustNoticeFromReply, folderTrustNoticeAfterFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
@@ -354,8 +355,8 @@ interface MessageHandlerContext extends EncryptionContext {
 
   // #10054 — sessions with turn activity since their last live `result`
   // (any stream, tool, message, prompt or busy frame, or a busy session_list
-  // entry). The
-  // next live `result` consumes the mark and raises "Task completed" for a
+  // entry). Removal retires the mark so a reused ID starts clean (#10062).
+  // The next live `result` consumes the mark and raises "Task completed" for a
   // background session. Not `isIdle`: the server broadcasts
   // session_activity(isBusy: false) just before `result`, and
   // `streamingMessageId` is already cleared by stream_end. Not just a response
@@ -473,6 +474,12 @@ function createDefaultContext(): MessageHandlerContext {
 }
 
 let _ctx: MessageHandlerContext = createDefaultContext();
+
+// Session IDs can be reused after a full roster reset. A reconnect that
+// retains the roster must also retain the marks for its live turns.
+export function clearPendingCompletionMarks(): void {
+  _ctx.liveTurnSessions.clear();
+}
 
 /**
  * Reset all resettable handler state to defaults.
@@ -2327,6 +2334,8 @@ function endQuestionCard(toolUseId: string, kind: 'superseded' | 'notDelivered',
  * module-level helpers (updateSession, updateActiveSession, nextMessageId, etc).
  * The few variables that were closured in connect() are accessed via _connectionContext.
  */
+const inputStatusRecoveries = new WeakMap<WebSocket, InputStatusRecovery>();
+
 export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
   // #7519 — one dispatched frame, one provenance scope. Every append the frame
   // causes (through ANY handler, including ones added later) is recorded by
@@ -2342,6 +2351,17 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
   beginReplayFrame(raw);
   try {
     dispatchFrame(raw, ctxOverride, encryptedFrame);
+    const ctx = ctxOverride ?? _connectionContext;
+    if (ctx?.socket && isWireMessage(raw)) {
+      let recovery = inputStatusRecoveries.get(ctx.socket);
+      if (!recovery) {
+        recovery = new InputStatusRecovery();
+        inputStatusRecoveries.set(ctx.socket, recovery);
+      }
+      for (const query of recovery.afterFrame(raw, getStore().getState().sessionStates)) {
+        wsSend(ctx.socket, query);
+      }
+    }
   } finally {
     endReplayFrame();
   }
@@ -2512,6 +2532,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (ctx.isReconnect) {
         set(connectedState);
       } else {
+        clearPendingCompletionMarks();
         set({
           ...connectedState,
           terminalBuffer: '',
@@ -2919,6 +2940,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       }
       // GC persisted messages for sessions that dropped out of the list
       for (const prevId of removedIds) {
+        _ctx.liveTurnSessions.delete(prevId);
         void clearPersistedSession(prevId);
         // #7456 — and the store-core replay state keyed to the same id. The
         // prune drops `sessionStates[prevId]` and its persisted messages just
@@ -4716,6 +4738,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       Alert.alert('Session Closed', `Session "${name}" was closed due to inactivity.`);
       if (timeoutSessionId) {
         // Clean up sessionStates entry for the destroyed session (#816)
+        _ctx.liveTurnSessions.delete(timeoutSessionId);
         const { sessionStates, sessions } = get();
         const newStates = { ...sessionStates };
         delete newStates[timeoutSessionId];
