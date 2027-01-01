@@ -1927,10 +1927,13 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   // #10325 — the open turn ended natively, so the turns before it have too.
-  _clearAbandoned() {
+  // #10362: only an end whose id this turn proved (its own turn/start reply, or a
+  // start seen with no ambiguity) shows that an evicted unnamed turn finished.
+  // An end matched only by an ambiguous start may be the evicted turn's own.
+  _clearAbandoned(proven) {
     const list = this._abandonedNativeTurns.splice(0)
     this._abandonedNativeTurn = null
-    this._unnamedAbandonedEvicted = false
+    if (proven) this._unnamedAbandonedEvicted = false
     for (const a of list) {
       this._releaseStopIdHold(a)
       if (a.turnId) this._noteNativeTurnEnded(a.turnId)
@@ -2716,7 +2719,7 @@ export class CodexAppServerSession extends BaseSession {
     // Codex runs a thread's turns in order: this turn's end proves the ones
     // abandoned before it ended, unless it was itself one of them (a follow turn,
     // #8710), which only proves the older ones (already forgotten above).
-    if (!listedAbandoned) this._clearAbandoned()
+    if (!listedAbandoned) this._clearAbandoned(!!t.turnId && (turnId ?? t.turnId) === t.turnId)
     if (!this._abandonedNativeTurn) this._observeNativeSettings() // #10245: not while an abandoned turn may still run
     this._maybeDequeue()
   }
@@ -2752,7 +2755,7 @@ export class CodexAppServerSession extends BaseSession {
       // it. An end that names no id is read as this newest turn (deliberate: the
       // daemon's own open turn is the one that ended). A refusal names no turn
       // and says nothing about the earlier ones.
-      if (turnId && !listedAbandoned) this._clearAbandoned()
+      if (turnId && !listedAbandoned) this._clearAbandoned(!!t?.turnId && turnId === t.turnId)
       this._observeAfterNativeEnd(turnId)
     }
     else if (t) {

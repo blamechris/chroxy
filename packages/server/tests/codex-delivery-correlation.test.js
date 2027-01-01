@@ -224,7 +224,7 @@ function abandonUnnamed(h, n) {
 }
 it('after an unnamed abandoned turn is evicted, turn/started does not name the open send', async tc => {
   const h = boot(tc)
-  abandonUnnamed(h, 33) // one past the cap: old-0 is evicted with no id
+  abandonUnnamed(h, 33) // MAX_ABANDONED_NATIVE_TURNS (32) + 1: old-0 is evicted with no id
   assert.equal(h.session._unnamedAbandonedEvicted, true)
   for (let i = 1; i < 33; i += 1) h.rpcs[i].resolve({ turn: { id: `native-old-${i}` } }) // listed ones get named
   await tick()
@@ -252,4 +252,27 @@ it('a native end of a proven turn lifts the eviction barrier', async tc => {
   h.send('D')
   h.note('turn/started', 'native-D')
   assert.equal(h.session._activeTurn.turnId, 'native-D')
+})
+it("the evicted turn's own end, matched only by an ambiguous start, keeps the barrier", async tc => {
+  const h = boot(tc)
+  abandonUnnamed(h, 33) // old-0 evicted unnamed; old-1..old-32 still listed, unnamed
+  h.send('B') // no reply
+  h.note('turn/started', 'native-old-0')
+  h.note('turn/completed', 'native-old-0', { turn: { id: 'native-old-0', status: 'completed' } })
+  assert.equal(h.session._unnamedAbandonedEvicted, true, 'an ambiguous end proves nothing about later turns')
+  h.send('C', 1) // no reply either
+  h.note('turn/started', 'native-old-1')
+  h.note('item/agentMessage/delta', 'native-old-1', { delta: 'old-1 output' })
+  h.note('turn/completed', 'native-old-1', { turn: { id: 'native-old-1', status: 'completed' } })
+  assert.equal(h.starts.some(s => s.clientMessageId === 'C'), false)
+  assert.equal(h.results.some(r => r.clientMessageId === 'C'), false)
+})
+it('the end of a listed, named abandoned turn lifts the barrier (in-order)', async tc => {
+  const h = boot(tc)
+  abandonUnnamed(h, 33)
+  for (let i = 1; i < 33; i += 1) h.rpcs[i].resolve({ turn: { id: `native-old-${i}` } })
+  await tick()
+  assert.equal(h.session._unnamedAbandonedEvicted, true)
+  h.note('turn/completed', 'native-old-1', { turn: { id: 'native-old-1', status: 'completed' } })
+  assert.equal(h.session._unnamedAbandonedEvicted, false, 'old-1 ended, so evicted old-0 ended before it')
 })
