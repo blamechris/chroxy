@@ -21,7 +21,7 @@
  * single `useEffect` that wires the dismiss listeners.
  */
 import { useEffect, useRef, useState } from 'react'
-import { isEscapeConsumed, useModalOverlayCount } from '../hooks/useModalOverlay'
+import { getTopmostOverlay, isEscapeConsumed, useModalOverlayCount } from '../hooks/useModalOverlay'
 
 export interface ContextMenuItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -160,11 +160,10 @@ export function SessionContextMenu({
     const first = itemRefs.current[0]
     if (first) first.focus()
     return () => {
-      // Guard against the trigger having been removed from the DOM (the
-      // sidebar row might be unmounted in another effect during the same
-      // render cycle). focus() on a detached node is a no-op but the
-      // `isConnected` check makes the intent explicit.
-      if (previouslyFocused && previouslyFocused.isConnected) {
+      // A newly opened modal may already have taken focus (#10341). A menu
+      // opened inside the top modal can still return focus to its trigger.
+      const top = getTopmostOverlay()
+      if (previouslyFocused?.isConnected && (!top || top.contains(previouslyFocused))) {
         previouslyFocused.focus()
       }
     }
