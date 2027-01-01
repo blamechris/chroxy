@@ -7054,6 +7054,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
    * then connects fresh. Use for user-initiated server changes.
    */
   switchServer: (serverId: string) => {
+    // An empty saved ID would select the local cache. Local selection uses null.
+    if (serverId === '') return;
     const server = get().serverRegistry.find(s => s.id === serverId);
     if (!server) return;
     // No-op if already connected to this server
@@ -7093,6 +7095,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
    * active session, where the self-clear wiped both.
    */
   connectToServer: (serverId: string) => {
+    if (serverId === '') return;
     const server = get().serverRegistry.find(s => s.id === serverId);
     if (!server) return;
     if (isDifferentDaemonUrl(get().wsUrl, server.wsUrl)) {
