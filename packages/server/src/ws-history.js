@@ -1157,6 +1157,8 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
   // when shipping a dashboard-facing feature whose handler depends on
   // a specific server build and could run against mixed versions.
   const capabilities = {
+    // #10357: pull retained final acknowledgements after a socket reconnect.
+    inputStatusQuery: true,
     // #3235/#3269 — `skill_trust_accept` handler + `skill_trust_accepted`
     // broadcast. Gates the SkillsPanel 'Accept new content' button (#3270).
     skillTrustAccept: true,
@@ -1189,6 +1191,9 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // in the shared listing slot (autocomplete / the picker), where an error wipes
     // autocomplete's suggestions.
     directoryListingRequestIdV1: true,
+    // Successful MCP adds and removals both get a requester-only, stamped
+    // list. A snapshot from a concurrent operation is never a receipt.
+    mcpServerOpRequestIdV1: true,
     // #6481 (epic #6469): the opt-in IDE feature surface (file navigator, symbol
     // navigation, go-to-definition, find-references, edit-in-place) is enabled on
     // THIS server (config.features.ide / CHROXY_ENABLE_IDE). Clients gate ALL IDE
@@ -1225,6 +1230,9 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // New clients must gate context sends on this flag; old clients omit the
     // envelope and continue through the legacy input path.
     inputContextV1: true,
+    failedRestoreActions: true,
+    failedRestoreNewThreadV1: true,
+    failedRestoreActionRequestIdV1: true,
     // #7977 — `create_session` accepts a client `requestId` and echoes it on the
     // create-confirm `session_switched` and every error for that create. A client
     // that needs the correlation (agent-control) must refuse to create on a daemon

@@ -32,6 +32,7 @@ import {
   deriveComposerReadiness,
   providerInputReadinessFallback,
   recoverRejectedComposer,
+  uncertainDeliveryIds as uncertainDeliveryIdsOf,
   restorableNotSentIds as restorableNotSentIdsOf,
   ComposerRecoveryQueue,
   nextMessageId,
@@ -81,7 +82,7 @@ import { getLocalConnectionToken } from './utils/local-auth'
 import { SessionBar, type SessionTabData, type SessionStatus } from './components/SessionBar'
 import { formatTranscript } from './lib/transcript'
 import { extractRowSearchText } from './lib/transcriptSearch'
-import { runQueuedEdit } from './lib/edit-queued'
+import { runQueuedEdit, rememberTextOnlySend } from './lib/edit-queued'
 import { runCiPrefill } from './lib/ci-prefill'
 import { buildTerminalExcerpt } from './lib/terminal-excerpt'
 import type { SendSelectionResult } from './components/MultiTerminalView'
@@ -327,7 +328,8 @@ export function App() {
   const availableProviders = useConnectionStore(s => s.availableProviders)
   const serverErrors = useConnectionStore(s => s.serverErrors)
   const createFailures = useConnectionStore(s => s.createFailures)
-  const createConfirmedIds = useConnectionStore(s => s.createConfirmedIds)
+  const setDialogCreateId = useConnectionStore(s => s.setDialogCreateId)
+  const createConfirmedSessions = useConnectionStore(s => s.createConfirmedSessions)
   const infoNotifications = useConnectionStore(s => s.infoNotifications ?? [])
   const connectionError = useConnectionStore(s => s.connectionError)
   const credentialRecoveryRequired = useConnectionStore(s => s.credentialRecoveryRequired)
@@ -340,6 +342,10 @@ export function App() {
   // #8331 — the daily daemon's queued update. Null for every client but a
   // strict-primary one (the server only sends it to those).
   const daemonUpdate = useConnectionStore(s => s.daemonUpdate)
+  const failedRestoreActionsSupported = useConnectionStore(s => s.serverCapabilities?.failedRestoreActions === true)
+  const sendFailedRestoreAction = useConnectionStore(s => s.sendFailedRestoreAction)
+  const requestStartupFailedRestores = useConnectionStore(s => s.requestFailedRestores)
+  const failedRestoreRoster = useConnectionStore(s => s.failedRestores)
   const startupRestoreReport = useConnectionStore(s => s.startupRestoreReport)
   const daemonUpdateAction = useConnectionStore(s => s.daemonUpdateAction)
   const daemonUpdateConfirm = useConnectionStore(s => s.daemonUpdateConfirm)
@@ -473,6 +479,7 @@ export function App() {
   // (`onCancelQueued` is derived below, once the store action is bound.)
   // #10088: the bubbles that may offer Edit: this client's own queued sends turned away retry-safe.
   const activeInputDeliveries = useConnectionStore(s => (s.activeSessionId ? s.sessionStates[s.activeSessionId]?.inputDeliveries : undefined))
+  const uncertainDeliveryIds = useMemo(() => uncertainDeliveryIdsOf(activeInputDeliveries), [activeInputDeliveries])
   const restorableNotSentIds = useMemo(() => restorableNotSentIdsOf(activeInputDeliveries), [activeInputDeliveries])
   const queuedIds = useMemo(
     () => new Set((queuedMessages || []).map(m => m.clientMessageId).filter((id): id is string => !!id)),
@@ -819,6 +826,7 @@ export function App() {
   const activeFolderTrust = useConnectionStore(s => (s.activeSessionId ? s.folderTrust?.[s.activeSessionId] : undefined))
   const activeFolderTrustPending = useConnectionStore(s => (s.activeSessionId ? Boolean(s.folderTrustPending?.[s.activeSessionId]) : false))
   const activeFolderTrustError = useConnectionStore(s => (s.activeSessionId ? (s.folderTrustError?.[s.activeSessionId] ?? null) : null))
+  const activeFolderTrustNotice = useConnectionStore(s => (s.activeSessionId ? (s.folderTrustNotice?.[s.activeSessionId] ?? null) : null))
   const trustFolder = useConnectionStore(s => s.trustFolder)
   const untrustFolder = useConnectionStore(s => s.untrustFolder)
   // #7603 — content of the most recent user turn, for the banner's Retry.
@@ -1059,7 +1067,6 @@ export function App() {
   // state) so it survives without re-renders and is read at the transition.
   const pendingSeedPromptRef = useRef<string | null>(null)
   const pendingSeedIsExplicitRef = useRef(false)
-  const creatingFromSessionIdsRef = useRef<Set<string> | null>(null)
 
   // #5217 — single owner of the create-session picker open path. Every opener
   // routes through this so none can diverge on the three things that must stay
@@ -1395,6 +1402,12 @@ export function App() {
   const dismissSidebarContextMenu = useCallback(() => {
     setSidebarContextMenu(null)
   }, [])
+  // Close the menu in the same update so its cleanup restores the row
+  // before Help captures its opener. The menu item itself is about to disappear.
+  const setHelpFromShortcut = useCallback<typeof setShortcutHelpOpen>((update) => {
+    dismissSidebarContextMenu()
+    setShortcutHelpOpen(update)
+  }, [dismissSidebarContextMenu, setShortcutHelpOpen])
 
   // #7329: sidebar row → Rename. The inline editor lives in the SessionBar tab,
   // so the sidebar only raises a request (new object per request so renaming
@@ -1545,7 +1558,7 @@ export function App() {
     // #5544 — Cmd+, redirects to the Control Room Settings tab.
     openSettings,
     setShowCreateSession,
-    setShortcutHelpOpen,
+    setShortcutHelpOpen: setHelpFromShortcut,
     handleSwitchSession,
     handleCloseSession,
     handleCopyTranscript,
@@ -1617,10 +1630,10 @@ export function App() {
 
   // Close on confirmation even if an earlier error stopped the spinner (#9787).
   useEffect(() => {
-    const confirmed = dialogCreateIdRef.current !== null && createConfirmedIds?.includes(dialogCreateIdRef.current)
-    if ((isCreatingSession || confirmed) && activeSessionId && creatingFromSessionIdsRef.current &&
-        !creatingFromSessionIdsRef.current.has(activeSessionId)) {
+    const sessionId = dialogCreateIdRef.current ? createConfirmedSessions?.[dialogCreateIdRef.current] : undefined
+    if (sessionId) {
       dialogCreateIdRef.current = null
+      setDialogCreateId(null)
       setShowCreateSession(false)
       setIsCreatingSession(false)
       setSessionCreateError(null)
@@ -1638,19 +1651,20 @@ export function App() {
       // Investigate/summarize seed (#5202/#5547). Either way the seed is staged
       // EDITABLE (never auto-sent) via the same draft-ref path.
       const takeSeed = useConnectionStore.getState().takePendingServerSeed
-      const serverSeed = typeof takeSeed === 'function' ? takeSeed(activeSessionId) : null
+      const serverSeed = typeof takeSeed === 'function' ? takeSeed(sessionId) : null
       const seed = pendingSeedIsExplicitRef.current ? pendingSeedPromptRef.current : serverSeed || pendingSeedPromptRef.current
-      creatingFromSessionIdsRef.current = null
       pendingSeedIsExplicitRef.current = false
       if (seed) {
-        inputDraftsRef.current.set(activeSessionId, seed)
-        syncRestoredComposer(activeSessionId)
-        setInputDraftValue(seed)
+        inputDraftsRef.current.set(sessionId, seed)
+        if (activeSessionId === sessionId) {
+          syncRestoredComposer(sessionId)
+          setInputDraftValue(seed)
+        }
         setControlRoomActive(false)
         pendingSeedPromptRef.current = null
       }
     }
-  }, [activeSessionId, isCreatingSession, createConfirmedIds])
+  }, [activeSessionId, isCreatingSession, createConfirmedSessions, setDialogCreateId])
 
   // Show the create's own refusal in the modal when creating (#9740). Only a
   // refusal the store attributed to THIS dialog's create counts (see
@@ -1660,10 +1674,11 @@ export function App() {
     if (!isCreatingSession) return
     const message = findCreateFailure(createFailures, dialogCreateIdRef.current)
     if (message !== null) {
+      setDialogCreateId(null)
       setSessionCreateError(message)
       setIsCreatingSession(false)
     }
-  }, [createFailures, isCreatingSession])
+  }, [createFailures, isCreatingSession, setDialogCreateId])
 
   // #6285 — clear a stranded "Creating…" spinner if the socket drops mid-create.
   // The socket onclose only resets ~12 transient flags, NOT isCreatingSession, and
@@ -1672,11 +1687,14 @@ export function App() {
   // forever. Reset it and surface a retryable error the moment connectionPhase
   // leaves 'connected' while a create is in flight.
   useEffect(() => {
+    if (connectionPhase !== 'connected') setDialogCreateId(null)
     if (isCreatingSession && connectionPhase !== 'connected') {
       setIsCreatingSession(false)
       setSessionCreateError('Connection lost — try again')
     }
-  }, [connectionPhase, isCreatingSession])
+  }, [connectionPhase, isCreatingSession, setDialogCreateId])
+
+  useEffect(() => () => setDialogCreateId(null), [setDialogCreateId])
 
   // #4770: chat-message pipeline (filter system events + group activity
   // runs + apply streaming overlay + flatten to ChatViewMessage[]) is
@@ -2109,6 +2127,11 @@ export function App() {
     }
   }, [activeSessionId])
 
+  // Refs #6907: ids this client sent with no files. Edit (cancel-and-reopen) restores
+  // text only, so any queued message outside this set — files, a peer's, replayed —
+  // is offered Cancel but not Edit.
+  const textOnlySendIdsRef = useRef<Set<string>>(new Set())
+
   // #6628 — edit a still-queued follow-up before it flushes. Cancel-and-reopen:
   // cancel the queued entry FIRST (its own optimistic-drop clears the bubble +
   // badge), then reopen the message text in the composer so the user can amend
@@ -2129,6 +2152,12 @@ export function App() {
       runQueuedEdit(id, text, {
         getDraft: () =>
           (activeSessionId ? inputDraftsRef.current.get(activeSessionId) : '') ?? '',
+        // Refs #6907: a composer holding only files or pasted blocks is occupied too.
+        composerHasAttachments: () =>
+          fileAttachmentsRef.current.length > 0
+          || imageAttachmentsRef.current.length > 0
+          || (activeSessionId ? (pastedTextBlocksRef.current.get(activeSessionId)?.length ?? 0) > 0 : false),
+        canEditQueued: (mid) => textOnlySendIdsRef.current.has(mid),
         // sendCancelQueued returns `false` on a closed socket (fail-closed, the
         // entry is NOT dropped) or `'sent'` otherwise — normalize to the
         // helper's boolean contract where `false` means fail-closed.
@@ -2586,12 +2615,18 @@ export function App() {
       allFiles.length > 0 ? allFiles : undefined,
     )
     const clientMessageId = nextMessageId('user')
+    // Recorded before the send so the optimistic bubble renders with Edit decided.
+    const textOnly = wire.length === 0 && previews.length === 0
+    if (textOnly) rememberTextOnlySend(textOnlySendIdsRef.current, clientMessageId)
     const sendResult = sendInput(
       expanded,
       wire.length > 0 ? wire : undefined,
       { clientMessageId, ...(previews.length > 0 ? { previewAttachments: previews } : {}) },
     )
-    if (sendResult === false) return false
+    if (sendResult === false) {
+      textOnlySendIdsRef.current.delete(clientMessageId)
+      return false
+    }
     if (sid) {
       if (pendingComposerSubmissionsRef.current.size >= 128) {
         const oldest = pendingComposerSubmissionsRef.current.keys().next().value
@@ -2703,11 +2738,9 @@ export function App() {
 
   const handleCreateSession = useCallback((data: CreateSessionData) => {
     setSessionCreateError(null)
+    setDialogCreateId(null)
     // A sent request is not a confirmation. Keep the old composer's draft
-    // intact until the server selects a newly-created session, rather than
-    // consuming the seed immediately against the currently active id.
-    creatingFromSessionIdsRef.current = new Set(sessions.map((session) => session.sessionId))
-    if (activeSessionId) creatingFromSessionIdsRef.current.add(activeSessionId)
+    // intact until the server confirms this request id and its session id.
     // #6285 — only latch the "Creating…" spinner when the request actually went
     // on the wire. createSession is a silent no-op when the socket is closed; if
     // we latched unconditionally the spinner would wedge forever (no
@@ -2718,13 +2751,13 @@ export function App() {
       // #9740: remember THIS create's id; other callers (palette, Shell, restart)
       // create too, and the store keeps one entry per create.
       dialogCreateIdRef.current = typeof sent === 'string' ? sent : null
+      setDialogCreateId(dialogCreateIdRef.current)
       setIsCreatingSession(true)
     } else {
       dialogCreateIdRef.current = null
-      creatingFromSessionIdsRef.current = null
       setSessionCreateError('Connection lost — try again')
     }
-  }, [createSession, sessions, activeSessionId])
+  }, [createSession, setDialogCreateId])
 
   const handlePlanApprove = useCallback(() => {
     sendInput('approve')
@@ -3105,19 +3138,23 @@ export function App() {
     onNotificationClick: handleSwitchSession,
   })
 
-  // Fetch conversation history when welcome screen is shown
+  // #10356: Welcome and the sidebar share one list. Load immediately, even
+  // without session_list. The first roster replaces an empty or cached count.
+  // Later changes refresh the list on session creation and closure (#9546).
+  const socket = useConnectionStore(s => s.socket)
+  const openSessionCount = useConnectionStore(s => s.hasSessionList ? s.sessions.length : null)
+  const lastRoster = useRef<{ socket: WebSocket | null; count: number | null } | null>(null)
   useEffect(() => {
-    if (showWelcome) fetchConversationHistory()
-  }, [showWelcome, fetchConversationHistory])
-
-  // #9546: with sessions open the sidebar lists conversations to take over, so
-  // refresh the list when the connection comes up and whenever a session is
-  // created or closed (the open session's own conversation drops out, a closed
-  // one comes back). Not on a timer.
-  const openSessionCount = sessions.length
-  useEffect(() => {
-    if (isConnected && openSessionCount > 0) fetchConversationHistory()
-  }, [isConnected, openSessionCount, fetchConversationHistory])
+    if (!isConnected) {
+      lastRoster.current = null
+      return
+    }
+    const previous = lastRoster.current
+    lastRoster.current = { socket, count: openSessionCount }
+    if (!previous || previous.socket !== socket || (previous.count !== null && previous.count !== openSessionCount)) {
+      fetchConversationHistory()
+    }
+  }, [isConnected, socket, openSessionCount, fetchConversationHistory])
 
   // #9649: the read-only viewer's holder banner / Take over control come from the
   // viewed conversation's list entry. While it is held by another process the
@@ -3256,7 +3293,10 @@ export function App() {
           </div>
         )}
 
-        <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} />
+        <StartupRestoreNotice key={startupRestoreReport?.id} report={startupRestoreReport} onOpen={openControlRoomAt}
+          roster={failedRestoreRoster}
+          onRequestTargets={requestStartupFailedRestores}
+          onAcknowledge={failedRestoreActionsSupported ? targets => sendFailedRestoreAction('acknowledge', { targets }) : undefined} />
 
         {/* #5821 — billing-canary warnings (silent metered default; claude-tui
             reclassification tripwire) during the 2026-06-15 credit window. */}
@@ -3630,8 +3670,11 @@ export function App() {
                   entry={activeFolderTrust}
                   pending={activeFolderTrustPending}
                   error={activeFolderTrustError}
-                  onTrust={(digest) => { if (activeSessionId) trustFolder(activeSessionId, digest) }}
-                  onUntrust={() => { if (activeSessionId) untrustFolder(activeSessionId) }}
+                  notice={activeFolderTrustNotice?.text ?? null}
+                  sessionId={activeSessionId}
+                  folderPath={activeSessionCwd ?? undefined}
+                  onTrust={(digest, options) => { if (activeSessionId) trustFolder(activeSessionId, digest, options) }}
+                  onUntrust={(scope) => { if (activeSessionId) untrustFolder(activeSessionId, scope) }}
                 />
                 {connectionPhase === 'connecting' ? (
                   <SessionLoadingSkeleton label="Connecting..." />
@@ -3669,8 +3712,10 @@ export function App() {
                         onCancelQueued={onCancelQueued}
                         queuedMessages={queuedMessages}
                         onEditQueued={onEditQueued}
+                        queuedEditableIds={textOnlySendIdsRef.current}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
+                        uncertainDeliveryIds={uncertainDeliveryIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}
@@ -3734,8 +3779,10 @@ export function App() {
                         onCancelQueued={onCancelQueued}
                         queuedMessages={queuedMessages}
                         onEditQueued={onEditQueued}
+                        queuedEditableIds={textOnlySendIdsRef.current}
                         onRestoreNotSent={onRestoreNotSent}
                         restorableNotSentIds={restorableNotSentIds}
+                        uncertainDeliveryIds={uncertainDeliveryIds}
                         workingLabel={workingLabel}
                         inFlightToolColor={inFlightToolColor}
                         openSearchSignal={openSearchSignal}
@@ -4051,7 +4098,7 @@ export function App() {
         onTranscriptViewerClose={closeTranscriptViewer}
         onTranscriptViewerRetry={requestConversationTranscript}
         showCreateSession={showCreateSession}
-        onCreateSessionClose={() => { setShowCreateSession(false); setIsCreatingSession(false); setSessionCreateError(null); dialogCreateIdRef.current = null; pendingSeedPromptRef.current = null; pendingSeedIsExplicitRef.current = false; creatingFromSessionIdsRef.current = null }}
+        onCreateSessionClose={() => { setDialogCreateId(null); setShowCreateSession(false); setIsCreatingSession(false); setSessionCreateError(null); dialogCreateIdRef.current = null; pendingSeedPromptRef.current = null; pendingSeedIsExplicitRef.current = false }}
         onCreateSessionClearError={() => setSessionCreateError(null)}
         onCreateSession={handleCreateSession}
         createSessionInitialCwd={pendingCwd}

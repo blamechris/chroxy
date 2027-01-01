@@ -131,11 +131,27 @@ export function resetBannerAcksForTests(): void {
   emit();
 }
 
-/** What an acknowledgement of this trust state is bound to: a new digest or status voids it. */
+/**
+ * What an acknowledgement of this trust state is bound to: a new digest or status voids it, and
+ * so does a worktree's new way of being (not) trusted: how it is trusted, which main folder, why it
+ * is not, or a new copy digest. A state from an older daemon carries none of these and gives the
+ * same text as before, so acknowledgements made against it still hold.
+ */
 export function folderTrustFingerprint(
-  entry: { status?: string; digest?: string | null; appliesFrom?: string; launchedWithProject?: boolean } | null | undefined,
+  entry: {
+    status?: string
+    digest?: string | null
+    appliesFrom?: string
+    launchedWithProject?: boolean
+    via?: string
+    copyOf?: string
+    copyDigest?: string
+    copyMismatch?: { reason?: string }
+  } | null | undefined,
 ): string {
-  return [entry?.status ?? '', entry?.digest ?? '', entry?.appliesFrom ?? '', entry?.launchedWithProject === true ? 'live' : ''].join(':');
+  const base = [entry?.status ?? '', entry?.digest ?? '', entry?.appliesFrom ?? '', entry?.launchedWithProject === true ? 'live' : ''].join(':');
+  const copy = [entry?.via ?? '', entry?.copyOf ?? '', entry?.copyMismatch?.reason ?? '', entry?.copyDigest ?? ''];
+  return copy.some(Boolean) ? `${base}:copy:${copy.join(':')}` : base;
 }
 
 export function isFolderTrustAcknowledged(

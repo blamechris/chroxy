@@ -6,12 +6,9 @@
  *   actual rules (name charset, no `__`, reserved keys, ambiguous
  *   command+url) for a fast, clear error before the round-trip — the server
  *   remains authoritative and re-validates from scratch on write.
- * - There is no dedicated result type on the wire (#6974/#6998): success is
- *   the re-emitted `mcp_servers` broadcast (the row simply appears in
- *   SidebarMcpView's list), not a reply to this form. `addMcpServer`'s
- *   `callback` (armed via `armMcpServerOpCallback`, connection.ts) resolves
- *   on whichever of {matching error, satisfying broadcast, bounded timeout}
- *   happens first, so `submitting` is guaranteed to clear.
+ * - The store settles the form once, on a request-stamped `mcp_servers`
+ *   reply (matching broadcast on older daemons), error, disconnect or timeout.
+ *   A visible row alone can belong to another request.
  * - Primary-token gating is NOT hidden: a persistent notice explains the
  *   requirement before every submit, and once a real rejection teaches the
  *   store `mcpConfigForbiddenNonPrimary` (message-handler.ts), the form

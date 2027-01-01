@@ -2721,6 +2721,32 @@ describe('git result handlers', () => {
 });
 
 describe('permission_request rich notification details', () => {
+  it.each([
+    [{ command: 'a'.repeat(118) + '😀' }, 'a'.repeat(118) + '😀'],
+    [{ command: 'a'.repeat(115) + '😀more' }, 'a'.repeat(115) + '😀...'],
+    [{ command: 'a'.repeat(116) + '😀more' }, 'a'.repeat(116) + '...'],
+    [{ command: 'a'.repeat(117) + '😀more' }, 'a'.repeat(117) + '...'],
+    [{ command: 'a'.repeat(121) }, 'a'.repeat(117) + '...'],
+    // JSON preview has a 120-unit prefix and no suffix. {"x":" occupies six units.
+    [{ x: 'a'.repeat(113) + '😀more' }, '{"x":"' + 'a'.repeat(113)],
+    [{ x: 'a'.repeat(120) }, '{"x":"' + 'a'.repeat(114)],
+  ])('clips only the background notification preview (#10374, case %#)', (input, expected) => {
+    const store = createMockStore({
+      activeSessionId: 's1',
+      sessions: [{ sessionId: 's2', name: 'Background' } as any],
+      sessionStates: { s1: createEmptySessionState(), s2: createEmptySessionState() },
+      sessionNotifications: [],
+    });
+    setStore(store as any);
+    _testMessageHandler.setContext(createMockConnectionContext());
+    _testMessageHandler.handle({
+      type: 'permission_request', sessionId: 's2', requestId: 'req', tool: 'Sample', input,
+    });
+    const state = store.getState();
+    expect(state.sessionNotifications[0].inputPreview).toBe(expected);
+    expect(state.sessionStates.s2.messages[0].toolInput).toEqual(input);
+  });
+
   it('includes tool, description and inputPreview in session notification', () => {
     const store = createMockStore({
       activeSessionId: 's1',

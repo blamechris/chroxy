@@ -158,6 +158,11 @@ describe('generic file writes confirm protected paths (#8337)', () => {
     await fileOps.appendMemory(ws, 'a note', dir)
     assert.equal(out[0].type, 'append_memory_result')
     assert.equal(out[0].code, PROTECTED_PATH_CONFIRM_REQUIRED)
+    // #9850: quick-append has no confirm step, so the refusal must not ask for one;
+    // it says the file links somewhere protected and where to edit it instead.
+    assert.doesNotMatch(out[0].error, /confirm/i)
+    assert.match(out[0].error, /links to/)
+    assert.match(out[0].error, /file editor/)
     assert.equal(await readFile(join(dir, '.claude', 'real.md'), 'utf8'), 'ORIGINAL\n')
     out.length = 0
     await fileOps.appendMemory(ws, 'a note', dir, undefined, { confirmProtected: true })

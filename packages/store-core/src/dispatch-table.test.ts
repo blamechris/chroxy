@@ -6,7 +6,7 @@ import {
   DISPATCH_TABLE_TYPES,
   type ClientStoreAdapter,
 } from './dispatch-table'
-import { isRefusedNotSent, canRestoreNotSent, restorableNotSentIds, MAX_INPUT_DELIVERY_RECORDS } from './input-delivery'
+import { beginInputDelivery, isDeliveryUncertain, isRefusedNotSent, canRestoreNotSent, restorableNotSentIds, MAX_INPUT_DELIVERY_RECORDS } from './input-delivery'
 import { restoreRefusedNotSent, makeThinkingPlaceholder, isOwnArming } from './handlers/outgoing-queue'
 import type {
   ChatMessage,
@@ -24,6 +24,7 @@ import {
   settlePendingRestoreNotice,
   QUESTION_NOT_DELIVERED_CODE,
   handleQuestionNotDelivered,
+  handleRateLimited,
   markQuestionEnded,
   questionEndedNotice,
   OTHER_OPTION_VALUE,
@@ -152,7 +153,7 @@ function makeAdapter(init?: {
   const addedMessages: ChatMessage[] = []
   const notifications: Array<{ sessionId: string; eventType: string; message: string }> = []
   const inventorySyncs: Array<{ kind: string; list: unknown[] }> = []
-  const serverErrors: Array<{ message: string; category?: string; sessionId?: string; recoverable?: boolean }> = []
+  const serverErrors: Array<{ message: string; category?: string; sessionId?: string; recoverable?: boolean; errorCode?: string }> = []
   const infoNotifications: string[] = []
   const switchedSessions: string[] = []
   const primaryClientIds: Array<string | null> = []
@@ -635,6 +636,47 @@ describe('shared dispatch table', () => {
       expectHealed(env)
       reconcileReplayEnd('s2', [])
       resetReplayReconcile({ clearCursors: true })
+    })
+  })
+
+  describe('rate_limited (#10366)', () => {
+    const fallback = 'Rate limited. Please slow down.'
+    const cases = [
+      [{ retryAfterMs: 1 }, fallback + ' Retry in 1s.'],
+      [{ retryAfterMs: 1000 }, fallback + ' Retry in 1s.'],
+      [{ retryAfterMs: 1001, message: 'Slow down.' }, 'Slow down. Retry in 2s.'],
+      [{ retryAfterMs: 3_599_999 }, fallback + ' Retry in 3600s.'],
+      [{ retryAfterMs: 3_600_000 }, fallback + ' Retry in 3600s.'],
+      [{ retryAfterMs: 3_600_001, message: 'Please wait.' }, 'Please wait.'],
+      [{ retryAfterMs: Number.MAX_VALUE }, fallback],
+      [{ retryAfterMs: Infinity }, fallback],
+      [{ retryAfterMs: -Infinity }, fallback],
+      [{ retryAfterMs: NaN }, fallback],
+      [{ retryAfterMs: 0 }, fallback],
+      [{ retryAfterMs: -1 }, fallback],
+      [{ retryAfterMs: '2000' }, fallback],
+      [{ retryAfterMs: null }, fallback],
+      [{ message: '  ' }, fallback],
+    ] as const
+
+    it.each(cases)('formats the system notice for %o', (fields, content) => {
+      expect(handleRateLimited(fields).chatMessage).toMatchObject({ type: 'system', content })
+    })
+
+    it.each(cases)('dispatches one active-session notice for %o', (fields, content) => {
+      const env = makeAdapter({
+        activeSessionId: 's1',
+        sessions: { s1: { sessionId: 's1', messages: [] } },
+      })
+      expect(dispatch(env, { type: 'rate_limited', ...fields })).toBe(true)
+      expect(env.sessions.s1.messages).toMatchObject([{ type: 'system', content }])
+      expect(env.addedMessages).toHaveLength(0)
+    })
+
+    it('keeps the custom message without an excessive wait when no session is active', () => {
+      const env = makeAdapter()
+      dispatch(env, { type: 'rate_limited', retryAfterMs: 3_600_001, message: 'Try again later.' })
+      expect(env.addedMessages).toMatchObject([{ type: 'system', content: 'Try again later.' }])
     })
   })
 
@@ -1730,6 +1772,24 @@ describe('shared dispatch table', () => {
   })
 
   describe('session_restore_failed / session_persist_failed / session_stopped (#5618 Batch 3)', () => {
+    it('preserves the server summary code and synthetic identity (#9956)', () => {
+      const env = makeAdapter({ errorSink: true })
+      dispatch(env, {
+        type: 'session_restore_failed',
+        sessionId: 'restore-summary-synthetic',
+        name: '27 sessions',
+        errorCode: 'RESTORE_FAILURES_SUMMARY',
+        errorMessage: 'Their history is kept.',
+      })
+      expect(env.serverErrors).toEqual([{
+        message: 'Failed to restore 27 sessions: Their history is kept.',
+        category: 'session',
+        recoverable: true,
+        sessionId: 'restore-summary-synthetic',
+        errorCode: 'RESTORE_FAILURES_SUMMARY',
+      }])
+    })
+
     it('session_restore_failed surfaces a structured error when addServerError is wired', () => {
       const env = makeAdapter({ errorSink: true })
       const handled = dispatch(env, {
@@ -4536,4 +4596,132 @@ it('an invalid ack cannot change a refused bubble or consume its pending badge',
   expect(env.sessions.s1.messages).toBe(before.messages)
   expect(env.sessions.s1.queuedMessages).toBe(before.queuedMessages)
   expect(env.sessions.s1.busyReason).toBe(before.busyReason)
+})
+
+
+describe('exact uncertain delivery resolution (#10354)', () => {
+  const user = (id: string): ChatMessage => ({ id, type: 'user_input', content: id, timestamp: 1 })
+  const ack = (env: ReturnType<typeof makeAdapter>, id: string, reason = 'turn_start_uncertain') => dispatch(env, {
+    type: 'input_ack', sessionId: 's1', clientMessageId: id, attempt: 1, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+  })
+  function seed(provisional = false) {
+    const env = makeAdapter({ activeSessionId: 's1', sessions: { s1: {
+      sessionId: 's1', messages: [user('old'), { id: 'old-response', type: 'response', content: 'old reply', timestamp: 2 }, user('new'), makeThinkingPlaceholder()],
+      streamingMessageId: 'pending', pendingClientMessageId: 'new', queuedMessages: [],
+    } } })
+    ack(env, 'old')
+    ack(env, 'new', provisional ? 'admission_pending' : 'turn_start_uncertain')
+    return env
+  }
+  const records = (env: ReturnType<typeof seed>) => env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap
+  for (const type of ['stream_start', 'stream_delta', 'tool_start', 'result', 'session_stopped', 'server_error', 'message']) {
+    it(`uncorrelated ${type} cannot resolve a final uncertain send`, () => {
+      const env = seed()
+      dispatch(env, { type, sessionId: 's1', messageId: 'unseen-old-item', messageType: 'response', content: 'late', delta: 'late', message: 'error' })
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'new-response', clientMessageId: 'new' })
+      expect(isDeliveryUncertain(records(env).new)).toBe(false)
+      expect(isDeliveryUncertain(records(env).old)).toBe(true)
+      expect(records(env).new.retrySafe).toBe(false)
+    })
+  }
+  for (const provisional of [false, true]) {
+    it(`an unseen older response rendered after the new bubble cannot earn resolution (provisional=${provisional})`, () => {
+      const env = seed(provisional)
+      dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'old-response-2' })
+      // The platform handler appends the old turn's new item AFTER the newer optimistic bubble.
+      env.sessions.s1.messages.push({ id: 'old-response-2', type: 'response', content: '', timestamp: 3 })
+      dispatch(env, { type: 'stream_delta', sessionId: 's1', messageId: 'old-response-2', delta: 'old reply' })
+      expect(records(env).new.uncertainResolved).toBeUndefined()
+      ack(env, 'new')
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    })
+  }
+  it('thinkingPrecedes and known response positions are never delivery evidence', () => {
+    const env = seed(true)
+    env.sessions.s1.messages.push({ id: 'response-after-new', type: 'response', content: 'old continuation', timestamp: 4 })
+    dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'thinking-after-new', thinking: true, thinkingPrecedes: { kind: 'response', messageId: 'response-after-new' } })
+    expect(records(env).new.uncertainResolved).toBeUndefined()
+    ack(env, 'new')
+    expect(isDeliveryUncertain(records(env).new)).toBe(true)
+  })
+  it('a live exact id resolves only its own provisional record and survives the same-attempt final ack', () => {
+    const env = seed(true)
+    dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'response', clientMessageId: 'new' })
+    expect(records(env).new.uncertainResolved).toBe(true)
+    expect(records(env).old.uncertainResolved).toBeUndefined()
+    ack(env, 'new')
+    expect(isDeliveryUncertain(records(env).new)).toBe(false)
+    expect(records(env).new.retrySafe).toBe(false)
+  })
+  for (const idle of [{ type: 'agent_idle' }, { type: 'session_activity', isBusy: false }]) {
+    it(`${idle.type} cannot resolve final or provisional uncertainty, even with a client id`, () => {
+      const env = seed(true)
+      dispatch(env, { sessionId: 's1', clientMessageId: 'new', ...idle })
+      expect(isDeliveryUncertain(records(env).old)).toBe(true)
+      expect(records(env).new.uncertainResolved).toBeUndefined()
+      ack(env, 'new')
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      dispatch(env, { sessionId: 's1', ...idle })
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new' })
+      expect(isDeliveryUncertain(records(env).new)).toBe(false)
+      expect(records(env).new.retrySafe).toBe(false)
+    })
+  }
+  for (const replay of [{ historySeq: 1 }, { replayed: true }]) {
+    it(`replayed result resolves only its exact send (${JSON.stringify(replay)})`, () => {
+      const env = seed()
+      for (const clientMessageId of [undefined, 'peer']) {
+        dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', clientMessageId, ...replay })
+        expect(isDeliveryUncertain(records(env).old)).toBe(true)
+        expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      }
+      dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', clientMessageId: 'old', attempt: 1, ...replay })
+      expect(isDeliveryUncertain(records(env).old)).toBe(false)
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      const resolved = records(env).old
+      ack(env, 'old')
+      dispatch(env, { type: 'agent_idle', sessionId: 's1', ...replay })
+      dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', ...replay })
+      expect(records(env).old.uncertainResolved).toBe(true)
+      expect(records(env).old.retrySafe).toBe(resolved.retrySafe)
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    })
+  }
+  for (const replay of [{ historySeq: 1 }, { replayed: true }]) {
+    it(`dispatch protects a reused id but accepts replayed stream_start (${JSON.stringify(replay)})`, () => {
+      const env = seed()
+      dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'new', attempt: 2,
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' })
+      for (const attempt of [1, undefined]) {
+        dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new', attempt, ...replay })
+        expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      }
+      dispatch(env, { type: 'stream_start', sessionId: 's1', clientMessageId: 'new', messageId: 'response', ...replay })
+      expect(isDeliveryUncertain(records(env).new)).toBe(false)
+      expect(isDeliveryUncertain(records(env).old)).toBe(true)
+    })
+  }
+  it('an acknowledgement never resolves itself, and Stop before the deadline shows no note', () => {
+    const env = seed()
+    expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    ack(env, 'new', 'stopped_before_ack')
+    expect(isDeliveryUncertain(records(env).new)).toBe(false)
+    dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+    expect(records(env).new.uncertainResolved).toBeUndefined()
+  })
+  it('keeps the per-delta non-allocating early exit', () => {
+    const env = seed()
+    env.sessions.s1.inputDeliveries = {}
+    const NativeSet = globalThis.Set
+    let allocations = 0
+    vi.stubGlobal('Set', class extends NativeSet {
+      constructor(values?: readonly unknown[] | null) { super(values); allocations++ }
+    })
+    try {
+      for (let i = 0; i < 10; i++) dispatch(env, { type: 'stream_delta', sessionId: 's1', messageId: 'response', delta: 'hi' })
+    } finally { vi.unstubAllGlobals() }
+    expect(allocations).toBe(0)
+  })
 })

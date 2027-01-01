@@ -74,6 +74,32 @@ describe('MessageBubble queued edit/cancel (#6628)', () => {
     expect(onCancelQueued).toHaveBeenCalledWith('uin-1');
   });
 
+  // Refs #6907 — Edit is withheld (files, or unknown origin) while Cancel stays.
+  it('withholds Edit with a short explanation when editQueuedUnavailable, and keeps Cancel', () => {
+    const onCancelQueued = jest.fn();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MessageBubble
+          message={makeQueuedUserMessage()}
+          queued
+          onCancelQueued={onCancelQueued}
+          editQueuedUnavailable
+          isSelected={false}
+          isSelecting={false}
+          onLongPress={() => {}}
+          onPress={() => {}}
+          onOpenDetail={() => {}}
+          onSelectOption={() => {}}
+        />,
+      );
+    });
+    expect(tree.root.findAllByProps({ testID: 'msg-queued-edit-uin-1' })).toHaveLength(0);
+    expect(JSON.stringify(tree.toJSON())).toContain('Edit unavailable. Cancel to resend.');
+    act(() => { tree.root.findByProps({ testID: 'msg-queued-cancel-uin-1' }).props.onPress(); });
+    expect(onCancelQueued).toHaveBeenCalledWith('uin-1');
+  });
+
   it('omits the Edit control when no onEditQueued handler is supplied', () => {
     const tree = render(makeQueuedUserMessage(), { onCancelQueued: jest.fn() });
     expect(tree.root.findAllByProps({ testID: 'msg-queued-edit-uin-1' })).toHaveLength(0);
@@ -146,5 +172,20 @@ describe('MessageBubble "Not sent" label (#9795)', () => {
     const queued = renderMarked(makeQueuedUserMessage(), true);
     expect(textOf(queued).includes('Queued')).toBe(true);
     expect(textOf(queued).includes('Not sent')).toBe(false);
+  });
+});
+
+
+describe('uncertain delivery note (#10324)', () => {
+  it('shows accessible plain text without retry controls and removes it when resolved', () => {
+    let tree!: renderer.ReactTestRenderer;
+    const bubble = (uncertain: boolean) => <MessageBubble message={makeQueuedUserMessage()} deliveryUncertain={uncertain} isSelected={false} isSelecting={false} onLongPress={() => {}} onPress={() => {}} onOpenDetail={() => {}} onSelectOption={() => {}} />;
+    act(() => { tree = renderer.create(bubble(true)); });
+    const note = tree.root.findByProps({ testID: 'msg-delivery-uncertain-uin-1' });
+    expect(note.props.accessibilityLabel).toBe('May not have been delivered. Check for a reply before sending it again.');
+    expect(JSON.stringify(tree.toJSON())).toContain('May not have been delivered. Check for a reply before sending it again.');
+    expect(tree.root.findAllByProps({ testID: 'msg-not-sent-restore-uin-1' })).toHaveLength(0);
+    act(() => { tree.update(bubble(false)); });
+    expect(tree.root.findAllByProps({ testID: 'msg-delivery-uncertain-uin-1' })).toHaveLength(0);
   });
 });

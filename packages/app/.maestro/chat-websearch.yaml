@@ -13,7 +13,7 @@ name: ChatView WebSearch structured tool result
 #
 # Trigger: 'show-websearch' user input (added by #6757 in
 # mock-server.mjs, shared with the dashboard's manual verification).
-# The fixture seeding pattern is documented in CLAUDE.md → "Fixture
+# The fixture seeding pattern is documented in docs/ui-verification-maestro.md → "Fixture
 # Seeding for Structured Renderers".
 #
 # SECURITY REGRESSION GUARD: the fixture's THIRD result has a

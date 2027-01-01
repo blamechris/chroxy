@@ -16,6 +16,7 @@ import { QuestionPrompt } from '../components/QuestionPrompt'
 import { EvaluatorRewriteBanner } from '../components/EvaluatorPrompts'
 import { CompactionMarker } from '../components/CompactionMarker'
 import { TurnOutcomeMarker } from '../components/TurnOutcomeMarker'
+import { MissingWorkspaceNotice } from '../components/MissingWorkspaceNotice'
 import { EarlierHistoryNote } from '../components/EarlierHistoryNote'
 import { McpPromptExpansionMarker } from '../components/McpPromptExpansionMarker'
 import { StreamStallChip } from '../components/StreamStallChip'
@@ -408,6 +409,10 @@ export function useMessageRenderer(args: UseMessageRendererArgs): (msg: ChatView
     // pipeline lets this one `system` row into the chat flow.
     if (storeMsg.type === 'system' && storeMsg.turnOutcome) {
       return <TurnOutcomeMarker outcome={storeMsg.turnOutcome} timestamp={storeMsg.timestamp} />
+    }
+
+    if (storeMsg.type === 'system' && storeMsg.missingWorkspace) {
+      return <MissingWorkspaceNotice text={storeMsg.content} />
     }
 
     // #9541: the notes around a taken-over conversation's earlier turns.

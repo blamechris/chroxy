@@ -32,7 +32,10 @@ function isHiding(code: number): boolean {
 }
 
 export function clipMcpPromptName(s: string, max = 40): string {
-  const clipped = s.length > max
+  // Backing up for a surrogate pair leaves max - 1 units plus three dots.
+  // A literal name of the same shape is indistinguishable. Preserve both.
+  const shortLabel = s.length === max + 2 && s.endsWith('...')
+  const clipped = s.length > max && !shortLabel
   let head = clipped ? s.slice(0, max) : s
   // Keep the wire size cap without splitting an astral character at the boundary.
   const last = head.charCodeAt(head.length - 1)

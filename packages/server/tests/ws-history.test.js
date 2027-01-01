@@ -141,6 +141,13 @@ describe('sendPostAuthInfo — base auth_ok payload', () => {
     registerClient(ctx, ws)
   })
 
+  it('advertises failed restore actions in auth_ok (#9956)', () => {
+    sendPostAuthInfo(ctx, ws)
+    assert.equal(ctx._sends[0].capabilities.failedRestoreActions, true)
+    assert.equal(ctx._sends[0].capabilities.inputStatusQuery, true)
+    assert.equal(ctx._sends[0].capabilities.failedRestoreActionRequestIdV1, true)
+  })
+
   it('sends auth_ok as first message with core fields', () => {
     sendPostAuthInfo(ctx, ws)
     const authOk = ctx._sends[0]

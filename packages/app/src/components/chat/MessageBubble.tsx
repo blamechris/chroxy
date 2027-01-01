@@ -8,7 +8,7 @@ import {
   Image,
   LayoutAnimation,
 } from 'react-native';
-import { ASK_USER_QUESTION_TOOL, OTHER_OPTION_VALUE, questionEndedNotice, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, getErrorPresentation, isRetryableAskUserQuestionError, isSingleMultiSelectForm } from '@chroxy/store-core';
+import { UNCERTAIN_DELIVERY_NOTICE, ASK_USER_QUESTION_TOOL, OTHER_OPTION_VALUE, questionEndedNotice, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, getErrorPresentation, isRetryableAskUserQuestionError, isSingleMultiSelectForm } from '@chroxy/store-core';
 // #4875: `OtherFreeformAnswer` moved to @chroxy/store-core/freeform-answer
 // so the mobile store, the mobile screen, and (eventually) the dashboard
 // can converge on a single declaration paired with the shared
@@ -31,6 +31,7 @@ import { AuthRequiredChip } from '../AuthRequiredChip';
 import { MultiQuestionForm } from './MultiQuestionForm';
 import type { MultiQuestionAnswersMap } from './MultiQuestionForm';
 import type { PermissionEditedInput } from '@chroxy/store-core';
+import { EDIT_QUEUED_UNAVAILABLE_NOTICE } from '../../utils/edit-queued';
 
 /**
  * #4755 — single-question Other / freeform answer payload (mobile parity
@@ -135,7 +136,7 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
   );
 }
 
-function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onEditQueued, onRestoreNotSent, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
+function MessageBubbleImpl({ message, deliveryUncertain, queued, queuePosition, onCancelQueued, onEditQueued, editQueuedUnavailable, onRestoreNotSent, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
   message: ChatMessage;
   /**
    * #5938 — true when this `user_input` bubble was sent mid-turn and is sitting
@@ -149,6 +150,9 @@ function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onE
   /** #6628 — edit this queued follow-up before it flushes: reopens its text in
    *  the composer and cancels the queued entry. Receives the id and its text. */
   onEditQueued?: (id: string, text: string) => void;
+  /** Refs #6907 — Edit is withheld (the message has files, or this client cannot tell); say so, keep Cancel. */
+  editQueuedUnavailable?: boolean;
+  deliveryUncertain?: boolean;
   /** #10088 — a not-sent message's text goes back in the composer (when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void;
   // #6543 (feature B): `editedInput` carries the operator's per-hunk narrowing
@@ -664,6 +668,11 @@ function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onE
       {/* #9795 — a follow-up a Stop discarded: "Not sent" in the Queued label's row, with
           no Edit or Cancel (those belong to a message still in the queue). Wins over
           `queued` if both ever hold. */}
+      {isUser && deliveryUncertain && (
+        <View testID={`msg-delivery-uncertain-${message.id}`} accessible accessibilityLabel={UNCERTAIN_DELIVERY_NOTICE}>
+          <Text style={styles.deliveryUncertainLabel}>{UNCERTAIN_DELIVERY_NOTICE}</Text>
+        </View>
+      )}
       {isUser && message.notSent !== undefined && (
         <View style={styles.queuedRow} testID={`msg-not-sent-${message.id}`}>
           <Text style={styles.notSentLabel}>Not sent</Text>
@@ -700,6 +709,9 @@ function MessageBubbleImpl({ message, queued, queuePosition, onCancelQueued, onE
             >
               <Text style={styles.queuedEdit}>Edit</Text>
             </TouchableOpacity>
+          )}
+          {isUser && editQueuedUnavailable && !onEditQueued && (
+            <Text style={styles.queuedLabel} testID={`msg-queued-edit-unavailable-${message.id}`}>{EDIT_QUEUED_UNAVAILABLE_NOTICE}</Text>
           )}
           {onCancelQueued && (
             <TouchableOpacity
@@ -997,6 +1009,8 @@ export const MessageBubble = React.memo(MessageBubbleImpl, (prev, next) => {
     prev.queuePosition === next.queuePosition &&
     (prev.onCancelQueued == null) === (next.onCancelQueued == null) &&
     (prev.onEditQueued == null) === (next.onEditQueued == null) &&
+    prev.editQueuedUnavailable === next.editQueuedUnavailable &&
+    prev.deliveryUncertain === next.deliveryUncertain &&
     (prev.onRestoreNotSent == null) === (next.onRestoreNotSent == null) &&
     (prev.onRetryStreamStall == null) === (next.onRetryStreamStall == null)
   );
@@ -1091,6 +1105,12 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textTransform: 'uppercase',
     letterSpacing: 0.6,
+  },
+  deliveryUncertainLabel: {
+    color: COLORS.accentOrange,
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 4,
   },
   // #9795 — same slot and type as `queuedLabel`, in the warning hue.
   notSentLabel: {

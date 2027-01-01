@@ -341,6 +341,32 @@ describe('"Open in Files" in the right-click menu (#7363 part 2)', () => {
 })
 
 describe('what happens in the viewer after an open from chat (#7363 part 2)', () => {
+  it.each([
+    { retryAfterMs: 2501, hint: ' Retry in 3s.' },
+    { retryAfterMs: 3_600_000, hint: ' Retry in 3600s.' },
+    { retryAfterMs: 3_600_001, hint: '' },
+    { retryAfterMs: Number.MAX_VALUE, hint: '' },
+  ])('shows only usable retry guidance for a rate-limited chat open ($retryAfterMs ms)', ({ retryAfterMs, hint }) => {
+    linux()
+    const sent: Array<Record<string, unknown>> = []
+    useConnectionStore.setState({
+      openFileFromChat: realOpen,
+      socket: { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), close: vi.fn() } as never,
+    })
+    show('See src/a.ts today')
+    press(pointAt('src/a.ts', 2).parentElement!, { ctrlKey: true })
+    const probe = sent.find((f) => f.type === 'read_file')!
+    expect(probe.path).toBe('/work/app/src/a.ts')
+    act(() => {
+      handleMessage({ type: 'rate_limited', requestId: probe.requestId, retryAfterMs, message: 'Slow down' },
+        { url: 'wss://t', token: '', socket: null, isReconnect: false, silent: false } as never)
+    })
+    expect(useConnectionStore.getState().viewMode).not.toBe('files')
+    expect(useConnectionStore.getState().serverErrors).toMatchObject([
+      { severity: 'warning', message: 'Could not open "src/a.ts": the server refused it.' + hint },
+    ])
+  })
+
   it('asks first, then goes to Files and pauses Follow; a refused read changes nothing', () => {
     linux()
     const sent: Array<Record<string, unknown>> = []

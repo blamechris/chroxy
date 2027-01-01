@@ -44,6 +44,8 @@ export interface InputDeliveryRecord {
    * retry-safe. Unlike `wasQueued` it is not sticky, so a later refusal of a re-used id clears it.
    */
   rejectedAfterQueued?: true
+  /** Provider-correlated output or completion settled this notice; this never grants retry permission. */
+  uncertainResolved?: true
   updatedAt: number
 }
 
@@ -94,6 +96,56 @@ export function restorableNotSentIds(records: InputDeliveryMap | undefined): Set
   return ids
 }
 
+/** Final uncertainty needs a visible warning, except for a deliberate Stop. */
+export function isDeliveryUncertain(record: InputDeliveryRecord | undefined): boolean {
+  return record?.status === 'uncertain' && record.delivery === 'unknown'
+    && record.uncertainResolved !== true
+    && record.reason !== 'admission_pending' && record.reason !== 'stopped_before_ack'
+}
+
+export function uncertainDeliveryIds(records: InputDeliveryMap | undefined): Set<string> {
+  return new Set(Object.entries(records ?? {}).filter(([, record]) => isDeliveryUncertain(record)).map(([id]) => id))
+}
+
+export const UNCERTAIN_DELIVERY_NOTICE = 'May not have been delivered. Check for a reply before sending it again.'
+
+/** A non-allocating check for the stream-delta hot path. */
+export function hasUnresolvedUncertainDeliveries(records: InputDeliveryMap | undefined): boolean {
+  for (const id in records) {
+    const record = records[id]!
+    if (record.status === 'uncertain' && record.delivery === 'unknown' && !record.uncertainResolved) return true
+  }
+  return false
+}
+
+/**
+ * Only an exact provider-correlated client id proves this input produced output,
+ * including when that evidence arrives on replay. Transcript positions alone
+ * cannot identify which turn produced a response.
+ * Local idle/timeout/Stop state cannot prove that Codex received or ended a turn.
+ */
+export function resolveUncertainDeliveries(
+  records: InputDeliveryMap | undefined,
+  event: Record<string, unknown>,
+): InputDeliveryMap | undefined {
+  if (!hasUnresolvedUncertainDeliveries(records)) return records
+  const clientMessageId = typeof event.clientMessageId === 'string' ? event.clientMessageId : undefined
+  if (!clientMessageId || (event.type !== 'stream_start' && event.type !== 'result')) return records
+  let next = records!
+  for (const id in records) {
+    const record = records[id]!
+    if (record.status !== 'uncertain' || record.delivery !== 'unknown' || record.uncertainResolved) continue
+    if (id !== clientMessageId) continue
+    // History may describe an earlier dispatch of this same client id. Older
+    // history without a dispatch identity cannot prove the current attempt ran.
+    if ((event.replayed === true || typeof event.historySeq === 'number') && event.type === 'result'
+      && (!Number.isSafeInteger(event.attempt) || (event.attempt as number) <= 0 || event.attempt !== record.attempt)) continue
+    if (next === records) next = { ...records }
+    next[id] = { ...record, uncertainResolved: true }
+  }
+  return next
+}
+
 function bounded(records: InputDeliveryMap): InputDeliveryMap {
   const entries = Object.entries(records)
   if (entries.length <= MAX_INPUT_DELIVERY_RECORDS) return records
@@ -116,6 +168,7 @@ export function beginInputDelivery(
       clientMessageId,
       sessionId,
       status: 'uncertain',
+      reason: 'admission_pending',
       delivery: 'unknown',
       retrySafe: false,
       pendingContextItemIds: context?.items.filter((item) => item.lifetime === 'one_turn').map((item) => item.id) ?? [],
@@ -146,6 +199,9 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
   // A downgraded daemon's attempt-less non-positive ack still replaces the old
   // refusal: uncertainty must remove the offer to resend a possibly delivered input.
   const previous = ack.attempt !== held?.attempt ? undefined : held
+  // Dedup re-acks must not turn a deliberately stopped send back into a warning.
+  const reason = previous?.reason === 'stopped_before_ack' && ack.status === 'uncertain' && ack.delivery === 'unknown'
+    ? previous.reason : ack.reason
   const provesContextAdmission = ack.delivery === 'dispatch_started' || ack.delivery === 'queued'
   const acceptedIds = provesContextAdmission &&
     (ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate')
@@ -168,8 +224,10 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
       pendingContextItemIds: (held?.pendingContextItemIds ?? []).filter((id) => !acceptedIds.has(id)),
       ...(ack.acceptedAt === undefined ? {} : { acceptedAt: ack.acceptedAt }),
       ...(ack.retentionExpiresAt === undefined ? {} : { retentionExpiresAt: ack.retentionExpiresAt }),
-      ...(ack.reason === undefined ? {} : { reason: ack.reason }),
+      ...(reason === undefined ? {} : { reason }),
       ...(ack.message === undefined ? {} : { message: ack.message }),
+      // A provisional resolution is kept only after the resolver tied output to this send.
+      ...(previous?.uncertainResolved ? { uncertainResolved: true as const } : {}),
       ...(admitted ? { admitted: true as const } : {}),
       ...(wasQueued ? { wasQueued: true as const } : {}),
       ...(ack.status === 'rejected' && ack.afterQueued === true ? { rejectedAfterQueued: true as const } : {}),

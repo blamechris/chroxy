@@ -23,6 +23,7 @@
  * 44px floor.
  */
 import type { ServerFailedRestoreHistoryEntry } from '@chroxy/protocol';
+import { utf16Prefix } from '@chroxy/store-core';
 import type { HistoryPageView } from '../store/types';
 
 const SUMMARY_MAX = 140;
@@ -42,7 +43,7 @@ function asText(value: unknown): string {
 
 function oneLine(text: string, max = SUMMARY_MAX): string {
   const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+  return flat.length > max ? `${utf16Prefix(flat, max)}…` : flat;
 }
 
 /** The input keys that best name what a tool call is about, most telling first. */

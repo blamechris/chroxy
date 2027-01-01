@@ -13,6 +13,7 @@
  * a stalled turn is the daemon's job, #8709).
  */
 import type { DeclaredStatus } from '@chroxy/protocol'
+import { utf16Prefix } from '@chroxy/store-core'
 
 /**
  * A declared `running` on a session that is not working is shown amber and
@@ -51,7 +52,7 @@ export function boundText(text: string, max: number = DECLARED_TEXT_MAX_CHARS): 
   // surrounds it.
   // eslint-disable-next-line no-control-regex
   const flat = text.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/\s+/g, ' ').trim()
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+  return flat.length > max ? `${utf16Prefix(flat, max - 1)}…` : flat
 }
 
 export function formatAge(ms: number): string {

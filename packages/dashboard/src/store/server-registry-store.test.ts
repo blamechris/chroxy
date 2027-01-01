@@ -4,7 +4,9 @@
  * Tests the addServer/removeServer/updateServer/switchServer actions
  * wired into the Zustand connection store.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { createElement } from 'react'
+import { cleanup, fireEvent, render } from '@testing-library/react'
 
 // Mock localStorage before importing the store
 const store: Record<string, string> = {}
@@ -26,6 +28,9 @@ vi.mock('../utils/auth', () => ({
 
 // Must import after localStorage mock is set up
 const { useConnectionStore } = await import('./connection')
+const { ServerPicker } = await import('../components/ServerPicker')
+const { loadServerRegistry } = await import('./server-registry')
+const { setServerScope, persistActiveSession, persistSessionMessages, loadPersistedState } = await import('./persistence')
 
 // Capture the real action refs at import time (before any test mocks them). The
 // store is a module singleton, so retryConnection tests that swap actions in via
@@ -58,6 +63,60 @@ beforeEach(() => {
     // retryConnection tests override `connect`/`connectToServer` with their own
     // spies after this, so they are unaffected.
     connect: vi.fn(),
+  })
+})
+
+describe('#10353 saved server with an empty ID', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    store['chroxy_server_registry'] = JSON.stringify([
+      { id: '', name: 'Incomplete', wsUrl: 'wss://incomplete.example/ws', token: '', lastConnectedAt: null },
+      { id: 'srv_A', name: 'Current', wsUrl: 'wss://a.example/ws', token: '', lastConnectedAt: null },
+    ])
+    setServerScope(null)
+    persistActiveSession('local-session')
+    setServerScope('srv_A')
+    useConnectionStore.setState({
+      serverRegistry: loadServerRegistry(), activeServerId: 'srv_A', activeSessionId: 'a-session',
+      connectionPhase: 'disconnected', socket: null, wsUrl: null,
+    })
+    persistSessionMessages('a-session', [{ id: 'm', type: 'user_input', content: 'pending', timestamp: 1 }])
+  })
+
+  afterEach(() => {
+    cleanup()
+    useConnectionStore.setState({ activeSessionId: null })
+    setServerScope(null)
+    vi.useRealTimers()
+  })
+
+  it.each(['picker', 'switchServer', 'connectToServer'] as const)('%s leaves the current scope and pending save untouched', (route) => {
+    const before = useConnectionStore.getState()
+    expect(before.serverRegistry[0]?.id).toBe('')
+    vi.advanceTimersByTime(499)
+    const saved = { ...store }
+    localStorageMock.setItem.mockClear()
+    localStorageMock.removeItem.mockClear()
+    if (route === 'picker') {
+      const picker = render(createElement(ServerPicker))
+      fireEvent.click(picker.getByText('Incomplete'))
+      expect(picker.getByText('Missing server ID').closest('button')?.disabled).toBe(true)
+      expect(picker.getByText('Current').closest('button')?.disabled).toBe(false)
+    } else {
+      before[route]('')
+    }
+    expect(useConnectionStore.getState().activeSessionId).toBe('a-session')
+    expect(loadPersistedState().activeSessionId).toBe('a-session')
+    expect(store['chroxy_persist_srv_A_messages_a-session']).toBeUndefined()
+    expect(before.connect).not.toHaveBeenCalled()
+    expect(useConnectionStore.getState()).toBe(before)
+    expect(localStorageMock.setItem).not.toHaveBeenCalled()
+    expect(localStorageMock.removeItem).not.toHaveBeenCalled()
+    expect(store).toEqual(saved)
+    // The original 500 ms debounce must fire on schedule, under server A.
+    vi.advanceTimersByTime(1)
+    expect(store['chroxy_persist_srv_A_messages_a-session']).toContain('pending')
+    expect(store['chroxy_persist_active_session_id']).toBe('local-session')
   })
 })
 

@@ -25,7 +25,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { isEscapeConsumed } from '../hooks/useModalOverlay'
 import { usePopoverDismissOutside } from '../hooks/usePopoverDismissOutside'
 import { useShallow } from 'zustand/react/shallow'
-import { formatDurationTerse, formatElapsedAgo, formatToolName } from '@chroxy/store-core'
+import { formatDurationTerse, formatElapsedAgo, formatToolName, utf16Prefix } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
 
 /**
@@ -46,7 +46,7 @@ export const PENDING_SHELL_COMMAND_MAX_LEN = 40
 export function truncatePendingShellCommand(cmd: string): string {
   if (cmd.length <= PENDING_SHELL_COMMAND_MAX_LEN) return cmd
   // -1 to leave room for the single ellipsis char.
-  return cmd.slice(0, PENDING_SHELL_COMMAND_MAX_LEN - 1) + '…'
+  return utf16Prefix(cmd, PENDING_SHELL_COMMAND_MAX_LEN - 1) + '…'
 }
 
 /**

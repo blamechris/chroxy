@@ -86,6 +86,21 @@ it('shows live warnings inside an expanded, still running Task (#10274)', () => 
   expect(findByTestId(root, 'tool-bubble-pulse-task-a')[0]).toBeTruthy();
 });
 
+describe('ToolBubble preview (#10368)', () => {
+  it.each([
+    ['a'.repeat(58) + '😀', 'a'.repeat(58) + '😀'],
+    ['a'.repeat(58) + '😀x', 'a'.repeat(58) + '😀...'],
+    ['a'.repeat(59) + '😀', 'a'.repeat(59) + '...'],
+    ['a'.repeat(60) + '😀', 'a'.repeat(60) + '...'],
+    ['a'.repeat(61), 'a'.repeat(60) + '...'],
+  ])('keeps whole characters when collapsing %s', (content, preview) => {
+    const root = renderBubble(makeToolMessage({ tool: 'Read', content, toolResult: undefined }));
+    expect(findByTestId(root, 'tool-collapsed-preview')[0]!.props.children).toBe(preview);
+    tapToExpand(root);
+    expect(root.root.findAllByType(Text).map(t => t.props.children)).toContain(content);
+  });
+});
+
 describe('ToolBubble — TodoWrite integration (#4180)', () => {
   it('does not render the structured TodoList while collapsed', () => {
     const root = renderBubble(makeToolMessage());

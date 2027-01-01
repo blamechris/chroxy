@@ -1167,8 +1167,8 @@ export class BaseSession extends EventEmitter {
    * flushes) and BaseSession clears it at every turn end, so this accessor is the
    * ONE place a turn starting or ending is observable. A change emits
    * `turn_state` `{ active }` (internal: not in the proxied event list) so the
-   * SessionManager can persist "a turn was in flight" and, after a daemon
-   * restart, tell a turn that was cut off from one that merely has no `result`
+   * SessionManager can announce dispatch busy and persist "a turn was in flight"
+   * and, after a daemon restart, tell a turn that was cut off from one that merely has no `result`
    * in its history.
    */
   get _isBusy() {
@@ -1821,41 +1821,6 @@ export class BaseSession extends EventEmitter {
           cancelByStop()
           return
         }
-        // #10103: admitted; the continuation seed, if one is still owed, is claimed now and
-        // goes with this item. A seed that cannot be claimed safely refuses the item and
-        // stays pending for the next input.
-        let prompt = item.prompt
-        let releaseSeedClaim = null
-        let seedRefusal = null
-        if (!refused) {
-          const dispatch = this._dispatchPrompt(item)
-          if ('admission' in dispatch) {
-            refused = true
-            deferredAdmission = dispatch.admission
-            seedRefusal = dispatch.admission
-          } else {
-            prompt = dispatch.prompt
-            releaseSeedClaim = dispatch.release || null
-          }
-        }
-        if (refused) {
-          const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
-          this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
-          if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
-          if (seedRefusal) this._noticeSeedRefusal(seedRefusal)
-          ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
-          release()
-          this._continueDrainAfterRefusal()
-          return
-        }
-        const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
-        this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'flush' })
-        ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
-        // The send begins now: this item's own dispatch bypasses the window check, input
-        // that arrived meanwhile waits behind it.
-        release()
-        this._seedRefusalNoticed = false
-        this._dispatchingDequeued = true
         // #10092: the provider can still refuse after the flush (for example after
         // async preparation). Every live subscriber needs the same not-sent verdict
         // as history, including a peer or a sender whose original socket is gone.
@@ -1875,28 +1840,32 @@ export class BaseSession extends EventEmitter {
           // retire restart recovery at the transport boundary, without admission.
           onDispatchWritten: retireRecovery,
           onInputAdmission: (admission) => {
-            if (!outcomeReported) {
-              const rejected = admission?.status === 'rejected' && admission.delivery === 'not_dispatched'
-              const started = admission?.status === 'accepted' && admission.delivery === 'dispatch_started'
-              const admitted = started ||
-                (admission?.status === 'queued' && admission.delivery === 'queued')
-              const uncertain = admission?.status === 'uncertain' && admission.delivery === 'unknown'
-              if (rejected || admitted || uncertain) outcomeReported = true
-              // #10160: dispatch/admission, rather than the flush, ends recovery.
-              // A re-queue keeps its text for the next attempt; an uncertain
-              // dispatch is also unsafe to offer for resend on restore.
-              if (started || uncertain) retireRecovery()
-              // The queue identity survives dispatch, so this second frame marks the same
-              // item not sent without removing any other held follow-up.
-              if (rejected && clientMessageId) this._emitMessageDequeued({
-                clientMessageId,
-                ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}),
-                queueLength: this._outgoingQueue.length + this._dequeuesInFlight,
-                reason: 'cancelled',
-                notSentReason: 'refused',
-              })
+            try {
+              if (!outcomeReported) {
+                const rejected = admission?.status === 'rejected' && admission.delivery === 'not_dispatched'
+                const started = admission?.status === 'accepted' && admission.delivery === 'dispatch_started'
+                const admitted = started ||
+                  (admission?.status === 'queued' && admission.delivery === 'queued')
+                const uncertain = admission?.status === 'uncertain' && admission.delivery === 'unknown'
+                if (rejected || admitted || uncertain) outcomeReported = true
+                // #10160: dispatch/admission, rather than the flush, ends recovery.
+                // A re-queue keeps its text for the next attempt; an uncertain
+                // dispatch is also unsafe to offer for resend on restore.
+                if (started || uncertain) retireRecovery()
+                // The queue identity survives dispatch, so this second frame marks the same
+                // item not sent without removing any other held follow-up.
+                if (rejected && clientMessageId) this._emitMessageDequeued({
+                  clientMessageId,
+                  ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}),
+                  // #10108: while this item's own window is still open, it is not counted.
+                  queueLength: this._outgoingQueue.length + this._dequeuesInFlight - (released ? 0 : 1),
+                  reason: 'cancelled',
+                  notSentReason: 'refused',
+                })
+              }
+            } finally {
+              reportInputAdmission(item.sendOptions, admission)
             }
-            reportInputAdmission(item.sendOptions, admission)
           },
         }
         const settleUnreported = () => {
@@ -1918,14 +1887,71 @@ export class BaseSession extends EventEmitter {
           // same rejection/dequeue path as an explicit pre-dispatch refusal.
           reportInputAdmission(dispatchOptions, NOT_ADMITTED_ADMISSION)
         }
+        let prompt = item.prompt
+        let releaseSeedClaim = null
+        let refusalReported = false
+        let sendCalled = false
         let sent
         try {
+          // #10103: admitted; the continuation seed, if one is still owed, is claimed now and
+          // goes with this item. A seed that cannot be claimed safely refuses the item and
+          // stays pending for the next input.
+          let seedRefusal = null
+          if (!refused) {
+            const dispatch = this._dispatchPrompt(item)
+            if ('admission' in dispatch) {
+              refused = true
+              deferredAdmission = dispatch.admission
+              seedRefusal = dispatch.admission
+            } else {
+              prompt = dispatch.prompt
+              releaseSeedClaim = dispatch.release || null
+            }
+          }
+          if (refused) {
+            const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
+            this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
+            refusalReported = true
+            if (deferredAdmission) reportInputAdmission(item.sendOptions, deferredAdmission)
+            if (seedRefusal) this._noticeSeedRefusal(seedRefusal)
+            ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
+            release()
+            this._continueDrainAfterRefusal()
+            return
+          }
+          const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
+          this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'flush' })
+          ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
+          // The send begins now: this item's own dispatch bypasses the window check, input
+          // that arrived meanwhile waits behind it.
+          release()
+          this._seedRefusalNoticed = false
+          this._dispatchingDequeued = true
+          sendCalled = true
           sent = this.sendMessage(prompt, item.attachments, dispatchOptions)
         } catch (err) {
-          // Only a provider whose sendMessage is synchronous throws here (every queueing
-          // provider's is async and rejects instead; see below): return the claim.
-          try { settleUnreported() } finally { releaseSeedClaim?.() }
-          throw err
+          this._dispatchingDequeued = false // input sent by an outcome listener is not this dispatch
+          // Only a provider whose sendMessage is synchronous throws from the call itself (every
+          // queueing provider's is async and rejects instead; see below): return the claim.
+          if (sendCalled) {
+            try { settleUnreported() } finally { releaseSeedClaim?.() }
+            throw err
+          }
+          // #10093: a throw between the claim and the send (a `message_dequeued` listener, for
+          // example) sent nothing. Return the claim, report the item as not admitted, and keep
+          // draining: a rethrow here would be an uncaught exception inside process.nextTick.
+          // A refused item's `message_dequeued` is already recorded when a listener throws: only its
+          // refusal is still owed to the sender, never a second dequeue.
+          try {
+            if (!refused) settleUnreported()
+            else if (deferredAdmission && !refusalReported) reportInputAdmission(item.sendOptions, deferredAdmission)
+          }
+          catch (settleError) { (this._log || log).warn(`Queued follow-up settlement failed: ${settleError?.message || settleError}`) }
+          finally { releaseSeedClaim?.() }
+          ;(this._log || log).warn(`Queued follow-up failed before its send: ${err?.message || err}`)
+          release()
+          this._continueDrainAfterRefusal()
+          return
         } finally {
           this._dispatchingDequeued = false
         }

@@ -221,6 +221,15 @@ export const InputSchema = z.object({
   }
 })
 
+export const InputStatusQuerySchema = z.object({
+  type: z.literal('input_status_query'),
+  sessionId: z.string().min(1).max(128),
+  requests: z.array(z.object({
+    clientMessageId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+    attempt: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  })).min(1).max(64),
+}).passthrough()
+
 export const InterruptSchema = z.object({
   type: z.literal('interrupt'),
 }).passthrough()
@@ -562,6 +571,8 @@ export const RemoveMcpServerSchema = z.object({
 // session-bound client or an agent principal. The reply is `folder_trust_result`.
 export const TrustFolderSchema = z.object({
   type: z.literal('trust_folder'),
+  target: z.literal('main').optional(),
+  copyDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   sessionId: z.string().min(1).max(256),
   digest: z.string().regex(/^[0-9a-f]{64}$/),
   requestId: z.string().max(256).optional(),
@@ -569,6 +580,11 @@ export const TrustFolderSchema = z.object({
 
 export const UntrustFolderSchema = z.object({
   type: z.literal('untrust_folder'),
+  target: z.literal('main').optional(),
+  // Omitted scope denies inheritance for a proved worktree, like copy. Both
+  // remove its direct approval and persist the deny atomically; main preserves
+  // direct worktree approvals and revokes only the server-derived main folder.
+  scope: z.enum(['copy', 'main']).optional(),
   sessionId: z.string().min(1).max(256),
   requestId: z.string().max(256).optional(),
 })
@@ -1863,6 +1879,15 @@ export const GetFailedRestoreHistorySchema = z.object({
   limit: z.number().int().min(1).max(100).optional(),
 })
 
+// New session in the same folder/provider/model; transcript opt-in, predecessor unchanged.
+export const FailedRestoreNewThreadSchema = z.object({
+  type: z.literal('failed_restore_new_thread'),
+  sessionId: z.string().min(1).max(256),
+  failureId: z.string().min(1).max(256),
+  includeTranscript: z.boolean().optional(),
+  requestId: z.string().min(1).max(200).optional(),
+}).strip()
+
 // #9927: act on parked failed restores so they stop being announced on every
 // connect. Exactly one of `sessionId` (that parked entry) or `all: true`.
 //   - `acknowledge`: the failure stays parked (Control Room still lists it, Retry
@@ -1884,10 +1909,13 @@ export const FailedRestoreActionSchema = z.object({
   type: z.literal('failed_restore_action'),
   action: z.enum(['acknowledge', 'discard']),
   sessionId: z.string().min(1).max(256).optional(),
+  targets: z.array(z.object({ sessionId: z.string().min(1).max(256), failureId: z.string().min(1).max(256) }).strict()).min(1).max(200).optional(),
   all: z.boolean().optional(),
-}).refine(
-  (m) => (m.sessionId !== undefined) !== (m.all === true),
-  { message: 'failed_restore_action requires exactly one of sessionId or all: true' },
+  requestId: z.string().min(1).max(200).optional(),
+}).strip().refine(
+  (m) => Number(m.sessionId !== undefined) + Number(m.targets !== undefined) + Number(m.all === true) === 1 &&
+    (m.targets === undefined || m.action === 'acknowledge'),
+  { message: 'failed_restore_action requires exactly one of sessionId, targets (acknowledge only), or all: true' },
 )
 
 // Provider-neutral session archive (the generalisation of #8860's failed-restore
@@ -2444,6 +2472,7 @@ export const EncryptedEnvelopeSchema = z.object({
 // the main switch in ws-server.js and are not included in this union.
 export const ClientMessageSchema = z.discriminatedUnion('type', [
   InputSchema,
+  InputStatusQuerySchema,
   InterruptSchema,
   CancelActivitySchema,
   CancelQueuedSchema,
@@ -2568,6 +2597,7 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   RetryFailedRestoreSchema,
   GetFailedRestoreHistorySchema,
   FailedRestoreActionSchema,
+  FailedRestoreNewThreadSchema,
   ListArchivedSessionsSchema,
   GetArchivedSessionHistorySchema,
   DeleteArchivedSessionSchema,
@@ -2620,6 +2650,7 @@ export type PairRequestMessage = z.infer<typeof PairRequestSchema>
 export type PairApproveMessage = z.infer<typeof PairApproveSchema>
 export type PairDenyMessage = z.infer<typeof PairDenySchema>
 export type InputMessage = z.infer<typeof InputSchema>
+export type InputStatusQueryMessage = z.infer<typeof InputStatusQuerySchema>
 export type InterruptMessage = z.infer<typeof InterruptSchema>
 export type CancelActivityMessage = z.infer<typeof CancelActivitySchema>
 export type CancelQueuedMessage = z.infer<typeof CancelQueuedSchema>

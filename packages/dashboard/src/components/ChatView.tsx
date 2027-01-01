@@ -17,7 +17,7 @@
  * survives a row scrolling out of and back into the window.
  */
 import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, type ReactNode, type CSSProperties } from 'react'
-import { daemonQueuedMessages, queuedMessagePositions, type QueuedSessionMessage, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
+import { UNCERTAIN_DELIVERY_NOTICE, daemonQueuedMessages, queuedMessagePositions, type QueuedSessionMessage, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
 import { WorkingIndicator } from './WorkingIndicator'
 import { MarkdownBody } from './MarkdownBody'
 import { CopyButton } from './CopyButton'
@@ -31,6 +31,7 @@ import { TranscriptSearchBar } from './TranscriptSearchBar'
 import { useTranscriptSearch } from '../hooks/useTranscriptSearch'
 import { useChatCopyMenu } from '../hooks/useChatCopyMenu'
 import type { SearchableRow } from '../lib/transcriptSearch'
+import { EDIT_QUEUED_UNAVAILABLE_NOTICE } from '../lib/edit-queued'
 
 /* ---- Sender Icons ---- */
 
@@ -259,8 +260,16 @@ export interface ChatViewProps {
    * and the current text so the composer can be pre-filled.
    */
   onEditQueued?: (id: string, text: string) => void
+  /**
+   * Refs #6907: queued messages this client positively knows are text-only. Edit
+   * (cancel-and-reopen) restores text alone, so any other queued message (files,
+   * a peer's, replayed) gets no Edit, only Cancel.
+   */
+  queuedEditableIds?: ReadonlySet<string>
   /** #10088: put a not-sent message's text back in the composer (only when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void
+  /** #10324: user bubbles whose delivery remains uncertain. */
+  uncertainDeliveryIds?: ReadonlySet<string>
   /** #10088: the not-sent bubbles this client may offer Edit on (its own queued sends turned away retry-safe). */
   restorableNotSentIds?: ReadonlySet<string>
   /**
@@ -550,8 +559,10 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   attachments,
   queued,
   notSent,
+  deliveryUncertain,
   onCancelQueued,
   onEditQueued,
+  editQueuedUnavailable,
   onRestoreNotSent,
   queuePosition,
 }: {
@@ -576,6 +587,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   attachments?: ChatViewMessage['attachments']
   /** #5939: this user_input is held in the server's outgoing queue. */
   queued?: boolean
+  deliveryUncertain?: boolean
   /** #9795: this user_input was discarded by a Stop before it was sent. Wins over `queued`. */
   notSent?: boolean
   /** #5939: cancel this queued follow-up (stable callback from ChatView). */
@@ -583,6 +595,8 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   /** #6628: edit this queued follow-up — reopen its text in the composer and
    *  cancel the queued entry (stable callback from ChatView). */
   onEditQueued?: (id: string, text: string) => void
+  /** Refs #6907: Edit is withheld for this queued message (it has files, or this client cannot tell); say so and keep Cancel. */
+  editQueuedUnavailable?: boolean
   /** #10088: put a not-sent message's text back in the composer (only when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void
   /** #6392: 1-based send position among queued follow-ups, shown only when more
@@ -649,6 +663,11 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
             )}
           </div>
         )}
+        {deliveryUncertain && type === 'user_input' && (
+          <div className="msg-delivery-uncertain" data-testid={`msg-delivery-uncertain-${id}`}>
+            <span>{UNCERTAIN_DELIVERY_NOTICE}</span>
+          </div>
+        )}
         {notSent && type === 'user_input' && (
           <span className="msg-queued" data-testid={`msg-not-sent-${id}`}>
             <span className="msg-queued-label msg-queued-label--not-sent">Not sent</span>
@@ -684,6 +703,11 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
                 Edit
               </button>
             )}
+            {editQueuedUnavailable && type === 'user_input' && (
+              <span className="msg-queued-edit-unavailable" data-testid={`msg-queued-edit-unavailable-${id}`}>
+                {EDIT_QUEUED_UNAVAILABLE_NOTICE}
+              </span>
+            )}
             {onCancelQueued && (
               <button
                 type="button"
@@ -708,7 +732,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
 /** #8231 — how long after a session/phase change an empty list is believed. */
 export const EMPTY_HINT_SETTLE_MS = 500
 
-function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, onRestoreNotSent, restorableNotSentIds, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
+function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, queuedEditableIds, onRestoreNotSent, restorableNotSentIds, uncertainDeliveryIds, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
 
   // #8231 — settle window for the first-run hint: restarts whenever the
@@ -1676,10 +1700,12 @@ function ChatViewImpl({ messages: transcriptMessages, queuedMessages, isStreamin
                   thinkingTokens={msg.thinkingTokens}
                   attachments={msg.attachments}
                   queued={queuedIds?.has(msg.id) ?? false}
+                  deliveryUncertain={uncertainDeliveryIds?.has(msg.id)}
                   notSent={msg.type === 'user_input' && msg.notSent !== undefined}
                   queuePosition={queuePositions?.get(msg.id)}
                   onCancelQueued={onCancelQueued}
-                  onEditQueued={onEditQueued}
+                  onEditQueued={queuedEditableIds?.has(msg.id) && !msg.attachments?.length ? onEditQueued : undefined}
+                  editQueuedUnavailable={!!onEditQueued && !(queuedEditableIds?.has(msg.id) && !msg.attachments?.length)}
                   onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
                 />
               </MessageRowShell>

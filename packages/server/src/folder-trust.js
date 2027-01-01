@@ -3,8 +3,8 @@
  *
  * Project settings (`.mcp.json`, `.claude/settings.json`, project `CLAUDE.md`,
  * skills, agents, commands) load ONLY after an explicit owner trust decision for
- * the folder. Every folder starts untrusted, including one with no command-bearing
- * files (trusting it loads its CLAUDE.md and other project settings).
+ * the folder, or a verified linked copy of an approved main folder. Direct v2
+ * approvals and their digest below are unchanged; copy checks are separate.
  *
  * Trusting a folder trusts that repository: while trusted, Claude Code loads the
  * folder's project settings and picks up changes made to them during the session.
@@ -20,7 +20,7 @@
  *   - the same three directories in every nested `.claude` below the folder, found
  *     by a bounded walk (symlinked directories followed, cycles refused) that skips
  *     `.git` and `node_modules`.
- *   - in a linked git worktree, the main checkout's `.claude/skills`.
+ *   - in a linked git worktree, the main checkout's `.claude/skills|agents|commands`.
  *   - the user's own Claude config directory is skipped wherever it appears, and
  *     `.claude/settings.local.json` is never considered.
  *
@@ -59,10 +59,15 @@ import { createLogger } from './logger.js'
 // Zod-free subpath: the scan worker's import graph stays free of Zod, as with mcp-validation (#9519).
 import { FOLDER_TRUST_WARNING_PREFIX, folderTrustMoreProblemsWarning } from '@chroxy/protocol/folder-trust-warnings'
 
+import { scanFolderTrust, resolveFolderTrust, decideWithoutScan } from './folder-trust-resolver.js'
+import { validCopyRecord, recordKey } from './folder-trust-copy-records.js'
+import { denyRecordState, hasWorktreeDeny, denyFor } from './folder-trust-worktree.js'
+export { resolveFolderTrust, scanFolderTrust } from './folder-trust-resolver.js'
+
 const TOO_LARGE = FOLDER_TRUST_WARNING_PREFIX.tooLarge
 
 const log = createLogger('folder-trust')
-/** On-disk record version. Other versions are dropped at load. */
+/** Direct approval version. Version 3 copy-set and deny siblings are separate. */
 export const FOLDER_TRUST_RECORD_VERSION = 2
 
 /** Most files hashed in content directories before the scan is HARD-incomplete. */
@@ -118,8 +123,34 @@ export function resolveRealPath(p) {
   }
 }
 
+/** Text that did not decode, or characters this Unicode version does not know. */
+export const UNKNOWN_TEXT = /[\ufffd\p{Cn}\p{Cs}]/u
+
+/**
+ * Whether a real path has a name that programs may read differently: text that did not
+ * decode, a character this Unicode version does not know, or a part that is not in its
+ * composed (NFC) form, unless this filesystem gives both forms the same entry (macOS).
+ */
+export function hasUnsettledName(real) {
+  if (UNKNOWN_TEXT.test(real)) return true
+  if (real === real.normalize('NFC')) return false
+  const entryAt = (path) => {
+    try {
+      const st = lstatSync(path, { bigint: true })
+      return `${st.dev}:${st.ino}`
+    } catch (err) { return isAbsentCode(err) ? 'absent' : null }
+  }
+  for (let path = real; ; path = dirname(path)) {
+    const composed = path.normalize('NFC')
+    if (composed === path) return false
+    const entry = entryAt(path)
+    if (entry === null || entry !== entryAt(composed)) return true
+  }
+}
+const UNSETTLED_NAME = 'a name in its path can be read in more than one way'
+
 /** Mutable state of one scan. */
-function newScan(limits = {}) {
+export function newScan(limits = {}) {
   return {
     limits: {
       maxFileBytes: limits.maxFileBytes ?? MAX_FILE_BYTES,
@@ -154,10 +185,11 @@ function budgetSizeText(bytes) {
   return `${Number((bytes / MB).toFixed(2))} MB`
 }
 
-/** Real path inside a scan: any error but ENOENT is HARD. */
+/** Real path inside a scan: any error but ENOENT is HARD, and so is an unsettled name. */
 function realOf(p, scan) {
   const r = resolveRealPath(p)
   if (r.error) hard(scan, p, r.error)
+  else if (hasUnsettledName(r.path)) hard(scan, p, UNSETTLED_NAME)
   return r.path
 }
 
@@ -166,7 +198,7 @@ function realOf(p, scan) {
  * and stopping at the budget BEFORE anything more is allocated.
  * @returns {{ absent: true } | { hard: string } | { entries: import('node:fs').Dirent[] }}
  */
-function listDir(path, counter, deadline) {
+export function listDir(path, counter, deadline) {
   let dir
   try {
     dir = opendirSync(path)
@@ -207,7 +239,7 @@ function listingHard(scan, path, listing) {
  * be read faithfully (already recorded), else `{ buf, linkTarget }`. A symlink is
  * followed: the bytes are the target's.
  */
-function readRegular(path, scan) {
+export function readRegular(path, scan) {
   let lst
   try {
     lst = lstatSync(path)
@@ -219,6 +251,10 @@ function readRegular(path, scan) {
   let linkTarget
   if (lst.isSymbolicLink()) {
     try { linkTarget = realpathSync.native(path) } catch { linkTarget = undefined }
+    if (linkTarget && hasUnsettledName(linkTarget)) {
+      hard(scan, path, UNSETTLED_NAME)
+      return { hard: true }
+    }
   }
   let fd
   try {
@@ -291,6 +327,10 @@ function walkContent(dir, sub, scan, stack, visited, depth) {
     // The file budget is spent and reported (once): the scan is untrustable, read nothing more.
     if (scan.fileBudgetSpent) return
     const full = join(dir, dirent.name)
+    if (dirent.name.includes('\ufffd')) {
+      hard(scan, full, UNSETTLED_NAME)
+      continue
+    }
     let lst
     try {
       lst = lstatSync(full)
@@ -387,8 +427,28 @@ function ancestorsOf(realPath) {
   return dirs
 }
 
-/** `<main>/.claude` when `realPath` sits in a linked git worktree, else null. */
-function mainCheckoutDotClaude(realPath, scan) {
+/**
+ * The main checkouts whose `.claude` a session in `realPath` also loads: none unless it sits in a
+ * linked git worktree. Claude follows the worktree's `commondir` file; for a repository without a
+ * `.git` folder of its own (a bare one, or a submodule) it uses the repository folder itself. The
+ * folder the usual layout implies is reviewed too, and so is a main checkout whose content the
+ * worktree replaces with its own: an extra folder can only make a review refuse, never miss a file.
+ * A `.git` link to a directory is read as the repository folder. A link that leads nowhere
+ * cannot be reviewed.
+ */
+function mainCheckouts(realPath, scan) {
+  const fromGitdir = (dir, gitdir) => {
+    const found = new Set()
+    const implied = dirname(dirname(gitdir))
+    if (basename(dirname(gitdir)) === 'worktrees' && basename(implied) === '.git') found.add(dirname(implied))
+    const common = readRegular(join(gitdir, 'commondir'), scan)
+    if (common && !common.hard) {
+      const target = resolve(gitdir, common.buf.toString('utf8').trim())
+      found.add(basename(target) === '.git' ? dirname(target) : target)
+    }
+    found.delete(dir)
+    return [...found]
+  }
   for (const dir of ancestorsOf(realPath)) {
     const git = join(dir, '.git')
     let lst
@@ -398,22 +458,38 @@ function mainCheckoutDotClaude(realPath, scan) {
       if (!isAbsentCode(err)) hard(scan, git, err?.code || 'unreadable')
       continue
     }
-    if (lst.isDirectory()) return null // the folder's own repository, not a linked worktree
-    const r = readRegular(git, scan)
-    if (!r || r.hard) return null
-    const m = /^gitdir:\s*(.+?)\s*$/m.exec(r.buf.toString('utf8'))
-    if (!m) {
-      hard(scan, git, 'unparsable .git file')
-      return null
+    if (lst.isDirectory()) return [] // the folder's own repository, not a linked worktree
+    if (lst.isSymbolicLink()) {
+      let st
+      try {
+        st = statSync(git)
+      } catch (err) {
+        hard(scan, git, err?.code === 'ENOENT' ? 'dangling symlink' : (err?.code || 'unreadable'))
+        return []
+      }
+      if (st.isDirectory()) {
+        let gitdir
+        try {
+          gitdir = realpathSync.native(git)
+        } catch (err) {
+          hard(scan, git, err?.code || 'unreadable')
+          return []
+        }
+        if (hasUnsettledName(gitdir)) hard(scan, git, UNSETTLED_NAME)
+        return fromGitdir(dir, gitdir)
+      }
     }
-    const gitdir = resolve(dir, m[1])
-    // <main>/.git/worktrees/<name>
-    const worktrees = dirname(gitdir)
-    const mainGit = dirname(worktrees)
-    if (worktrees.endsWith('worktrees') && mainGit.endsWith('.git')) return join(dirname(mainGit), '.claude')
-    return null
+    const r = readRegular(git, scan)
+    if (!r || r.hard) return []
+    const pointer = r.buf.toString('utf8').trim()
+    if (!/^gitdir:[^\r\n\0]+$/.test(pointer)) {
+      hard(scan, git, 'unparsable .git file')
+      return []
+    }
+    const gitdir = resolve(dir, pointer.slice('gitdir:'.length).trim())
+    return fromGitdir(dir, gitdir)
   }
-  return null
+  return []
 }
 
 /**
@@ -460,6 +536,10 @@ function findNestedDotClaude(root, rootReal, scan) {
         }
       }
       if (!isDir) continue
+      if (d.name.includes('\ufffd')) {
+        hard(scan, child, UNSETTLED_NAME)
+        continue
+      }
       if (d.name === '.claude') {
         if (dir !== root) found.push(child)
         continue
@@ -590,6 +670,7 @@ export function scanFolderSettings(cwd, limits) {
       const root = resolveRealPath(cwd)
       realPath = root.path
       if (root.error) hard(scan, realPath, root.error)
+      if (hasUnsettledName(realPath)) hard(scan, realPath, UNSETTLED_NAME)
       // The user's own Claude dir, resolved once through any dotfile symlinks, so it
       // compares equal to the real path of a `.claude` found anywhere below.
       let userDir = null
@@ -605,6 +686,7 @@ export function scanFolderSettings(cwd, limits) {
           hard(scan, dotClaude, r.error)
           return false
         }
+        if (r.path !== userDir && hasUnsettledName(r.path)) hard(scan, dotClaude, UNSETTLED_NAME)
         return r.path === userDir
       }
       const seen = new Set()
@@ -621,10 +703,11 @@ export function scanFolderSettings(cwd, limits) {
         location(dotClaude)
       }
       for (const nested of findNestedDotClaude(realPath, realPath, scan)) location(nested)
-      const main = mainCheckoutDotClaude(realPath, scan)
-      if (main && !seen.has(main) && !isUserDir(main)) {
-        seen.add(main)
-        scanContentRoot(join(main, 'skills'), 'skills', scan)
+      for (const main of mainCheckouts(realPath, scan)) {
+        // Both as the git files write it and where that leads.
+        if (hasUnsettledName(main)) hard(scan, main, UNSETTLED_NAME)
+        realOf(main, scan)
+        location(join(main, '.claude'))
       }
     } catch (err) {
       // The scan must never throw into a launch path; an unfinished scan cannot be approved.
@@ -663,6 +746,7 @@ export function scanFolderSettings(cwd, limits) {
 const HEX64 = /^[0-9a-f]{64}$/
 
 function isRecord(r) {
+  if (r?.v === 3) return validCopyRecord(r)
   if (!r || typeof r !== 'object' || r.v !== FOLDER_TRUST_RECORD_VERSION) return false
   if (typeof r.path !== 'string' || r.path === '' || typeof r.trustedAt !== 'string') return false
   if (typeof r.digest !== 'string' || !HEX64.test(r.digest) || !Array.isArray(r.files)) return false
@@ -672,7 +756,8 @@ function isRecord(r) {
   return sha256Hex(canonicalJson(files)) === r.digest
 }
 
-/** Read the store; a missing, corrupt or other-version file yields no records. */
+/** Read validated records without proving worktrees. A failed proof must never
+ * erase a deny. Only a locked write may prune a positively obsolete identity. */
 export function loadFolderTrustRecords(filePath = folderTrustStorePath()) {
   if (!existsSync(filePath)) return []
   try {
@@ -681,8 +766,12 @@ export function loadFolderTrustRecords(filePath = folderTrustStorePath()) {
     const seen = new Set()
     const records = []
     for (const r of list) {
-      if (!isRecord(r) || seen.has(r.path)) continue
-      seen.add(r.path)
+      if (!isRecord(r) || seen.has(recordKey(r))) continue
+      seen.add(recordKey(r))
+      if (r.v === 3) {
+        records.push(r)
+        continue
+      }
       records.push({
         v: r.v,
         path: r.path,
@@ -1224,6 +1313,8 @@ function withStoreLock(storePath, fn) {
 // ── Cache (display only) ─────────────────────────────────────────────────
 
 const scanCache = new Map()
+// Scans without a copy review, for the status line only. Never shown as a review.
+const directCache = new Map()
 let cacheGeneration = 0
 
 /** Drop every cached scan. Called on any trust change so it takes effect at once. */
@@ -1231,6 +1322,7 @@ export function invalidateFolderTrustCache() {
   cacheGeneration += 1
   inflight.clear()
   scanCache.clear()
+  directCache.clear()
 }
 
 const freshHit = (realPath) => {
@@ -1245,7 +1337,7 @@ function scanCached(cwd, useCache) {
     if (hit) return hit
   }
   // A launch decision never reads the cache; its scan does feed it for display callers.
-  const scan = scanFolderSettings(cwd, DISPLAY_LIMITS)
+  const scan = scanFolderTrust(cwd, DISPLAY_LIMITS)
   scanCache.set(scan.realPath, { at: Date.now(), scan })
   return scan
 }
@@ -1355,7 +1447,7 @@ function pump(lane) {
     retire(lane, rec, workerError('WORKER_TIMEOUT', 'scan timed out'))
   }, timeoutMs)
   rec.w.ref() // a scan in flight keeps the process alive until it answers
-  rec.w.postMessage({ id: req.id, cwd: req.cwd, limits: req.limits })
+  rec.w.postMessage({ id: req.id, cwd: req.cwd, limits: req.limits, purpose: lane === launchLane ? 'launch' : 'display' })
 }
 
 /**
@@ -1371,7 +1463,7 @@ function scanInWorker(lane, cwd, limits) {
 }
 
 /** What a display caller sees for a scan that timed out: not reviewable, never trusted. */
-function incompleteScan(cwd, why, timedOut = true) {
+export function incompleteScan(cwd, why, timedOut = true) {
   const files = []
   return {
     realPath: resolveRealPath(cwd).path,
@@ -1409,7 +1501,7 @@ async function scanForDisplay(cwd) {
     const promise = scanInWorker(displayLane, cwd, DISPLAY_LIMITS)
       .catch((err) => (err?.code === 'WORKER_TIMEOUT'
         ? incompleteScan(cwd, `${TOO_LARGE} (the search took too long)`)
-        : scanFolderSettings(cwd, DISPLAY_LIMITS)))
+        : scanFolderTrust(cwd, DISPLAY_LIMITS)))
       .then((scan) => {
         // A trust change while this ran invalidated the cache: do not store a stale scan.
         if (generation === cacheGeneration) scanCache.set(scan.realPath, { at: Date.now(), scan })
@@ -1432,9 +1524,9 @@ async function scanForDisplay(cwd) {
  * @returns {Promise<{ status: 'trusted'|'untrusted', realPath: string, digest: string, summary: object }>}
  */
 export async function getFolderTrustStateForLaunch(cwd) {
-  // A folder with no trust record is untrusted whatever a scan would find: no scan.
+  // A plainly unrelated, unrecorded folder needs no walk. A possible copy does.
   const real = resolveRealPath(cwd)
-  if (real.error || !loadFolderTrustRecords().some((r) => r.path === real.path)) {
+  if (real.error || decideWithoutScan(cwd) === false) {
     const none = incompleteScan(cwd, FOLDER_TRUST_WARNING_PREFIX.notTrusted, false)
     return { status: 'untrusted', realPath: none.realPath, digest: none.digest, summary: none.summary }
   }
@@ -1445,22 +1537,19 @@ export async function getFolderTrustStateForLaunch(cwd) {
     if (err?.code === 'WORKER_UNAVAILABLE') {
       // The worker could not be created at all: scan here, with the display wall-clock
       // budget so a slow folder is incomplete (untrusted) rather than a stalled daemon.
-      scan = scanFolderSettings(cwd, DISPLAY_LIMITS)
+      scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: 'launch' })
     } else {
       // A timeout, a failed scan, or a worker that errored or exited mid-scan: not allowed.
       scan = incompleteScan(cwd, FOLDER_TRUST_WARNING_PREFIX.couldNotReview)
     }
   }
-  return { status: statusOf(scan), realPath: scan.realPath, digest: scan.digest, summary: scan.summary }
+  return resolveFolderTrust(cwd, { purpose: 'launch', scan })
 }
 
 /** The trust state of `cwd` for display, computed off-thread. Same shape as getFolderTrustState. */
 export async function getFolderTrustStateForDisplay(cwd) {
   const scan = await scanForDisplay(cwd)
-  return {
-    status: statusOf(scan), realPath: scan.realPath, digest: scan.digest, summary: scan.summary,
-    ...(scan.timedOut ? { timedOut: true } : {}),
-  }
+  return resolveFolderTrust(cwd, { scan })
 }
 
 /**
@@ -1471,25 +1560,19 @@ export function getFolderTrustStateIfCached(cwd) {
   const r = resolveRealPath(cwd)
   const hit = r.error ? null : freshHit(r.path)
   if (hit) {
-    return {
-      status: statusOf(hit), realPath: hit.realPath, digest: hit.digest, summary: hit.summary,
-      ...(hit.timedOut ? { timedOut: true } : {}),
-    }
+    return resolveFolderTrust(cwd, { scan: hit })
   }
   scanForDisplay(cwd).catch(() => {})
   return null
 }
 
 function statusOf(scan) {
-  // An incomplete scan never reads as trusted.
-  if (scan.hardIncomplete) return 'untrusted'
-  const record = loadFolderTrustRecords().find((r) => r.path === scan.realPath)
-  return record && record.digest === scan.digest ? 'trusted' : 'untrusted'
+  return resolveFolderTrust(scan.realPath, { scan }).status
 }
 
 /**
- * The trust state of `cwd`: `trusted` (a record matches the real path AND the
- * current digest) or `untrusted`. Nothing loads without `trusted`.
+ * The resolved trust state of `cwd`: direct approval or verified copy trust,
+ * otherwise `untrusted`. Nothing loads without `trusted`.
  *
  * @param {string} cwd
  * @param {{ cached?: boolean }} [opts] - `cached` reuses a scan up to 2 s old (display only)
@@ -1497,10 +1580,10 @@ function statusOf(scan) {
  */
 export function getFolderTrustState(cwd, { cached = false } = {}) {
   const scan = scanCached(cwd, cached)
-  return { status: statusOf(scan), realPath: scan.realPath, digest: scan.digest, summary: scan.summary }
+  return resolveFolderTrust(cwd, { scan })
 }
 
-/** True only when a record matches the current real path and digest. */
+/** True only when the resolver authorizes direct or verified copy trust. */
 export function isFolderTrusted(cwd, opts) {
   if (typeof cwd !== 'string' || cwd === '') return false
   return getFolderTrustState(cwd, opts).status === 'trusted'
@@ -1513,19 +1596,25 @@ export function isFolderTrusted(cwd, opts) {
  *
  * @param {string} cwd
  * @param {string} expectedDigest - the digest of the summary the owner saw
+ * @param {string} [expectedCopyDigest] - the separately reviewed copy-set digest
  */
-export async function trustFolder(cwd, expectedDigest) {
+export async function trustFolder(cwd, expectedDigest, expectedCopyDigest) {
   if (typeof cwd !== 'string' || cwd === '') return { ok: false, status: 'untrusted', code: 'FOLDER_TRUST_NOT_APPLIED', error: 'no folder' }
   return withStoreLock(folderTrustStorePath(), async () => {
-    const scan = scanFolderSettings(cwd, DISPLAY_LIMITS)
-    const base = { realPath: scan.realPath, digest: scan.digest, summary: scan.summary }
+    let scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: 'direct' })
+    // The copy walks are needed only to check and save a copy approval, and only when the
+    // reviewed files are still the same: this runs on the main thread.
+    if (expectedCopyDigest !== undefined && !scan.hardIncomplete && scan.digest === expectedDigest) {
+      scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: 'display' })
+    }
+    const base = resolveFolderTrust(cwd, { scan })
     if (scan.hardIncomplete) {
-      return { ok: false, status: 'untrusted', ...base, code: 'FOLDER_TRUST_UNTRUSTABLE', error: 'This folder could not be fully reviewed' }
+      return { ok: false, ...base, status: 'untrusted', code: 'FOLDER_TRUST_UNTRUSTABLE', error: 'This folder could not be fully reviewed' }
     }
-    if (typeof expectedDigest !== 'string' || expectedDigest !== scan.digest) {
-      return { ok: false, status: statusOf(scan), ...base, code: 'FOLDER_TRUST_CHANGED', error: 'The folder changed since it was reviewed' }
+    if (typeof expectedDigest !== 'string' || expectedDigest !== scan.digest || (expectedCopyDigest !== undefined && expectedCopyDigest !== scan.copyReview?.copySet.digest)) {
+      return { ok: false, ...base, status: statusOf(scan), code: 'FOLDER_TRUST_CHANGED', error: 'The folder changed since it was reviewed' }
     }
-    const records = loadFolderTrustRecords().filter((r) => r.path !== scan.realPath)
+    const records = loadFolderTrustRecords().filter((r) => r.path !== scan.realPath && !hasWorktreeDeny([r], scan.realPath, scan.proof))
     records.push({
       v: FOLDER_TRUST_RECORD_VERSION,
       path: scan.realPath,
@@ -1533,6 +1622,9 @@ export async function trustFolder(cwd, expectedDigest) {
       files: scan.files,
       trustedAt: new Date().toISOString(),
     })
+    if (expectedCopyDigest !== undefined && scan.copyReview?.copyRefusals.length === 0) {
+      records.push({ v: 3, kind: 'copyset', path: scan.realPath, directDigest: scan.digest, copyPolicy: scan.copyReview.copyPolicy, copySet: scan.copyReview.copySet })
+    }
     let warning
     try {
       saveFolderTrustRecords(records)
@@ -1543,26 +1635,30 @@ export async function trustFolder(cwd, expectedDigest) {
     } finally {
       invalidateFolderTrustCache()
     }
-    return { ok: true, status: 'trusted', ...base, ...(warning ? { warning } : {}) }
+    return { ok: true, ...resolveFolderTrust(cwd, { scan, records }), ...(warning ? { warning } : {}) }
   })
 }
 
-/** Remove any trust record for the folder. */
-export async function untrustFolder(cwd) {
+/** Revoke direct approval and save a deny in the same locked write, so no later check can
+ * bring trust back by itself. `scope: 'main'` revokes a main folder on behalf of a worktree:
+ * removing its approval already ends every copy, so it needs no deny. */
+export async function untrustFolder(cwd, { scope } = {}) {
   if (typeof cwd !== 'string' || cwd === '') return { ok: false, status: 'untrusted', code: 'FOLDER_TRUST_NOT_APPLIED', error: 'no folder' }
   return withStoreLock(folderTrustStorePath(), async () => {
     const rp = resolveRealPath(cwd)
     if (rp.error) return { ok: false, status: 'untrusted', code: 'FOLDER_TRUST_NOT_APPLIED', error: 'The folder could not be resolved' }
     const realPath = rp.path
     const before = loadFolderTrustRecords()
-    const after = before.filter((r) => r.path !== realPath)
+    const after = before.filter((r) => r.kind === 'deny' ? !denyRecordState(r).obsolete : r.path !== realPath)
+    if (scope !== 'main') {
+      const deny = denyFor(realPath)
+      if (!after.some((r) => recordKey(r) === recordKey(deny))) after.push(deny)
+    }
     try {
-      if (after.length !== before.length) saveFolderTrustRecords(after)
+      if (JSON.stringify(after) !== JSON.stringify(before)) saveFolderTrustRecords(after)
     } finally {
       invalidateFolderTrustCache()
     }
-    // No record remains for this path, so it is untrusted without a scan; whoever needs the
-    // folder's summary gets it from a display (worker) scan.
     return { ok: true, status: 'untrusted', realPath }
   })
 }
@@ -1585,10 +1681,16 @@ export function readTrustedProjectSettings(cwd) {
   if (typeof cwd !== 'string' || cwd === '') return null
   const rp = resolveRealPath(cwd)
   if (rp.error) return null
-  const state = getFolderTrustState(cwd, { cached: true })
-  if (state.status !== 'trusted') return null
-  const record = loadFolderTrustRecords().find((r) => r.path === rp.path)
+  const record = loadFolderTrustRecords().find((r) => r.v === 2 && r.path === rp.path)
   if (!record) return null
+  // Runs on the main thread, and only a direct approval counts here: no copy walk.
+  const kept = directCache.get(rp.path)
+  let scan = freshHit(rp.path) ?? (kept && Date.now() - kept.at <= SCAN_CACHE_TTL_MS ? kept.scan : null)
+  if (!scan) {
+    scan = scanFolderTrust(cwd, DISPLAY_LIMITS, { purpose: 'direct' })
+    directCache.set(rp.path, { at: Date.now(), scan })
+  }
+  if (resolveFolderTrust(cwd, { purpose: 'statusline', scan }).status !== 'trusted') return null
   const target = join(rp.path, '.claude', 'settings.json')
   const want = record.files.find((f) => f.path === target)?.sha256
   if (!want) return null
@@ -1599,12 +1701,12 @@ export function readTrustedProjectSettings(cwd) {
 
 /**
  * The trust status and real path to report after a change failed. A folder with no
- * record is untrusted without a scan; a recorded one is read from a display (worker) scan.
+ * record and no possible worktree proof is untrusted without a scan; others use a worker.
  * @returns {Promise<{ status: 'trusted'|'untrusted', realPath: string }>}
  */
 export async function getFolderTrustStatusForReply(cwd) {
   const r = resolveRealPath(cwd)
-  if (r.error || !loadFolderTrustRecords().some((rec) => rec.path === r.path)) return { status: 'untrusted', realPath: r.path }
+  if (r.error || decideWithoutScan(cwd) === false) return { status: 'untrusted', realPath: r.path }
   const state = await getFolderTrustStateForDisplay(cwd)
   return { status: state.status, realPath: state.realPath }
 }

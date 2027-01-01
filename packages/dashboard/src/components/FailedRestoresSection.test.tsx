@@ -18,6 +18,14 @@ import type { ServerFailedRestoresListMessage } from '@chroxy/protocol'
 import type { FailedRestoreHistoryView } from '../store/types'
 
 const state = {
+  failedRestoreNewThreadPending: null as { sessionId: string } | null,
+  failedRestoreNewThreadResult: null as { sourceSessionId: string; ok: boolean; message?: string } | null,
+  sendFailedRestoreNewThread: vi.fn(() => true),
+  serverCapabilities: {} as Record<string, boolean>,
+  failedRestoreActionPending: null as unknown,
+  failedRestoreActionAmbiguous: false,
+  failedRestoreActionResult: null as Record<string, unknown> | null,
+  sendFailedRestoreAction: vi.fn(() => true),
   failedRestores: null as ServerFailedRestoresListMessage | null,
   failedRestoresLoading: false,
   connectionPhase: 'connected' as string,
@@ -40,6 +48,12 @@ import { FailedRestoresSection } from './FailedRestoresSection'
 // This repo's RTL has no auto-cleanup — a leaked tree fails the NEXT file.
 afterEach(() => {
   cleanup()
+  state.failedRestoreNewThreadPending = null;
+  state.failedRestoreNewThreadResult = null;
+  state.serverCapabilities = {};
+  state.failedRestoreActionPending = null;
+  state.failedRestoreActionAmbiguous = false;
+  state.failedRestoreActionResult = null;
   state.failedRestores = null
   state.failedRestoresLoading = false
   state.connectionPhase = 'connected'
@@ -58,6 +72,7 @@ function snapshot(over: Partial<ServerFailedRestoresListMessage> = {}): ServerFa
     restores: [
       {
         sessionId: A,
+        failureId: 'displayed-generation',
         name: 'Nightly agent',
         provider: 'claude',
         cwd: '/srv/work/chroxy',
@@ -314,5 +329,213 @@ describe('FailedRestoresSection — View history (#8860)', () => {
     expect(screen.getByTestId(`failed-restore-history-error-${A}`).textContent).toBe('boom')
     fireEvent.click(screen.getByTestId(`failed-restore-history-more-${A}`))
     expect(state.requestFailedRestoreHistory).toHaveBeenCalledWith(A, true)
+  })
+})
+
+
+describe('#9956 recovery actions', () => {
+  it('gates Archive and Acknowledge on server support', () => {
+    state.failedRestores = snapshot()
+    const view = render(<FailedRestoresSection />)
+    expect(screen.queryByRole('button', { name: 'Archive Nightly agent' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Acknowledge Nightly agent' })).toBeNull()
+    state.serverCapabilities = { failedRestoreActions: true }
+    view.rerender(<FailedRestoresSection />)
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Nightly agent' }))
+    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('discard', { sessionId: A })
+    fireEvent.click(screen.getByRole('button', { name: 'Acknowledge Nightly agent' }))
+    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: A, failureId: 'displayed-generation' }] })
+  })
+
+  it('shows acknowledgement and disables Acknowledge while retaining history', () => {
+    state.serverCapabilities = { failedRestoreActions: true }
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.acknowledged = true
+    render(<FailedRestoresSection />)
+    expect(screen.getByText('Acknowledged')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
+    expect(screen.getByTestId(`failed-restore-history-toggle-${A}`)).toBeEnabled()
+  })
+
+  it('disables missing-locator Retry with an accessible explanation, confirms bulk archive and supports cancel', () => {
+    state.serverCapabilities = { failedRestoreActions: true }
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.errorCode = 'CODEX_NATIVE_LOCATOR_MISSING'
+    render(<FailedRestoresSection />)
+    const retry = screen.getByTestId(`failed-restore-retry-${A}`)
+    expect(retry).toBeDisabled()
+    expect(document.getElementById(retry.getAttribute('aria-describedby')!)?.textContent).toContain('no native resume locator')
+    fireEvent.click(retry)
+    expect(state.sendRetryFailedRestore).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Archive all unrecoverable' }))
+    expect(state.sendFailedRestoreAction).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('button', { name: 'Confirm archive all' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Archive all unrecoverable' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm archive all' }))
+    expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('discard', { all: true })
+  })
+
+  for (const code of ['FAILED_RESTORE_ARCHIVE_SKIPPED', 'FAILED_RESTORE_ARCHIVE_FAILED', 'FAILED_RESTORE_WORKTREE_KEPT', 'FAILED_RESTORE_PERSIST_FAILED']) {
+    it(`explains kept entries and ${code}`, () => {
+      state.serverCapabilities = { failedRestoreActions: true }
+      state.failedRestores = snapshot()
+      state.failedRestoreActionResult = { action: 'discard', ok: false, count: 1, kept: 2, code }
+      render(<FailedRestoresSection />)
+      expect(screen.getByRole('status').textContent).toContain('2 kept parked')
+      expect(screen.getByRole('status').textContent).toContain(code)
+      expect(screen.getByRole('status').textContent).not.toContain('undefined')
+    })
+  }
+
+  it('disables recovery actions offline and while an action is pending', () => {
+    state.serverCapabilities = { failedRestoreActions: true }
+    state.failedRestores = snapshot()
+    state.connectionPhase = 'disconnected'
+    const view = render(<FailedRestoresSection />)
+    expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
+    state.connectionPhase = 'connected'
+    state.failedRestoreActionPending = { action: 'discard', all: true }
+    view.rerender(<FailedRestoresSection />)
+    expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
+  })
+})
+
+it('explains that the archive is full and disables actions until ambiguity is cleared', () => {
+  state.serverCapabilities = { failedRestoreActions: true }
+  state.failedRestores = snapshot()
+  state.failedRestoreActionResult = { action: 'discard', ok: false, count: 25, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' }
+  const view = render(<FailedRestoresSection />)
+  expect(screen.getByRole('status')).toHaveTextContent('archive is full')
+  state.failedRestoreActionAmbiguous = true
+  view.rerender(<FailedRestoresSection />)
+  expect(screen.getByRole('button', { name: 'Archive Nightly agent' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Acknowledge Nightly agent' })).toBeDisabled()
+})
+
+it('sends the displayed row generation when another client has already retried it', () => {
+  state.serverCapabilities = { failedRestoreActions: true }
+  state.failedRestores = snapshot()
+  render(<FailedRestoresSection />)
+  // This client's roster has not received the sibling client's new failure yet.
+  const otherClientFailure = { sessionId: A, failureId: 'replacement-generation' }
+  fireEvent.click(screen.getByRole('button', { name: 'Acknowledge Nightly agent' }))
+  expect(state.sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', {
+    targets: [{ sessionId: otherClientFailure.sessionId, failureId: 'displayed-generation' }],
+  })
+})
+
+
+describe('failed restore new thread', () => {
+  function show() {
+    state.failedRestores = snapshot();
+    state.serverCapabilities = { failedRestoreNewThreadV1: true };
+    return render(<FailedRestoresSection />);
+  }
+  it('hides the control without the capability', () => {
+    state.failedRestores = snapshot();
+    state.serverCapabilities = { failedRestoreActions: true };
+    render(<FailedRestoresSection />);
+    expect(screen.queryByRole('button', { name: 'Start a new thread' })).toBeNull();
+  });
+  for (const includeTranscript of [false, true]) {
+    it(`confirms with transcript ${includeTranscript}, default off`, () => {
+      show();
+      fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+      expect(screen.getByText(/same folder, with the same provider and model/)).toBeTruthy();
+      expect(screen.getByText(/failed entry stays in the list/)).toBeTruthy();
+      const checkbox = screen.getByRole('checkbox', { name: "Send the old conversation's transcript with my first message" }) as HTMLInputElement;
+      expect(checkbox.checked).toBe(false);
+      if (includeTranscript) fireEvent.click(checkbox);
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm new thread' }));
+      expect(state.sendFailedRestoreNewThread).toHaveBeenCalledWith(A, 'displayed-generation', includeTranscript);
+      expect(screen.queryByRole('checkbox')).toBeNull();
+    });
+  }
+  it('disables the action during a pending request and shows a refusal inline', () => {
+    state.failedRestoreNewThreadPending = { sessionId: A };
+    const view = show();
+    expect((screen.getByRole('button', { name: 'Start a new thread' }) as HTMLButtonElement).disabled).toBe(true);
+    state.failedRestoreNewThreadPending = null;
+    state.failedRestoreNewThreadResult = { sourceSessionId: A, ok: false, message: 'The directory no longer exists.' };
+    view.rerender(<FailedRestoresSection />);
+    expect(screen.getByRole('alert').textContent).toContain('The directory no longer exists.');
+  });
+  it('disables a worktree-backed row with an accessible explanation', () => {
+    state.failedRestores = snapshot();
+    state.failedRestores.restores![0]!.worktreeBacked = true;
+    state.serverCapabilities = { failedRestoreNewThreadV1: true };
+    render(<FailedRestoresSection />);
+    const button = screen.getByRole('button', { name: 'Start a new thread' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    const explanation = document.getElementById(button.getAttribute('aria-describedby')!);
+    expect(explanation?.textContent).toBe('This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.');
+    fireEvent.click(button);
+    expect(screen.queryByRole('button', { name: 'Confirm new thread' })).toBeNull();
+    expect(state.sendFailedRestoreNewThread).not.toHaveBeenCalled();
+  });
+  it('closes an open confirmation if the refreshed row is worktree-backed', () => {
+    const view = show();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    state.failedRestores!.restores![0]!.worktreeBacked = true;
+    view.rerender(<FailedRestoresSection />);
+    expect(screen.queryByRole('button', { name: 'Confirm new thread' })).toBeNull();
+    expect(state.sendFailedRestoreNewThread).not.toHaveBeenCalled();
+  });
+  it('closes a stale confirmation when the failure generation changes', () => {
+    const view = show();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    fireEvent.click(screen.getByRole('checkbox'));
+    state.failedRestores = snapshot();
+    state.failedRestores.restores![0]!.failureId = 'replacement-generation';
+    view.rerender(<FailedRestoresSection />);
+    expect(screen.queryByRole('button', { name: 'Confirm new thread' })).toBeNull();
+    expect(state.sendFailedRestoreNewThread).not.toHaveBeenCalled();
+  });
+  it('cancel and reopen resets transcript consent', () => {
+    show();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new thread' }));
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+  });
+});
+
+describe('automatic archive capacity note (#10293)', () => {
+  const note = 'Automatic archiving reached its limit. This restore stayed parked.'
+
+  it('shows a quiet accessible row note only with confirmed automatic archive_full evidence', () => {
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.automaticArchiveReason = 'archive_full'
+    render(<FailedRestoresSection />)
+    expect(screen.getByRole('note')).toHaveTextContent(note)
+    expect(screen.getByRole('note')).toHaveClass('fr-empty')
+    expect(screen.getByRole('note').closest('li')).toBe(screen.getByTestId(`failed-restore-${A}`))
+    expect(screen.getByRole('note')).toBeVisible()
+  })
+
+  for (const value of [undefined, 'archive_busy', 'archive_record_too_large', 'failed', 'unknown']) {
+    it(`does not infer a capacity note from ${value} or a bulk archive_full reply`, () => {
+      state.serverCapabilities = { failedRestoreActions: true }
+      state.failedRestores = snapshot()
+      // Non-enum values can only come from an older/unvalidated wire payload.
+      Object.assign(state.failedRestores.restores[0]!, { automaticArchiveReason: value })
+      state.failedRestoreActionResult = { action: 'discard', ok: false, count: 0, kept: 100, reason: 'archive_full' }
+      render(<FailedRestoresSection />)
+      expect(screen.queryByText(note)).toBeNull()
+      expect(screen.queryByRole('note')).toBeNull()
+    })
+  }
+
+  it('removes the note when a refreshed row has no automatic capacity evidence', () => {
+    state.failedRestores = snapshot()
+    state.failedRestores.restores[0]!.automaticArchiveReason = 'archive_full'
+    const view = render(<FailedRestoresSection />)
+    expect(screen.getByRole('note')).toHaveTextContent(note)
+    state.failedRestores = snapshot()
+    view.rerender(<FailedRestoresSection />)
+    expect(screen.queryByText(note)).toBeNull()
   })
 })

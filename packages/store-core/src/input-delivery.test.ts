@@ -6,6 +6,9 @@ import {
   cancelInputDelivery,
   canRestoreNotSent,
   restorableNotSentIds,
+  isDeliveryUncertain,
+  uncertainDeliveryIds,
+  resolveUncertainDeliveries,
   isRetrySafeNotDispatched,
   rejectInputDeliveryForConflict,
 } from './input-delivery'
@@ -269,6 +272,87 @@ for (const status of ['accepted', 'queued', 'duplicate'] as const) {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true, dedupScope: 'process',
       })
       expect(after).toBe(before)
+    })
+  }
+}
+
+
+describe('uncertain delivery notice (#10324)', () => {
+  for (const reason of ['turn_start_uncertain', 'connection_lost', 'dispatch_threw', 'provider_admission_uncertain', undefined]) {
+    it(`shows final uncertainty (${reason}) without offering recovery`, () => {
+      const records = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'u1',
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+      })
+      expect(isDeliveryUncertain(records.u1)).toBe(true)
+      expect([...uncertainDeliveryIds(records)]).toEqual(['u1'])
+      expect(isRetrySafeNotDispatched(records.u1)).toBe(false)
+      expect(canRestoreNotSent(records.u1)).toBe(false)
+    })
+  }
+  for (const reason of ['admission_pending', 'stopped_before_ack']) {
+    it(`hides ${reason}`, () => {
+      const records = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'u1',
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+      })
+      expect(isDeliveryUncertain(records.u1)).toBe(false)
+    })
+  }
+})
+
+
+describe('stopped input retransmission (#10354)', () => {
+  for (const attempt of [undefined, 1]) {
+    it(`preserves deliberate Stop suppression on a same-attempt uncertain re-ack (attempt=${attempt})`, () => {
+      const ack = { type: 'input_ack', sessionId: 's1', clientMessageId: 'stopped', attempt,
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' }
+      let records = applyInputAcknowledgement({}, { ...ack, reason: 'stopped_before_ack' })
+      records = applyInputAcknowledgement(records, { ...ack, reason: 'delivery_uncertain' })
+      expect(records.stopped.reason).toBe('stopped_before_ack')
+      expect(isDeliveryUncertain(records.stopped)).toBe(false)
+      expect(canRestoreNotSent(records.stopped)).toBe(false)
+      expect(records.stopped.retrySafe).toBe(false)
+      records = applyInputAcknowledgement(records, { ...ack, attempt: 2, reason: 'turn_start_uncertain' })
+      expect(isDeliveryUncertain(records.stopped)).toBe(true)
+    })
+  }
+})
+
+describe('replayed delivery proof (#10362)', () => {
+  for (const replay of [{ replayed: true }, { historySeq: 7 }]) {
+    it(`resolves exact result only, monotonically (${JSON.stringify(replay)})`, () => {
+      const uncertain = (id: string) => applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: id, attempt: 1,
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process',
+      })
+      const records = { ...uncertain('old'), ...uncertain('new') }
+      for (const clientMessageId of [undefined, '', 'peer']) {
+        expect(resolveUncertainDeliveries(records, { type: 'result', clientMessageId, ...replay })).toBe(records)
+      }
+      const resolved = resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'old', attempt: 1, ...replay })!
+      expect(resolved.old.uncertainResolved).toBe(true)
+      expect(resolved.new).toBe(records.new)
+      expect(resolved.old.retrySafe).toBe(false)
+      expect(resolveUncertainDeliveries(resolved, { type: 'result', clientMessageId: 'old', attempt: 1, ...replay })).toBe(resolved)
+      expect(resolveUncertainDeliveries(resolved, { type: 'result', ...replay })).toBe(resolved)
+    })
+  }
+})
+
+for (const replay of [{ replayed: true }, { historySeq: 7 }]) {
+  for (const attempt of [11, undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    it(`replayed result requires the current dispatch attempt (${JSON.stringify(replay)}, attempt=${attempt})`, () => {
+      const records = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'reused', attempt: 12,
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process',
+      })
+      expect(resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'reused', attempt, ...replay })).toBe(records)
+      const resolved = resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'reused', attempt: 12, ...replay })!
+      expect(resolved.reused.uncertainResolved).toBe(true)
+      expect(resolved.reused.retrySafe).toBe(false)
+      // Old clients/servers still get live exact-id resolution.
+      expect(resolveUncertainDeliveries(records, { type: 'result', clientMessageId: 'reused' })!.reused.uncertainResolved).toBe(true)
     })
   }
 }

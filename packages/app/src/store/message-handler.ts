@@ -1,4 +1,5 @@
-import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
+import { InputStatusRecovery } from '@chroxy/store-core';
+import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, folderTrustNoticeFromReply, folderTrustNoticeAfterFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -25,6 +26,7 @@ import {
 } from '../utils/crypto';
 import { registerForPushNotifications } from '../notifications';
 import { stripAnsi, filterThinking, nextMessageId } from './utils';
+import { appendServerError, isRestoreFailureSummary } from '../utils/restoreFailureNotices';
 import {
   resolveSessionId,
   handleUserInput as sharedUserInput,
@@ -211,6 +213,7 @@ import {
   mergePermissionModesByProvider,
   // #9035 — a refused input resolves its delivery record so the composer restores it.
   rejectInputDeliveryForConflict,
+  utf16Prefix,
 } from '@chroxy/store-core';
 import type {
   DeltaFlusher,
@@ -352,8 +355,8 @@ interface MessageHandlerContext extends EncryptionContext {
 
   // #10054 — sessions with turn activity since their last live `result`
   // (any stream, tool, message, prompt or busy frame, or a busy session_list
-  // entry). The
-  // next live `result` consumes the mark and raises "Task completed" for a
+  // entry). Removal retires the mark so a reused ID starts clean (#10062).
+  // The next live `result` consumes the mark and raises "Task completed" for a
   // background session. Not `isIdle`: the server broadcasts
   // session_activity(isBusy: false) just before `result`, and
   // `streamingMessageId` is already cleared by stream_end. Not just a response
@@ -410,6 +413,8 @@ interface MessageHandlerContext extends EncryptionContext {
   // provider / slash-command / agent lists, so the connect-time list_* request
   // round trip is skipped (in BOTH the eager and discrete key-exchange paths).
   serverWillBootstrap: boolean;
+  /** The first valid roster after auth starts a fresh restore-notice snapshot. */
+  awaitingRestoreFailureRefresh: boolean;
 }
 
 function createDefaultContext(): MessageHandlerContext {
@@ -446,6 +451,7 @@ function createDefaultContext(): MessageHandlerContext {
     lastLatencyLogAt: 0,
     messageQueue: [],
     serverWillBootstrap: false,
+    awaitingRestoreFailureRefresh: false,
   };
   ctx.heartbeat = createHeartbeatController({
     wsSend,
@@ -468,6 +474,12 @@ function createDefaultContext(): MessageHandlerContext {
 }
 
 let _ctx: MessageHandlerContext = createDefaultContext();
+
+// Session IDs can be reused after a full roster reset. A reconnect that
+// retains the roster must also retain the marks for its live turns.
+export function clearPendingCompletionMarks(): void {
+  _ctx.liveTurnSessions.clear();
+}
 
 /**
  * Reset all resettable handler state to defaults.
@@ -1718,9 +1730,13 @@ const _dispatchAdapter: ClientStoreAdapter<SessionState> = {
       recoverable: opts?.recoverable ?? true,
       timestamp: Date.now(),
       ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+      ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
     };
+    // #10322: a summary from this connection replaces the old snapshot itself, so a
+    // later roster must not treat it as stale (e.g. after a rejected first roster).
+    if (isRestoreFailureSummary(serverError)) _ctx.awaitingRestoreFailureRefresh = false;
     getStore().setState((state: ConnectionState) => ({
-      serverErrors: [...state.serverErrors, serverError].slice(-10),
+      serverErrors: appendServerError(state.serverErrors, serverError),
     }));
     useNotificationStore.getState().addServerError(serverError);
   },
@@ -1771,8 +1787,8 @@ function truncateInput(input: Record<string, unknown>): string {
     str(input.content) ??
     str(input.query) ??
     '';
-  if (preview.length > 120) return preview.slice(0, 117) + '...';
-  return preview || JSON.stringify(input).slice(0, 120);
+  if (preview.length > 120) return utf16Prefix(preview, 117) + '...';
+  return preview || utf16Prefix(JSON.stringify(input), 120);
 }
 
 // ---------------------------------------------------------------------------
@@ -2318,6 +2334,8 @@ function endQuestionCard(toolUseId: string, kind: 'superseded' | 'notDelivered',
  * module-level helpers (updateSession, updateActiveSession, nextMessageId, etc).
  * The few variables that were closured in connect() are accessed via _connectionContext.
  */
+const inputStatusRecoveries = new WeakMap<WebSocket, InputStatusRecovery>();
+
 export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
   // #7519 — one dispatched frame, one provenance scope. Every append the frame
   // causes (through ANY handler, including ones added later) is recorded by
@@ -2333,6 +2351,17 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
   beginReplayFrame(raw);
   try {
     dispatchFrame(raw, ctxOverride, encryptedFrame);
+    const ctx = ctxOverride ?? _connectionContext;
+    if (ctx?.socket && isWireMessage(raw)) {
+      let recovery = inputStatusRecoveries.get(ctx.socket);
+      if (!recovery) {
+        recovery = new InputStatusRecovery();
+        inputStatusRecoveries.set(ctx.socket, recovery);
+      }
+      for (const query of recovery.afterFrame(raw, getStore().getState().sessionStates)) {
+        wsSend(ctx.socket, query);
+      }
+    }
   } finally {
     endReplayFrame();
   }
@@ -2503,6 +2532,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (ctx.isReconnect) {
         set(connectedState);
       } else {
+        clearPendingCompletionMarks();
         set({
           ...connectedState,
           terminalBuffer: '',
@@ -2595,6 +2625,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         break;
       }
       ctx.authReceived = true;
+      _ctx.awaitingRestoreFailureRefresh = true;
       // #9940 — record what this connection requires, so isEncryptionReadyForSend
       // can tell "plaintext is expected" from "the handshake is still in flight".
       _ctx.encryptionRequired = auth.encryption === 'required';
@@ -2866,6 +2897,18 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         initialActiveId,
       );
       if (!patches) break;
+      if (_ctx.awaitingRestoreFailureRefresh) {
+        _ctx.awaitingRestoreFailureRefresh = false;
+        // #10322: sendPostAuthInfo sends session_list BEFORE its restore notices
+        // (one summary, one individual, or nothing). Retire the old coded snapshot
+        // here, even with no active session/history replay. Later lists and live
+        // failures are not refresh boundaries. Device acknowledgements stay intact.
+        // Touch the stores only when a summary is present (no new state otherwise).
+        const withoutSummaries = (errors: ServerError[] | undefined) =>
+          errors?.some(isRestoreFailureSummary) ? { serverErrors: errors.filter((e) => !isRestoreFailureSummary(e)) } : {};
+        set((state) => withoutSummaries(state.serverErrors));
+        useNotificationStore.setState((state) => withoutSummaries(state.serverErrors));
+      }
       const {
         sessionList,
         removedIds,
@@ -2897,6 +2940,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       }
       // GC persisted messages for sessions that dropped out of the list
       for (const prevId of removedIds) {
+        _ctx.liveTurnSessions.delete(prevId);
         void clearPersistedSession(prevId);
         // #7456 — and the store-core replay state keyed to the same id. The
         // prune drops `sessionStates[prevId]` and its persisted messages just
@@ -4694,6 +4738,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       Alert.alert('Session Closed', `Session "${name}" was closed due to inactivity.`);
       if (timeoutSessionId) {
         // Clean up sessionStates entry for the destroyed session (#816)
+        _ctx.liveTurnSessions.delete(timeoutSessionId);
         const { sessionStates, sessions } = get();
         const newStates = { ...sessionStates };
         delete newStates[timeoutSessionId];
@@ -4722,7 +4767,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // switch, so a session that appears later gets its entry then.
       const parsed = folderTrustEntryFromFrame(msg as unknown as Parameters<typeof folderTrustEntryFromFrame>[0]);
       if (!parsed) break;
-      updateSession(parsed.sessionId, () => ({ folderTrust: parsed.entry }));
+      // A note about this session's state ends when a later frame changes its status or `via`.
+      updateSession(parsed.sessionId, (ss) => ({
+        folderTrust: parsed.entry,
+        ...(ss.folderTrustNotice ? { folderTrustNotice: folderTrustNoticeAfterFrame(ss.folderTrustNotice, parsed.entry) } : {}),
+      }));
       break;
     }
 
@@ -4732,12 +4781,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // a success clears the last one. Matched by `requestId`, so a reply never
       // settles a newer request of the same session; a reply without one falls back
       // to the session it names.
-      const reply = msg as unknown as { requestId?: string; sessionId?: string; ok?: boolean; error?: string };
+      const reply = msg as unknown as { requestId?: string; sessionId?: string; ok?: boolean; error?: string; directWorktrees?: string[] };
       const settled = findFolderTrustReplySession(trustPendingBySession(), reply);
       if (!settled) break;
       updateSession(settled, () => ({
         folderTrustPendingRequestId: null,
         folderTrustError: reply.ok === true ? null : (reply.error || FOLDER_TRUST_FALLBACK_ERROR),
+        // Stopping trust in a main folder leaves worktrees that were approved on their own: say which.
+        folderTrustNotice: reply.ok === true ? folderTrustNoticeFromReply(reply.directWorktrees) : null,
       }));
       break;
     }

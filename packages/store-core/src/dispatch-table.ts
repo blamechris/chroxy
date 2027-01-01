@@ -47,6 +47,7 @@
  * same per-entry narrowing without pulling the whole protocol in.
  */
 
+import { hasUnresolvedUncertainDeliveries, resolveUncertainDeliveries } from './input-delivery'
 import { inputAttempt, applyAttemptState } from './input-attempt'
 import type {
   ChatMessage,
@@ -532,7 +533,7 @@ export interface ClientStoreAdapter<S extends DispatchSessionBase, Flat = Record
    */
   addServerError?(
     message: string,
-    opts?: { category?: ServerErrorCategory; sessionId?: string; recoverable?: boolean },
+    opts?: { category?: ServerErrorCategory; sessionId?: string; recoverable?: boolean; errorCode?: string },
   ): void
   /**
    * Surface a low-priority INFO notification (#5618 Batch 3). Used by
@@ -2054,6 +2055,7 @@ function dispatchSessionRestoreFailed<S extends DispatchSessionBase>(
     category: 'session',
     recoverable: true,
     ...(r.sessionId ? { sessionId: r.sessionId } : {}),
+    ...(r.errorCode ? { errorCode: r.errorCode } : {}),
   })
   // eslint-disable-next-line no-console
   console.warn('[session_restore_failed]', {
@@ -3272,6 +3274,10 @@ export const DISPATCH_TABLE_TYPES: readonly DispatchMessageType[] = [
   'terminal_output',
 ]
 
+// Both events can resolve exact-id delivery on replay; results also require a matching
+// dispatch attempt. Only results are persisted by the server.
+const DELIVERY_RESOLUTION_EVENTS = new Set(['stream_start', 'result'])
+
 /**
  * Run a message through the shared table.
  *
@@ -3288,6 +3294,17 @@ export function runDispatch<S extends DispatchSessionBase>(
 ): boolean {
   const type = msg.type
   if (typeof type !== 'string') return false
+  // Observe correlation even when rendering/cost bookkeeping belongs to a client.
+  if (DELIVERY_RESOLUTION_EVENTS.has(type)) {
+    const sessionId = resolveSessionId(msg, adapter.getActiveSessionId())
+    if (sessionId && adapter.hasSession(sessionId)) {
+      adapter.updateSession(sessionId, ss => {
+        if (!hasUnresolvedUncertainDeliveries(ss.inputDeliveries)) return {}
+        const inputDeliveries = resolveUncertainDeliveries(ss.inputDeliveries, msg)
+        return inputDeliveries === ss.inputDeliveries ? {} : { inputDeliveries } as Partial<S>
+      })
+    }
+  }
   if (!Object.prototype.hasOwnProperty.call(table, type)) return false
   const handler = table[type as DispatchMessageType] as DispatchHandler<DispatchMessageType, S>
   // A handler returning `false` DECLINES — fall through to the caller's switch.

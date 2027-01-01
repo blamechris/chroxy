@@ -1,3 +1,4 @@
+import { InputStatusRecovery } from '@chroxy/store-core';
 import { routeDirectoryListing } from './directory-listing-requests';
 import { retirePendingPlaceholder, holdsUnackedFakedTurn, markOwnQueuedOnInterruptedResult } from '@chroxy/store-core';
 import { settleMcpResourceRead } from './mcp-resource-reads';
@@ -20,6 +21,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureC
  */
 import {
   consoleAlert, noopHaptic, noopPush, createStorageAdapter,
+  utf16Prefix,
   resolveSessionId,
   handleUserInput as sharedUserInput,
   handleMessage as sharedMessageHandler,
@@ -234,6 +236,8 @@ import {
   rejectInputDeliveryForConflict,
   // Per-folder trust: shared with the mobile app.
   folderTrustEntryFromFrame,
+  folderTrustNoticeFromReply,
+  folderTrustNoticeAfterFrame,
   findFolderTrustReplySession,
   findFolderTrustErrorSession,
   FOLDER_TRUST_FALLBACK_ERROR,
@@ -613,27 +617,16 @@ export function _testTrustGrantPendingSize(): number {
 // #6999 — in-flight add_mcp_server / remove_mcp_server tracking.
 // ---------------------------------------------------------------------------
 //
-// Unlike set_model / set_permission_mode / set_thinking_level (which reply
-// with either a `*_changed` broadcast XOR a matching `error`), add_mcp_server
-// and remove_mcp_server have NO dedicated result type at all — #6974/#6998
-// deliberately shipped none; the re-emitted `mcp_servers` list IS the ack.
-// For an add that is the ordinary broadcast (the name appears). A successful
-// remove can leave the name in the list (removing the in-effect definition
-// promotes the one it shadowed; removing a shadowed one changes nothing), so
-// the daemon also sends the requesting socket its own copy of the list stamped
-// with the request's `requestId`, and that stamp resolves the op. So a caller (the add-server form / a remove button) needs a bounded
-// three-way resolution, armed per requestId:
+// A list describes the whole session. A blocked replacement can already be
+// present, and a successful removal can leave the name unchanged. Daemons
+// advertising mcpServerOpRequestIdV1 stamp a requester-only copy on either
+// success. The add form / remove button settle once per requestId:
 //   1. a matching `error` envelope arrives → the write was rejected
 //      (validation, MCP_CONFIG_FORBIDDEN_NON_PRIMARY_CLIENT, EXISTS,
 //      TRUST_DENIED, UNSUPPORTED, NOT_FOUND, ...).
 //   2. an `mcp_servers` message arrives that acknowledges the request →
-//      success. Either it carries the op's own `requestId` (the stamped copy a
-//      successful remove produces), or it is a broadcast for the target
-//      session whose server list now satisfies the requested change (name
-//      present for add, absent for remove — the latter also covers a daemon
-//      that does not stamp). Checked directly against the RAW wire payload
-//      in `handleMessage`, BEFORE the shared dispatch table (#5556) applies it
-//      as a session patch — so this never races the patch application.
+//      success via its own stamp. Only legacy daemons need inference from
+//      the session's list (name present for add, absent for remove).
 //   3. neither arrives within MCP_SERVER_OP_TIMEOUT_MS → a bounded timeout,
 //      mirroring the git one-shot pattern (#6953/#6954) so a hung request
 //      can't leave a submit button's spinner stuck forever. A matching MCP
@@ -745,16 +738,6 @@ export function armMcpServerOpCallback(
   }
   _pendingMcpServerOps.set(requestId, { ...entry, callback, trustDeadlines: new Map() });
   _armMcpServerOpTimer(requestId);
-}
-
-/**
- * Resolve the op whose `requestId` the daemon echoed on an `mcp_servers` copy
- * (the acknowledgement of a successful remove). A stamp matching no pending op
- * (already resolved, timed out, evicted, or not ours) is a no-op.
- */
-function _resolveMcpServerOpFromStamp(rawRequestId: unknown): void {
-  if (typeof rawRequestId !== 'string' || rawRequestId.length === 0) return;
-  _resolvePendingMcpServerOp(rawRequestId, { ok: true });
 }
 
 function _resolvePendingMcpServerOp(requestId: string, result: McpServerOpResult): void {
@@ -2772,12 +2755,6 @@ function noteCreateRefusal(get: MsgGet, set: MsgSet, msg: Record<string, unknown
 }
 
 function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
-  // #9740: the daemon echoes a create's id on the switch that confirms it, which
-  // ends that create's "in flight" (a later id-less error is not its failure).
-  if (typeof msg.requestId === 'string') {
-    const confirmed = afterCreateConfirmed(get(), msg.requestId);
-    if (confirmed) set(confirmed);
-  }
   const switched = sharedSessionSwitched(msg);
   if (!switched) return;
   const { newSessionId: sessionId, conversationId: switchConvId } = switched;
@@ -2828,6 +2805,9 @@ function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: M
     }
     const ss = sessionStates[sessionId];
     return {
+      // A create is confirmed only by its echoed request id and valid session id.
+      // Publish alongside the active session, after its preset seed is available.
+      ...(typeof msg.requestId === 'string' ? afterCreateConfirmed(state, msg.requestId, sessionId) : null),
       activeSessionId: sessionId,
       ...(activeChanges ? createEmptySessionPanels() : {}),
       sessionStates,
@@ -3255,7 +3235,7 @@ function handleToolResult(msg: Record<string, unknown>, get: MsgGet, set: MsgSet
   if (result.resultText) {
     const text = unwrapToolResultText(result.resultText);
     const preview = text.length > 500
-      ? text.slice(0, 500) + '...'
+      ? utf16Prefix(text, 500) + '...'
       : text;
     appendTerminalDataForSession(get, msg, `\x1b[2m${preview}\x1b[0m\r\n`);
   }
@@ -5101,6 +5081,8 @@ const HANDLERS: Record<string, Handler> = {
  * module-level helpers (updateSession, updateActiveSession, nextMessageId, etc).
  * The few variables that were closured in connect() are accessed via _connectionContext.
  */
+const inputStatusRecoveries = new WeakMap<WebSocket, InputStatusRecovery>();
+
 export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
   // #7519 — one dispatched frame, one provenance scope. Every append the frame
   // causes (through ANY handler, including ones added later) is recorded by
@@ -5116,6 +5098,17 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
   beginReplayFrame(raw);
   try {
     dispatchFrame(raw, ctxOverride, encryptedFrame);
+    const ctx = ctxOverride ?? _connectionContext;
+    if (ctx?.socket && isWireMessage(raw)) {
+      let recovery = inputStatusRecoveries.get(ctx.socket);
+      if (!recovery) {
+        recovery = new InputStatusRecovery();
+        inputStatusRecoveries.set(ctx.socket, recovery);
+      }
+      for (const query of recovery.afterFrame(raw, getStore().getState().sessionStates)) {
+        wsSend(ctx.socket, query);
+      }
+    }
   } finally {
     endReplayFrame();
   }
@@ -5220,23 +5213,23 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     _updateMcpServerOpTrustWait(msg, resolveSessionId(msg, get().activeSessionId));
   }
 
-  // #6999 — add_mcp_server / remove_mcp_server have no dedicated result type;
-  // the re-emitted mcp_servers list IS the ack (#6974/#6998). Resolve any
-  // in-flight op off the RAW wire payload before the shared dispatch table
-  // (immediately below) applies it as a session patch, so this never races
-  // that application either way. A copy stamped with a pending op's requestId
-  // resolves that op directly (#8561: a successful remove can leave the name
-  // in the list); the list-derived check below still serves add_mcp_server.
+  // Resolve receipts before applying the full list as a session patch.
   if (msg.type === 'mcp_servers') {
     // The ordinary broadcast may already have settled the remove callback and
     // unmounted its row. Keep this requester-only caveat at panel level.
     const warning = (msg as { warning?: unknown }).warning;
-    const warningSessionId = resolveSessionId(msg, get().activeSessionId);
-    if (typeof warning === 'string' && warning.length > 0 && warningSessionId) {
-      set({ mcpConfigWarnings: { ...get().mcpConfigWarnings, [warningSessionId]: warning } });
+    const sessionId = resolveSessionId(msg, get().activeSessionId);
+    if (typeof warning === 'string' && warning.length > 0 && sessionId) {
+      set({ mcpConfigWarnings: { ...get().mcpConfigWarnings, [sessionId]: warning } });
     }
-    _resolveMcpServerOpFromStamp((msg as { requestId?: unknown }).requestId);
-    _resolveMcpServerOpsFromBroadcast(resolveSessionId(msg, get().activeSessionId), (msg as { servers?: unknown }).servers);
+    // Broadcasts, subscription snapshots and other requests' receipts can
+    // all include the same row mid-operation. Still render every update.
+    const requestId = (msg as { requestId?: unknown }).requestId;
+    if (typeof requestId === 'string' && requestId.length > 0) {
+      _resolvePendingMcpServerOp(requestId, { ok: true });
+    } else if (get().serverCapabilities?.mcpServerOpRequestIdV1 !== true) {
+      _resolveMcpServerOpsFromBroadcast(sessionId, (msg as { servers?: unknown }).servers);
+    }
   }
 
   // #5556 — shared dispatch table first. A hit handles the message and
@@ -5261,8 +5254,42 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     return;
   }
 
+  const newThreadPending = get().failedRestoreNewThreadPending;
+  if (newThreadPending && msg.requestId === newThreadPending.requestId && ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type)) {
+    set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: {
+      sourceSessionId: newThreadPending.sessionId, ok: false,
+      code: typeof msg.code === 'string' ? msg.code : msg.type,
+      message: typeof msg.message === 'string' ? msg.message : 'Could not start a new thread.',
+    } });
+    return;
+  }
+
+  const failedRestorePending = get().failedRestoreActionPending;
+  const recoveryError = ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type);
+  const actionError = failedRestorePending && msg.requestId === failedRestorePending.requestId && recoveryError;
+  if (recoveryError && (get().failedRestoresLoading || actionError)) {
+    set({ failedRestoresLoading: false });
+    if (msg.type === 'rate_limited') {
+      const delay = typeof msg.retryAfterMs === 'number' && Number.isFinite(msg.retryAfterMs) ? Math.max(0, msg.retryAfterMs) : 1000;
+      const socket = get().socket;
+      set({ failedRestoresRetryAt: Date.now() + delay });
+      setTimeout(() => { if (get().socket === socket) get().requestFailedRestores(); }, delay);
+    }
+  }
+  if (actionError) {
+    set({ failedRestoreActionPending: null, failedRestoreActionResult: {
+      action: failedRestorePending.action, ok: false,
+      count: failedRestorePending.totals?.count ?? 0, kept: failedRestorePending.totals?.kept ?? 0,
+      failed: (failedRestorePending.totals?.failed ?? 0) + 1,
+      code: typeof msg.code === 'string' ? msg.code : msg.type,
+      message: typeof msg.message === 'string' ? msg.message : 'The recovery action could not be completed.',
+    } });
+    if (msg.type !== 'rate_limited') get().requestFailedRestores();
+    return;
+  }
+
   if (['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type) &&
-      get().settleChatOpenError(msg.requestId)) return;
+      get().settleChatOpenError(msg.requestId, msg.type === 'rate_limited' ? msg.retryAfterMs : undefined)) return;
 
   if (runDispatch(_dispatchTable, msg, _dispatchAdapter)) return;
 
@@ -5437,6 +5464,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           folderTrust: {},
           folderTrustPending: {},
           folderTrustError: {},
+          folderTrustNotice: {},
           mcpConfigWarnings: {},
           cancellingActivityIds: new Set<string>(),
           // #7555 — the FLAT session mirror goes with the roster too, and for
@@ -5866,6 +5894,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.folderTrustNotice = pruneSessionKeyedMap(get().folderTrustNotice ?? {}, removedIds);
         patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         // #7483 — the in-flight cancel_activity keys (#5277). A DIFFERENT
         // shape: a `Set` keyed `${sessionId}:${activityId}`, because activity
@@ -5933,7 +5962,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // The owner roster carries the report on connect or a late startup
       // failure. Ordinary broadcasts must not clear an unread notice.
       const startupRestore = StartupRestoreReportSchema.safeParse(msg.startupRestoreReport);
-      set({ sessions: sessionList, ...(startupRestore.success ? { startupRestoreReport: startupRestore.data } : {}) });
+      set({ sessions: sessionList, hasSessionList: true, ...(startupRestore.success ? { startupRestoreReport: startupRestore.data } : {}) });
       // #8981: hand any parked create-failure to the session we ended up on.
       for (const d of settleCreateFailures(
         sessionList.map((x) => x.sessionId),
@@ -7865,6 +7894,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.folderTrustNotice = pruneSessionKeyedMap(get().folderTrustNotice ?? {}, removedIds);
         patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         patch.cancellingActivityIds = pruneSessionScopedKeySet(get().cancellingActivityIds, removedIds);
         // #7470 timeout-reset-end
@@ -7993,6 +8023,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // the flag set would disable its own Refresh button for good, since
         // refreshDisabled = loading || !connected and only a request clears it.
         failedRestoresLoading: false,
+        ...(snapshot.refused !== true && Array.isArray(snapshot.restores) ? { failedRestoreActionAmbiguous: false } : {}),
       });
       break;
     }
@@ -8143,7 +8174,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // the authority; this is display state, replaced wholesale on every frame.
       const parsed = folderTrustEntryFromFrame(msg as unknown as ServerFolderTrustStateMessage);
       if (!parsed) break;
-      set({ folderTrust: { ...get().folderTrust, [parsed.sessionId]: parsed.entry } });
+      // A note about this session's state ends when a later frame changes its status or `via`.
+      const { [parsed.sessionId]: held, ...otherNotices } = get().folderTrustNotice ?? {};
+      const kept = folderTrustNoticeAfterFrame(held, parsed.entry);
+      set({
+        folderTrust: { ...get().folderTrust, [parsed.sessionId]: parsed.entry },
+        ...(held ? { folderTrustNotice: kept ? { ...otherNotices, [parsed.sessionId]: kept } : otherNotices } : {}),
+      });
       break;
     }
     case 'folder_trust_result': {
@@ -8158,10 +8195,45 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!settled) break;
       const { [settled]: _pending, ...pending } = pendingMap;
       const { [settled]: _error, ...errors } = get().folderTrustError;
+      const { [settled]: _notice, ...notices } = get().folderTrustNotice ?? {};
+      // Stopping trust in a main folder leaves worktrees that were approved on their own: say which.
+      const directWorktrees = reply.ok === true ? folderTrustNoticeFromReply(reply.directWorktrees) : null;
       set({
         folderTrustPending: pending,
         folderTrustError: reply.ok === true ? errors : { ...errors, [settled]: reply.error || FOLDER_TRUST_FALLBACK_ERROR },
+        folderTrustNotice: directWorktrees ? { ...notices, [settled]: directWorktrees } : notices,
       });
+      break;
+    }
+    case 'failed_restore_new_thread_result': {
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreNewThreadResult']> & { requestId?: string };
+      const pending = get().failedRestoreNewThreadPending;
+      if (!pending || reply.requestId !== pending.requestId || reply.sourceSessionId !== pending.sessionId) break;
+      set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: reply });
+      if (reply.ok && reply.sessionId) get().switchSession(reply.sessionId, { allowUnlisted: true, allowStarting: true });
+      break;
+    }
+    case 'failed_restore_action_result': {
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreActionResult']> & { requestId?: string; sessionId?: string };
+      const pending = get().failedRestoreActionPending;
+      // No uncorrelated reply may settle a newer action or restart a bulk.
+      // A legacy server without correlation instead settles via timeout/refresh.
+      if (!pending || get().failedRestoreActionAmbiguous || reply.action !== pending.action || reply.sessionId !== pending.sessionId) break;
+      if (reply.requestId !== pending.requestId) break;
+      const totals = {
+        count: (pending.totals?.count ?? 0) + reply.count,
+        // The server recounts previously kept entries on each bulk call.
+        // They are never retried by this loop, so kept is a cumulative roster.
+        kept: Math.max(pending.totals?.kept ?? 0, reply.kept ?? 0),
+        failed: (pending.totals?.failed ?? 0) + (reply.ok ? 0 : 1),
+      };
+      set({ failedRestoreActionPending: null, failedRestoreActionResult: { ...reply, ...totals } });
+      get().requestFailedRestores();
+      if (pending.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && !reply.code && !['archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large'].includes(reply.reason ?? '') && (reply.remaining ?? 0) > 0) {
+        get().sendFailedRestoreAction('discard', { all: true }, totals);
+      } else if (pending.action === 'acknowledge' && pending.remainingTargets?.length && reply.ok) {
+        get().sendFailedRestoreAction('acknowledge', { targets: pending.remainingTargets }, totals);
+      }
       break;
     }
     case 'retry_failed_restore_result': {

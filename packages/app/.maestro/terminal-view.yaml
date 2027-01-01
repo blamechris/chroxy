@@ -22,7 +22,7 @@ name: TerminalView render + raw data forwarding (#4701)
 #
 # Trigger: 'show-terminal' user input → mock-server emits a `raw` event
 # with ANSI-styled fixture text. The fixture seeding pattern is
-# documented in CLAUDE.md → "Fixture Seeding for Structured Renderers".
+# documented in docs/ui-verification-maestro.md → "Fixture Seeding for Structured Renderers".
 #
 # Tested devices: portrait iPhone (iOS 17+). Mirrors chat-todolist /
 # stream-stall-chip flows.

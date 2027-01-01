@@ -523,7 +523,10 @@ describe('SessionBar Close from the tab context menu (#9794)', () => {
   const openMenuWithKey = (tab: HTMLElement) => {
     tab.focus()
     fireEvent.keyDown(tab, { key: 'ContextMenu' })
-    return screen.getByTestId('session-context-menu-item-close')
+    fireEvent.keyDown(screen.getByTestId('session-context-menu-item-rename'), { key: 'ArrowDown' })
+    const close = screen.getByTestId('session-context-menu-item-close')
+    expect(close).toHaveFocus()
+    return close
   }
 
   it('keyboard Close, confirm, removal: focus ends on the selected tab', () => {
@@ -532,6 +535,7 @@ describe('SessionBar Close from the tab context menu (#9794)', () => {
     const item = openMenuWithKey(tabB)
     fireEvent.keyDown(item, { key: 'Enter' })
     expect(screen.getByTestId('confirm-dialog')).toBeInTheDocument()
+    expect(screen.getByTestId('confirm-dialog-cancel')).toHaveFocus()
     confirm()
     expect(document.activeElement).toBe(tabB)
     remove('b')
@@ -563,7 +567,7 @@ describe('SessionBar Close from the tab context menu (#9794)', () => {
     const tabB = screen.getByTestId('session-tab-b')
     const item = openMenuWithKey(tabB)
     fireEvent.keyDown(item, { key: 'Enter' })
-    expect(document.activeElement).not.toBe(tabB)
+    expect(screen.getByTestId('confirm-dialog-cancel')).toHaveFocus()
     cancel()
     expect(document.activeElement).toBe(tabB)
   })

@@ -4,7 +4,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, act, waitFor } from '@testing-library/react'
 import { ChatView, type ChatViewMessage } from './ChatView'
-import { buildChatViewMessages, THINKING_WINDOW_LINES } from '@chroxy/store-core'
+import { applyInputAcknowledgement, uncertainDeliveryIds, buildChatViewMessages, THINKING_WINDOW_LINES } from '@chroxy/store-core'
 import { ThinkingDots } from './ThinkingDots'
 import { writeText } from '../utils/clipboard'
 import * as fs from 'fs'
@@ -606,10 +606,50 @@ describe('ChatView', () => {
     // cancel the queued entry.
     it('renders an edit button that calls onEditQueued with the id and message text', () => {
       const onEditQueued = vi.fn()
-      render(<ChatView messages={[userMsg]} isStreaming queuedIds={new Set(['uin-1'])} onEditQueued={onEditQueued} />)
+      render(<ChatView messages={[userMsg]} isStreaming queuedIds={new Set(['uin-1'])} queuedEditableIds={new Set(['uin-1'])} onEditQueued={onEditQueued} />)
       fireEvent.click(screen.getByTestId('msg-queued-edit-uin-1'))
       expect(onEditQueued).toHaveBeenCalledTimes(1)
       expect(onEditQueued).toHaveBeenCalledWith('uin-1', 'follow-up')
+    })
+
+    // Refs #6907 — Edit restores text only, so a queued message that is not
+    // positively known to be text-only (files, a peer's, replayed) gets no Edit.
+    it('a queued message with files has no Edit, an explanation, and Cancel still works', () => {
+      const withFiles = {
+        ...userMsg,
+        attachments: [{ id: 'a1', type: 'document' as const, uri: 'file:///x.pdf', name: 'x.pdf', mediaType: 'application/pdf', size: 1 }],
+      }
+      const onEditQueued = vi.fn()
+      const onCancelQueued = vi.fn()
+      render(
+        <ChatView messages={[withFiles]} isStreaming queuedIds={new Set(['uin-1'])}
+          queuedEditableIds={new Set()} onEditQueued={onEditQueued} onCancelQueued={onCancelQueued} />,
+      )
+      expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-edit-unavailable-uin-1')).toHaveTextContent('Edit unavailable. Cancel to resend.')
+      fireEvent.click(screen.getByTestId('msg-queued-cancel-uin-1'))
+      expect(onCancelQueued).toHaveBeenCalledWith('uin-1')
+      expect(onEditQueued).not.toHaveBeenCalled()
+    })
+
+    it('withholds Edit from a queued message that shows attachments even if its id is marked editable (Refs #6907)', () => {
+      const withFiles = {
+        ...userMsg,
+        attachments: [{ id: 'a1', type: 'document' as const, uri: 'file:///x.pdf', name: 'x.pdf', mediaType: 'application/pdf', size: 1 }],
+      }
+      render(
+        <ChatView messages={[withFiles]} isStreaming queuedIds={new Set(['uin-1'])}
+          queuedEditableIds={new Set(['uin-1'])} onEditQueued={() => {}} onCancelQueued={() => {}} />,
+      )
+      expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-edit-unavailable-uin-1')).toBeInTheDocument()
+    })
+
+    it('an unknown queued message (not in the editable set, no previews) is treated as unsafe to edit', () => {
+      render(<ChatView messages={[userMsg]} isStreaming queuedIds={new Set(['uin-1'])} onEditQueued={() => {}} onCancelQueued={() => {}} />)
+      expect(screen.queryByTestId('msg-queued-edit-uin-1')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-edit-unavailable-uin-1')).toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-cancel-uin-1')).toBeInTheDocument()
     })
 
     it('omits the edit button when no onEditQueued is supplied', () => {
@@ -2240,7 +2280,7 @@ describe('daemon queue rows', () => {
         { clientMessageId: 'srv-wake', text: 'internal nudge', queuedAt: 2, status: 'confirmed', origin: 'daemon' },
         { clientMessageId: 'uin-1', text: 'mine', queuedAt: 1, status: 'confirmed', origin: 'user' },
       ]}
-      onCancelQueued={onCancelQueued} onEditQueued={vi.fn()}
+      onCancelQueued={onCancelQueued} onEditQueued={vi.fn()} queuedEditableIds={new Set(['uin-1'])}
     />)
     expect(screen.getByText('Daemon wake').closest('.msg-row-system')).not.toBeNull()
     expect(container.querySelector('[data-testid="msg-srv-wake"] .msg.user')).toBeNull()
@@ -2316,3 +2356,33 @@ describe('visible queue numbering (#10147)', () => {
     expect(screen.getByTestId('msg-queued-position-b')).toHaveTextContent('#2')
   })
 })
+
+
+describe('uncertain delivery note (#10324)', () => {
+  it('shows the note only on the named user bubble and removes it when resolved', () => {
+    const messages: ChatViewMessage[] = [
+      { id: 'u1', type: 'user_input', content: 'Check the build', timestamp: 1 },
+      { id: 'u2', type: 'user_input', content: 'Pending or stopped', timestamp: 2 },
+      { id: 'r1', type: 'response', content: 'Reply', timestamp: 3 },
+    ]
+    const { rerender } = render(<ChatView messages={messages} isStreaming={false} uncertainDeliveryIds={new Set(['u1', 'r1'])} />)
+    expect(screen.getByTestId('msg-delivery-uncertain-u1')).toHaveTextContent('May not have been delivered. Check for a reply before sending it again.')
+    expect(screen.queryByTestId('msg-delivery-uncertain-u2')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('msg-delivery-uncertain-r1')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('msg-not-sent-restore-u1')).not.toBeInTheDocument()
+    rerender(<ChatView messages={messages} isStreaming={false} uncertainDeliveryIds={new Set()} />)
+    expect(screen.queryByTestId('msg-delivery-uncertain-u1')).not.toBeInTheDocument()
+  })
+})
+
+
+for (const reason of ['turn_start_uncertain', 'connection_lost', 'admission_pending', 'stopped_before_ack', undefined]) {
+  it(`renders uncertain delivery with the shared predicate (${reason})`, () => {
+    const records = applyInputAcknowledgement({}, {
+      type: 'input_ack', sessionId: 's1', clientMessageId: 'u',
+      status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+    })
+    render(<ChatView messages={[{ id: 'u', type: 'user_input', content: 'Check the build', timestamp: 1 }]} isStreaming={false} uncertainDeliveryIds={uncertainDeliveryIds(records)} />)
+    expect(screen.queryByTestId('msg-delivery-uncertain-u') !== null).toBe(reason !== 'admission_pending' && reason !== 'stopped_before_ack')
+  })
+}

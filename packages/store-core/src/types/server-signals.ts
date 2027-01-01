@@ -50,6 +50,8 @@ export interface ServerError {
   timestamp: number;
   /** Set when the server scoped the error to a specific session. */
   sessionId?: string;
+  /** Server error identity, including aggregate restore-failure snapshots. */
+  errorCode?: string;
   /**
    * #3587: optional inline action rendered as a button inside the toast.
    * When unset (the common path) the toast renders message-only as before.

@@ -308,10 +308,11 @@ describe('ActivityIndicator — pending-shell command truncation (#4420)', () =>
     expect(label.textContent).not.toMatch(/…/)
   })
 
-  it('truncates long commands with a tail-ellipsis and exposes the full command via title', () => {
+  it.each([
+    ['npm test -- --coverage --reporter=json --bail --testPathPattern=foo --runInBand --silent', 'npm test -- --coverage --reporter=json '],
+    ['npm test ' + 'x'.repeat(29) + '😀y', 'npm test ' + 'x'.repeat(29)],
+  ])('truncates long commands with a tail-ellipsis and exposes the full command via title (#10368): %s', (longCmd, prefix) => {
     const now = Date.now()
-    const longCmd =
-      'npm test -- --coverage --reporter=json --bail --testPathPattern=foo --runInBand --silent'
     storeState = {
       activeSessionId: 'sess-1',
       serverResultTimeoutMs: 30 * 60 * 1000,
@@ -334,6 +335,7 @@ describe('ActivityIndicator — pending-shell command truncation (#4420)', () =>
     // Truncated form: ends with the ellipsis marker, does NOT contain the full command.
     expect(label.textContent).toMatch(/…/)
     expect(label.textContent).not.toContain(longCmd)
+    expect(label.textContent).toContain(prefix + '…')
     // Start of the command (the binary name) is preserved.
     expect(label.textContent).toContain('npm test')
     // The full command is still reachable via the `title` attribute on the chip

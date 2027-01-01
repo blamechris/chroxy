@@ -8,6 +8,8 @@
  * constants and fails in BOTH directions when any of them drifts.
  */
 
+import { utf16Prefix } from '@chroxy/store-core'
+
 /** The document media types the server accepts (`ALLOWED_DOC_TYPES`). */
 export const ALLOWED_DOCUMENT_TYPES = [
   'application/pdf',
@@ -63,7 +65,7 @@ export function serverSeenSize(bytes: number): number {
 /** Human-readable list of the accepted kinds, for rejection messages. */
 export const ACCEPTED_KINDS_TEXT = 'images (jpeg, png, gif, webp), PDF, txt, md, csv, json'
 
-/** Longest file name shown in a message or chip before it is truncated. */
+/** Maximum UTF-16 units in a displayed file name, including the ellipsis. */
 const MAX_NAME_CHARS = 60
 
 /**
@@ -78,7 +80,8 @@ export function displayFileName(name: string): string {
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim() || 'file'
-  return clean.length > MAX_NAME_CHARS ? `${clean.slice(0, MAX_NAME_CHARS - 1)}…` : clean
+  if (clean.length <= MAX_NAME_CHARS) return clean
+  return `${utf16Prefix(clean, MAX_NAME_CHARS - 1)}…`
 }
 
 /** "1.2 MB" / "340 KB" / "12 B". */

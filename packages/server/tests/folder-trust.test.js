@@ -1,7 +1,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync, existsSync, readdirSync, symlinkSync, realpathSync, chmodSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync, existsSync, readdirSync, symlinkSync, realpathSync, chmodSync, utimesSync, renameSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { canonicalJson } from '../src/byok-mcp-trust.js'
@@ -140,6 +140,138 @@ describe('scanFolderSettings: what is considered', () => {
     write(join(root, 'target.md'), 'v2')
     assert.notEqual(scanFolderSettings(cwd).digest, before.digest)
     assert.equal(isFolderTrusted(cwd), false)
+  })
+
+  // A name that can be read in more than one way. macOS gives both forms of an accented
+  // name one entry, so only there is such a name settled.
+  const DECOMPOSED = 'cafe\u0301'
+  const settled = () => {
+    const probe = join(root, 'probe-e\u0301')
+    write(probe, 'x')
+    return existsSync(join(root, 'probe-é'))
+  }
+  const linkTo = (target, link) => {
+    rmSync(link, { recursive: true, force: true })
+    mkdirSync(join(link, '..'), { recursive: true })
+    symlinkSync(target, link)
+  }
+  for (const [what, link, file] of [
+    ['settings file', '.claude/settings.json', ''],
+    ['.mcp.json', '.mcp.json', ''],
+    ['.claude folder', '.claude', 'settings.json'],
+    ['skills folder', '.claude/skills', 'demo/SKILL.md'],
+    ['agent', '.claude/agents/a.md', ''],
+  ]) {
+    it(`a linked ${what} is reviewed only under a settled name`, { skip: SKIP_NO_SYMLINK }, () => {
+      for (const [name, ok] of [['plain', true], ['café', true], [DECOMPOSED, settled()], ['caf\u{2FE0}', false]]) {
+        if (name.endsWith('\u{2FE0}') && process.platform !== 'linux') continue // others refuse to store it
+        write(file ? join(root, name, file) : join(root, name), '{}')
+        linkTo(join(root, name), join(cwd, link))
+        assert.equal(scanFolderSettings(cwd).hardIncomplete, !ok, JSON.stringify(name))
+        rmSync(join(root, name), { recursive: true })
+      }
+    })
+  }
+
+  it('a name of newer characters beside an accent is not settled by its fully composed form', { skip: SKIP_NO_SYMLINK }, () => {
+    const name = `${DECOMPOSED}\u{16D67}\u{16D67}.json`
+    write(join(root, name), '{}')
+    linkTo(join(root, name), join(cwd, '.claude', 'settings.json'))
+    if (!settled()) assert.equal(scanFolderSettings(cwd).hardIncomplete, true)
+  })
+
+  it('the project folder and every folder above it need a settled name', { skip: SKIP_NO_SYMLINK }, () => {
+    const inner = join(root, DECOMPOSED, 'project')
+    write(join(inner, '.claude', 'settings.json'), '{}')
+    assert.equal(scanFolderSettings(inner).hardIncomplete, !settled())
+    assert.equal(scanFolderSettings(join(root, DECOMPOSED)).hardIncomplete, !settled())
+    if (settled()) return
+    // A composed path that leads back to the same project does not settle the name.
+    mkdirSync(join(root, 'café'))
+    symlinkSync(inner, join(root, 'café', 'project'))
+    assert.equal(scanFolderSettings(inner).hardIncomplete, true)
+    const deeper = join(inner, 'deeper')
+    mkdirSync(deeper)
+    assert.equal(scanFolderSettings(deeper).hardIncomplete, true, 'every part of the path counts')
+  })
+
+  it('a project folder without any settings needs a settled name too', () => {
+    const empty = join(root, `${DECOMPOSED}-empty`)
+    mkdirSync(empty)
+    assert.equal(scanFolderSettings(empty).hardIncomplete, !settled())
+    // Also when its .claude is the user's own, which is not reviewed.
+    const before = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = join(empty, '.claude')
+    mkdirSync(process.env.CLAUDE_CONFIG_DIR)
+    try {
+      assert.equal(scanFolderSettings(empty).hardIncomplete, !settled())
+    } finally {
+      if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = before
+    }
+  })
+
+  it('a linked .claude in a folder above needs a settled name', { skip: SKIP_NO_SYMLINK }, () => {
+    const inner = join(cwd, 'inner')
+    mkdirSync(inner)
+    write(join(root, DECOMPOSED, 'settings.json'), '{}')
+    linkTo(join(root, DECOMPOSED), join(cwd, '.claude'))
+    assert.equal(scanFolderSettings(inner).hardIncomplete, !settled())
+  })
+
+  it('a worktree needs a settled name for its main folder, with or without a .claude there', () => {
+    const mainDir = join(root, DECOMPOSED)
+    const copy = join(root, 'copy')
+    mkdirSync(mainDir)
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd: mainDir, stdio: 'pipe' })
+    git('init', '-q')
+    git('commit', '-q', '--allow-empty', '-m', 'x')
+    git('worktree', 'add', '-q', '-b', 'copy', copy)
+    // On Windows git hides this file, and a hidden file cannot be overwritten in place.
+    const repoint = (dir, from, to) => {
+      const file = join(dir, '.git')
+      const before = readFileSync(file, 'utf8')
+      const after = before.replace(from, to)
+      assert.notEqual(after, before)
+      rmSync(file)
+      writeFileSync(file, after)
+    }
+    assert.equal(scanFolderSettings(copy).hardIncomplete, !settled())
+    // The same main folder reached through a link with a plain name.
+    symlinkSync(mainDir, join(root, 'main-link'))
+    repoint(copy, /cafe?[^/]*/, 'main-link')
+    assert.equal(scanFolderSettings(copy).hardIncomplete, !settled())
+    // And a main folder with a plain name reached through a link without one.
+    const plain = join(root, 'plain')
+    execFileSync('git', ['clone', '-q', mainDir, plain], { stdio: 'pipe' })
+    write(join(plain, '.claude', 'settings.json'), '{}')
+    const other = join(root, 'other')
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'other', other], { cwd: plain, stdio: 'pipe' })
+    assert.equal(scanFolderSettings(other).hardIncomplete, false)
+    symlinkSync(plain, join(root, `${DECOMPOSED}-link`))
+    repoint(other, '/plain/', `/${DECOMPOSED}-link/`)
+    assert.equal(scanFolderSettings(other).hardIncomplete, !settled())
+  })
+
+  it('names that are not text cannot be reviewed', { skip: process.platform !== 'linux' && 'only Linux keeps such names' }, () => {
+    const raw = (dir, byte) => Buffer.concat([Buffer.from(`${dir}/x`), Buffer.from([byte])])
+    const skills = join(cwd, '.claude', 'skills')
+    mkdirSync(skills, { recursive: true })
+    for (const [name, byte] of [['a', 0xff], ['b', 0xfe]]) {
+      mkdirSync(raw(root, byte))
+      symlinkSync(raw(root, byte), join(skills, name))
+      assert.equal(scanFolderSettings(cwd).hardIncomplete, true)
+      rmSync(join(skills, name))
+    }
+    assert.equal(scanFolderSettings(cwd).hardIncomplete, false)
+    mkdirSync(raw(skills, 0xff))
+    assert.equal(scanFolderSettings(cwd).hardIncomplete, true, 'inside a reviewed folder')
+    rmSync(raw(skills, 0xff), { recursive: true })
+    mkdirSync(raw(cwd, 0xff))
+    assert.equal(scanFolderSettings(cwd).hardIncomplete, true, 'where a nested .claude could be')
+    rmSync(raw(cwd, 0xff), { recursive: true })
+    writeFileSync(raw(cwd, 0xff), 'x')
+    assert.equal(scanFolderSettings(cwd).hardIncomplete, false, 'an unrelated file does not matter')
   })
 
   it('walks a symlinked directory and covers the files in it', { skip: SKIP_NO_SYMLINK }, () => {
@@ -527,6 +659,163 @@ describe('scanFolderSettings: what is considered', () => {
     assert.equal(scanFolderSettings(plain).hasCommandBearingFiles, false)
   })
 
+  describe('in a linked git worktree, the main checkout is where its commondir file leads', () => {
+    const git = (dir, ...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd: dir, stdio: 'pipe' })
+    const repo = (name) => {
+      const dir = join(root, name)
+      mkdirSync(dir)
+      git(dir, 'init', '-q')
+      git(dir, 'commit', '-q', '--allow-empty', '-m', 'x')
+      return dir
+    }
+    const worktree = (from) => {
+      const copy = join(root, 'copy')
+      git(from, 'worktree', 'add', '-q', '-b', 'copy', copy)
+      return copy
+    }
+    const content = (dir) => {
+      const paths = [['agents', 'a.md'], ['commands', 'c.md'], ['skills', 's', 'SKILL.md']].map((p) => join(dir, '.claude', ...p))
+      for (const p of paths) write(p, 'text')
+      return paths
+    }
+    const listed = (dir) => scanFolderSettings(dir).files.map((f) => f.path)
+    const covers = (dir, paths) => { for (const p of paths) assert.ok(listed(dir).includes(p), p) }
+
+    for (const relative of [false, true]) {
+      it(`a .git link to a directory is trusted (${relative ? 'relative' : 'absolute'} target)`, { skip: process.platform === 'win32' }, async () => {
+        const dir = repo('main')
+        const store = join(root, 'git-store')
+        renameSync(join(dir, '.git'), store)
+        symlinkSync(relative ? '../git-store' : store, join(dir, '.git'))
+        const settings = join(dir, '.claude', 'settings.json')
+        write(settings, {})
+        const scan = scanFolderSettings(dir)
+        assert.equal(scan.hardIncomplete, false)
+        assert.equal(scan.summary.warnings.some((w) => w.includes('not a regular file')), false)
+        covers(dir, [settings])
+        assert.equal((await trust(dir)).ok, true)
+        assert.equal(isFolderTrusted(dir), true)
+      })
+    }
+
+    it('a dangling .git link cannot be reviewed or trusted', { skip: process.platform === 'win32' }, async () => {
+      symlinkSync(join(root, 'nowhere'), join(cwd, '.git'))
+      write(join(cwd, '.claude', 'settings.json'), {})
+      const scan = scanFolderSettings(cwd)
+      assert.equal(scan.hardIncomplete, true)
+      assert.ok(scan.summary.warnings.some((w) => w.includes('dangling symlink')))
+      assert.equal((await trust(cwd)).ok, false)
+      assert.equal(isFolderTrusted(cwd), false)
+    })
+
+    it('a looping .git link cannot be reviewed', { skip: process.platform === 'win32' }, () => {
+      symlinkSync('.git', join(cwd, '.git'))
+      assert.equal(scanFolderSettings(cwd).hardIncomplete, true)
+    })
+
+    it('a .git link to a directory with an unsettled name cannot be reviewed', { skip: process.platform === 'win32' }, () => {
+      const dir = repo('main')
+      // U+FFFD marks text that did not decode, so programs may read the name differently.
+      const store = join(root, 'git-store\ufffd')
+      renameSync(join(dir, '.git'), store)
+      symlinkSync(store, join(dir, '.git'))
+      // From a folder inside the repository too: the nested walk never sees an ancestor's .git.
+      mkdirSync(join(dir, 'sub'))
+      for (const folder of [dir, join(dir, 'sub')]) {
+        const scan = scanFolderSettings(folder)
+        assert.equal(scan.hardIncomplete, true, folder)
+        assert.ok(scan.summary.warnings.some((w) => w.includes(join(dir, '.git'))), scan.summary.warnings.join('\n'))
+      }
+    })
+
+    it('a .git link to a worktree admin folder covers main checkout content', { skip: process.platform === 'win32' }, () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      const pointer = readFileSync(join(copy, '.git'), 'utf8')
+      rmSync(join(copy, '.git'))
+      symlinkSync(pointer.slice('gitdir:'.length).trim(), join(copy, '.git'))
+      const paths = content(main)
+      covers(copy, paths)
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+      const before = scanFolderSettings(copy).digest
+      write(paths[0], 'changed')
+      assert.notEqual(scanFolderSettings(copy).digest, before)
+    })
+
+    it('a .git link to a regular pointer file still covers main checkout content', { skip: process.platform === 'win32' }, () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      const pointer = join(root, 'git-pointer')
+      renameSync(join(copy, '.git'), pointer)
+      symlinkSync(pointer, join(copy, '.git'))
+      covers(copy, content(main))
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+    })
+
+    it('covers agents, commands and skills, also from a folder inside the worktree', () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      const paths = content(main)
+      covers(copy, paths)
+      mkdirSync(join(copy, 'in', 'side'), { recursive: true })
+      covers(join(copy, 'in', 'side'), paths)
+      const before = scanFolderSettings(copy).digest
+      write(paths[0], 'changed')
+      assert.notEqual(scanFolderSettings(copy).digest, before)
+    })
+
+    it('uses the repository folder itself when it is not a .git folder', () => {
+      const source = repo('source')
+      const bare = join(root, 'bare.git')
+      git(root, 'clone', '-q', '--bare', source, bare)
+      const copy = worktree(bare)
+      const beside = join(root, '.claude', 'skills', 'beside', 'SKILL.md')
+      covers(copy, content(bare))
+      // The folder that holds a bare repository is not its main checkout (it may still be a parent folder).
+      const far = mkdtempSync(join(tmpdir(), 'folder-trust-far-'))
+      try {
+        const away = join(far, 'away')
+        git(bare, 'worktree', 'add', '-q', '-b', 'away', away)
+        write(beside, 'text')
+        assert.equal(listed(away).some((p) => p.endsWith(join('beside', 'SKILL.md'))), false)
+      } finally { rmSync(far, { recursive: true, force: true }) }
+    })
+
+    it('follows commondir when the repository folder is kept elsewhere', () => {
+      const main = repo('main')
+      const store = join(root, 'store')
+      renameSync(join(main, '.git'), store)
+      writeFileSync(join(main, '.git'), `gitdir: ${store}\n`)
+      covers(worktree(main), content(store))
+    })
+
+    it('a .git file with more than one line, or an unreadable commondir, cannot be reviewed', () => {
+      const copy = worktree(repo('main'))
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+      const pointer = readFileSync(join(copy, '.git'), 'utf8')
+      const admin = pointer.slice('gitdir:'.length).trim()
+      rmSync(join(admin, 'commondir'))
+      mkdirSync(join(admin, 'commondir'))
+      assert.equal(scanFolderSettings(copy).hardIncomplete, true)
+      rmSync(join(admin, 'commondir'), { recursive: true })
+      writeFileSync(join(admin, 'commondir'), '../..\n')
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+      rmSync(join(copy, '.git'))
+      writeFileSync(join(copy, '.git'), `${pointer.trim()}\nmore\n`)
+      assert.equal(scanFolderSettings(copy).hardIncomplete, true)
+    })
+
+    it('the digest of a worktree covers the agents of its main checkout', async () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      write(join(copy, '.claude', 'settings.json'), {})
+      await trust(copy)
+      assert.equal(isFolderTrusted(copy), true)
+      write(join(main, '.claude', 'agents', 'new.md'), 'text')
+      assert.equal(isFolderTrusted(copy), false)
+    })
+  })
+
 })
 
 describe('trust does not survive an incomplete scan', () => {
@@ -570,6 +859,23 @@ describe('scanFolderSettings: summary', () => {
 })
 
 describe('trust store', () => {
+  it('on Windows a matching worktree still needs its own approval, which can be stopped and given again', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd, stdio: 'pipe' })
+    write(join(cwd, '.claude', 'settings.json'), { model: 'sonnet' })
+    git('init', '-q')
+    git('add', '--', '.claude/settings.json')
+    git('commit', '-qm', 'x')
+    const copy = join(root, 'copy')
+    git('worktree', 'add', '-qb', 'copy', copy)
+    const { digest, copyDigest } = getFolderTrustState(cwd)
+    assert.equal((await trustFolder(cwd, digest, copyDigest)).ok, true)
+    assert.equal(getFolderTrustState(copy).status, 'untrusted')
+    assert.equal((await trust(copy)).status, 'trusted')
+    await untrustFolder(copy)
+    assert.equal(getFolderTrustState(copy).status, 'untrusted')
+    assert.equal((await trust(copy)).status, 'trusted')
+  })
+
   it('trusts the current digest and an edit makes the folder untrusted again', async () => {
     write(join(cwd, '.mcp.json'), { mcpServers: { a: { command: 'x' } } })
     assert.equal(isFolderTrusted(cwd), false)
@@ -683,7 +989,9 @@ describe('trust store', () => {
     const result = await untrustFolder(cwd)
     assert.equal(result.status, 'untrusted')
     assert.equal(isFolderTrusted(cwd), false)
-    assert.deepEqual(loadFolderTrustRecords(), [])
+    assert.deepEqual(loadFolderTrustRecords().filter((r) => r.kind !== 'deny'), [])
+    assert.equal((await trust(cwd)).status, 'trusted')
+    assert.equal(loadFolderTrustRecords().length, 1, 'trusting again clears the saved revocation')
   })
 
   it('a trust change invalidates the scan cache at once', async () => {

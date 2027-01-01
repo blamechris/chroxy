@@ -10,7 +10,7 @@ name: Folder trust banner, read-only dialog explains why
 # Trigger: 'show-folder-trust-incomplete' user input -> mock-server.mjs emits an untrusted
 # `folder_trust_state` whose summary is untrustable (one blocking warning, built from the
 # @chroxy/protocol constants) and carries no digest. The fixture seeding pattern is
-# documented in AGENTS.md -> "Fixture Seeding for Structured Renderers".
+# documented in docs/ui-verification-maestro.md -> "Fixture Seeding for Structured Renderers".
 #
 # Tested devices: iPhone 16 Pro (iOS 18.6), portrait.
 # Requires: dev client installed + mock server on port 9876

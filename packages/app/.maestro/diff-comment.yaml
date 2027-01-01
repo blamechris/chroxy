@@ -12,7 +12,7 @@ name: DiffViewer inline comment submit
 # queues a DiffLineComment; tapping Submit sends composeCommentReviewPrompt()
 # over the normal `input` wire path, which the mock echoes back — the composed
 # prompt therefore appears in the chat transcript (also rendered optimistically
-# by the app). The fixture-seeding pattern is documented in CLAUDE.md →
+# by the app). The fixture-seeding pattern is documented in docs/ui-verification-maestro.md →
 # "Fixture Seeding for Structured Renderers".
 #
 # Tested devices: iPhone 16 Pro (iOS 18), portrait. iPad / Android untested.

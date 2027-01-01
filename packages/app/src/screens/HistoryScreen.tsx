@@ -16,7 +16,7 @@ import type { RootStackParamList } from '../App';
 import { useConnectionStore } from '../store/connection';
 import type { ConversationSummary, SearchResult } from '../store/types';
 import { COLORS } from '../constants/colors';
-import { conversationInUseLabel } from '@chroxy/store-core';
+import { conversationInUseLabel, utf16Prefix } from '@chroxy/store-core';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -58,7 +58,7 @@ function ConversationRow({
 }) {
   const preview = item.preview
     ? item.preview.length > 80
-      ? item.preview.slice(0, 80) + '...'
+      ? utf16Prefix(item.preview, 80) + '...'
       : item.preview
     : 'No preview available';
   // #9527: another app still has it open; the server refuses the resume until

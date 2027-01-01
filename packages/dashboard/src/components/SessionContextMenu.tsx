@@ -21,7 +21,7 @@
  * single `useEffect` that wires the dismiss listeners.
  */
 import { useEffect, useRef, useState } from 'react'
-import { isEscapeConsumed } from '../hooks/useModalOverlay'
+import { isEscapeConsumed, restoreOpener, useModalOverlayCount } from '../hooks/useModalOverlay'
 
 export interface ContextMenuItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -78,6 +78,16 @@ export function SessionContextMenu({
   // so external Tab key presses don't have to walk through every menu
   // entry, per WAI-ARIA Authoring Practices for the menu role.
   const [focusedIndex, setFocusedIndex] = useState(0)
+  // #9751: the menu sits above the toast stack (2001 > 2000) but must never
+  // sit above a modal opened after it (Cmd+N, ? ...), so it closes when one
+  // opens. A menu opened from inside a modal (e.g. the transcript viewer)
+  // belongs to that modal and stays, but a modal registered after the menu
+  // (count above the count at mount) still dismisses it.
+  const modalCount = useModalOverlayCount()
+  const modalCountAtMount = useRef(modalCount)
+  useEffect(() => {
+    if (modalCount > modalCountAtMount.current) onDismiss()
+  }, [modalCount, onDismiss])
   const visibleItems = items.filter(i => typeof i.onClick === 'function')
 
   // Adjust position so the menu stays inside the viewport. We can't know the
@@ -147,17 +157,12 @@ export function SessionContextMenu({
   // menu pattern and keeps keyboard-only users oriented after Esc.
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null
+    const menu = menuRef.current
     const first = itemRefs.current[0]
     if (first) first.focus()
-    return () => {
-      // Guard against the trigger having been removed from the DOM (the
-      // sidebar row might be unmounted in another effect during the same
-      // render cycle). focus() on a detached node is a no-op but the
-      // `isConnected` check makes the intent explicit.
-      if (previouslyFocused && previouslyFocused.isConnected) {
-        previouslyFocused.focus()
-      }
-    }
+    // A dialog opening in the same update can capture the trigger. Leave
+    // focus alone if a dialog or another control already received it.
+    return () => restoreOpener(previouslyFocused, menu)
     // Intentionally empty deps — we want this to run once on mount, with
     // the cleanup running once on unmount. x/y changes don't re-focus.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -204,7 +209,9 @@ export function SessionContextMenu({
         position: 'fixed',
         left: initialLeft,
         top: initialTop,
-        zIndex: 1000,
+        // #9751: above the toast stack (.toast-container, 2000) so a stacked
+        // notification can never cover an entry and take its click.
+        zIndex: 2001,
       }}
     >
       {visibleItems.map((item, index) => (

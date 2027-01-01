@@ -1948,6 +1948,15 @@ describe('SettingsPanel', () => {
       expect(otherRow.textContent).not.toMatch(/this device/i)
     })
 
+    it('clips only the device label and keeps the full row key (#10368)', () => {
+      const prefix = 'd'.repeat(23)
+      const key = prefix + '😀'
+      setMockState({ notificationPrefs: { categories, devices: { [key]: {} }, quietHours: null } })
+      render(<SettingsPanel isOpen={true} onClose={vi.fn()} />)
+      const row = screen.getByTestId(`notification-prefs-device-entry-${key}`)
+      expect(row.querySelector('code')?.textContent).toBe(prefix + '…')
+    })
+
     it('shows a truncated token label so long Expo tokens stay readable', () => {
       // The full Expo token is `ExponentPushToken[~40 base64 chars]` — too
       // long to read in a settings row. The label trims to a stable

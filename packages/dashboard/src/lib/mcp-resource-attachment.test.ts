@@ -10,6 +10,14 @@ import {
 import { SERVER_INPUT_MAX_CHARS } from './terminal-excerpt'
 
 describe('buildMcpResourceBlock (#6975)', () => {
+  it('clips the source label at whole characters while preserving the attached text (#10368)', () => {
+    const prefix = 'r'.repeat(118)
+    const built = buildMcpResourceBlock({ server: 's', name: prefix + '😀x', uri: 'u://x', text: '😀text' })
+    if (!built.ok) throw new Error('expected ok')
+    expect(built.label).toBe(`s · ${prefix}…`)
+    expect(built.content).toBe(`[MCP resource "${prefix}…" from server "s" (u://x)]\n😀text`)
+  })
+
   it('puts a source line above the text, naming the server, the resource and its URI', () => {
     const built = buildMcpResourceBlock({ server: 'stub', name: 'Notes', uri: 'file:///notes.md', text: 'hello', mimeType: 'text/markdown' })
     expect(built.ok).toBe(true)

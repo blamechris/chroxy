@@ -207,8 +207,8 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 | `restore_checkpoint` | Restore from a checkpoint (creates new session) |
 | `resume_budget` | Resume a paused session after budget exceeded |
 | `remove_mcp_server` | Permanently remove a configured MCP server from the user's MCP config (BYOK lane; strict-primary gated) |
-| `trust_folder` | Trust the folder of a session so its project settings load, bound to the digest the owner reviewed; tied to the exact content of those files (primary token, not session-bound; `folder_trust_result`, then `folder_trust_state`) |
-| `untrust_folder` | Stop trusting the folder of a session (same gate and reply) |
+| `trust_folder` | Trust the folder of a session so its project settings load, bound to reviewed `digest` and optional `copyDigest`; optional `target: main` is derived from the session worktree proof (primary token, not session-bound; `folder_trust_result`, then `folder_trust_state`) |
+| `untrust_folder` | Stop trusting the folder of a session (same gate and reply); omitted scope or `scope: copy` removes direct approval and denies a proved worktree identity, `scope: main` revokes the proved main approval and lists surviving direct worktree approvals |
 | `resume_conversation` | Resume a past conversation by creating a new session |
 | `search_conversations` | Search conversation history by query |
 | `set_model` | Change active Claude model |
@@ -271,7 +271,7 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 | `history_replay_start` | Beginning of session history replay. A replay sent for a `subscribe_sessions` (background) session is bounded (#9924): the auth-time cursor delta on its first replay of the connection when that is small, otherwise `fullHistory: true` + `truncated: true` with only the newest entries (a full rebuild the client applies like any other). A tail's `historySeq` and `latestSeq` values are raised by 2^52, so the cursor a client keeps for a tailed session always gets a full replay, never a delta onto the tail; every later replay of that session on the same connection (and any replay for a cursor already in that range) is raised the same way, so its seqs sort in one band. A client that advertises `history_subscribe_full_replay_v1` (the agent-control client) is never sent a tail. `switch_session` always replays the whole retained history, and a session the socket already holds in full (the active one, or one sent by Sync Full History) is never sent a tail. All paced replays to one socket run one at a time (active session first, a session's replays in the order of their start frames); the replay of a session the client just opened preempts the running one at a chunk boundary, which resumes afterwards. Entries recorded while a replay runs are sent before its end frame. An entry whose frame alone could not be written under half the eviction limit is replayed reduced: same type, ids, seq and structure, long text cut |
 | `key_exchange_ok` | Server X25519 public key for encryption |
 | `mcp_servers` | Connected MCP servers list |
-| `folder_trust_state` | Whether a session folder's project settings load: `trusted` or `untrusted`, with a summary of what would run, the digest of that snapshot and when a change applies |
+| `folder_trust_state` | Whether a session folder's project settings load: `trusted` or `untrusted`, with a summary, reviewed digests, optional copy origin/mismatch/main review, and when a change applies |
 | `folder_trust_result` | Reply to `trust_folder` / `untrust_folder` |
 | `message` | Parsed chat message (user/response/tool_use) |
 | `model_changed` | Active model updated by user |
@@ -700,3 +700,22 @@ Tauri tray application wrapping the web dashboard with native integrations.
 | `docs/named-tunnel-guide.md` | Named tunnel setup guide |
 | `docs/self-hosting-guide.md` | Self-hosting requirements and deployment |
 | `docs/guides/container-isolation.md` | Container isolation guide (sandbox, Docker, combined) |
+
+## Monorepo layout
+
+**Architecture:** Monorepo with npm workspaces
+
+```
+chroxy/
+├── packages/
+│   ├── server/       # Node.js daemon + CLI (ES modules, no TypeScript)
+│   ├── app/          # React Native mobile app (TypeScript, Expo 55)
+│   ├── desktop/      # Tauri tray app (Rust, wraps the dashboard)
+│   ├── dashboard/    # Web dashboard (React + Vite, served by the server)
+│   ├── protocol/     # Shared protocol types and Zod schemas (@chroxy/protocol)
+│   ├── store-core/   # Shared store logic and crypto (@chroxy/store-core)
+│   ├── design-tokens/# Design tokens → generated dashboard theme.css/tokens.ts (@chroxy/design-tokens)
+│   └── claude-hooks/ # Hook emitters for external Claude Code sessions (@chroxy/claude-hooks)
+├── docs/            # Setup guides, architecture
+└── scripts/         # Install helpers
+```

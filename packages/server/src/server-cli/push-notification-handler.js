@@ -159,6 +159,13 @@ export class PushNotificationHandler {
         // it just did. "Session idle" (the Expo push and, through the same pipeline,
         // the Discord status embed) would announce a cancellation back to them.
         log.debug(`Idle push suppressed for ${sessionId}: the turn was stopped before any reply`)
+      } else if (event === 'result' && typeof data?.failureMessage === 'string') {
+        // A failed turn ends with an `error` and a terminal `result` carrying
+        // `failureMessage` (BYOK provider failures, SDK stream stalls). The error
+        // push already told the user; a second "Session idle / ready" push would
+        // be a duplicate, and in the Discord status embed it would replace the
+        // error state. The dedupe is not latched, so the next real completion pings.
+        log.debug(`Idle push suppressed for ${sessionId}: the turn failed (the error was announced)`)
       } else if (event === 'result') {
         // Session idle push (#3866). Gate on noActiveViewers so the user
         // isn't pinged while actively chatting with this session. The

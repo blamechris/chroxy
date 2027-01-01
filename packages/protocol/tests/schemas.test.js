@@ -3462,6 +3462,16 @@ describe('@chroxy/protocol schemas', () => {
         }).success)
       })
 
+      it('ServerStreamStartSchema preserves a bounded optional clientMessageId', async () => {
+        const { ServerStreamStartSchema } = await import('../src/schemas/server.ts')
+        const base = { type: 'stream_start', messageId: 'response-1' }
+        const parsed = ServerStreamStartSchema.parse({ ...base, clientMessageId: 'x'.repeat(128) })
+        assert.equal(parsed.clientMessageId, 'x'.repeat(128))
+        assert.ok(!ServerStreamStartSchema.safeParse({ ...base, clientMessageId: 'x'.repeat(129) }).success)
+        assert.ok(!ServerStreamStartSchema.safeParse({ ...base, clientMessageId: 123 }).success)
+        assert.ok(ServerStreamStartSchema.safeParse({ ...base, thinking: true }).success)
+      })
+
       it('ServerStreamStartSchema carries the #8518 thinkingPrecedes ordering hint, and still validates without it', async () => {
         const { ServerStreamStartSchema, ServerMessageSchema } = await import('../src/schemas/server.ts')
         const base = { type: 'stream_start', messageId: 'm1-thinking-0', thinking: true }
@@ -4187,4 +4197,15 @@ describe('folder trust messages', () => {
     assert.ok(ServerFolderTrustResultSchema.safeParse({ type: 'folder_trust_result', sessionId: 's1', ok: false, status: 'untrusted', error: 'no', requestId: 'r' }).success)
     assert.ok(!ServerFolderTrustResultSchema.safeParse({ type: 'folder_trust_result', sessionId: 's1', status: 'trusted' }).success)
   })
+})
+
+
+it('result preserves a bounded optional client message id (#10354)', async () => {
+  const { ServerResultSchema } = await import('../src/schemas/server/stream.ts')
+  for (const clientMessageId of ['send', 'x'.repeat(128)]) {
+    assert.equal(ServerResultSchema.parse({ type: 'result', clientMessageId }).clientMessageId, clientMessageId)
+  }
+  assert.ok(ServerResultSchema.safeParse({ type: 'result' }).success)
+  assert.ok(!ServerResultSchema.safeParse({ type: 'result', clientMessageId: 'x'.repeat(129) }).success)
+  assert.ok(!ServerResultSchema.safeParse({ type: 'result', clientMessageId: 42 }).success)
 })

@@ -94,6 +94,30 @@ describe('banner acknowledgement edge cases', () => {
   });
 });
 
+describe('folderTrustFingerprint with worktree trust (#10311)', () => {
+  const base = { status: 'untrusted', digest: 'd', appliesFrom: 'next_turn', via: undefined as string | undefined, copyOf: '/main', copyDigest: 'c1', copyMismatch: { reason: 'copy_differs' } };
+  it('a changed reason is a new state', () => {
+    expect(folderTrustFingerprint(base)).not.toEqual(folderTrustFingerprint({ ...base, copyMismatch: { reason: 'approval_stale' } }));
+  });
+  it('a changed copy digest is a new state', () => {
+    expect(folderTrustFingerprint(base)).not.toEqual(folderTrustFingerprint({ ...base, copyDigest: 'c2' }));
+  });
+  it('trust through a copy, or of another main folder, is a new state', () => {
+    const trusted = { status: 'trusted', digest: 'd', appliesFrom: 'next_turn' };
+    expect(folderTrustFingerprint(trusted)).not.toEqual(folderTrustFingerprint({ ...trusted, via: 'copy', copyOf: '/main' }));
+    expect(folderTrustFingerprint({ ...trusted, via: 'copy', copyOf: '/main' })).not.toEqual(folderTrustFingerprint({ ...trusted, via: 'copy', copyOf: '/other' }));
+  });
+  it('an older daemon\'s state keeps its old fingerprint, so earlier acknowledgements still hold', () => {
+    expect(folderTrustFingerprint({ status: 'untrusted', digest: 'd', appliesFrom: 'next_turn', launchedWithProject: true })).toBe('untrusted:d:next_turn:live');
+    expect(folderTrustFingerprint({ status: 'trusted' })).toBe('trusted:::');
+  });
+  it('an acknowledgement of one reason does not hold for another', () => {
+    acknowledgeFolderTrust('/proj/w', folderTrustFingerprint(base));
+    expect(isFolderTrustAcknowledged(getBannerAcks(), '/proj/w', folderTrustFingerprint({ ...base, copyMismatch: { reason: 'denied' } }))).toBe(false);
+    expect(isFolderTrustAcknowledged(getBannerAcks(), '/proj/w', folderTrustFingerprint(base))).toBe(true);
+  });
+});
+
 describe('isFolderTrustChanged (#9907)', () => {
   const trusted = folderTrustFingerprint({ status: 'trusted', digest: 'd1', appliesFrom: 'next_turn' });
   const untrustedPrint = folderTrustFingerprint({ status: 'untrusted', digest: 'd1', appliesFrom: 'next_turn' });

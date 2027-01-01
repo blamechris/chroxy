@@ -5,6 +5,7 @@
  * [Tool: ...] / [Tool result] ...` shape so cross-platform diffs are
  * directly comparable (#3073).
  */
+import { utf16Prefix } from '@chroxy/store-core'
 import type { ChatMessage } from '../store/types'
 
 export interface TranscriptOptions {
@@ -30,7 +31,7 @@ function summarizeToolInput(msg: ChatMessage, markdown: boolean): string {
 
 function truncate(text: string, max: number): { text: string; truncated: boolean } {
   if (text.length <= max) return { text, truncated: false }
-  return { text: text.slice(0, max).trimEnd() + '…', truncated: true }
+  return { text: utf16Prefix(text, max).trimEnd() + '…', truncated: true }
 }
 
 /**

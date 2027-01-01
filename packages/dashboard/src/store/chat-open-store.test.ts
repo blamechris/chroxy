@@ -243,8 +243,9 @@ describe('correlated chat-open refusals (#9749)', () => {
       vi.useFakeTimers()
       get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
       const id = probeId()
-      handleMessage({ type, requestId: id, code: 'INVALID_MESSAGE', message: 'refused /private/path', recoverable: true, retryAfterMs: 1000 }, ctx() as never)
-      expect(notices()).toEqual(['Could not open "a.ts": the server refused it.'])
+      handleMessage({ type, requestId: id, code: 'INVALID_MESSAGE', message: 'refused /private/path', recoverable: true, retryAfterMs: 1 }, ctx() as never)
+      const hint = type === 'rate_limited' ? ' Retry in 1s.' : ''
+      expect(notices()).toEqual(['Could not open "a.ts": the server refused it.' + hint])
       expect(vi.getTimerCount()).toBe(0)
       vi.advanceTimersByTime(20000)
       reply(id)
@@ -252,6 +253,12 @@ describe('correlated chat-open refusals (#9749)', () => {
       expect(openSpy).not.toHaveBeenCalled()
     },
   )
+
+  it.each([undefined, 0, -1, '2500', Infinity])('omits unusable retry delays (%s)', (retryAfterMs) => {
+    get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
+    handleMessage({ type: 'rate_limited', requestId: probeId(), retryAfterMs }, ctx() as never)
+    expect(notices()).toEqual(['Could not open "a.ts": the server refused it.'])
+  })
 
   it('leaves unrelated errors visible and keeps waiting for its own reply', () => {
     vi.useFakeTimers()
@@ -261,6 +268,22 @@ describe('correlated chat-open refusals (#9749)', () => {
     expect(vi.getTimerCount()).toBe(1)
     reply(probeId())
     expect(openSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a late retry hint for the first open while the second still succeeds', () => {
+    vi.useFakeTimers()
+    get().openFileFromChat('/work/app/first.ts', undefined, 'first.ts')
+    const first = probeId()
+    get().openFileFromChat('/work/app/src/a.ts', 7, 'src/a.ts')
+    const second = probeId()
+    handleMessage({ type: 'rate_limited', requestId: first, retryAfterMs: 2501 }, ctx() as never)
+    expect(notices()).toEqual([])
+    expect(vi.getTimerCount()).toBe(1)
+    reply(second)
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 7, expect.objectContaining({ requestId: second }))
+    expect(vi.getTimerCount()).toBe(0)
+    expect(sent).toHaveLength(2)
   })
 
   it('drops superseded refusals and refusals after a session switch', () => {
@@ -288,5 +311,47 @@ describe('correlated chat-open refusals (#9749)', () => {
     get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
     handleMessage({ type: 'file_content', requestId: probeId(), error: 'Changed server wording', errorCode }, ctx() as never)
     expect(notices()).toEqual([`Could not open "a.ts": ${reason}`])
+  })
+})
+
+describe('a Quick Open supersedes a pending open from chat (#9750)', () => {
+  const B = '/work/app/src/deep/nested/b.ts'
+  const startRace = () => {
+    useConnectionStore.setState({ openFileInBrowser: realOpen, viewMode: 'chat' } as never)
+    get().openFileFromChat('/work/app/src/a.ts', 3, 'src/a.ts')
+    const idA = probeId()
+    get().openFileInBrowser(B) // what FileOpenPalette does
+    return idA
+  }
+
+  it('a late success for the chat open leaves the Quick Open file selected, with no notice or second open', () => {
+    const idA = startRace()
+    const nonce = get().fileBrowserPendingOpen?.nonce
+    reply(idA)
+    expect(get().sessionStates.s1?.selectedFilePath).toBe(B)
+    expect(get().fileBrowserPendingOpen).toMatchObject({ path: B, nonce })
+    expect(get().lastFileContentRequestId).not.toBe(idA)
+    expect(get().viewMode).toBe('files')
+    expect(notices()).toEqual([])
+  })
+
+  it('a late failure for the chat open gives no stale error', () => {
+    const idA = startRace()
+    reply(idA, 'File not found')
+    expect(get().sessionStates.s1?.selectedFilePath).toBe(B)
+    expect(notices()).toEqual([])
+  })
+
+  it('a late refusal for the chat open gives no stale error', () => {
+    const idA = startRace()
+    get().settleChatOpenError(idA)
+    expect(notices()).toEqual([])
+  })
+
+  it('without a competing open the chat open still settles as before', () => {
+    useConnectionStore.setState({ openFileInBrowser: realOpen } as never)
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    reply(probeId())
+    expect(get().sessionStates.s1?.selectedFilePath).toBe('/work/app/src/a.ts')
   })
 })

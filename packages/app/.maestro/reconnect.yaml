@@ -44,7 +44,7 @@ name: Reconnect after tunnel drop (#4701)
 # Reconnect timing is inherently flakey on a simulator (Metro pause,
 # bridge GC, network throttle), so the assertion uses generous
 # `extendedWaitUntil` timeouts. The fixture seeding pattern is
-# documented in CLAUDE.md → "Fixture Seeding for Structured Renderers".
+# documented in docs/ui-verification-maestro.md → "Fixture Seeding for Structured Renderers".
 #
 # Tested devices: portrait iPhone (iOS 17+). Mirrors chat-todolist /
 # stream-stall-chip flows.

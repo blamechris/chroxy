@@ -9,6 +9,7 @@ import type { ServerPermissionRequestMessage } from './messages.ts';
 export declare const ServerStreamStartSchema: z.ZodObject<{
     type: z.ZodLiteral<"stream_start">;
     messageId: z.ZodString;
+    clientMessageId: z.ZodOptional<z.ZodString>;
     serverTs: z.ZodOptional<z.ZodNumber>;
     thinking: z.ZodOptional<z.ZodBoolean>;
     thinkingPrecedes: z.ZodOptional<z.ZodObject<{
@@ -223,6 +224,8 @@ export declare const ServerContextOccupancySnapshotSchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const ServerResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"result">;
+    clientMessageId: z.ZodOptional<z.ZodString>;
+    attempt: z.ZodOptional<z.ZodNumber>;
     cost: z.ZodOptional<z.ZodNullable<z.ZodNumber>>;
     duration: z.ZodOptional<z.ZodNullable<z.ZodNumber>>;
     usage: z.ZodOptional<z.ZodAny>;
@@ -488,8 +491,8 @@ export declare const ServerPermissionResolvedSchema: z.ZodObject<{
 export declare const PermissionOutcomeSchema: z.ZodEnum<{
     stopped: "stopped";
     expired: "expired";
-    allowed: "allowed";
     denied: "denied";
+    allowed: "allowed";
 }>;
 export declare const ServerPermissionOutcomeSchema: z.ZodObject<{
     type: z.ZodLiteral<"permission_outcome">;
@@ -499,8 +502,8 @@ export declare const ServerPermissionOutcomeSchema: z.ZodObject<{
     outcome: z.ZodEnum<{
         stopped: "stopped";
         expired: "expired";
-        allowed: "allowed";
         denied: "denied";
+        allowed: "allowed";
     }>;
     input: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
     decision: z.ZodOptional<z.ZodEnum<{

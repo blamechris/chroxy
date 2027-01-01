@@ -40,7 +40,7 @@ import type { SessionIntervention } from '@chroxy/store-core';
 // of truth for which message types compact mode hides. Converging mobile onto
 // it (instead of a hand-maintained duplicate of the same tool_use/thinking
 // check) keeps dashboard and mobile from silently drifting.
-import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, restorableNotSentIds as restorableNotSentIdsOf, ComposerRecoveryQueue } from '@chroxy/store-core';
+import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, deriveComposerDisabledReason, deriveComposerDisabledPlaceholder, providerInputReadinessFallback, recoverRejectedComposer, uncertainDeliveryIds as uncertainDeliveryIdsOf, restorableNotSentIds as restorableNotSentIdsOf, ComposerRecoveryQueue } from '@chroxy/store-core';
 import { USER_SHELL_PROVIDER } from '@chroxy/protocol';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { SessionPicker } from '../components/SessionPicker';
@@ -91,7 +91,7 @@ import { useDictationComposer } from '../hooks/useDictationComposer';
 import { useAndroidSessionNotification } from '../hooks/useAndroidSessionNotification';
 import { pickFromCamera, pickFromGallery, pickDocument, toWireAttachments, MAX_ATTACHMENTS } from '../utils/attachments';
 import type { Attachment } from '../utils/attachments';
-import { runQueuedEdit } from '../utils/edit-queued';
+import { runQueuedEdit, rememberTextOnlySend } from '../utils/edit-queued';
 import { formatPasteMarker, expandPasteMarkers, parseMemoryAppend } from '@chroxy/store-core';
 import { PastedTextModal } from '../components/PastedTextModal';
 import { disconnectWithQueueGuard } from '../store/disconnectWithQueueGuard';
@@ -303,6 +303,7 @@ export function SessionScreen() {
   );
   // #10088 — the bubbles that may offer Edit: this client's own queued sends turned away retry-safe.
   const inputDeliveries = useConnectionStore((s) => (s.activeSessionId ? s.sessionStates[s.activeSessionId]?.inputDeliveries : undefined));
+  const uncertainDeliveryIds = useMemo(() => uncertainDeliveryIdsOf(inputDeliveries), [inputDeliveries]);
   const restorableNotSentIds = useMemo(() => restorableNotSentIdsOf(inputDeliveries), [inputDeliveries]);
   const handleCancelQueued = useCallback((id: string) => { sendCancelQueued(id); }, [sendCancelQueued]);
   // #5699 — reactive count of queued (unsent) messages, surfaced in the
@@ -523,6 +524,10 @@ export function SessionScreen() {
   const folderTrustError = useConnectionStore((s) => {
     const id = s.activeSessionId;
     return id && s.sessionStates[id] ? s.sessionStates[id].folderTrustError : null;
+  });
+  const folderTrustNotice = useConnectionStore((s) => {
+    const id = s.activeSessionId;
+    return id && s.sessionStates[id] ? s.sessionStates[id].folderTrustNotice : null;
   });
   const trustFolder = useConnectionStore((s) => s.trustFolder);
   const untrustFolder = useConnectionStore((s) => s.untrustFolder);
@@ -869,9 +874,17 @@ export function SessionScreen() {
   //     strand a queued message the cancel never reached. The already-flushing
   //     race is handled like plain cancel: the server no-ops and the badge (with
   //     these controls) is gone once `message_dequeued` lands.
+  // Refs #6907: ids this client sent with no files. Edit (cancel-and-reopen) restores
+  // text only, so any queued message outside this set (files, a peer's, replayed) is
+  // offered Cancel but not Edit.
+  const textOnlySendIdsRef = useRef<Set<string>>(new Set());
+  const [textOnlySendIds, setTextOnlySendIds] = useState<ReadonlySet<string>>(() => new Set());
   const handleEditQueued = useCallback((id: string, text: string) => {
     runQueuedEdit(id, text, {
       getDraft: () => inputRef.current?.getValue() ?? '',
+      // Refs #6907: a composer holding only files or pasted blocks is occupied too.
+      composerHasAttachments: () => pendingAttachmentsRef.current.length > 0 || pastedTextBlocksRef.current.length > 0,
+      canEditQueued: (mid) => textOnlySendIdsRef.current.has(mid),
       // sendCancelQueued returns `false` on a closed socket (fail-closed, the
       // entry is NOT dropped) or `'sent'` otherwise — normalize to the helper's
       // boolean contract where `false` means fail-closed.
@@ -1044,6 +1057,10 @@ export function SessionScreen() {
     // and (via server adoption) the history record. Lets reconnect replay
     // dedup by id against the existing optimistic copy (issue #2902).
     const clientMessageId = nextMessageId('user');
+    if (!hasAttachments) {
+      rememberTextOnlySend(textOnlySendIdsRef.current, clientMessageId);
+      setTextOnlySendIds(new Set(textOnlySendIdsRef.current));
+    }
 
     // Build wire attachments (with base64 data) for the server
     const wire = hasAttachments ? toWireAttachments(pendingAttachments) : undefined;
@@ -1053,6 +1070,8 @@ export function SessionScreen() {
     const isVoice = consumeUsedVoice();
     const result = sendInput(hasTerminal ? (text || '') + '\r' : (text || ''), wire, { isVoice, clientMessageId });
     if (result === false) {
+      textOnlySendIdsRef.current.delete(clientMessageId);
+      setTextOnlySendIds(new Set(textOnlySendIdsRef.current));
       if (isVoice) restoreUsedVoice();
       return false;
     }
@@ -1625,8 +1644,11 @@ export function SessionScreen() {
           entry={folderTrust}
           pending={folderTrustPending}
           error={folderTrustError}
-          onTrust={(digest) => trustFolder(activeSessionId!, digest)}
-          onUntrust={() => untrustFolder(activeSessionId!)}
+          notice={folderTrustNotice?.text ?? null}
+          sessionId={activeSessionId}
+          folderPath={activeSession?.cwd ?? undefined}
+          onTrust={(digest, options) => trustFolder(activeSessionId!, digest, options)}
+          onUntrust={(scope) => untrustFolder(activeSessionId!, scope)}
           acknowledged={folderTrustAcknowledged}
           onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
           openRequest={folderTrustOpenRequest}
@@ -2209,8 +2231,10 @@ export function SessionScreen() {
                   onCancelQueued={handleCancelQueued}
                   queuedMessages={queuedMessages}
                   onEditQueued={handleEditQueued}
+                  queuedEditableIds={textOnlySendIds}
                   onRestoreNotSent={handleRestoreNotSent}
                   restorableNotSentIds={restorableNotSentIds}
+                  uncertainDeliveryIds={uncertainDeliveryIds}
                   isPlanPending={isPlanPending}
                   planAllowedPrompts={planAllowedPrompts}
                   onApprovePlan={handleApprovePlan}
@@ -2251,8 +2275,10 @@ export function SessionScreen() {
               onCancelQueued={handleCancelQueued}
               queuedMessages={queuedMessages}
               onEditQueued={handleEditQueued}
+              queuedEditableIds={textOnlySendIds}
               onRestoreNotSent={handleRestoreNotSent}
               restorableNotSentIds={restorableNotSentIds}
+              uncertainDeliveryIds={uncertainDeliveryIds}
               isPlanPending={isPlanPending}
               planAllowedPrompts={planAllowedPrompts}
               onApprovePlan={handleApprovePlan}

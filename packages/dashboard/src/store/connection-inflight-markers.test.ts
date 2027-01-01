@@ -100,7 +100,7 @@ const ROSTER_EXPECTED = [
   'simulatorStatusLoading', 'emulatorStatusLoading', 'wslStatusLoading',
   'integrationStatusLoading', 'skillsInventoryLoading', 'mailboxStatusLoading',
   'externalSessionsLoading', 'repoEventsLoading', 'githubWebhookConfigLoading',
-  'orchestrationRunsLoading', 'failedRestoresLoading',
+  'orchestrationRunsLoading', 'failedRestoresLoading', 'failedRestoreActionPending', 'failedRestoreNewThreadPending',
   // Session archive: the list spinner and the delete-in-flight markers.
   'archivedSessionsLoading', 'deletingArchiveIds', 'deletingAllArchives', 'restoringArchiveIds', 'sessionArchivePolicySaving',
   'sessionPrStatusLoading', 'sessionPrThreadsLoading', 'sessionPrStatusRequestedAt',
@@ -111,7 +111,7 @@ const ROSTER_EXPECTED = [
   // #8378: seven spinners `disconnect()` cleared as hand-written literals and a
   // transport drop did not. Each is armed by a send on the live socket and
   // cleared by its reply, so a daemon restart mid-request stranded it.
-  'createRecentIds', 'createInFlight', 'createConfirmedIds', 'createFailures',
+  'createDialogId', 'createRecentIds', 'createInFlight', 'createConfirmedSessions', 'createFailures',
   'memoryStackLoading', 'workspaceSymbolsLoading', 'codeSearchLoading', 'referencesLoading',
   'permissionAuditLoading', 'conversationHistoryLoading', 'searchLoading',
 ] as const
@@ -316,7 +316,7 @@ describe.each([
   beforeEach(async () => { await run() })
 
   it.each(MARKER_ROSTER)('%s is empty afterwards', (field) => {
-    expect(isEmpty(read(field)), `${field} survived`).toBe(true)
+    expect(['failedRestoreActionPending', 'failedRestoreNewThreadPending', 'createDialogId'].includes(field) ? read(field) === null : isEmpty(read(field)), `${field} survived`).toBe(true)
   })
 })
 

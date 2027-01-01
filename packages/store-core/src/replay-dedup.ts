@@ -20,6 +20,7 @@ import { endsAtSentenceBoundary } from './sentence-boundary'
 
 export interface IncomingReplayEntry {
   messageType: string
+  subtype?: string
   content?: unknown
   timestamp?: number
   tool?: string | null
@@ -70,6 +71,13 @@ export function isReplayDuplicate(
 
   return cached.some((m) => {
     if (m.type !== messageType || m.content !== incoming.content) return false
+    // An unmarked lookalike cannot hide a positional warning. Stable ids also
+    // separate two incidents with identical words and timestamps.
+    if (messageType === 'system') {
+      const missingWorkspace = incoming.subtype === 'missing_workspace'
+      if ((m.missingWorkspace === true) !== missingWorkspace) return false
+      if (missingWorkspace && messageId) return m.id === messageId
+    }
     if ((m.timestamp ?? null) !== incTs) return false
     if ((m.tool ?? null) !== incTool) return false
     return JSON.stringify(m.options ?? null) === incOptsJson

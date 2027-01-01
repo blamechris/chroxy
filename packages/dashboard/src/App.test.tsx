@@ -250,7 +250,8 @@ vi.mock('./store/connection', async () => {
     permissionModesByProvider: {},
     serverErrors: [],
     createFailures: [],
-    createConfirmedIds: [],
+    createConfirmedSessions: {},
+    setDialogCreateId: vi.fn(),
     connectionRetryCount: 0,
     terminalRawBuffer: '',
     // #5206 — mirror the real default (session-close confirmation on).
@@ -957,6 +958,78 @@ describe('App', () => {
         fireEvent.keyDown(screen.getByTestId('confirm-dialog'), { key: 'Escape' })
         expect(sendInterrupt).not.toHaveBeenCalled()
         expect(dismissInterruptConfirm).toHaveBeenCalled()
+      })
+    })
+
+    describe.each([false, true])('#9224 pending session tab (isBusy=%s)', (isBusy) => {
+      beforeEach(({ onTestFinished }) => {
+        const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+        onTestFinished(() => { confirm.mockRestore() })
+      })
+
+      function setup() {
+        const switchSession = vi.fn(() => true)
+        const destroySession = vi.fn()
+        stateOverrides = {
+          connectionPhase: 'connected', activeSessionId: 's1', switchSession, destroySession,
+          sessions: twoSessions.map(s => s.sessionId === 's2' ? { ...s, isBusy } : s),
+          sessionStates: { s2: { activeAgents: [], messages: [{
+            id: 'pending', type: 'prompt', content: 'Example request', requestId: 'req-2', expiresAt: Date.now() + 60_000,
+          }] } },
+        }
+        const { rerender } = render(<App />)
+        const tab = () => screen.getByTestId('session-tab-s2')
+        return { tab, rerender, switchSession, destroySession }
+      }
+
+      it.each(['badge', 'name', 'Enter'])('activating by %s only selects, even when already active', (target) => {
+        const { tab, rerender, switchSession, destroySession } = setup()
+        const activate = () => {
+          const badge = within(tab()).getByTestId('tab-pending-permission')
+          if (target === 'Enter') {
+            tab().focus()
+            expect(tab()).toHaveFocus()
+            fireEvent.keyDown(tab(), { key: 'Enter' })
+          } else {
+            fireEvent.click(target === 'badge' ? badge : within(tab()).getByText('Two'))
+          }
+          expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+          expect(window.confirm).not.toHaveBeenCalled()
+          expect(destroySession).not.toHaveBeenCalled()
+        }
+        activate()
+        expect(switchSession).toHaveBeenCalledExactlyOnceWith('s2')
+        // Simulate the store confirming the switch while the request is still pending.
+        stateOverrides = { ...stateOverrides, activeSessionId: 's2' }
+        rerender(<App />)
+        expect(tab()).toHaveAttribute('aria-selected', 'true')
+        activate()
+        expect(switchSession).toHaveBeenCalledTimes(1)
+      })
+
+      it('cancels Close, then confirms only the named background tab', () => {
+        const { tab, switchSession, destroySession } = setup()
+        const close = () => fireEvent.click(within(tab()).getByRole('button', { name: 'Close session Two' }))
+        close()
+        if (isBusy) {
+          expect(window.confirm).toHaveBeenCalledTimes(1)
+          vi.mocked(window.confirm).mockReturnValueOnce(true)
+        } else {
+          expect(screen.getByTestId('confirm-dialog-message')).toHaveTextContent('Two')
+          fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+        }
+        expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+        expect(destroySession).not.toHaveBeenCalled()
+        close()
+        if (isBusy) {
+          expect(window.confirm).toHaveBeenCalledTimes(2)
+          expect(destroySession).toHaveBeenCalledExactlyOnceWith('s2', true)
+        } else {
+          fireEvent.click(screen.getByTestId('confirm-dialog-confirm'))
+          expect(window.confirm).not.toHaveBeenCalled()
+          expect(destroySession).toHaveBeenCalledExactlyOnceWith('s2')
+        }
+        expect(switchSession).not.toHaveBeenCalled()
       })
     })
 
@@ -2805,6 +2878,69 @@ describe('App', () => {
       expect(document.activeElement).toBe(row)
     })
 
+    it.each(['?', 'shift+?'])('keeps focus in Shortcut Help when %s dismisses the menu and returns it to the row on Escape (#10341)', (binding) => {
+      // KeybindCapture records Shift+/ as shift+? on a US keyboard.
+      if (binding === 'shift+?') {
+        const registry = createShortcutRegistry(DEFAULT_SHORTCUTS)
+        registry.setBinding('help.toggle', binding)
+        __setSharedRegistryForTesting(registry)
+      }
+      stateOverrides = connectedState
+      render(<App />)
+      const row = screen.getByTestId('session-item-s1')
+      fireEvent.contextMenu(row)
+      const item = within(screen.getByRole('menu')).getAllByRole('menuitem')[0]!
+      expect(item).toHaveFocus()
+
+      fireEvent.keyDown(item, binding === 'shift+?' ? { key: '?', code: 'Slash', shiftKey: true } : { key: '?' })
+
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+      const help = screen.getByRole('dialog', { name: 'Keyboard Shortcuts' })
+      const close = within(help).getByRole('button', { name: 'Close shortcuts' })
+      expect(close).toHaveFocus()
+      fireEvent.keyDown(close, { key: 'Escape' })
+      expect(help).not.toBeInTheDocument()
+      expect(row).toHaveFocus()
+    })
+
+    it('returns to the control that had focus if it left the menu before Help opened (#10341)', () => {
+      stateOverrides = connectedState
+      render(<App />)
+      fireEvent.contextMenu(screen.getByTestId('session-item-s1'))
+      const toggle = screen.getByTestId('sidebar-toggle')
+      toggle.focus()
+      fireEvent.keyDown(toggle, { key: '?' })
+      const close = screen.getByRole('button', { name: 'Close shortcuts' })
+      expect(close).toHaveFocus()
+      fireEvent.keyDown(close, { key: 'Escape' })
+      expect(toggle).toHaveFocus()
+    })
+
+    it('leaves deliberately moved focus alone when Shortcut Help closes (#10341)', () => {
+      stateOverrides = connectedState
+      render(<App />)
+      fireEvent.contextMenu(screen.getByTestId('session-item-s1'))
+      fireEvent.keyDown(document.activeElement!, { key: '?' })
+      const close = screen.getByRole('button', { name: 'Close shortcuts' })
+      expect(close).toHaveFocus()
+      const input = screen.getByRole('textbox', { name: /message input/i })
+      input.focus()
+      fireEvent.click(close)
+      expect(close).not.toBeInTheDocument()
+      expect(input).toHaveFocus()
+    })
+
+    it('returns focus to the row on an outside press without a modal (#10341)', () => {
+      stateOverrides = connectedState
+      render(<App />)
+      const row = screen.getByTestId('session-item-s1')
+      fireEvent.contextMenu(row)
+      expect(screen.getByRole('menu').contains(document.activeElement)).toBe(true)
+      fireEvent.mouseDown(document.body)
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+      expect(row).toHaveFocus()
+    })
+
     // Parallel to the session-row case above, but for repo headers — the
     // case the first pass of #4372 missed because the onContextMenu listener
     // used to be on the inner `.sidebar-repo-header` (no tabIndex, no role)
@@ -3112,7 +3248,7 @@ describe('App', () => {
       model: null, permissionMode: null, isBusy: false, createdAt: Date.now(), conversationId,
     }])
     const connected = (extra: Record<string, unknown> = {}) => ({
-      connectionPhase: 'connected' as const, sessions: oneSession(), activeSessionId: 's1', ...extra,
+      connectionPhase: 'connected' as const, sessions: oneSession(), hasSessionList: true, activeSessionId: 's1', ...extra,
     })
 
     it('lists a project\'s conversations under its open session, leaving out the one open here, and marks provider and in-use', () => {
@@ -4007,6 +4143,62 @@ describe('App', () => {
     }
   })
 
+  for (const supported of [false, true]) {
+    it(`#9956 startup dismiss acknowledges displayed ids only when supported: ${supported}`, () => {
+      const sendFailedRestoreAction = vi.fn(() => true)
+      stateOverrides = {
+        connectionPhase: 'connected',
+        sessions: [],
+        serverCapabilities: supported ? { failedRestoreActions: true } : {},
+        startupRestoreReport: { id: (supported ? 'd' : 'e').repeat(32), archivedInactive: 0, failedRestore: 37, unavailableDirectory: 2 },
+        failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'displayed-id', failureId: 'displayed-generation', fromStartup: true }] },
+        sendFailedRestoreAction, requestFailedRestores: vi.fn(() => true),
+      }
+      const view = render(<App />)
+      stateOverrides = { ...stateOverrides, failedRestores: { ...stateOverrides.failedRestores! } }
+      view.rerender(<App />)
+      fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
+      if (supported) expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: 'displayed-id', failureId: 'displayed-generation' }] })
+      else expect(sendFailedRestoreAction).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('startup-restore-notice')).toBeNull()
+      localStorage.removeItem('chroxy.startupRestore.dismissed')
+    })
+  }
+
+  it('requests a roster for a startup report and acknowledges only its boot failures when runtime failures arrive first', () => {
+    const requestFailedRestores = vi.fn(() => true)
+    const sendFailedRestoreAction = vi.fn(() => true)
+    stateOverrides = {
+      connectionPhase: 'connected', sessions: [], serverCapabilities: { failedRestoreActions: true },
+      startupRestoreReport: { id: '9'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0 },
+      failedRestores: null, requestFailedRestores, sendFailedRestoreAction,
+    }
+    const view = render(<App />)
+    expect(requestFailedRestores).toHaveBeenCalledOnce()
+    expect(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' })).toBeDisabled()
+    stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'parked', failureId: 'first', fromStartup: true }, { sessionId: 'runtime', failureId: 'runtime-first', fromStartup: false }] } }
+    view.rerender(<App />)
+    stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: 'later', restores: [{ sessionId: 'parked', failureId: 'replacement', fromStartup: false }] } }
+    view.rerender(<App />)
+    fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
+    expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: 'parked', failureId: 'first' }] })
+    localStorage.removeItem('chroxy.startupRestore.dismissed')
+  })
+
+  it('dismisses only the displayed startup identities when another failed restore arrives', () => {
+    const sendFailedRestoreAction = vi.fn(() => true)
+    const displayed = { id: 'f'.repeat(32), archivedInactive: 0, failedRestore: 1, unavailableDirectory: 0 }
+    stateOverrides = { connectionPhase: 'connected', sessions: [], serverCapabilities: { failedRestoreActions: true }, startupRestoreReport: displayed, failedRestores: { generatedAt: 'now', restores: [{ sessionId: 'first-failure', failureId: 'old-generation', fromStartup: true }] }, sendFailedRestoreAction, requestFailedRestores: vi.fn(() => true) }
+    const view = render(<App />)
+    stateOverrides = { ...stateOverrides, failedRestores: { ...stateOverrides.failedRestores! } }
+    view.rerender(<App />)
+    stateOverrides = { ...stateOverrides, failedRestores: { generatedAt: new Date().toISOString(), restores: [{ sessionId: 'first-failure', failureId: 'new-generation', fromStartup: false }, { sessionId: 'unseen-failure', failureId: 'unseen', fromStartup: false }] } }
+    view.rerender(<App />)
+    fireEvent.click(within(screen.getByTestId('startup-restore-notice')).getByRole('button', { name: 'Dismiss' }))
+    expect(sendFailedRestoreAction).toHaveBeenCalledWith('acknowledge', { targets: [{ sessionId: 'first-failure', failureId: 'old-generation' }] })
+    localStorage.removeItem('chroxy.startupRestore.dismissed')
+  })
+
   it('opens the existing recovery views from a startup report and keeps the restored tab (#9863)', () => {
     const requestArchivedSessions = vi.fn()
     const requestFailedRestores = vi.fn()
@@ -4104,7 +4296,7 @@ describe('App', () => {
         sessions: oneSessionWithCwd,
         activeSessionId: 's1',
         hostStatus: snapshotWithInvestigate(),
-        createSession: vi.fn(() => true),
+        createSession: vi.fn(() => 'dialog-create'),
       }
     }
 
@@ -4122,7 +4314,7 @@ describe('App', () => {
     // Drive the mocked modal's onCreate seam → App.handleCreateSession, which
     // flips isCreatingSession and lets the create-confirm effect run.
     function confirmServerSession(rerender: ReturnType<typeof render>['rerender']) {
-      stateOverrides = { ...stateOverrides, activeSessionId: 's-new', sessions: [
+      stateOverrides = { ...stateOverrides, activeSessionId: 's-new', createConfirmedSessions: { 'dialog-create': 's-new' }, sessions: [
         ...oneSessionWithCwd, { ...oneSessionWithCwd[0], sessionId: 's-new', name: 'New' },
       ] }
       rerender(<App />)
@@ -4142,6 +4334,116 @@ describe('App', () => {
       if (crClose) fireEvent.click(crClose)
       return screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
     }
+
+    it.each([0, 60_000])('keeps the dialog create tracked after eight other creates and stages its echoed session seed (%i ms before confirmation)', async (delay) => {
+      const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+      const { _testMessageHandler } = await import('./store/message-handler')
+      const socket = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket
+      const store = actual.useConnectionStore
+      store.setState({
+        socket, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+      })
+      _testMessageHandler.setContext({ url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket })
+      const sendInput = vi.fn()
+      stateOverrides = {
+        ...connectedState(), createSession: store.getState().createSession,
+        setDialogCreateId: store.getState().setDialogCreateId, sendInput,
+      }
+      vi.useFakeTimers()
+      const { rerender, unmount } = render(<App />)
+      try {
+        stashSeedViaInvestigate()
+        fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+        const dialogId = store.getState().createDialogId!
+        expect(dialogId).toEqual(expect.any(String))
+        for (let i = 0; i < 8; i++) store.getState().createSession({ name: `Palette ${i}` })
+        act(() => { vi.advanceTimersByTime(delay) })
+        expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+        expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+        expect(store.getState().createDialogId).toBe(dialogId)
+        _testMessageHandler.handle({ type: 'session_switched', sessionId: 's-new', requestId: dialogId })
+        stateOverrides = {
+          ...stateOverrides, activeSessionId: 's-new',
+          createConfirmedSessions: store.getState().createConfirmedSessions,
+          sessions: [...oneSessionWithCwd, { ...oneSessionWithCwd[0], sessionId: 's-new', name: 'New' }],
+        }
+        rerender(<App />)
+        expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+        expect(viewSessionComposer().value).toBe(REASON)
+        expect(store.getState().createConfirmedSessions[dialogId]).toBe('s-new')
+        expect(store.getState().createDialogId).toBeNull()
+        expect(sendInput).not.toHaveBeenCalled()
+      } finally {
+        unmount()
+        _testMessageHandler.clearContext()
+        store.setState({ socket: null, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [] })
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([null, 'Repository template'])('#10238 leaves an unrelated switch alone, then stages the own create seed (%s)', (preset) => {
+      const sendInput = vi.fn()
+      const takePendingServerSeed = vi.fn((id: string) => id === 's-new' ? preset : 'Wrong-session preset')
+      stateOverrides = { ...connectedState(), createSession: vi.fn(() => 'dialog-create'), sendInput, takePendingServerSeed }
+      const { rerender } = render(<App />)
+      stashSeedViaInvestigate()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      stateOverrides = {
+        ...stateOverrides,
+        activeSessionId: 'unrelated',
+        sessions: [...oneSessionWithCwd, { ...oneSessionWithCwd[0], sessionId: 'unrelated', name: 'Unrelated' }],
+        createConfirmedSessions: { 'other-create': 'unrelated' },
+      }
+      rerender(<App />)
+      expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
+      expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+      expect(takePendingServerSeed).not.toHaveBeenCalled()
+      expect(viewSessionComposer().value).toBe('')
+      expect(sendInput).not.toHaveBeenCalled()
+
+      stateOverrides = {
+        ...stateOverrides,
+        activeSessionId: 's-new',
+        sessions: [...(stateOverrides.sessions as typeof oneSessionWithCwd), { ...oneSessionWithCwd[0], sessionId: 's-new', name: 'New' }],
+        createConfirmedSessions: { 'other-create': 'unrelated', 'dialog-create': 's-new' },
+      }
+      rerender(<App />)
+      expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+      expect(takePendingServerSeed).toHaveBeenCalledExactlyOnceWith('s-new')
+      expect(viewSessionComposer().value).toBe(preset ?? REASON)
+      fireEvent.change(viewSessionComposer(), { target: { value: 'Edited first message' } })
+      expect(viewSessionComposer().value).toBe('Edited first message')
+      expect(sendInput).not.toHaveBeenCalled()
+
+      stateOverrides = { ...stateOverrides, activeSessionId: 'unrelated' }
+      rerender(<App />)
+      expect(viewSessionComposer().value).toBe('')
+      stateOverrides = { ...stateOverrides, activeSessionId: 's-new' }
+      rerender(<App />)
+      expect(viewSessionComposer().value).toBe('Edited first message')
+    })
+
+    it('#10238 stages a confirmation only in its returned session when another session is currently active', () => {
+      const sendInput = vi.fn()
+      stateOverrides = { ...connectedState(), createSession: vi.fn(() => 'dialog-create'), sendInput }
+      const { rerender } = render(<App />)
+      stashSeedViaInvestigate()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      // The create's reply and a subsequent switch were processed before React rendered.
+      stateOverrides = {
+        ...stateOverrides, activeSessionId: 'unrelated',
+        sessions: [...oneSessionWithCwd, ...['unrelated', 's-new'].map(sessionId => ({ ...oneSessionWithCwd[0], sessionId, name: sessionId }))],
+        createConfirmedSessions: { 'dialog-create': 's-new' },
+      }
+      rerender(<App />)
+      expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+      expect(viewSessionComposer().value).toBe('')
+      stateOverrides = { ...stateOverrides, activeSessionId: 's-new' }
+      rerender(<App />)
+      expect(viewSessionComposer().value).toBe(REASON)
+      expect(sendInput).not.toHaveBeenCalled()
+    })
 
     it('positive control: Investigate → create seeds the composer with the reason', () => {
       stateOverrides = connectedState()
@@ -4278,6 +4580,45 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
   }
 
+  it.each(['refusal', 'phase change', 'close', 'unmount'])('releases the dialog create pin on %s', async (settlement) => {
+    const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+    const store = actual.useConnectionStore
+    store.setState({
+      socket: { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket,
+      createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+    })
+    stateOverrides = {
+      ...freshConnectedState(() => true), createSession: store.getState().createSession,
+      setDialogCreateId: store.getState().setDialogCreateId,
+    }
+    const { rerender, unmount } = render(<App />)
+    try {
+      openCreateViaWelcome()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      const dialogId = store.getState().createDialogId!
+      expect(dialogId).toEqual(expect.any(String))
+      if (settlement === 'refusal') {
+        stateOverrides = { ...stateOverrides, createFailures: [{ ids: [dialogId], message: 'Refused' }] }
+        rerender(<App />)
+        expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Refused')
+      } else if (settlement === 'phase change') {
+        stateOverrides = { ...stateOverrides, connectionPhase: 'reconnecting' }
+        rerender(<App />)
+        expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Connection lost')
+      } else if (settlement === 'close') {
+        fireEvent.click(screen.getByTestId('create-session-modal-cancel'))
+        expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
+      } else {
+        unmount()
+      }
+      expect(store.getState().createDialogId).toBeNull()
+    } finally {
+      unmount()
+      vi.useRealTimers()
+      store.setState({ socket: null, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [] })
+    }
+  })
+
   it('forwards the selected session creation options exactly once', () => {
     createSessionModalData.current = {
       name: 'Selected session',
@@ -4333,6 +4674,33 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(Object.prototype.hasOwnProperty.call(options, 'codexSandbox')).toBe(false)
     expect(Object.prototype.hasOwnProperty.call(options, 'connectionId')).toBe(false)
     expect(Object.prototype.hasOwnProperty.call(options, 'environmentId')).toBe(false)
+  })
+
+  it('#10239 shows Connection lost immediately when the real OPEN socket send throws, and allows retry', async () => {
+    const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+    const send = vi.fn<() => void>(() => { throw new Error('socket is closing') })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    actual.useConnectionStore.setState({
+      socket: { readyState: WebSocket.OPEN, send } as unknown as WebSocket,
+      createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+    })
+    try {
+      stateOverrides = { ...freshConnectedState(() => true), createSession: actual.useConnectionStore.getState().createSession }
+      render(<App />)
+      openCreateViaWelcome()
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Connection lost — try again')
+      expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
+      expect(actual.useConnectionStore.getState().createInFlight).toEqual([])
+      send.mockImplementation(() => {})
+      fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+      expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+      expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+      expect(actual.useConnectionStore.getState().createInFlight).toHaveLength(1)
+    } finally {
+      actual.useConnectionStore.setState({ socket: null })
+      warn.mockRestore()
+    }
   })
 
   it('(a) clears the spinner and surfaces a retryable error when the socket drops mid-create', () => {
@@ -4449,11 +4817,11 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
 
     // Another caller's confirmed create must not dismiss this dialog.
-    stateOverrides = { ...stateOverrides, activeSessionId: 'other', createConfirmedIds: ['other-create'] }
+    stateOverrides = { ...stateOverrides, activeSessionId: 'other', createConfirmedSessions: { 'other-create': 'other' } }
     rerender(<App />)
     expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
 
-    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedIds: ['other-create', 'dialog-create'] }
+    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedSessions: { 'other-create': 'other', 'dialog-create': 'created' } }
     rerender(<App />)
     expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
   })
@@ -4468,12 +4836,12 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.getByTestId('create-session-modal-error')).toHaveTextContent('Daemon-wide error')
     expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
 
-    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedIds: [] }
+    stateOverrides = { ...stateOverrides, activeSessionId: 'created', createConfirmedSessions: {} }
     rerender(<App />)
     expect(screen.getByTestId('create-session-modal-mock')).toBeInTheDocument()
 
     // No active-session or spinner change: confirmation alone must run the effect.
-    stateOverrides = { ...stateOverrides, createConfirmedIds: ['dialog-create'] }
+    stateOverrides = { ...stateOverrides, createConfirmedSessions: { 'dialog-create': 'created' } }
     rerender(<App />)
     expect(screen.queryByTestId('create-session-modal-mock')).not.toBeInTheDocument()
   })

@@ -273,7 +273,7 @@ export function AppModals(props: AppModalsProps) {
       <ConfirmDialog
         open={props.interruptConfirmOpen}
         title="Stop this turn?"
-        message="Nothing has come back yet. Stopping now ends the turn before it starts."
+        message="Nothing has come back yet. Stop ends this turn here and asks the provider to stop it if it has already started."
         confirmLabel="Stop turn"
         cancelLabel="Keep running"
         danger

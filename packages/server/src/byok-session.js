@@ -230,6 +230,9 @@ export class ClaudeByokSession extends BaseSession {
       permissionFloor: true,
       autoPermissionMode: true,
       modelSwitch: true,
+      // #9695: the provider cannot take attachments; the input handler refuses one
+      // before any evaluation or history write.
+      attachments: false,
       permissionModeSwitch: true,
       planMode: false,
       // Still no cross-restart resume. _history is in-memory; #4047
@@ -572,6 +575,8 @@ export class ClaudeByokSession extends BaseSession {
       (Array.isArray(opts.disabledMcpServers) ? opts.disabledMcpServers : [])
         .filter((name) => typeof name === 'string' && configuredMcpNames.has(name)),
     )
+    // Names defined on disk but not listed in this session (#10237, #10307).
+    this._diskOnlyMcpNames = new Set()
     // #4077: MCPFleet is lazy — created in start() only if servers exist.
     // Held here so destroy() can tear down even if start() never ran.
     this._mcpFleet = null
@@ -788,6 +793,15 @@ export class ClaudeByokSession extends BaseSession {
     })
   }
 
+  // A saved add may have been superseded before the first broadcast. Its
+  // private receipt needs the current list, without publishing as the winner
+  // or changing the last-broadcast cache used for subscription replay.
+  getMcpServersSnapshot({ current = false } = {}) {
+    if (!current) return super.getMcpServersSnapshot()
+    if (this._destroying) return null
+    return { type: 'mcp_servers', servers: this._buildMcpServersPayload() }
+  }
+
   /**
    * #6824: emit the current MCP server list to all subscribers. Best-effort —
    * a throwing listener must not escape the ready / toggle paths this is called
@@ -826,8 +840,10 @@ export class ClaudeByokSession extends BaseSession {
     const attachedNames = new Set(this._mcpFleet.getServerStatuses().map((s) => s.name))
     const disabled = new Set(this._mcpFleet.disabledServers)
     // A configured survivor can be detached while its predecessor tears down.
-    // Only the session knows its toggle intent until it rejoins the fleet.
-    for (const { name } of this._mcpServerConfigs) {
+    // Only the session knows its toggle intent until it rejoins the fleet. The
+    // same goes for a turned-off name whose definition is only on disk (#10237).
+    const detached = [...this._mcpServerConfigs.map((c) => c.name), ...this._diskOnlyMcpNames]
+    for (const name of detached) {
       if (!attachedNames.has(name) && this._disabledMcpServers.has(name)) disabled.add(name)
     }
     this._disabledMcpServers = disabled
@@ -846,8 +862,12 @@ export class ClaudeByokSession extends BaseSession {
       return { found: false, changed: false, status: null }
     }
     let result
-    if (this._mcpFleet && this._mcpFleet.getServerStatuses().some((s) => s.name === name)) {
-      result = await this._mcpFleet.setEnabled(name, enabled)
+    const fleet = this._mcpFleet
+    if (fleet && fleet.getServerStatuses().some((s) => s.name === name)) {
+      result = await fleet.setEnabled(name, enabled)
+      if (this._destroying || this._mcpFleet !== fleet) {
+        throw new Error('The session closed or changed before the toggle could be confirmed.')
+      }
       // Sync the persisted set from the fleet's AUTHORITATIVE one rather than
       // applying the requested state — the fleet's in-flight churn latch can
       // legitimately ignore this toggle (changed:false while another park/
@@ -999,7 +1019,7 @@ export class ClaudeByokSession extends BaseSession {
    * duplicate name from a generic validation failure; `code: 'TRUST_DENIED'`
    * distinguishes "the user said no" from a failure.
    */
-  async addMcpServer(name, config, scope = 'user', { isAuthorized } = {}) {
+  async addMcpServer(name, config, scope = 'user', { isAuthorized, deferBlockedSnapshot = false } = {}) {
     const valid = validateNewMcpServerName(name)
     if (!valid.ok) return { ok: false, error: valid.error }
 
@@ -1076,60 +1096,122 @@ export class ClaudeByokSession extends BaseSession {
     // refuses same-scope and shadowed adds). Keep only the new winner in memory;
     // the lower-precedence definition stays on disk for promotion on removal.
     const existingIdx = this._mcpServerConfigs.findIndex((c) => c.name === valid.name)
+    const previous = this._mcpServerConfigs[existingIdx]
     this._mcpServerConfigs = existingIdx === -1
       ? [...this._mcpServerConfigs, persistedCfg]
       : this._mcpServerConfigs.map((c, i) => i === existingIdx ? persistedCfg : c)
+    this._diskOnlyMcpNames.delete(valid.name)
     this._refreshMcpServerMetadata()
 
-    let status = 'configured'
-    if (this._mcpFleet) {
-      const fleet = this._mcpFleet
-      if (existingIdx !== -1) {
-        if (fleet.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
-      }
-      // Even a newly configured name can have a detached predecessor whose
-      // removal is still shutting down. Join it before validating/attaching.
-      try {
+    // Before start, a saved definition is only configured. A superseded add
+    // also cannot claim that its definition is running.
+    const result = { ok: true, status: 'configured' }
+    if (written.warning) result.warning = written.warning
+    const notAttached = {
+      ok: false,
+      error: 'MCP config was saved, but the server could not be attached to this session.',
+      ...(written.warning ? { warning: written.warning } : {}),
+    }
+    let fleet = this._mcpFleet
+    let removingPredecessor = Boolean(fleet)
+    // A declined replacement can restore the exact previous config object.
+    // Restoring that row must never revive the earlier add's right to publish.
+    this._pendingMcpAdds ??= new Map()
+    const operation = Symbol()
+    this._pendingMcpAdds.set(valid.name, operation)
+    const ownsAdd = () => this._pendingMcpAdds.get(valid.name) === operation
+    // Both teardown and attachment yield. A newer definition or a new fleet
+    // owns its own status and must never be detached by this add's cleanup.
+    const isCurrent = () => ownsAdd() && !this._destroying && this._mcpFleet === fleet &&
+      this._mcpServerConfigs.includes(persistedCfg)
+    try {
+      if (fleet) {
+        if (previous && fleet.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
+        // Even a new name can have a detached predecessor still shutting down.
         await fleet.removeServer(valid.name)
-      } catch (err) {
-        if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(valid.name, fleet)
-        this._emitMcpServers()
-        return {
-          ok: false,
-          code: err.code,
-          error: `MCP config was saved, but the server could not be attached: ${err?.message || String(err)}`,
-          ...(written.warning ? { warning: written.warning } : {}),
-        }
-      }
-      // Teardown yielded: removal, another add, or session destruction may have
-      // superseded this definition. Only attach if it is still the winner.
-      if (!this._destroying && this._mcpFleet === fleet &&
-          this._mcpServerConfigs.find((c) => c.name === valid.name) === persistedCfg) {
+        removingPredecessor = false
+        if (!isCurrent()) return result
         const parked = this._disabledMcpServers.has(valid.name)
         const index = this._mcpServerConfigs.indexOf(persistedCfg)
-        const result = await fleet.addServer(persistedCfg, { parked, index })
-        if (result.status) status = result.status
+        const attached = await fleet.addServer(persistedCfg, { parked, index })
+        if (!isCurrent()) return result
+        if (attached.added === false) {
+          // An earlier waiter can take the slot, or shutdown can decline it.
+          // We own no insertion to undo. Never remove the winner by name.
+          const held = fleet._definitionForName(valid.name)
+          // Shutdown can decline after insertion, while start() is pending.
+          // Leave disposal to shutdown and don't announce this client as live.
+          if (held === persistedCfg) return notAttached
+          if (held) {
+            this._mcpServerConfigs = this._mcpServerConfigs.map(c => c === persistedCfg ? held : c)
+          } else {
+            this._mcpServerConfigs = this._mcpServerConfigs.filter(c => c !== persistedCfg)
+            this._diskOnlyMcpNames.add(valid.name)
+          }
+          this._refreshMcpServerMetadata()
+          // Give legacy dashboards the correlated failure first when possible.
+          if (held) this._scheduleMcpServersEmit()
+          else this._emitMcpServers({ force: true })
+          return notAttached
+        }
+        if (attached.status) result.status = attached.status
+      } else if (this._processReady) {
+        // #7012: the first add installs the fleet synchronously, including
+        // this config. Capture it before waiting for startup, which can fail.
+        const starting = this._ensureMcpFleet()
+        fleet = this._mcpFleet
+        await starting
+        if (!isCurrent()) return result
+        if (fleet) {
+          const entry = fleet.getServerStatuses().find((s) => s.name === valid.name)
+          if (entry?.status) result.status = entry.status
+        }
       }
-    } else if (this._processReady) {
-      // #7012: no fleet exists yet — either this is the session's first-ever
-      // MCP server, or start() never spun one up because zero servers were
-      // configured at start. `_mcpServerConfigs` already carries this server
-      // (appended above), so `_ensureMcpFleet`'s constructor picks it up
-      // directly; `fleet.addServer()` is not called on this path — see that
-      // method's docstring for why.
-      const fleet = await this._ensureMcpFleet()
-      if (fleet) {
-        const entry = fleet.getServerStatuses().find((s) => s.name === persistedCfg.name)
-        if (entry?.status) status = entry.status
+    } catch (err) {
+      if (!isCurrent()) return result
+      const failure = { ...notAttached, code: err?.code }
+      if (err?.code === 'MCP_SHUTDOWN_TIMEOUT' && fleet) {
+        try {
+          removingPredecessor = false
+          await this._deferMcpServerAttachment(valid.name, fleet)
+          if (!isCurrent()) return result
+          // Direct callers need the blocked row on return (#10252). The WS
+          // handler still coalesces it for legacy clients. Only the request
+          // stamp can disambiguate a sibling's intervening broadcast.
+          if (deferBlockedSnapshot) this._scheduleMcpServersEmit()
+          else this._emitMcpServers()
+          failure.error += ' ' + err.message
+          return failure
+        } catch {
+          // Even listing the blocked definition failed. Roll it back below.
+          if (!isCurrent()) return result
+        }
+      } else if (removingPredecessor && previous && fleet.getServerStatuses().some(s => s.name === valid.name)) {
+        // The predecessor is still listed. Reflect it without retrying its
+        // removal or undoing the new definition's successful save.
+        this._mcpServerConfigs = this._mcpServerConfigs.map(c => c === persistedCfg ? previous : c)
+        this._refreshMcpServerMetadata()
+        this._scheduleMcpServersEmit()
+        return failure
       }
+      // The write stands. As on failed promotion, drop only this live
+      // definition, even if the fleet inserted it before rejecting.
+      if (fleet?.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
+      this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c !== persistedCfg)
+      this._diskOnlyMcpNames.add(valid.name)
+      this._refreshMcpServerMetadata()
+      try {
+        if (!removingPredecessor) await fleet?.removeServer(valid.name)
+      } catch {
+        failure.error += ' Shutdown could not be confirmed.'
+      }
+      if (!ownsAdd() || this._destroying || this._mcpFleet !== fleet || !this._diskOnlyMcpNames.has(valid.name)) return result
+      this._emitMcpServers({ force: true })
+      return failure
+    } finally {
+      if (ownsAdd()) this._pendingMcpAdds.delete(valid.name)
     }
-    // else: addMcpServer was called before start() (production only ever
-    // reaches a started session — the WS handler requires one). Leave status
-    // 'configured' and let start() pick the persisted entry up normally,
-    // rather than spawning an MCP child ahead of `_processReady`.
     this._emitMcpServers()
-    const result = { ok: true, status }
-    if (written.warning) result.warning = written.warning
     return result
   }
 
@@ -1156,7 +1238,8 @@ export class ClaudeByokSession extends BaseSession {
    * without touching the fleet, so a mis-scoped remove cannot disconnect a
    * server it did not remove from disk.
    *
-   * Returns `{ ok, found?, error? }`.
+   * Returns `{ ok, found?, error?, warning? }`. Only a name already held by
+   * this session can promote a remaining definition after removal.
    */
   async removeMcpServer(name, scope = 'user') {
     const valid = validateMcpServerNameForRemoval(name)
@@ -1166,6 +1249,7 @@ export class ClaudeByokSession extends BaseSession {
   }
 
   async _removeMcpServer(name, scope) {
+    const existing = this._mcpServerConfigs.find((c) => c.name === name)
     let written
     try {
       written = removeMcpServerFromConfig({
@@ -1185,11 +1269,10 @@ export class ClaudeByokSession extends BaseSession {
     // precedence definition shadows the rest. Only the IN-EFFECT definition is
     // what this session holds, so:
     //   - removing a SHADOWED definition leaves the live server untouched;
-    //   - removing the in-effect one promotes whatever the shared loader now
-    //     resolves for the name (same precedence rule as start()).
+    //   - removing a held in-effect one promotes whatever the shared loader
+    //     now resolves for the name (same precedence rule as start()).
     // An entry with no `source` tag is treated as in effect (the legacy shape).
     const removedSource = mcpWriteScopeToSource(scope)
-    const existing = this._mcpServerConfigs.find((c) => c.name === name)
     if (existing && existing.source !== undefined && existing.source !== removedSource) {
       // The shadowed definition went away; the in-effect one keeps running.
       this._emitMcpServers({ force: true })
@@ -1204,13 +1287,11 @@ export class ClaudeByokSession extends BaseSession {
       log.warn(`BYOK MCP: could not re-read config to promote a shadowed '${name}' after removal: ${err?.message || String(err)}`)
     }
 
-    // The promoted definition replaces the old one IN PLACE so the row keeps its
-    // position in the list.
+    // Replace a held definition in place. A remove must never acquire a name
+    // this session did not hold, even when another definition stays on disk.
     const idx = this._mcpServerConfigs.findIndex((c) => c.name === name)
-    if (survivor) {
-      this._mcpServerConfigs = idx === -1
-        ? [...this._mcpServerConfigs, survivor]
-        : this._mcpServerConfigs.map((c, i) => (i === idx ? survivor : c))
+    if (survivor && existing) {
+      this._mcpServerConfigs = this._mcpServerConfigs.map((c, i) => (i === idx ? survivor : c))
     } else {
       this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c.name !== name)
     }
@@ -1222,25 +1303,26 @@ export class ClaudeByokSession extends BaseSession {
     // teardown, without having synced the session's persisted set yet.
     if (survivor && this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
     if (!survivor) this._disabledMcpServers.delete(name)
+    if (survivor && !existing) this._diskOnlyMcpNames.add(name)
+    else this._diskOnlyMcpNames.delete(name)
     if (this._mcpFleet) {
       const fleet = this._mcpFleet
       try {
         await fleet.removeServer(name)
       } catch (err) {
+        // A re-add waiting on the same shutdown publishes the blocked row.
+        const pendingAdd = this._pendingMcpAdds?.has(name)
         if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(name, fleet)
-        this._emitMcpServers({ force: true })
-        return {
-          ok: false,
-          found: true,
-          code: err.code,
-          error: `MCP definition was removed, but shutdown could not be confirmed: ${err?.message || String(err)}`,
-        }
+        if (pendingAdd && this._mcpServerConfigs.some(c => c.name === name)) this._scheduleMcpServersEmit()
+        else this._emitMcpServers({ force: true })
+        return this._unconfirmedShutdownResult(err)
       }
     }
     // Teardown yielded: another remove may have deleted the survivor, an add
     // may have replaced it, or destroy() may have detached the whole fleet.
     // Revalidate immediately before attaching, with no await between the check
     // and addServer (which installs its client synchronously before start()).
+    let attachmentWarning
     if (survivor && !this._destroying &&
         this._mcpServerConfigs.find((c) => c.name === name) === survivor &&
         !this._mcpFleet?.clients.some((c) => c.name === name)) {
@@ -1253,9 +1335,29 @@ export class ClaudeByokSession extends BaseSession {
           await this._ensureMcpFleet()
         }
       } catch (err) {
-        // The removal is durable and already in effect; a survivor that will not
-        // start shows up in its ordinary failed state, never as a failed remove.
-        log.warn(`BYOK MCP: promoted '${name}' (${survivor.source}) failed to start after removal: ${err?.message || String(err)}`)
+        if (err.code === 'MCP_SHUTDOWN_TIMEOUT' && this._mcpFleet) {
+          await this._deferMcpServerAttachment(name, this._mcpFleet)
+        } else {
+          log.warn(`BYOK MCP: promoted '${name}' (${survivor.source}) failed to attach after removal: ${err?.message || String(err)}`)
+          // Attachment can throw before or after storing config/client. Roll
+          // both back, but never detach a newer winner installed while awaiting.
+          if (this._mcpServerConfigs.find((c) => c.name === name) === survivor) {
+            if (this._mcpFleet?.disabledServers.includes(name)) this._disabledMcpServers.add(name)
+            attachmentWarning = this._disabledMcpServers.has(name)
+              ? 'The remaining MCP definition could not be listed in this session. It stays turned off.'
+              : 'The remaining MCP definition could not be started and will be tried in the next session.'
+            this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c !== survivor)
+            this._diskOnlyMcpNames.add(name)
+            this._refreshMcpServerMetadata()
+            try {
+              await this._mcpFleet?.removeServer(name)
+            } catch (cleanupErr) {
+              // Its client may still be running: never report a clean removal.
+              this._emitMcpServers({ force: true })
+              return this._unconfirmedShutdownResult(cleanupErr)
+            }
+          }
+        }
       }
     }
     // force: removing the last configured server still has to publish the now-
@@ -1264,8 +1366,20 @@ export class ClaudeByokSession extends BaseSession {
     const current = this._mcpServerConfigs.find((c) => c.name === name)
     const promoted = survivor && current === survivor &&
       this._mcpFleet?.getServerStatuses().some((s) => s.name === name)
-    const outcome = promoted ? 'promoted' : current && current !== survivor ? 'superseded' : 'removed'
-    return this._removedResult(written, outcome)
+    const outcome = !existing || (current && current !== survivor) ? 'superseded' : promoted ? 'promoted' : 'removed'
+    const result = this._removedResult(written, outcome)
+    // An add or another remove during the rollback may have settled the name.
+    if (attachmentWarning && this._diskOnlyMcpNames.has(name)) result.warning = [result.warning, attachmentWarning].filter(Boolean).join(' ')
+    return result
+  }
+
+  _unconfirmedShutdownResult(err) {
+    return {
+      ok: false,
+      found: true,
+      code: err.code,
+      error: `MCP definition was removed, but shutdown could not be confirmed: ${err?.message || String(err)}`,
+    }
   }
 
   /**
@@ -1274,8 +1388,8 @@ export class ClaudeByokSession extends BaseSession {
    * crash-durability is unproven). The wording says what actually happened:
    * the server stopped (`removed`), the shadowed definition took over
    * (`promoted`), or only a shadowed definition went and the live server was
-   * not touched (`shadowed`). A superseded promotion only confirms that the
-   * definition was removed (`superseded`).
+   * not touched (`shadowed`). A superseded promotion or a name this session
+   * never held only confirms that the definition was removed (`superseded`).
    */
   _removedResult(written, outcome = 'removed') {
     if (written.durabilityUnconfirmed) {
@@ -1326,19 +1440,23 @@ export class ClaudeByokSession extends BaseSession {
       })
       return
     }
-    if (sendOptions.context && Array.isArray(attachments) && attachments.length > 0) {
+    // #9695: any attachment, with or without selected context, is refused before
+    // the turn starts. Running it would answer a message that never saw the file.
+    if (Array.isArray(attachments) && attachments.length > 0) {
       this.emit('error', {
-        message: `BYOK provider does not yet materialise attachments (${attachments.length} dropped). Track follow-up: file-via-Read tool flow.`,
+        message: 'This provider does not support attachments.',
       })
       reportInputAdmission(sendOptions, {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'unsupported_attachments', message: 'This provider does not support image context.',
+        reason: 'unsupported_attachments', message: 'This provider does not support attachments.',
       })
       return
     }
 
     // Claim busy up front so the async MCP-prompt resolution below can't race a
     // second concurrent send (isRunning stays true across the await window).
+    this._stopRequestedThisTurn = false
+    this._abortCascaded = false
     this._isBusy = true
     // #8430: a new turn starts with no user Stop in flight, whatever the last one left.
     this._permissions.clearUserStopInFlight()
@@ -1354,6 +1472,12 @@ export class ClaudeByokSession extends BaseSession {
     if (mcpPromptMatch) {
       try {
         promptText = await this._resolveMcpPromptToText(mcpPromptMatch)
+        // Stop can land while prompts/get is pending, before an AbortController
+        // exists. Use the turn's record: another path may consume intentional Stop.
+        if (this._stopRequestedThisTurn) {
+          this._finishStoppedBeforeDispatch(sendOptions)
+          return
+        }
         if (!stillAuthorized(sendOptions.isAuthorized)) {
           this._isBusy = false
           this._permissions.clearUserStopInFlight()
@@ -1372,6 +1496,10 @@ export class ClaudeByokSession extends BaseSession {
           return
         }
       } catch (err) {
+        if (this._stopRequestedThisTurn) {
+          this._finishStoppedBeforeDispatch(sendOptions)
+          return
+        }
         this._isBusy = false
         this._permissions.clearUserStopInFlight() // #8430: this turn ends here, off the _finishTurn path
         this.emit('error', {
@@ -1400,15 +1528,6 @@ export class ClaudeByokSession extends BaseSession {
     this._currentMessageId = messageId
     this._abortController = new AbortController()
     const turnStartedAt = Date.now()
-
-    // Attachments — PR 2 still keeps these as a warn until Read can
-    // pick up materialised files. Tracked separately; not blocking.
-    if (Array.isArray(attachments) && attachments.length > 0) {
-      this.emit('error', {
-        messageId,
-        message: `BYOK provider does not yet materialise attachments (${attachments.length} dropped). Track follow-up: file-via-Read tool flow.`,
-      })
-    }
 
     // Build the user message. On the very first turn, prepend any skills
     // text from BaseSession._buildPrependPrompt(). Subsequent turns are
@@ -2054,7 +2173,7 @@ export class ClaudeByokSession extends BaseSession {
           turnUsage,
           turnCostKnown ? turnCost : null,
         ),
-      })
+      }, turnStartedAt)
     } finally {
       // #4080: per-turn isolation guarantee. The per-round clear after
       // finalMessage() above runs on the success path; an iteration or
@@ -2619,7 +2738,9 @@ export class ClaudeByokSession extends BaseSession {
       this._emitAgentEvent(toolUseId, 'stream_delta', e)
     })
     child.on('result', (e) => {
-      if (e?.interrupted || e?.turnOutcome === 'stopped') {
+      // A provider failure also ends in an `interrupted` result (`failureMessage`), but it is
+      // the child's error, reported below as "Subagent failed", not a cancellation.
+      if ((e?.interrupted && typeof e.failureMessage !== 'string') || e?.turnOutcome === 'stopped') {
         childTerminatedReason = e.terminatedReason || child._toolAbortReason()
       }
       const u = e?.usage || {}
@@ -3448,7 +3569,7 @@ export class ClaudeByokSession extends BaseSession {
     })
   }
 
-  _emitTurnError(messageId, err, fallbackCode, partials) {
+  _emitTurnError(messageId, err, fallbackCode, partials, turnStartedAt) {
     // #4057: SDK v0.81+ throws `APIUserAbortError` (not the generic
     // `AbortError`) when an in-flight messages.stream sees its signal
     // aborted. Primary check is `instanceof` — the SDK class itself
@@ -3486,6 +3607,40 @@ export class ClaudeByokSession extends BaseSession {
       code,
       ...(partials ? { usage: partials.usage, cost: partials.cost, modelUsage: partials.modelUsage ?? null } : {}),
     })
+    // A provider failure ends the turn the way the SDK's stream-stall recovery does:
+    // `error` for the message, then a terminal `result` marked `interrupted` with the
+    // reason in `failureMessage`. Without it nothing tells a consumer that waits on a
+    // turn end (agent_idle, an agent-control caller, an orchestration TurnDriver) that
+    // the turn is over. Its spend stays on the `error` above, so usage and cost are
+    // null here and the turn is never billed twice.
+    this.emit('result', {
+      sessionId: null,
+      messageId,
+      cost: null,
+      duration: Number.isFinite(turnStartedAt) ? Date.now() - turnStartedAt : 0,
+      usage: null,
+      interrupted: true,
+      failureMessage: message,
+    })
+  }
+
+  _finishStoppedBeforeDispatch(sendOptions) {
+    // Settle every turn listener, including a Task parent waiting for result /
+    // stream_end. BaseSession supplies the quiet Stop confirmation and, for a
+    // user Stop, the stop-before-output marker. No unsent prompt enters history.
+    try {
+      this._emitTurnResult({
+        interrupted: true, stopRequested: true,
+        turnStartedAt: Date.now(), turnUsage: null, turnCostKnown: false,
+      })
+    } finally {
+      this._finishTurn()
+    }
+    reportInputAdmission(sendOptions, {
+      status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+      reason: 'stopped_before_dispatch', message: 'The turn was stopped before it was sent.',
+    })
+    this._continueDrainAfterRefusal()
   }
 
   _finishTurn() {

@@ -1051,6 +1051,11 @@ export class PermissionManager extends EventEmitter {
       this._lastPermissionData.set(requestId, permPayload)
       this.emit('permission_request', permPayload)
 
+      // Synchronous listeners may destroy, clear or answer the request. Drain
+      // any entry registered after destruction too; clearAll skips settled ones.
+      if (this._destroyed) this.clearAll()
+      if (!this._pendingPermissions.has(requestId)) return
+
       // Auto-deny on abort signal. WHY the signal aborted is not on the signal --
       // a user Stop and a failed turn (a dead app-server, a stalled stream) abort
       // the same controller -- so the user's Stop entry point sets the turn's
@@ -1059,7 +1064,7 @@ export class PermissionManager extends EventEmitter {
       // everything else. The flag, not a mark on each prompt, so a prompt raised
       // in the window between the Stop and the abort is covered too.
       if (signal) {
-        signal.addEventListener('abort', () => {
+        const onAbort = () => {
           const pending = this._pendingPermissions.get(requestId)
           if (pending) {
             const reason = this._userStopInFlight ? 'stopped' : 'aborted'
@@ -1077,7 +1082,13 @@ export class PermissionManager extends EventEmitter {
               ...stoppedToolUseField(reason, pending.toolUseId),
             })
           }
-        }, { once: true })
+        }
+        // An abort during the emit happened before the listener was attached.
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
       }
 
       // Auto-deny after timeout if no response
@@ -1206,9 +1217,15 @@ export class PermissionManager extends EventEmitter {
           : {}),
       })
 
+      // Superseding the previous question can itself destroy the manager before
+      // this entry is installed. Drain it too, without settling old entries twice.
+      if (this._destroyed) this.clearAll()
+      // Only the question still owning the slot may arm its timer.
+      if (this._pendingUserAnswer !== entry) return
+
       // Auto-deny on abort signal
       if (signal) {
-        signal.addEventListener('abort', () => {
+        const onAbort = () => {
           // #8470: identity, not "something is pending". A superseded question's
           // listener stays on the (shared) turn signal; without this it would
           // cancel the question that replaced it.
@@ -1221,7 +1238,12 @@ export class PermissionManager extends EventEmitter {
             resolve({ behavior: 'deny', message: 'Cancelled', cancelledByAbort: true })
             this.emit('permission_resolved', { toolUseId, reason, resolvedBy: RESOLVED_BY.abort, ...stoppedToolUseField(reason, sourceToolUseId) })
           }
-        }, { once: true })
+        }
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
       }
 
       // Auto-deny after timeout if no response
@@ -1761,7 +1783,7 @@ export class PermissionManager extends EventEmitter {
    * field it treats as optional.
    *
    * @param {{ name: string, command?: string, args?: string[], envKeys?: string[], url?: string, headerKeys?: string[], source?: string }} server
-   * @param {{ isCancelled?: () => boolean }} [options] Caller cancellation checked before prompt registration.
+   * @param {{ isCancelled?: () => boolean }} [options] Caller cancellation checked before registration and after prompt listeners run.
    * @returns {Promise<boolean>}
    */
   async requestMcpTrust(server, { isCancelled } = {}) {
@@ -1867,6 +1889,18 @@ export class PermissionManager extends EventEmitter {
       }
       this._lastPermissionData.set(requestId, permPayload)
       this.emit('permission_request', permPayload)
+
+      // destroy()/clearAll() or a synchronous response already settled the
+      // pending entry. In particular, do not resolve a drained request twice.
+      if (this._destroyed || !this._pendingPermissions.has(requestId)) return
+      if (isCancelled?.()) {
+        const pending = this._pendingPermissions.get(requestId)
+        this._pendingPermissions.delete(requestId)
+        this._lastPermissionData.delete(requestId)
+        pending.resolve({ behavior: 'deny', message: 'Request cancelled' })
+        this.emit('permission_resolved', { requestId, decision: 'deny', reason: 'cleared', resolvedBy: resolvedByForReason('cleared') })
+        return
+      }
 
       const timer = setTimeout(() => {
         this._permissionTimers.delete(requestId)

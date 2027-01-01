@@ -39,6 +39,7 @@ const log = createLogger('bound-client-policy')
 export const BOUND_ALLOWED_MESSAGE_TYPES = Object.freeze({
   // -- session-local: input and control of the connection's own session --
   input: 'session-local: sends to the resolved (bound) session only',
+  input_status_query: 'session-local: retained input acknowledgements for the same credential and bound session only',
   interrupt: 'session-local: refuses a sessionId other than the bound one',
   cancel_queued: 'session-local: refuses a sessionId other than the bound one',
   cancel_activity: 'session-local: refuses a sessionId other than the bound one',
@@ -120,6 +121,7 @@ export const BOUND_DENIED_MESSAGE_TYPES = Object.freeze({
   retry_failed_restore: 'acts on sessions other than the bound one',
   get_failed_restore_history: 'host-wide roster',
   failed_restore_action: 'acts on sessions other than the bound one',
+  failed_restore_new_thread: 'acts on sessions other than the bound one',
   list_archived_sessions: 'host-wide roster',
   get_archived_session_history: 'host-wide roster',
   delete_archived_session: 'host-wide roster',

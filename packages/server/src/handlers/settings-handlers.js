@@ -1500,8 +1500,8 @@ function rejectMcpConfigWriteUnlessPrimary(ws, client, msg, ctx, op) {
  * so a denied add leaves no entry behind; the denial surfaces as
  * `MCP_SERVER_ADD_TRUST_DENIED` rather than a generic failure.
  *
- * On success the session re-emits `mcp_servers` to every subscriber — that
- * broadcast IS the ack, so this handler sends nothing on the happy path.
+ * As with removal, a successful request gets its own stamped copy. Any
+ * subscriber can see the same name in an unrelated list before this settles.
  */
 async function handleAddMcpServer(ws, client, msg, ctx) {
   if (rejectMcpConfigWriteUnlessPrimary(ws, client, msg, ctx, 'add_mcp_server')) return
@@ -1532,7 +1532,10 @@ async function handleAddMcpServer(ws, client, msg, ctx) {
   }
 
   try {
-    const result = await entry.session.addMcpServer(name, msg.config, scope, { isAuthorized: authorizedFor(ctx, client) })
+    const result = await entry.session.addMcpServer(name, msg.config, scope, {
+      isAuthorized: authorizedFor(ctx, client),
+      deferBlockedSnapshot: true,
+    })
     if (!result || result.ok !== true) {
       // #7001: a denied spawn-trust prompt is a distinct outcome from a failure —
       // nothing was written, and the client should say "you declined" rather than
@@ -1562,6 +1565,7 @@ async function handleAddMcpServer(ws, client, msg, ctx) {
     // never echoes a secret value, and the add itself succeeded, so this must not
     // turn into an error frame.
     if (result.warning) sessionLogger(sessionId).warn(`MCP config permissions: ${result.warning}`)
+    sendMcpServerAck(ws, entry, sessionId, requestId, ctx)
   } catch (err) {
     sendError(ws, requestId, 'MCP_SERVER_ADD_NOT_APPLIED',
       `Failed to add MCP server '${name}': ${err?.message || String(err)}`, errorData, ctx)
@@ -1569,21 +1573,20 @@ async function handleAddMcpServer(ws, client, msg, ctx) {
 }
 
 /**
- * #8561 — send the requesting socket the post-removal `mcp_servers` list
- * stamped with the request's id. Best effort: the removal has already
- * succeeded, so nothing here may surface as a REMOVE_NOT_APPLIED error.
+ * Send the requesting socket the post-mutation `mcp_servers` list stamped
+ * with the request's id. Best effort: the mutation has already succeeded.
  *
  * `sessionId` is the key `resolveSession` looked the entry up by, i.e. the
  * SessionManager id the event normalizer stamps on the ordinary broadcast; it is
  * omitted when empty (the legacy single-session path), matching that stamp.
  */
-function sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, warning) {
+function sendMcpServerAck(ws, entry, sessionId, requestId, ctx, warning) {
   const hasRequestId = typeof requestId === 'string' && requestId.length >= 1 && requestId.length <= 128
   if (!hasRequestId && !warning) return
   try {
-    const snapshot = entry.session.getMcpServersSnapshot?.()
+    const snapshot = entry.session.getMcpServersSnapshot?.({ current: true })
     if (!snapshot || !Array.isArray(snapshot.servers)) {
-      sessionLogger(sessionId).warn('MCP remove succeeded but the session has no server list snapshot — no acknowledgement sent')
+      sessionLogger(sessionId).warn('MCP change succeeded but the session has no server list snapshot — no acknowledgement sent')
       return
     }
     ctx.transport.send(ws, {
@@ -1594,7 +1597,7 @@ function sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, warning) {
       ...(warning ? { warning } : {}),
     })
   } catch (err) {
-    sessionLogger(sessionId).warn(`Failed to send MCP remove acknowledgement: ${err?.message || err}`)
+    sessionLogger(sessionId).warn(`Failed to send MCP acknowledgement: ${err?.message || err}`)
   }
 }
 
@@ -1663,8 +1666,8 @@ async function handleRemoveMcpServer(ws, client, msg, ctx) {
     sessionLogger(sessionId).info(
       `MCP server '${name}' removed from ${scope} scope by ${client.id} on session ${sessionId}`,
     )
-    if (result.warning) sessionLogger(sessionId).warn(`MCP config durability: ${result.warning}`)
-    sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx, result.warning)
+    if (result.warning) sessionLogger(sessionId).warn(`MCP server remove: ${result.warning}`)
+    sendMcpServerAck(ws, entry, sessionId, requestId, ctx, result.warning)
   } catch (err) {
     sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED',
       `Failed to remove MCP server '${name}': ${err?.message || String(err)}`, errorData, ctx)

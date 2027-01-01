@@ -7,15 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In BYOK sessions (including Anthropic-compatible and OpenAI-compatible providers), a turn that fails at the provider (an HTTP error after retries, a cut stream, an unreachable server) now ends with a terminal `result` marked interrupted after the error, so the session returns to idle and agent-control callers see the turn end instead of waiting until their own timeout. A failed turn sends one push notification (the error), not an extra "Session idle" one; this also applies to stalled SDK turns.
+- The dashboard and phone app recover a message's delivery status after reconnecting, including messages the provider could not confirm or refused while the connection was down (#10357).
+
+- In Codex sessions, the "May not have been delivered" note now clears when the reply to that message reaches a client that was away and reconnects. Replayed replies clear it only for the same send attempt (#10362).
+- The dashboard and app keep offering Stop while a turn is starting, instead of dropping it 5 seconds after sending when the provider has not begun replying. The server now reports a session busy as soon as it sends a turn to the provider (#10361).
+- In Codex sessions, Stop now ends a turn whose start Codex has not confirmed, instead of leaving it open until the 30-minute result timeout. If Codex later names that turn, Chroxy interrupts it and shows none of its output. A message sent meanwhile waits until then, or at most 30 seconds after Stop. During that wait, activity Chroxy cannot attribute to a turn is not shown (#10361).
+- In BYOK sessions, Stop while an MCP prompt is being expanded now ends the turn before anything is sent (#10361).
+- In Codex sessions, messages whose delivery cannot be confirmed now show a note in the dashboard and app until their reply starts or Codex reports the turn finished. Stopping before confirmation shows no delivery warning. Stop after confirmation has timed out, or a turn Chroxy ends locally on a timeout, keeps the note (#10324).
+- In Codex sessions, a late reply from a turn that already timed out, or whose start was not confirmed, no longer ends or fails the next turn. It still can when Codex never reported which turn either message belongs to, or after more than 64 turns in a row timed out with none finishing (#10325).
+
+## [0.11.19] - 2027-01-01
+
+### Changed
+
+- The folder trust review of a linked git worktree covers the main checkout's `.claude/agents`, `.claude/commands` and `.claude/skills`, also for worktrees of bare repositories and submodules. If the main checkout has agents or commands, a worktree you approved directly needs approving once more (#10346).
+
+## [0.11.18] - 2027-01-01
+
 ### Added
 
+- A git worktree of an approved main folder is trusted at launch without another prompt when every Claude file it would load matches what was approved. Repositories whose settings run commands (hooks, plugins or MCP servers) get no automatic trust, and neither do worktrees on Windows. Existing main folders need one new approval to include their worktrees. The dashboard and app say why a worktree is not trusted, and can stop trusting a worktree or its main folder. See `docs/folder-trust-copies.md` (#10311).
+- Control Room → Failed restores: each entry can be archived or acknowledged, all unrecoverable ones can be archived together, and **Start a new thread** opens a new session in the same folder (not available for a session that used a worktree). The old transcript is sent only if you tick the box. A row says when automatic archiving stopped because the archive is full (#10289, #10301, #10293).
 - A stopped isolated preview daemon can be restarted on its own preview home; restart revalidates its configuration and filesystem safety checks first (#9758).
 - Optional `notifications.sessionSignals.watchedMailboxDirs` sends metadata-only Gmail alerts for new mailbox notes, silently baselines existing notes, and prevents repeats across restarts without reading note contents.
 - `chroxy isolation release --only <path>` releases just that folder's registration and keeps descendants registered. Without `--only`, release still includes registrations beneath the folder (#10172).
 - The dashboard and mobile slash pickers show the arguments an MCP prompt declares, marking required ones, with long names clipped and long lists ending in "and N more". Choosing such a prompt leaves the command and a space in the composer (#9770).
 
+### Changed
+
+- Folder trust: a folder is reviewed only when every name in the paths it uses can be read in one way. A project whose path has a name that is not valid text, or uses the decomposed form of an accent on a disk that keeps the two forms apart (such as Linux), can no longer be trusted, even if it was before; renaming the folder fixes it. Accented names on a standard macOS disk are not affected (#10342).
+- Attachments sent to a provider that cannot take them (BYOK, ACP, Gemini and Codex exec sessions) are refused before the turn runs, with "This provider does not support attachments.", instead of being dropped (#10336).
+- Edit on a queued follow-up is offered only for a message this client sent without files, and it never replaces a draft that has attachments. Other queued messages can still be cancelled (#10334).
+
 ### Fixed
 
+- A continued session's first message no longer blocks other input for 2 minutes when Codex does not answer. The wait ends when the turn ends, is stopped, or after 30 seconds without a reply, and a message that may have run stays in the history (#10093).
+- The warning that a session's worktree folder disappeared stays in chat after a reconnect or a daemon restart, and appears once (#10308, #10313, #10323).
+- In Claude SDK sessions, the late result of a timed-out turn is neither lost nor counted for the next turn while that turn is starting, and the old turn's stream ends only once (#10309, #10315).
+- A Codex session offers native resume again after a turn that Codex refused or ended with an error, without waiting for a later turn to complete (#10245).
+- Removing an MCP server in a BYOK session no longer starts a remaining definition the session never had, and a remaining definition that fails to start is dropped from the list with a warning (#10237).
+- Retrying a failed restore is no longer refused as "archive full" because of the archive slot its own earlier attempt took (#10300).
+- A second open dashboard no longer keeps a stale archive-limit note on a failed restore (#10314).
+- The phone app shows the server's own count of sessions that could not be restored, and drops that summary after a reconnect when it no longer applies (#9956, #10322).
+- The dashboard retries a failed save of its chat cache with the newest state, and also saves when a message changes without a new one arriving (#10333).
+- Opening a file with Quick Open cancels a file still being opened from chat, so a late reply no longer replaces it (#9750).
+- Dismissing a dashboard notification with the keyboard moves focus to the next one, or back to where it was, and right-click menus open above notifications (#9751).
+- The dashboard's MCP panel clears its open forms and confirmations when you switch sessions, shows which session an add targets, and keeps late MCP errors with the session they belong to (#10256, #10268).
+- A file opened from dashboard chat stays with its own session when you switch sessions, and opening the same file again at another line scrolls to that line (#10258, #10261).
+- A BYOK sub-agent Task no longer hangs when its sub-agent is destroyed mid-turn; it returns an interrupted result with any partial output (#10257).
+- A Codex session offers native resume only after its verified model and effort settings have been saved (#10265).
+- The dashboard's New Session dialog closes only when the server echoes its request id, even after eight other creates, and stages its first-message draft only in the session returned for that request; switching to an unrelated session leaves the dialog and pending draft alone.
+- The dashboard's New Session dialog immediately offers a retry when its create request could not be sent, instead of waiting on a request that never reached the server.
+- MCP trust, tool permission and user question requests no longer arm a timeout after a synchronous prompt listener destroys the permission manager or settles the request. Cancellation during the prompt event also skips the timeout (#10297).
 - BYOK sessions no longer receive the machine-local block of `~/.fleet/AGENTS.md` (#10286).
 - On the BYOK provider, a sub-agent Task that completes after a non-fatal warning (such as reaching the tool-round cap) returns its summary instead of "Subagent failed", and a sub-agent's thinking text is no longer included in the Task result or partial output sent to the parent model (#10267, #10270).
 - In a BYOK session, a replacement MCP client waits for the client it replaces to finish shutting down before it starts. A trust prompt still pending when the session closes is cancelled instead of starting the server (#10252).

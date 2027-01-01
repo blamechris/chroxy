@@ -21,7 +21,7 @@ import type { PermissionMode } from '@chroxy/store-core'
 // holds the latest `host_status_snapshot` so the Control Room section can render
 // the fleet table; the type is the protocol contract pinned in @chroxy/protocol.
 import type { ServerHostStatusSnapshotMessage, ServerRunnerStatusSnapshotMessage, ServerContainersStatusSnapshotMessage, ServerRepoRuntimeConfigSnapshotMessage, ServerByokPoolStatusSnapshotMessage, ServerFailedRestoresListMessage, ServerFailedRestoreHistoryEntry, ServerArchivedSessionsListMessage, ServerRestoreArchivedSessionResultMessage, ServerHostPruneStatusSnapshotMessage, ServerSimulatorStatusSnapshotMessage, ServerEmulatorStatusSnapshotMessage, ServerWslStatusSnapshotMessage, ServerIntegrationStatusSnapshotMessage, ServerSkillsInventorySnapshotMessage, ServerMailboxStatusSnapshotMessage, ServerExternalSessionsSnapshotMessage, ServerRepoEventsSnapshotMessage, ServerGithubWebhookConfigMessage, ServerSessionPrStatusMessage, ServerSessionPrThreadsMessage, ServerPermissionInputMessage, ServerSymbolsSnapshotMessage, ServerSearchResultsMessage, ServerReferencesResultMessage, IntegrationActionCounts, ServerPairPendingMessage, ServerSessionPresetFull, Attachment, InputContextEnvelope, ServerOrchestrationRunsSnapshot, ServerScheduledTasksMessage, ScheduledTaskInput, CodexSandboxMode, ServerDaemonUpdateStatusMessage, ServerDaemonUpdateConfirmRequiredMessage } from '@chroxy/protocol'
-import type { FolderTrustEntry } from '@chroxy/store-core'
+import type { FolderTrustEntry, FolderTrustNotice, FolderTrustRequestOptions } from '@chroxy/store-core'
 import type { StartupRestoreReport } from '@chroxy/protocol'
 import type { HeldRunDetail } from '@chroxy/store-core'
 // #5184: header cost-badge display mode. Defined in a plain lib module
@@ -31,6 +31,10 @@ import type { CostBadgeMode } from '../lib/cost-badge-mode'
 import type { PermissionModeChangeResult } from '../lib/permission-mode-cycle'
 import type { SessionDefaultSource, SessionDefaultsNotice } from './session-defaults'
 import type { PermissionEditedInput } from '@chroxy/store-core'
+
+// One in-flight operation, cleared by the shared marker roster on socket drop.
+// Its queued generation targets describe parked records, never live sessions.
+export type FailedRestoreActionPending = { action: 'acknowledge' | 'discard'; sessionId?: string; all?: true; requestId: string; targets?: Array<{ sessionId: string; failureId: string }>; remainingTargets?: Array<{ sessionId: string; failureId: string }>; totals?: { count: number; kept: number; failed: number } };
 
 // Re-export shared protocol types from store-core
 export type {
@@ -505,10 +509,8 @@ export interface McpServerConfigInput {
 /**
  * #6999 — the resolved outcome of an `addMcpServer` / `removeMcpServer` call,
  * handed to the caller's callback by `armMcpServerOpCallback`'s three-way race
- * (matching `error` envelope / satisfying `mcp_servers` broadcast / bounded
- * timeout — see message-handler.ts). There is no dedicated wire result type
- * for either request (#6974/#6998 deliberately shipped none; a successful
- * remove is acknowledged by an `mcp_servers` copy stamped with its requestId), so `code` /
+ * (matching `error` envelope / `mcp_servers` receipt / bounded timeout).
+ * Add and remove share the same success receipt. The fields `code` /
  * `message` are populated only on failure, sourced either from the server's
  * `error` envelope or a client-side synthetic code (`NOT_CONNECTED`,
  * `TIMEOUT`, `DISCONNECTED`).
@@ -1130,6 +1132,8 @@ export interface ConnectionState {
 
   // Multi-session state
   sessions: SessionInfo[];
+  /** The current connection has supplied its first roster, even if empty. */
+  hasSessionList: boolean;
   activeSessionId: string | null;
   sessionStates: Record<string, SessionState>;
 
@@ -1744,10 +1748,13 @@ export interface ConnectionState {
   // attributed to those creates (see create-failure.ts for the rule). A create
   // newer than the window drops refusals about creates older than it, and
   // disconnect clears all tracking, including confirmed ids.
+  // One outstanding New Session dialog create is retained beyond the recent window.
+  createDialogId: string | null;
+  setDialogCreateId: (id: string | null) => void;
   createRecentIds: string[];
   createInFlight: string[];
-  // #9787: echoed successes, retained even after an id-less error ended the spinner.
-  createConfirmedIds: string[];
+  // Echoed create request id → returned session id; retained even after an error ended the spinner.
+  createConfirmedSessions: Record<string, string>;
   createFailures: CreateFailure[];
 
   // Info-level notifications (update available, etc.) — last 10
@@ -2008,6 +2015,13 @@ export interface ConnectionState {
   failedRestores: ServerFailedRestoresListMessage | null;
   /** #7625: a `list_failed_restores` is in flight (survey-tab loading flag). */
   failedRestoresLoading: boolean;
+  failedRestoreNewThreadPending: { sessionId: string; failureId: string; requestId: string } | null;
+  failedRestoreNewThreadResult: { sourceSessionId: string; ok: boolean; sessionId?: string; code?: string; message?: string } | null;
+  sendFailedRestoreNewThread: (sessionId: string, failureId: string, includeTranscript: boolean) => boolean;
+  failedRestoreActionAmbiguous: boolean;
+  failedRestoresRetryAt: number;
+  failedRestoreActionPending: FailedRestoreActionPending | null;
+  failedRestoreActionResult: { action?: 'acknowledge' | 'discard'; ok: boolean; count: number; kept?: number; failed?: number; remaining?: number; reason?: 'archive_full'; code?: string; message?: string } | null;
   /** #7625: sessionIds with a retry in flight, mirroring byokPoolActioningIds. */
   retryingRestoreIds: Set<string>;
   /** #7625: last retry outcome per sessionId, mirroring byokPoolActionResults. */
@@ -2061,6 +2075,8 @@ export interface ConnectionState {
   folderTrustPending: Record<string, string>;
   /** The last trust change's failure per session; cleared by the next attempt. */
   folderTrustError: Record<string, string>;
+  /** What the last successful trust change leaves to say per session (worktrees that keep their own approval); cleared by the next attempt. */
+  folderTrustNotice: Record<string, FolderTrustNotice>;
 
   // Pairing refresh counter — incremented each time the server broadcasts
   // pairing_refreshed so the dashboard can auto-refresh the QR code (#2916).
@@ -2201,8 +2217,8 @@ export interface ConnectionState {
    * — and requires the daemon's first-use spawn-trust prompt before it takes
    * effect). Sends `add_mcp_server`. There is no dedicated result type: the
    * `callback` fires exactly once, resolved by whichever comes first — a
-   * matching `error` envelope, an `mcp_servers` broadcast whose list now
-   * contains `name` (success), or a bounded client-side timeout — so a submit
+   * matching `error` envelope, a stamped `mcp_servers` receipt (a list with
+   * `name` on older daemons), or a bounded client-side timeout — so a submit
    * button's spinner is guaranteed to clear. No-op (immediate
    * `NOT_CONNECTED` callback) when the socket is closed or there is no active
    * session. `config` is never logged — it may carry secrets in `env`/`headers`.
@@ -2331,7 +2347,7 @@ export interface ConnectionState {
   // True when a `file_content` reply is a chat-open probe's (consumed here, never
   // handed to the viewer's callback).
   settleChatOpenProbe: (content: FileContent) => boolean;
-  settleChatOpenError: (requestId: unknown) => boolean;
+  settleChatOpenError: (requestId: unknown, retryAfterMs?: unknown) => boolean;
   // #6476 — request the whole-workspace symbol table for the symbol-search modal.
   requestWorkspaceSymbols: () => void;
   // #6475 — resolve a clicked symbol NAME to its definition (go-to-definition).
@@ -2772,6 +2788,7 @@ export interface ConnectionState {
   requestByokPoolStatus: () => boolean;
   /** #7625: ask the daemon for the parked failed-restore roster. */
   requestFailedRestores: () => boolean;
+  sendFailedRestoreAction: (action: 'acknowledge' | 'discard', target: { sessionId: string } | { targets: Array<{ sessionId: string; failureId: string }> } | { all: true }, totals?: { count: number; kept: number; failed: number }) => boolean;
   /** #7625: retry one parked failed restore. */
   sendRetryFailedRestore: (sessionId: string) => boolean;
   /**
@@ -2818,8 +2835,9 @@ export interface ConnectionState {
    * connection is allowed. Returns false (nothing sent) when the socket is closed,
    * a change for that session is in flight, or there is no reviewed digest. `digest` is the one of the reviewed snapshot; without it the latest state's is used.
    */
-  trustFolder: (sessionId: string, digest?: string) => boolean;
-  untrustFolder: (sessionId: string) => boolean;
+  trustFolder: (sessionId: string, digest?: string, options?: FolderTrustRequestOptions) => boolean;
+  /** `scope` is for a worktree: `copy` stops trusting it, `main` stops trusting the main folder it matches. */
+  untrustFolder: (sessionId: string, scope?: 'copy' | 'main') => boolean;
 
   // #6140 (epic #5530): request a host prune survey. Dispatches a
   // `host_prune_status_request`; the server replies with a single

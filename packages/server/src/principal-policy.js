@@ -73,6 +73,10 @@ export const PRINCIPAL_TRANSPORT_EXEMPT = Object.freeze(['auth', 'key_exchange',
  * @type {Readonly<Record<string, { tier: string, reason: string }>>}
  */
 export const PRINCIPAL_ALLOWED_MESSAGE_TYPES = Object.freeze({
+  input_status_query: Object.freeze({
+    tier: 'observe',
+    reason: 'observe: retained acknowledgements for the same principal only, resolved through principalMaySee',
+  }),
   principal_subscribe: Object.freeze({
     tier: 'observe',
     reason: 'observe: a correlated subscribe to the normalized event journal; the handler resolves EVERY explicit session id through principalMaySee and refuses the whole request scope_denied when any one is not granted',
@@ -151,6 +155,7 @@ export const PRINCIPAL_DENIED_MESSAGE_TYPES = Object.freeze({
   retry_failed_restore: HOST_ACTION,
   get_failed_restore_history: HOST_WIDE,
   failed_restore_action: HOST_ACTION,
+  failed_restore_new_thread: HOST_ACTION,
 
   // -- turn control other than input/interrupt --
   cancel_queued: 'edits a human queue; not in the v1 authority tiers',
@@ -319,6 +324,9 @@ export const PRINCIPAL_DENIED_MESSAGE_TYPES = Object.freeze({
  * @type {Readonly<Record<string, { fields: readonly string[], values?: Readonly<Record<string, readonly unknown[]>> }>>}
  */
 export const PRINCIPAL_ENVELOPES = Object.freeze({
+  input_status_query: Object.freeze({
+    fields: Object.freeze(['type', 'sessionId', 'requests']),
+  }),
   principal_subscribe: Object.freeze({
     fields: Object.freeze(['type', 'requestId', 'sessionIds', 'cursors']),
   }),
@@ -810,7 +818,7 @@ export const PRINCIPAL_OUTGOING_DENIED = Object.freeze([
   'diff_result', 'directory_listing', 'emulator_action_ack', 'emulator_status_snapshot',
   'environment_created', 'environment_destroyed', 'environment_error', 'environment_info',
   'environment_list', 'evaluate_draft_result', 'evaluator_clarify', 'evaluator_rewrite',
-  'extension_message', 'external_sessions_snapshot', 'failed_restore_action_result', 'failed_restore_history', 'failed_restores_list',
+  'extension_message', 'external_sessions_snapshot', 'failed_restore_action_result', 'failed_restore_new_thread_result', 'failed_restore_history', 'failed_restores_list',
   'file_content', 'file_list', 'file_listing', 'folder_trust_result', 'folder_trust_state', 'git_branches_result', 'git_commit_result', 'git_create_pr_result',
   'git_repo_check_result', 'git_stage_result', 'git_status_result', 'git_unstage_result',
   'github_webhook_config', 'history_replay_end', 'history_replay_start', 'host_prune_action_ack',
