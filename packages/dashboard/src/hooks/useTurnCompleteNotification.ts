@@ -62,10 +62,10 @@
  *   session carries `stopStamp`, the time of its latest Stop signal (a
  *   `session_stopped`, or a live `result` whose outcome is `stopped` /
  *   `stopped_before_output` / `interrupted`), so a Stop sent from the phone or
- *   an agent does not announce itself on the desktop. The hook records the
- *   stamp as it was when the turn BEGAN (the busy edge) and counts a Stop only
- *   when the stamp has moved past it, so a stale stamp from an earlier turn can
- *   never suppress this one, however the new turn started.
+ *   an agent does not announce itself on the desktop. The store records each
+ *   busy edge and Stop in frame order, even when React batches them. For a
+ *   session first observed busy without that record, compare the latest Stop
+ *   stamp to the one observed at the beginning of the turn.
  *   ORDERING: for most Stops the signal is already recorded when the session
  *   idles, but a Stop answered by a plain `result` (claude-sdk / claude-cli
  *   after output, #8461) idles the session FIRST and `session_stopped` follows
@@ -110,6 +110,8 @@ export interface TurnCompleteSession {
    * ended by a Stop is not announced as finished: see the header.
    */
   stopStamp: number
+  /** Identity changes on every new busy edge or Stop, never on a repeat busy ping. */
+  notificationTurn?: { stopped: boolean }
 }
 
 export interface UseTurnCompleteNotificationOptions {
@@ -151,7 +153,7 @@ export function useTurnCompleteNotification(
     latestRef.current = sessions
     enabledRef.current = enabled
   }, [sessions, enabled])
-  /** Each busy session's `stopStamp` when its turn began. */
+  /** Fallback for sessions first observed busy without a recorded start. */
   const baselineRef = useRef(new Map<string, number>())
   const timersRef = useRef(new Set<ReturnType<typeof setTimeout>>())
   useEffect(() => {
@@ -221,7 +223,7 @@ export function useTurnCompleteNotification(
 
     for (const { session, baseline } of finished) {
       if (session.awaitingPermission) continue
-      if (session.stopStamp > baseline) continue
+      if (session.notificationTurn?.stopped ?? (session.stopStamp > baseline)) continue
       // Hold the dispatch so a trailing `session_stopped` can still suppress it
       // (#9272, see the header). The latest state decides when it elapses.
       const timer = setTimeout(() => {
@@ -230,7 +232,9 @@ export function useTurnCompleteNotification(
         if (document.hasFocus()) return
         const latest = latestRef.current.find(s => s.sessionId === session.sessionId)
         if (!latest || latest.busy || latest.awaitingPermission) return
-        if (latest.stopStamp > baseline) return
+        // An entire following turn can fit inside the grace period.
+        if (latest.notificationTurn !== session.notificationTurn) return
+        if (latest.notificationTurn?.stopped ?? (latest.stopStamp > baseline)) return
         send(session)
       }, STOP_SIGNAL_GRACE_MS)
       timersRef.current.add(timer)

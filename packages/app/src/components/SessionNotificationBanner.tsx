@@ -25,10 +25,14 @@ const EVENT_LABELS: Record<SessionNotification['eventType'], string> = {
 
 const NEEDS_ACTION: ReadonlySet<SessionNotification['eventType']> = new Set(['permission', 'question', 'plan']);
 
+function eventLabel(n: SessionNotification): string {
+  return n.interrupted ? 'interrupted' : EVENT_LABELS[n.eventType];
+}
+
 /**
  * #9906: how the screen's notices bar describes these notifications. Another session
- * asking for permission, an answer or a plan approval needs the owner; an error is a
- * warning here (it is that session's fault, not this one's); a finish is information.
+ * asking for permission, an answer or a plan approval needs the owner; errors and
+ * interruptions are warnings here, and a finish is information.
  */
 export function sessionNotificationsNotice(
   notifications: readonly SessionNotification[],
@@ -36,11 +40,11 @@ export function sessionNotificationsNotice(
   if (notifications.length === 0) return null;
   const pick = (pred: (n: SessionNotification) => boolean) => [...notifications].reverse().find(pred);
   const urgent = pick((n) => NEEDS_ACTION.has(n.eventType));
-  const failed = pick((n) => n.eventType === 'error');
+  const failed = pick((n) => n.eventType === 'error' || n.interrupted === true);
   const shown = urgent ?? failed ?? notifications[notifications.length - 1];
   return {
     severity: urgent ? 'action' : failed ? 'warning' : 'info',
-    label: `${shown.sessionName} ${EVENT_LABELS[shown.eventType]}`,
+    label: `${shown.sessionName} ${eventLabel(shown)}`,
     rows: notifications.length,
   };
 }
@@ -60,7 +64,7 @@ function NotificationRow({ notification }: { notification: SessionNotification }
 
   const dotColor =
     notification.eventType === 'error' ? COLORS.accentRed :
-    notification.eventType === 'completed' ? COLORS.accentGreen :
+    notification.eventType === 'completed' && !notification.interrupted ? COLORS.accentGreen :
     COLORS.accentOrange;
 
   const isPermission = notification.eventType === 'permission' && !!notification.requestId;
@@ -167,7 +171,7 @@ function NotificationRow({ notification }: { notification: SessionNotification }
           {notification.sessionName}
         </Text>
         <Text style={styles.eventLabel} numberOfLines={1}>
-          {EVENT_LABELS[notification.eventType]}
+          {eventLabel(notification)}
           {notification.tool ? `: ${notification.tool}` : ''}
         </Text>
         {notification.inputPreview ? (

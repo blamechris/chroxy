@@ -5663,6 +5663,27 @@ describe('#7535 — the OS turn-complete notification click applies no half-swit
     expect(screen.getByTestId('control-room-main')).toBeInTheDocument()
   }
 
+  it('announces the next turn when the previous interruption and restart render together (#10399)', () => {
+    stateOverrides = {
+      connectionPhase: 'connected',
+      sessions: [ALPHA, BETA],
+      activeSessionId: 's2',
+      sessionStates: { s1: sessionState(false), s2: sessionState(true) },
+    }
+    const { rerender } = render(<App />)
+    const restart = { notificationTurn: { stopped: false }, lastTurnStoppedAt: Date.now() }
+    for (const isIdle of [false, true]) {
+      stateOverrides = {
+        ...stateOverrides,
+        sessionStates: { s1: { ...sessionState(isIdle), ...restart }, s2: sessionState(true) },
+      }
+      rerender(<App />)
+    }
+    act(() => { vi.advanceTimersByTime(STOP_SIGNAL_GRACE_MS + 1) })
+    expect(sendNativeNotificationMock).toHaveBeenCalledOnce()
+    expect(sendNativeNotificationMock).toHaveBeenCalledWith('Chroxy: Alpha', expect.objectContaining({ sessionId: 's1' }))
+  })
+
   it('CONTROL: a LISTED session jumps, and the click closes the Control Room', () => {
     // The success path is unchanged, and it is asserted first so the two
     // refusal cells below cannot be satisfied by a handler that simply stopped

@@ -176,6 +176,7 @@ import {
   // #7326 — the chip for a truncated / refused / stopped turn, appended on the
   // same unconditional live-or-replayed `result` path (turn-outcome-marker.ts).
   appendTurnOutcomeMarker,
+  isInterruptedResult,
   isStopTurnOutcome,
   handleServerError as sharedServerError,
   serverErrorEndsTurn,
@@ -1859,6 +1860,14 @@ export function updateSession(sessionId: string, updater: (session: SessionState
   // session with no replay window open, which is nearly always.
   if (patch.messages) noteReplayMessagesUpdate(sessionId, current.messages, patch.messages);
   const updated = { ...current, ...patch };
+  // React can observe busy → busy when an interruption, idle and the next
+  // start arrive together. Use frame order, even for identical timestamps.
+  // Only a new busy edge resets a Stop, never another busy ping or a replayed result.
+  if (patch.lastTurnStoppedAt != null || patch.stoppedAt != null) {
+    updated.notificationTurn = { stopped: true };
+  } else if (current.isIdle !== false && updated.isIdle === false) {
+    updated.notificationTurn = { stopped: false };
+  }
   const newSessionStates = { ...state.sessionStates, [sessionId]: updated };
 
   if (sessionId === state.activeSessionId) {
@@ -2010,6 +2019,7 @@ function pushSessionNotification(
   eventType: SessionNotification['eventType'],
   message: string,
   requestId?: string,
+  extra?: { interrupted?: boolean },
 ): void {
   const state = getStore().getState();
   if (sessionId === state.activeSessionId) return;
@@ -2023,6 +2033,7 @@ function pushSessionNotification(
     message,
     timestamp: Date.now(),
     ...(requestId ? { requestId } : {}),
+    ...(extra?.interrupted ? { interrupted: true } : {}),
   };
   getStore().setState((s) => {
     const filtered = s.sessionNotifications.filter(
@@ -6933,6 +6944,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       _deltaIdRemaps.clear();
       const normalized = sharedResultUsage(msg, get().activeSessionId);
       const targetId = normalized.sessionId;
+      const interrupted = isInterruptedResult(msg);
       // Resolve cost: server provides it for Claude; compute client-side for
       // sessions whose provider really cannot return a cost number (Codex,
       // Gemini). The provider gate is intentionally narrow — see
@@ -6983,11 +6995,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           : {}),
         lastResultCost: resolvedCost,
         lastResultDuration: normalized.lastResultDuration,
-        // #9272: a turn a Stop (or a restart) ended is not "finished" — stamp
+        // #9272/#10399: a stopped or interrupted turn is not "finished" — stamp
         // it for the unfocused-window notification. A REPLAYED result (history
         // replay, or the restore-time `interrupted` one) is an old turn's end and
         // must not mark the current one, mirroring handleResultUsage's own test.
-        ...(isStopTurnOutcome(normalized.turnOutcome?.outcome)
+        ...((interrupted || isStopTurnOutcome(normalized.turnOutcome?.outcome))
           && typeof msg.historySeq !== 'number' && msg.replayed !== true
           ? { lastTurnStoppedAt: Date.now() }
           : {}),
@@ -7003,7 +7015,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const sawLiveTurn = !!targetId && !replayedResult && _liveTurnSessions.delete(targetId);
       const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
       if (targetId && get().sessionStates[targetId] && sawLiveTurn && noticeText !== null) {
-        pushSessionNotification(targetId, 'completed', noticeText);
+        pushSessionNotification(targetId, 'completed', noticeText, undefined, { interrupted });
       }
       if (targetId && get().sessionStates[targetId]) {
         // Force a new messages array reference so selectors detect the change,
