@@ -595,6 +595,9 @@ export class Supervisor extends EventEmitter {
         const childUptimeMs = this._metrics.childStartedAt ? Date.now() - this._metrics.childStartedAt : 0
         this._child = null
         this._childReady = false
+        // A child that dies mid-drain never sends drain_complete. Its drain is over
+        // either way, and a stale flag would refuse every later restart request.
+        this._draining = false
         if (this._shuttingDown) return
 
         this._log.info(`Server child exited (code ${code}, signal ${signal})`)
