@@ -16,12 +16,17 @@
  * in #3587 (e.g. INVALID_AUTHOR "Try as <actualAuthor>") which would
  * otherwise disappear before a slow reader/clicker can act.
  */
-import { useEffect, useRef } from 'react'
-import { useAnyModalOverlayOpen } from '../hooks/useModalOverlay'
+import { useCallback, useEffect, useRef, type SyntheticEvent } from 'react'
+import { getTopmostOverlay, useAnyModalOverlayOpen } from '../hooks/useModalOverlay'
 import type { ServerErrorAction } from '@chroxy/store-core'
 import { focusComposer } from '../utils/focus-composer'
 
 const AUTO_DISMISS_MS = 5000
+
+function canRestoreFocus(): boolean {
+  const active = document.activeElement
+  return (!active || active === document.body || active === document.documentElement) && !getTopmostOverlay()
+}
 
 // #3587: re-exported as `ToastAction` for ergonomic local imports —
 // the canonical shape lives in `@chroxy/store-core` so the Toast and
@@ -108,39 +113,48 @@ export function Toast({ items, onDismiss }: ToastProps) {
   // #9751: the element focus came from when it entered the stack, so a
   // keyboard dismissal of the last toast can hand focus back to it.
   const returnFocusRef = useRef<HTMLElement | null>(null)
-  // Only a keyboard activation (Enter/Space) moves focus on dismissal. Chrome
-  // focuses a button on mouse click, so a pointer dismissal must leave focus
-  // alone or the sibling's timer would stay paused by 'focus'.
   const keyboardActivationRef = useRef(false)
+  const passiveTargetRef = useRef<EventTarget | null>(null)
+  const removedFocusIndexRef = useRef<number | null>(null)
 
-  // #9751: dismissing the toast that holds focus must not drop focus to <body>.
-  // Move it first: to the next toast's close button (else the previous one's),
-  // else back to where it was before the stack, else the composer.
-  const dismissKeepingFocus = (id: string) => {
-    const container = containerRef.current
-    const byKeyboard = keyboardActivationRef.current
+  const notePointer = (event: SyntheticEvent) => {
     keyboardActivationRef.current = false
-    const toastEl = container?.querySelector<HTMLElement>(`[data-testid="toast-${id}"]`)
-    if (byKeyboard && container && toastEl?.contains(document.activeElement)) {
-      const closes = Array.from(container.querySelectorAll<HTMLElement>('.toast-close'))
-      const own = toastEl.querySelector<HTMLElement>('.toast-close')
-      const at = own ? closes.indexOf(own) : -1
-      const sibling = closes[at + 1] ?? (at > 0 ? closes[at - 1] : undefined)
-      const opener = returnFocusRef.current
-      if (sibling) {
-        sibling.focus()
-      } else {
-        // A disabled, inert or hidden opener silently refuses focus.
-        if (opener?.isConnected && !container.contains(opener)) opener.focus()
-        if (!opener || document.activeElement !== opener) focusComposer()
-      }
+    passiveTargetRef.current = event.target
+  }
+
+  // #10332: the store can evict a toast without calling onDismiss. React
+  // detaches its ref while the focused button is still in the document.
+  // Record only the row that actually owns keyboard focus at that instant.
+  const trackRemoval = useCallback((row: HTMLDivElement | null) => {
+    if (!row) return
+    return () => {
+      const active = document.activeElement
+      const passive = passiveTargetRef.current
+      if (passive instanceof Node && row.contains(passive)) passiveTargetRef.current = null
+      if (!row.parentElement || !row.contains(active) || active === passive) return
+      removedFocusIndexRef.current = Array.from(row.parentElement.children).indexOf(row)
+    }
+  }, [])
+
+  // Pointer clicks and timeouts never hand off focus. A pointer click can
+  // leave a different button in that same row focused until removal.
+  const dismiss = (id: string, byKeyboard = false) => {
+    const active = document.activeElement
+    if (!byKeyboard && active?.closest<HTMLElement>('.toast')?.dataset.toastId === id) {
+      passiveTargetRef.current = active
     }
     onDismiss(id)
   }
 
+  const dismissOnClick = (id: string) => {
+    const byKeyboard = keyboardActivationRef.current
+    keyboardActivationRef.current = false
+    dismiss(id, byKeyboard)
+  }
+
   const startTimer = (id: string, duration: number) => {
     const timer = setTimeout(() => {
-      onDismiss(id)
+      dismiss(id)
       timersRef.current.delete(id)
     }, duration)
     const existing = timersRef.current.get(id)
@@ -193,7 +207,7 @@ export function Toast({ items, onDismiss }: ToastProps) {
     if (state.timer) return // not paused
     if (state.pauseReasons.size > 0) return // still paused by another source
     if (state.remaining <= 0) {
-      onDismiss(id)
+      dismiss(id)
       timersRef.current.delete(id)
       return
     }
@@ -245,6 +259,27 @@ export function Toast({ items, onDismiss }: ToastProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modalOpen, items])
 
+  // The committed stack includes new arrivals and excludes every removed row.
+  // Run after timer setup so the newly focused toast pauses immediately.
+  useEffect(() => {
+    const at = removedFocusIndexRef.current
+    removedFocusIndexRef.current = null
+    const container = containerRef.current
+    if (at === null || !container || !canRestoreFocus()) return
+
+    const closes = container.querySelectorAll<HTMLElement>('.toast-close')
+    const sibling = closes[at] ?? closes[closes.length - 1]
+    const opener = returnFocusRef.current
+    if (sibling) {
+      sibling.focus()
+      // After removal the focus event comes from body, not the old sibling.
+      returnFocusRef.current = opener
+    } else {
+      if (opener?.isConnected && !container.contains(opener)) opener.focus()
+      if (canRestoreFocus()) focusComposer()
+    }
+  }, [items])
+
   useEffect(() => {
     return () => {
       for (const state of timersRef.current.values()) {
@@ -258,15 +293,18 @@ export function Toast({ items, onDismiss }: ToastProps) {
       ref={containerRef}
       className={modalOpen ? 'toast-container toast-container-behind-modal' : 'toast-container'}
       data-testid="toast-container"
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') keyboardActivationRef.current = true
+      onKeyDown={e => {
+        keyboardActivationRef.current = e.key === 'Enter' || e.key === ' '
+        passiveTargetRef.current = null
       }}
-      onPointerDown={() => { keyboardActivationRef.current = false }}
-      onMouseDown={() => { keyboardActivationRef.current = false }}
+      onPointerDown={notePointer}
+      onMouseDown={notePointer}
+      onBlur={e => { if (passiveTargetRef.current === e.target) passiveTargetRef.current = null }}
     >
       {items.map(item => (
         <div
           key={item.id}
+          ref={trackRemoval}
           className={`toast ${
             item.level === 'info' ? 'toast-info'
               : item.level === 'warning' ? 'toast-warning'
@@ -278,6 +316,7 @@ export function Toast({ items, onDismiss }: ToastProps) {
           role={item.level === 'info' || item.level === 'warning' ? 'status' : 'alert'}
           aria-live={item.level === 'info' || item.level === 'warning' ? 'polite' : 'assertive'}
           data-testid={`toast-${item.id}`}
+          data-toast-id={item.id}
           // #3604: pause auto-dismiss on hover and on keyboard focus
           // (focus events bubble from descendant buttons to this
           // container). Hover and focus are tracked as independent
@@ -357,7 +396,7 @@ export function Toast({ items, onDismiss }: ToastProps) {
                 } catch (err) {
                   console.error('[toast] action handler threw:', err)
                 }
-                dismissKeepingFocus(item.id)
+                dismissOnClick(item.id)
               }}
               type="button"
             >
@@ -372,7 +411,7 @@ export function Toast({ items, onDismiss }: ToastProps) {
             aria-label="Close notification"
             onClick={() => {
               clearActiveTimer(item.id)
-              dismissKeepingFocus(item.id)
+              dismissOnClick(item.id)
             }}
             type="button"
           >
