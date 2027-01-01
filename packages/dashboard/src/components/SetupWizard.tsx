@@ -4,7 +4,7 @@
  * Wires the three orphaned Tauri commands (`get_setup_state`,
  * `check_dependencies`, `save_setup_config`) to a minimal onboarding UI. On
  * mount inside the Tauri shell, checks whether this is a first run; if so,
- * shows a blocking panel with a dependency checklist (Node 22 / cloudflared,
+ * shows a blocking panel with a dependency checklist (Node.js runtime / cloudflared,
  * plus the AI provider CLIs: Claude, Codex, Gemini) and the port + tunnel-mode choices `save_setup_config`
  * expects. Finishing saves the config (which clears the Rust-side
  * `IS_FIRST_RUN` flag so the panel never shows again) and starts the
@@ -221,10 +221,10 @@ export function SetupWizard() {
           <ul className="setup-wizard-dep-list">
             <DependencyRow
               testId="setup-wizard-dep-node"
-              label="Node 22"
+              label="Node.js"
               found={deps?.node22.found}
               detail={deps?.node22.version}
-              hint="Install Node 22 from nodejs.org, nvm, or Homebrew."
+              hint="Use Node.js 22.13 or later in the 22 line, or 23.4 or later, with built-in node:sqlite working. Upgrade with Homebrew, nvm, or winget."
               checking={depsChecking}
             />
             <DependencyRow

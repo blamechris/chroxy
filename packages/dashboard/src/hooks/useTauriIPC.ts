@@ -213,7 +213,7 @@ export async function getSetupState(): Promise<SetupState | null> {
 }
 
 /**
- * Probe for Node 22, cloudflared, and the `claude` CLI on PATH (#6787).
+ * Probe for a supported Node.js runtime, cloudflared, and the `claude` CLI on PATH (#6787).
  * Used by the first-run wizard's dependency checklist (initial check + the
  * "Re-check" button). Returns `null` outside Tauri.
  */

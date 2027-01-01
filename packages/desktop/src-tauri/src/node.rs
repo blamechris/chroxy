@@ -1,141 +1,140 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MIN_NODE_MAJOR: u32 = 22;
+use crate::runtime_probe::{run_lookup, RuntimeProbe};
 
-/// Parse major version from a Node version string like "v22.22.0".
-fn parse_major(version: &str) -> Option<u32> {
-    version
-        .strip_prefix('v')
-        .and_then(|s| s.split('.').next())
-        .and_then(|s| s.parse().ok())
+pub const NODE_RANGE_TEXT: &str = "Node.js 22.13 or later in the 22 line, or 23.4 or later";
+
+pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let version = version.trim();
+    let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
+    let mut next = || {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    let parsed = (next()?, next()?, next()?);
+    if parts.next().is_some() {
+        None
+    } else {
+        Some(parsed)
+    }
 }
 
-/// Search common locations for Node >= 22, verify the version, and return the path.
-/// Prefers Node 22 at well-known paths, then falls back to any Node >= 22 on PATH.
-pub fn resolve_node22() -> Result<PathBuf, String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+pub fn satisfies_range(version: &str) -> bool {
+    matches!(parse_version(version), Some((22, minor, _)) if minor >= 13)
+        || matches!(parse_version(version), Some((major, minor, _)) if major > 23 || (major == 23 && minor >= 4))
+}
 
-    // macOS/Linux: Homebrew paths
+pub fn install_step() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "brew upgrade node@22 (or nvm install 22)"
+    } else if cfg!(windows) {
+        "winget upgrade OpenJS.NodeJS.LTS"
+    } else {
+        "nvm install 22"
+    }
+}
+
+fn sort_versions(paths: &mut [PathBuf]) {
+    paths.sort_by_key(|path| {
+        let version = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(parse_version);
+        let group = match version {
+            Some((22, _, _)) => 0,
+            Some((m, _, _)) if m > 22 => 1,
+            _ => 2,
+        };
+        (group, std::cmp::Reverse(version))
+    });
+}
+
+fn version_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    sort_versions(&mut paths);
+    paths
+}
+
+fn lookup_paths(stdout: &[u8]) -> Vec<PathBuf> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+pub fn candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     #[cfg(unix)]
     {
-        // Homebrew (Apple Silicon)
         candidates.push(PathBuf::from("/opt/homebrew/opt/node@22/bin/node"));
-        // Homebrew (Intel)
         candidates.push(PathBuf::from("/usr/local/opt/node@22/bin/node"));
-    }
-
-    // Windows: common install locations
-    #[cfg(windows)]
-    {
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            candidates.push(PathBuf::from(format!("{}/nodejs/node.exe", pf)));
-        }
-        // nvm-windows
         if let Some(home) = dirs::home_dir() {
-            let nvm_dir = home.join("AppData/Roaming/nvm");
-            if nvm_dir.is_dir() {
-                if let Ok(entries) = fs::read_dir(&nvm_dir) {
-                    let mut eligible: Vec<PathBuf> = entries
-                        .filter_map(|e| e.ok())
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .and_then(|n| parse_major(&format!("v{}", n)))
-                                .map(|major| major >= MIN_NODE_MAJOR)
-                                .unwrap_or(false)
-                        })
-                        .collect();
-                    eligible.sort();
-                    for d in eligible {
-                        candidates.push(d.join("node.exe"));
-                    }
-                }
-            }
+            candidates.extend(
+                version_dirs(&home.join(".nvm/versions/node"))
+                    .into_iter()
+                    .map(|p| p.join("bin/node")),
+            );
         }
-    }
-
-    // nvm (Unix) — glob for v22.* and above, prefer v22 first
-    #[cfg(unix)]
-    if let Some(home) = dirs::home_dir() {
-        let nvm_dir = home.join(".nvm/versions/node");
-        if nvm_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&nvm_dir) {
-                let mut eligible: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .and_then(|n| parse_major(n))
-                            .map(|major| major >= MIN_NODE_MAJOR)
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                // Sort so v22.x comes before v23+
-                eligible.sort();
-                for d in eligible {
-                    candidates.push(d.join("bin/node"));
-                }
-            }
-        }
-    }
-
-    // Unix: Homebrew "current" node (may be 22+)
-    #[cfg(unix)]
-    {
         candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
         candidates.push(PathBuf::from("/usr/local/bin/node"));
     }
-
-    // Check each candidate
-    for candidate in &candidates {
-        if candidate.exists() {
-            if let Ok(output) = Command::new(candidate).arg("--version").output() {
-                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if let Some(major) = parse_major(&version) {
-                    if major >= MIN_NODE_MAJOR {
-                        return Ok(candidate.clone());
-                    }
-                }
-            }
+    #[cfg(windows)]
+    {
+        if let Some(home) = dirs::home_dir() {
+            candidates.extend(
+                version_dirs(&home.join("AppData/Roaming/nvm"))
+                    .into_iter()
+                    .map(|p| p.join("node.exe")),
+            );
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("nodejs/node.exe"));
         }
     }
-
-    // Fall back to `which`/`where` node and check version
     #[cfg(unix)]
-    let which_cmd = "which";
+    let lookup = "which";
     #[cfg(windows)]
-    let which_cmd = "where";
-    if let Ok(output) = Command::new(which_cmd).arg("node").output() {
-        let which_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !which_path.is_empty() {
-            let node_path = PathBuf::from(&which_path);
-            if node_path.exists() {
-                if let Ok(ver_output) = Command::new(&node_path).arg("--version").output() {
-                    let version =
-                        String::from_utf8_lossy(&ver_output.stdout).trim().to_string();
-                    if let Some(major) = parse_major(&version) {
-                        if major >= MIN_NODE_MAJOR {
-                            return Ok(node_path);
-                        }
-                    }
-                }
-            }
+    let lookup = "where";
+    if let Ok(output) = run_lookup(Command::new(lookup).arg("node")) {
+        candidates.extend(lookup_paths(&output.stdout));
+    }
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|p| p.exists() && seen.insert(p.clone()));
+    candidates
+}
+
+pub fn resolve_with(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    keeper: Option<&Path>,
+    probe: &dyn RuntimeProbe,
+) -> Result<PathBuf, String> {
+    let mut failures = Vec::new();
+    for path in candidates {
+        match probe.check(&path, keeper) {
+            Ok(_) => return Ok(path),
+            Err(e) => failures.push(format!("{}: {}", path.display(), e)),
         }
     }
+    Err(format!("Could not find {} with the built-in node:sqlite module working. To fix: {}, then choose a Node.js under Settings → Node.js path, or clear that setting.{}",
+        NODE_RANGE_TEXT, install_step(),
+        if failures.is_empty() { " No Node.js candidates were found.".into() } else { format!("\nCandidates checked:\n{}", failures.join("\n")) }))
+}
 
-    #[cfg(unix)]
-    let install_hint = "Could not find Node.js >= 22. Install it via:\n  \
-         brew install node@22\n  \
-         or use nvm: nvm install 22";
-    #[cfg(windows)]
-    let install_hint = "Could not find Node.js >= 22. Install it from:\n  \
-         https://nodejs.org/\n  \
-         or use nvm-windows: nvm install 22";
-    Err(install_hint.to_string())
+pub fn resolve_node22(keeper: Option<&Path>, probe: &dyn RuntimeProbe) -> Result<PathBuf, String> {
+    resolve_with(candidates(), keeper, probe)
 }
 
 #[cfg(test)]
@@ -143,36 +142,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_major_standard_version() {
-        assert_eq!(parse_major("v22.22.0"), Some(22));
-        assert_eq!(parse_major("v20.11.0"), Some(20));
-        assert_eq!(parse_major("v18.0.0"), Some(18));
+    fn shared_range_and_numeric_sort_cases() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../server/tests/fixtures/node-range-cases.json"
+        ))
+        .unwrap();
+        for case in fixture["satisfies"].as_array().unwrap() {
+            let version = case["version"].as_str().unwrap();
+            assert_eq!(
+                satisfies_range(version),
+                case["ok"].as_bool().unwrap(),
+                "{version}"
+            );
+        }
+        for pair in fixture["ascending"].as_array().unwrap() {
+            assert!(
+                parse_version(pair[0].as_str().unwrap()).unwrap()
+                    < parse_version(pair[1].as_str().unwrap()).unwrap()
+            );
+        }
+        for invalid in ["+22.13.0", "v22.13.0+build", "v22.13.-1"] {
+            assert!(!satisfies_range(invalid));
+        }
+        assert!(satisfies_range("  v22.13.0 \n"));
     }
 
     #[test]
-    fn parse_major_single_digit() {
-        assert_eq!(parse_major("v8.0.0"), Some(8));
+    fn newest_22_then_newer_majors_then_others() {
+        let mut paths: Vec<_> = [
+            "v23.4.0",
+            "v22.9.0",
+            "v24.0.0",
+            "v22.100.0",
+            "v22.13.0",
+            "v20.0.0",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        sort_versions(&mut paths);
+        assert_eq!(
+            paths,
+            [
+                "v22.100.0",
+                "v22.13.0",
+                "v22.9.0",
+                "v24.0.0",
+                "v23.4.0",
+                "v20.0.0"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    struct Probe(std::cell::RefCell<Vec<PathBuf>>);
+    impl RuntimeProbe for Probe {
+        fn check(&self, node: &Path, _: Option<&Path>) -> Result<String, String> {
+            self.0.borrow_mut().push(node.into());
+            if node == Path::new("good") {
+                Ok("v22.13.0".into())
+            } else {
+                Err(format!("{} refused", node.display()))
+            }
+        }
     }
 
     #[test]
-    fn parse_major_no_prefix() {
-        assert_eq!(parse_major("22.22.0"), None);
-        assert_eq!(parse_major("nope"), None);
-    }
-
-    #[test]
-    fn parse_major_empty_string() {
-        assert_eq!(parse_major(""), None);
-        assert_eq!(parse_major("v"), None);
-    }
-
-    #[test]
-    fn parse_major_only_major_version() {
-        assert_eq!(parse_major("v22"), Some(22));
-    }
-
-    #[test]
-    fn min_node_major_is_22() {
-        assert_eq!(MIN_NODE_MAJOR, 22);
+    fn discovery_tries_every_candidate_until_version_and_probe_pass() {
+        let probe = Probe(Default::default());
+        let paths = lookup_paths(b"old\r\nno-sqlite\r\ngood\r\nunused\r\n");
+        assert_eq!(resolve_with(paths, None, &probe), Ok(PathBuf::from("good")));
+        assert_eq!(
+            *probe.0.borrow(),
+            ["old", "no-sqlite", "good"].map(PathBuf::from)
+        );
+        let error =
+            resolve_with(["old", "no-sqlite"].map(PathBuf::from), None, &probe).unwrap_err();
+        assert!(error.contains("old refused") && error.contains("no-sqlite refused"));
     }
 }

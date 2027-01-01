@@ -14,6 +14,7 @@ pub mod notification_click;
 pub mod owned_server;
 pub mod platform;
 pub mod qrcode;
+pub mod runtime_probe;
 pub mod server;
 mod session_defaults;
 pub mod settings;
@@ -476,16 +477,22 @@ fn probe_cli_with(name: &str, path_env: &str) -> (bool, Option<String>) {
 }
 
 #[tauri::command]
-fn check_dependencies() -> serde_json::Value {
-    // Check Node 22
-    let node_result = node::resolve_node22();
+fn check_dependencies(
+    settings_state: tauri::State<'_, Mutex<DesktopSettings>>,
+) -> serde_json::Value {
+    let node_path = lock_or_recover(&settings_state).node_path.clone();
+    let mut manager = ServerManager::new();
+    manager.set_node_path(node_path.as_deref());
+    let node_result = manager.select_and_probe_launch();
     let (node_found, node_path, node_version) = match &node_result {
-        Ok(path) => {
-            let version = std::process::Command::new(path)
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        Ok(selection) => {
+            let path = &selection.node_path;
+            let version = runtime_probe::run_command(
+                std::process::Command::new(path).arg("--version"),
+                runtime_probe::VERSION_DEADLINE,
+            )
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
             (true, Some(path.display().to_string()), version)
         }
         Err(_) => (false, None, None),
@@ -2578,16 +2585,14 @@ fn await_installed_service(
     }
 }
 
-/// Whether the app's own server is Running, Starting or Restarting, i.e. owns the
-/// configured port.
+/// A live owned child retains its port even when its health check fails.
 fn app_server_active(app: &tauri::AppHandle) -> bool {
     let state = app.state::<Mutex<ServerManager>>();
-    let status = lock_or_recover(&state).status();
-    status_is_active(&status)
+    let mut mgr = lock_or_recover(&state);
+    status_is_active(&mgr.status()) || mgr.has_live_child()
 }
 
-/// The statuses in which the app's own server owns the configured port: the one
-/// definition the port watcher, the user Start/Restart guard and [`app_port`] share.
+/// Healthy and transient states own the port before checking the child handle.
 fn status_is_active(status: &ServerStatus) -> bool {
     matches!(
         status,
@@ -2602,8 +2607,11 @@ fn status_is_active(status: &ServerStatus) -> bool {
 fn app_port(app: &tauri::AppHandle) -> u16 {
     let (active, own_port) = {
         let state = app.state::<Mutex<ServerManager>>();
-        let mgr = lock_or_recover(&state);
-        (status_is_active(&mgr.status()), mgr.port())
+        let mut mgr = lock_or_recover(&state);
+        (
+            status_is_active(&mgr.status()) || mgr.has_live_child(),
+            mgr.port(),
+        )
     };
     tray_state::app_daemon_port(active, own_port, config::load_port)
 }
@@ -2815,7 +2823,6 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                 }
                             }
 
-                            update_menu_state(&app_handle, MenuState::Restarting);
                             send_notification(
                                 &app_handle,
                                 "Server Crashed",
@@ -2825,14 +2832,6 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                     count + 1,
                                     ServerManager::MAX_RESTART_ATTEMPTS
                                 ),
-                            );
-
-                            // Emit restarting event — React dashboard shows restart progress
-                            window::emit_server_restarting(
-                                &app_handle,
-                                count + 1,
-                                ServerManager::MAX_RESTART_ATTEMPTS as u32,
-                                backoff.as_secs(),
                             );
 
                             // Wait backoff delay
@@ -2907,6 +2906,13 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                     return;
                                 }
                                 Ok(StartOutcome::Spawned) => {
+                                    update_menu_state(&app_handle, MenuState::Restarting);
+                                    window::emit_server_restarting(
+                                        &app_handle,
+                                        count + 1,
+                                        ServerManager::MAX_RESTART_ATTEMPTS,
+                                        0,
+                                    );
                                     // Wait for server to reach Running again
                                     let recovered =
                                         monitor_startup(&app_handle, StartupContext::Restart);
@@ -2932,22 +2938,46 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                     // Continue loop — will check for more crashes
                                 }
                                 Err(e) => {
-                                    update_menu_state(&app_handle, MenuState::Stopped);
+                                    let (live, menu) = {
+                                        let state = app_handle.state::<Mutex<ServerManager>>();
+                                        let mut mgr = lock_or_recover(&state);
+                                        let live = mgr.has_live_child();
+                                        (live, restart_failure_menu(&mgr.status(), live))
+                                    };
+                                    update_menu_state(&app_handle, menu);
                                     let msg = format!(
-                                        "Auto-restart failed: {} Use tray menu to restart manually.",
-                                        e
+                                        "Auto-restart failed: {} Use tray menu to restart manually.", e
                                     );
-                                    window::emit_server_error(&app_handle, &msg);
-                                    send_notification(&app_handle, "Server Unrecoverable", &msg);
-                                    return;
+                                    if !live {
+                                        window::emit_server_error(&app_handle, &msg);
+                                    }
+                                    send_notification(&app_handle, "Restart Failed", &msg);
+                                    if !live {
+                                        return;
+                                    }
                                 }
                             }
                         }
-                        ServerStatus::Error(_) => {
-                            // Error without auto-restart pending (max attempts or unknown)
+                        ServerStatus::Error(ref message) => {
+                            let live = {
+                                let state = app_handle.state::<Mutex<ServerManager>>();
+                                let mut mgr = lock_or_recover(&state);
+                                let live = mgr.has_live_child();
+                                if !live {
+                                    mgr.release_for_service();
+                                }
+                                live
+                            };
+                            if live {
+                                update_menu_state(&app_handle, MenuState::Unresponsive);
+                                continue; // Observe recovery without retrying the refused runtime.
+                            }
+                            update_menu_state(&app_handle, MenuState::Stopped);
+                            window::emit_server_error(&app_handle, message);
                             return;
                         }
-                        _ => {} // Running, Starting, Restarting — keep monitoring
+                        ServerStatus::Running => update_menu_state(&app_handle, MenuState::Running),
+                        _ => {} // Starting, Restarting — keep monitoring
                     }
                 }
             });
@@ -3018,6 +3048,14 @@ fn handle_stop(app: &tauri::AppHandle) {
     );
 }
 
+fn restart_failure_menu(status: &ServerStatus, live: bool) -> MenuState {
+    match (live, status) {
+        (false, _) => MenuState::Stopped,
+        (true, ServerStatus::Error(_)) => MenuState::Unresponsive,
+        (true, _) => MenuState::Running,
+    }
+}
+
 /// User-initiated Restart. Restarting the app's own server is unchanged; when the
 /// app has no server of its own it is a Start, so it gets the same live port
 /// probe and refusal, and either way `restart()` runs as [`StartOrigin::User`] and
@@ -3084,9 +3122,13 @@ fn restart_own_server(app: &tauri::AppHandle) {
         }
         return;
     }
+    let node_path = app
+        .try_state::<Mutex<DesktopSettings>>()
+        .and_then(|settings| lock_or_recover(&settings).node_path.clone());
     let state = app.state::<Mutex<ServerManager>>();
     let result = {
         let mut mgr = lock_or_recover(&state);
+        mgr.set_node_path(node_path.as_deref());
         mgr.restart(StartOrigin::User)
     };
 
@@ -3105,8 +3147,15 @@ fn restart_own_server(app: &tauri::AppHandle) {
         }
         Err(e) => {
             eprintln!("[tray] Failed to restart server: {}", e);
-            update_menu_state(app, MenuState::Stopped);
-            window::emit_server_error(app, &e);
+            let (live, menu) = {
+                let mut mgr = lock_or_recover(&state);
+                let live = mgr.has_live_child();
+                (live, restart_failure_menu(&mgr.status(), live))
+            };
+            update_menu_state(app, menu);
+            if !live {
+                window::emit_server_error(app, &e);
+            }
             send_notification(app, "Restart Failed", &e);
         }
     }
@@ -3829,6 +3878,20 @@ fn install_notification_click_sink(app: &tauri::AppHandle) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn refused_restart_keeps_live_unhealthy_child_owned_without_claiming_health() {
+        let unhealthy = ServerStatus::Error("Server stopped responding".into());
+        assert_eq!(
+            restart_failure_menu(&unhealthy, true),
+            MenuState::Unresponsive
+        );
+        assert_eq!(
+            restart_failure_menu(&ServerStatus::Running, true),
+            MenuState::Running
+        );
+        assert_eq!(restart_failure_menu(&unhealthy, false), MenuState::Stopped);
+    }
+
     use super::*;
 
     #[test]

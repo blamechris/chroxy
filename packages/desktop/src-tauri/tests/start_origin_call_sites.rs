@@ -498,7 +498,7 @@ fn the_under_lock_backstop_probes_once_and_cannot_sleep() {
         let rest = &server[from..];
         squash(&rest[..rest.find(end).unwrap_or_else(|| panic!("no end after {}", start))])
     };
-    let prep = slice("fn prepare_port_with(", "\n}\n");
+    let prep = slice("fn prepare_port_validated(", "\n}\n");
     assert!(prep.contains("probe_service_daemon("), "the backstop must use the single-probe method");
     assert!(!prep.contains("await_service") && !prep.contains("sleep") && !prep.contains("poll_until_chroxy"), "the backstop must not wait");
     let real = slice("    fn probe_service_daemon(&self, port: u16) -> PortState {\n        tray_state", "\n    }\n");
@@ -573,11 +573,27 @@ fn the_start_reads_tunnel_and_host_leniently_and_before_settling_the_port() {
     // #8890: an unrelated bad field must not hide tunnel/host, and an unreadable
     // config.json refuses the start before anything is adopted, reaped or spawned.
     let server = squash(&read("src/server.rs"));
-    let start = server.find("fn start_server_process(").expect("start_server_process");
+    let start = server.find("fn start_server_process_with(").expect("start_server_process_with");
     let body = &server[start..];
     let read_at = body.find("self.apply_launch_overrides(config::load_launch_overrides())?;").expect("the lenient read must refuse on Err");
-    let settle_at = body.find("self.settle_port(").expect("settle_port");
+    let settle_at = body.find("self.start_selected_with(").expect("validated port preparation");
     assert!(read_at < settle_at, "the config read must come before the port is settled");
     let lib = read("src/lib.rs");
     assert!(fn_body(&lib, "handle_start").contains("cloudflared_missing_notice("), "the cloudflared notice must say who chose the tunnel");
+}
+
+#[test]
+fn refused_auto_restart_keeps_observing_a_live_child_without_retry_or_disconnect() {
+    let lib = read("src/lib.rs");
+    let body = fn_body(&lib, "handle_start");
+    let error = body.find("ServerStatus::Error(ref message) => {").expect("idle error branch");
+    let rest = &body[error..];
+    let end = rest.find("ServerStatus::Running =>").expect("recovery branch");
+    let idle = &rest[..end];
+    assert!(idle.contains("if live { update_menu_state(&app_handle, MenuState::Unresponsive); continue;"), "retained children must remain under observation");
+    assert!(idle.contains("if !live { mgr.release_for_service(); }"), "a dead retained child must retire its health monitor and pid record");
+    assert!(!idle.contains("try_auto_restart(") && !idle.contains("signal_auto_restart("), "refused runtime must not retry while unhealthy");
+    assert!(idle.find("continue;").unwrap() < idle.find("window::emit_server_error(").expect("dead child error"), "live child must not disconnect the dashboard");
+    assert!(body.find("mgr.try_auto_restart(StartOrigin::Launch)").unwrap() < body.find("window::emit_server_restarting(").unwrap(), "restart progress must wait for a validated spawn");
+    assert!(fn_body(&lib, "app_server_active").contains("mgr.has_live_child()"), "the watcher must not treat a retained child as external");
 }

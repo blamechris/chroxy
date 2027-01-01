@@ -45,7 +45,7 @@ function clearTauriMock() {
 }
 
 const PASSING_DEPS = {
-  node22: { found: true, path: '/usr/local/bin/node', version: 'v22.1.0' },
+  node22: { found: true, path: '/usr/local/bin/node', version: 'v22.13.0' },
   cloudflared: { found: true },
   claude: { found: true, version: '1.0.0' },
   codex: { found: true, version: 'codex-cli 0.1.0' },
@@ -101,7 +101,7 @@ describe('SetupWizard', () => {
     })
     // #6814 review — the fail state is conveyed by color + glyph visually,
     // so each row must also carry the state as (visually-hidden) text.
-    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node 22: missing')
+    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node.js: missing')
     expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveTextContent('cloudflared: missing')
     expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): not found')
   })
@@ -120,9 +120,9 @@ describe('SetupWizard', () => {
       expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveClass('setup-wizard-dep-row--pass')
       expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveClass('setup-wizard-dep-row--pass')
     })
-    expect(screen.getByText(/v22\.1\.0/)).toBeInTheDocument()
+    expect(screen.getByText(/v22\.13\.0/)).toBeInTheDocument()
     // #6814 review — accessible state text for the pass state.
-    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node 22: found')
+    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node.js: found')
     expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveTextContent('cloudflared: found')
     expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): ready')
   })
@@ -203,7 +203,7 @@ describe('SetupWizard', () => {
   describe('provider guidance (#8782)', () => {
     const FIRST_RUN = { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false }
     const ONLY_CODEX = {
-      node22: { found: true, path: '/usr/local/bin/node', version: 'v22.1.0' },
+      node22: { found: true, path: '/usr/local/bin/node', version: 'v22.13.0' },
       cloudflared: { found: false },
       claude: { found: false, version: null },
       codex: { found: true, version: 'codex-cli 0.154.0' },
@@ -274,7 +274,7 @@ describe('SetupWizard', () => {
     it('an older desktop payload without codex/gemini renders those rows as not found', async () => {
       setupTauriMock({
         setupState: FIRST_RUN,
-        dependencies: { node22: { found: true, path: '/n', version: 'v22.1.0' }, cloudflared: { found: true }, claude: { found: false, version: null } },
+        dependencies: { node22: { found: true, path: '/n', version: 'v22.13.0' }, cloudflared: { found: true }, claude: { found: false, version: null } },
       })
       render(<SetupWizard />)
       await screen.findByTestId('setup-wizard')
