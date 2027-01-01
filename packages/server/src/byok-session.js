@@ -575,7 +575,7 @@ export class ClaudeByokSession extends BaseSession {
       (Array.isArray(opts.disabledMcpServers) ? opts.disabledMcpServers : [])
         .filter((name) => typeof name === 'string' && configuredMcpNames.has(name)),
     )
-    // #10237: names a remove left defined on disk but not listed in this session.
+    // Names defined on disk but not listed in this session (#10237, #10307).
     this._diskOnlyMcpNames = new Set()
     // #4077: MCPFleet is lazy — created in start() only if servers exist.
     // Held here so destroy() can tear down even if start() never ran.
@@ -853,8 +853,12 @@ export class ClaudeByokSession extends BaseSession {
       return { found: false, changed: false, status: null }
     }
     let result
-    if (this._mcpFleet && this._mcpFleet.getServerStatuses().some((s) => s.name === name)) {
-      result = await this._mcpFleet.setEnabled(name, enabled)
+    const fleet = this._mcpFleet
+    if (fleet && fleet.getServerStatuses().some((s) => s.name === name)) {
+      result = await fleet.setEnabled(name, enabled)
+      if (this._destroying || this._mcpFleet !== fleet) {
+        throw new Error('The session closed or changed before the toggle could be confirmed.')
+      }
       // Sync the persisted set from the fleet's AUTHORITATIVE one rather than
       // applying the requested state — the fleet's in-flight churn latch can
       // legitimately ignore this toggle (changed:false while another park/
@@ -1083,61 +1087,111 @@ export class ClaudeByokSession extends BaseSession {
     // refuses same-scope and shadowed adds). Keep only the new winner in memory;
     // the lower-precedence definition stays on disk for promotion on removal.
     const existingIdx = this._mcpServerConfigs.findIndex((c) => c.name === valid.name)
+    const previous = this._mcpServerConfigs[existingIdx]
     this._mcpServerConfigs = existingIdx === -1
       ? [...this._mcpServerConfigs, persistedCfg]
       : this._mcpServerConfigs.map((c, i) => i === existingIdx ? persistedCfg : c)
     this._diskOnlyMcpNames.delete(valid.name)
     this._refreshMcpServerMetadata()
 
-    let status = 'configured'
-    if (this._mcpFleet) {
-      const fleet = this._mcpFleet
-      if (existingIdx !== -1) {
-        if (fleet.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
-      }
-      // Even a newly configured name can have a detached predecessor whose
-      // removal is still shutting down. Join it before validating/attaching.
-      try {
+    // Before start, a saved definition is only configured. A superseded add
+    // also cannot claim that its definition is running.
+    const result = { ok: true, status: 'configured' }
+    if (written.warning) result.warning = written.warning
+    const notAttached = {
+      ok: false,
+      error: 'MCP config was saved, but the server could not be attached to this session.',
+      ...(written.warning ? { warning: written.warning } : {}),
+    }
+    let fleet = this._mcpFleet
+    let removingPredecessor = Boolean(fleet)
+    // Both teardown and attachment yield. A newer definition or a new fleet
+    // owns its own status and must never be detached by this add's cleanup.
+    const isCurrent = () => !this._destroying && this._mcpFleet === fleet &&
+      this._mcpServerConfigs.includes(persistedCfg)
+    try {
+      if (fleet) {
+        if (previous && fleet.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
+        // Even a new name can have a detached predecessor still shutting down.
         await fleet.removeServer(valid.name)
-      } catch (err) {
-        if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(valid.name, fleet)
-        this._emitMcpServers()
-        return {
-          ok: false,
-          code: err.code,
-          error: `MCP config was saved, but the server could not be attached: ${err?.message || String(err)}`,
-          ...(written.warning ? { warning: written.warning } : {}),
-        }
-      }
-      // Teardown yielded: removal, another add, or session destruction may have
-      // superseded this definition. Only attach if it is still the winner.
-      if (!this._destroying && this._mcpFleet === fleet &&
-          this._mcpServerConfigs.find((c) => c.name === valid.name) === persistedCfg) {
+        removingPredecessor = false
+        if (!isCurrent()) return result
         const parked = this._disabledMcpServers.has(valid.name)
         const index = this._mcpServerConfigs.indexOf(persistedCfg)
-        const result = await fleet.addServer(persistedCfg, { parked, index })
-        if (result.status) status = result.status
+        const attached = await fleet.addServer(persistedCfg, { parked, index })
+        if (!isCurrent()) return result
+        if (attached.added === false) {
+          // An earlier waiter can take the slot, or shutdown can decline it.
+          // We own no insertion to undo. Never remove the winner by name.
+          const held = fleet._definitionForName(valid.name)
+          // Shutdown can decline after insertion, while start() is pending.
+          // Leave disposal to shutdown and don't announce this client as live.
+          if (held === persistedCfg) return notAttached
+          if (held) {
+            this._mcpServerConfigs = this._mcpServerConfigs.map(c => c === persistedCfg ? held : c)
+          } else {
+            this._mcpServerConfigs = this._mcpServerConfigs.filter(c => c !== persistedCfg)
+            this._diskOnlyMcpNames.add(valid.name)
+          }
+          this._refreshMcpServerMetadata()
+          // A same-name broadcast acknowledges the add on the dashboard.
+          // Let the handler send the correlated failure first.
+          if (held) this._scheduleMcpServersEmit()
+          else this._emitMcpServers({ force: true })
+          return notAttached
+        }
+        if (attached.status) result.status = attached.status
+      } else if (this._processReady) {
+        // #7012: the first add installs the fleet synchronously, including
+        // this config. Capture it before waiting for startup, which can fail.
+        const starting = this._ensureMcpFleet()
+        fleet = this._mcpFleet
+        await starting
+        if (!isCurrent()) return result
+        if (fleet) {
+          const entry = fleet.getServerStatuses().find((s) => s.name === valid.name)
+          if (entry?.status) result.status = entry.status
+        }
       }
-    } else if (this._processReady) {
-      // #7012: no fleet exists yet — either this is the session's first-ever
-      // MCP server, or start() never spun one up because zero servers were
-      // configured at start. `_mcpServerConfigs` already carries this server
-      // (appended above), so `_ensureMcpFleet`'s constructor picks it up
-      // directly; `fleet.addServer()` is not called on this path — see that
-      // method's docstring for why.
-      const fleet = await this._ensureMcpFleet()
-      if (fleet) {
-        const entry = fleet.getServerStatuses().find((s) => s.name === persistedCfg.name)
-        if (entry?.status) status = entry.status
+    } catch (err) {
+      if (!isCurrent()) return result
+      const failure = { ...notAttached, code: err?.code }
+      if (err?.code === 'MCP_SHUTDOWN_TIMEOUT' && fleet) {
+        try {
+          removingPredecessor = false
+          await this._deferMcpServerAttachment(valid.name, fleet)
+          if (!isCurrent()) return result
+          this._emitMcpServers()
+          failure.error += ' ' + err.message
+          return failure
+        } catch {
+          // Even listing the blocked definition failed. Roll it back below.
+          if (!isCurrent()) return result
+        }
+      } else if (removingPredecessor && previous && fleet.getServerStatuses().some(s => s.name === valid.name)) {
+        // The predecessor is still listed. Reflect it without retrying its
+        // removal or undoing the new definition's successful save.
+        this._mcpServerConfigs = this._mcpServerConfigs.map(c => c === persistedCfg ? previous : c)
+        this._refreshMcpServerMetadata()
+        this._emitMcpServers()
+        return failure
       }
+      // The write stands. As on failed promotion, drop only this live
+      // definition, even if the fleet inserted it before rejecting.
+      if (fleet?.disabledServers.includes(valid.name)) this._disabledMcpServers.add(valid.name)
+      this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c !== persistedCfg)
+      this._diskOnlyMcpNames.add(valid.name)
+      this._refreshMcpServerMetadata()
+      try {
+        if (!removingPredecessor) await fleet?.removeServer(valid.name)
+      } catch {
+        failure.error += ' Shutdown could not be confirmed.'
+      }
+      if (this._destroying || this._mcpFleet !== fleet || !this._diskOnlyMcpNames.has(valid.name)) return result
+      this._emitMcpServers({ force: true })
+      return failure
     }
-    // else: addMcpServer was called before start() (production only ever
-    // reaches a started session — the WS handler requires one). Leave status
-    // 'configured' and let start() pick the persisted entry up normally,
-    // rather than spawning an MCP child ahead of `_processReady`.
     this._emitMcpServers()
-    const result = { ok: true, status }
-    if (written.warning) result.warning = written.warning
     return result
   }
 

@@ -7109,6 +7109,28 @@ describe('dashboard message-handler dispatch', () => {
   // stdout/stderr text of a tool result, not the raw `{"stdout":...}` JSON
   // envelope. These guard the wiring in handleToolResult, not just the helper.
   describe('Output-tab tool_result unwrap (#5778)', () => {
+    it.each([
+      ['a'.repeat(498) + '😀', 'a'.repeat(498) + '😀'],
+      ['a'.repeat(498) + '😀more', 'a'.repeat(498) + '😀...'],
+      ['a'.repeat(499) + '😀more', 'a'.repeat(499) + '...'],
+      ['a'.repeat(500) + '😀more', 'a'.repeat(500) + '...'],
+      ['a'.repeat(501), 'a'.repeat(500) + '...'],
+    ])('clips only the displayed stdout preview (#10374, case %#)', (stdout, expected) => {
+      store = createMockStore(baseState({
+        activeSessionId: 's1',
+        sessions: [{ sessionId: 's1', name: 'S1' } as any],
+        sessionStates: { s1: createEmptySessionState() },
+      }))
+      setStore(store)
+      const turn = { sessionId: 's1', toolUseId: 'tool1' }
+      handleMessage({ ...turn, type: 'tool_start', messageId: 'card', tool: 'Bash' }, ctx() as any)
+      const result = JSON.stringify({ stdout, stderr: '', interrupted: false })
+      handleMessage({ ...turn, type: 'tool_result', result }, ctx() as any)
+      const state = store.getState() as any
+      expect(state._terminalWrites.at(-1)).toBe(`\x1b[2m${expected}\x1b[0m\r\n`)
+      expect(state.sessionStates.s1.messages[0].toolResult).toBe(result)
+    })
+
     it('forwards only the unwrapped stdout to appendTerminalData', () => {
       store = createMockStore(
         baseState({
