@@ -354,8 +354,8 @@ interface MessageHandlerContext extends EncryptionContext {
 
   // #10054 — sessions with turn activity since their last live `result`
   // (any stream, tool, message, prompt or busy frame, or a busy session_list
-  // entry). The
-  // next live `result` consumes the mark and raises "Task completed" for a
+  // entry). Removal retires the mark so a reused ID starts clean (#10062).
+  // The next live `result` consumes the mark and raises "Task completed" for a
   // background session. Not `isIdle`: the server broadcasts
   // session_activity(isBusy: false) just before `result`, and
   // `streamingMessageId` is already cleared by stream_end. Not just a response
@@ -2919,6 +2919,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       }
       // GC persisted messages for sessions that dropped out of the list
       for (const prevId of removedIds) {
+        _ctx.liveTurnSessions.delete(prevId);
         void clearPersistedSession(prevId);
         // #7456 — and the store-core replay state keyed to the same id. The
         // prune drops `sessionStates[prevId]` and its persisted messages just
@@ -4716,6 +4717,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       Alert.alert('Session Closed', `Session "${name}" was closed due to inactivity.`);
       if (timeoutSessionId) {
         // Clean up sessionStates entry for the destroyed session (#816)
+        _ctx.liveTurnSessions.delete(timeoutSessionId);
         const { sessionStates, sessions } = get();
         const newStates = { ...sessionStates };
         delete newStates[timeoutSessionId];
