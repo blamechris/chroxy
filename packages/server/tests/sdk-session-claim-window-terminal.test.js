@@ -354,6 +354,85 @@ it('cleanup retry preserves a newer claim started by the throwing busy-release l
   f.session.clearOutgoingQueue()
   verifications[1](false)
   await cDone
+  assert.equal(f.session._isBusy, false)
+  assert.deepEqual(f.events.map(e => e.name), ['stopped'], 'C refused, so B is still owed one notice')
+  assert.equal(f.session._owedStopNotice, false)
+
+  const refused = f.send('D', { admitAtFlush: () => false })
+  verifications[2](false)
+  await refused
+  assert.deepEqual(f.events.map(e => e.name), ['stopped'], 'later refusals do not repeat the notice')
+  assert.equal(f.calls, 0)
+})
+
+it('an admitted successor retires the Stop owed by a throwing busy release (#10312)', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const failure = new Error('busy release failed')
+  const rejected = assert.rejects(f.send('B'), err => err === failure)
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  let cDone
+  f.session.once('turn_state', ({ active }) => {
+    assert.equal(active, false)
+    cDone = f.send('C')
+    throw failure
+  })
+  verifications[0](false)
+  await rejected
+  assert.equal(f.session._isBusy, true)
+  assert.deepEqual(f.events, [])
+  assert.equal(f.session._owedStopNotice, true, 'the notice stays pending until C is admitted')
+  verifications[1](false)
+  await until(() => f.calls === 1)
+  assert.equal(f.session._owedStopNotice, false, 'C now owns the turn')
+  assert.equal(f.session._isBusy, true)
+  f.endA.release() // C is the first query in this fixture.
+  await cDone
+  assert.equal(f.session._isBusy, false)
+  assert.deepEqual(f.events.filter(e => e.name === 'result').map(e => e.turnOutcome), ['completed'])
+  assert.equal(f.events.some(e => e.name === 'stopped'), false)
+})
+
+it('a throwing synthetic result listener still allows stopped to dispatch once per Stop (#10312)', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  for (const label of ['B', 'C']) {
+    const failure = new Error('synthetic result failed')
+    const rejected = assert.rejects(f.send(label), err => err === failure)
+    f.session.markStopRequested()
+    await f.session.interrupt()
+    f.session.once('result', () => { throw failure })
+    verify(false)
+    await rejected
+    assert.deepEqual(f.events.map(e => e.name), ['result', 'stopped'])
+    assert.equal(f.events[0].turnOutcome, 'stopped_before_output')
+    assert.equal(f.session._isBusy, false)
+    assert.equal(f.session._owedStopNotice, false)
+    f.events.length = 0
+  }
+  assert.equal(f.calls, 0)
+})
+
+it('a throwing stopped listener during recovery cannot hide the original result failure (#10312)', async (t) => {
+  const f = lateTerminalFixture(t)
+  holdVerification = true
+  const resultFailure = new Error('synthetic result failed')
+  const stoppedFailure = new Error('stopped failed')
+  const rejected = assert.rejects(f.send('B'), err => {
+    assert.equal(err.cause, resultFailure)
+    assert.deepEqual(err.errors, [resultFailure, stoppedFailure])
+    return true
+  })
+  f.session.markStopRequested()
+  await f.session.interrupt()
+  f.session.once('result', () => { throw resultFailure })
+  f.session.once('stopped', () => { throw stoppedFailure })
+  verify(false)
+  await rejected
+  assert.deepEqual(f.events.map(e => e.name), ['result', 'stopped'])
+  assert.equal(f.session._owedStopNotice, false)
+  assert.equal(f.session._isBusy, false)
 })
 
 it('a throwing stopped listener ends the claim only once', async (t) => {
@@ -371,6 +450,8 @@ it('a throwing stopped listener ends the claim only once', async (t) => {
   await rejected
 
   assert.equal(f.events.filter((e) => e.name === 'stopped').length, 1, 'a thrown listener must not re-emit stopped')
+  assert.deepEqual(f.events.map(e => e.name), ['result', 'stopped'])
+  assert.equal(f.session._owedStopNotice, false)
   assert.equal(clearStop.mock.callCount() - clearsBeforeEnd, 1, 'claim cleanup runs once')
   assert.equal(f.session._pendingDecisions.size, 0)
   assert.equal(f.session._isBusy, false)
