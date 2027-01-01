@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In Codex sessions, a late reply from a turn that already timed out, or whose start was not confirmed, no longer ends or fails the next turn. It still can when Codex never reported which turn either message belongs to, or after more than 64 turns in a row timed out with none finishing (#10325).
+
 ## [0.11.19] - 2027-01-01
 
 ### Changed
