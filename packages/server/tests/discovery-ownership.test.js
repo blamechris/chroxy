@@ -1,0 +1,360 @@
+import { describe, it, beforeEach, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter, once } from 'node:events'
+import { fork } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, renameSync, mkdirSync, chmodSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { Supervisor } from '../src/supervisor.js'
+import { createChildDiscovery, DISCOVERY_PROTOCOL } from '../src/discovery-publisher.js'
+import { StartupDisplay } from '../src/server-cli/startup-display.js'
+import { PairingManager } from '../src/pairing.js'
+import { TokenManager } from '../src/token-manager.js'
+import { writeConnectionInfo, removeConnectionInfo } from '../src/connection-info.js'
+import { ServerOrchestrator } from '../src/server-cli/server-orchestrator.js'
+import { emergencyCleanupSync } from '../src/server-cli.js'
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
+async function until(predicate) {
+  const deadline = Date.now() + 5000
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, 'discovery update arrived within 5s')
+    await tick()
+  }
+}
+
+class DiscoverySupervisor extends Supervisor {
+  children = []
+  _registerSignals() {}
+  _displayQr() {}
+  _stdoutIsTerminal() { return false }
+  _waitForTunnel() { return Promise.resolve() }
+  _stopStandbyServer() {}
+  _startStandbyServer() {}
+  _exit() {}
+  _createTunnel() {
+    const tunnel = new EventEmitter()
+    tunnel.start = async () => ({ wsUrl: 'wss://public.example', httpUrl: 'https://public.example' })
+    tunnel.stop = async () => {}
+    return tunnel
+  }
+  _fork(script, args, opts) {
+    this.childEnv = opts.env
+    const child = new EventEmitter()
+    child.pid = 12345
+    child.send = () => {}
+    child.kill = () => {}
+    this.children.push(child)
+    return child
+  }
+}
+
+describe('discovery ownership wiring', () => {
+  let dir, previous, originalWrite, originalLog
+  let supervisors, closers
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-discovery-'))
+    previous = process.env.CHROXY_CONFIG_DIR
+    process.env.CHROXY_CONFIG_DIR = dir
+    supervisors = []
+    closers = []
+    originalWrite = process.stdout.write
+    originalLog = console.log
+    process.stdout.write = function (chunk, ...args) {
+      if (typeof chunk === 'string') return true
+      return originalWrite.call(this, chunk, ...args)
+    }
+    console.log = () => {}
+  })
+  afterEach(async () => {
+    for (const close of closers) await close()
+    for (const s of supervisors) {
+      s._shuttingDown = true
+      clearInterval(s._heartbeatInterval)
+      clearTimeout(s._restartTimer)
+      s._legacyDiscoveryWatcher?.()
+    }
+    process.stdout.write = originalWrite
+    console.log = originalLog
+    if (previous === undefined) delete process.env.CHROXY_CONFIG_DIR
+    else process.env.CHROXY_CONFIG_DIR = previous
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const conn = () => join(dir, 'connection.json')
+  const pid = () => join(dir, 'supervisor.pid')
+  const read = () => JSON.parse(readFileSync(conn(), 'utf8'))
+  function setup() {
+    const s = new DiscoverySupervisor({ apiToken: 'initial-test-token', port: 54321, pidFilePath: pid(), tunnel: 'quick' })
+    supervisors.push(s)
+    return s
+  }
+  function recover(s, host = 'recovered.example') {
+    s._tunnel.emit('tunnel_recovered', { wsUrl: `wss://${host}`, httpUrl: `https://${host}`, attempt: 1 })
+  }
+
+  it('leaves another owner byte-identical through start, recovery, exit and shutdown', async () => {
+    const owner = '{ "pid": 98765, "apiToken": "other-owner-test-token" }\n'
+    writeFileSync(conn(), owner)
+    writeFileSync(pid(), '98765\n')
+    const unchanged = () => {
+      assert.equal(readFileSync(conn(), 'utf8'), owner)
+      assert.equal(readFileSync(pid(), 'utf8'), '98765\n')
+    }
+    const s = setup()
+    await s.start()
+    unchanged()
+    s._child.emit('message', { type: 'connection_info', info: { apiToken: 'second-child-token' } })
+    unchanged()
+    recover(s)
+    await tick()
+    unchanged()
+    s._child.emit('exit', 1, null)
+    unchanged()
+    await s.shutdown('SIGTERM')
+    unchanged()
+  })
+
+  it('publishes real display/manager refreshes over child IPC, only after ready, then removes between generations', async () => {
+    const s = setup()
+    await s.start()
+    const child = s._child
+    const channel = createChildDiscovery({ env: s.childEnv, send: (msg) => child.emit('message', msg) })
+    closers.push(() => channel.close())
+    const pairingManager = new PairingManager()
+    const tokenManager = new TokenManager({ token: 'current-test-token' })
+    closers.push(() => { pairingManager.destroy(); tokenManager.destroy() })
+    const display = new StartupDisplay({
+      pairingManager, tokenManager, apiToken: 'obsolete-constructor-token',
+      supervised: true, isTerminal: () => false, logger: { info() {} },
+      writeConnectionInfo: channel.publish, port: 54321,
+    })
+    display.currentWsUrl = 'ws://localhost:54321'
+    display.currentTunnelMode = 'none'
+    await display.displayQr(display.currentWsUrl, 'http://localhost:54321', 'none')
+    display.wireReRenderListeners()
+    assert.equal(existsSync(conn()), false, 'child never publishes before ready')
+    assert.equal(existsSync(pid()), false)
+    channel.ready()
+    const check = (host, token) => {
+      const info = read()
+      assert.equal(info.pid, process.pid)
+      assert.equal(info.port, 54321)
+      assert.equal(info.apiToken, token)
+      assert.equal(info.wsUrl, `wss://${host}`)
+      assert.equal(info.httpUrl, `https://${host}`)
+      assert.ok(info.connectionUrl.startsWith(`chroxy://${host}?pair=`))
+      assert.equal(readFileSync(pid(), 'utf8'), String(process.pid))
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(conn()).mode & 0o777, 0o600)
+        assert.equal(statSync(pid()).mode & 0o777, 0o600)
+      }
+      return info
+    }
+    const first = check('public.example', tokenManager.currentToken)
+    pairingManager.refresh()
+    assert.notEqual(check('public.example', tokenManager.currentToken).connectionUrl, first.connectionUrl)
+    const newToken = tokenManager.rotate()
+    check('public.example', newToken)
+    recover(s)
+    await tick()
+    check('recovered.example', newToken)
+    child.emit('exit', 1, null)
+    assert.equal(existsSync(conn()), false)
+    assert.equal(existsSync(pid()), false)
+    recover(s, 'during-restart.example')
+    await tick()
+    assert.equal(existsSync(conn()), false)
+    s.startChild()
+    const replacement = s._child
+    child.emit('message', { type: 'ready', connectionInfo: { apiToken: 'stale-token' } })
+    assert.equal(existsSync(conn()), false, 'old generation cannot republish')
+    replacement.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'replacement-token' } })
+    assert.equal(read().apiToken, 'replacement-token')
+    assert.equal(read().wsUrl, 'wss://during-restart.example')
+  })
+
+  it('runs the actual forked child entry with display startup, refresh and rotation IPC', async () => {
+    const s = setup()
+    s._apiToken = 'forked-test-token'
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'forked-test-token', port: 54321 }))
+    s._fork = (script, args, opts) => fork(script, args, {
+      ...opts,
+      execArgv: ['--experimental-test-module-mocks', '--import', fileURLToPath(new URL('./fixtures/discovery-child-bootstrap.mjs', import.meta.url))],
+    })
+    await s.start()
+    const child = s._child
+    closers.push(async () => {
+      if (child.exitCode !== null) return
+      const exited = once(child, 'exit')
+      child.kill('SIGTERM')
+      await exited
+    })
+    await until(() => s._childReady)
+    const initial = read()
+    assert.equal(s._legacyDiscoveryWatcher, null, 'new child confirms the parent publication protocol')
+    assert.equal(initial.pid, process.pid)
+    assert.equal(initial.apiToken, 'forked-test-token')
+    assert.equal(initial.wsUrl, 'wss://public.example')
+    child.send({ type: 'test_refresh' })
+    await until(() => read().connectionUrl !== initial.connectionUrl)
+    child.send({ type: 'test_rotate' })
+    await until(() => read().apiToken !== initial.apiToken)
+    const rotated = read().apiToken
+    recover(s)
+    await until(() => read().wsUrl === 'wss://recovered.example')
+    assert.equal(read().apiToken, rotated)
+    assert.equal(read().port, 54321)
+    assert.equal(read().pid, process.pid)
+  })
+
+  it('forks a new child against an old parent and repairs recovery after rotation', async () => {
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'legacy-parent-current-token', port: 54321 }))
+    const legacyRecord = { pid: process.pid, port: 54321, wsUrl: 'wss://old-parent.example', httpUrl: 'https://old-parent.example', apiToken: 'legacy-parent-stale-token' }
+    writeConnectionInfo(legacyRecord)
+    const env = { ...process.env, CHROXY_SUPERVISED: '1' }
+    delete env.CHROXY_DISCOVERY_PROTOCOL
+    delete env.API_TOKEN
+    const child = fork(fileURLToPath(new URL('../src/server-cli-child.js', import.meta.url)), [], {
+      env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      execArgv: ['--experimental-test-module-mocks', '--import', fileURLToPath(new URL('./fixtures/discovery-child-bootstrap.mjs', import.meta.url))],
+    })
+    const output = []
+    child.stdout.on('data', (data) => output.push(data.toString()))
+    child.stderr.on('data', (data) => output.push(data.toString()))
+    closers.push(async () => {
+      if (child.exitCode !== null) return
+      const exited = once(child, 'exit')
+      child.kill('SIGTERM')
+      await exited
+    })
+    await until(() => read().apiToken === 'legacy-parent-current-token')
+    assert.equal(read().pid, process.pid)
+    assert.equal(read().wsUrl, legacyRecord.wsUrl)
+    const firstPairing = read().connectionUrl
+    child.send({ type: 'test_refresh' })
+    await until(() => read().connectionUrl !== firstPairing)
+    child.send({ type: 'test_rotate' })
+    await until(() => read().apiToken !== 'legacy-parent-current-token')
+    const currentToken = read().apiToken
+    writeConnectionInfo({ ...legacyRecord, wsUrl: 'wss://old-parent-recovered.example' })
+    await until(() => read().apiToken === currentToken)
+    assert.equal(read().pid, process.pid)
+    assert.equal(read().port, 54321)
+    assert.ok(read().connectionUrl.startsWith('chroxy://old-parent-recovered.example?pair='))
+    assert.ok(!output.join('').includes(currentToken), 'IPC token is absent from child output')
+    assert.ok(!output.join('').includes('legacy-parent-current-token'))
+  })
+
+  it('unsupervised display retains its publisher and follows the current token', async () => {
+    const tokenManager = new TokenManager({ token: 'standalone-current-token' })
+    closers.push(() => tokenManager.destroy())
+    const display = new StartupDisplay({ tokenManager, apiToken: 'stale-token', port: 54321, logger: { info() {} } })
+    display.currentWsUrl = 'ws://localhost:54321'
+    display.wireReRenderListeners()
+    await display.displayQr(display.currentWsUrl, 'http://localhost:54321', 'none')
+    assert.equal(read().apiToken, tokenManager.currentToken)
+    const token = tokenManager.rotate()
+    assert.equal(read().apiToken, token)
+    assert.equal(read().pid, process.pid)
+    assert.equal(read().port, 54321)
+  })
+
+  it('new child bridges an old parent, including its stale-token recovery write', async () => {
+    const parentPid = 23456
+    writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://old.example', httpUrl: 'https://old.example', apiToken: 'old-token' })
+    const sent = []
+    const channel = createChildDiscovery({ env: {}, parentPid, send: (msg) => sent.push(msg) })
+    closers.push(() => channel.close())
+    const info = { pid: process.pid, port: 54321, apiToken: 'rotated-token', connectionUrl: 'chroxy://localhost:54321?pair=PAIRCODE&key=identity' }
+    channel.publish(info)
+    assert.equal(read().apiToken, 'old-token', 'no early child write')
+    channel.ready()
+    assert.equal(sent[0].type, 'ready')
+    assert.equal(sent[0].discoveryProtocol, undefined, 'old parent has not negotiated ownership')
+    assert.equal(read().apiToken, 'rotated-token')
+    assert.equal(read().pid, parentPid)
+    assert.equal(read().connectionUrl, 'chroxy://old.example?pair=PAIRCODE&key=identity')
+    writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://legacy-recovered.example', httpUrl: 'https://legacy-recovered.example', apiToken: 'old-token' })
+    await until(() => read().apiToken === 'rotated-token')
+    assert.equal(read().wsUrl, 'wss://legacy-recovered.example')
+    assert.equal(read().pid, parentPid)
+    writeFileSync(conn(), JSON.stringify({ pid: 99999, apiToken: 'another-owner' }))
+    channel.publish({ ...info, apiToken: 'next-token' })
+    await tick()
+    assert.equal(read().apiToken, 'another-owner')
+  })
+
+  it('reports an old child record with a lost public endpoint without overwriting it', () => {
+    const raw = JSON.stringify({ pid: 34567, wsUrl: 'ws://localhost:54321', apiToken: 'previous-child-token' })
+    writeFileSync(conn(), raw)
+    const warnings = []
+    const channel = createChildDiscovery({ env: {}, parentPid: 23456, send() {}, log: { warn: (message) => warnings.push(message) } })
+    closers.push(() => channel.close())
+    channel.publish({ pid: process.pid, port: 54321, apiToken: 'current-child-token' })
+    channel.ready()
+    channel.publish({ pid: process.pid, port: 54321, apiToken: 'next-child-token' })
+    assert.equal(readFileSync(conn(), 'utf8'), raw)
+    assert.equal(warnings.length, 1, 'lost endpoint is reported once rather than silently dropping refreshes')
+    assert.ok(/Restart the supervisor/.test(warnings[0]))
+    assert.ok(!warnings[0].includes('token'))
+  })
+
+  it('new parent promotes old child startup and refresh records', async () => {
+    const s = setup()
+    await s.start()
+    const child = s._child
+    writeConnectionInfo({ pid: child.pid, apiToken: 'legacy-token', connectionUrl: 'chroxy://localhost:54321?pair=OLDPAIR' })
+    child.emit('message', { type: 'ready' })
+    assert.equal(read().pid, process.pid)
+    assert.equal(read().wsUrl, 'wss://public.example')
+    writeConnectionInfo({ pid: child.pid, apiToken: 'legacy-refresh-token', connectionUrl: 'chroxy://localhost:54321?pair=NEWPAIR' })
+    await until(() => read().pid === process.pid)
+    assert.equal(read().apiToken, 'legacy-refresh-token')
+    recover(s)
+    await tick()
+    assert.equal(read().apiToken, 'legacy-refresh-token')
+    assert.equal(read().connectionUrl, 'chroxy://recovered.example?pair=NEWPAIR')
+  })
+
+  it('shutdown preserves replaced, partial, nonregular and reused-PID records', async () => {
+    for (const replacement of ['foreign', 'partial', 'directory', 'reused', 'unreadable']) {
+      const s = setup()
+      await s.start()
+      s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL })
+      rmSync(conn())
+      rmSync(pid())
+      if (replacement === 'directory') {
+        mkdirSync(conn())
+        mkdirSync(pid())
+      } else {
+        const raw = replacement === 'partial' ? '{' : JSON.stringify({ pid: replacement === 'reused' ? process.pid : 45678 })
+        writeFileSync(join(dir, 'replacement.json'), raw)
+        renameSync(join(dir, 'replacement.json'), conn())
+        writeFileSync(join(dir, 'replacement.pid'), replacement === 'partial' ? '123partial' : String(replacement === 'reused' ? process.pid : 45678))
+        renameSync(join(dir, 'replacement.pid'), pid())
+        if (replacement === 'unreadable') { chmodSync(conn(), 0); chmodSync(pid(), 0) }
+      }
+      await s.shutdown('SIGTERM')
+      assert.equal(existsSync(conn()), true, replacement)
+      assert.equal(existsSync(pid()), true, replacement)
+      rmSync(conn(), { recursive: true })
+      rmSync(pid(), { recursive: true })
+    }
+  })
+
+  it('foreground shutdown and emergency cleanup remove only their own published PID', async () => {
+    const deps = { wsServer: { broadcastShutdown() {}, async close() {} }, sessionManager: { serializeState() {}, destroyAll() {} }, exit() {}, logger: { info() {}, error() {} } }
+    for (const owner of [process.pid, 45678]) {
+      writeConnectionInfo({ pid: owner })
+      await new ServerOrchestrator(deps).shutdown('SIGTERM')
+      assert.equal(existsSync(conn()), owner !== process.pid)
+      writeConnectionInfo({ pid: owner })
+      emergencyCleanupSync({ logger: { error() {} } })
+      assert.equal(existsSync(conn()), owner !== process.pid)
+    }
+    writeFileSync(conn(), JSON.stringify({ pid: process.pid }))
+    removeConnectionInfo(process.pid)
+    assert.equal(existsSync(conn()), true, 'a matching PID without our publication is insufficient')
+  })
+})

@@ -1,17 +1,19 @@
 import { execFileWithGitConfigSync } from './git-hardening.js'
 import { fork } from 'child_process'
-import { isWindows, forceKill } from './platform.js'
+import { isWindows, forceKill, writeFileRestricted } from './platform.js'
 import { createServer } from 'http'
 import { dirname, resolve, join } from 'path'
 import { createInterface } from 'readline'
 import { fileURLToPath } from 'url'
-import { writeFileSync, readFileSync, unlinkSync, existsSync, mkdirSync } from 'fs'
+import { readFileSync, unlinkSync, existsSync, mkdirSync, lstatSync } from 'fs'
 import { EventEmitter } from 'events'
 import { createTunnel, parseTunnelArg } from './tunnel/index.js'
 import { QUICK_TUNNEL_DNS_SETTLE_MS, waitForTunnel } from './tunnel-check.js'
 import { createLogger } from './logger.js'
 import QRCode from 'qrcode'
-import { writeConnectionInfo, removeConnectionInfo } from './connection-info.js'
+import { DISCOVERY_PROTOCOL, connectionForEndpoint, watchDiscovery } from './discovery-publisher.js'
+import { readBoundedFile, readBoundedJson } from './utils/small-file.js'
+import { writeConnectionInfo, removeConnectionInfo, getConnectionInfoPath } from './connection-info.js'
 import { NON_TERMINAL_PAIRING_NOTE, maskToken, urlForNonTerminal } from './server-cli/startup-display.js'
 import { PushManager } from './push.js'
 import { configPath } from './config-dir.js'
@@ -88,6 +90,10 @@ export class Supervisor extends EventEmitter {
     this._shuttingDown = false
     this._draining = false
     this._childReady = false
+    this._ownsDiscovery = false
+    this._childConnectionInfo = null
+    this._legacyDiscoveryWatcher = null
+    this._pidPublication = null
     this._tunnel = null
     this._heartbeatInterval = null
     this._currentWsUrl = null
@@ -119,6 +125,46 @@ export class Supervisor extends EventEmitter {
     }
 
     this._pushStoragePath = config.pushStoragePath || configPath('push-tokens.json')
+  }
+
+  _publishDiscovery() {
+    if (!this._ownsDiscovery || !this._childReady || this._shuttingDown) return
+    const info = this._childConnectionInfo || { apiToken: this._apiToken }
+    this._apiToken = info.apiToken
+    writeConnectionInfo(connectionForEndpoint(info, {
+      wsUrl: this._tunnelDegraded ? null : this._currentWsUrl,
+      httpUrl: this._tunnelDegraded ? null : this._currentHttpUrl,
+      port: this._port,
+      tunnelMode: this._modeLabel,
+      tunnelDegraded: this._tunnelDegraded,
+      startedAt: new Date(this._metrics.startedAt).toISOString(),
+      pid: process.pid,
+    }))
+    mkdirSync(dirname(this._pidFilePath), { recursive: true })
+    writeFileRestricted(this._pidFilePath, String(process.pid))
+    this._pidPublication = lstatSync(this._pidFilePath, { bigint: true })
+  }
+
+  _removeDiscovery() {
+    removeConnectionInfo(process.pid)
+    try {
+      const record = readBoundedFile(this._pidFilePath)
+      const stat = lstatSync(this._pidFilePath, { bigint: true })
+      const ours = this._pidPublication
+      if (ours && record.state === 'ok' && record.raw === String(process.pid) &&
+          stat.dev === ours.dev && stat.ino === ours.ino && stat.mtimeNs === ours.mtimeNs) {
+        unlinkSync(this._pidFilePath)
+      }
+    } catch {}
+    this._pidPublication = null
+  }
+
+  _readLegacyDiscovery(child) {
+    if (!this._ownsDiscovery || this._child !== child) return
+    const record = readBoundedJson(getConnectionInfoPath())
+    if (record.state !== 'ok' || record.value.pid !== child.pid) return
+    this._childConnectionInfo = record.value
+    this._publishDiscovery()
   }
 
   /** Override point: fork a child process */
@@ -313,6 +359,7 @@ export class Supervisor extends EventEmitter {
 
     const { wsUrl, httpUrl } = await this._tunnel.start()
     this._currentWsUrl = wsUrl
+    this._currentHttpUrl = httpUrl
 
     // Compute modeLabel early so tunnel_recovered handler can reference it
     const tunnelArg = parseTunnelArg(this._tunnelMode)
@@ -328,24 +375,15 @@ export class Supervisor extends EventEmitter {
 
       if (newWsUrl !== this._currentWsUrl) {
         this._currentWsUrl = newWsUrl
+        this._currentHttpUrl = newHttpUrl
+        this._tunnelDegraded = false
+        this._publishDiscovery()
         const connectionUrl = `chroxy://${newWsUrl.replace('wss://', '')}?token=${this._apiToken}`
         process.stdout.write('\nNew tunnel URL:\n\n')
         await this._showConnectQr(connectionUrl, '')
         process.stdout.write(`\n   URL:   ${this._urlForStdout(newWsUrl)}\n`)
         process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         process.stdout.write('\n')
-
-        // Update connection info file with new tunnel URL
-        writeConnectionInfo({
-          wsUrl: newWsUrl,
-          httpUrl: newHttpUrl,
-          port: this._port, // #5683 — local loopback port for the CLI
-          apiToken: this._apiToken,
-          connectionUrl,
-          tunnelMode: this._modeLabel,
-          startedAt: new Date().toISOString(),
-          pid: process.pid,
-        })
       }
       } catch (err) {
         this._log.error(`tunnel_recovered handler failed (will retry on next recovery): ${err?.message || err}`)
@@ -394,7 +432,7 @@ export class Supervisor extends EventEmitter {
       )
     }
 
-    // 3. Display + persist connection info. The QR is shown ONLY for a routable
+    // 3. Display connection info. The QR is shown ONLY for a routable
     // tunnel — a QR to a not-yet-routable endpoint just hangs the app (the exact
     // failure #6641 addresses), so in degraded mode we advertise local/LAN only.
     // A throw in this block (QR encode / disk write) still routes to _failBoot().
@@ -420,37 +458,9 @@ export class Supervisor extends EventEmitter {
         process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         process.stdout.write('   For remote (phone) access, restart once the tunnel is routable, or use --tunnel named.\n\n')
       }
-
-      // 3b. Write connection info file for programmatic access. In degraded mode
-      // OMIT the public wsUrl/httpUrl/connectionUrl (they're not routable) so no
-      // consumer advertises a dead endpoint — notably the dashboard /qr route
-      // falls back to connectionUrl, which would otherwise resurface the exact
-      // dead QR #6641 kills, just in the dashboard modal (#6641 review). The
-      // local `port` is still written so loopback CLIs (chroxy publish / pages)
-      // hit the right port even in tunnel mode (#5683).
-      writeConnectionInfo({
-        wsUrl: tunnelRoutable ? wsUrl : null,
-        httpUrl: tunnelRoutable ? httpUrl : null,
-        port: this._port,
-        apiToken: this._apiToken,
-        connectionUrl: tunnelRoutable ? connectionUrl : null,
-        tunnelMode: this._modeLabel,
-        tunnelDegraded: !tunnelRoutable,
-        startedAt: new Date().toISOString(),
-        pid: process.pid,
-      })
     } catch (err) {
       await this._failBoot(err)
       return
-    }
-
-    // 4. Write PID file
-    try {
-      mkdirSync(dirname(this._pidFilePath), { recursive: true })
-      writeFileSync(this._pidFilePath, String(process.pid))
-      this._log.info(`PID file written: ${this._pidFilePath} (pid: ${process.pid})`)
-    } catch (err) {
-      this._log.error(`Failed to write PID file ${this._pidFilePath}: ${err.message}`)
     }
 
     // 5. Start the first child
@@ -502,6 +512,7 @@ export class Supervisor extends EventEmitter {
     const childEnv = {
       ...process.env,
       CHROXY_SUPERVISED: '1',
+      CHROXY_DISCOVERY_PROTOCOL: DISCOVERY_PROTOCOL,
       CHROXY_TUNNEL: 'none',
     }
 
@@ -525,6 +536,8 @@ export class Supervisor extends EventEmitter {
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     })
 
+    const child = this._child
+    this._childConnectionInfo = null
     let stdoutRl, stderrRl
     if (this._child.stdout) {
       stdoutRl = createInterface({ input: this._child.stdout })
@@ -552,9 +565,22 @@ export class Supervisor extends EventEmitter {
     }
 
     this._child.on('message', (msg) => {
+      if (this._child !== child || this._shuttingDown) return
+      if (msg.type === 'connection_info') {
+        this._childConnectionInfo = msg.info
+        this._publishDiscovery()
+      }
       if (msg.type === 'ready') {
         this._log.info('Server child is ready')
         this._childReady = true
+        this._ownsDiscovery = true
+        if (msg.connectionInfo) this._childConnectionInfo = msg.connectionInfo
+        if (msg.discoveryProtocol !== DISCOVERY_PROTOCOL) {
+          this._readLegacyDiscovery(child)
+          this._legacyDiscoveryWatcher?.()
+          this._legacyDiscoveryWatcher = watchDiscovery(() => this._readLegacyDiscovery(child))
+        }
+        this._publishDiscovery()
         this._restartCount = 0
         this._restartScheduledAt = null
         this._restartDelayMs = null
@@ -589,6 +615,10 @@ export class Supervisor extends EventEmitter {
       // any uncaught throw in the handler is logged rather than becoming an
       // unhandled promise rejection (EventEmitter does not observe returned promises).
       void (async () => {
+        this._ownsDiscovery = false
+        this._legacyDiscoveryWatcher?.()
+        this._legacyDiscoveryWatcher = null
+        this._removeDiscovery()
         stdoutRl?.close()
         stderrRl?.close()
         if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }
@@ -979,9 +1009,10 @@ export class Supervisor extends EventEmitter {
     if (this._terminalDownTimer) { clearTimeout(this._terminalDownTimer); this._terminalDownTimer = null }
     this._log.info(`${signal} received, shutting down...`)
 
-    // Remove PID file
-    try { unlinkSync(this._pidFilePath) } catch {}
-    removeConnectionInfo()
+    this._ownsDiscovery = false
+    this._legacyDiscoveryWatcher?.()
+    this._legacyDiscoveryWatcher = null
+    this._removeDiscovery()
 
     this._stopStandbyServer()
 

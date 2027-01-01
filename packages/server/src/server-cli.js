@@ -824,7 +824,7 @@ export function emergencyCleanupSync({ kind, tunnel, wsServer, sessionManager, l
   try { wsServer?.close() } catch {}
   // NO await — see the invariant above.
   try { if (tunnel) tunnel.stop() } catch {}
-  try { removeConnectionInfo() } catch {}
+  try { removeConnectionInfo(process.pid) } catch {}
 }
 
 // #8029: the set of typed errors `runProviderPreflight` (via
@@ -1843,6 +1843,7 @@ export async function startCliServer(config) {
   const startupDisplay = new StartupDisplay({
     pairingManager,
     tokenManager,
+    port: PORT,
     apiToken: API_TOKEN,
     showToken: !!config.showToken || process.env.CHROXY_SHOW_TOKEN === '1',
     logger: log,
@@ -2019,5 +2020,5 @@ export async function startCliServer(config) {
   orchestrator.install()
 
   // Return references for supervised child drain protocol
-  return { sessionManager, wsServer }
+  return { sessionManager, wsServer, startupDisplay }
 }

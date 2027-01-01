@@ -5,7 +5,8 @@
  * (supervisor owns the tunnel) and sends IPC messages back.
  *
  * IPC messages sent:
- *   { type: 'ready' }          — WsServer is listening
+ *   { type: 'ready', discoveryProtocol, connectionInfo } — WsServer is listening
+ *   { type: 'connection_info', info } — Current discovery metadata (IPC only)
  *   { type: 'drain_complete' } — All sessions idle, state serialized
  *
  * IPC messages received:
@@ -123,9 +124,7 @@ async function main() {
   }
 
   // Notify supervisor that we're ready
-  if (process.send) {
-    process.send({ type: 'ready' })
-  }
+  refs?.startupDisplay?.notifyReady()
 }
 
 /**
