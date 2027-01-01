@@ -24,7 +24,9 @@ import { redactAndClip, ERROR_TEXT_MAX } from '../src/message-wire.js'
  */
 
 const SIZES = [8 * 1024, 64 * 1024, 256 * 1024]
-const BUDGET_MS = 200 // for 256 KiB; a linear scan takes a few milliseconds
+// CPU time for 256 KiB. A linear scan takes up to about 20 ms on a fast machine and has
+// taken 238 ms on a hosted runner with coverage on; a quadratic one takes seconds.
+const BUDGET_MS = 1_000
 // A wall-clock watchdog on purpose: a case stuck in a non-linear match holds the thread and
 // reports nothing, so only elapsed time can tell the parent to kill it. It bounds a held
 // thread; it is not a speed check (BUDGET_MS in CPU time is). The gap it times includes node
