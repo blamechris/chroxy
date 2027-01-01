@@ -660,6 +660,7 @@ let fileContentRequestNonce = 0;
 // content is handed off; its reply is consumed before the panel's callback.
 const CHAT_OPEN_ID_PREFIX = 'chat-open-';
 const CHAT_OPEN_TIMEOUT_MS = 8000;
+const CHAT_OPEN_MAX_RETRY_HINT_MS = 60 * 60 * 1000;
 let chatOpenNonce = 0;
 let pendingChatOpen: {
   id: string;
@@ -6045,8 +6046,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     clearPendingChatOpen();
     if (get().activeSessionId === pending.sessionId) {
       const message = `Could not open "${pending.written}": the server refused it.`;
-      // Keep the path as written in chat and use the shared throttle wording.
-      noticeOnce(get(), typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      // Omit excessive waits. Clamping would tell the user to retry too soon.
+      const showRetryHint = typeof retryAfterMs === 'number'
+        && retryAfterMs > 0 && retryAfterMs <= CHAT_OPEN_MAX_RETRY_HINT_MS;
+      noticeOnce(get(), showRetryHint
         ? handleRateLimited({ message, retryAfterMs }).chatMessage.content
         : message);
     }

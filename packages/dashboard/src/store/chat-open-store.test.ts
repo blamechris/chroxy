@@ -270,6 +270,22 @@ describe('correlated chat-open refusals (#9749)', () => {
     expect(openSpy).toHaveBeenCalledTimes(1)
   })
 
+  it('ignores a late retry hint for the first open while the second still succeeds', () => {
+    vi.useFakeTimers()
+    get().openFileFromChat('/work/app/first.ts', undefined, 'first.ts')
+    const first = probeId()
+    get().openFileFromChat('/work/app/src/a.ts', 7, 'src/a.ts')
+    const second = probeId()
+    handleMessage({ type: 'rate_limited', requestId: first, retryAfterMs: 2501 }, ctx() as never)
+    expect(notices()).toEqual([])
+    expect(vi.getTimerCount()).toBe(1)
+    reply(second)
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 7, expect.objectContaining({ requestId: second }))
+    expect(vi.getTimerCount()).toBe(0)
+    expect(sent).toHaveLength(2)
+  })
+
   it('drops superseded refusals and refusals after a session switch', () => {
     vi.useFakeTimers()
     get().openFileFromChat('/work/app/a.ts', undefined, 'a.ts')
