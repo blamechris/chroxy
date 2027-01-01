@@ -189,6 +189,26 @@ if (CODEX) {
   Object.assign(window, { __codexSmoke: { sent, receive, session, defaultModel } })
 }
 
+// #10324: a withheld turn/start reply becomes final uncertainty; ordinary sends and Stop do not.
+if (params.get('uncertain') === '1') {
+  const state = useConnectionStore.getState()
+  useConnectionStore.setState({ sessionStates: { ...state.sessionStates, s1: {
+    ...state.sessionStates.s1,
+    messages: [msg('u1', 'user_input', 'Please check the build'), msg('u2', 'user_input', 'Still waiting'), msg('u3', 'user_input', 'Stopped before confirmation')],
+    streamingMessageId: 'pending', pendingClientMessageId: 'u1', queuedMessages: [], isIdle: false,
+  } } } as never)
+  const receive = (frame: Record<string, unknown>) => handleMessage(frame, {
+    socket: null as unknown as WebSocket, url: window.location.origin, token: '', isReconnect: false, silent: false,
+  })
+  for (const [clientMessageId, reason] of [['u1', 'turn_start_uncertain'], ['u2', 'admission_pending'], ['u3', 'stopped_before_ack']]) {
+    receive({ type: 'input_ack', sessionId: 's1', clientMessageId, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason })
+  }
+  ;(window as unknown as Record<string, unknown>).__completeUncertain = () => {
+    receive({ type: 'result', sessionId: 's1', clientMessageId: 'u1', cost: null, duration: 15000, usage: {} })
+    receive({ type: 'agent_idle', sessionId: 's1' })
+  }
+}
+
 if (REFUSED) {
   const state = useConnectionStore.getState()
   useConnectionStore.setState({

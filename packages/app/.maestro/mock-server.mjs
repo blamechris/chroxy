@@ -840,6 +840,21 @@ wss.on('connection', (ws) => {
         const text = msg.data || ''
         console.log(`[mock] Input: "${text}"`)
 
+        // #10324: model a withheld turn/start reply, its deadline and late completion.
+        if (text.trim() === 'show-uncertain-delivery') {
+          const ack = (reason) => secureSend(ws, {
+            type: 'input_ack', sessionId: 'mock-sess-1', clientMessageId: msg.clientMessageId,
+            status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+          })
+          ack('admission_pending')
+          setTimeout(() => ack('turn_start_uncertain'), 1000)
+          setTimeout(() => {
+            secureSend(ws, { type: 'result', sessionId: 'mock-sess-1', clientMessageId: msg.clientMessageId, cost: null, duration: 15000, usage: {} })
+            secureSend(ws, { type: 'agent_idle', sessionId: 'mock-sess-1' })
+          }, 15000)
+          break
+        }
+
         // #4701: trigger phrase 'show-terminal' emits a synthetic `raw`
         // terminal-data envelope so the Maestro `terminal-view.yaml`
         // flow can exercise the TerminalView WebView render on a real

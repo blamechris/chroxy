@@ -81,6 +81,10 @@ export {
   isRefusedNotSent,
   canRestoreNotSent,
   restorableNotSentIds,
+  isDeliveryUncertain,
+  uncertainDeliveryIds,
+  resolveUncertainDeliveries,
+  UNCERTAIN_DELIVERY_NOTICE,
   MAX_INPUT_DELIVERY_RECORDS,
 } from './input-delivery'
 export type {

@@ -13,6 +13,7 @@ jest.mock('../../store/connection', () => ({
 }));
 
 import { ChatView } from '../ChatView';
+import { applyInputAcknowledgement, uncertainDeliveryIds } from '@chroxy/store-core';
 import type { ChatMessage } from '../../store/types';
 
 beforeAll(() => {
@@ -25,7 +26,7 @@ afterEach(() => jest.useRealTimers());
 
 const noop = () => {};
 
-function renderFeed(messages: ChatMessage[], restorable: string[]) {
+function renderFeed(messages: ChatMessage[], restorable: string[], uncertain?: ReadonlySet<string>) {
   const ref = React.createRef<FlatList>();
   const onRestoreNotSent = jest.fn();
   let tree!: renderer.ReactTestRenderer;
@@ -48,6 +49,7 @@ function renderFeed(messages: ChatMessage[], restorable: string[]) {
         onFocusInput={noop}
         onRestoreNotSent={onRestoreNotSent}
         restorableNotSentIds={new Set(restorable)}
+        uncertainDeliveryIds={uncertain}
       />,
     );
   });
@@ -69,4 +71,20 @@ describe('ChatView Edit on a not-sent bubble (#10088)', () => {
     act(() => { tree.root.findAllByProps({ testID: 'msg-not-sent-restore-u-queued-rejected' })[0]!.props.onPress(); });
     expect(onRestoreNotSent).toHaveBeenCalledWith('u-queued-rejected', 'turned away after queueing');
   });
+});
+
+
+describe('ChatView uncertain delivery (#10324)', () => {
+  for (const reason of ['turn_start_uncertain', 'connection_lost', 'admission_pending', 'stopped_before_ack', undefined]) {
+    it(`uses the shared notice predicate for ${reason}`, () => {
+      const records = applyInputAcknowledgement({}, {
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'u',
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
+      });
+      const { tree } = renderFeed([{ id: 'u', type: 'user_input', content: 'Check the build', timestamp: 1 } as ChatMessage], [], uncertainDeliveryIds(records));
+      const visible = tree.root.findAllByProps({ testID: 'msg-delivery-uncertain-u' }).length > 0;
+      expect(visible).toBe(reason !== 'admission_pending' && reason !== 'stopped_before_ack');
+      expect(tree.root.findAllByProps({ testID: 'msg-not-sent-restore-u' })).toHaveLength(0);
+    });
+  }
 });

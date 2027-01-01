@@ -185,3 +185,6 @@ name: All E2E flows
 # Flow 26: New Session with blocked providers/connections (#10065) — mock
 # providers-blocked scenario; dimmed Create + blocked-connection notes.
 - runFlow: providers-blocked-create.yaml
+
+# Uncertain delivery (#10324): withheld confirmation and late completion.
+- runFlow: uncertain-delivery.yaml

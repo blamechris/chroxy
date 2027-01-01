@@ -11298,3 +11298,61 @@ describe('declared status reaches the display without a new session_list (#8706)
     expect(shown('a')).toEqual(decl('t2', T + 20))
   })
 })
+
+
+describe('exact delivery evidence after reconnect (#10354)', () => {
+  const row = (id: string, type: string) => ({ id, type, content: id, timestamp: 1 })
+  function seed() {
+    resetReplayFlags()
+    resetReplayReconcile()
+    const store = createMockStore(baseState({ activeSessionId: 's1', sessionStates: { s1: { ...createEmptySessionState(), messages: [row('old', 'user_input'), row('old-response', 'response'), row('new', 'user_input')] as any } } }))
+    setStore(store)
+    const frame = (m: Record<string, unknown>) => handleMessage({ sessionId: 's1', ...m } as any, { url: 'wss://test', token: 'test', socket: createMockSocket(), isReconnect: true, silent: false } as any)
+    const ack = (reason = 'turn_start_uncertain') => frame({ type: 'input_ack', clientMessageId: 'new', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason })
+    ack()
+    const record = () => store.getState().sessionStates!.s1!.inputDeliveries!.new!
+    return { frame, record, ack }
+  }
+  it('an older unseen stream item and its next delta never resolve a newer provisional send', () => {
+    const { frame, record, ack } = seed()
+    ack('admission_pending')
+    frame({ type: 'stream_start', messageId: 'old-response-2' })
+    frame({ type: 'stream_delta', messageId: 'old-response-2', delta: 'old continuation' })
+    expect(record().uncertainResolved).toBeUndefined()
+    ack()
+    expect(record().uncertainResolved).toBeUndefined()
+  })
+  for (const fullHistory of [false, true]) {
+    it(`replayed continuation after a queued input is not delivery evidence (full=${fullHistory})`, () => {
+      const { frame, record } = seed()
+      frame({ type: 'history_replay_start', fullHistory, truncated: false })
+      const history = [['old', 'user_input'], ['old-response', 'response'], ['new', 'user_input'], ['old-response-2', 'response']]
+      history.forEach(([messageId, messageType], i) => frame({ type: 'message', messageId, messageType, content: messageId, timestamp: i + 1, historySeq: i + 1 }))
+      frame({ type: 'history_replay_end', latestSeq: 4 })
+      expect(record().uncertainResolved).toBeUndefined()
+      frame({ type: 'session_activity', isBusy: false })
+      expect(record().uncertainResolved).toBeUndefined()
+      expect(record().retrySafe).toBe(false)
+    })
+  }
+  it('idle snapshots after replay cannot prove a native turn ended', () => {
+    const { frame, record } = seed()
+    frame({ type: 'history_replay_start', fullHistory: false, truncated: false })
+    frame({ type: 'message', messageType: 'response', messageId: 'reply', content: 'reply', timestamp: 5, historySeq: 5 })
+    frame({ type: 'history_replay_end', latestSeq: 5 })
+    expect(record().uncertainResolved).toBeUndefined()
+    const sessions = [{ sessionId: 's1', name: 'Test', cwd: '/tmp', type: 'cli', provider: 'codex', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null }]
+    frame({ type: 'session_list', sessions, replayed: true })
+    expect(record().uncertainResolved).toBeUndefined()
+    frame({ type: 'session_list', sessions })
+    expect(record().uncertainResolved).toBeUndefined()
+    frame({ type: 'session_activity', isBusy: true })
+    frame({ type: 'stream_start', messageId: 'untracked-native-turn' })
+    frame({ type: 'agent_idle' })
+    expect(record().uncertainResolved).toBeUndefined()
+    frame({ type: 'result', clientMessageId: 'peer', cost: null, duration: 1 })
+    expect(record().uncertainResolved).toBeUndefined()
+    frame({ type: 'result', clientMessageId: 'new', cost: null, duration: 1 })
+    expect(record().uncertainResolved).toBe(true)
+  })
+})

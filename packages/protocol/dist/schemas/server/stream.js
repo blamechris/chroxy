@@ -76,6 +76,8 @@ const ThinkingPrecedesSchema = z
 export const ServerStreamStartSchema = z.object({
     type: z.literal('stream_start'),
     messageId: z.string(),
+    // Exact input correlation; same 128-character bound as client input ids.
+    clientMessageId: z.string().max(128).optional(),
     serverTs: ServerTsSchema,
     thinking: ThinkingFlagSchema,
     // #8518: where a THINKING stream belongs when it arrives after the tool row or
@@ -435,6 +437,7 @@ export const ServerContextOccupancySnapshotSchema = z.object({
 });
 export const ServerResultSchema = z.object({
     type: z.literal('result'),
+    clientMessageId: z.string().max(128).optional(),
     // #5630: `null` means "cost unknown" (pricing/usage couldn't be computed) —
     // distinct from a genuine $0 turn. Subscription runs and any turn whose model
     // pricing is unknown emit `null`; the dashboard renders "n/a" for it.

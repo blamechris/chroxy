@@ -751,6 +751,16 @@ describe('EventNormalizer', () => {
       assert.ok(result.sideEffects.some(se => se.type === 'log'))
     })
 
+    it('preserves bounded client input ids on response starts, without requiring them on thinking starts', () => {
+      const start = data => normalizer.normalize('stream_start', { messageId: 'm1', ...data }, makeCtx()).messages[0].msg
+      assert.equal(start({ clientMessageId: 'x'.repeat(128) }).clientMessageId, 'x'.repeat(128))
+      for (const clientMessageId of [undefined, null, 12, 'x'.repeat(129)]) {
+        assert.equal(start({ clientMessageId }).clientMessageId, undefined)
+      }
+      assert.equal(start({ thinking: true }).thinking, true)
+      assert.equal(start({ thinking: true, clientMessageId: 'user-1' }).clientMessageId, undefined)
+    })
+
     // #6756 — a thinking stream_start carries the flag and skips the
     // agent_busy / session_list churn.
     it('tags thinking:true and omits agent_busy / session_list', () => {
@@ -2423,4 +2433,15 @@ describe('EVENT_MAP', () => {
       assert.ok(result.messages.length > 0, `Handler for '${event}' returned empty messages`)
     }
   })
+})
+
+
+it('result forwards only a bounded client message id from the provider (#10354)', () => {
+  const normalizer = new EventNormalizer()
+  for (const clientMessageId of ['send', 'x'.repeat(128), undefined, 42, 'x'.repeat(129)]) {
+    const result = normalizer.normalize('result', { cost: null, duration: 1, clientMessageId }, makeCtx())
+    const msg = result.messages.find(({ msg }) => msg.type === 'result').msg
+    assert.equal(msg.clientMessageId, typeof clientMessageId === 'string' && clientMessageId.length <= 128 ? clientMessageId : undefined)
+    assert.equal(result.messages.find(({ msg }) => msg.type === 'agent_idle').msg.clientMessageId, undefined)
+  }
 })

@@ -292,6 +292,58 @@ for (const ending of ['deadline, then success and completion', 'Stop before the 
     assert.deepEqual(peers.filter((m) => m.type === 'user_input').map((m) => m.text), expected, 'other devices are shown the same')
     const final = acks.filter((m) => m.type === 'input_ack' && m.clientMessageId === 'u1').at(-1)
     assert.equal(final.status, ending === 'refusal' ? 'rejected' : 'uncertain')
+    if (ending !== 'refusal') assert.equal(final.reason, ending.startsWith('Stop') ? 'stopped_before_ack' : 'turn_start_uncertain')
     assert.equal(final.retrySafe, ending === 'refusal', 'an input that may have run is never offered as safe to resend')
   })
 }
+
+
+for (const expired of [false, true]) {
+  it(`Stop keeps the unacknowledged turn open until its real completion (deadline expired=${expired})`, async tc => {
+    tc.mock.timers.enable({ apis: ['setTimeout'] })
+    const h = boot()
+    const pendingA = h.send('A')
+    const turnA = h.session._activeTurn
+    if (expired) tc.mock.timers.tick(TURN_START_ADMISSION_DEADLINE_MS)
+    const stopped = []
+    h.session.on('stopped', e => stopped.push(e))
+    await h.session.interrupt()
+    assert.equal(h.session._activeTurn, turnA, 'Stop cannot claim the unknown native turn ended')
+    assert.equal(stopped.length, 0)
+    assert.equal(h.admissions.length, 1)
+    assert.equal(h.admissions[0].reason, expired ? 'turn_start_uncertain' : 'stopped_before_ack')
+    await h.send('B')
+    await h.send('C')
+    assert.equal(h.rpcs.length, 1, 'B and C wait behind A')
+    h.session._onNotification({ method: 'turn/started', params: { threadId: h.session._threadId, turn: { id: 'turn-A' } } })
+    assert.equal(h.session._activeTurn, turnA, 'a late start belongs to A, not B')
+    h.session._onNotification({ method: 'turn/completed', params: { threadId: h.session._threadId, turn: { id: 'turn-A', status: 'interrupted' } } })
+    await tick()
+    assert.equal(h.rpcs.length, 2, 'only B dispatches when A actually ends; C still waits')
+    const turnB = h.session._activeTurn
+    h.rpcs[0].resolve({ turn: { id: 'turn-A' } })
+    await pendingA
+    assert.equal(h.session._activeTurn, turnB, 'A reply cannot reopen A or complete B')
+    h.rpcs[1].resolve({ turn: { id: 'turn-B' } })
+    await tick()
+  })
+}
+
+it('Codex response starts retain the input id of each dispatched turn', async () => {
+  const h = boot()
+  const starts = []
+  h.session.on('stream_start', e => starts.push(e))
+  const pendingA = h.send('A', 'client-A')
+  assert.equal(h.session._activeTurn.clientMessageId, 'client-A')
+  h.session._onNotification({ method: 'item/agentMessage/delta', params: { threadId: h.session._threadId, delta: 'A reply' } })
+  assert.equal(starts[0].clientMessageId, undefined, 'output without native identity cannot prove delivery')
+  h.rpcs[0].resolve({ turn: { id: 'native-A' } })
+  await pendingA
+  await h.send('B', 'client-B')
+  h.session._finishTurn({ status: 'completed' })
+  await tick()
+  h.rpcs[1].resolve({ turn: { id: 'native-B' } })
+  await tick()
+  h.session._onNotification({ method: 'item/agentMessage/delta', params: { threadId: h.session._threadId, turnId: 'native-B', delta: 'B reply' } })
+  assert.equal(starts[1].clientMessageId, 'client-B')
+})

@@ -1,0 +1,21 @@
+appId: com.blamechris.chroxy
+name: Uncertain message delivery
+---
+- runFlow: setup/ensure-session-screen.yaml
+- tapOn: "Chat"
+- tapOn:
+    id: "chat-message-input"
+- inputText: "show-uncertain-delivery"
+- tapOn:
+    id: "chat-send-button"
+- extendedWaitUntil:
+    visible:
+      id: "msg-delivery-uncertain-.*"
+    timeout: 10000
+- runFlow: setup/dismiss-chat-keyboard.yaml
+- takeScreenshot: uncertain-delivery-app
+- extendedWaitUntil:
+    notVisible:
+      id: "msg-delivery-uncertain-.*"
+    timeout: 20000
+- takeScreenshot: uncertain-delivery-after-completion-app
