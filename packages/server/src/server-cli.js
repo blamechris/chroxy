@@ -945,8 +945,8 @@ export function resolveStartupApiToken({ config, noAuth, envApiToken, readKeycha
 }
 
 export async function startCliServer(config) {
-  const tokenExplicit = config[API_TOKEN_EXPLICIT] ?? !!process.env.API_TOKEN
   const envApiToken = takeStartupSecrets()
+  const tokenExplicit = config[API_TOKEN_EXPLICIT] ?? !!envApiToken
   applyCodexBinaryConfig(config)
   // Enable JSON log format if configured
   if (config.logFormat === 'json') {
