@@ -1024,28 +1024,43 @@ export function clearPersistedSession(sessionId: string): void {
   }
 }
 
+// #10337: the existing key format does not escape underscores in either ID.
+// A scoped clear can only remove keys with a single, known interpretation.
+const SCOPED_SUFFIXES = [
+  KEY_ACTIVE_SESSION, KEY_SESSION_LIST, KEY_SESSION_TAB_ORDER,
+  KEY_SIDEBAR_REPO_ORDER, KEY_SIDEBAR_SESSION_ORDER, KEY_SIDEBAR_REPO_NAMES,
+].map((base) => `_${base.slice(KEY_PREFIX.length)}`);
+
+function belongsToServer(key: string, scope: string): boolean {
+  const owner = `${KEY_PREFIX}${scope}`;
+  const marker = '_messages_';
+  // "a_messages_x_session_list" could also be a conversation on "a".
+  const suffix = SCOPED_SUFFIXES.find((end) => key.endsWith(end));
+  if (suffix) return key === owner + suffix && !key.includes(marker);
+
+  // Two markers allow two splits, including a legacy unscoped messages key.
+  const prefix = owner + marker;
+  return key.startsWith(prefix) && key.length > prefix.length
+    && key.indexOf(marker) === key.lastIndexOf(marker);
+}
+
 /**
  * Clear persisted session data for the current server scope.
  * If server scope is set, only removes keys for that server.
  * Global settings (theme, view mode, sidebar width) are preserved.
  */
 export function clearPersistedState(): void {
-  // Match the exact scope recorded on each entry, not a key prefix: scope "a"
-  // must not touch scope "a_x" or "ab". An unscoped clear drops every entry, as
-  // the unscoped removal below clears every non-global key.
-  // Legacy nit: a failed write under a legacy unscoped key (scope null) is not
-  // dropped by a scoped clear, which matches the removal below leaving that key.
+  // Only null requests the legacy unscoped clear. An empty ID identifies no
+  // server. Pending writes already carry their exact scope, even after a retry.
   const scope = _serverScope;
+  if (scope === '') return;
   discardUnsaved((e) => scope === null || e.scope === scope);
   try {
     const keysToRemove: string[] = [];
-    // If scoped, only clear keys belonging to this server
-    const scopePrefix = _serverScope ? `${KEY_PREFIX}${_serverScope}_` : KEY_PREFIX;
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && key.startsWith(scopePrefix)) {
-        // Never clear global settings even if unscoped
-        if (!_serverScope && isGlobalKey(key)) continue;
+      if (!key?.startsWith(KEY_PREFIX)) continue;
+      if (scope === null ? !isGlobalKey(key) : belongsToServer(key, scope)) {
         keysToRemove.push(key);
       }
     }

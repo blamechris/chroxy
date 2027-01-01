@@ -91,7 +91,7 @@ const mh = await import('./message-handler')
 // real module (it reads the `localStorage` mock installed above).
 const {
   setServerScope, persistActiveSession, persistSessionList, loadSessionList,
-  flushPendingWrites, loadPersistedState,
+  flushPendingWrites, loadPersistedState, persistSessionMessages, loadSessionMessages,
 } = await import('./persistence')
 // Cursors live in store-core; `resetReplayReconcile` is shared by both clients.
 const { recordHistorySeq, getHistoryCursors, resetReplayReconcile } =
@@ -1400,6 +1400,36 @@ describe('#8207 a DIRECT connect() to a different daemon resets connection-scope
       Object.prototype.hasOwnProperty.call(getHistoryCursors(), 'sess-a'),
       'cursor for an A session id survived',
     ).toBe(false)
+  })
+
+  it('a direct connect clears only the outgoing scope, including queued writes (#10337)', () => {
+    for (const scope of ['ab', 'a_x', 'a']) {
+      setServerScope(scope)
+      persistActiveSession('s_1')
+      persistSessionList([{
+        sessionId: 's_1', name: scope, cwd: '/repo', type: 'cli', hasTerminal: false,
+        model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null,
+      }])
+      persistSessionMessages('s_1', [{ id: 'm', type: 'response', content: scope, timestamp: 1 }])
+    }
+    flushPendingWrites()
+    expect(loadSessionMessages('s_1')[0]?.content).toBe('a')
+    persistSessionMessages('s_1', [{ id: 'm', type: 'response', content: 'pending', timestamp: 2 }])
+    persistSessionList(loadSessionList())
+
+    useConnectionStore.getState().connect(SERVER_B_URL, 'tok-b')
+    flushPendingWrites()
+
+    setServerScope('a')
+    expect(loadPersistedState().activeSessionId).toBeNull()
+    expect(loadSessionList()).toEqual([])
+    expect(loadSessionMessages('s_1')).toEqual([])
+    for (const scope of ['ab', 'a_x']) {
+      setServerScope(scope)
+      expect(loadSessionMessages('s_1')[0]?.content).toBe(scope)
+      expect(loadSessionList()[0]?.name).toBe(scope)
+      expect(loadPersistedState().activeSessionId).toBe('s_1')
+    }
   })
 
   it('touches persisted storage exactly as forgetSession() alone did (item 4 is not decided here)', () => {
