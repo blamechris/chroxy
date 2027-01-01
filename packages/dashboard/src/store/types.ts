@@ -509,10 +509,8 @@ export interface McpServerConfigInput {
 /**
  * #6999 — the resolved outcome of an `addMcpServer` / `removeMcpServer` call,
  * handed to the caller's callback by `armMcpServerOpCallback`'s three-way race
- * (matching `error` envelope / satisfying `mcp_servers` broadcast / bounded
- * timeout — see message-handler.ts). There is no dedicated wire result type
- * for either request (#6974/#6998 deliberately shipped none; a successful
- * remove is acknowledged by an `mcp_servers` copy stamped with its requestId), so `code` /
+ * (matching `error` envelope / `mcp_servers` receipt / bounded timeout).
+ * Add and remove share the same success receipt. The fields `code` /
  * `message` are populated only on failure, sourced either from the server's
  * `error` envelope or a client-side synthetic code (`NOT_CONNECTED`,
  * `TIMEOUT`, `DISCONNECTED`).
@@ -2219,8 +2217,8 @@ export interface ConnectionState {
    * — and requires the daemon's first-use spawn-trust prompt before it takes
    * effect). Sends `add_mcp_server`. There is no dedicated result type: the
    * `callback` fires exactly once, resolved by whichever comes first — a
-   * matching `error` envelope, an `mcp_servers` broadcast whose list now
-   * contains `name` (success), or a bounded client-side timeout — so a submit
+   * matching `error` envelope, a stamped `mcp_servers` receipt (a list with
+   * `name` on older daemons), or a bounded client-side timeout — so a submit
    * button's spinner is guaranteed to clear. No-op (immediate
    * `NOT_CONNECTED` callback) when the socket is closed or there is no active
    * session. `config` is never logged — it may carry secrets in `env`/`headers`.

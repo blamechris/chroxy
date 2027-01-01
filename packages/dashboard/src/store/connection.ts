@@ -5281,8 +5281,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // daemon's first-use spawn-trust prompt before the server is actually
   // spawned, whatever the response). There is no dedicated result type on
   // this request: `callback` fires exactly once via sendMcpServerOp's
-  // four-way race (a matching `error`, an `mcp_servers` broadcast that now
-  // contains `name`, a bounded timeout, or an immediate NOT_CONNECTED when
+  // four-way race (a matching `error`, a stamped `mcp_servers` receipt or
+  // legacy list containing `name`, a timeout, or an immediate NOT_CONNECTED when
   // the send itself fails the OPEN→CLOSING TOCTOU — #7029, see
   // message-handler.ts), so a submit button's spinner always clears.
   // `config` is never logged anywhere in this path — it may carry secrets in

@@ -67,16 +67,96 @@ function mutation(op: 'add' | 'remove') {
   return request
 }
 
+function receive(frame: Record<string, unknown>) {
+  act(() => handleMessage(frame, { socket, url: 'ws://localhost/ws', token: '', isReconnect: false, silent: false }))
+}
+
 function reply(request: Record<string, unknown>, ok: boolean) {
-  act(() => handleMessage(ok ? {
+  receive(ok ? {
     type: 'mcp_servers', sessionId: 'session-a', requestId: request.requestId,
     // A removal may promote a same-named definition, so keep the row present.
     servers: request.type === 'add_mcp_server' ? [server, { name: request.name, status: 'connected' }] : [server],
   } : {
     type: 'error', sessionId: 'session-a', requestId: request.requestId,
     code: 'MCP_SERVER_NOT_FOUND', message: 'Session A operation failed',
-  }, { socket, url: 'ws://localhost/ws', token: '', isReconnect: false, silent: false }))
+  })
 }
+
+describe('MCP request acknowledgements (#10379)', () => {
+  beforeEach(() => {
+    useConnectionStore.setState({ serverCapabilities: { mcpServerOpRequestIdV1: true } })
+  })
+
+  it('shows a blocked re-add alongside a successful sibling without dismissing the failed form', () => {
+    render(<SidebarMcpView />)
+    openAdd('target')
+    fireEvent.click(screen.getByTestId('add-mcp-server-submit'))
+    const target = mutation('add')
+    const other = vi.fn()
+    act(() => useConnectionStore.getState().addMcpServer('other', { command: 'stub' }, 'user', other))
+    const sibling = sent.find(frame => frame.name === 'other')!
+    const snapshot = {
+      type: 'mcp_servers', sessionId: 'session-a',
+      servers: [
+        { name: 'other', status: 'connected', scope: 'user' },
+        { name: 'target', status: 'blocked: previous client is still shutting down', scope: 'user' },
+      ],
+    }
+    receive(snapshot)
+    expect(screen.getByText('target')).toBeInTheDocument()
+    expect(screen.getByText('other')).toBeInTheDocument()
+    expect(screen.getByText('Adding…')).toBeInTheDocument()
+    expect(other).not.toHaveBeenCalled()
+    receive({ ...snapshot, requestId: sibling.requestId })
+    expect(other).toHaveBeenCalledExactlyOnceWith({ ok: true })
+    receive({
+      type: 'error', sessionId: 'session-a', requestId: target.requestId,
+      code: 'MCP_SERVER_ADD_NOT_APPLIED', message: 'Saved but could not be attached.',
+    })
+    receive(snapshot)
+    expect(screen.getByTestId('add-mcp-server-error')).toHaveTextContent('Saved but could not be attached.')
+    expect(screen.getByTestId('add-mcp-server-name')).toHaveValue('target')
+    expect(screen.getByTestId('add-mcp-server-submit')).toBeEnabled()
+  })
+
+  it('only the matching receipt settles an unchanged add or a removal, even if a row disappears', () => {
+    const add = vi.fn()
+    const remove = vi.fn()
+    receive({ type: 'mcp_servers', sessionId: 'session-a', servers: [server, { ...server, name: 'other' }] })
+    const store = useConnectionStore.getState()
+    store.addMcpServer(server.name, { command: 'stub' }, 'user', add)
+    store.removeMcpServer('other', 'project', remove)
+    const snapshot = { type: 'mcp_servers', sessionId: 'session-a', servers: [server] }
+    receive(snapshot)
+    expect(add).not.toHaveBeenCalled()
+    expect(remove).not.toHaveBeenCalled()
+    receive({ ...snapshot, requestId: mutation('add').requestId })
+    expect(add).toHaveBeenCalledExactlyOnceWith({ ok: true })
+    expect(remove).not.toHaveBeenCalled()
+    reply(mutation('remove'), false)
+    expect(remove).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ok: false }))
+    receive({ ...snapshot, requestId: mutation('remove').requestId })
+    expect(remove).toHaveBeenCalledTimes(1)
+  })
+
+  it('a late receipt for the same name cannot close a newer form, but its own success can', () => {
+    render(<SidebarMcpView />)
+    openAdd(server.name)
+    fireEvent.click(screen.getByTestId('add-mcp-server-submit'))
+    const request = mutation('add')
+    const unchanged = { type: 'mcp_servers', sessionId: 'session-a', servers: [server] }
+    receive({ ...unchanged, requestId: 'earlier-add' })
+    expect(screen.getByText('Adding…')).toBeInTheDocument()
+    receive({ ...unchanged, requestId: request.requestId })
+    expect(screen.queryByTestId('add-mcp-server-form')).toBeNull()
+    startRemove()
+    receive(unchanged)
+    expect(screen.getByText('Removing…')).toBeInTheDocument()
+    reply(mutation('remove'), true)
+    expect(screen.queryByText('Removing…')).toBeNull()
+    expect(screen.getByText(server.name)).toBeInTheDocument()
+  })
+})
 
 describe('MCP UI session ownership (#10248)', () => {
   it('closes the old removal confirmation without sending a removal to B', () => {

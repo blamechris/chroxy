@@ -1191,6 +1191,9 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // in the shared listing slot (autocomplete / the picker), where an error wipes
     // autocomplete's suggestions.
     directoryListingRequestIdV1: true,
+    // Successful MCP adds and removals both get a requester-only, stamped
+    // list. A snapshot from a concurrent operation is never a receipt.
+    mcpServerOpRequestIdV1: true,
     // #6481 (epic #6469): the opt-in IDE feature surface (file navigator, symbol
     // navigation, go-to-definition, find-references, edit-in-place) is enabled on
     // THIS server (config.features.ide / CHROXY_ENABLE_IDE). Clients gate ALL IDE

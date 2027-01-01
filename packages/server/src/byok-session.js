@@ -793,6 +793,15 @@ export class ClaudeByokSession extends BaseSession {
     })
   }
 
+  // A saved add may have been superseded before the first broadcast. Its
+  // private receipt needs the current list, without publishing as the winner
+  // or changing the last-broadcast cache used for subscription replay.
+  getMcpServersSnapshot({ current = false } = {}) {
+    if (!current) return super.getMcpServersSnapshot()
+    if (this._destroying) return null
+    return { type: 'mcp_servers', servers: this._buildMcpServersPayload() }
+  }
+
   /**
    * #6824: emit the current MCP server list to all subscribers. Best-effort —
    * a throwing listener must not escape the ready / toggle paths this is called
@@ -1010,7 +1019,7 @@ export class ClaudeByokSession extends BaseSession {
    * duplicate name from a generic validation failure; `code: 'TRUST_DENIED'`
    * distinguishes "the user said no" from a failure.
    */
-  async addMcpServer(name, config, scope = 'user', { isAuthorized } = {}) {
+  async addMcpServer(name, config, scope = 'user', { isAuthorized, deferBlockedSnapshot = false } = {}) {
     const valid = validateNewMcpServerName(name)
     if (!valid.ok) return { ok: false, error: valid.error }
 
@@ -1105,9 +1114,15 @@ export class ClaudeByokSession extends BaseSession {
     }
     let fleet = this._mcpFleet
     let removingPredecessor = Boolean(fleet)
+    // A declined replacement can restore the exact previous config object.
+    // Restoring that row must never revive the earlier add's right to publish.
+    this._pendingMcpAdds ??= new Map()
+    const operation = Symbol()
+    this._pendingMcpAdds.set(valid.name, operation)
+    const ownsAdd = () => this._pendingMcpAdds.get(valid.name) === operation
     // Both teardown and attachment yield. A newer definition or a new fleet
     // owns its own status and must never be detached by this add's cleanup.
-    const isCurrent = () => !this._destroying && this._mcpFleet === fleet &&
+    const isCurrent = () => ownsAdd() && !this._destroying && this._mcpFleet === fleet &&
       this._mcpServerConfigs.includes(persistedCfg)
     try {
       if (fleet) {
@@ -1134,8 +1149,7 @@ export class ClaudeByokSession extends BaseSession {
             this._diskOnlyMcpNames.add(valid.name)
           }
           this._refreshMcpServerMetadata()
-          // A same-name broadcast acknowledges the add on the dashboard.
-          // Let the handler send the correlated failure first.
+          // Give legacy dashboards the correlated failure first when possible.
           if (held) this._scheduleMcpServersEmit()
           else this._emitMcpServers({ force: true })
           return notAttached
@@ -1161,7 +1175,11 @@ export class ClaudeByokSession extends BaseSession {
           removingPredecessor = false
           await this._deferMcpServerAttachment(valid.name, fleet)
           if (!isCurrent()) return result
-          this._emitMcpServers()
+          // Direct callers need the blocked row on return (#10252). The WS
+          // handler still coalesces it for legacy clients. Only the request
+          // stamp can disambiguate a sibling's intervening broadcast.
+          if (deferBlockedSnapshot) this._scheduleMcpServersEmit()
+          else this._emitMcpServers()
           failure.error += ' ' + err.message
           return failure
         } catch {
@@ -1173,7 +1191,7 @@ export class ClaudeByokSession extends BaseSession {
         // removal or undoing the new definition's successful save.
         this._mcpServerConfigs = this._mcpServerConfigs.map(c => c === persistedCfg ? previous : c)
         this._refreshMcpServerMetadata()
-        this._emitMcpServers()
+        this._scheduleMcpServersEmit()
         return failure
       }
       // The write stands. As on failed promotion, drop only this live
@@ -1187,9 +1205,11 @@ export class ClaudeByokSession extends BaseSession {
       } catch {
         failure.error += ' Shutdown could not be confirmed.'
       }
-      if (this._destroying || this._mcpFleet !== fleet || !this._diskOnlyMcpNames.has(valid.name)) return result
+      if (!ownsAdd() || this._destroying || this._mcpFleet !== fleet || !this._diskOnlyMcpNames.has(valid.name)) return result
       this._emitMcpServers({ force: true })
       return failure
+    } finally {
+      if (ownsAdd()) this._pendingMcpAdds.delete(valid.name)
     }
     this._emitMcpServers()
     return result
@@ -1290,8 +1310,11 @@ export class ClaudeByokSession extends BaseSession {
       try {
         await fleet.removeServer(name)
       } catch (err) {
+        // A re-add waiting on the same shutdown publishes the blocked row.
+        const pendingAdd = this._pendingMcpAdds?.has(name)
         if (err.code === 'MCP_SHUTDOWN_TIMEOUT') await this._deferMcpServerAttachment(name, fleet)
-        this._emitMcpServers({ force: true })
+        if (pendingAdd && this._mcpServerConfigs.some(c => c.name === name)) this._scheduleMcpServersEmit()
+        else this._emitMcpServers({ force: true })
         return this._unconfirmedShutdownResult(err)
       }
     }

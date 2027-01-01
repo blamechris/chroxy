@@ -92,12 +92,9 @@ export const ServerMcpServersSchema = z.object({
   // legacy-cli path (single implicit session). Optional here — a validating
   // client must not have it stripped.
   sessionId: z.string().optional(),
-  // #8561: present ONLY on the copy of the list sent to the one client whose
-  // `remove_mcp_server` request succeeded. That copy is the request's
-  // acknowledgement — a successful remove can leave the name in the list (the
-  // in-effect definition was removed and a shadowed one took over), so absence
-  // from the list cannot be the ack. Absent on ordinary broadcasts and on
-  // snapshot-on-subscribe replays.
+  // Requester-only success receipt for remove_mcp_server (#8561) and, with
+  // mcpServerOpRequestIdV1, add_mcp_server. Ordinary broadcasts and replay
+  // snapshots never carry it. Row presence alone cannot prove either outcome.
   requestId: z.string().max(128).optional(),
   // Requester-only caveat on a removal that succeeded: it may not survive a
   // crash, or the definition left on disk could not be attached.

@@ -18,7 +18,7 @@
  *  - remove found:false → MCP_SERVER_NOT_FOUND; EXISTS → MCP_SERVER_EXISTS;
  *    TRUST_DENIED → MCP_SERVER_ADD_TRUST_DENIED (#7001 deny-before-write)
  *  - every rejection echoes requestId with a stable code
- *  - the success path sends no error frame (the mcp_servers broadcast is the ack),
+ *  - success sends no error frame (a requestId and current snapshot give a private receipt),
  *    INCLUDING when no sessionId can be resolved (the loggerForSession throw that
  *    reported a successful mutation as failed — #7001 review)
  */
@@ -388,6 +388,24 @@ describe('handleRemoveMcpServer (#6974)', () => {
     assert.equal(lastErr(ctx).code, 'MCP_SERVER_REMOVE_NOT_APPLIED')
     assert.match(lastErr(ctx).message, /io fail/)
   })
+})
+
+it('#10379 a successful add sends the requester one stamped current server list', async () => {
+  const servers = [
+    { name: 'other', status: 'connected', scope: 'user' },
+    { name: 'my-server', status: 'connected', scope: 'project' },
+  ]
+  const session = makeSession({
+    getMcpServersSnapshot: ({ current } = {}) => current ? { type: 'mcp_servers', servers } : null,
+  })
+  const ctx = makeCtx({ 'sess-1': { session } })
+  await addHandler(WS, { ...PRIMARY }, { ...VALID_ADD, scope: 'project', requestId: 'add-1' }, ctx)
+
+  assert.equal(session.addMcpServer.mock.callCount(), 1)
+  assert.equal(ctx.transport.send.mock.callCount(), 1)
+  assert.equal(ctx.transport.send.mock.calls[0].arguments[0], WS)
+  assert.deepEqual(ctx.transport.send.mock.calls[0].arguments[1],
+    { type: 'mcp_servers', sessionId: 'sess-1', requestId: 'add-1', servers })
 })
 
 describe('handleRemoveMcpServer — request-stamped acknowledgement (#8561)', () => {
