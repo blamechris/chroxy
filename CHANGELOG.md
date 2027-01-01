@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In BYOK sessions (including Anthropic-compatible and OpenAI-compatible providers), a turn that fails at the provider (an HTTP error after retries, a cut stream, an unreachable server) now ends with a terminal `result` marked interrupted after the error, so the session returns to idle and agent-control callers see the turn end instead of waiting until their own timeout.
 - The dashboard and phone app recover a message's delivery status after reconnecting, including messages the provider could not confirm or refused while the connection was down (#10357).
 
 - In Codex sessions, the "May not have been delivered" note now clears when the reply to that message reaches a client that was away and reconnects. Replayed replies clear it only for the same send attempt (#10362).
