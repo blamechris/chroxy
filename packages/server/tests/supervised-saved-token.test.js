@@ -2,26 +2,30 @@ import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as keychain from '../src/keychain.js'
-import { API_TOKEN_EXPLICIT, mergeConfig } from '../src/config.js'
-import { loadAndMergeConfig } from '../src/cli/shared.js'
 import { TokenManager } from '../src/token-manager.js'
 import { DISCOVERY_PROTOCOL, connectionForEndpoint } from '../src/discovery-publisher.js'
 import { writeFileRestricted } from '../src/platform.js'
 
-let keychainToken, keychainError, keychainMissing
+let keychainToken, keychainError, keychainMissing, keychainReads
 mock.module('../src/keychain.js', {
   namedExports: {
     ...keychain,
     isKeychainAvailable: () => !keychainMissing,
-    getToken: () => keychainError ? null : keychainToken,
+    getToken: () => {
+      keychainReads++
+      if (keychainError === 'throw') throw new Error('Keychain read failed')
+      return keychainError ? null : keychainToken
+    },
     getTokenStatus: () => keychainError
       ? { status: 'error' }
       : { status: keychainToken ? 'found' : 'absent', value: keychainToken },
   },
 })
+const { API_TOKEN_EXPLICIT, mergeConfig } = await import('../src/config.js')
+const { loadAndMergeConfig } = await import('../src/cli/shared.js')
 const { Supervisor } = await import('../src/supervisor.js')
 const { loadChildConfig } = await import('../src/server-cli-child.js')
 const { buildTokenPersistCallback, resolveStartupApiToken } = await import('../src/server-cli.js')
@@ -52,7 +56,7 @@ class FakeSupervisor extends Supervisor {
   }
 }
 
-const envNames = ['API_TOKEN', 'CHROXY_TOKEN_EXPLICIT', 'CHROXY_CONFIG_DIR', 'PORT']
+const envNames = ['API_TOKEN', 'CHROXY_TOKEN_EXPLICIT', 'CHROXY_CONFIG_DIR', 'PORT', 'CHROXY_DAEMON', 'CHROXY_SUPERVISED']
 function withEnv(values, fn) {
   const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]))
   try {
@@ -77,10 +81,13 @@ describe('supervised saved token resolution', () => {
     previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]))
     delete process.env.API_TOKEN
     delete process.env.CHROXY_TOKEN_EXPLICIT
+    delete process.env.CHROXY_DAEMON
+    delete process.env.CHROXY_SUPERVISED
     process.env.CHROXY_CONFIG_DIR = dir
     keychainToken = null
     keychainError = false
     keychainMissing = false
+    keychainReads = 0
     supervisors = []
     managers = []
     output = []
@@ -96,6 +103,7 @@ describe('supervised saved token resolution', () => {
       s._shuttingDown = true
       clearTimeout(s._restartTimer)
       clearInterval(s._heartbeatInterval)
+      clearTimeout(s._publishRetryTimer)
       s._legacyDiscoveryWatcher?.()
     }
     for (const manager of managers) manager.destroy()
@@ -121,7 +129,8 @@ describe('supervised saved token resolution', () => {
     return withEnv(child.env, () => resolveStartupApiToken({ config: loadChildConfig(), noAuth: false }))
   }
   function replacement(s) {
-    s._child.emit('exit', 1)
+    const child = s._child
+    child.emit('exit', 1)
     s.startChild()
     return s._child
   }
@@ -184,6 +193,124 @@ describe('supervised saved token resolution', () => {
     assert.equal(Object.hasOwn(s._child.env, 'API_TOKEN'), false)
     assert.equal(s._child.env.CHROXY_TOKEN_EXPLICIT, '0')
     assert.equal(withEnv(s._child.env, () => loadChildConfig()[API_TOKEN_EXPLICIT]), false)
+  })
+
+  for (const saved of [undefined, 'default-token']) {
+    it(`a selected config token reaches the child with ${saved ? 'a different' : 'no'} default token`, () => {
+      save(saved)
+      const other = join(dir, 'other.json')
+      writeFileSync(other, JSON.stringify({ apiToken: 'selected-token' }))
+      const config = loadAndMergeConfig({ config: other })
+      assert.equal(config[API_TOKEN_EXPLICIT], true)
+      const s = new FakeSupervisor(config)
+      supervisors.push(s)
+      s.startChild()
+      assert.equal(resolved(s._child), 'selected-token')
+      assert.equal(s._child.env.CHROXY_TOKEN_EXPLICIT, '1')
+    })
+  }
+
+  it('a selected path resolving to config.json keeps saved provenance', () => {
+    const config = loadAndMergeConfig({ config: relative(process.cwd(), file) })
+    assert.equal(config[API_TOKEN_EXPLICIT], false)
+  })
+
+  for (const saved of [undefined, '', 'file-token']) {
+    it(`a daemon wrapper token is saved and ${saved ? 'yields to the file' : `resolves from keychain with file token ${JSON.stringify(saved)}`}`, () => {
+      save(saved)
+      keychainToken = 'wrapper-token'
+      process.env.CHROXY_DAEMON = '1'
+      process.env.API_TOKEN = keychainToken
+      const config = loadAndMergeConfig({ config: file })
+      assert.equal(config[API_TOKEN_EXPLICIT], false)
+      assert.equal(config.apiToken, saved || keychainToken)
+      assert.equal(keychainReads, 1)
+      assert.equal(resolveStartupApiToken({ config, noAuth: false, envApiToken: process.env.API_TOKEN }), saved || keychainToken)
+      const s = new FakeSupervisor(config)
+      supervisors.push(s)
+      s.startChild()
+      assert.equal(Object.hasOwn(s._child.env, 'API_TOKEN'), false)
+      assert.equal(resolved(s._child), saved || keychainToken)
+    })
+  }
+
+  for (const state of ['different', 'unreadable', 'throwing']) {
+    it(`a daemon environment token stays explicit with a ${state} keychain`, () => {
+      keychainToken = 'keychain-token'
+      keychainError = state === 'throwing' ? 'throw' : state === 'unreadable'
+      process.env.CHROXY_DAEMON = '1'
+      process.env.API_TOKEN = 'environment-token'
+      const config = loadAndMergeConfig({ config: file })
+      assert.equal(config[API_TOKEN_EXPLICIT], true)
+      assert.equal(config.apiToken, 'environment-token')
+      const s = new FakeSupervisor(config)
+      supervisors.push(s)
+      s.startChild()
+      assert.equal(resolved(s._child), 'environment-token')
+    })
+  }
+
+  it('a CLI token overrides the daemon wrapper token', () => {
+    keychainToken = 'wrapper-token'
+    process.env.CHROXY_DAEMON = '1'
+    process.env.API_TOKEN = keychainToken
+    const config = mergeConfig({ fileConfig: { apiToken: 'file-token' }, cliOverrides: { apiToken: 'cli-token' } })
+    assert.equal(config.apiToken, 'cli-token')
+    assert.equal(config[API_TOKEN_EXPLICIT], true)
+  })
+
+  for (const daemon of [undefined, '1']) {
+    it(`config resolution reads no keychain without ${daemon ? 'API_TOKEN' : 'CHROXY_DAEMON'}`, () => {
+      if (daemon) process.env.CHROXY_DAEMON = daemon
+      else process.env.API_TOKEN = 'environment-token'
+      mergeConfig({ fileConfig: { apiToken: 'file-token' } })
+      assert.equal(keychainReads, 0)
+    })
+  }
+
+  for (const reason of ['revoke', 'scheduled']) {
+    it(`${reason} clears the explicit token before saving with an unreadable store`, () => {
+      save(undefined)
+      keychainError = true
+      const s = setup('explicit-token')
+      s.startChild()
+      const child = s._child
+      const originalSend = process.send
+      process.env.CHROXY_SUPERVISED = '1'
+      process.send = (message) => child.emit('message', message)
+      try {
+        assert.throws(() => persist('file', {
+          _write: () => {
+            assert.equal(s._explicitApiToken, null)
+            throw new Error('save failed')
+          },
+        })('next-token', { reason }), /save failed/)
+        assert.equal(Object.hasOwn(replacement(s).env, 'API_TOKEN'), false)
+        assert.equal(Object.hasOwn(replacement(s).env, 'API_TOKEN'), false)
+      } finally {
+        if (originalSend === undefined) delete process.send
+        else process.send = originalSend
+      }
+    })
+  }
+
+  it('a replacement message that arrives after exit applies to the next child', () => {
+    save(undefined)
+    keychainError = true
+    const s = setup('explicit-token')
+    s.startChild()
+    const child = s._child
+    child.emit('exit', 1)
+    child.emit('message', { type: 'startup_token_replacing' })
+    s.startChild()
+    assert.equal(Object.hasOwn(s._child.env, 'API_TOKEN'), false)
+  })
+
+  it('the next child is scheduled while a process it started still holds its output open', () => {
+    const s = setup('explicit-token')
+    s.startChild()
+    s._child.emit('exit', 1)
+    assert.ok(s._restartTimer, 'the restart does not wait for close')
   })
 
   for (const source of ['CLI', 'ENV']) {
@@ -382,7 +509,7 @@ describe('supervised saved token resolution', () => {
     callback('scheduled-token', { reason: 'scheduled' })
     assert.equal(warnings.length, 0)
     callback('revoked-token', { reason: 'revoke' })
-    assert.deepEqual(warnings, ['This token was set by API_TOKEN or a command-line option. Update it there too, or the next start will use it again.'])
+    assert.deepEqual(warnings, ['This token was set by API_TOKEN, a command-line option or another config file. Update it there too, or the next start will use it again.'])
     persist('file', { logger })('saved-token', { reason: 'revoke' })
     assert.equal(warnings.length, 1)
   })

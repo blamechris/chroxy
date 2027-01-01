@@ -259,8 +259,8 @@ export class Supervisor extends EventEmitter {
     const saved = this._readSavedToken()
     const unreadable = (status) => status === 'error' || status === 'unavailable'
     if (this._reportedToken && this._reportedToken !== explicit) this._explicitApiToken = null
-    // The child saves to config.json when the keychain fails, and that is read
-    // first. A store that was never readable therefore holds nothing later.
+    // An unchanged unreadable status keeps the explicit token until the child
+    // reports a replacement or saved state becomes readable with another token.
     else if (unreadable(saved.status)) return saved.status === before.status ? explicit : null
     else if (saved.value && saved.value !== explicit && (unreadable(before.status) || saved.value !== before.value)) this._explicitApiToken = null
     else if (!saved.value && before.value) return null
@@ -678,6 +678,8 @@ export class Supervisor extends EventEmitter {
     }
 
     this._child.on('message', (msg) => {
+      // Also read from a child that has just exited: its queued messages can arrive after 'exit'.
+      if (msg.type === 'startup_token_replacing') this._explicitApiToken = null
       if (this._child !== child || this._shuttingDown) return
       if (msg.type === 'connection_info') {
         this._childConnectionInfo = msg.info

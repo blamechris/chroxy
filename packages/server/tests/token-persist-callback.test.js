@@ -1,9 +1,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildTokenPersistCallback } from '../src/server-cli.js'
+import { buildTokenPersistCallback, persistTokenToConfigFile } from '../src/server-cli.js'
 import { TokenManager } from '../src/token-manager.js'
 
 /**
@@ -72,6 +72,94 @@ describe('token onPersist callback (#7055)', () => {
     writeFileSync(configFile, JSON.stringify({ apiToken: 'old-token', port: 8765 }, null, 2))
   })
   afterEach(() => { try { rmSync(dir, { recursive: true, force: true }) } catch { /* */ } })
+
+  it('durable removal rewrites an existing token-free file and reports unconfirmed durability', () => {
+    writeFileSync(configFile, JSON.stringify({ port: 8765 }))
+    const writes = []
+    assert.throws(() => persistTokenToConfigFile(configFile, undefined, {
+      durable: true,
+      _write: (...args) => { writes.push(args); return { durabilityUnconfirmed: 'fsync failed' } },
+    }), /could not be fsynced/)
+    assert.equal(writes.length, 1)
+    assert.deepEqual(JSON.parse(writes[0][1]), { port: 8765 })
+    assert.equal(writes[0][2].durable, true)
+  })
+
+  it('non-durable removal leaves a token-free file unchanged', () => {
+    writeFileSync(configFile, '{}')
+    persistTokenToConfigFile(configFile, undefined, { _write: () => assert.fail('unexpected rewrite') })
+  })
+
+  it('durable removal leaves a missing file absent', () => {
+    rmSync(configFile)
+    persistTokenToConfigFile(configFile, undefined, { durable: true, _write: () => assert.fail('unexpected creation') })
+    assert.equal(existsSync(configFile), false)
+  })
+
+  for (const failure of ['throw', 'callback']) {
+    it(`a supervised ${failure} send failure is logged and the save continues`, () => {
+      const previousSend = process.send
+      const previousSupervised = process.env.CHROXY_SUPERVISED
+      process.env.CHROXY_SUPERVISED = '1'
+      process.send = (message, callback) => {
+        assert.deepEqual(message, { type: 'startup_token_replacing' })
+        if (failure === 'throw') throw new Error('IPC send failed')
+        callback(new Error('IPC send failed'))
+      }
+      try {
+        const s = spies({ keychainAvailable: false })
+        buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'revoke' })
+        assert.equal(s.fileWrites.length, 1)
+        assert.ok(s.logged.some(message => message.includes('IPC send failed')))
+      } finally {
+        if (previousSend === undefined) delete process.send
+        else process.send = previousSend
+        if (previousSupervised === undefined) delete process.env.CHROXY_SUPERVISED
+        else process.env.CHROXY_SUPERVISED = previousSupervised
+      }
+    })
+  }
+
+  it('an unsupervised save sends no replacement message', () => {
+    const previousSend = process.send
+    const previousSupervised = process.env.CHROXY_SUPERVISED
+    delete process.env.CHROXY_SUPERVISED
+    let sent = 0
+    process.send = () => { sent++ }
+    try {
+      const s = spies({ keychainAvailable: false })
+      buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'scheduled' })
+      assert.equal(s.fileWrites.length, 1)
+      assert.equal(sent, 0)
+    } finally {
+      if (previousSend === undefined) delete process.send
+      else process.send = previousSend
+      if (previousSupervised === undefined) delete process.env.CHROXY_SUPERVISED
+      else process.env.CHROXY_SUPERVISED = previousSupervised
+    }
+  })
+
+  it('a successful supervised send completes before persistence without logging an error', () => {
+    const previousSend = process.send
+    const previousSupervised = process.env.CHROXY_SUPERVISED
+    process.env.CHROXY_SUPERVISED = '1'
+    const events = []
+    process.send = (message, callback) => { events.push(message.type); callback(null) }
+    try {
+      const s = spies({ keychainAvailable: false })
+      buildTokenPersistCallback({
+        configFile, ...s.seams,
+        _write: () => events.push('write'),
+      })('new-token', { reason: 'scheduled' })
+      assert.deepEqual(events, ['startup_token_replacing', 'write'])
+      assert.deepEqual(s.logged, [])
+    } finally {
+      if (previousSend === undefined) delete process.send
+      else process.send = previousSend
+      if (previousSupervised === undefined) delete process.env.CHROXY_SUPERVISED
+      else process.env.CHROXY_SUPERVISED = previousSupervised
+    }
+  })
 
   describe('reason → durability', () => {
     it("a 'revoke' reaches writeFileRestricted with durable: true", () => {

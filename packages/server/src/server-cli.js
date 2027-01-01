@@ -123,10 +123,11 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
   let raw
   try { raw = readFileSync(configFile, 'utf-8') } catch (err) {
     if (err?.code !== 'ENOENT') throw err
+    if (newToken === undefined) return
     raw = '{}'
   }
   const cfg = JSON.parse(raw)
-  if (newToken === undefined && !Object.hasOwn(cfg, 'apiToken')) return
+  if (!durable && newToken === undefined && !Object.hasOwn(cfg, 'apiToken')) return
   if (newToken === undefined) delete cfg.apiToken
   else cfg.apiToken = newToken
   const outcome = _write(configFile, JSON.stringify(cfg, null, 2), { durable })
@@ -169,8 +170,14 @@ export function buildTokenPersistCallback({
   _write = writeFileRestricted,
 } = {}) {
   return (newToken, { reason } = {}) => {
+    if (process.env.CHROXY_SUPERVISED === '1' && process.send) {
+      const report = err => logger.error(`Failed to notify supervisor of token replacement: ${err?.message || err}`)
+      try {
+        process.send({ type: 'startup_token_replacing' }, err => { if (err) report(err) })
+      } catch (err) { report(err) }
+    }
     if (reason === 'revoke' && tokenExplicit) {
-      logger.warn('This token was set by API_TOKEN or a command-line option. Update it there too, or the next start will use it again.')
+      logger.warn('This token was set by API_TOKEN, a command-line option or another config file. Update it there too, or the next start will use it again.')
     }
     // #6927 — a 'revoke' is the operator panic button (a compromised primary
     // token killed NOW). Persist it DURABLY so a power loss within the OS
