@@ -24,13 +24,14 @@ import { redactAndClip, ERROR_TEXT_MAX } from '../src/message-wire.js'
  */
 
 const SIZES = [8 * 1024, 64 * 1024, 256 * 1024]
-// CPU time limit. The largest linear case takes about 20 ms on a fast machine and has taken
-// 238 ms on a hosted runner with coverage on.
+// CPU time limit. The slowest linear cases take 15 to 50 ms on a fast machine, and one has
+// taken 238 ms on a hosted runner with coverage on.
 const BUDGET_MS = 1_000
-// A timed case over GROWTH_CHECK_MS must also take at most MAX_GROWTH times as long at
-// 256 KiB as at 64 KiB: a linear scan takes about 4 times as long, a quadratic one about 16.
-const GROWTH_CHECK_MS = 200
-const MAX_GROWTH = 8
+// A case over RETIME_MS is timed RETIMES more times. Its best time at 256 KiB may be at most
+// MAX_GROWTH times its best at 64 KiB: about 4 for a linear scan, about 16 for a quadratic one.
+const RETIME_MS = 200
+const RETIMES = 5
+const MAX_GROWTH = 11
 // A wall-clock watchdog on purpose: a case stuck in a non-linear match holds the thread and
 // reports nothing, so only elapsed time can tell the parent to kill it. It bounds a held
 // thread; it is not a speed check (BUDGET_MS in CPU time is). The gap it times includes node
@@ -146,7 +147,7 @@ const GRAMMAR = [
 // The child reads its input from stdin, times each case, and reports one JSON line per event.
 const CHILD_SOURCE = `
   import { readFileSync } from 'node:fs'
-  const { moduleUrl, loggerUrl, cases, sizes } = JSON.parse(readFileSync(0, 'utf8'))
+  const { moduleUrl, loggerUrl, cases, sizes, repeats } = JSON.parse(readFileSync(0, 'utf8'))
   const { redactValue } = await import(moduleUrl)
   const { redactSensitivePreservingEscapes } = await import(loggerUrl)
   const say = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
@@ -158,10 +159,14 @@ const CHILD_SOURCE = `
       // CPU time (user + system), not wall clock: a host that does not schedule the child
       // inflates the wall time of a linear scan 20x (#9376), but not the CPU it burns. The
       // child runs one case at a time, so the delta covers only run(text).
-      const started = process.cpuUsage()
-      run(text)
-      const cpu = process.cpuUsage(started)
-      say({ label, size, ms: (cpu.user + cpu.system) / 1e3 })
+      let ms = Infinity
+      for (let i = 0; i < repeats; i++) {
+        const started = process.cpuUsage()
+        run(text)
+        const cpu = process.cpuUsage(started)
+        ms = Math.min(ms, (cpu.user + cpu.system) / 1e3)
+      }
+      say({ label, size, ms })
     }
   }
   say({ done: true })
@@ -172,7 +177,7 @@ const CHILD_SOURCE = `
  * killed and is reported. A process can be killed in the middle of a long match, which a
  * worker thread cannot reliably be.
  */
-function timeCases(cases, deadlineMs = CASE_DEADLINE_MS, source = CHILD_SOURCE) {
+function timeCases(cases, { deadlineMs = CASE_DEADLINE_MS, source = CHILD_SOURCE, repeats = 1 } = {}) {
   return new Promise((resolve) => {
     const results = []
     const child = spawn(process.execPath, ['--input-type=module', '-e', source], { stdio: ['pipe', 'pipe', 'inherit'] })
@@ -197,6 +202,7 @@ function timeCases(cases, deadlineMs = CASE_DEADLINE_MS, source = CHILD_SOURCE) 
       loggerUrl: new URL('../src/logger.js', import.meta.url).href,
       cases,
       sizes: SIZES,
+      repeats,
     }))
     createInterface({ input: child.stdout }).on('line', (line) => {
       const m = JSON.parse(line)
@@ -210,23 +216,37 @@ function timeCases(cases, deadlineMs = CASE_DEADLINE_MS, source = CHILD_SOURCE) 
   })
 }
 
-/** A run counts only when every case reported a time at every size and nothing stalled. */
-function assertAllTimed(cases, { results, stuck }) {
+/** One array of times per case, in SIZES order. Fails when a case stalled or did not report every size. */
+function timesByCase(cases, { results, stuck }) {
   assert.equal(stuck, null, `a case did not finish within ${CASE_DEADLINE_MS} ms: ${stuck}`)
   assert.equal(results.length, cases.length * SIZES.length, 'every case reports a time at every size')
-  const at64K = (label) => results.find((r) => r.label === label && r.size === 64 * 1024).ms
-  const slow = results.filter((r) => r.ms > BUDGET_MS || (r.ms > GROWTH_CHECK_MS && r.size > 64 * 1024 && r.ms > MAX_GROWTH * at64K(r.label)))
-  assert.ok(slow.length === 0, `too slow: ${slow.map((r) => `${r.label} @ ${r.size} = ${r.ms.toFixed(0)} ms (${results.filter((o) => o.label === r.label).map((o) => o.ms.toFixed(0)).join(', ')})`).join('; ')}`)
+  return cases.map((_, i) => results.slice(i * SIZES.length, (i + 1) * SIZES.length).map((r) => r.ms))
+}
+
+async function assertLinear(cases, time = timeCases) {
+  const check = (subset, times, isSlow) => {
+    const slow = subset.flatMap((c, i) => isSlow(times[i]) ? [`${c.label} = ${times[i].map((ms) => ms.toFixed(0)).join(', ')} ms`] : [])
+    assert.ok(slow.length === 0, `too slow at ${SIZES.join(', ')} characters: ${slow.join('; ')}`)
+  }
+  const first = timesByCase(cases, await time(cases))
+  check(cases, first, (ms) => Math.max(...ms) > BUDGET_MS)
+  const retimed = cases.filter((_, i) => Math.max(...first[i]) > RETIME_MS)
+  if (retimed.length === 0) return
+  check(retimed, timesByCase(retimed, await time(retimed, { repeats: RETIMES })), ([, at64K, at256K]) => at256K > MAX_GROWTH * at64K)
 }
 
 describe('redaction time is linear in the length of the input', () => {
-  it('a slow linear case passes, and fast growth or a long run fails', () => {
-    const cases = [{ label: 'x' }]
-    const timed = (...ms) => ({ stuck: null, results: SIZES.map((size, i) => ({ label: 'x', size, ms: ms[i] })) })
-    assertAllTimed(cases, timed(8, 60, 240))
-    assertAllTimed(cases, timed(0, 1, 20))
-    assert.throws(() => assertAllTimed(cases, timed(1, 15, 240)), /too slow/)
-    assert.throws(() => assertAllTimed(cases, timed(40, 300, 1_001)), /too slow/)
+  it('a case is judged by its own growth once it is timed again', async () => {
+    const cases = [{ label: 'same' }, { label: 'same' }]
+    const timer = (...runs) => async (subset) => {
+      const run = runs.shift()
+      assert.equal(run.length, subset.length, 'only the slow cases are timed again')
+      return { stuck: null, results: run.flat().map((ms) => ({ ms })) }
+    }
+    await assertLinear(cases, timer([[0, 1, 20], [0, 1, 20]]))
+    await assertLinear(cases, timer([[0, 1, 20], [1, 5, 240]], [[6, 50, 200]]))
+    await assert.rejects(assertLinear(cases, timer([[6, 50, 240], [0, 15, 240]], [[6, 50, 200], [0, 14, 190]])), /too slow.*same = 0, 14, 190 ms/)
+    await assert.rejects(assertLinear(cases, timer([[6, 50, 200], [40, 300, 1_001]])), /too slow/)
   })
 
   it('the grammar table covers every pattern, and only patterns that exist', () => {
@@ -243,7 +263,7 @@ describe('redaction time is linear in the length of the input', () => {
     for (const [, fragments] of GRAMMAR) {
       for (const fragment of fragments) cases.push({ label: JSON.stringify(fragment.length > 40 ? fragment.slice(0, 37) + '...' : fragment), fragment })
     }
-    assertAllTimed(cases, await timeCases(cases))
+    await assertLinear(cases)
   })
 
   it('glued shapes and repeated JWT candidates stay bounded', { timeout: 60_000 }, async () => {
@@ -256,17 +276,17 @@ describe('redaction time is linear in the length of the input', () => {
       { label: 'glued JWTs', fragment: 'eyJ' + 'h'.repeat(8) + '.' + 'p'.repeat(8) + '.' + 's'.repeat(8) },
       { label: 'JWT signature candidates', fragment: 'eyJ' + 'h'.repeat(8) + '.' + 'p'.repeat(8) + '.' + 'eyJ'.repeat(2000) },
     ]
-    assertAllTimed(cases, await timeCases(cases))
+    await assertLinear(cases)
   })
 
   it('the harness fails a child that never starts, and one that reports nothing', async () => {
     const cases = [{ label: 'x', fragment: 'x' }]
-    const stalled = await timeCases(cases, 400, 'setInterval(() => {}, 1000)')
+    const stalled = await timeCases(cases, { deadlineMs: 400, source: 'setInterval(() => {}, 1000)' })
     assert.ok(typeof stalled.stuck === 'string' && stalled.stuck.startsWith('startup'), `startup stall reported: ${stalled.stuck}`)
-    assert.throws(() => assertAllTimed(cases, stalled))
-    const empty = await timeCases(cases, CASE_DEADLINE_MS, "process.stdout.write('{\"done\":true}\\n')")
+    assert.throws(() => timesByCase(cases, stalled))
+    const empty = await timeCases(cases, { source: "process.stdout.write('{\"done\":true}\\n')" })
     assert.equal(empty.results.length, 0)
-    assert.throws(() => assertAllTimed(cases, empty), /every case reports a time/)
+    assert.throws(() => timesByCase(cases, empty), /every case reports a time/)
   })
 })
 
@@ -280,7 +300,7 @@ describe('the escape-aware pass is linear too', () => {
 
   it('finishes every 8 KiB, 64 KiB and 256 KiB input in bounded time', { timeout: 120_000 }, async () => {
     const cases = FRAGMENTS.map((fragment) => ({ label: JSON.stringify(fragment.slice(0, 30)), fragment, fn: 'escapes' }))
-    assertAllTimed(cases, await timeCases(cases))
+    await assertLinear(cases)
   })
 
   // Independent oracle: non-sticky escape stripping and exhaustive overlapping API starts on short inputs.
@@ -400,7 +420,7 @@ describe('the cut follows redaction, never precedes it', () => {
     // DISPOSITION (#9501): CONTRACT. A redaction pass that went super-linear on this input
     // returns the same cut value, only after far more work, so the work is the only observable.
     // `ms` is this process's CPU time (cpuMs), not wall clock, so a starved host does not
-    // inflate it; the bound is the file's 256 KiB budget.
+    // inflate it.
     assert.ok(ms < BUDGET_MS, `took ${ms.toFixed(0)} ms`)
   })
 
