@@ -2,6 +2,8 @@ import { it } from 'node:test'
 import assert from 'node:assert/strict'
 import { CodexAppServerSession, TURN_START_ADMISSION_DEADLINE_MS as DEADLINE } from '../src/codex-app-server-session.js'
 import { CodexAppServerClient } from '../src/codex-app-server-client.js'
+import { inputHandlers } from '../src/handlers/input-handlers.js'
+import { nsCtx } from './test-helpers.js'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 function boot(tc) {
@@ -32,6 +34,82 @@ function boot(tc) {
     ended: id => note('turn/completed', id, { turn: { id, status: 'interrupted' } }),
   }
 }
+
+function pressStop(session, id) {
+  const ctx = nsCtx({ sessionManager: { getSession: () => ({ session }) } })
+  inputHandlers.interrupt({}, { id, activeSessionId: 's1' }, { type: 'interrupt' }, ctx)
+}
+
+for (const clicks of [1, 2]) {
+  it(`#10377 queued B reports its own failure after ${clicks === 1 ? 'one Stop' : 'two Stops'} for unnamed A`, async tc => {
+    const h = boot(tc)
+    const first = h.send('A')
+    pressStop(h.s, 'dashboard')
+    if (clicks === 2) pressStop(h.s, 'phone')
+    assert.deepEqual(h.events.map(e => e.event), ['stopped'])
+    assert.equal(h.admissions[0][1].reason, 'stopped_before_ack')
+    await h.send('B')
+    assert.equal(h.replies.length, 1, 'B waits for A to be identified')
+    h.ended('native-A')
+    await tick()
+    h.replies[0].resolve({ turn: { id: 'native-A' } })
+    await first
+    const starts = h.requests.filter(r => r.method === 'turn/start')
+    assert.deepEqual(starts.map(r => r.params.input[0].text), ['A', 'B'])
+    assert.equal(h.interrupts().length, 0, 'A already ended')
+    h.replies[1].resolve({ turn: { id: 'native-B' } })
+    await tick()
+    assert.equal(h.s._activeTurn.turnId, 'native-B')
+    h.note('error', 'native-B', { willRetry: false, error: { message: 'B failed' } })
+    assert.deepEqual(h.admissions.filter(([id]) => id === 'B').map(([, a]) => [a.status, a.delivery]),
+      [['queued', 'queued'], ['accepted', 'dispatch_started']])
+    assert.deepEqual(h.events.map(e => e.event), ['stopped', 'error'])
+    assert.match(h.events[1].data.message, /B failed/)
+    assert.equal(h.s.isRunning, false)
+  })
+}
+
+it('#10377 idle Stop preserves the next terminal error', async tc => {
+  const h = boot(tc)
+  pressStop(h.s, 'dashboard')
+  const pending = h.send('B')
+  h.replies[0].resolve({ turn: { id: 'native-B' } })
+  await pending
+  h.note('error', 'native-B', { willRetry: false, error: { message: 'B failed' } })
+  assert.deepEqual(h.events.map(e => e.event), ['error'])
+  assert.match(h.events[0].data.message, /B failed/)
+})
+
+it('#10377 a second Stop still clears input queued behind the stopped turn', async tc => {
+  const h = boot(tc)
+  const dequeued = []
+  h.s.on('message_dequeued', e => dequeued.push([e.clientMessageId, e.reason, e.queueLength]))
+  h.send('A')
+  pressStop(h.s, 'dashboard')
+  await h.send('B')
+  pressStop(h.s, 'phone')
+  h.ended('native-A')
+  await tick()
+  assert.deepEqual(dequeued, [['B', 'interrupted', 0]])
+  assert.equal(h.replies.length, 1, 'only A was sent')
+  assert.deepEqual(h.events.map(e => e.event), ['stopped'])
+})
+
+it('#10377 a second Stop retries an identified turn that is still active', async tc => {
+  const h = boot(tc)
+  const first = h.send('A')
+  h.replies[0].resolve({ turn: { id: 'native-A' } })
+  await first
+  pressStop(h.s, 'dashboard')
+  await tick()
+  pressStop(h.s, 'phone')
+  await tick()
+  assert.deepEqual(h.interrupts().map(r => r.params.turnId), ['native-A', 'native-A'])
+  assert.deepEqual(h.events, [])
+  h.ended('native-A')
+  assert.equal(h.events.filter(e => e.event === 'stopped').length, 1)
+  assert.equal(h.events.some(e => e.event === 'error'), false)
+})
 
 for (const expired of [false, true]) {
   for (const identity of ['reply', 'started', 'delta']) {
