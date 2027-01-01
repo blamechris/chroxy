@@ -177,6 +177,39 @@ describe('handleAddMcpServer (#6974)', () => {
     assert.equal(ctx.transport.send.mock.callCount(), 0)
   })
 
+  describe('successful add receipts (#10379, #10401)', () => {
+    const servers = [
+      { name: 'other', status: 'connected', scope: 'user' },
+      { name: 'my-server', status: 'connected', scope: 'project' },
+    ]
+    const withSnapshot = () => makeSession({
+      getMcpServersSnapshot: ({ current } = {}) => current ? { type: 'mcp_servers', servers } : null,
+    })
+
+    it('sends only the requester one stamped current server list', async () => {
+      const session = withSnapshot()
+      const ctx = makeCtx({ 'sess-1': { session } })
+      await addHandler(WS, { ...PRIMARY }, { ...VALID_ADD, scope: 'project', requestId: 'add-1' }, ctx)
+
+      assert.equal(session.addMcpServer.mock.callCount(), 1)
+      assert.equal(ctx.transport.send.mock.callCount(), 1)
+      assert.equal(ctx.transport.send.mock.calls[0].arguments[0], WS)
+      assert.deepEqual(ctx.transport.send.mock.calls[0].arguments[1],
+        { type: 'mcp_servers', sessionId: 'sess-1', requestId: 'add-1', servers })
+      assert.equal(ctx.transport.broadcast.mock.callCount(), 0)
+      assert.equal(ctx.transport.broadcastToSession.mock.callCount(), 0)
+    })
+
+    it('accepts a legacy add without a requestId and sends no receipt', async () => {
+      const session = withSnapshot()
+      const ctx = makeCtx({ 'sess-1': { session } })
+      await addHandler(WS, { ...PRIMARY }, { ...VALID_ADD, scope: 'project' }, ctx)
+
+      assert.equal(session.addMcpServer.mock.callCount(), 1)
+      assert.equal(ctx.transport.send.mock.callCount(), 0)
+    })
+  })
+
   it('passes project scope through', async () => {
     const session = makeSession()
     const ctx = makeCtx({ 'sess-1': { session } })
@@ -388,24 +421,6 @@ describe('handleRemoveMcpServer (#6974)', () => {
     assert.equal(lastErr(ctx).code, 'MCP_SERVER_REMOVE_NOT_APPLIED')
     assert.match(lastErr(ctx).message, /io fail/)
   })
-})
-
-it('#10379 a successful add sends the requester one stamped current server list', async () => {
-  const servers = [
-    { name: 'other', status: 'connected', scope: 'user' },
-    { name: 'my-server', status: 'connected', scope: 'project' },
-  ]
-  const session = makeSession({
-    getMcpServersSnapshot: ({ current } = {}) => current ? { type: 'mcp_servers', servers } : null,
-  })
-  const ctx = makeCtx({ 'sess-1': { session } })
-  await addHandler(WS, { ...PRIMARY }, { ...VALID_ADD, scope: 'project', requestId: 'add-1' }, ctx)
-
-  assert.equal(session.addMcpServer.mock.callCount(), 1)
-  assert.equal(ctx.transport.send.mock.callCount(), 1)
-  assert.equal(ctx.transport.send.mock.calls[0].arguments[0], WS)
-  assert.deepEqual(ctx.transport.send.mock.calls[0].arguments[1],
-    { type: 'mcp_servers', sessionId: 'sess-1', requestId: 'add-1', servers })
 })
 
 describe('handleRemoveMcpServer — request-stamped acknowledgement (#8561)', () => {
