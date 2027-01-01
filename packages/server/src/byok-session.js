@@ -288,7 +288,7 @@ export class ClaudeByokSession extends BaseSession {
     //
     // #5016: `agent_event` carries the child Task subagent's intermediate
     // wire events (tool_start / tool_input_delta / tool_result /
-    // stream_delta) tagged with the parent `toolUseId` so the dashboard
+    // stream_delta / warning) tagged with the parent `toolUseId` so the dashboard
     // can render the child's progress as nested sub-bubbles under the
     // parent's Task tool_call. The child's `result` is intentionally NOT
     // forwarded — usage/cost folds into the parent's per-turn
@@ -2758,11 +2758,12 @@ export class ClaudeByokSession extends BaseSession {
         childTerminatedReason = e.terminatedReason || child._toolAbortReason()
       }
       if (e?.fatal === false) {
-        const key = e.code ?? e.message
+        const message = typeof e.message === 'string' && e.message.trim() ? e.message : 'subagent warning'
+        // A code and an uncoded warning with that same text are distinct.
+        const key = typeof e.code === 'string' && e.code.trim() ? `code:${e.code}` : `message:${message}`
         if (!childWarnings.has(key)) {
-          childWarnings.set(key, e.message || 'subagent warning')
-          // Forward the live warning and retain its note in the final summary.
-          this._emitAgentEvent(toolUseId, 'warning', e)
+          childWarnings.set(key, message)
+          this._emitAgentEvent(toolUseId, 'warning', message === e.message ? e : { ...e, message })
         }
         return
       }
@@ -2958,13 +2959,13 @@ export class ClaudeByokSession extends BaseSession {
    * block (the same id used for `agent_spawned` / `agent_completed`) —
    * the consumer keys the nested sub-bubble container off this id.
    *
-   * `type` is the child's original event name (`tool_start`,
-   * `tool_input_delta`, `tool_result`, `stream_delta`). The dashboard
+   * `type` is the child's event name (`tool_start`, `tool_input_delta`,
+   * `tool_result`, `stream_delta`) or `warning` for a non-fatal error. The dashboard
    * switches on this to render the child's wire event in the same
    * shape it would for a top-level event.
    *
-   * `payload` is the original child event payload, passed through
-   * verbatim. Renderers MUST treat fields as best-effort (some payloads
+   * `payload` carries the child's fields, with a fallback for blank warning
+   * messages. Renderers MUST treat fields as best-effort (some payloads
    * carry messageId / toolUseId, others carry delta text only).
    *
    * Nested-Task support: when a Task subagent itself dispatches a Task,
