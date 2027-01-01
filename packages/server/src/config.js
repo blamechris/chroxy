@@ -8,7 +8,7 @@
  * 4. Defaults
  */
 
-import { readFileSync, existsSync, mkdirSync, copyFileSync, constants as fsConstants } from 'fs'
+import { readFileSync, existsSync, mkdirSync, copyFileSync, realpathSync, constants as fsConstants } from 'fs'
 import { createHash } from 'crypto'
 import { dirname, resolve } from 'path'
 import { writeFileRestricted } from './platform.js'
@@ -1777,6 +1777,10 @@ export function validateConfig(config, verbose = false) {
 
 export const API_TOKEN_EXPLICIT = Symbol('apiTokenExplicit')
 
+function isSameFile(a, b) {
+  try { return realpathSync.native(a) === realpathSync.native(b) } catch { return resolve(a) === resolve(b) }
+}
+
 /**
  * Merge configuration from multiple sources with proper precedence.
  *
@@ -1823,13 +1827,13 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
       const envKey = envKeyForConfig(key)
       if (process.env[envKey] !== undefined) {
         const envValue = parseEnvValue(key, process.env[envKey])
-        let savedDaemonToken = false
-        if (key === 'apiToken' && process.env.CHROXY_DAEMON === '1' && envValue) {
-          try { savedDaemonToken = envValue === getToken() } catch {}
+        // The service wrapper exports the keychain token as API_TOKEN.
+        let fromKeychain = false
+        if (key === 'apiToken' && process.env.CHROXY_DAEMON === '1' && envValue &&
+            (!fileConfig.apiToken || fileConfig.apiToken === envValue)) {
+          try { fromKeychain = envValue === getToken() } catch {}
         }
-        if (savedDaemonToken) {
-          setValue(key, fileConfig[key] || envValue, fileConfig[key] ? 'config file' : 'keychain')
-        } else setValue(key, envValue, 'ENV')
+        setValue(key, envValue, fromKeychain ? 'keychain' : 'ENV')
       } else if (fileConfig[key] !== undefined) {
         setValue(key, fileConfig[key], 'config file')
       } else if (defaults[key] !== undefined) {
@@ -1855,7 +1859,7 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
 
   Object.defineProperty(merged, API_TOKEN_EXPLICIT, {
     value: sources.apiToken === 'CLI' || sources.apiToken === 'ENV' ||
-      (sources.apiToken === 'config file' && resolve(configFilePath) !== resolve(configPath('config.json'))),
+      (sources.apiToken === 'config file' && !isSameFile(configFilePath, configPath('config.json'))),
   })
   return merged
 }

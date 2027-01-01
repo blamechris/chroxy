@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as keychain from '../src/keychain.js'
 import { TokenManager } from '../src/token-manager.js'
@@ -215,24 +215,44 @@ describe('supervised saved token resolution', () => {
     assert.equal(config[API_TOKEN_EXPLICIT], false)
   })
 
-  for (const saved of [undefined, '', 'file-token']) {
-    it(`a daemon wrapper token is saved and ${saved ? 'yields to the file' : `resolves from keychain with file token ${JSON.stringify(saved)}`}`, () => {
+  for (const saved of [undefined, '', 'wrapper-token']) {
+    it(`a daemon wrapper token is saved with file token ${JSON.stringify(saved)}`, () => {
       save(saved)
       keychainToken = 'wrapper-token'
       process.env.CHROXY_DAEMON = '1'
       process.env.API_TOKEN = keychainToken
       const config = loadAndMergeConfig({ config: file })
       assert.equal(config[API_TOKEN_EXPLICIT], false)
-      assert.equal(config.apiToken, saved || keychainToken)
+      assert.equal(config.apiToken, keychainToken)
       assert.equal(keychainReads, 1)
-      assert.equal(resolveStartupApiToken({ config, noAuth: false, envApiToken: process.env.API_TOKEN }), saved || keychainToken)
       const s = new FakeSupervisor(config)
       supervisors.push(s)
       s.startChild()
       assert.equal(Object.hasOwn(s._child.env, 'API_TOKEN'), false)
-      assert.equal(resolved(s._child), saved || keychainToken)
+      assert.equal(resolved(s._child), keychainToken)
     })
   }
+
+  it('a daemon wrapper token is used when the file holds a different one', () => {
+    save('file-token')
+    keychainToken = 'wrapper-token'
+    process.env.CHROXY_DAEMON = '1'
+    process.env.API_TOKEN = keychainToken
+    const config = loadAndMergeConfig({ config: file })
+    assert.equal(config.apiToken, keychainToken)
+    const s = new FakeSupervisor(config)
+    supervisors.push(s)
+    s.startChild()
+    assert.equal(resolved(s._child), keychainToken)
+    assert.equal(resolved(replacement(s)), keychainToken)
+  })
+
+  it('a link to the default config file is the default config file', () => {
+    save('file-token')
+    const link = join(dirname(file), 'link.json')
+    symlinkSync(file, link)
+    assert.equal(loadAndMergeConfig({ config: link })[API_TOKEN_EXPLICIT], false)
+  })
 
   for (const state of ['different', 'unreadable', 'throwing']) {
     it(`a daemon environment token stays explicit with a ${state} keychain`, () => {
