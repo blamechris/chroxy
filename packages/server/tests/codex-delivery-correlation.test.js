@@ -240,18 +240,22 @@ it('after an unnamed abandoned turn is evicted, turn/started does not name the o
   assert.equal(h.results.at(-1).clientMessageId, 'B', "B's own reply still proves B")
   assert.equal(h.results.at(-1).attempt, 1)
 })
-it('a native end of a proven turn lifts the eviction barrier', async tc => {
+it('the eviction barrier outlives later native ends; replies still correlate', async tc => {
   const h = boot(tc)
   abandonUnnamed(h, 33)
-  for (let i = 1; i < 33; i += 1) h.rpcs[i].resolve({ turn: { id: `native-old-${i}` } }) // listed ones get named
+  for (let i = 1; i < 33; i += 1) h.rpcs[i].resolve({ turn: { id: `native-old-${i}` } })
   await tick()
-  const c = h.send('C')
+  const c = h.send('C', 1)
   h.rpcs.at(-1).resolve({ turn: { id: 'native-C' } }); await c
   h.note('turn/completed', 'native-C', { turn: { id: 'native-C', status: 'completed' } })
-  assert.equal(h.session._unnamedAbandonedEvicted, false)
-  h.send('D')
+  assert.equal(h.results.at(-1).clientMessageId, 'C')
+  assert.equal(h.session._unnamedAbandonedEvicted, true, 'nothing can prove evicted old-0 ended')
+  h.send('D') // its reply is lost
   h.note('turn/started', 'native-D')
-  assert.equal(h.session._activeTurn.turnId, 'native-D')
+  assert.equal(h.session._activeTurn.turnId, null)
+  assert.equal(h.session._activeTurn.startedTurnId, 'native-D')
+  h.note('turn/completed', 'native-D', { turn: { id: 'native-D', status: 'completed' } })
+  assert.equal(h.results.at(-1).clientMessageId, undefined, 'the note stays rather than guess')
 })
 it("the evicted turn's own end, matched only by an ambiguous start, keeps the barrier", async tc => {
   const h = boot(tc)
@@ -267,14 +271,13 @@ it("the evicted turn's own end, matched only by an ambiguous start, keeps the ba
   assert.equal(h.starts.some(s => s.clientMessageId === 'C'), false)
   assert.equal(h.results.some(r => r.clientMessageId === 'C'), false)
 })
-it('the end of a listed, named abandoned turn lifts the barrier (in-order)', async tc => {
+it('the end of a listed, named abandoned turn keeps the barrier', async tc => {
   const h = boot(tc)
   abandonUnnamed(h, 33)
   for (let i = 1; i < 33; i += 1) h.rpcs[i].resolve({ turn: { id: `native-old-${i}` } })
   await tick()
-  assert.equal(h.session._unnamedAbandonedEvicted, true)
   h.note('turn/completed', 'native-old-1', { turn: { id: 'native-old-1', status: 'completed' } })
-  assert.equal(h.session._unnamedAbandonedEvicted, false, 'old-1 ended, so evicted old-0 ended before it')
+  assert.equal(h.session._unnamedAbandonedEvicted, true)
 })
 for (const end of ['completed', 'error']) {
   it(`with no send open, following evicted old-0 to its ${end} keeps the barrier`, async tc => {
