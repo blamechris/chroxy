@@ -106,6 +106,33 @@ describe('SetupWizard', () => {
     expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): not found')
   })
 
+  it.each([
+    'Its node:sqlite module could not be loaded.',
+    'Could not find chroxy server.',
+    'Change or remove nodePath in `/custom/desktop-settings.json`. Then reopen Chroxy.',
+  ])('shows the specific refusal for an installed Node.js: %s', async (error) => {
+    setupTauriMock({
+      setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false },
+      dependencies: { ...PASSING_DEPS, node22: { found: true, path: '/installed/node', error } },
+    })
+    render(<SetupWizard />)
+    const row = await screen.findByTestId('setup-wizard-dep-node')
+    await waitFor(() => expect(row).toHaveClass('setup-wizard-dep-row--fail'))
+    expect(row).toHaveTextContent('Node.js: check failed')
+    expect(row).toHaveTextContent(error)
+    expect(row).not.toHaveTextContent('missing')
+    expect(row).not.toHaveTextContent('Settings → Node.js path')
+  })
+
+  it('uses install wording when Node.js was not found', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false }, dependencies: FAILING_DEPS })
+    render(<SetupWizard />)
+    const row = await screen.findByTestId('setup-wizard-dep-node')
+    await waitFor(() => expect(row).toHaveClass('setup-wizard-dep-row--fail'))
+    expect(row).toHaveTextContent('Install Node.js')
+    expect(row).not.toHaveTextContent('Upgrade')
+  })
+
   it('shows passing dependency rows when all tools are found', async () => {
     setupTauriMock({
       setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false },

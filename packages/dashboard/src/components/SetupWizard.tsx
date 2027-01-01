@@ -222,9 +222,10 @@ export function SetupWizard() {
             <DependencyRow
               testId="setup-wizard-dep-node"
               label="Node.js"
-              found={deps?.node22.found}
+              found={deps ? deps.node22.found && !deps.node22.error : undefined}
               detail={deps?.node22.version}
-              hint="Use Node.js 22.13 or later in the 22 line, or 23.4 or later, with built-in node:sqlite working. Upgrade with Homebrew, nvm, or winget."
+              hint={deps?.node22.error || 'Install Node.js 22.13 or later in the 22 line, or 23.4 or later. Then try again.'}
+              statusText={deps?.node22.found && deps.node22.error ? { ...DEP_STATUS_TEXT, fail: 'check failed' } : DEP_STATUS_TEXT}
               checking={depsChecking}
             />
             <DependencyRow

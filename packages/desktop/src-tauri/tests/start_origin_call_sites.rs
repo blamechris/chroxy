@@ -586,9 +586,9 @@ fn the_start_reads_tunnel_and_host_leniently_and_before_settling_the_port() {
 fn refused_auto_restart_keeps_observing_a_live_child_without_retry_or_disconnect() {
     let lib = read("src/lib.rs");
     let body = fn_body(&lib, "handle_start");
-    let error = body.find("ServerStatus::Error(ref message) => {").expect("idle error branch");
+    let error = body.find("(ServerStatus::Error(ref message), _) => {").expect("idle error branch");
     let rest = &body[error..];
-    let end = rest.find("ServerStatus::Running =>").expect("recovery branch");
+    let end = rest.find("(ServerStatus::Running, _) =>").expect("recovery branch");
     let idle = &rest[..end];
     assert!(idle.contains("if live { update_menu_state(&app_handle, MenuState::Unresponsive); continue;"), "retained children must remain under observation");
     assert!(idle.contains("if !live { mgr.release_for_service(); }"), "a dead retained child must retire its health monitor and pid record");

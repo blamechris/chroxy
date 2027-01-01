@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
-use crate::runtime_probe::{run_lookup, RuntimeProbe};
+use crate::runtime_probe::{remaining, run_lookup, RuntimeProbe, SELECTION_BUDGET};
 
 pub const NODE_RANGE_TEXT: &str = "Node.js 22.13 or later in the 22 line, or 23.4 or later";
 
@@ -29,13 +30,24 @@ pub fn satisfies_range(version: &str) -> bool {
         || matches!(parse_version(version), Some((major, minor, _)) if major > 23 || (major == 23 && minor >= 4))
 }
 
-pub fn install_step() -> &'static str {
+pub fn install_step(found: bool) -> &'static str {
     if cfg!(target_os = "macos") {
-        "brew upgrade node@22 (or nvm install 22)"
+        if found { "brew upgrade node@22 (or nvm install 22)" } else { "brew install node@22 (or nvm install 22)" }
     } else if cfg!(windows) {
-        "winget upgrade OpenJS.NodeJS.LTS"
+        if found { "winget upgrade OpenJS.NodeJS.LTS" } else { "winget install OpenJS.NodeJS.LTS" }
     } else {
         "nvm install 22"
+    }
+}
+
+pub fn recovery(custom: bool, found: bool) -> String {
+    if custom {
+        let path = crate::settings::DesktopSettings::path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.chroxy/desktop-settings.json".into());
+        format!("Change or remove nodePath in `{path}`. Then reopen Chroxy.")
+    } else {
+        format!("{} Node.js with {}. Then try again.", if found { "Install or upgrade" } else { "Install" }, install_step(found))
     }
 }
 
@@ -75,7 +87,7 @@ fn lookup_paths(stdout: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn candidates() -> Vec<PathBuf> {
+pub fn candidates_until(until: Instant) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     #[cfg(unix)]
     {
@@ -108,7 +120,7 @@ pub fn candidates() -> Vec<PathBuf> {
     let lookup = "which";
     #[cfg(windows)]
     let lookup = "where";
-    if let Ok(output) = run_lookup(Command::new(lookup).arg("node")) {
+    if let Ok(output) = run_lookup(Command::new(lookup).arg("node"), until) {
         candidates.extend(lookup_paths(&output.stdout));
     }
     let mut seen = std::collections::HashSet::new();
@@ -121,20 +133,34 @@ pub fn resolve_with(
     keeper: Option<&Path>,
     probe: &dyn RuntimeProbe,
 ) -> Result<PathBuf, String> {
+    resolve_with_until(candidates, keeper, probe, Instant::now() + SELECTION_BUDGET)
+}
+
+pub fn resolve_with_until(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    keeper: Option<&Path>,
+    probe: &dyn RuntimeProbe,
+    until: Instant,
+) -> Result<PathBuf, String> {
+    remaining(until)?;
     let mut failures = Vec::new();
     for path in candidates {
-        match probe.check(&path, keeper) {
+        remaining(until)?;
+        let result = probe.check_until(&path, keeper, until);
+        remaining(until)?;
+        match result {
             Ok(_) => return Ok(path),
             Err(e) => failures.push(format!("{}: {}", path.display(), e)),
         }
     }
-    Err(format!("Could not find {} with the built-in node:sqlite module working. To fix: {}, then choose a Node.js under Settings → Node.js path, or clear that setting.{}",
-        NODE_RANGE_TEXT, install_step(),
+    Err(format!("Could not find {} with the built-in node:sqlite module working. {}{}",
+        NODE_RANGE_TEXT, recovery(false, !failures.is_empty()),
         if failures.is_empty() { " No Node.js candidates were found.".into() } else { format!("\nCandidates checked:\n{}", failures.join("\n")) }))
 }
 
 pub fn resolve_node22(keeper: Option<&Path>, probe: &dyn RuntimeProbe) -> Result<PathBuf, String> {
-    resolve_with(candidates(), keeper, probe)
+    let until = Instant::now() + SELECTION_BUDGET;
+    resolve_with_until(candidates_until(until), keeper, probe, until)
 }
 
 #[cfg(test)]
@@ -219,5 +245,43 @@ mod tests {
         let error =
             resolve_with(["old", "no-sqlite"].map(PathBuf::from), None, &probe).unwrap_err();
         assert!(error.contains("old refused") && error.contains("no-sqlite refused"));
+    }
+
+    #[test]
+    fn recovery_names_real_settings_file_and_install_for_missing_node() {
+        let custom = recovery(true, true);
+        assert!(custom.contains(&crate::settings::DesktopSettings::path().unwrap().display().to_string()));
+        assert!(custom.contains("Change or remove nodePath") && custom.contains("reopen Chroxy"));
+        assert!(!custom.contains("Settings →"));
+        let missing = resolve_with([], None, &Probe(Default::default())).unwrap_err();
+        assert!(missing.contains("Install Node.js") && !missing.contains("upgrade"), "{missing}");
+        let found = recovery(false, true);
+        assert!(found.contains("Install or upgrade") && found.contains("Then try again."));
+    }
+
+    #[test]
+    fn every_candidate_receives_the_original_selection_deadline() {
+        struct BudgetProbe(Instant, std::cell::RefCell<usize>);
+        impl RuntimeProbe for BudgetProbe {
+            fn check(&self, _: &Path, _: Option<&Path>) -> Result<String, String> {
+                panic!("candidate needs the selection deadline")
+            }
+            fn check_until(&self, _: &Path, _: Option<&Path>, until: Instant) -> Result<String, String> {
+                assert_eq!(until, self.0, "candidate must not get a fresh budget");
+                *self.1.borrow_mut() += 1;
+                Err("fixture refusal".into())
+            }
+        }
+        let until = Instant::now() + SELECTION_BUDGET;
+        let probe = BudgetProbe(until, Default::default());
+        assert!(resolve_with_until(["first", "second", "third"].map(PathBuf::from), None, &probe, until).is_err());
+        assert_eq!(*probe.1.borrow(), 3);
+    }
+
+    #[test]
+    fn expired_empty_discovery_reports_time_instead_of_missing_node() {
+        let until = Instant::now() - std::time::Duration::from_secs(1);
+        let error = resolve_with_until([], None, &Probe(Default::default()), until).unwrap_err();
+        assert!(error.contains("ran out of time"), "{error}");
     }
 }

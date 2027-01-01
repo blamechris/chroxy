@@ -477,33 +477,37 @@ fn probe_cli_with(name: &str, path_env: &str) -> (bool, Option<String>) {
 }
 
 #[tauri::command]
-fn check_dependencies(
+async fn check_dependencies(
     settings_state: tauri::State<'_, Mutex<DesktopSettings>>,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     let node_path = lock_or_recover(&settings_state).node_path.clone();
+    run_dependency_check(move || check_dependencies_blocking(node_path)).await
+}
+
+async fn run_dependency_check(
+    work: impl FnOnce() -> serde_json::Value + Send + 'static,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await.map_err(|e| format!("Dependency check failed: {e}"))
+}
+
+fn check_dependencies_blocking(node_path: Option<String>) -> serde_json::Value {
+    let until = std::time::Instant::now() + runtime_probe::SELECTION_BUDGET;
     let mut manager = ServerManager::new();
     manager.set_node_path(node_path.as_deref());
-    let node_result = manager.select_and_probe_launch();
-    let (node_found, node_path, node_version) = match &node_result {
-        Ok(selection) => {
-            let path = &selection.node_path;
-            let version = runtime_probe::run_command(
-                std::process::Command::new(path).arg("--version"),
-                runtime_probe::VERSION_DEADLINE,
-            )
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-            (true, Some(path.display().to_string()), version)
-        }
-        Err(_) => (false, None, None),
-    };
+    let custom = node_path.as_deref().map(str::trim).filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from).filter(|p| p.exists());
+    let candidates = if custom.is_some() { Vec::new() } else { node::candidates_until(until) };
+    let discovered = custom.or_else(|| candidates.first().cloned());
+    let node_result = manager.select_and_probe_until(until, || candidates);
+    let node_status = node_dependency_status(node_result, discovered, until);
+    let node_path = node_status["path"].as_str();
 
     // Check cloudflared
     let cloudflared_found = server::ServerManager::check_cloudflared();
 
     // Provider CLIs (any one is enough; none is required by the daemon itself)
     let node_bin = node_path
-        .as_ref()
         .and_then(|p| std::path::Path::new(p).parent().map(|d| d.display().to_string()))
         .unwrap_or_default();
     let path_env = probe_path(&node_bin);
@@ -512,27 +516,33 @@ fn check_dependencies(
     let (gemini_found, gemini_version) = probe_cli_with("gemini", &path_env);
 
     serde_json::json!({
-        "node22": {
-            "found": node_found,
-            "path": node_path,
-            "version": node_version,
-        },
-        "cloudflared": {
-            "found": cloudflared_found,
-        },
-        "claude": {
-            "found": claude_found,
-            "version": claude_version,
-        },
-        "codex": {
-            "found": codex_found,
-            "version": codex_version,
-        },
-        "gemini": {
-            "found": gemini_found,
-            "version": gemini_version,
-        },
+        "node22": node_status,
+        "cloudflared": { "found": cloudflared_found },
+        "claude": { "found": claude_found, "version": claude_version },
+        "codex": { "found": codex_found, "version": codex_version },
+        "gemini": { "found": gemini_found, "version": gemini_version },
     })
+}
+
+fn node_dependency_status(
+    node_result: Result<server::LaunchSelection, String>,
+    discovered: Option<std::path::PathBuf>,
+    until: std::time::Instant,
+) -> serde_json::Value {
+    match node_result {
+        Ok(selection) => {
+            let path = &selection.node_path;
+            let version = runtime_probe::remaining(until).ok().and_then(|left| runtime_probe::run_command(
+                std::process::Command::new(path).arg("--version"),
+                runtime_probe::VERSION_DEADLINE.min(left),
+            ).ok())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            serde_json::json!({ "found": true, "path": path, "version": version, "error": null })
+        }
+        Err(error) => serde_json::json!({
+            "found": discovered.is_some(), "path": discovered, "version": null, "error": error,
+        }),
+    }
 }
 
 #[tauri::command]
@@ -2791,16 +2801,23 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                     std::thread::sleep(std::time::Duration::from_secs(2));
 
                     let state = app_handle.state::<Mutex<ServerManager>>();
-                    let mgr = lock_or_recover(&state);
+                    let mut mgr = lock_or_recover(&state);
                     let status = mgr.status();
-                    let pending = mgr.is_auto_restart_pending();
-                    let backoff = mgr.restart_backoff();
-                    let count = mgr.restart_count();
+                    let decision = mgr.restart_decision();
+                    if let server::RestartDecision::Exhausted(ref message) = decision {
+                        let live = mgr.has_live_child();
+                        drop(mgr);
+                        update_menu_state(&app_handle, if live { MenuState::Unresponsive } else { MenuState::Stopped });
+                        let message = format!("{message}. Use the tray menu to restart manually.");
+                        if !live { window::emit_server_error(&app_handle, &message); }
+                        send_notification(&app_handle, "Restart Failed", &message);
+                        if live { continue; } else { return; }
+                    }
                     drop(mgr);
 
-                    match status {
-                        ServerStatus::Stopped => return, // User stopped
-                        ServerStatus::Error(_) if pending => {
+                    match (status, decision) {
+                        (ServerStatus::Stopped, _) => return, // User stopped
+                        (ServerStatus::Error(_), server::RestartDecision::Retry { attempt, backoff }) => {
                             // Crash detected. #8890: with a chroxy service installed
                             // (or not ruled out) the app never spawns a replacement
                             // into its restart gap. Retire the old monitor and drop
@@ -2829,7 +2846,7 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                 &format!(
                                     "Auto-restarting in {}s (attempt {}/{})",
                                     backoff.as_secs(),
-                                    count + 1,
+                                    attempt,
                                     ServerManager::MAX_RESTART_ATTEMPTS
                                 ),
                             );
@@ -2909,7 +2926,7 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                     update_menu_state(&app_handle, MenuState::Restarting);
                                     window::emit_server_restarting(
                                         &app_handle,
-                                        count + 1,
+                                        attempt,
                                         ServerManager::MAX_RESTART_ATTEMPTS,
                                         0,
                                     );
@@ -2930,10 +2947,7 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                         // retries instead of exiting at Error(_).
                                         let state = app_handle.state::<Mutex<ServerManager>>();
                                         let mgr = lock_or_recover(&state);
-                                        if mgr.restart_count() < ServerManager::MAX_RESTART_ATTEMPTS
-                                        {
-                                            mgr.signal_auto_restart();
-                                        }
+                                        mgr.signal_auto_restart();
                                     }
                                     // Continue loop — will check for more crashes
                                 }
@@ -2958,7 +2972,7 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                 }
                             }
                         }
-                        ServerStatus::Error(ref message) => {
+                        (ServerStatus::Error(ref message), _) => {
                             let live = {
                                 let state = app_handle.state::<Mutex<ServerManager>>();
                                 let mut mgr = lock_or_recover(&state);
@@ -2976,7 +2990,7 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                             window::emit_server_error(&app_handle, message);
                             return;
                         }
-                        ServerStatus::Running => update_menu_state(&app_handle, MenuState::Running),
+                        (ServerStatus::Running, _) => update_menu_state(&app_handle, MenuState::Running),
                         _ => {} // Starting, Restarting — keep monitoring
                     }
                 }
@@ -3878,6 +3892,29 @@ fn install_notification_click_sink(app: &tauri::AppHandle) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn dependency_checks_run_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let result = tauri::async_runtime::block_on(run_dependency_check(move || {
+            serde_json::json!({ "off_thread": std::thread::current().id() != caller })
+        })).unwrap();
+        assert_eq!(result["off_thread"], true);
+    }
+
+    #[test]
+    fn node_dependency_keeps_existing_runtime_and_specific_failure() {
+        let until = std::time::Instant::now() + runtime_probe::SELECTION_BUDGET;
+        for reason in ["Its node:sqlite module could not be loaded.", "Could not find chroxy server."] {
+            let status = node_dependency_status(Err(reason.into()), Some("/installed/node".into()), until);
+            assert_eq!(status["found"], true);
+            assert_eq!(status["path"], "/installed/node");
+            assert_eq!(status["error"], reason);
+        }
+        let status = node_dependency_status(Err("No Node.js candidates were found.".into()), None, until);
+        assert_eq!(status["found"], false);
+        assert_eq!(status["error"], "No Node.js candidates were found.");
+    }
+
     #[test]
     fn refused_restart_keeps_live_unhealthy_child_owned_without_claiming_health() {
         let unhealthy = ServerStatus::Error("Server stopped responding".into());

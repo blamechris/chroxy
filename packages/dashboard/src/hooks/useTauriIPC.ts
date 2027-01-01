@@ -33,6 +33,7 @@ export interface DependencyStatus {
   found: boolean
   path?: string | null
   version?: string | null
+  error?: string | null
 }
 
 /** Payload returned by the Rust `check_dependencies` command (#6787). */
