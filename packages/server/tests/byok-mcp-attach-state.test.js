@@ -191,6 +191,34 @@ it('#10307 a late attachment failure leaves a newer definition alone', { timeout
   assert.deepEqual(lists.at(-1).map(s => s.scope), ['project'])
 })
 
+it('#10379 superseded cleanup cannot publish a second failure for a disk-only name', async () => {
+  const { session, fleet, frames, add } = fixture()
+  await add('other')
+  frames.length = 0
+  fleet._makeClient = () => { throw new Error('attachment failed') }
+  const remove = fleet.removeServer.bind(fleet)
+  fleet.removeServer = async name => {
+    const result = await remove(name)
+    if (result.removed) {
+      // The first failed insertion is detached. Finish a second failed add
+      // before the first cleanup returns: the same name is again disk-only.
+      fleet.removeServer = remove
+      await add(name, 'project')
+    }
+    return result
+  }
+
+  await add('target')
+  assert.ok(session._diskOnlyMcpNames.has('target'), 'the name alone still matches the older cleanup')
+  assert.deepEqual(frames.map(f => [f.requestId, f.code ?? f.type]), [
+    [undefined, 'mcp_servers'],
+    ['project/target', 'MCP_SERVER_ADD_NOT_APPLIED'],
+    ['user/target', 'mcp_servers'],
+  ])
+  assert.deepEqual(frames[2].servers.map(s => s.name), ['other'])
+  assert.deepEqual([...saved.keys()], ['user/other', 'user/target', 'project/target'])
+})
+
 // Keep a detached client's shutdown pending. Both the session's removeServer
 // and the fleet's own addServer can be waiting on this same promise.
 function holdShutdown(fleet) {

@@ -101,7 +101,7 @@ for (const op of ['add', 'remove']) {
           assert.equal(sent[0].requestId, requestId)
           assert.equal(sent[0].servers[0].scope, 'user')
         } else {
-          assert.equal(sent.length, 0, 'the add broadcast is its acknowledgement')
+          assert.deepEqual(sent, [{ type: 'mcp_servers', sessionId: 's1', requestId, servers: [row] }])
         }
       }
     })
