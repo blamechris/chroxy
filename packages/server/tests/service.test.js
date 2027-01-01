@@ -26,6 +26,7 @@ import {
   stopService,
   getServiceStatus,
   getFullServiceStatus,
+  hasServiceOptions,
   parseWrapperExecTarget,
   parseWindowsWrapperExecTarget,
   probeServiceRuntime,
@@ -751,11 +752,34 @@ describe('service', () => {
       }
     })
 
-    it('resolves one unconditional executable and ignores service options', () => {
-      for (const settings of ['export A=1 NODE_OPTIONS="$(private-options)"', '. /options', 'unset NODE_OPTIONS']) {
-        const content = `${settings}\nexec >>log 2>&1\nexec /node --require /preload.cjs /tree/cli.js start\nif false; then\nexec /wrong/node /wrong/cli.js start\nfi`
+    it('uses the last exec target after shell setup and continued lines', () => {
+      for (const settings of [
+        'if [ -f x ]; then . x; fi',
+        'for x in a; do echo "$x"; done',
+        'while read x; do echo "$x"; done < f',
+        'export A=1 NODE_OPTIONS="$(private-options)"',
+        '. /options',
+        'unset NODE_OPTIONS',
+      ]) {
+        const content = `${settings}\nexec /old/node /old/cli.js start\nexec /node --require /preload.cjs \\\n/tree/cli.js start\nexec >>log 2>&1`
         assert.deepEqual(parseWrapperExecTarget(content), { nodePath: '/node', chroxyBin: '/tree/cli.js' })
       }
+      assert.equal(parseWrapperExecTarget('exec /node /tree/cli.js start\nexec "$NODE" "$CLI" start'), null)
+    })
+
+    it('detects Node options only before the CLI, including service job text', () => {
+      for (const text of [
+        'export NODE_OPTIONS="private"',
+        'exec /opt/bin/node --max-old-space-size=4096 /tree/cli.js start',
+        '"C:\\n\\node.exe" --max-old-space-size=4096 "C:\\x\\cli.js" start',
+        '<string>/opt/bin/node</string>\n<string>--require</string>',
+        'program = /opt/bin/node\narguments = {\n /opt/bin/node\n --require\n /tree/cli.js\n start\n}',
+      ]) assert.equal(hasServiceOptions(text), true, text)
+      for (const text of [
+        'exec /opt/bin/node /tree/cli.js start --no-supervisor',
+        '<string>/opt/bin/node</string><string>/tree/cli.js</string><string>start</string><string>--no-supervisor</string>',
+        'program = /opt/bin/node\narguments = {\n /opt/bin/node\n /tree/cli.js\n start\n --no-supervisor\n}',
+      ]) assert.equal(hasServiceOptions(text), false, text)
     })
 
     for (const plat of ['darwin', 'linux', 'win32']) {
@@ -791,7 +815,9 @@ describe('service', () => {
         ['//server/share/node.exe', 'C:/tree/cli.js'],
       ]
       for (const [nodePath, chroxyBin] of cases) {
-        assert.deepEqual(parseWindowsWrapperExecTarget(generateWindowsServiceWrapper({ nodePath, chroxyBin })), { nodePath, chroxyBin })
+        const wrapper = generateWindowsServiceWrapper({ nodePath, chroxyBin })
+        assert.deepEqual(parseWindowsWrapperExecTarget(wrapper), { nodePath, chroxyBin })
+        assert.deepEqual(parseWindowsWrapperExecTarget(wrapper.replace(`"${nodePath}" "${chroxyBin}"`, `"${nodePath}" --max-old-space-size=4096 "${chroxyBin}"`)), { nodePath, chroxyBin })
       }
       for (const line of ['"node" "cli.js" start', '"%NODE%" "cli.js" start >> "out" 2>> "err"', '"node" "cli.js" start >> "out" 2>> "err" & shutdown', '"unclosed "cli.js" start >> "out" 2>> "err"']) {
         assert.equal(parseWindowsWrapperExecTarget(line), null, line)

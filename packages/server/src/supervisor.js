@@ -1103,7 +1103,7 @@ export class Supervisor extends EventEmitter {
     if (this._shuttingDown) return
     this._shuttingDown = true
     this._probeAbort?.abort()
-    if (this._runtimeProbe) await this._runtimeProbe
+    if (this._runtimeProbe) await this._runtimeProbe.catch(() => {})
     if (this._heartbeatInterval) clearInterval(this._heartbeatInterval)
     if (this._restartTimer) clearTimeout(this._restartTimer)
     if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }

@@ -42,7 +42,7 @@ import { defaultDeps, deploy, parseArgs, POSTPONE_MAX_MS, REQUEST_SKEW_MS } from
 
 // Every case in this file. Bump it when you add one: a case that vanishes
 // should break the run rather than quietly shrink it.
-const MIN_CASES = 158
+const MIN_CASES = 161
 
 let pass = 0
 let fail = 0
@@ -560,6 +560,7 @@ await test('an owed rollback stays owed when its replacement version refuses', a
   eq(env.state().rollbackTo, A)
   eq(env.git.head, B, 'checkout matches the still-running daemon')
   eq(env.state().failedTarget, undefined)
+  eq(existsSync(env.path('pending-update.json')), false, 'a refused rollback must not offer the old commit')
 })
 
 await test('rollback after a failed forward deploy also checks its replacement', async () => {
@@ -571,6 +572,9 @@ await test('rollback after a failed forward deploy also checks its replacement',
   eq((await env.run()).outcome, 'refused-runtime')
   eq(kills(env).length, 1, 'only the previously validated forward signal')
   eq([env.daemon.commit, env.git.head, env.state().rollbackTo], [B, B, A])
+  eq(existsSync(env.path('pending-update.json')), false, 'a refused rollback is not a pending forward update')
+  assert(env.readLog().includes('The rollback sent no restart signal.'), 'accurate rollback refusal')
+  assert(!env.readLog().includes('This attempt stopped no running Chroxy server.'), 'the forward attempt already restarted the daemon')
 })
 
 await test('runtime commands clear ambient Node options and bound output and time', async () => {
@@ -635,6 +639,54 @@ await test('runtime changing between build and signal refuses without signalling
   eq((await env.run()).outcome, 'refused-runtime')
   eq(kills(env), [])
   eq([env.git.head, env.stamp().sha], [A, A])
+  eq(env.state().rollbackTo, undefined, 'a refused forward restart leaves no false rollback debt')
+})
+
+await test('a postpone arriving inside the final runtime probe prevents restart', async () => {
+  const env = makeEnv()
+  let probes = 0
+  env.onRun = (cmd, args) => {
+    if (cmd === env.runtime.exe && args.includes('--probe') && ++probes === 2) {
+      writeFileSync(env.path('deploy-postpone.json'), JSON.stringify({
+        target: B, until: new Date(env.t + 3600e3).toISOString(), requestedAt: new Date(env.t).toISOString(),
+      }))
+    }
+  }
+  eq((await env.run()).outcome, 'postponed')
+  eq(probes, 2, 'postpone arrived during the final probe')
+  eq(kills(env), [])
+  eq([env.git.head, env.stamp().sha, env.state().rollbackTo], [A, A, undefined])
+})
+
+await test('a daemon becoming busy inside the final runtime probe prevents restart', async () => {
+  const env = makeEnv()
+  let probes = 0
+  env.onRun = (cmd, args) => {
+    if (cmd === env.runtime.exe && args.includes('--probe') && ++probes === 2) env.daemon.idleFn = () => BUSY
+  }
+  eq((await env.run()).outcome, 'deferred-busy-after-build')
+  eq(kills(env), [])
+  eq([env.git.head, env.stamp().sha, env.state().rollbackTo], [A, A, undefined])
+})
+
+await test('service options and version-only notices log once across four repeated refusals', async () => {
+  for (const legacy of [false, true]) {
+    const env = makeEnv()
+    env.runtime.job = `program = ${env.runtime.exe}\nenvironment = {\n NODE_OPTIONS => private-options\n}\n`
+    if (legacy) {
+      env.runtime.preA = new Set([B])
+      env.runtime.buildVersion = 'v22.12.0'
+    } else env.runtime.probeOk = false
+    for (let i = 0; i < 4; i++) eq((await env.run()).outcome, 'refused-runtime')
+    const log = env.readLog()
+    eq(log.split('Node.js options set in the service are not checked').length - 1, 1)
+    eq(log.split('checked Node.js version only.').length - 1, legacy ? 1 : 0)
+    assert(!log.includes('private-options'), 'options values stay out of the log')
+    env.runtime.probeOk = true
+    env.runtime.buildVersion = 'v22.13.0'
+    eq((await env.run()).outcome, 'deployed')
+    eq(env.readLog().split('Node.js options set in the service are not checked').length - 1, 2, 'a new outcome logs its notice')
+  }
 })
 
 await test('owed rollback runtime refusal preserves bad tree for both up and down daemon', async () => {
@@ -668,10 +720,14 @@ await test('booted-out down daemon finishes the owed rollback build without a si
   writeFileSync(env.path('deploy-state.json'), JSON.stringify({ rollbackTo: A }))
   const run = env.deps.run
   env.deps.run = (cmd, args, opts) => cmd === 'launchctl' && args[0] === 'print' ? { status: 113 } : run(cmd, args, opts)
-  eq((await env.run()).outcome, 'rollback-manual-restart')
-  eq(env.git.head, A)
-  eq(kills(env), [])
-  eq(env.state().rollbackTo, A)
+  for (let i = 0; i < 3; i++) {
+    eq((await env.run()).outcome, 'rollback-manual-restart')
+    eq(env.git.head, A)
+    eq(kills(env), [])
+    eq(env.state().rollbackTo, A)
+  }
+  eq(env.calls.filter(c => c === BUILD).length, 1, 'the valid restored build is reused')
+  eq(env.readLog().trim().split('\n').length, 1, 'the repeated manual-restart outcome is logged once')
 })
 
 await test('up to date: exit 0, nothing mutated, deploy.log untouched, lock released', async () => {

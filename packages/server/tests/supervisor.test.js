@@ -1060,7 +1060,7 @@ describe('Supervisor', () => {
       child.simulateExit(0, 'SIGTERM')
     })
 
-    it('charges no deploy failure when SIGUSR2 preflight loses the existing child', async (t) => {
+    it('charges no deploy failure when SIGUSR2 preflight loses the existing child', { skip: process.platform === 'win32' }, async (t) => {
       const { supervisor } = setup()
       const events = ['SIGUSR2', 'SIGINT', 'SIGTERM', 'uncaughtException', 'unhandledRejection']
       const before = new Map(events.map(event => [event, process.listeners(event)]))
@@ -1126,6 +1126,18 @@ describe('Supervisor', () => {
   })
 
   describe('shutdown', () => {
+    it('finishes cleanup when aborting the runtime probe rejects', async () => {
+      const { supervisor } = setup()
+      supervisor._tunnel = supervisor._mockTunnel
+      supervisor._probeAbort = new AbortController()
+      supervisor._runtimeProbe = new Promise((resolve, reject) => {
+        supervisor._probeAbort.signal.addEventListener('abort', () => reject(new Error('probe aborted')))
+      })
+      await supervisor.shutdown('SIGTERM')
+      assert.equal(supervisor._mockTunnel.stop.mock.callCount(), 1)
+      assert.equal(supervisor._probeAbort.signal.aborted, true)
+    })
+
     it('sends shutdown to child and stops tunnel', async () => {
       const { supervisor } = setup()
       supervisor._tunnel = supervisor._mockTunnel

@@ -10,7 +10,7 @@ import { keeperScriptFor, probeRuntimeSync, RuntimeRefusedError } from './runtim
 
 export const SERVICE_OPTIONS_NOTICE = 'Node.js options set in the service are not checked'
 export function hasServiceOptions(content) {
-  return /\bNODE_OPTIONS\b|(?:^|\s)--[a-z]/m.test(content)
+  return /\bNODE_OPTIONS\b|[\\/]node(?:js)?(?:\.exe)?["']?(?:\s+|<\/string>\s*<string>)["']?--?[a-z]/i.test(content)
 }
 
 const SERVICE_LABEL = 'com.chroxy.server'
@@ -561,12 +561,10 @@ function literalShellWord(word) {
 }
 
 export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = {}) {
-  let target = null, depth = 0
-  for (const raw of String(content).split(/\r?\n/)) {
+  let target = null
+  for (const raw of String(content).replace(/\\\r?\n/g, '').split(/\r?\n/)) {
     const line = raw.trim()
-    if (/^(?:fi|done|esac)\b/.test(line)) { depth = Math.max(0, depth - 1); continue }
-    if (/^(?:if|for|while|until|case)\b/.test(line)) { depth++; continue }
-    if (depth || !/^exec\s/.test(line) || /^exec\s+[<>]/.test(line)) continue
+    if (!/^exec\s/.test(line) || /^exec\s+(?:\d*[<>])/.test(line)) continue
     const command = line.replace(/^exec\s+/, '')
     const first = command.match(/^(?:'[^']*'|"[^"]*"|\\.|[^\s'"])+/)?.[0]
     const cli = command.match(/\s+((?:'[^']*'|"[^"]*"|[^\s])+)[ \t]+start(?:\s|$)/)?.[1]
@@ -583,7 +581,7 @@ export function parseWindowsWrapperExecTarget(content) {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim()
     if (!line.startsWith('"')) continue
-    const match = line.match(/^"([^"\r\n]+)"[ \t]+"([^"\r\n]+)"[ \t]+start(?:[ \t]+--[\w-]+(?:=[\w.:-]+)?)*[ \t]+>>[ \t]+"[^"\r\n]+"[ \t]+2>>[ \t]+"[^"\r\n]+"$/)
+    const match = line.match(/^"([^"\r\n]+)"(?:[ \t]+--?[a-zA-Z][\w-]*(?:=[\w.:/\\-]+)?)*[ \t]+"([^"\r\n]+)"[ \t]+start(?:[ \t]+--[\w-]+(?:=[\w.:-]+)?)*[ \t]+>>[ \t]+"[^"\r\n]+"[ \t]+2>>[ \t]+"[^"\r\n]+"$/)
     if (!match || /[%!^]/.test(match[1] + match[2]) ||
       !isAbsoluteServiceTarget(match[1], 'win32') || !isAbsoluteServiceTarget(match[2], 'win32')) return null
     return { nodePath: match[1], chroxyBin: match[2] }

@@ -523,6 +523,7 @@ async function deployOnce(opts, d, meta) {
 
   // deploy.log gets one line per EVENT. `key` dedupes a repeating event (the
   // same deferral on every ten-minute tick) against the previous logged key.
+  const runtimeNotices = new Set()
   function event(msg, { range = null, key = null, force = false } = {}) {
     const line = range ? `${range} ${msg}` : msg
     d.log(line)
@@ -538,8 +539,11 @@ async function deployOnce(opts, d, meta) {
       fs.mkdirSync(dirname(p.log), { recursive: true })
       // One event per line: a multi-line reason (an npm error tail) is folded
       // so deploy.log stays greppable by timestamp.
-      const flat = String(msg).trim().split(/\s*\n\s*/).filter(Boolean).join(' | ')
-      fs.appendFileSync(p.log, `${iso()} ${range || '-'} ${flat}\n`)
+      for (const message of [...runtimeNotices, msg]) {
+        const flat = String(message).trim().split(/\s*\n\s*/).filter(Boolean).join(' | ')
+        fs.appendFileSync(p.log, `${iso()} ${range || '-'} ${flat}\n`)
+      }
+      runtimeNotices.clear()
     } catch { /* a log that cannot be written must not abort a deploy */ }
   }
   // A deferral that never ends (a leaked background agent, an always-open shell
@@ -749,7 +753,8 @@ async function deployOnce(opts, d, meta) {
       if (!target) return { ok: false, code: 'wrapper-unparseable', wrapper }
     }
     if (optionsUnchecked && !optionsNoticeLogged) {
-      event(SERVICE_OPTIONS_NOTICE, { key: state.lastKey, force: true })
+      d.log(SERVICE_OPTIONS_NOTICE)
+      runtimeNotices.add(SERVICE_OPTIONS_NOTICE)
       optionsNoticeLogged = true
     }
     const launch = { exe: target.nodePath, spawnSync: runtimeRun }
@@ -760,7 +765,9 @@ async function deployOnce(opts, d, meta) {
     if (!entry.stdout.trim()) {
       const report = probeNodeVersionSync(launch)
       if (report.ok && !legacyNoticeLogged) {
-        event(`runtime: target ${short(desired)} contains no state-keeper.js; checked Node.js version only.`, { key: state.lastKey, force: true })
+        const notice = `runtime: target ${short(desired)} contains no state-keeper.js; checked Node.js version only.`
+        d.log(notice)
+        runtimeNotices.add(notice)
         legacyNoticeLogged = true
       }
       return report
@@ -830,10 +837,10 @@ async function deployOnce(opts, d, meta) {
    * ok:false with signalled:true is a LOCAL failure (never the tunnel's fault).
    */
   async function restartAndVerify(desired, prevPid, { tolerateSignalFailure, beforeSignal }) {
-    const ready = await beforeSignal()
-    if (ready.result) return { ok: false, signalled: false, beforeSignalResult: ready.result }
     const runtime = probeReplacement(desired)
     if (!runtime.ok) return { ok: false, signalled: false, refusedRuntime: runtime }
+    const ready = await beforeSignal()
+    if (ready.result) return { ok: false, signalled: false, beforeSignalResult: ready.result }
     prevPid = ready.prevPid
     const sig = signalDaemon()
     if (!sig.ok && !tolerateSignalFailure) return { ok: false, signalled: false, reason: sig.reason }
@@ -1145,10 +1152,16 @@ async function deployOnce(opts, d, meta) {
       // A rollback's range reads bad..good, not good..good.
       const range = isForward ? rangeOf(head, want) : rangeOf(fwdTarget || pre.commit || head, want)
 
+      const runtimeRefusal = report => {
+        const text = formatRuntimeRefusal(report, 'deploy')
+        return !isForward && initiator === 'forward'
+          ? text.replace('This attempt stopped no running Chroxy server.', 'The rollback sent no restart signal.')
+          : text
+      }
       function refuseRuntime(report, prefix = '') {
-        const why = `${prefix ? prefix + ' ' : ''}${formatRuntimeRefusal(report, 'deploy')}`
+        const why = `${prefix ? prefix + ' ' : ''}${runtimeRefusal(report)}`
         const owedNote = !isForward ? ` Rollback to ${short(want)} is still owed.${initiator === 'forward' ? ' The running server failed its health check.' : ''}` : ''
-        pendingWant = { reason: 'unknown', target: fwdTarget || want, from: old || pre.commit }
+        if (isForward) pendingWant = { reason: 'unknown', target: fwdTarget || want, from: old || pre.commit }
         deferral(`refused-runtime: ${why}${owedNote}`, { range, key: `runtime:${want}:${report.exe}:${report.code}`, reasons: why + owedNote })
         return { exitCode: 1, outcome: 'refused-runtime' }
       }
@@ -1187,7 +1200,9 @@ async function deployOnce(opts, d, meta) {
       // down daemon, then leave the existing manual-restart outcome in charge.
       const bootedOut = !isForward && pre.kind === 'down' && runtime.code === 'service-unresolved'
       if (!runtime.ok && !bootedOut) return refuseRuntime(runtime)
-      const built = convergeTree(want, { allowReset: !isForward })
+      const stamp = bootedOut ? readStamp() : null
+      const alreadyRestored = bootedOut && gitOut(['rev-parse', 'HEAD']) === want && stamp?.sha === want && stamp.lockHash === computeLockHash()
+      const built = alreadyRestored ? { ok: true } : convergeTree(want, { allowReset: !isForward })
       if (built.refusedRuntime) return refuseRuntime(built.refusedRuntime, built.reason)
       if (!built.ok) {
         if (built.refused) {
@@ -1219,7 +1234,7 @@ async function deployOnce(opts, d, meta) {
       if (heldAfterBuild) return heldAfterBuild
 
       if (bootedOut) {
-        event(`restored checkout to ${short(want)}; service is not loaded, no signal sent. Rollback stays owed until a manual restart.`, { range })
+        event(`restored checkout to ${short(want)}; service is not loaded, no signal sent. Rollback stays owed until a manual restart.`, { range, key: `rollback-manual-restart:${want}` })
         return { exitCode: 1, outcome: 'rollback-manual-restart' }
       }
       const v = await restartAndVerify(want, pre.pid ?? null, {
@@ -1277,7 +1292,7 @@ async function deployOnce(opts, d, meta) {
           const back = convergeTree(restore, { allowReset: true })
           if (!back.ok) {
             if (isForward) setRollbackTo(old)
-            event(`ROLLBACK-FAILED after runtime refusal: ${formatRuntimeRefusal(v.refusedRuntime, 'deploy')} Restoring the checkout failed: ${back.reason}. Rollback to ${short(isForward ? old : want)} stays owed.`, { range })
+            event(`ROLLBACK-FAILED after runtime refusal: ${runtimeRefusal(v.refusedRuntime)} Restoring the checkout failed: ${back.reason}. Rollback to ${short(isForward ? old : want)} stays owed.`, { range })
             return { exitCode: 1, outcome: 'rollback-failed' }
           }
         }
