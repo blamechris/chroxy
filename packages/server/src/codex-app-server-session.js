@@ -74,7 +74,7 @@ const MAX_MCP_RESULT_CHARS = 10_000
 const MAX_ENDED_NATIVE_TURN_IDS = 32
 
 // #10325: cap on the turns the daemon gave up on that codex may still be running.
-const MAX_ABANDONED_NATIVE_TURNS = 8
+const MAX_ABANDONED_NATIVE_TURNS = MAX_ENDED_NATIVE_TURN_IDS
 
 // #8752: cap on the sub-agent threads whose cumulative token totals are tracked
 // (`_childBaselines`). Oldest-touched is evicted first; a delegating run spawns a
@@ -1017,7 +1017,7 @@ export class CodexAppServerSession extends BaseSession {
   _observeAfterNativeEnd(turnId = null) {
     if (this._abandonedNativeTurn) {
       if (!turnId || this._abandonedNativeTurn.turnId !== turnId) return
-      this._dropAbandonedThrough(this._abandonedNativeTurn)
+      this._forgetAbandonedThrough(turnId)
     }
     this._observeNativeSettings()
   }
@@ -1563,7 +1563,10 @@ export class CodexAppServerSession extends BaseSession {
       dispatchedTurn.settleAdmission(admission)
       // A timeout or completion may already have drained the next queued turn.
       // Report this RPC outcome, but never fail that newer turn.
-      if (this._activeTurn !== dispatchedTurn) return
+      if (this._activeTurn !== dispatchedTurn) {
+        if (refused) this._removeAbandoned(dispatchedTurn) // it never ran
+        return
+      }
       // Only an explicit native refusal proves this turn did not start.
       // A transport loss must keep its uncertainty visible to every caller.
       this._failTurn(
@@ -1870,24 +1873,40 @@ export class CodexAppServerSession extends BaseSession {
     const tlog = this._log || log
     if (method === 'turn/completed') {
       this._noteNativeTurnEnded(turnId)
-      if (isAbandoned) this._dropAbandonedThrough(abandoned)
     } else if (method === 'error' && isAbandoned && !this._codexWillRetry(params, this._errorPayload(params))) {
       // Terminal: the `turn/completed` that follows is a straggler too.
       this._noteNativeTurnEnded(turnId)
-      this._dropAbandonedThrough(abandoned)
     }
     tlog.debug(`codex app-server ${method} for turn ${turnId}, not the open turn ${t.turnId ?? '(unacknowledged)'} — ignored`)
     return true
   }
 
   // #10325 — codex runs a thread's turns in order, so when an abandoned turn
-  // ends, every older abandoned turn has ended too: forget them with it.
-  _dropAbandonedThrough(turn) {
+  // ends, every older abandoned turn has ended too, and a turn listed twice
+  // (codex's activity reopened it, then it was abandoned again) is gone in full:
+  // forget them all, remembering the older ids as ended.
+  _forgetAbandonedThrough(turnId) {
+    const list = this._abandonedNativeTurns
+    const last = list.findLastIndex((a) => a.turnId === turnId)
+    if (last < 0) return
+    for (const older of list.splice(0, last + 1)) {
+      if (older.turnId && older.turnId !== turnId) this._noteNativeTurnEnded(older.turnId)
+    }
+    this._abandonedNativeTurn = list.at(-1) ?? null
+  }
+
+  // #10325 — the open turn ended natively, so the turns before it have too.
+  _clearAbandoned() {
+    const list = this._abandonedNativeTurns.splice(0)
+    this._abandonedNativeTurn = null
+    for (const a of list) if (a.turnId) this._noteNativeTurnEnded(a.turnId)
+  }
+
+  // #10325 — a turn the daemon gave up on that codex then refused never ran.
+  _removeAbandoned(turn) {
     const i = this._abandonedNativeTurns.indexOf(turn)
     if (i < 0) return
-    for (const older of this._abandonedNativeTurns.splice(0, i + 1)) {
-      if (older !== turn) this._noteNativeTurnEnded(older.turnId)
-    }
+    this._abandonedNativeTurns.splice(i, 1)
     this._abandonedNativeTurn = this._abandonedNativeTurns.at(-1) ?? null
   }
 
@@ -1900,6 +1919,7 @@ export class CodexAppServerSession extends BaseSession {
     if (this._endedNativeTurnIds.size > MAX_ENDED_NATIVE_TURN_IDS) {
       this._endedNativeTurnIds.delete(this._endedNativeTurnIds.values().next().value)
     }
+    this._forgetAbandonedThrough(turnId)
   }
 
   /**
@@ -2583,10 +2603,23 @@ export class CodexAppServerSession extends BaseSession {
     this._activeTurn = null
     this._endTurnAbort()
     this._clearMessageState()
-    if (nativeEnded) this._observeAfterNativeEnd(turnId)
+    if (nativeEnded) {
+      // A turn codex ran and ended: the ones before it have ended too. (A refusal
+      // names no turn, and says nothing about the earlier ones.)
+      if (turnId) this._clearAbandoned()
+      this._observeAfterNativeEnd(turnId)
+    }
     else if (t) {
-      this._abandonedNativeTurns.push(t)
-      if (this._abandonedNativeTurns.length > MAX_ABANDONED_NATIVE_TURNS) this._abandonedNativeTurns.shift()
+      const list = this._abandonedNativeTurns
+      if (t.turnId) for (let i = list.length - 1; i >= 0; i -= 1) if (list[i].turnId === t.turnId) list.splice(i, 1)
+      list.push(t)
+      // Past the cap the oldest is forgotten. A known id goes to the ended set
+      // (which holds as many), so its stragglers are still dropped; one whose id
+      // is still unknown is the known residual.
+      if (list.length > MAX_ABANDONED_NATIVE_TURNS) {
+        const evicted = list.shift()
+        if (evicted.turnId) this._noteNativeTurnEnded(evicted.turnId)
+      }
       this._abandonedNativeTurn = t
     }
     this._maybeDequeue()
