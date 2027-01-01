@@ -774,11 +774,6 @@ export const AUDITED_SINKS = [
     reason: "Lifecycle config supplies only validated -c pairs; the only remaining variable is repoDir consumed by -C, followed by literal worktree-list options.",
   },
   {
-    file: "session-manager.js",
-    match: "execFileSync(GIT, args, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
-    reason: "The removal args contain validated -c pairs, -C repoDir worktree remove, optional --force, and a deterministic absolute worktreePath accepted at creation or exact-matched on restore. repoDir is consumed by -C.",
-  },
-  {
     file: "utils/git-repo.js",
     match: "execFileSync(GIT, [...gitConfig.args, '-C', dir, 'rev-parse', '--git-dir'], { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
     reason: "gitConfig.args contains validated -c pairs; dir is always the required argument of -C, followed by literal rev-parse --git-dir. The browser checks its directory policy; creation uses the validated session cwd.",
