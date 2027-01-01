@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - A git worktree of an approved main folder is trusted at launch without another prompt when every Claude file it would load matches what was approved. Repositories whose settings run commands (hooks, plugins or MCP servers) get no automatic trust, and neither do worktrees on Windows. Existing main folders need one new approval to include their worktrees. The dashboard and app say why a worktree is not trusted, and can stop trusting a worktree or its main folder. See `docs/folder-trust-copies.md` (#10311).
-- Control Room → Failed restores: each entry can be archived or acknowledged, all unrecoverable ones can be archived together, and **Start a new thread** opens a new session in the same folder. The old transcript is sent only if you tick the box. A row says when automatic archiving stopped because the archive is full (#10289, #10301, #10293).
+- Control Room → Failed restores: each entry can be archived or acknowledged, all unrecoverable ones can be archived together, and **Start a new thread** opens a new session in the same folder (not available for a session that used a worktree). The old transcript is sent only if you tick the box. A row says when automatic archiving stopped because the archive is full (#10289, #10301, #10293).
 - A stopped isolated preview daemon can be restarted on its own preview home; restart revalidates its configuration and filesystem safety checks first (#9758).
 - Optional `notifications.sessionSignals.watchedMailboxDirs` sends metadata-only Gmail alerts for new mailbox notes, silently baselines existing notes, and prevents repeats across restarts without reading note contents.
 - `chroxy isolation release --only <path>` releases just that folder's registration and keeps descendants registered. Without `--only`, release still includes registrations beneath the folder (#10172).
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Folder trust: a folder is reviewed only when every name in the paths it uses can be read in one way. On Linux, a project whose path uses the decomposed form of an accent can no longer be trusted, even if it was before; renaming the folder fixes it. Nothing changes on a standard macOS disk (#10342).
+- Folder trust: a folder is reviewed only when every name in the paths it uses can be read in one way. A project whose path has a name that is not valid text, or uses the decomposed form of an accent on a disk that keeps the two forms apart (such as Linux), can no longer be trusted, even if it was before; renaming the folder fixes it. Accented names on a standard macOS disk are not affected (#10342).
 - Attachments sent to a provider that cannot take them (BYOK, ACP, Gemini and Codex exec sessions) are refused before the turn runs, with "This provider does not support attachments.", instead of being dropped (#10336).
 - Edit on a queued follow-up is offered only for a message this client sent without files, and it never replaces a draft that has attachments. Other queued messages can still be cancelled (#10334).
 
@@ -36,7 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The phone app shows the server's own count of sessions that could not be restored, and drops that summary after a reconnect when it no longer applies (#9956, #10322).
 - The dashboard retries a failed save of its chat cache with the newest state, and also saves when a message changes without a new one arriving (#10333).
 - Opening a file with Quick Open cancels a file still being opened from chat, so a late reply no longer replaces it (#9750).
-- Dismissing a dashboard notification moves keyboard focus to the next one, or back to where it was, and right-click menus open above notifications (#9751).
+- Dismissing a dashboard notification with the keyboard moves focus to the next one, or back to where it was, and right-click menus open above notifications (#9751).
+- The dashboard's MCP panel clears its open forms and confirmations when you switch sessions, shows which session an add targets, and keeps late MCP errors with the session they belong to (#10256, #10268).
+- A file opened from dashboard chat stays with its own session when you switch sessions, and opening the same file again at another line scrolls to that line (#10258, #10261).
+- A BYOK sub-agent Task no longer hangs when its sub-agent is destroyed mid-turn; it returns an interrupted result with any partial output (#10257).
+- A Codex session offers native resume only after its verified model and effort settings have been saved (#10265).
 - The dashboard's New Session dialog closes only when the server echoes its request id, even after eight other creates, and stages its first-message draft only in the session returned for that request; switching to an unrelated session leaves the dialog and pending draft alone.
 - The dashboard's New Session dialog immediately offers a retry when its create request could not be sent, instead of waiting on a request that never reached the server.
 - MCP trust, tool permission and user question requests no longer arm a timeout after a synchronous prompt listener destroys the permission manager or settles the request. Cancellation during the prompt event also skips the timeout (#10297).
