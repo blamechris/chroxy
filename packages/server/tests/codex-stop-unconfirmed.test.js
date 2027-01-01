@@ -1,6 +1,7 @@
 import { it } from 'node:test'
 import assert from 'node:assert/strict'
 import { CodexAppServerSession, TURN_START_ADMISSION_DEADLINE_MS as DEADLINE } from '../src/codex-app-server-session.js'
+import { CodexAppServerClient } from '../src/codex-app-server-client.js'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 function boot(tc) {
@@ -328,19 +329,109 @@ it('a failed interrupt permits an explicit Stop retry on the same native id', as
   assert.equal(h.interrupts().length, 3, 'automatic late adoption/reply remains deduplicated')
 })
 
-it('overlapping explicit Stops send at most one interrupt at a time', async tc => {
+for (const transport of ['stub', 'JSON-RPC']) {
+  it(`explicit Stop retries an unanswered interrupt during continued activity (${transport})`, async tc => {
+    const h = boot(tc)
+    const first = h.send('A')
+    h.replies[0].resolve({ turn: { id: 'native-A' } })
+    await first
+    const requests = [], replies = []
+    if (transport === 'JSON-RPC') {
+      const client = new CodexAppServerClient()
+      client._write = frame => requests.push(frame)
+      h.s._client = client
+    } else {
+      h.s._client.request = (method, params) => {
+        requests.push({ method, params })
+        const reply = Promise.withResolvers()
+        replies.push(reply)
+        return reply.promise
+      }
+      tc.after(() => replies.forEach(r => r.resolve({})))
+    }
+    let firstSettled = false
+    const stop1 = h.s.interrupt()
+    stop1.then(() => { firstSettled = true })
+    for (let minute = 0; minute < 10; minute++) {
+      tc.mock.timers.tick(60_000)
+      h.note('item/agentMessage/delta', 'native-A', { delta: 'still running' })
+      await tick()
+    }
+    const stop2 = h.s.interrupt()
+    assert.deepEqual(requests.map(r => r.params), Array(2).fill({ threadId: 'thread', turnId: 'native-A' }))
+    assert.equal(h.s._turnInterruptRequests.size, 0, 'explicit requests must not block automatic requests')
+    if (transport === 'JSON-RPC') {
+      h.s._client._onData(JSON.stringify({ jsonrpc: '2.0', id: requests[1].id, result: {} }) + '\n')
+    } else replies[1].resolve({})
+    await stop2
+    assert.equal(firstSettled, false, 'the second Stop only awaits its own response')
+    await h.s.destroy()
+    replies[0]?.resolve({})
+    await stop1
+  })
+}
+
+it('automatic interrupts share one in-flight RPC and suppress resends after success', async tc => {
   const h = boot(tc)
-  const first = h.send('A')
-  h.replies[0].resolve({ turn: { id: 'native-A' } })
-  await first
-  const pending = Promise.withResolvers()
-  h.s._client.request = (method, params) => { h.requests.push({ method, params }); return pending.promise }
-  const stop1 = h.s.interrupt()
-  const stop2 = h.s.interrupt()
+  const reply = Promise.withResolvers()
+  tc.after(() => reply.resolve({}))
+  h.s._client.request = (method, params) => { h.requests.push({ method, params }); return reply.promise }
+  const first = h.s._requestTurnInterrupt('native-A')
+  const second = h.s._requestTurnInterrupt('native-A')
   assert.equal(h.interrupts().length, 1)
-  pending.resolve({})
-  await Promise.all([stop1, stop2])
+  reply.resolve({})
+  assert.deepEqual(await Promise.all([first, second]), [true, true])
+  await h.s._requestTurnInterrupt('native-A')
+  assert.equal(h.interrupts().length, 1)
 })
+
+it('an unanswered explicit Stop does not block an automatic interrupt', async tc => {
+  const h = boot(tc)
+  const replies = [Promise.withResolvers(), Promise.withResolvers()]
+  tc.after(() => replies.forEach(r => r.resolve({})))
+  h.s._client.request = (method, params) => {
+    h.requests.push({ method, params })
+    return replies[h.interrupts().length - 1].promise
+  }
+  const explicit = h.s._requestTurnInterrupt('native-A', { explicit: true })
+  const automatic = h.s._requestTurnInterrupt('native-A')
+  assert.equal(h.interrupts().length, 2)
+  replies[0].resolve({})
+  await explicit
+  assert.equal(h.s._turnInterruptRequests.size, 1, 'explicit completion cannot retire the automatic request')
+  const overlapping = h.s._requestTurnInterrupt('native-A')
+  assert.equal(h.interrupts().length, 2)
+  replies[1].resolve({})
+  await Promise.all([automatic, overlapping])
+})
+
+for (const ending of ['active completion', 'abandoned completion', 'newer abandoned completion', 'destroy']) {
+  it(`${ending} retires an unanswered automatic interrupt`, async tc => {
+    const h = boot(tc)
+    const first = h.send('A')
+    h.replies[0].resolve({ turn: { id: 'native-A' } })
+    await first
+    const reply = Promise.withResolvers()
+    tc.after(() => reply.resolve({}))
+    const request = h.s._client.request
+    h.s._client.request = (method, params) => method === 'turn/interrupt' ? reply.promise : request(method, params)
+    const interrupt = h.s._requestTurnInterrupt('native-A')
+    assert.equal(h.s._turnInterruptRequests.size, 1)
+    if (ending.includes('abandoned')) h.s._failTurn('result timeout')
+    if (ending === 'newer abandoned completion') {
+      const second = h.send('B')
+      h.replies[1].resolve({ turn: { id: 'native-B' } })
+      await second
+      h.s._failTurn('result timeout')
+      h.ended('native-B')
+    } else if (ending === 'destroy') await h.s.destroy()
+    else h.ended('native-A')
+    assert.equal(h.s._turnInterruptRequests.size, 0)
+    reply.resolve({})
+    await interrupt
+    assert.equal(h.s._turnInterruptRequests.size, 0)
+  })
+}
 
 // D4: ambiguity is withheld only while Stop's bounded identity hold is live.
 it('ambiguous older timed-out activity resumes after the Stop hold expires', async tc => {

@@ -1912,6 +1912,7 @@ export class CodexAppServerSession extends BaseSession {
     const last = list.findLastIndex((a) => a.turnId === turnId)
     if (last < 0) return false
     for (const older of list.splice(0, last + 1)) {
+      this._turnInterruptRequests.delete(older.turnId)
       this._releaseStopIdHold(older)
       if (older.turnId && older.turnId !== turnId) this._noteNativeTurnEnded(older.turnId)
     }
@@ -1953,23 +1954,28 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   async _requestTurnInterrupt(turnId, { explicit = false } = {}) {
-    // Automatic late-adoption/reply paths deduplicate successful requests by id
-    // (#10352). A fresh Stop always retries, with at most one RPC in flight.
+    // Only automatic late-adoption/reply paths share in-flight requests.
+    // A fresh Stop sends its own RPC even if another reply never arrives.
     const pending = this._turnInterruptRequests
-    if (pending.has(turnId)) return pending.get(turnId)
+    if (!explicit && pending.has(turnId)) return pending.get(turnId)
     const sent = this._interruptedNativeTurnIds
     if (!explicit && sent.has(turnId)) return true
-    sent.add(turnId)
-    if (sent.size > MAX_ENDED_NATIVE_TURN_IDS) sent.delete(sent.values().next().value)
     let request
     try { request = this._client.request('turn/interrupt', { threadId: this._threadId, turnId }) }
     catch (err) { request = Promise.reject(err) }
-    const outcome = Promise.resolve(request).then(() => true, err => {
-      sent.delete(turnId)
+    const outcome = Promise.resolve(request).then(() => {
+      if (!this._destroying && !this._endedNativeTurnIds.has(turnId)) {
+        sent.add(turnId)
+        if (sent.size > MAX_ENDED_NATIVE_TURN_IDS) sent.delete(sent.values().next().value)
+      }
+      return true
+    }, err => {
       ;(this._log || log).debug(`turn/interrupt failed: ${err.message}`)
       return false
-    }).finally(() => pending.delete(turnId))
-    pending.set(turnId, outcome)
+    }).finally(() => {
+      if (pending.get(turnId) === outcome) pending.delete(turnId)
+    })
+    if (!explicit) pending.set(turnId, outcome)
     return outcome
   }
 
@@ -2028,6 +2034,7 @@ export class CodexAppServerSession extends BaseSession {
   // now forgotten, with the abandoned turns older than it).
   _noteNativeTurnEnded(turnId) {
     if (typeof turnId !== 'string' || turnId === '') return false
+    this._turnInterruptRequests.delete(turnId)
     this._endedNativeTurnIds.delete(turnId)
     this._endedNativeTurnIds.add(turnId)
     if (this._endedNativeTurnIds.size > MAX_ENDED_NATIVE_TURN_IDS) {
@@ -3433,6 +3440,7 @@ export class CodexAppServerSession extends BaseSession {
 
   async destroy() {
     this._destroying = true
+    this._turnInterruptRequests.clear()
     this._releaseAllStopIdHolds()
     this._activeTurn?.settleAdmission?.()
     this._starting = false
