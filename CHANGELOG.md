@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Messages whose delivery cannot be confirmed now show a note in the dashboard and app, until a reply arrives or the turn ends. Stopping a message before confirmation does not show a delivery warning (#10324).
+- Messages whose delivery cannot be confirmed now show a note in the dashboard and app until their reply starts or the session is idle again. Stopping before confirmation shows no delivery warning; after confirmation has timed out, Stop alone cannot clear the note (#10324).
 - In Codex sessions, a late reply from a turn that already timed out, or whose start was not confirmed, no longer ends or fails the next turn. It still can when Codex never reported which turn either message belongs to, or after more than 64 turns in a row timed out with none finishing (#10325).
 
 ## [0.11.19] - 2027-01-01

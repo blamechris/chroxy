@@ -84,7 +84,6 @@ export {
   isDeliveryUncertain,
   uncertainDeliveryIds,
   resolveUncertainDeliveries,
-  resolveUncertainDeliveriesFromHistory,
   UNCERTAIN_DELIVERY_NOTICE,
   MAX_INPUT_DELIVERY_RECORDS,
 } from './input-delivery'

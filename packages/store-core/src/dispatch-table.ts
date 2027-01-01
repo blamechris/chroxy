@@ -3306,8 +3306,7 @@ export function runDispatch<S extends DispatchSessionBase>(
       && (type !== 'session_activity' || (typeof msg.sessionId === 'string' && msg.isBusy === false))) {
       adapter.updateSession(sessionId, ss => {
         if (!hasUnresolvedUncertainDeliveries(ss.inputDeliveries)) return {}
-        const inputDeliveries = resolveUncertainDeliveries(ss.inputDeliveries, ss.messages, msg,
-          ss.pendingClientMessageId, new Set(ss.queuedMessages?.flatMap(q => q.clientMessageId ? [q.clientMessageId] : [])))
+        const inputDeliveries = resolveUncertainDeliveries(ss.inputDeliveries, msg)
         return inputDeliveries === ss.inputDeliveries ? {} : { inputDeliveries } as Partial<S>
       })
     }

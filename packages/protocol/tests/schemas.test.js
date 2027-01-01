@@ -3462,6 +3462,16 @@ describe('@chroxy/protocol schemas', () => {
         }).success)
       })
 
+      it('ServerStreamStartSchema preserves a bounded optional clientMessageId', async () => {
+        const { ServerStreamStartSchema } = await import('../src/schemas/server.ts')
+        const base = { type: 'stream_start', messageId: 'response-1' }
+        const parsed = ServerStreamStartSchema.parse({ ...base, clientMessageId: 'x'.repeat(128) })
+        assert.equal(parsed.clientMessageId, 'x'.repeat(128))
+        assert.ok(!ServerStreamStartSchema.safeParse({ ...base, clientMessageId: 'x'.repeat(129) }).success)
+        assert.ok(!ServerStreamStartSchema.safeParse({ ...base, clientMessageId: 123 }).success)
+        assert.ok(ServerStreamStartSchema.safeParse({ ...base, thinking: true }).success)
+      })
+
       it('ServerStreamStartSchema carries the #8518 thinkingPrecedes ordering hint, and still validates without it', async () => {
         const { ServerStreamStartSchema, ServerMessageSchema } = await import('../src/schemas/server.ts')
         const base = { type: 'stream_start', messageId: 'm1-thinking-0', thinking: true }

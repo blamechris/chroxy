@@ -119,59 +119,28 @@ export function hasUnresolvedUncertainDeliveries(records: InputDeliveryMap | und
 }
 
 /**
- * A provisional send earns resolution only from its own client id or output located
- * after it. Unseen output can belong to an older turn opening another response item.
- * Final uncertainty can also settle at a turn boundary or authoritative idle snapshot.
- * The acknowledgement and retry safety remain unchanged.
+ * Only an exact live client id proves this input produced output. Transcript
+ * positions and replayed rows cannot identify which turn produced a response.
+ * Authoritative idle state settles every final uncertain send in the session,
+ * while provisional sends and deliberate Stop acknowledgements stay untouched.
  */
 export function resolveUncertainDeliveries(
   records: InputDeliveryMap | undefined,
-  messages: ReadonlyArray<{ id: string; type: string }>,
   event: Record<string, unknown>,
-  pendingClientMessageId?: string | null,
-  queuedIds?: ReadonlySet<string>,
 ): InputDeliveryMap | undefined {
-  if (!hasUnresolvedUncertainDeliveries(records)) return records
-  const correlated = typeof event.clientMessageId === 'string' ? event.clientMessageId : undefined
-  const eventIndex = typeof event.messageId === 'string' ? messages.findIndex(m => m.id === event.messageId) : -1
-  const precedesId = (event.thinkingPrecedes as { messageId?: unknown } | null)?.messageId
-  const precedesIndex = typeof precedesId === 'string' ? messages.findIndex(m => m.id === precedesId) : -1
-  // Thinking belongs before the named response, even when its own row was appended later.
-  const locatedIndex = precedesIndex >= 0 ? precedesIndex : eventIndex
-  let boundary = correlated ? messages.findIndex(m => m.id === correlated) : locatedIndex
-  if (correlated && boundary < 0) return records
-  if (boundary < 0) boundary = messages.length - 1
-  const finalOnly = event.type === 'history_replay_end' || event.type === 'session_activity'
+  if (!hasUnresolvedUncertainDeliveries(records) || event.replayed === true || typeof event.historySeq === 'number') return records
+  const clientMessageId = typeof event.clientMessageId === 'string' ? event.clientMessageId : undefined
+  const idle = event.type === 'agent_idle' || (event.type === 'session_activity' && event.isBusy === false)
+  if (!clientMessageId && !idle) return records
   let next = records!
-  for (let i = 0; i <= boundary; i++) {
-    const m = messages[i]!
-    const record = records![m.id]
-    if (m.type !== 'user_input' || !record || record.status !== 'uncertain' || record.delivery !== 'unknown'
-      || record.uncertainResolved || queuedIds?.has(m.id)) continue
-    const tiedToSend = correlated === m.id || locatedIndex > i
-    if (record.reason === 'admission_pending' && (finalOnly || !tiedToSend)) continue
-    // A trailing idle event may belong to the previous turn; the idle activity
-    // snapshot, unlike this event, states that the session has no running turn.
-    if (event.type === 'agent_idle' && m.id === pendingClientMessageId && !tiedToSend) continue
+  for (const id in records) {
+    const record = records[id]!
+    if (record.status !== 'uncertain' || record.delivery !== 'unknown' || record.uncertainResolved) continue
+    if (idle ? !isDeliveryUncertain(record) : id !== clientMessageId) continue
     if (next === records) next = { ...records }
-    next[m.id] = { ...record, uncertainResolved: true }
+    next[id] = { ...record, uncertainResolved: true }
   }
   return next
-}
-
-/** Reconcile only after the replay's authoritative transcript has replaced its old prefix. */
-export function resolveUncertainDeliveriesFromHistory(
-  records: InputDeliveryMap | undefined,
-  messages: ReadonlyArray<{ id: string; type: string }>,
-): InputDeliveryMap | undefined {
-  if (!hasUnresolvedUncertainDeliveries(records)) return records
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const row = messages[i]!
-    if (row.type === 'response' || row.type === 'error' || row.type === 'result') {
-      return resolveUncertainDeliveries(records, messages, { type: 'history_replay_end', messageId: row.id })
-    }
-  }
-  return records
 }
 
 function bounded(records: InputDeliveryMap): InputDeliveryMap {

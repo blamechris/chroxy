@@ -152,8 +152,8 @@ function MessageBubbleImpl({ message, deliveryUncertain, queued, queuePosition, 
   onEditQueued?: (id: string, text: string) => void;
   /** Refs #6907 — Edit is withheld (the message has files, or this client cannot tell); say so, keep Cancel. */
   editQueuedUnavailable?: boolean;
-  /** #10088 — a not-sent message's text goes back in the composer (when it is empty). */
   deliveryUncertain?: boolean;
+  /** #10088 — a not-sent message's text goes back in the composer (when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void;
   // #6543 (feature B): `editedInput` carries the operator's per-hunk narrowing
   // from a Write/Edit pre-write-diff review — sent on an Approve so the server
@@ -1106,13 +1106,13 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.6,
   },
-  // #9795 — same slot and type as `queuedLabel`, in the warning hue.
   deliveryUncertainLabel: {
     color: COLORS.accentOrange,
     fontSize: 12,
     lineHeight: 17,
     marginTop: 4,
   },
+  // #9795 — same slot and type as `queuedLabel`, in the warning hue.
   notSentLabel: {
     color: COLORS.accentOrange,
     fontSize: 11,

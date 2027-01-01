@@ -9,6 +9,7 @@ import type { ServerPermissionRequestMessage } from './messages.ts';
 export declare const ServerStreamStartSchema: z.ZodObject<{
     type: z.ZodLiteral<"stream_start">;
     messageId: z.ZodString;
+    clientMessageId: z.ZodOptional<z.ZodString>;
     serverTs: z.ZodOptional<z.ZodNumber>;
     thinking: z.ZodOptional<z.ZodBoolean>;
     thinkingPrecedes: z.ZodOptional<z.ZodObject<{

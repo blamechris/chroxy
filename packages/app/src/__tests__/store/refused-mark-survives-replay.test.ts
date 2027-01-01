@@ -414,25 +414,37 @@ describe('retry attempts from server-produced frames (#10152)', () => {
 });
 
 
-describe('uncertain delivery after reconnect (#10354)', () => {
-  const uncertain = () => send({ type: 'input_ack', sessionId: SID, clientMessageId: 'bad', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' });
+describe('exact delivery evidence after reconnect (#10354)', () => {
+  const uncertain = (reason = 'turn_start_uncertain') => send({ type: 'input_ack', sessionId: SID, clientMessageId: 'bad', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason });
+  it('an older item rendered after a provisional send cannot resolve that send on its next delta', () => {
+    seed();
+    uncertain('admission_pending');
+    send({ type: 'stream_start', sessionId: SID, messageId: 'old-continuation' });
+    send({ type: 'stream_delta', sessionId: SID, messageId: 'old-continuation', delta: 'old reply' });
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+    uncertain();
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+  });
   for (const fullHistory of [false, true]) {
-    it(`resolves from the recovered reply after replay completes (full=${fullHistory})`, () => {
+    it(`replayed continuation cannot resolve a queued send (full=${fullHistory})`, () => {
       seed();
       uncertain();
-      replay([...accepted(), entry('user_input', 'bad', 'the uncertain one', 3), entry('response', 'reply', 'Done', 4)], fullHistory);
-      expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
-      expect(state().inputDeliveries!.bad.retrySafe).toBe(false);
+      replay([...accepted(), entry('user_input', 'bad', 'queued input', 3), entry('response', 'old-continuation', 'old reply', 4)], fullHistory);
+      expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
       send({ type: 'session_activity', sessionId: SID, isBusy: false });
       expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+      expect(state().inputDeliveries!.bad.retrySafe).toBe(false);
     });
   }
-  it('old replay output leaves a newer note until its own replayed error arrives', () => {
+  it('a recovered response waits for the idle session-list snapshot', () => {
     seed();
     uncertain();
-    replay([...accepted(), entry('user_input', 'bad', 'the uncertain one', 3)], true);
+    replay([entry('response', 'reply', 'reply', 4)], false);
     expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
-    replay([entry('error', 'new-error', 'Turn ended', 4)], false);
+    const sessions = [{ sessionId: SID, name: 'Test', cwd: '/tmp', type: 'cli', provider: 'codex', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null }];
+    send({ type: 'session_list', sessions, replayed: true });
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+    send({ type: 'session_list', sessions });
     expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
   });
 });

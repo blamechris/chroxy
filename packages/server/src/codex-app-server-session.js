@@ -1501,6 +1501,7 @@ export class CodexAppServerSession extends BaseSession {
       return
     }
     const messageId = this._openTurn()
+    if (typeof sendOptions.clientMessageId === 'string') this._activeTurn.clientMessageId = sendOptions.clientMessageId
 
     // #6606 review — mirror the exec path: prepend the combined skills prefix on
     // the FIRST turn so runtime skills reach codex. An acknowledgement or a
@@ -2179,7 +2180,8 @@ export class CodexAppServerSession extends BaseSession {
   _ensureStreamStart() {
     if (this._activeTurn.didStreamStart) return
     this._activeTurn.didStreamStart = true
-    this.emit('stream_start', { messageId: this._activeTurn.messageId })
+    const { messageId, clientMessageId } = this._activeTurn
+    this.emit('stream_start', { messageId, ...(clientMessageId !== undefined ? { clientMessageId } : {}) })
   }
 
   /**
@@ -3267,12 +3269,6 @@ export class CodexAppServerSession extends BaseSession {
     // of leaving the turn wedged until the 5-min timeout (#6611 review).
     this._endTurnAbort()
     const interruptId = this._activeTurn?.turnId ?? this._activeTurn?.startedTurnId
-    if (this._activeTurn && !interruptId) {
-      // No native id exists to interrupt. End the local turn through the normal
-      // Stop path, retaining it as abandoned so a late reply cannot reopen it.
-      this._failTurn('Turn stopped before start confirmation.')
-      return
-    }
     if (this._client && interruptId) {
       try { await this._client.request('turn/interrupt', { threadId: this._threadId, turnId: interruptId }) }
       catch (err) { (this._log || log).debug(`turn/interrupt failed: ${err.message}`) }

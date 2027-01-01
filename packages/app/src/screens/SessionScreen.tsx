@@ -2278,7 +2278,7 @@ export function SessionScreen() {
               queuedEditableIds={textOnlySendIds}
               onRestoreNotSent={handleRestoreNotSent}
               restorableNotSentIds={restorableNotSentIds}
-                  uncertainDeliveryIds={uncertainDeliveryIds}
+              uncertainDeliveryIds={uncertainDeliveryIds}
               isPlanPending={isPlanPending}
               planAllowedPrompts={planAllowedPrompts}
               onApprovePlan={handleApprovePlan}

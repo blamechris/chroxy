@@ -20,7 +20,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureC
  */
 import {
   consoleAlert, noopHaptic, noopPush, createStorageAdapter,
-  resolveUncertainDeliveriesFromHistory,
+  resolveUncertainDeliveries,
   resolveSessionId,
   handleUserInput as sharedUserInput,
   handleMessage as sharedMessageHandler,
@@ -6078,8 +6078,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           sid === get().activeSessionId && get().isIdle !== desiredIsIdle;
         updateSession(sid, (ss) => {
           const messages = desiredIsIdle ? finalizeThinkingStreams(ss.messages) : ss.messages;
-          return ss.isIdle === desiredIsIdle && !flatMirrorStale && messages === ss.messages
-            ? {} : { isIdle: desiredIsIdle, messages };
+          const inputDeliveries = desiredIsIdle
+            ? resolveUncertainDeliveries(ss.inputDeliveries, { ...msg, type: 'session_activity', isBusy: false }) : ss.inputDeliveries;
+          return inputDeliveries === ss.inputDeliveries && ss.isIdle === desiredIsIdle && !flatMirrorStale && messages === ss.messages
+            ? {} : { isIdle: desiredIsIdle, messages, ...(inputDeliveries !== ss.inputDeliveries ? { inputDeliveries } : {}) };
         });
       }
       // Sync conversationId from session list into session states
@@ -6774,12 +6776,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         if (endTargetId) {
           updateSession(endTargetId, (ss) => {
             const swept = sweepUnansweredPromptsAtReplayEnd(endTargetId, ss.messages);
-            const inputDeliveries = isSessionReplaying(endTargetId) ? ss.inputDeliveries
-              : resolveUncertainDeliveriesFromHistory(ss.inputDeliveries, ss.messages);
-            return {
-              ...(swept ? { messages: swept } : {}),
-              ...(inputDeliveries !== ss.inputDeliveries ? { inputDeliveries } : {}),
-            };
+            return swept ? { messages: swept } : {};
           });
         }
       }

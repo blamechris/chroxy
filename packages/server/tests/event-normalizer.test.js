@@ -751,6 +751,16 @@ describe('EventNormalizer', () => {
       assert.ok(result.sideEffects.some(se => se.type === 'log'))
     })
 
+    it('preserves bounded client input ids on response starts, without requiring them on thinking starts', () => {
+      const start = data => normalizer.normalize('stream_start', { messageId: 'm1', ...data }, makeCtx()).messages[0].msg
+      assert.equal(start({ clientMessageId: 'x'.repeat(128) }).clientMessageId, 'x'.repeat(128))
+      for (const clientMessageId of [undefined, null, 12, 'x'.repeat(129)]) {
+        assert.equal(start({ clientMessageId }).clientMessageId, undefined)
+      }
+      assert.equal(start({ thinking: true }).thinking, true)
+      assert.equal(start({ thinking: true, clientMessageId: 'user-1' }).clientMessageId, undefined)
+    })
+
     // #6756 — a thinking stream_start carries the flag and skips the
     // agent_busy / session_list churn.
     it('tags thinking:true and omits agent_busy / session_list', () => {

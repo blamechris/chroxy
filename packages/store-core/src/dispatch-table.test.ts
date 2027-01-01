@@ -4557,147 +4557,94 @@ it('an invalid ack cannot change a refused bubble or consume its pending badge',
 })
 
 
-describe('uncertain delivery resolution (#10324)', () => {
+describe('exact uncertain delivery resolution (#10354)', () => {
   const user = (id: string): ChatMessage => ({ id, type: 'user_input', content: id, timestamp: 1 })
-  function seed() {
-    const env = makeAdapter({ activeSessionId: 's1', sessions: { s1: { sessionId: 's1', messages: [user('old')], streamingMessageId: 'pending', pendingClientMessageId: 'old' } } })
-    dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'old', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
-    return env
-  }
-  for (const type of ['stream_start', 'stream_delta', 'result', 'agent_idle', 'session_stopped', 'server_error', 'message']) {
-    it(`${type} clears a final uncertain note, including late completion`, () => {
-      const env = seed()
-      const records = () => env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap
-      expect(isDeliveryUncertain(records().old)).toBe(true)
-      dispatch(env, { type, sessionId: 's1', ...(type === 'agent_idle' ? { clientMessageId: 'old' } : {}), messageId: 'response', delta: 'hello', message: 'Turn failed', messageType: 'error', content: 'Turn failed' })
-      expect(isDeliveryUncertain(records().old)).toBe(false)
-      expect(records().old.retrySafe).toBe(false)
-      expect(records().old.status).toBe('uncertain')
-      if (type === 'agent_idle' || type === 'session_stopped') expect(env.sessions.s1.pendingClientMessageId).toBeNull()
-      expect(canRestoreNotSent(records().old)).toBe(false)
-    })
-  }
-  it('an older response delta clears only the older send, not a newer uncertain one', () => {
-    const env = seed()
-    env.sessions.s1.messages.push({ id: 'old-response', type: 'response', content: 'hello', timestamp: 2 }, user('new'))
-    dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'new', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
-    dispatch(env, { type: 'stream_delta', sessionId: 's1', messageId: 'old-response', delta: 'late' })
-    const records = env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap
-    expect(isDeliveryUncertain(records.old)).toBe(false)
-    expect(isDeliveryUncertain(records.new)).toBe(true)
+  const ack = (env: ReturnType<typeof makeAdapter>, id: string, reason = 'turn_start_uncertain') => dispatch(env, {
+    type: 'input_ack', sessionId: 's1', clientMessageId: id, attempt: 1, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
   })
-  it('a later provisional ack does not revive a resolved note', () => {
-    const env = seed()
-    dispatch(env, { type: 'result', sessionId: 's1' })
-    dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'old', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
-    expect(isDeliveryUncertain((env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap).old)).toBe(false)
-  })
-})
-
-
-describe('uncertain resolution ignores unrelated evidence (#10324)', () => {
-  for (const frame of [
-    { type: 'result', historySeq: 1 },
-    { type: 'stream_start', replayed: true, messageId: 'old-output' },
-    { type: 'server_error', category: 'tunnel', sessionId: undefined },
-  ]) {
-    it(`keeps the notice for ${JSON.stringify(frame)}`, () => {
-      const env = makeAdapter({ activeSessionId: 's1', sessions: { s1: { sessionId: 's1', messages: [{ id: 'u', type: 'user_input', content: 'hi', timestamp: 1 }] } } })
-      dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'u', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
-      dispatch(env, { sessionId: 's1', ...frame })
-      expect(isDeliveryUncertain((env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap).u)).toBe(true)
-    })
-  }
-})
-
-
-describe('uncertain delivery corrections (#10354)', () => {
-  const user = (id: string): ChatMessage => ({ id, type: 'user_input', content: id, timestamp: 1 })
-  function seed() {
-    return makeAdapter({ activeSessionId: 's1', sessions: { s1: {
+  function seed(provisional = false) {
+    const env = makeAdapter({ activeSessionId: 's1', sessions: { s1: {
       sessionId: 's1', messages: [user('old'), { id: 'old-response', type: 'response', content: 'old reply', timestamp: 2 }, user('new'), makeThinkingPlaceholder()],
       streamingMessageId: 'pending', pendingClientMessageId: 'new', queuedMessages: [],
-      inputDeliveries: beginInputDelivery({}, 'new', undefined, 1, 's1'),
     } } })
+    ack(env, 'old')
+    ack(env, 'new', provisional ? 'admission_pending' : 'turn_start_uncertain')
+    return env
   }
-  const record = (env: ReturnType<typeof seed>) => (env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap).new
-  const ack = (env: ReturnType<typeof seed>, reason = 'turn_start_uncertain') => dispatch(env, {
-    type: 'input_ack', sessionId: 's1', clientMessageId: 'new', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason,
-  })
-  for (const frame of [
-    { type: 'stream_start', messageId: 'old-thinking', thinking: true, thinkingPrecedes: { kind: 'response', messageId: 'old-response' } },
-    { type: 'stream_start', messageId: 'old-response-2' },
-  ]) {
-    it(`keeps a provisional send unresolved after ${JSON.stringify(frame)}`, () => {
+  const records = (env: ReturnType<typeof seed>) => env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap
+  for (const type of ['stream_start', 'stream_delta', 'tool_start', 'result', 'session_stopped', 'server_error', 'message']) {
+    it(`uncorrelated ${type} cannot resolve a final uncertain send`, () => {
       const env = seed()
-      dispatch(env, { sessionId: 's1', ...frame })
-      expect(record(env).uncertainResolved).toBeUndefined()
-      ack(env)
-      expect(isDeliveryUncertain(record(env))).toBe(true)
-      expect(record(env).retrySafe).toBe(false)
+      dispatch(env, { type, sessionId: 's1', messageId: 'unseen-old-item', messageType: 'response', content: 'late', delta: 'late', message: 'error' })
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'new-response', clientMessageId: 'new' })
+      expect(isDeliveryUncertain(records(env).new)).toBe(false)
+      expect(isDeliveryUncertain(records(env).old)).toBe(true)
+      expect(records(env).new.retrySafe).toBe(false)
     })
   }
-  it('earns provisional resolution from thinkingPrecedes after its send and retains it across the final ack', () => {
-    const env = seed()
-      dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'unrelated-old-output' })
-      expect(record(env).uncertainResolved).toBeUndefined()
-    env.sessions.s1.messages.push({ id: 'new-response', type: 'response', content: 'reply', timestamp: 3 })
-    dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'new-thinking', thinking: true, thinkingPrecedes: { kind: 'response', messageId: 'new-response' } })
-    expect(record(env).uncertainResolved).toBe(true)
-    ack(env)
-    expect(isDeliveryUncertain(record(env))).toBe(false)
-    expect(record(env).retrySafe).toBe(false)
-  })
-  for (const identity of [{ clientMessageId: 'new' }, { messageId: 'new-response' }]) {
-    it(`retains earned output resolution for ${JSON.stringify(identity)}`, () => {
-      const env = seed()
-      dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'unrelated-old-output' })
-      expect(record(env).uncertainResolved).toBeUndefined()
-      env.sessions.s1.messages.push({ id: 'new-response', type: 'response', content: 'reply', timestamp: 3 })
-      dispatch(env, { type: 'stream_delta', sessionId: 's1', delta: 'hi', ...identity })
-      ack(env)
-      expect(isDeliveryUncertain(record(env))).toBe(false)
+  for (const provisional of [false, true]) {
+    it(`an unseen older response rendered after the new bubble cannot earn resolution (provisional=${provisional})`, () => {
+      const env = seed(provisional)
+      dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'old-response-2' })
+      // The platform handler appends the old turn's new item AFTER the newer optimistic bubble.
+      env.sessions.s1.messages.push({ id: 'old-response-2', type: 'response', content: '', timestamp: 3 })
+      dispatch(env, { type: 'stream_delta', sessionId: 's1', messageId: 'old-response-2', delta: 'old reply' })
+      expect(records(env).new.uncertainResolved).toBeUndefined()
+      ack(env, 'new')
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
     })
   }
-  it('a trailing agent_idle cannot retire a newer uncertain optimistic turn', () => {
+  it('thinkingPrecedes and known response positions are never delivery evidence', () => {
+    const env = seed(true)
+    env.sessions.s1.messages.push({ id: 'response-after-new', type: 'response', content: 'old continuation', timestamp: 4 })
+    dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'thinking-after-new', thinking: true, thinkingPrecedes: { kind: 'response', messageId: 'response-after-new' } })
+    expect(records(env).new.uncertainResolved).toBeUndefined()
+    ack(env, 'new')
+    expect(isDeliveryUncertain(records(env).new)).toBe(true)
+  })
+  it('a live exact id resolves only its own provisional record and survives the same-attempt final ack', () => {
+    const env = seed(true)
+    dispatch(env, { type: 'stream_start', sessionId: 's1', messageId: 'response', clientMessageId: 'new' })
+    expect(records(env).new.uncertainResolved).toBe(true)
+    expect(records(env).old.uncertainResolved).toBeUndefined()
+    ack(env, 'new')
+    expect(isDeliveryUncertain(records(env).new)).toBe(false)
+    expect(records(env).new.retrySafe).toBe(false)
+  })
+  for (const idle of [{ type: 'agent_idle' }, { type: 'session_activity', isBusy: false }]) {
+    it(`${idle.type} clears every final uncertain record but preserves a provisional send`, () => {
+      const env = seed(true)
+      dispatch(env, { sessionId: 's1', clientMessageId: 'new', ...idle })
+      expect(isDeliveryUncertain(records(env).old)).toBe(false)
+      expect(records(env).new.uncertainResolved).toBeUndefined()
+      ack(env, 'new')
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      dispatch(env, { sessionId: 's1', ...idle })
+      expect(isDeliveryUncertain(records(env).new)).toBe(false)
+      expect(records(env).new.retrySafe).toBe(false)
+    })
+  }
+  it('replayed exact-id output and replayed idle never resolve delivery', () => {
     const env = seed()
-    ack(env)
+    for (const frame of [
+      { type: 'stream_start', clientMessageId: 'new', messageId: 'response', historySeq: 1 },
+      { type: 'stream_start', clientMessageId: 'new', messageId: 'response', replayed: true },
+      { type: 'agent_idle', replayed: true },
+    ]) dispatch(env, { sessionId: 's1', ...frame })
+    expect(isDeliveryUncertain(records(env).new)).toBe(true)
     dispatch(env, { type: 'agent_idle', sessionId: 's1' })
-    expect(isDeliveryUncertain(record(env))).toBe(true)
-    expect(env.sessions.s1.pendingClientMessageId).toBe('new')
-    expect(env.sessions.s1.messages.some(m => m.id === 'thinking')).toBe(true)
+    expect(isDeliveryUncertain(records(env).new)).toBe(false)
   })
-  it('an authoritative idle activity snapshot resolves final uncertainty even when already idle', () => {
+  it('an acknowledgement never resolves itself, and Stop before the deadline shows no note', () => {
     const env = seed()
-    ack(env)
-    env.sessions.s1.isIdle = true
-    dispatch(env, { type: 'session_activity', sessionId: 's1', isBusy: false })
-    expect(isDeliveryUncertain(record(env))).toBe(false)
-    expect(record(env).retrySafe).toBe(false)
-  })
-  it('an idle snapshot resolves final records while preserving a newer provisional send', () => {
-    const env = seed()
-    dispatch(env, { type: 'input_ack', sessionId: 's1', clientMessageId: 'old', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason: 'turn_start_uncertain' })
-    dispatch(env, { type: 'session_activity', sessionId: 's1', isBusy: false })
-    const records = env.sessions.s1.inputDeliveries as import('./input-delivery').InputDeliveryMap
-    expect(isDeliveryUncertain(records.old)).toBe(false)
-    expect(record(env).uncertainResolved).toBeUndefined()
-    ack(env)
-    expect(isDeliveryUncertain(record(env))).toBe(true)
-  })
-  it('only Stop confirmation, not a trailing idle, clears the deadline note and placeholder', () => {
-    const env = seed()
-    ack(env)
+    expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    ack(env, 'new', 'stopped_before_ack')
+    expect(isDeliveryUncertain(records(env).new)).toBe(false)
     dispatch(env, { type: 'agent_idle', sessionId: 's1' })
-    expect(isDeliveryUncertain(record(env))).toBe(true)
-    dispatch(env, { type: 'session_stopped', sessionId: 's1' })
-    expect(isDeliveryUncertain(record(env))).toBe(false)
-    expect(record(env).reason).toBe('turn_start_uncertain')
-    expect(record(env).retrySafe).toBe(false)
-    expect(env.sessions.s1.pendingClientMessageId).toBeNull()
-    expect(env.sessions.s1.messages.some(m => m.id === 'thinking')).toBe(false)
+    expect(records(env).new.uncertainResolved).toBeUndefined()
   })
-  it('does not allocate a queued-id Set for deltas with no unresolved uncertain records', () => {
+  it('keeps the per-delta non-allocating early exit', () => {
     const env = seed()
     env.sessions.s1.inputDeliveries = {}
     const NativeSet = globalThis.Set
@@ -4706,7 +4653,7 @@ describe('uncertain delivery corrections (#10354)', () => {
       constructor(values?: readonly unknown[] | null) { super(values); allocations++ }
     })
     try {
-      for (let i = 0; i < 10; i++) dispatch(env, { type: 'stream_delta', sessionId: 's1', messageId: 'old-response', delta: 'hi' })
+      for (let i = 0; i < 10; i++) dispatch(env, { type: 'stream_delta', sessionId: 's1', messageId: 'response', delta: 'hi' })
     } finally { vi.unstubAllGlobals() }
     expect(allocations).toBe(0)
   })

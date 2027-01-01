@@ -220,8 +220,10 @@ Object.assign(EVENT_MAP, {
         }],
       }
     }
+    const clientMessageId = typeof data.clientMessageId === 'string' && data.clientMessageId.length <= 128
+      ? data.clientMessageId : undefined
     const messages = [
-      { msg: { type: 'stream_start', messageId: data.messageId } },
+      { msg: { type: 'stream_start', messageId: data.messageId, ...(clientMessageId !== undefined ? { clientMessageId } : {}) } },
       { msg: { type: 'agent_busy' } },
     ]
     return {
