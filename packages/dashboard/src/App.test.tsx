@@ -3113,7 +3113,7 @@ describe('App', () => {
       model: null, permissionMode: null, isBusy: false, createdAt: Date.now(), conversationId,
     }])
     const connected = (extra: Record<string, unknown> = {}) => ({
-      connectionPhase: 'connected' as const, sessions: oneSession(), activeSessionId: 's1', ...extra,
+      connectionPhase: 'connected' as const, sessions: oneSession(), hasSessionList: true, activeSessionId: 's1', ...extra,
     })
 
     it('lists a project\'s conversations under its open session, leaving out the one open here, and marks provider and in-use', () => {
