@@ -719,9 +719,13 @@ describe('scanFolderSettings: what is considered', () => {
       const store = join(root, 'git-store\ufffd')
       renameSync(join(dir, '.git'), store)
       symlinkSync(store, join(dir, '.git'))
-      const scan = scanFolderSettings(dir)
-      assert.equal(scan.hardIncomplete, true)
-      assert.ok(scan.summary.warnings.some((w) => w.includes(join(dir, '.git'))), scan.summary.warnings.join('\n'))
+      // From a folder inside the repository too: the nested walk never sees an ancestor's .git.
+      mkdirSync(join(dir, 'sub'))
+      for (const folder of [dir, join(dir, 'sub')]) {
+        const scan = scanFolderSettings(folder)
+        assert.equal(scan.hardIncomplete, true, folder)
+        assert.ok(scan.summary.warnings.some((w) => w.includes(join(dir, '.git'))), scan.summary.warnings.join('\n'))
+      }
     })
 
     it('a .git link to a worktree admin folder covers main checkout content', { skip: process.platform === 'win32' }, () => {
