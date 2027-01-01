@@ -129,6 +129,7 @@ export class Supervisor extends EventEmitter {
 
   _publishDiscovery() {
     if (!this._ownsDiscovery || !this._childReady || this._shuttingDown) return
+    if (this._legacyDiscoveryWatcher) this._readLegacyDiscovery(this._child)
     const info = this._childConnectionInfo || { apiToken: this._apiToken }
     this._apiToken = info.apiToken
     writeConnectionInfo(connectionForEndpoint(info, {
@@ -160,11 +161,20 @@ export class Supervisor extends EventEmitter {
   }
 
   _readLegacyDiscovery(child) {
-    if (!this._ownsDiscovery || this._child !== child) return
+    if (!this._ownsDiscovery || !child || this._child !== child) return false
     const record = readBoundedJson(getConnectionInfoPath())
-    if (record.state !== 'ok' || record.value.pid !== child.pid) return
-    this._childConnectionInfo = record.value
-    this._publishDiscovery()
+    if (record.state !== 'ok' || record.value.pid !== child.pid) return false
+    const query = new URLSearchParams(record.value.connectionUrl?.split('?')[1])
+    const pairing = new URLSearchParams()
+    for (const key of ['pair', 'idk']) {
+      if (query.has(key)) pairing.set(key, query.get(key))
+    }
+    this._childConnectionInfo = {
+      ...this._childConnectionInfo,
+      apiToken: this._apiToken,
+      connectionUrl: pairing.has('pair') ? `chroxy://localhost?${pairing}` : null,
+    }
+    return true
   }
 
   /** Override point: fork a child process */
@@ -508,6 +518,9 @@ export class Supervisor extends EventEmitter {
     // listening socket; the standby has no keep-alive clients to drain.
     this._stopStandbyServer()
 
+    this._legacyDiscoveryWatcher?.()
+    this._legacyDiscoveryWatcher = null
+
     const childScript = resolve(__dirname, 'server-cli-child.js')
     const childEnv = {
       ...process.env,
@@ -578,7 +591,10 @@ export class Supervisor extends EventEmitter {
         if (msg.discoveryProtocol !== DISCOVERY_PROTOCOL) {
           this._readLegacyDiscovery(child)
           this._legacyDiscoveryWatcher?.()
-          this._legacyDiscoveryWatcher = watchDiscovery(() => this._readLegacyDiscovery(child))
+          // The legacy bridge repairs discovery after the child's write.
+          this._legacyDiscoveryWatcher = watchDiscovery(() => {
+            if (this._readLegacyDiscovery(child)) this._publishDiscovery()
+          })
         }
         this._publishDiscovery()
         this._restartCount = 0

@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { fork } from 'node:child_process'
@@ -52,13 +52,26 @@ class DiscoverySupervisor extends Supervisor {
 
 describe('discovery ownership wiring', () => {
   let dir, previous, originalWrite, originalLog
-  let supervisors, closers
+  let supervisors, closers, watcherTimers, clearedTimers
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-discovery-'))
     previous = process.env.CHROXY_CONFIG_DIR
     process.env.CHROXY_CONFIG_DIR = dir
     supervisors = []
     closers = []
+    watcherTimers = []
+    clearedTimers = new Set()
+    const realSetInterval = globalThis.setInterval
+    const realClearInterval = globalThis.clearInterval
+    mock.method(globalThis, 'setInterval', (callback, delay, ...args) => {
+      const timer = realSetInterval(callback, delay, ...args)
+      if (delay === 100) watcherTimers.push(timer)
+      return timer
+    })
+    mock.method(globalThis, 'clearInterval', (timer) => {
+      clearedTimers.add(timer)
+      return realClearInterval(timer)
+    })
     originalWrite = process.stdout.write
     originalLog = console.log
     process.stdout.write = function (chunk, ...args) {
@@ -75,6 +88,8 @@ describe('discovery ownership wiring', () => {
       clearTimeout(s._restartTimer)
       s._legacyDiscoveryWatcher?.()
     }
+    for (const timer of watcherTimers) clearInterval(timer)
+    mock.restoreAll()
     process.stdout.write = originalWrite
     console.log = originalLog
     if (previous === undefined) delete process.env.CHROXY_CONFIG_DIR
@@ -177,13 +192,15 @@ describe('discovery ownership wiring', () => {
   it('runs the actual forked child entry with display startup, refresh and rotation IPC', async () => {
     const s = setup()
     s._apiToken = 'forked-test-token'
-    writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'forked-test-token', port: 54321 }))
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'forked-test-token', port: 54321, externalUrl: 'https://child-endpoint.example', host: '127.0.0.1', noEncrypt: true, orphanReap: { enabled: false }, sessionCi: { watch: false } }))
     s._fork = (script, args, opts) => fork(script, args, {
       ...opts,
       execArgv: ['--experimental-test-module-mocks', '--import', fileURLToPath(new URL('./fixtures/discovery-child-bootstrap.mjs', import.meta.url))],
     })
     await s.start()
     const child = s._child
+    const childMessages = []
+    child.on('message', (msg) => childMessages.push(msg))
     closers.push(async () => {
       if (child.exitCode !== null) return
       const exited = once(child, 'exit')
@@ -192,6 +209,9 @@ describe('discovery ownership wiring', () => {
     })
     await until(() => s._childReady)
     const initial = read()
+    const ready = childMessages.find((msg) => msg.type === 'ready')
+    assert.equal(ready.connectionInfo.port, 54321, 'production startup forwards the configured server port')
+    assert.equal(ready.connectionInfo.wsUrl, 'wss://child-endpoint.example')
     assert.equal(s._legacyDiscoveryWatcher, null, 'new child confirms the parent publication protocol')
     assert.equal(initial.pid, process.pid)
     assert.equal(initial.apiToken, 'forked-test-token')
@@ -209,7 +229,7 @@ describe('discovery ownership wiring', () => {
   })
 
   it('forks a new child against an old parent and repairs recovery after rotation', async () => {
-    writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'legacy-parent-current-token', port: 54321 }))
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'legacy-parent-current-token', port: 54321, externalUrl: 'https://child-endpoint.example', host: '127.0.0.1', noEncrypt: true, orphanReap: { enabled: false }, sessionCi: { watch: false } }))
     const legacyRecord = { pid: process.pid, port: 54321, wsUrl: 'wss://old-parent.example', httpUrl: 'https://old-parent.example', apiToken: 'legacy-parent-stale-token' }
     writeConnectionInfo(legacyRecord)
     const env = { ...process.env, CHROXY_SUPERVISED: '1' }
@@ -300,21 +320,91 @@ describe('discovery ownership wiring', () => {
     assert.ok(!warnings[0].includes('token'))
   })
 
-  it('new parent promotes old child startup and refresh records', async () => {
+  it('new parent takes only pairing metadata from old child records', async () => {
     const s = setup()
     await s.start()
     const child = s._child
-    writeConnectionInfo({ pid: child.pid, apiToken: 'legacy-token', connectionUrl: 'chroxy://localhost:54321?pair=OLDPAIR' })
+    const legacy = (query) => writeConnectionInfo({
+      pid: child.pid, apiToken: 'legacy-frozen-token', port: 1,
+      wsUrl: 'ws://localhost:1', httpUrl: 'http://localhost:1',
+      connectionUrl: `chroxy://localhost:1?${query}`,
+    })
+    const check = (query) => {
+      assert.equal(s._apiToken, 'initial-test-token', 'legacy discovery cannot update the credential cache')
+      assert.equal(read().apiToken, 'initial-test-token', 'published token stays authoritative')
+      assert.equal(read().pid, process.pid)
+      assert.equal(read().port, 54321)
+      assert.equal(read().wsUrl, 'wss://public.example')
+      assert.equal(read().httpUrl, 'https://public.example')
+      assert.equal(read().connectionUrl, `chroxy://public.example?${query}`)
+    }
+    legacy('pair=OLDPAIR&idk=identity&token=legacy-frozen-token')
     child.emit('message', { type: 'ready' })
-    assert.equal(read().pid, process.pid)
-    assert.equal(read().wsUrl, 'wss://public.example')
-    writeConnectionInfo({ pid: child.pid, apiToken: 'legacy-refresh-token', connectionUrl: 'chroxy://localhost:54321?pair=NEWPAIR' })
+    check('pair=OLDPAIR&idk=identity')
+    legacy('pair=NEWPAIR&idk=next-identity&token=legacy-frozen-token')
     await until(() => read().pid === process.pid)
-    assert.equal(read().apiToken, 'legacy-refresh-token')
+    check('pair=NEWPAIR&idk=next-identity')
+    legacy('token=legacy-frozen-token')
+    await until(() => read().pid === process.pid)
+    check('token=initial-test-token')
+  })
+
+  it('recovery consumes a pending legacy refresh before the poll advances', async () => {
+    const s = setup()
+    await s.start()
+    const child = s._child
+    writeConnectionInfo({ pid: child.pid, apiToken: 'legacy-frozen-token', connectionUrl: 'chroxy://localhost:54321?pair=OLDPAIR' })
+    child.emit('message', { type: 'ready' })
+    writeConnectionInfo({ pid: child.pid, apiToken: 'legacy-frozen-token', connectionUrl: 'chroxy://localhost:54321?pair=NEWPAIR&idk=identity' })
     recover(s)
-    await tick()
-    assert.equal(read().apiToken, 'legacy-refresh-token')
-    assert.equal(read().connectionUrl, 'chroxy://recovered.example?pair=NEWPAIR')
+    // Recovery resumes on a microtask, before any interval can run.
+    await Promise.resolve()
+    assert.equal(read().connectionUrl, 'chroxy://recovered.example?pair=NEWPAIR&idk=identity')
+    assert.equal(read().apiToken, 'initial-test-token')
+    assert.equal(s._apiToken, 'initial-test-token')
+  })
+
+  for (const event of ['exit', 'shutdown', 'replacement']) {
+    it(`releases the legacy watcher timer on ${event} before cleanup`, async () => {
+      const s = setup()
+      await s.start()
+      const child = s._child
+      child.emit('message', { type: 'ready' })
+      assert.equal(watcherTimers.length, 1, 'legacy ready installs a watcher')
+      const timer = watcherTimers[0]
+      assert.equal(clearedTimers.has(timer), false, 'watcher is initially live')
+      if (event === 'exit') child.emit('exit', 1, null)
+      if (event === 'shutdown') await s.shutdown('SIGTERM')
+      if (event === 'replacement') s.startChild()
+      assert.equal(clearedTimers.has(timer), true, `${event} clears the actual interval`)
+      assert.equal(s._legacyDiscoveryWatcher, null)
+      if (event === 'shutdown') child.emit('exit', 0, null)
+    })
+  }
+
+  it('releases the child bridge watcher timer on disconnect before cleanup', async () => {
+    const originalSend = process.send
+    process.send = () => {}
+    closers.push(() => {
+      if (originalSend === undefined) delete process.send
+      else process.send = originalSend
+    })
+    const previousProtocol = process.env.CHROXY_DISCOVERY_PROTOCOL
+    delete process.env.CHROXY_DISCOVERY_PROTOCOL
+    closers.push(() => {
+      if (previousProtocol === undefined) delete process.env.CHROXY_DISCOVERY_PROTOCOL
+      else process.env.CHROXY_DISCOVERY_PROTOCOL = previousProtocol
+    })
+    writeConnectionInfo({ pid: process.ppid, wsUrl: 'wss://parent.example' })
+    const display = new StartupDisplay({ supervised: true, apiToken: 'child-token', port: 54321, logger: { info() {} } })
+    closers.push(() => display._discovery.close())
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    display.notifyReady()
+    assert.equal(watcherTimers.length, 1, 'old parent installs the child bridge watcher')
+    const timer = watcherTimers[0]
+    assert.equal(clearedTimers.has(timer), false)
+    process.emit('disconnect')
+    assert.equal(clearedTimers.has(timer), true, 'disconnect clears the actual interval')
   })
 
   it('shutdown preserves replaced, partial, nonregular and reused-PID records', async () => {

@@ -1,32 +1,70 @@
 import { mock } from 'node:test'
-import { StartupDisplay } from '../../src/server-cli/startup-display.js'
-import { PairingManager } from '../../src/pairing.js'
-import { TokenManager } from '../../src/token-manager.js'
+import { EventEmitter } from 'node:events'
 
-// Stub application resources; run the real child entry point, display and IPC.
-mock.module('../../src/server-cli.js', {
-  namedExports: {
-    async startCliServer(config) {
-      const pairingManager = new PairingManager()
-      const tokenManager = new TokenManager({ token: config.apiToken })
-      const display = new StartupDisplay({
-        pairingManager, tokenManager, apiToken: config.apiToken,
-        port: config.port, supervised: true, isTerminal: () => false,
-        logger: { info() {} },
-      })
-      display.currentWsUrl = `ws://localhost:${config.port}`
-      display.currentTunnelMode = 'none'
-      await display.displayQr(display.currentWsUrl, `http://localhost:${config.port}`, 'none')
-      display.wireReRenderListeners()
-      process.on('message', (msg) => {
-        if (msg.type === 'test_refresh') pairingManager.refresh()
-        if (msg.type === 'test_rotate') tokenManager.rotate()
-        if (msg.type === 'shutdown') {
-          pairingManager.destroy()
-          tokenManager.destroy()
-        }
-      })
-      return { startupDisplay: display }
-    },
-  },
-})
+// Run the real server-cli, display and child entry; stub host/application resources.
+const sessions = await import('../../src/session-manager.js')
+class StubSessionManager extends EventEmitter {
+  constructor(opts) {
+    super()
+    this.defaultCwd = opts.defaultCwd
+  }
+  restoreState() { return null }
+  createSession() { return 'fixture-session' }
+  listSessions() { return [] }
+  serializeState() {}
+  destroyAll() {}
+  setActiveViewersFn() {}
+  startSessionTimeouts() {}
+  startContainerLiveness() {}
+  verifyOneShotExecutable() { throw new Error('No provider processes in discovery tests') }
+}
+mock.module('../../src/session-manager.js', { namedExports: { ...sessions, SessionManager: StubSessionManager } })
+
+class StubWsServer {
+  constructor(opts) {
+    this.opts = opts
+    process.on('message', (msg) => {
+      if (msg.type === 'test_refresh') opts.pairingManager.refresh()
+      if (msg.type === 'test_rotate') opts.tokenManager.rotate()
+    })
+  }
+  start() {}
+  setBillingCanaryProvider() {}
+  broadcastShutdown() {}
+  close() {
+    this.opts.tokenManager.destroy()
+    this.opts.pairingManager.destroy()
+    this.opts.daemonUpdate.stop()
+  }
+}
+const ws = await import('../../src/ws-server.js')
+mock.module('../../src/ws-server.js', { namedExports: { ...ws, WsServer: StubWsServer } })
+const keychain = await import('../../src/keychain.js')
+mock.module('../../src/keychain.js', { namedExports: {
+  ...keychain, isKeychainAvailable: () => false, getToken: () => null,
+  setToken: () => false, migrateToken: () => ({ migrated: false }),
+} })
+{
+  const real = await import('../../src/credential-store.js')
+  mock.module('../../src/credential-store.js', { namedExports: { ...real, maybeEncryptCredentialsAtRest() {} } })
+}
+{
+  const real = await import('../../src/chroxy-host-metadata.js')
+  mock.module('../../src/chroxy-host-metadata.js', { namedExports: { ...real, getChroxyHostEnv: () => ({}) } })
+}
+{
+  const real = await import('../../src/utils/node-pty-probe.js')
+  mock.module('../../src/utils/node-pty-probe.js', { namedExports: { ...real, probeNodePtyAvailable: async () => false } })
+}
+{
+  const real = await import('../../src/byok-compose-state-shared.js')
+  mock.module('../../src/byok-compose-state-shared.js', { namedExports: { ...real, getSharedComposeStateStore: () => ({ list: () => [] }) } })
+}
+{
+  const real = await import('../../src/sweep-stale-provider-dirs.js')
+  mock.module('../../src/sweep-stale-provider-dirs.js', { namedExports: { ...real, sweepStaleProviderDirs() {} } })
+}
+const models = await import('../../src/models.js')
+mock.module('../../src/models.js', { namedExports: { ...models, watchModelsOverlay: () => ({ close() {} }) } })
+process.env.CHROXY_NO_FILE_LOGGING = '1'
+mock.module('../../src/daemon-update-status.js', { namedExports: { DaemonUpdateStatus: class { start() {} stop() {} } } })
