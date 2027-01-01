@@ -132,7 +132,8 @@ try { wsVersion = requireFromServer('ws/package.json').version } catch { /* no p
 // ws Receiver states (lib/receiver.js) that dropBeforeLogin relies on. They are
 // internal, so the receiver is only rewound on a ws release whose numbering has
 // been checked; elsewhere a drop falls back to the payload caps and terminate.
-const RECEIVER_STATES_CHECKED_FOR = new Set(['8.23.1'])
+// package.json pins one of these releases exactly.
+const RECEIVER_STATES_CHECKED_FOR = new Set(['8.23.1', '8.23.4'])
 const RECEIVER_GET_INFO = 0
 const RECEIVER_INFLATING = 5
 const RECEIVER_DEFER_EVENT = 6
