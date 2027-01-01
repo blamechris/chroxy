@@ -52,8 +52,10 @@ export function createChildDiscovery({ env = process.env, send = process.send?.b
   return {
     publish(info) {
       current = info
-      if (parentPublishes) send({ type: 'connection_info', info })
-      else updateLegacy()
+      if (!parentPublishes) return updateLegacy()
+      // The server keeps serving when the supervisor is gone.
+      const failed = (err) => { if (err) log.warn(`Could not send connection details to the supervisor: ${err.message}`) }
+      try { send({ type: 'connection_info', info }, failed) } catch (err) { failed(err) }
     },
     // Returns what the child adds to its ready message.
     ready() {

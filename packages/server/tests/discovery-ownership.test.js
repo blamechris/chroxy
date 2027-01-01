@@ -2,7 +2,7 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { fork } from 'node:child_process'
-import fs, { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, renameSync, mkdirSync, chmodSync } from 'node:fs'
+import fs, { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, renameSync, mkdirSync, chmodSync, utimesSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -87,6 +87,7 @@ describe('discovery ownership wiring', () => {
       s._shuttingDown = true
       clearInterval(s._heartbeatInterval)
       clearTimeout(s._restartTimer)
+      clearTimeout(s._publishRetryTimer)
       s._legacyDiscoveryWatcher?.()
     }
     for (const timer of watcherTimers) clearInterval(timer)
@@ -230,6 +231,43 @@ describe('discovery ownership wiring', () => {
     }
   })
 
+  it('a failed PID write retries while the connection file succeeds', async () => {
+    const s = setup()
+    s._publishRetryMs = 20
+    await s.start()
+    const realRename = fs.renameSync
+    let fail = true
+    const rename = mock.method(fs, 'renameSync', (from, to) => {
+      if (fail && to === pid()) throw new Error('PID write failed')
+      return realRename(from, to)
+    })
+    syncBuiltinESMExports()
+    try {
+      s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'current-token' } })
+      assert.equal(read().apiToken, 'current-token')
+      assert.equal(existsSync(pid()), false)
+      assert.ok(s._publishRetryTimer && !s._publishRetryTimer._destroyed, 'PID retry is scheduled')
+      fail = false
+      await until(() => existsSync(pid()))
+      assert.equal(readFileSync(pid(), 'utf8'), String(process.pid))
+    } finally {
+      rename.mock.restore()
+      syncBuiltinESMExports()
+    }
+  })
+
+  for (const fail of ['callback', 'throw']) {
+    it(`a child keeps serving when sending to its supervisor fails (${fail})`, () => {
+      const warnings = []
+      const error = new Error('channel closed')
+      const send = (_msg, callback) => { if (fail === 'throw') throw error; callback(error) }
+      const channel = createChildDiscovery({ env: { CHROXY_DISCOVERY_PROTOCOL: DISCOVERY_PROTOCOL }, send, log: { warn: (message) => warnings.push(message) } })
+      channel.publish({ apiToken: 'current-token' })
+      assert.deepEqual(warnings, ['Could not send connection details to the supervisor: channel closed'])
+      assert.equal(existsSync(conn()), false)
+    })
+  }
+
   for (const which of ['connection file', 'PID file']) {
     it(`a publish retry leaves the ${which} of another owner alone`, async () => {
       const s = setup()
@@ -317,7 +355,7 @@ describe('discovery ownership wiring', () => {
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'forked-test-token', port: 54321, externalUrl: 'https://child-endpoint.example', host: '127.0.0.1', noEncrypt: true, orphanReap: { enabled: false }, sessionCi: { watch: false } }))
     s._fork = (script, args, opts) => fork(script, args, {
       ...opts,
-      execArgv: ['--experimental-test-module-mocks', '--import', fileURLToPath(new URL('./fixtures/discovery-child-bootstrap.mjs', import.meta.url))],
+      execArgv: ['--experimental-test-module-mocks', '--import', new URL('./fixtures/discovery-child-bootstrap.mjs', import.meta.url).href],
     })
     await s.start()
     const child = s._child
@@ -359,7 +397,7 @@ describe('discovery ownership wiring', () => {
     delete env.API_TOKEN
     const child = fork(fileURLToPath(new URL('../src/server-cli-child.js', import.meta.url)), [], {
       env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-      execArgv: ['--experimental-test-module-mocks', '--import', fileURLToPath(new URL('./fixtures/discovery-child-bootstrap.mjs', import.meta.url))],
+      execArgv: ['--experimental-test-module-mocks', '--import', new URL('./fixtures/discovery-child-bootstrap.mjs', import.meta.url).href],
     })
     const output = []
     child.stdout.on('data', (data) => output.push(data.toString()))
@@ -563,6 +601,7 @@ describe('discovery ownership wiring', () => {
       assert.equal(existsSync(conn()), owner !== process.pid)
     }
     writeFileSync(conn(), JSON.stringify({ pid: process.pid }))
+    utimesSync(conn(), 1, 1) // a rewrite within one clock tick keeps the old time on Windows
     removeConnectionInfo(process.pid)
     assert.equal(existsSync(conn()), true, 'a matching PID without our publication is insufficient')
   })

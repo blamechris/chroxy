@@ -135,8 +135,8 @@ export class Supervisor extends EventEmitter {
     if (this._legacyDiscoveryWatcher) this._readLegacyDiscovery(this._child)
     const info = this._childConnectionInfo || { apiToken: this._apiToken }
     this._apiToken = info.apiToken
-    this._publishPid()
     clearTimeout(this._publishRetryTimer)
+    this._publishPid()
     // A failed write must not stop the caller: the child is serving either way.
     // The previous record is no longer current, so it goes, and the write is retried.
     try {
@@ -158,6 +158,7 @@ export class Supervisor extends EventEmitter {
   }
 
   _schedulePublishRetry() {
+    clearTimeout(this._publishRetryTimer)
     this._publishRetryTimer = setTimeout(() => {
       const owner = this._discoveryOwner()
       if (owner === 'free') this._publishDiscovery()
@@ -187,6 +188,7 @@ export class Supervisor extends EventEmitter {
       this._pidPublication = lstatSync(this._pidFilePath, { bigint: true })
     } catch (err) {
       this._log.error(`Failed to write PID file ${this._pidFilePath}: ${err?.message || err}`)
+      this._schedulePublishRetry()
     }
   }
 
