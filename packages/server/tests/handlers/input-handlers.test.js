@@ -1830,6 +1830,13 @@ describe('input-handlers', () => {
       assert.equal(clarifies.length, 1)
       const ev = clarifies[0]
       assert.equal(ev.msg.sessionId, 's1')
+      const echo = ctx._broadcasts.find(msg => msg.type === 'user_input')
+      assert.ok(typeof ev.msg.messageId === 'string' && ev.msg.messageId.length > 0)
+      assert.ok(Number.isSafeInteger(ev.msg.attempt) && ev.msg.attempt > 0)
+      assert.equal(ev.msg.messageId, echo.messageId)
+      assert.equal(ev.msg.attempt, echo.attempt)
+      assert.equal(ev.msg.messageId, ctx.sessions.sessionManager.recordUserInput.lastCall[2])
+      assert.equal(ev.msg.attempt, ctx.sessions.sessionManager.recordUserInput.lastCall[3].attempt)
       assert.equal(ev.msg.originalDraft, 'remove it from the function')
       assert.equal(ev.msg.clarification, 'Which file are you referring to?')
       assert.equal(ev.msg.reasoning, 'Ambiguous "it".')

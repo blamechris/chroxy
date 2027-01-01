@@ -1179,24 +1179,20 @@ async function handleInput(ws, client, msg, ctx) {
         // dashboard renders the clarify card alongside what the user
         // typed, so the user's intent IS reflected by `trimmed`.
         recordHistoryEntry(trimmed)
+        // Held input still claims primary before peers receive its echo.
+        ctx.transport.updatePrimary(targetSessionId, client.id)
+        echoUserInput(ctx, client, targetSessionId, { text: trimmed, messageId, attempt })
         ctx.transport.broadcastToSession(targetSessionId, {
           type: 'evaluator_clarify',
           sessionId: targetSessionId,
+          messageId,
+          attempt,
           originalDraft: trimmed,
           clarification: result.clarification,
           reasoning: result.reasoning || '',
           evaluatorIterationId,
           evaluatorIteration: currentIteration,
         })
-        // DO NOT forward to the session — return early.
-        //
-        // Update primary even though the message wasn't forwarded — the
-        // user's intent was to drive the session, and the input-conflict
-        // and primary-changed bookkeeping that downstream clients depend
-        // on should reflect that. Without this, two paired clients can
-        // both have stale "you're primary" views during a clarify cycle.
-        ctx.transport.updatePrimary(targetSessionId, client.id)
-        echoUserInput(ctx, client, targetSessionId, { text: trimmed, messageId, attempt })
         if (inputRecord) {
           inputRecord.status = 'accepted'
           inputRecord.delivery = 'evaluation_held'

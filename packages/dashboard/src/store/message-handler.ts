@@ -23,6 +23,7 @@ import {
   consoleAlert, noopHaptic, noopPush, createStorageAdapter,
   utf16Prefix,
   resolveSessionId,
+  isServerAssignedMessageId,
   handleUserInput as sharedUserInput,
   handleMessage as sharedMessageHandler,
   // #7603: shared release path for the container-lost state (see `case 'result'`).
@@ -2588,6 +2589,8 @@ function handleEvaluatorClarify(msg: Record<string, unknown>, get: MsgGet, _set:
   if (!targetId || !get().sessionStates[targetId]) return;
 
   const pending: PendingEvaluatorClarify = {
+    ...(typeof msg.messageId === 'string' && msg.messageId ? { messageId: msg.messageId } : {}),
+    ...(typeof msg.attempt === 'number' && Number.isSafeInteger(msg.attempt) && msg.attempt > 0 ? { attempt: msg.attempt } : {}),
     evaluatorIterationId,
     evaluatorIteration,
     originalDraft,
@@ -2603,14 +2606,15 @@ function handleEvaluatorClarify(msg: Record<string, unknown>, get: MsgGet, _set:
   });
 }
 
-// #10392: true when a person sent something after the held draft. A follow-up that
-// was never sent answers nothing; daemon turns are already gone at replay end.
-function clarifyAnsweredInHistory(ss: SessionState): boolean {
-  const draft = ss.pendingEvaluatorClarify?.originalDraft;
-  if (draft === undefined) return false;
-  const held = ss.messages.map((m) => m.type === 'user_input' && m.content === draft).lastIndexOf(true);
+// Missing identity or an evicted anchor cannot prove that the question was answered.
+export function clarifyAnsweredInHistory(ss: SessionState): boolean {
+  const pending = ss.pendingEvaluatorClarify;
+  if (!pending?.messageId) return false;
+  const held = ss.messages.findIndex((m) => m.type === 'user_input' && m.id === pending.messageId
+    && (pending.attempt === undefined || m.attempt === pending.attempt));
   return held !== -1 && ss.messages.slice(held + 1).some(
-    (m) => m.type === 'user_input' && !m.notSent,
+    (m) => m.type === 'user_input' && !m.notSent && m.source !== 'daemon'
+      && !isServerAssignedMessageId(m.id),
   );
 }
 
@@ -6800,7 +6804,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!userInput) break;
       // #8301: the daemon wrote this turn (the CI wake), not a person. Optional on
       // the wire: absent for typed input and for an older server.
-      const fromDaemon = msg.source === 'daemon';
+      const fromDaemon = msg.source === 'daemon' || isServerAssignedMessageId(userInput.chatMessage.id);
       // Write user message to terminal buffer for Output view. `appendTerminalData`
       // writes to the ACTIVE session's buffer whatever session the input belongs
       // to, so a turn for a background session (a wake, or another client typing
@@ -6822,7 +6826,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         };
         // A daemon turn answers nothing: the server still holds the clarify
         // question, so the card must stay until a person responds to it.
-        if (ss.pendingEvaluatorClarify && !fromDaemon) patch.pendingEvaluatorClarify = null;
+        const pending = ss.pendingEvaluatorClarify;
+        const isHeldInput = pending?.messageId === userInput.chatMessage.id
+          && (pending.attempt === undefined || pending.attempt === userInput.chatMessage.attempt);
+        if (pending && !fromDaemon && !isHeldInput) patch.pendingEvaluatorClarify = null;
         return patch;
       });
       break;

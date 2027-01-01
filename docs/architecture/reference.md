@@ -224,6 +224,12 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 
 ### Server → Client
 
+`evaluator_clarify` optionally carries the held input's `messageId` and admission
+`attempt`. The server echoes that input before broadcasting the question. Clients
+match the held input by identity when checking replayed answers, ignoring daemon
+turns and unsent inputs. Missing identity or an evicted anchor keeps the question
+visible. The dashboard currently has no dismiss control; sending a new input clears it.
+
 | Type | Purpose |
 |------|---------|
 | `agent_busy` | Agent started processing in session |
