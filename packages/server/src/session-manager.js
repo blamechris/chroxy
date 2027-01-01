@@ -22,7 +22,7 @@ import { MonthlyProgrammaticBudgetManager } from './billing-budget.js'
 import { runProviderPreflight, buildBinaryProvenanceOptions, ProviderBinaryNotFoundError, ProviderBinaryQuarantinedError, ProviderBinaryProvenanceError, ProviderBinaryUnsupportedError, ProviderBinaryVersionError, ProviderCredentialMissingError } from './utils/preflight.js'
 import { GIT } from './git.js'
 import { isGitRepoSync } from './utils/git-repo.js'
-import { sweepOrphanChroxyWorktrees, worktreeUnsavedWorkReport, describeUnsavedWork, sanitizeNoticeText } from './worktree-gc.js'
+import { markWorktreeRetained, sweepOrphanChroxyWorktrees, worktreeUnsavedWorkReport, describeUnsavedWork, sanitizeNoticeText } from './worktree-gc.js'
 import { hasPersistedTranscript, readConversationHistoryWithMetaAsync } from './jsonl-reader.js'
 import { resolveTranscriptSource } from './transcript-sources.js'
 import { sanitizeToolInput } from './redaction.js'
@@ -3962,16 +3962,20 @@ export class SessionManager extends EventEmitter {
     if (!live._pendingDestroys) live._destroying = false
   }
 
+  _markWorktreeRetained(sessionId) {
+    markWorktreeRetained(this._worktreeBase || defaultWorktreeBase(), sessionId)
+  }
+
   /**
    * Destroy a session with mutation lock.
    * Sets _destroying immediately (before lock acquisition) so concurrent
    * getSession() calls see the session as unavailable right away.
    * @param {string} sessionId
-   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, keepIsolatedWorktree?: boolean, isAuthorized?: () => boolean }} [opts]
+   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, retainOnClose?: boolean, onWorktreeRetained?: () => void, isAuthorized?: () => boolean }} [opts]
    * @returns {Promise<boolean>}
    */
   async destroySessionLocked(sessionId, opts) {
-    const { isAuthorized, keepIsolatedWorktree, ...destroyOpts } = opts || {}
+    const { isAuthorized, retainOnClose, onWorktreeRetained, ...destroyOpts } = opts || {}
     const entry = this._sessions.get(sessionId)
     if (entry) {
       entry._destroying = true
@@ -3981,13 +3985,25 @@ export class SessionManager extends EventEmitter {
     try {
       assertAuthorized(isAuthorized)
       const live = this._sessions.get(sessionId)
-      if (keepIsolatedWorktree && live?.worktreePath && sessionRunsIsolated(live)) {
-        // #10415: isolated files remain unreadable. Record the original boundary
-        // and commit to retention before teardown can change the provider or path.
-        destroyOpts.retainWorktree = true
-        try { this._rememberGitBoundary(live) } catch (err) {
-          log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+      if (retainOnClose && live?.worktreePath) {
+        if (sessionRunsIsolated(live)) {
+          try { this._rememberGitBoundary(live) } catch (err) {
+            log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+          }
+        } else {
+          // Keep known work open. An unavailable check can only lead to retention.
+          const report = this.unsavedWorktreeWork(sessionId)
+          if (report?.has && !(report.kinds.length === 1 && report.kinds[0] === 'unreadable')) {
+            throw new SessionError('The session worktree contains local work.', 'UNSAVED_WORKTREE_WORK')
+          }
         }
+        // Even a clean snapshot precedes provider teardown, which does not
+        // confirm writer exit. Pin the decision before anything can change.
+        try { this._markWorktreeRetained(sessionId) } catch {
+          throw new SessionError('Could not confirm worktree retention.', 'WORKTREE_RETENTION_FAILED')
+        }
+        destroyOpts.retainWorktree = true
+        onWorktreeRetained?.()
       } else if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
         throw new SessionError('The session worktree contains unsaved work or could not be checked.', 'UNSAVED_WORKTREE_WORK')
       }
@@ -4203,7 +4219,7 @@ export class SessionManager extends EventEmitter {
       throw err
     }
     if (retainWorktree) {
-      log.info(`Kept worktree for isolated session ${sessionId}; host git cleanup is unavailable`)
+      log.info(`Kept worktree for session ${sessionId}`)
     } else if (entry.worktreePath) {
       this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { force: !requireCleanWorktree, entry })
     }

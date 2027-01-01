@@ -30,6 +30,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node
 import { isAbsolute, join as joinPath, resolve as resolvePath } from 'node:path'
 import { chroxyWorktreeRepoPath } from '@chroxy/protocol/project'
 import { GIT } from './git.js'
+import { writeDurableFile } from './durable-write.js'
 
 // #5706: absolute-age fallback for the PID-liveness check. A dead agent's pid
 // can be RECYCLED by an unrelated process after uptime/PID reuse — then
@@ -452,6 +453,15 @@ function readStatus(git, worktreePath) {
   }
 }
 
+// A sibling of the checkout, never a file in it. Presence alone means keep,
+// independent of session restore, archive expiry or a damaged marker body.
+const retentionMarker = id => `.keep-${id}`
+
+export function markWorktreeRetained(worktreeBase, sessionId, write = writeDurableFile) {
+  if (!/^[a-f0-9]{32}$/.test(sessionId)) throw new Error('Invalid worktree session ID')
+  const result = write(joinPath(worktreeBase, retentionMarker(sessionId)), 'keep\n')
+  if (result?.durable !== true) throw new Error('Worktree retention unconfirmed')
+}
 
 /**
  * #5859 (audit P1-7): boot-time sweep of ORPHANED chroxy session worktrees.
@@ -463,9 +473,11 @@ function readStatus(git, worktreePath) {
  * session vanishes without a clean destroy (SIGKILL, crash, or a dropped
  * state file) its worktree dir leaks forever.
  *
- * Removes a worktree dir ONLY when BOTH hold:
+ * Removes a worktree dir ONLY when all hold:
+ *   - there is no retention marker from an intentional close, AND
  *   - its basename (the sessionId) is NOT in `liveSessionIds` (the set
  *     restoreState rebuilt) — so a live session's worktree is never touched, AND
+ *   - the strict unsaved-work check finds no local work or uncertainty, AND
  *   - the tree is CLEAN including ignored files — the same hard guard as the
  *     reaper (`git worktree remove` without --force still deletes gitignored
  *     content, so any uncommitted/untracked/ignored work means SKIP).
@@ -481,7 +493,7 @@ function readStatus(git, worktreePath) {
  *   `defaultWorktreeBase()` in session-manager.js is the production resolver and
  *   it goes through `configPath` (#7052).
  * @param {Set<string>} args.liveSessionIds - currently-live session ids (off-limits)
- * @param {object} [args.deps] - { git, readdir, exists }
+ * @param {object} [args.deps] - { git, readdir, exists, lstat }
  * @returns {{ removed: string[], skippedDirty: object[], skippedError: object[], scanned: number }}
  */
 export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps = {} } = {}) {
@@ -495,6 +507,7 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
   const live = liveSessionIds instanceof Set ? liveSessionIds : new Set(liveSessionIds || [])
   let entries
   try { entries = readdir(worktreeBase) } catch (err) { report.skippedError.push({ path: worktreeBase, error: (err && err.message) || String(err) }); return report }
+  const names = new Set(entries.map(ent => ent?.name))
   for (const ent of entries) {
     if (!ent || typeof ent.isDirectory !== 'function' || !ent.isDirectory()) continue
     const id = ent.name
@@ -503,7 +516,7 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
     // whose name isn't that shape was never created by chroxy (e.g. a user-placed
     // directory) — never a removal candidate, even if it somehow looked clean.
     if (!/^[a-f0-9]{32}$/.test(id)) continue
-    if (live.has(id)) continue // owned by a live session — never touch
+    if (live.has(id) || names.has(retentionMarker(id))) continue
     report.scanned++
     const wtPath = joinPath(worktreeBase, id)
     const clean = isClean(git, wtPath)
@@ -513,6 +526,12 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
     }
     const repo = chroxyWorktreeRepoPath(wtPath)
     if (!repo) { report.skippedError.push({ path: wtPath, error: 'repo-unrecoverable' }); continue }
+    // Keep the original status gate too. A clean default status can conceal
+    // ignored/untracked files, index flags, populated gitlinks or detached work.
+    if (worktreeHasUnsavedWork(wtPath, deps)) {
+      report.skippedDirty.push({ path: wtPath, reason: 'unsaved-or-unknown' })
+      continue
+    }
     try {
       git(repo, ['worktree', 'remove', wtPath]) // NO --force; clean-checked above
       report.removed.push(wtPath)

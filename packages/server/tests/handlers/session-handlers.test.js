@@ -868,7 +868,7 @@ describe('session-handlers', () => {
   describe('destroy_session', () => {
     describe('worktree preservation (#10415)', () => {
       // Use the actual locked guard, with no filesystem, provider or cleanup.
-      function setup({ running = false, unsafe = true } = {}) {
+      function setup({ running = false, unsafe = true, kinds = unsafe ? ['modified'] : [] } = {}) {
         const ctx = makeCtx()
         const manager = ctx.sessions.sessionManager
         ctx._sessions.set('task', { session: { isRunning: running }, worktreePath: 'synthetic' })
@@ -879,23 +879,29 @@ describe('session-handlers', () => {
           getSession: SessionManager.prototype.getSession,
           destroySessionLocked: SessionManager.prototype.destroySessionLocked,
           _releaseDestroyMark: SessionManager.prototype._releaseDestroyMark,
-          hasUnsavedWorktreeWork: createSpy(() => unsafe),
+          hasUnsavedWorktreeWork: SessionManager.prototype.hasUnsavedWorktreeWork,
+          unsavedWorktreeWork: createSpy(() => ({ has: kinds.length > 0, kinds })),
+          _markWorktreeRetained: createSpy(),
         })
         return { ctx, manager }
       }
 
-      for (const [label, fields, registrationFails] of [
-        ['legacy', {}],
-        ['ordinary', { requireCleanWorktree: true, keepIsolatedWorktree: true }],
-        ['busy confirmed', { requireCleanWorktree: true, keepIsolatedWorktree: true, force: true }],
-        ['boundary refresh fails', { requireCleanWorktree: true, keepIsolatedWorktree: true }, true],
+      const ordinary = { requireCleanWorktree: true, keepIsolatedWorktree: true }
+      for (const [label, fields, isolated, kinds, registrationFails] of [
+        ['legacy isolated', {}, true],
+        ['ordinary isolated', ordinary, true],
+        ['busy isolated', { ...ordinary, force: true }, true],
+        ['boundary refresh fails', ordinary, true, [], true],
+        ['host check unavailable', ordinary, false, ['unreadable']],
+        ['clean host, busy confirmed', { ...ordinary, force: true }, false, []],
+        ['legacy host check unavailable', {}, false, ['unreadable']],
       ]) {
-        it(`retains the isolated worktree through teardown (${label})`, async () => {
-          const { ctx, manager } = setup({ running: fields.force })
+        it(`retains the worktree through teardown (${label})`, async () => {
+          const { ctx, manager } = setup({ running: fields.force, kinds })
           const entry = manager.getSession('task')
           const events = []
           manager._locks.acquire = async () => {
-            entry.sandbox = true // It is the entry under the lock that matters.
+            entry.sandbox = isolated // It is the entry under the lock that matters.
             events.push('locked')
             return () => events.push('released')
           }
@@ -904,12 +910,14 @@ describe('session-handlers', () => {
             on() {},
             destroy() {
               events.push('destroy')
+              queueMicrotask(() => events.push('late write'))
               entry.sandbox = false
               entry.worktreePath = 'changed'
             },
           })
           Object.assign(manager, {
             destroySession: SessionManager.prototype.destroySession,
+            _markWorktreeRetained(id) { events.push(['keep', id]) },
             _rememberGitBoundary(live) {
               events.push([live.worktreePath, live.sandbox])
               if (registrationFails) throw new Error('synthetic registration failure')
@@ -923,12 +931,21 @@ describe('session-handlers', () => {
             _flushPersistOrWarn() {},
           })
           const msg = ClientMessageSchema.parse({ type: 'destroy_session', sessionId: 'task', ...fields })
-          await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
-          assert.deepEqual(events, ['locked', ['synthetic', true], 'destroy', 'released'])
-          assert.equal(manager.hasUnsavedWorktreeWork.callCount, 0)
+          const ws = makeWs()
+          await sessionHandlers.destroy_session(ws, makeClient(), msg, ctx)
+          assert.deepEqual(events, [
+            'locked', ...(isolated ? [['synthetic', true]] : []), ['keep', 'task'],
+            'destroy', 'released', 'late write',
+          ])
+          assert.equal(manager.unsavedWorktreeWork.callCount, isolated ? 0 : 1)
           assert.equal(manager._removeWorktree.callCount, 0)
           assert.equal(manager._sessions.has('task'), false)
           assert.deepEqual(ctx._broadcasts, [{ type: 'session_destroyed', sessionId: 'task' }])
+          assert.equal(ctx._sent.length, 1)
+          assert.equal(ctx.transport.send.calls[0][0], ws)
+          assert.equal(ctx._sent[0].type, 'server_status')
+          assert.match(ctx._sent[0].message, /skipped folder cleanup.*worktrees\/task/i)
+          assert.doesNotMatch(ctx._sent[0].message, /synthetic|changed/)
         })
       }
 
@@ -939,7 +956,8 @@ describe('session-handlers', () => {
           await sessionHandlers.destroy_session({ readyState: 1 }, makeClient(), {
             sessionId: 'task', requireCleanWorktree: true, requestId,
           }, ctx)
-          assert.deepEqual(manager.hasUnsavedWorktreeWork.calls, [['task']])
+          assert.deepEqual(manager.unsavedWorktreeWork.calls, [['task']])
+          assert.equal(manager._markWorktreeRetained.callCount, 0)
           assert.equal(manager.destroySession.callCount, 0)
           assert.ok(manager.getSession('task'))
           if (requestId) assert.equal(ctx._sent[0].code, 'UNSAVED_WORKTREE_WORK')
@@ -947,14 +965,39 @@ describe('session-handlers', () => {
         }
       })
 
-      it('still refuses unreadable non-isolated work on the new client path', async () => {
-        const { ctx, manager } = setup()
-        await sessionHandlers.destroy_session(makeWs(), makeClient(), {
-          sessionId: 'task', requireCleanWorktree: true, keepIsolatedWorktree: true,
-        }, ctx)
-        assert.deepEqual(manager.hasUnsavedWorktreeWork.calls, [['task']])
+      it('refuses a conditional host close on uncertainty but permits a verified clean close', async () => {
+        const { ctx, manager } = setup({ kinds: ['unreadable'] })
+        const msg = { sessionId: 'task', requireCleanWorktree: true }
+        await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
+        assert.equal(ctx._sent[0].type, 'session_error')
         assert.equal(manager.destroySession.callCount, 0)
         assert.ok(manager.getSession('task'))
+        manager.unsavedWorktreeWork = () => ({ has: false, kinds: [] })
+        await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
+        assert.deepEqual(manager.destroySession.calls, [['task', { requireCleanWorktree: true }]])
+        assert.equal(manager._markWorktreeRetained.callCount, 0)
+        assert.equal(ctx._sent.length, 1)
+      })
+
+      it('keeps the session open if retention cannot be confirmed', async () => {
+        const { ctx, manager } = setup({ unsafe: false })
+        const client = makeClient({ activeSessionId: 'task' })
+        manager._markWorktreeRetained = () => { throw new Error('synthetic write failed') }
+        await sessionHandlers.destroy_session(makeWs(), client, { sessionId: 'task', ...ordinary }, ctx)
+        assert.equal(manager.destroySession.callCount, 0)
+        assert.ok(manager.getSession('task'))
+        assert.equal(client.activeSessionId, 'task')
+        assert.deepEqual(ctx._broadcasts, [])
+        assert.equal(ctx._sent[0].type, 'session_error')
+        assert.match(ctx._sent[0].message, /kept open.*retention/i)
+      })
+
+      it('does not treat known changes plus an unreadable check as merely unreadable', async () => {
+        const { ctx, manager } = setup({ kinds: ['modified', 'unreadable'] })
+        await sessionHandlers.destroy_session(makeWs(), makeClient(), { sessionId: 'task', ...ordinary }, ctx)
+        assert.equal(manager.destroySession.callCount, 0)
+        assert.ok(manager.getSession('task'))
+        assert.equal(manager._markWorktreeRetained.callCount, 0)
       })
 
       it('closes an isolated session without a worktree normally', async () => {
@@ -977,7 +1020,7 @@ describe('session-handlers', () => {
           await sessionHandlers.destroy_session(makeWs(), client, { sessionId: 'task', ...(force && { force }) }, ctx)
 
           assert.equal(manager.destroySession.callCount, 0)
-          assert.deepEqual(manager.hasUnsavedWorktreeWork.calls, [['task']])
+          assert.deepEqual(manager.unsavedWorktreeWork.calls, [['task']])
           assert.ok(manager.getSession('task'))
           assert.equal(client.activeSessionId, 'task')
           assert.equal(ctx._broadcasts.length, 0)
@@ -988,10 +1031,10 @@ describe('session-handlers', () => {
           assert.match(ctx._sent[0].message, /unpushed commits.*branch/i)
         })
 
-        it(`passes the guard through to non-forced cleanup on a clean worktree (force=${force})`, async () => {
+        it(`retains even a clean worktree without proof writers exited (force=${force})`, async () => {
           const { ctx, manager } = setup({ running: force, unsafe: false })
           await sessionHandlers.destroy_session(makeWs(), makeClient(), { sessionId: 'task', ...(force && { force }) }, ctx)
-          assert.deepEqual(manager.destroySession.calls, [['task', { requireCleanWorktree: true }]])
+          assert.deepEqual(manager.destroySession.calls, [['task', { requireCleanWorktree: true, retainWorktree: true }]])
           assert.deepEqual(ctx._broadcasts, [{ type: 'session_destroyed', sessionId: 'task' }])
         })
       }
@@ -1000,7 +1043,7 @@ describe('session-handlers', () => {
         const { ctx, manager } = setup({ running: true, unsafe: false })
         await sessionHandlers.destroy_session(makeWs(), makeClient(), { sessionId: 'task', requireCleanWorktree: true }, ctx)
         assert.match(ctx._sent[0].message, /running/)
-        assert.equal(manager.hasUnsavedWorktreeWork.callCount, 0)
+        assert.equal(manager.unsavedWorktreeWork.callCount, 0)
         assert.equal(manager.destroySession.callCount, 0)
       })
 
