@@ -424,6 +424,10 @@ function defaultWorktreeBase() {
   return configPath('worktrees')
 }
 
+// #10423: key by the entry, not its mutable provider, worktree path or reusable id.
+// A provider can still write after destroy() returns, even if status looked clean.
+const retainedOnAutomaticClose = new WeakSet()
+
 /**
  * Manages the lifecycle of multiple CLI sessions.
  *
@@ -1417,14 +1421,7 @@ export class SessionManager extends EventEmitter {
       })
     })
 
-    this._timeoutManager.on('timeout', ({ sessionId, idleMs }) => {
-      const entry = this._sessions.get(sessionId)
-      if (!entry) return
-      const friendly = formatIdleDuration(idleMs)
-      log.info(`Session ${sessionId} timed out after ${friendly} idle`)
-      this.emit('session_timeout', { sessionId, name: entry.name, idleMs })
-      this.destroySession(sessionId, { archiveReason: 'idle_timeout' })
-    })
+    this._wireIdleTimeout()
 
     // Wire isRunning check so timeout manager can skip busy sessions
     this._timeoutManager.setIsRunningFn((sessionId) => {
@@ -1452,6 +1449,41 @@ export class SessionManager extends EventEmitter {
 
     // Validate provider exists at construction time for fail-fast behavior
     getProvider(this._providerType)
+  }
+
+  _wireIdleTimeout() {
+    this._timeoutManager.on('timeout', ({ sessionId, idleMs }) => {
+      const entry = this._sessions.get(sessionId)
+      if (!entry) return
+      const friendly = formatIdleDuration(idleMs)
+      log.info(`Session ${sessionId} timed out after ${friendly} idle`)
+      this._endAutomatically(sessionId, entry, 'idle_timeout', idleMs)
+    })
+  }
+
+  _endAutomatically(sessionId, entry, archiveReason, idleMs) {
+    if (retainedOnAutomaticClose.has(entry)) return
+    retainedOnAutomaticClose.add(entry)
+    try {
+      if (entry.worktreePath) {
+        if (sessionRunsIsolated(entry)) {
+          try { this._rememberGitBoundary(entry) } catch (err) {
+            log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+          }
+        }
+        // Record the location in the session before archiving. Keep it out of
+        // the global timeout notification. Do not claim the folder still exists.
+        this.recordSessionNotice(sessionId,
+          `Chroxy is closing this session without removing its worktree. Check this folder on the host: ${sanitizeNoticeText(entry.worktreePath, 1024)}`)
+      }
+      if (archiveReason === 'idle_timeout') {
+        this.emit('session_timeout', { sessionId, name: entry.name, idleMs })
+      }
+      if (this._sessions.get(sessionId) !== entry) return
+      this.destroySession(sessionId, { archiveReason, requireCleanWorktree: true })
+    } finally {
+      retainedOnAutomaticClose.delete(entry)
+    }
   }
 
   /**
@@ -3363,6 +3395,7 @@ export class SessionManager extends EventEmitter {
    * @param {{ force?: boolean }} [options] - Keep the worktree if Git refuses a guarded removal.
    */
   _removeWorktree(worktreePath, repoDir, sessionId, { force = true, entry } = {}) {
+    if (retainedOnAutomaticClose.has(entry)) return
     // Provider teardown may finish asynchronously; keep its files until then.
     if (sessionRunsIsolated(entry)) {
       try { rememberSessionGitBoundary({ ...entry, worktreePath }) } catch (err) {
@@ -3371,6 +3404,10 @@ export class SessionManager extends EventEmitter {
       log.info(`Kept worktree for isolated session ${sessionId}; host git cleanup is unavailable`)
       return
     }
+    this._removeWorktreeFiles(worktreePath, repoDir, sessionId, force)
+  }
+
+  _removeWorktreeFiles(worktreePath, repoDir, sessionId, force) {
     try {
       assertHostGitAllowed(worktreePath)
       assertHostGitAllowed(repoDir)
@@ -8399,13 +8436,12 @@ export class SessionManager extends EventEmitter {
     // ALSO drop the session from the list so the audit AC holds: the session
     // leaves the list with a clear error instead of lingering as an
     // input-rejecting zombie tab. Mirrors the session_timeout → destroySession
-    // coordination (this file, ~457). Guard on _sessions.has so a duplicate
-    // signal doesn't log a spurious "session not found" error — destroySession
-    // logs + returns false on a missing id rather than no-opping silently.
+    // coordination. Ignore a duplicate signal or a previous provider's event.
     session.on('respawn_exhausted', (data) => {
-      if (!this._sessions.has(sessionId)) return
+      const entry = this._sessions.get(sessionId)
+      if (entry?.session !== session) return
       sessionLog.error(`[respawn_exhausted] ${data?.reason || 'pty respawn gave up'} — destroying session`)
-      this.destroySession(sessionId, { archiveReason: 'respawn_exhausted' })
+      this._endAutomatically(sessionId, entry, 'respawn_exhausted')
     })
   }
 
