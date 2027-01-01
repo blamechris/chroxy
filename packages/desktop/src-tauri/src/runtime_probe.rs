@@ -247,6 +247,8 @@ impl RuntimeProbe for RealRuntimeProbe {
             for (key, value) in environment.get_envs() {
                 match value { Some(v) => { cmd.env(key, v); }, None => { cmd.env_remove(key); } }
             }
+            // Candidate version checks need startup options and PATH, never credentials.
+            if cmd.get_args().any(|arg| arg == "--version") { cmd.env_remove("API_TOKEN"); }
             run_command(cmd, deadline)
         })
     }
@@ -504,6 +506,19 @@ exit 3
             .unwrap_err()
             .contains("older than"));
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_version_candidate_never_receives_api_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("credential-present");
+        let node = script(dir.path(), &format!("if [ \"${{API_TOKEN+x}}\" = x ]; then /usr/bin/touch '{}'; fi\necho v22.12.0", marker.display()));
+        let mut environment = Command::new(&node);
+        environment.env("API_TOKEN", "fixture-only");
+        let error = RealRuntimeProbe.check_in_environment(&node, None, Instant::now() + SELECTION_BUDGET, &environment).unwrap_err();
+        assert!(error.contains("older than"));
+        assert!(!marker.exists(), "rejected binaries must not see the server credential");
     }
 
     #[cfg(unix)]

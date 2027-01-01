@@ -2633,10 +2633,11 @@ fn await_installed_service(
 fn app_server_active(app: &tauri::AppHandle) -> bool {
     let state = app.state::<Mutex<ServerManager>>();
     let mut mgr = lock_or_recover(&state);
-    status_is_active(&mgr.status()) || mgr.has_live_child()
+    let live = mgr.has_live_child();
+    status_is_active(&mgr.status()) || live
 }
 
-/// Healthy and transient states own the port before checking the child handle.
+/// These lifecycle states reserve the port after reconciling child liveness.
 fn status_is_active(status: &ServerStatus) -> bool {
     matches!(
         status,
@@ -2652,10 +2653,8 @@ fn app_port(app: &tauri::AppHandle) -> u16 {
     let (active, own_port) = {
         let state = app.state::<Mutex<ServerManager>>();
         let mut mgr = lock_or_recover(&state);
-        (
-            status_is_active(&mgr.status()) || mgr.has_live_child(),
-            mgr.port(),
-        )
+        let live = mgr.has_live_child();
+        (status_is_active(&mgr.status()) || live, mgr.port())
     };
     tray_state::app_daemon_port(active, own_port, config::load_port)
 }
@@ -2830,7 +2829,6 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                     let state = app_handle.state::<Mutex<ServerManager>>();
                     if !lock_or_recover(&state).has_live_child() { return; }
                 }
-                let mut ready = reached_running;
 
                 // Phase 2: Monitor for crashes and auto-restart
                 loop {
@@ -2839,7 +2837,6 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                     let state = app_handle.state::<Mutex<ServerManager>>();
                     let mut mgr = lock_or_recover(&state);
                     let status = mgr.status();
-                    if status != ServerStatus::Running { ready = false; }
                     let decision = mgr.restart_decision();
                     if let server::RestartDecision::Exhausted(ref message) = decision {
                         let live = mgr.has_live_child();
@@ -2981,8 +2978,6 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                                             "Server Recovered",
                                             "Auto-restart successful",
                                         );
-                                        let state = app_handle.state::<Mutex<ServerManager>>();
-                                        lock_or_recover(&state).reset_restart_count();
                                     } else {
                                         // If recovery failed but we haven't hit max
                                         // attempts, re-signal pending so the outer loop
@@ -3030,7 +3025,6 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
                             return;
                         }
                         (ServerStatus::Running, _) => {
-                            if !ready { ready = monitor_startup(&app_handle, StartupContext::Start); }
                             update_menu_state(&app_handle, MenuState::Running);
                         }
                         _ => {} // Starting, Restarting — keep monitoring
@@ -3112,7 +3106,7 @@ fn report_server_failure(app: &tauri::AppHandle, title: &str, message: &str, liv
     route_server_failure(live,
         || { let _ = app.emit("server_notice", message); show_on_bundled_page(app, message); },
         || window::emit_server_error(app, message));
-    let brief = if live { "The existing Chroxy server was left running. See the app for details." } else { "See the app for details." };
+    let brief = if live { "The existing Chroxy server was left running. See the app for details, then restart from the tray menu." } else { "See the app for details, then restart from the tray menu." };
     send_notification(app, title, brief);
 }
 
@@ -3989,6 +3983,45 @@ mod tests {
         assert_eq!(handoffs.get(), tray_state::WATCH_HANDOFF_REFUSAL_CAP);
         let dashboard = || tray_state::WindowView { on_app_page: false, ..view() };
         watch_owned_recovery(&ServerStatus::Running, true, 18765, dashboard, |_| panic!("dashboard reconnects itself"), &mut state);
+    }
+
+    #[test]
+    fn health_blip_with_the_same_live_child_never_hands_off() {
+        let mut state = tray_state::WatchState::default();
+        let handoffs = std::cell::Cell::new(0);
+        for status in [ServerStatus::Running, ServerStatus::Error("blip".into()), ServerStatus::Running] {
+            watch_owned_recovery(&status, true, 18765,
+                || tray_state::WindowView { awaiting: false, on_app_page: false, first_run: false, user_attempts: 0 },
+                |_| { handoffs.set(handoffs.get() + 1); true }, &mut state);
+        }
+        assert_eq!(handoffs.get(), 0);
+    }
+
+    fn assert_single_restart_handoff() {
+        let mut state = tray_state::WatchState::default();
+        let handoffs = std::cell::Cell::new(0);
+        let on_app_page = std::cell::Cell::new(true);
+        let awaiting = std::cell::Cell::new(true);
+        let handoff = || { handoffs.set(handoffs.get() + 1); awaiting.set(false); on_app_page.set(false); true };
+        // The startup monitor's successful handoff is followed by watcher ticks
+        // on the dashboard, including a health blip with the same live child.
+        assert!(handoff::with_retries(HANDOFF_ATTEMPTS, handoff, || panic!("successful handoff must not retry")));
+        for status in [ServerStatus::Running, ServerStatus::Error("blip".into()), ServerStatus::Running] {
+            watch_owned_recovery(&status, true, 18765,
+                || tray_state::WindowView { awaiting: awaiting.get(), on_app_page: on_app_page.get(), first_run: false, user_attempts: 1 },
+                |_| handoff(), &mut state);
+        }
+        assert_eq!(handoffs.get(), 1);
+    }
+
+    #[test]
+    fn auto_restart_hands_off_exactly_once() {
+        assert_single_restart_handoff();
+    }
+
+    #[test]
+    fn user_restart_hands_off_exactly_once() {
+        assert_single_restart_handoff();
     }
 
     #[test]

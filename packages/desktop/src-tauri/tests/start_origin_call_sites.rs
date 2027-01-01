@@ -629,3 +629,29 @@ fn live_failure_routes_and_node_settings_are_wired_at_app_boundaries() {
     let resolve = method_body(&server, "resolve_cli_js_until");
     assert!(resolve.contains("runtime_probe::run_lookup(Command::new(which_cmd).arg(\"chroxy\"), until)"), "CLI lookup must use the tested shared deadline");
 }
+
+#[test]
+fn only_explicit_start_and_restart_monitors_hand_off_not_running_observations() {
+    let lib = read("src/lib.rs");
+    let start = fn_body(&lib, "handle_start");
+    assert_eq!(start.matches("monitor_startup(").count(), 2, "only the initial start and a spawned auto-restart own a handoff");
+    let running = start.find("(ServerStatus::Running, _) => {").expect("Running arm");
+    let rest = &start[running..];
+    let end = rest.find("_ => {}").expect("end of Running arm");
+    assert!(!rest[..end].contains("monitor_startup("), "health recovery must never reload an existing dashboard");
+    assert!(!start.contains("let mut ready"), "readiness must not be tracked independently of the waiting page");
+    assert!(!start.contains("reset_restart_count("), "a first healthy answer is not a stable recovery");
+    let restart = fn_body(&lib, "restart_own_server");
+    assert_eq!(restart.matches("monitor_startup(").count(), 1, "one startup monitor for user restart");
+    let watcher = fn_body(&lib, "observe_owned_recovery");
+    assert!(watcher.contains("watch_owned_recovery("), "late recovery must use the waiting-page watcher");
+}
+
+#[test]
+fn watcher_reconciles_child_exit_before_treating_status_as_active() {
+    let lib = read("src/lib.rs");
+    let active = fn_body(&lib, "app_server_active");
+    assert!(pos(&active, "mgr.has_live_child()") < pos(&active, "status_is_active("), "a late healthy response must not short-circuit the dead-child release");
+    let observer = fn_body(&lib, "observe_owned_recovery");
+    assert!(observer.contains("window::awaiting_daemon()") && observer.contains("main_window_on_app_page(app)"), "late handoff requires a waiting app page");
+}

@@ -600,6 +600,8 @@ pub struct ServerManager {
     log_buffer: Arc<Mutex<VecDeque<String>>>,
     node_path: Option<PathBuf>,
     node_path_is_custom: bool,
+    /// CLI resolved for the current selection, including a refused runtime.
+    launch_cli_js: Option<PathBuf>,
     config: ChroxyConfig,
     tunnel_mode: String,
     /// #5356 — when false (the default), the embedded server is spawned with
@@ -612,9 +614,10 @@ pub struct ServerManager {
     user_stopped: Arc<AtomicBool>,
     /// Set by health poll when crash detected; cleared by try_auto_restart().
     auto_restart_pending: Arc<AtomicBool>,
-    /// Consecutive auto-restart attempts; reset when server reaches Running.
+    /// Consecutive auto-restart attempts; reset after 60 seconds of stable Running.
     restart_count: Arc<AtomicU32>,
     restart_exhaustion_notified: AtomicBool,
+    stable_running_since: Option<Instant>,
 }
 
 /// The port a production Chroxy daemon (and its cloudflared tunnel) listens on
@@ -698,6 +701,7 @@ impl ServerManager {
             log_buffer: Arc::new(Mutex::new(VecDeque::with_capacity(Self::MAX_LOG_LINES))),
             node_path: None,
             node_path_is_custom: false,
+            launch_cli_js: None,
             config: ChroxyConfig::default(),
             tunnel_mode: "quick".to_string(),
             expose_on_lan: false,
@@ -706,6 +710,7 @@ impl ServerManager {
             auto_restart_pending: Arc::new(AtomicBool::new(false)),
             restart_count: Arc::new(AtomicU32::new(0)),
             restart_exhaustion_notified: AtomicBool::new(false),
+            stable_running_since: None,
         }
     }
 
@@ -789,6 +794,7 @@ impl ServerManager {
         for (key, value) in cmd.get_envs() {
             match value { Some(v) => { version.env(key, v); }, None => { version.env_remove(key); } }
         }
+        version.env_remove("API_TOKEN");
         let output = runtime_probe::run_command(version.arg("--version"), runtime_probe::VERSION_DEADLINE.min(runtime_probe::remaining(until).ok()?)).ok()?;
         if !output.status.success() { return None; }
         let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1394,6 +1400,7 @@ impl ServerManager {
         until: Instant,
         discover: impl FnOnce() -> Vec<PathBuf>,
     ) -> Result<LaunchSelection, String> {
+        self.launch_cli_js = None;
         self.select_with_config(config::load_config(), |manager| {
             manager.apply_launch_overrides(config::load_launch_overrides())?;
             manager.launch_resolutions()?;
@@ -1430,6 +1437,7 @@ impl ServerManager {
         #[cfg(unix)]
         let cli_js = cli_js.canonicalize()
             .map_err(|e| format!("The Chroxy server file could not be resolved ({e})."))?;
+        self.launch_cli_js = Some(cli_js.clone());
         let keeper = cli_js.with_file_name("state-keeper.js");
         self.select_node_until(cli_js, Some(&keeper), probe, discover, until)
     }
@@ -1477,15 +1485,31 @@ impl ServerManager {
     }
 
     pub fn has_live_child(&mut self) -> bool {
-        self.child
-            .as_mut()
+        self.has_live_child_with(Self::reap_own_orphaned_cloudflared)
+    }
+
+    fn has_live_child_with(&mut self, reap: impl FnOnce(u16, u32, &Arc<Mutex<VecDeque<String>>>)) -> bool {
+        // Serialize the exit observation with health answers. Once a timed-out
+        // child exits, a later answer belongs to someone else on the port.
+        let status = self.status.clone();
+        let mut status = lock_or_recover(&status);
+        let live = self.child.as_mut()
             .map(|c| !matches!(c.try_wait(), Ok(Some(_))))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !live && self.child.is_some() && matches!(*status, ServerStatus::Error(_) | ServerStatus::Running) {
+            if *status == ServerStatus::Running {
+                *status = ServerStatus::Error("Server process exited".into());
+                if !self.user_stopped.load(Ordering::Relaxed) { self.signal_auto_restart(); }
+            }
+            self.release_for_service_with(reap);
+        }
+        live
     }
 
     fn runtime_refused(&mut self, error: String) -> String {
+        let live = self.has_live_child();
         self.auto_restart_pending.store(false, Ordering::Relaxed);
-        if self.has_live_child() {
+        if live {
             format!("The existing Chroxy server was left running.\n{error}")
         } else {
             self.health_generation.fetch_add(1, Ordering::SeqCst);
@@ -1530,6 +1554,7 @@ impl ServerManager {
             return Err("Server is already running".to_string());
         }
 
+        self.stable_running_since = None;
         // Reset auto-restart state on user-initiated start
         self.user_stopped.store(false, Ordering::Relaxed);
         self.auto_restart_pending.store(false, Ordering::Relaxed);
@@ -1587,7 +1612,7 @@ impl ServerManager {
             self.launch_resolutions()?;
             match &selection {
                 Ok(sel) => Ok(Some(sel.cli_js.clone())),
-                Err(_) => Ok(None),
+                Err(_) => Ok(self.launch_cli_js.clone()),
             }
         })();
         let cli_js = match prepared {
@@ -1689,6 +1714,7 @@ impl ServerManager {
     /// Internal: kill the child process and clear the handle.
     /// Does NOT change status — callers decide what status to set.
     fn kill_child(&mut self) {
+        self.stable_running_since = None;
         // Stop health polling by advancing generation (old threads will see mismatch and exit)
         self.health_generation.fetch_add(1, Ordering::SeqCst);
 
@@ -1766,6 +1792,7 @@ impl ServerManager {
         // running) must NOT spawn a process scan or risk killing an unrelated
         // cloudflared. No-op when the server already stopped its own tunnel
         // (graceful POSIX shutdown).
+        self.has_live_child(); // Release a dead, unhealthy child before any by-port reap.
         let had_child = self.child.is_some();
         self.stop_process();
         if had_child {
@@ -1930,6 +1957,18 @@ impl ServerManager {
 
     /// Consumed by the monitor before backoff, notifications or preflight.
     pub fn restart_decision(&mut self) -> RestartDecision {
+        self.restart_decision_at(Instant::now())
+    }
+
+    fn restart_decision_at(&mut self, now: Instant) -> RestartDecision {
+        if self.status() == ServerStatus::Running {
+            let since = self.stable_running_since.get_or_insert(now);
+            if now.saturating_duration_since(*since) >= Duration::from_secs(60) {
+                self.reset_restart_count();
+            }
+        } else {
+            self.stable_running_since = None;
+        }
         if !self.is_auto_restart_pending() || !matches!(self.status(), ServerStatus::Error(_)) {
             return RestartDecision::Observe;
         }
@@ -2050,7 +2089,7 @@ impl ServerManager {
         self.start_health_poll_timed(probe, service_blocks_spawn, Duration::from_secs(60), Duration::from_secs(2), Duration::from_secs(5));
     }
 
-    fn start_health_poll_timed(&self, probe: Arc<dyn Fn(u16) -> PortState + Send + Sync>, service_blocks_spawn: Arc<dyn Fn() -> bool + Send + Sync>, startup_timeout: Duration, startup_interval: Duration, monitor_interval: Duration) {
+    fn start_health_poll_timed(&self, probe: Arc<dyn Fn(u16) -> PortState + Send + Sync>, service_blocks_spawn: Arc<dyn Fn() -> bool + Send + Sync>, startup_timeout: Duration, startup_interval: Duration, monitor_interval: Duration) -> thread::JoinHandle<()> {
         let status = self.status.clone();
         let port = self.config.port;
         let generation = self.health_generation.clone();
@@ -2187,7 +2226,7 @@ impl ServerManager {
                     }
                 }
             }
-        });
+        })
     }
 
     /// Resolve the chroxy CLI entry point (cli.js).
@@ -3029,6 +3068,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn rejected_dependency_version_candidate_never_receives_api_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        let marker = dir.path().join("credential-present");
+        std::fs::write(&node, format!("#!/bin/sh\nif [ \"${{API_TOKEN+x}}\" = x ]; then /usr/bin/touch '{}'; fi\necho v22.12.0\n", marker.display())).unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut mgr = manager_on(18765);
+        mgr.config.api_token = Some("fixture-only".into());
+        assert!(mgr.runtime_version_until(&node, Instant::now() + runtime_probe::SELECTION_BUDGET).is_none());
+        assert!(!marker.exists(), "rejected dependency checks must not see the server credential");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlink_cli_checks_real_sibling_and_retains_canonical_selection() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("src");
@@ -3253,6 +3307,117 @@ mod tests {
         healthy.store(true, Ordering::SeqCst);
         assert!(wait_for(&mgr, |s| *s == ServerStatus::Running, 3), "late health was not recognised");
         mgr.kill_child();
+    }
+
+    #[test]
+    fn stable_running_restores_retries_and_one_notice_without_sleeping() {
+        let mut mgr = manager_on(18765);
+        let now = Instant::now();
+        mgr.restart_count.store(ServerManager::MAX_RESTART_ATTEMPTS, Ordering::Relaxed);
+        *lock_or_recover(&mgr.status) = ServerStatus::Error("unresponsive".into());
+        mgr.signal_auto_restart();
+        assert!(matches!(mgr.restart_decision_at(now), RestartDecision::Exhausted(_)));
+
+        *lock_or_recover(&mgr.status) = ServerStatus::Running;
+        assert_eq!(mgr.restart_decision_at(now), RestartDecision::Observe);
+        assert_eq!(mgr.restart_decision_at(now + Duration::from_secs(59)), RestartDecision::Observe);
+        assert_eq!(mgr.restart_count(), ServerManager::MAX_RESTART_ATTEMPTS);
+        // A short recovery must not renew the exhausted retry/notice budget.
+        *lock_or_recover(&mgr.status) = ServerStatus::Error("blip".into());
+        mgr.signal_auto_restart();
+        assert_eq!(mgr.restart_decision_at(now + Duration::from_secs(59)), RestartDecision::Observe);
+        *lock_or_recover(&mgr.status) = ServerStatus::Running;
+        mgr.restart_decision_at(now + Duration::from_secs(60));
+        mgr.restart_decision_at(now + Duration::from_secs(119));
+        assert_eq!(mgr.restart_count(), ServerManager::MAX_RESTART_ATTEMPTS);
+        mgr.restart_decision_at(now + Duration::from_secs(120));
+        assert_eq!(mgr.restart_count(), 0);
+        *lock_or_recover(&mgr.status) = ServerStatus::Error("later hang".into());
+        mgr.signal_auto_restart();
+        assert_eq!(mgr.restart_decision_at(now + Duration::from_secs(121)), RestartDecision::Retry { attempt: 1, backoff: Duration::from_secs(3) });
+        mgr.restart_count.store(ServerManager::MAX_RESTART_ATTEMPTS, Ordering::Relaxed);
+        assert!(matches!(mgr.restart_decision_at(now + Duration::from_secs(122)), RestartDecision::Exhausted(_)), "a new outage gets its own notice");
+        mgr.signal_auto_restart();
+        assert_eq!(mgr.restart_decision_at(now + Duration::from_secs(123)), RestartDecision::Observe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_child_exit_retires_poll_and_reaps_only_its_own_tunnel() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = polling_manager(18765);
+        let record = dir.path().join("server.pid");
+        mgr.pid_file = Some(record.clone());
+        let child = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        owned_server::record_pid(&record, pid).unwrap();
+        mgr.child = Some(child);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let answer_rx = Mutex::new(answer_rx);
+        let poll = mgr.start_health_poll_timed(Arc::new(move |port| {
+            entered_tx.send(()).unwrap();
+            answer_rx.lock().unwrap().recv().unwrap();
+            PortState::Chroxy(port) // Another daemon answers the in-flight request.
+        }), no_service(), Duration::ZERO, Duration::from_millis(10), Duration::from_millis(10));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(mgr.status(), ServerStatus::Error(_)), "startup timed out");
+        drop(mgr.child.as_mut().unwrap().stdin.take());
+        mgr.child.as_mut().unwrap().wait().unwrap();
+        let generation = mgr.health_generation.load(Ordering::SeqCst);
+        let mut reaped = Vec::new();
+        assert!(!mgr.has_live_child_with(|port, server, _| reaped.push((port, server))));
+        assert_eq!(reaped, vec![(18765, pid)], "only the proven-own tunnel may be reaped");
+        assert!(mgr.child.is_none());
+        assert!(!record.exists());
+        assert!(mgr.health_generation.load(Ordering::SeqCst) > generation);
+        answer_tx.send(()).unwrap();
+        poll.join().unwrap();
+        assert!(matches!(mgr.status(), ServerStatus::Error(_)), "another daemon must not become our Running child");
+        mgr.stop_for_service_handoff_with(|_, _| panic!("the new daemon's tunnel must not be touched"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_child_is_released_even_if_a_late_answer_already_set_running() {
+        let mut mgr = manager_on(18765);
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        let pid = child.id();
+        mgr.child = Some(child);
+        *lock_or_recover(&mgr.status) = ServerStatus::Running;
+        let mut reaped = Vec::new();
+        assert!(!mgr.has_live_child_with(|_, server, _| reaped.push(server)));
+        assert_eq!(reaped, vec![pid]);
+        assert!(mgr.child.is_none());
+        assert!(matches!(mgr.status(), ServerStatus::Error(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_refusal_does_not_retry_a_dead_child_with_a_late_healthy_answer() {
+        let mut mgr = manager_on(18765);
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        mgr.child = Some(child);
+        *lock_or_recover(&mgr.status) = ServerStatus::Running;
+        assert_eq!(mgr.runtime_refused("fixture refusal".into()), "fixture refusal");
+        assert!(mgr.child.is_none());
+        assert!(!mgr.is_auto_restart_pending());
+        assert_eq!(mgr.restart_decision(), RestartDecision::Observe);
+    }
+
+    #[test]
+    fn refused_runtime_retains_resolved_cli_for_own_orphan_diagnosis() {
+        let mut mgr = manager_on(18765);
+        let selection = refusing_selection(&mut mgr);
+        assert!(selection.is_err());
+        assert_eq!(mgr.launch_cli_js.as_deref(), Some(if cfg!(unix) { test_cli().canonicalize().unwrap() } else { test_cli() }.as_path()));
+        let ops = Rec::new(PortState::Foreign(18765), &[42]);
+        let error = mgr.start_selected_with(StartOrigin::Launch, selection, &ops, |_, _| panic!("refused runtime must not spawn")).unwrap_err();
+        assert!(error.contains("fixture probe refused"), "{error}");
+        assert!(!ops.log.borrow().iter().any(|line| line.starts_with("terminate") || line.starts_with("kill_tunnels")));
     }
 
     fn test_selection() -> Result<LaunchSelection, String> {

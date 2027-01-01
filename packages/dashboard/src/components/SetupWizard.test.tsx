@@ -153,6 +153,15 @@ describe('SetupWizard', () => {
     expect(row).not.toHaveTextContent('could not be resolved')
   })
 
+  it.each([true, false])('gives no install hint when Node was not checked (found: %s)', async (found) => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: { ...PASSING_DEPS, node22: { found, checked: false } } })
+    render(<SetupWizard />)
+    const row = await screen.findByTestId('setup-wizard-dep-node')
+    await waitFor(() => expect(row).toHaveTextContent('check failed'))
+    expect(row).not.toHaveTextContent('Install')
+    expect(row).not.toHaveTextContent('not found')
+  })
+
   it('uses install wording when Node.js was not found', async () => {
     setupTauriMock({ setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false }, dependencies: FAILING_DEPS })
     render(<SetupWizard />)
