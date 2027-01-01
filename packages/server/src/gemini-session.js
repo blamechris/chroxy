@@ -203,6 +203,9 @@ export class GeminiSession extends JsonlSubprocessSession {
     return {
       permissions: false,
       inProcessPermissions: false,
+      // #9695: the provider cannot take attachments; the input handler refuses one
+      // before any evaluation or history write.
+      attachments: false,
       modelSwitch: true,
       permissionModeSwitch: false,
       planMode: false,

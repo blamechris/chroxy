@@ -71,10 +71,15 @@ let _serverScope: string | null = null;
 
 /** Flush all pending debounced writes (call before changing scope) */
 export function flushPendingWrites(): void {
+  // #9699: the timers only cancel; the write itself is built from `_unsaved`,
+  // which holds the newest state per cache key and keeps an entry whose write
+  // failed. A flush after a failure (or a scope change) therefore retries the
+  // latest state instead of finding the consumed callback empty.
   for (const persister of Object.values(_messagePersisters)) {
-    persister.flush();
+    persister.cancel();
   }
-  _sessionListPersister.flush();
+  _sessionListPersister.cancel();
+  attemptUnsavedWrites();
 }
 
 /** Set the active server scope for persistence keys */
@@ -132,8 +137,9 @@ function sessionMessagesKey(sessionId: string): string {
 // ---------------------------------------------------------------------------
 
 interface DebouncedPersister {
-  schedule: (fn: () => void) => void;
-  cancel: () => void;
+  schedule: (fn: () => void, tag?: string) => void;
+  /** With a tag, cancels only when the scheduled write carries that tag. */
+  cancel: (tag?: string) => void;
   flush: () => void;
 }
 
@@ -141,10 +147,12 @@ interface DebouncedPersister {
 function createDebouncedPersist(delayMs: number): DebouncedPersister {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: (() => void) | null = null;
+  let pendingTag: string | undefined;
 
   return {
-    schedule(fn: () => void): void {
+    schedule(fn: () => void, tag?: string): void {
       pending = fn;
+      pendingTag = tag;
       if (timer) return;
       timer = setTimeout(() => {
         timer = null;
@@ -159,7 +167,9 @@ function createDebouncedPersist(delayMs: number): DebouncedPersister {
         }
       }, delayMs);
     },
-    cancel(): void {
+    cancel(tag?: string): void {
+      // A shared persister may hold another key's write: leave that scheduled.
+      if (tag !== undefined && pending && pendingTag !== tag) return;
       if (timer) { clearTimeout(timer); timer = null; }
       pending = null;
     },
@@ -173,6 +183,152 @@ function createDebouncedPersist(delayMs: number): DebouncedPersister {
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Unsaved state (#9699)
+//
+// A debounced write used to clear its pending callback before running it, so a
+// quota failure left nothing to retry and a flush found nothing to write. The
+// newest state per cache key now lives here until a write of it succeeds. The
+// retry always writes this entry, never an old callback's captured value, and
+// it only touches storage: nothing is sent over the network. The last good
+// cached value stays in storage untouched while a write is failing (setItem
+// throws before replacing it), and no other key is removed to make room.
+// ---------------------------------------------------------------------------
+
+interface UnsavedEntry {
+  group: string;
+  /**
+   * Builds the value to store. After a failed write it is replaced by a closure
+   * over the already-built value (messages sliced to MAX_MESSAGES and stripped
+   * of image data), so a stuck entry retains a bounded snapshot, not the
+   * caller's full message array.
+   */
+  build: () => unknown;
+  /** The debouncer that schedules this entry's write, so a clear can cancel it. */
+  persister: DebouncedPersister;
+  /** Exact server scope when the entry was created (null: unscoped/legacy key). */
+  scope: string | null;
+  kind: 'messages' | 'session-list';
+  /** Set for kind 'messages'. */
+  sessionId?: string;
+  /** Set once a write of this entry failed; cleared by a success. */
+  failedKind?: CacheFailureKind;
+}
+const _unsaved = new Map<string, UnsavedEntry>();
+
+/** Retry delays after a quota failure (space may be freed by the user). */
+const RETRY_DELAYS_MS = [2000, 10000, 30000];
+let _retryTimer: ReturnType<typeof setTimeout> | null = null;
+let _retryAttempt = 0;
+
+function setUnsaved(
+  key: string,
+  group: string,
+  persister: DebouncedPersister,
+  build: () => unknown,
+  id: { kind: UnsavedEntry['kind']; sessionId?: string },
+): void {
+  const prev = _unsaved.get(key);
+  _unsaved.set(key, {
+    group, build, persister, failedKind: prev?.failedKind,
+    scope: _serverScope, kind: id.kind, sessionId: id.sessionId,
+  });
+}
+
+/**
+ * Remove an entry by any route (success, skipped, build error, cleared). The
+ * failure kind re-arms and the retry budget resets only when no entry is still
+ * failing with that kind, whichever way this one left.
+ */
+function dropUnsaved(key: string): void {
+  const entry = _unsaved.get(key);
+  if (!entry) return;
+  _unsaved.delete(key);
+  noteWriteSucceeded(entry.failedKind);
+  cancelRetryIfIdle();
+}
+
+/** Stop the retry timer when no entry is left that failed with a full store. */
+function cancelRetryIfIdle(): void {
+  for (const e of _unsaved.values()) {
+    if (e.failedKind === 'full') return;
+  }
+  if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
+}
+
+/**
+ * Forget the unsaved state of the entries matching `match` (exact scope/kind/
+ * session fields, never a key prefix) and any write scheduled for them.
+ */
+function discardUnsaved(match: (entry: UnsavedEntry) => boolean): void {
+  for (const [key, entry] of [..._unsaved]) {
+    if (!match(entry)) continue;
+    entry.persister.cancel(key);
+    dropUnsaved(key);
+  }
+}
+
+/** Try every unsaved entry once, against its newest state. */
+function attemptUnsavedWrites(): void {
+  for (const key of [..._unsaved.keys()]) attemptWrite(key);
+}
+
+function attemptWrite(key: string): void {
+  const entry = _unsaved.get(key);
+  if (!entry) return;
+  let value: unknown;
+  try {
+    value = entry.build();
+  } catch (err) {
+    console.warn('[persist] Debounced save failed:', err);
+    dropUnsaved(key);
+    return;
+  }
+  const result = writeCache(entry.group, key, value);
+  if (result === 'ok' || result === 'skipped') {
+    dropUnsaved(key);
+  } else {
+    const previous = entry.failedKind;
+    entry.failedKind = result;
+    entry.build = () => value;
+    // The kind changed: the old one is no longer failing here, so re-arm its
+    // notice unless another entry still fails with it.
+    if (previous && previous !== result) rearmKindIfUnused(previous);
+    if (result === 'full') armRetry();
+    else cancelRetryIfIdle();
+  }
+}
+
+/** Re-arm a failure kind's notice once no unsaved entry is still failing with it. */
+function rearmKindIfUnused(kind: CacheFailureKind): boolean {
+  for (const e of _unsaved.values()) {
+    if (e.failedKind === kind) return false;
+  }
+  _reportedKinds.delete(kind);
+  return true;
+}
+
+/** An entry left (written, skipped or discarded): re-arm its kind and reset the retry budget. */
+function noteWriteSucceeded(kind: CacheFailureKind | undefined): void {
+  if (!kind) return;
+  if (rearmKindIfUnused(kind)) _retryAttempt = 0;
+}
+
+// The retry budget (RETRY_DELAYS_MS) is global across entries, not per key: one
+// timer retries every unsaved entry, and the budget resets only when no entry is
+// left failing with the kind that consumed it.
+function armRetry(): void {
+  if (_retryTimer || _retryAttempt >= RETRY_DELAYS_MS.length) return;
+  const delay = RETRY_DELAYS_MS[_retryAttempt++];
+  _retryTimer = setTimeout(() => {
+    _retryTimer = null;
+    attemptUnsavedWrites();
+  }, delay);
+}
+
+/** Test seam for the debouncer's tagged cancel (not reachable through scope switches). */
+export const _createDebouncedPersistForTesting = createDebouncedPersist;
 
 // Separate debounce instances per data stream — prevents cross-clobbering
 const _messagePersisters: Record<string, DebouncedPersister> = {};
@@ -194,10 +350,11 @@ function getMessagePersister(sessionId: string): DebouncedPersister {
 // store or block a send. It must not be silent either, or a full or blocked
 // browser store looks like "reload lost my recent messages" with no clue why.
 // One console.warn and one notice (through the injected sink) per failure kind
-// per page load; a reload starts again. A later successful write does NOT
-// re-arm a kind: every session writes its own key into the same storage, so a
-// small write succeeding says nothing about a large one still failing, and a
-// re-arm would repeat the notice as sessions alternate.
+// per page load; a reload starts again. A kind re-arms (#9699) only when every
+// entry that failed with it has since been written: every session writes its
+// own key into the same storage, so a small write succeeding says nothing about
+// a large one still failing, and an unconditional re-arm would repeat the
+// notice as sessions alternate. Once all of them land, a later failure is news.
 // ---------------------------------------------------------------------------
 
 export type CacheFailureKind = 'full' | 'unavailable';
@@ -235,9 +392,9 @@ export function setCacheFailureSink(sink: CacheFailureSink | null): void {
   _cacheFailureSink = sink;
 }
 
-function reportCacheFailure(group: string, err: unknown): void {
+function reportCacheFailure(group: string, err: unknown): CacheFailureKind {
   const kind = classifyStorageWriteError(err);
-  if (_reportedKinds.has(kind)) return;
+  if (_reportedKinds.has(kind)) return kind;
   _reportedKinds.add(kind);
   const rawName = typeof err === 'object' && err !== null ? (err as { name?: unknown }).name : undefined;
   const errName = typeof rawName === 'string' ? rawName : typeof err;
@@ -248,37 +405,45 @@ function reportCacheFailure(group: string, err: unknown): void {
   } catch {
     // A broken sink must not turn a best-effort cache write into a store error.
   }
+  return kind;
 }
 
-/** Best-effort cache write: serialise, store, and report a storage failure once. */
-function writeCache(group: string, key: string, value: unknown): void {
+/**
+ * Best-effort cache write: serialise, store, and report a storage failure once.
+ * Returns 'ok', 'skipped' (nothing attempted: unserialisable) or the failure kind.
+ */
+function writeCache(group: string, key: string, value: unknown): 'ok' | 'skipped' | CacheFailureKind {
   let json: string;
   try {
     json = JSON.stringify(value);
   } catch {
     // Not a storage problem (unserialisable value); nothing was attempted.
-    return;
+    return 'skipped';
   }
   try {
     localStorage.setItem(key, json);
   } catch (err) {
-    reportCacheFailure(group, err);
-    return;
+    return reportCacheFailure(group, err);
   }
+  return 'ok';
 }
 
 // ---------------------------------------------------------------------------
 // Save helpers
 // ---------------------------------------------------------------------------
 
-/** Persist messages for a specific session (per-session debounce) */
+/**
+ * Persist messages for a specific session (per-session debounce). The newest
+ * state lives until it is written or cleared (clearPersistedSession /
+ * clearPersistedState). Writes are throttled: at most one per session per 500 ms.
+ */
 export function persistSessionMessages(sessionId: string, messages: ChatMessage[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = sessionMessagesKey(sessionId);
-  getMessagePersister(sessionId).schedule(() => {
-    const trimmed = messages.slice(-MAX_MESSAGES).map(stripLargeData);
-    writeCache('messages', key, trimmed);
-  });
+  // Newest state wins; a failed write keeps it for the retry (#9699).
+  const persister = getMessagePersister(sessionId);
+  setUnsaved(key, 'messages', persister, () => messages.slice(-MAX_MESSAGES).map(stripLargeData), { kind: 'messages', sessionId });
+  persister.schedule(() => attemptWrite(key), key);
 }
 
 /** Persist the active view mode */
@@ -759,9 +924,8 @@ export function loadPersistedSessionTabOrder(): string[] {
 export function persistSessionList(sessions: SessionInfo[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = scopedKey(KEY_SESSION_LIST);
-  _sessionListPersister.schedule(() => {
-    writeCache('session list', key, sessions);
-  });
+  setUnsaved(key, 'session list', _sessionListPersister, () => sessions, { kind: 'session-list' });
+  _sessionListPersister.schedule(() => attemptWrite(key), key);
 }
 
 // ---------------------------------------------------------------------------
@@ -846,11 +1010,38 @@ export function loadAllSessionMessages(
 
 /** Clear persisted data for a specific destroyed/timed-out session */
 export function clearPersistedSession(sessionId: string): void {
+  // Drop unsaved state and any scheduled write first, or a retry would put the
+  // conversation back after it was deleted. Also drop an entry for this session
+  // that failed before any scope was set (scope null): its retry would write the
+  // legacy unscoped key, which loading migrates into the scoped key.
+  discardUnsaved(
+    (e) => e.kind === 'messages' && e.sessionId === sessionId && (e.scope === _serverScope || e.scope === null),
+  );
   try {
     localStorage.removeItem(sessionMessagesKey(sessionId));
   } catch {
     // Storage not available
   }
+}
+
+// #10337: the existing key format does not escape underscores in either ID.
+// A scoped clear can only remove keys with a single, known interpretation.
+const SCOPED_SUFFIXES = [
+  KEY_ACTIVE_SESSION, KEY_SESSION_LIST, KEY_SESSION_TAB_ORDER,
+  KEY_SIDEBAR_REPO_ORDER, KEY_SIDEBAR_SESSION_ORDER, KEY_SIDEBAR_REPO_NAMES,
+].map((base) => `_${base.slice(KEY_PREFIX.length)}`);
+
+function belongsToServer(key: string, scope: string): boolean {
+  const owner = `${KEY_PREFIX}${scope}`;
+  const marker = '_messages_';
+  // "a_messages_x_session_list" could also be a conversation on "a".
+  const suffix = SCOPED_SUFFIXES.find((end) => key.endsWith(end));
+  if (suffix) return key === owner + suffix && !key.includes(marker);
+
+  // Two markers allow two splits, including a legacy unscoped messages key.
+  const prefix = owner + marker;
+  return key.startsWith(prefix) && key.length > prefix.length
+    && key.indexOf(marker) === key.lastIndexOf(marker);
 }
 
 /**
@@ -859,15 +1050,17 @@ export function clearPersistedSession(sessionId: string): void {
  * Global settings (theme, view mode, sidebar width) are preserved.
  */
 export function clearPersistedState(): void {
+  // Only null requests the legacy unscoped clear. An empty ID identifies no
+  // server. Pending writes already carry their exact scope, even after a retry.
+  const scope = _serverScope;
+  if (scope === '') return;
+  discardUnsaved((e) => scope === null || e.scope === scope);
   try {
     const keysToRemove: string[] = [];
-    // If scoped, only clear keys belonging to this server
-    const scopePrefix = _serverScope ? `${KEY_PREFIX}${_serverScope}_` : KEY_PREFIX;
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && key.startsWith(scopePrefix)) {
-        // Never clear global settings even if unscoped
-        if (!_serverScope && isGlobalKey(key)) continue;
+      if (!key?.startsWith(KEY_PREFIX)) continue;
+      if (scope === null ? !isGlobalKey(key) : belongsToServer(key, scope)) {
         keysToRemove.push(key);
       }
     }
@@ -934,6 +1127,9 @@ export function _resetForTesting(): void {
     delete _messagePersisters[key];
   }
   _sessionListPersister.cancel();
+  _unsaved.clear();
+  if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
+  _retryAttempt = 0;
   _serverScope = null;
   _cacheFailureSink = null;
   _reportedKinds.clear();

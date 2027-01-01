@@ -11,7 +11,7 @@ name: ChatView TodoWrite tool rendering
 #
 # Trigger: 'show-todos' user input → mock-server.mjs emits a synthetic
 # tool_start (TodoWrite) + tool_result (canonical executor text). The
-# fixture seeding pattern is documented in CLAUDE.md → "Fixture Seeding
+# fixture seeding pattern is documented in docs/ui-verification-maestro.md → "Fixture Seeding
 # for Structured Renderers".
 #
 # Tested devices: iPhone 15 Pro (iOS 17), iPhone SE 3 (iOS 17),

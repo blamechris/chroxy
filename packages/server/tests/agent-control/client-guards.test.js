@@ -593,10 +593,11 @@ describe('input_ack correlation edge cases', () => {
     assert.equal(result.message, 'Native acknowledgement lost; the turn may have started.')
     assert.equal(client._pendingInputAcks.size, 0, 'final result clears the real waiter and its deadline')
     assert.equal(sessionsMap.get('probe-a').session.sendMessage.callCount, 1)
-    assert.equal(manager.recordUserInput.callCount, 0)
+    assert.equal(manager.recordUserInput.callCount, 1, 'an input that may have run is kept in history, once')
     const replay = await client.sendInput('probe-a', 'fixture work', { clientMessageId: 'native-final-uncertain' })
     assert.equal(replay.reason, 'delivery_uncertain')
     assert.equal(sessionsMap.get('probe-a').session.sendMessage.callCount, 1, 'same retained id never starts another native turn')
+    assert.equal(manager.recordUserInput.callCount, 1, 'a same-id replay records nothing more')
   })
 
   it('sendInput resolves with status:"uncertain" (never throws) on a timeout with no ack', async () => {

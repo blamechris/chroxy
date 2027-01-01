@@ -12,13 +12,8 @@
  * never be the active session and no per-session surface can host it — not
  * session tabs, not a session panel.
  *
- * WHAT THE ACTION IS. A RETRY, not a dismiss. The dominant real case is an
- * environment that was down at boot and is back now (a host reboot; the
- * `docker run` args carry no `--restart` policy), so the operator wants the
- * session back. Retry is also non-destructive — a failed attempt re-parks the
- * entry untouched. There is still no discard button: the roster publishes only
- * `historyLength`, and a destructive control beside a count is a control over
- * data the operator has not seen.
+ * Archive preserves the transcript before removing a parked entry. Acknowledge
+ * leaves it parked and readable while silencing its startup announcement.
  *
  * VIEW HISTORY (#8860). Some entries can NEVER be retried: a Codex app-server
  * session in `auto` mode has no native resume locator, so every Retry re-parks
@@ -38,6 +33,7 @@
  * under the repo's 44x44 floor; `.fr-retry-btn` and `.fr-history-btn` set it
  * explicitly.
  */
+import { useState } from 'react';
 import { useConnectionStore } from '../store/connection';
 import { useShallow } from 'zustand/react/shallow';
 import { FailedRestoreHistoryPanel, failedRestoreHistoryPanelId } from './FailedRestoreHistoryPanel';
@@ -50,8 +46,18 @@ function relativeAge(errorCode: string): string {
 }
 
 export function FailedRestoresSection() {
-  const { snapshot, loading, connected, retrying, results, histories } = useConnectionStore(
+  const [newThreadFor, setNewThreadFor] = useState<{ sessionId: string; failureId: string } | null>(null);
+  const [includeTranscript, setIncludeTranscript] = useState(false);
+  const [confirmArchiveAll, setConfirmArchiveAll] = useState(false);
+  const { newThreadSupported, newThreadPending, newThreadResult, supported, ambiguous, actionPending, actionResult, snapshot, loading, connected, retrying, results, histories } = useConnectionStore(
     useShallow((s) => ({
+      newThreadSupported: s.serverCapabilities?.failedRestoreNewThreadV1 === true,
+      newThreadPending: s.failedRestoreNewThreadPending,
+      newThreadResult: s.failedRestoreNewThreadResult,
+      ambiguous: s.failedRestoreActionAmbiguous,
+      supported: s.serverCapabilities?.failedRestoreActions === true,
+      actionPending: s.failedRestoreActionPending,
+      actionResult: s.failedRestoreActionResult,
       snapshot: s.failedRestores,
       loading: s.failedRestoresLoading,
       connected: s.connectionPhase === 'connected',
@@ -69,10 +75,13 @@ export function FailedRestoresSection() {
   const requestFailedRestoreHistory = useConnectionStore((s) => s.requestFailedRestoreHistory);
   const closeFailedRestoreHistory = useConnectionStore((s) => s.closeFailedRestoreHistory);
 
+  const sendNewThread = useConnectionStore((s) => s.sendFailedRestoreNewThread);
+  const sendAction = useConnectionStore((s) => s.sendFailedRestoreAction);
+  const actionDisabled = !connected || !!actionPending || !!newThreadPending || ambiguous;
   const refreshDisabled = loading || !connected;
 
   return (
-    <div className="fr-section" data-testid="failed-restores-section">
+    <div className="fr-section" aria-busy={!!actionPending || !!newThreadPending} data-testid="failed-restores-section">
       <div className="fr-toolbar">
         <span className="fr-title">Failed restores</span>
         <button
@@ -84,7 +93,35 @@ export function FailedRestoresSection() {
         >
           {loading ? 'Refreshing…' : 'Refresh'}
         </button>
+        {supported && !refused && rows?.some((r) => r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING') && (
+          <button type="button" className="fr-history-btn" disabled={actionDisabled} onClick={() => setConfirmArchiveAll(true)}>
+            Archive all unrecoverable
+          </button>
+        )}
       </div>
+      {supported && confirmArchiveAll && (
+        <div role="group" aria-label="Confirm archive all unrecoverable">
+          <p className="fr-empty">Archive all sessions without a native resume locator? Their preserved history stays in Archived sessions. Other failures stay parked.</p>
+          <button type="button" className="fr-history-btn" disabled={actionDisabled} onClick={() => { if (sendAction('discard', { all: true })) setConfirmArchiveAll(false); }}>Confirm archive all</button>
+          <button type="button" className="fr-history-btn" onClick={() => setConfirmArchiveAll(false)}>Cancel</button>
+        </div>
+      )}
+      {supported && actionPending && <p role="status" className="fr-empty">{actionPending.action === 'discard' ? 'Archiving failed restores…' : 'Acknowledging failed restores…'}</p>}
+      {supported && actionResult && (
+        <p role="status" className="fr-empty">
+          {actionResult.count} {actionResult.action === 'acknowledge' ? 'acknowledged' : 'archived'}.
+          {!!actionResult.failed && ` ${actionResult.failed} failed request(s).`}
+          {actionResult.reason === 'archive_full' && ' The archive is full; remaining entries stay parked.'}
+          {!!actionResult.kept && ` ${actionResult.kept} kept parked; their preserved history and worktrees remain available.`}
+          {actionResult.code && ` ${actionResult.code}: ${actionResult.message ?? ({
+            FAILED_RESTORE_ARCHIVE_FULL: 'The archive is full. Remaining entries stay parked.',
+            FAILED_RESTORE_ARCHIVE_SKIPPED: 'Archiving is disabled or the history exceeds the archive size limit. Enable archiving or increase the limit, then archive the row again.',
+            FAILED_RESTORE_ARCHIVE_FAILED: 'The archive could not be written. Check storage and try the row again.',
+            FAILED_RESTORE_WORKTREE_KEPT: 'The worktree must remain protected, so this entry stays parked.',
+            FAILED_RESTORE_PERSIST_FAILED: 'The session state could not be saved. Try again; archived history is preserved.',
+          }[actionResult.code] ?? 'The action could not be completed. Refresh and try again.')}`}
+        </p>
+      )}
 
       {refused ? (
         <p className="fr-empty" data-testid="failed-restores-refused">
@@ -115,6 +152,8 @@ export function FailedRestoresSection() {
                 </div>
                 <div className="fr-row-detail">
                   <span className="fr-code">{relativeAge(r.errorCode)}</span>
+                  {r.acknowledged && <span className="fr-history">Acknowledged</span>}
+                  {r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING' && <span id={`fr-retry-reason-${r.sessionId}`} className="fr-error">Retry unavailable: this session has no native resume locator. View its history or archive it.</span>}
                   <span className="fr-error">{r.errorMessage}</span>
                   {typeof r.historyLength === 'number' ? (
                     <span className="fr-history">
@@ -122,6 +161,7 @@ export function FailedRestoresSection() {
                     </span>
                   ) : null}
                 </div>
+                {r.automaticArchiveReason === 'archive_full' && <p role="note" className="fr-empty">Automatic archiving reached its limit. This restore stayed parked.</p>}
                 {result && !result.ok ? (
                   <p className="fr-result-error" data-testid={`failed-restore-result-${r.sessionId}`}>
                     {result.code === 'FAILED_RESTORE_NOT_FOUND'
@@ -130,11 +170,17 @@ export function FailedRestoresSection() {
                   </p>
                 ) : null}
                 <div className="fr-row-actions">
+                  {newThreadSupported && <button type="button" className="fr-history-btn" disabled={actionDisabled || busy || !r.failureId || r.worktreeBacked} aria-describedby={r.worktreeBacked ? `fr-new-thread-reason-${r.sessionId}` : undefined} onClick={() => { setNewThreadFor({ sessionId: r.sessionId, failureId: r.failureId! }); setIncludeTranscript(false); }}>Start a new thread</button>}
+                  {supported && <>
+                    <button type="button" className="fr-history-btn" aria-label={`Archive ${r.name}`} disabled={actionDisabled || busy} onClick={() => sendAction('discard', { sessionId: r.sessionId })}>Archive</button>
+                    <button type="button" className="fr-history-btn" aria-label={`Acknowledge ${r.name}`} disabled={actionDisabled || busy || r.acknowledged || !r.failureId} onClick={() => sendAction('acknowledge', { targets: [{ sessionId: r.sessionId, failureId: r.failureId! }] })}>Acknowledge</button>
+                  </>}
                   <button
                     type="button"
                     className="fr-retry-btn"
                     onClick={() => sendRetryFailedRestore(r.sessionId)}
-                    disabled={busy || !connected}
+                    disabled={busy || actionDisabled || r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING'}
+                    aria-describedby={r.errorCode === 'CODEX_NATIVE_LOCATOR_MISSING' ? `fr-retry-reason-${r.sessionId}` : undefined}
                     data-testid={`failed-restore-retry-${r.sessionId}`}
                   >
                     {busy ? 'Retrying…' : 'Retry'}
@@ -157,6 +203,17 @@ export function FailedRestoresSection() {
                     {historyOpen ? 'Hide history' : 'View history'}
                   </button>
                 </div>
+                {newThreadSupported && r.worktreeBacked && <p id={`fr-new-thread-reason-${r.sessionId}`} className="fr-empty">This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.</p>}
+                {newThreadSupported && !r.worktreeBacked && newThreadFor?.sessionId === r.sessionId && newThreadFor.failureId === r.failureId && (
+                  <div role="group" aria-label={`Start a new thread from ${r.name}`}>
+                    <p className="fr-empty">Start a NEW session in the same folder, with the same provider and model, without the old session&apos;s permissions. The failed entry stays in the list.</p>
+                    <label className="fr-transcript-option"><input type="checkbox" checked={includeTranscript} disabled={!!newThreadPending} onChange={(event) => setIncludeTranscript(event.target.checked)} />Send the old conversation&apos;s transcript with my first message</label>
+                    <button type="button" className="fr-history-btn" disabled={actionDisabled || busy || !r.failureId} onClick={() => { if (r.failureId && sendNewThread(newThreadFor.sessionId, newThreadFor.failureId, includeTranscript)) setNewThreadFor(null); }}>Confirm new thread</button>
+                    <button type="button" className="fr-history-btn" onClick={() => setNewThreadFor(null)}>Cancel</button>
+                  </div>
+                )}
+                {newThreadSupported && newThreadPending?.sessionId === r.sessionId && <p role="status" className="fr-empty">Starting a new thread…</p>}
+                {newThreadSupported && newThreadResult?.sourceSessionId === r.sessionId && !newThreadResult.ok && <p role="alert" className="fr-result-error">{newThreadResult.message ?? 'Could not start a new thread.'}</p>}
                 {historyOpen ? <FailedRestoreHistoryPanel sessionId={r.sessionId} /> : null}
               </li>
             );

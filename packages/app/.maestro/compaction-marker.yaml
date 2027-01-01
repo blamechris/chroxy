@@ -18,7 +18,7 @@ name: ChatView compaction marker rendering
 # synthetic `{ type: 'message', messageType: 'system',
 # subtype: 'compact_boundary', compactMetadata }` envelope — the same
 # wire shape sdk-session.js / cli-session.js emit for a real compaction
-# boundary. The fixture seeding pattern is documented in CLAUDE.md →
+# boundary. The fixture seeding pattern is documented in docs/ui-verification-maestro.md →
 # "Fixture Seeding for Structured Renderers".
 #
 # Tested devices: iPhone 16 Pro (iOS 18.6), portrait.

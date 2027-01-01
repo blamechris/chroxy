@@ -99,7 +99,8 @@ export const ServerMcpServersSchema = z.object({
   // from the list cannot be the ack. Absent on ordinary broadcasts and on
   // snapshot-on-subscribe replays.
   requestId: z.string().max(128).optional(),
-  // Requester-only caveat: the removal succeeded but may not survive a crash.
+  // Requester-only caveat on a removal that succeeded: it may not survive a
+  // crash, or the definition left on disk could not be attached.
   warning: z.string().optional(),
   servers: z.array(z.object({
     name: z.string(),
@@ -138,13 +139,13 @@ export const ServerMcpServersSchema = z.object({
 /**
  * Whether a session folder's project settings (`.mcp.json`, `.claude/settings.json`,
  * project `CLAUDE.md`, skills, agents, commands) are loaded. Nothing loads without
- * an owner decision: `untrusted` is the starting state of every folder, `trusted`
- * means the owner approved the folder's current files. `summary` (display only;
+ * an owner decision: `trusted` means direct approval or a verified linked copy
+ * of the main checkout's reviewed configuration. `summary` (display only;
  * environment values are never included) says what would run: its
  * `hasCommandBearingFiles` is false for a folder with nothing command-bearing, and
  * `untrustable` is true when the folder could not be reviewed completely (it cannot
  * be trusted). `digest` identifies the reviewed snapshot and is sent back by
- * `trust_folder`; both are removed for a session-bound client. `appliesFrom` says when
+ * `trust_folder`; these and all copy paths/review details are removed for a session-bound client. `appliesFrom` says when
  * a change reaches the running session: `next_turn` (claude-sdk), `restart`
  * (claude-cli, claude-tui and their docker variants) or `n/a` (a provider that does
  * not run claude).
@@ -169,8 +170,30 @@ export const FolderTrustSummarySchema = z.object({
   untrustable: z.boolean(),
 })
 
+const CopySummarySchema = z.object({
+  counts: z.record(z.string(), z.number()),
+  copyRefusals: z.array(z.object({ reason: z.string(), path: z.string().optional() })),
+})
+const CopyMismatchSchema = z.object({
+  reason: z.enum(['main_untrusted', 'approval_stale', 'copy_differs', 'not_a_worktree', 'runs_commands', 'unverifiable', 'policy_old', 'denied', 'scan_error']),
+  files: z.array(z.object({ ns: z.enum(['rel', 'anc', 'abs']), path: z.string(), change: z.enum(['changed', 'added', 'removed']) })).max(10),
+  count: z.number().int().nonnegative(),
+})
+
 export const ServerFolderTrustStateSchema = z.object({
   type: z.literal('folder_trust_state'),
+  via: z.enum(['direct', 'copy']).optional(),
+  copyOf: z.string().optional(),
+  copyMismatch: CopyMismatchSchema.optional(),
+  // Copy review can be absent on failure while direct trust remains valid.
+  copyDigest: z.string().optional(),
+  copyPolicy: z.number().int().optional(),
+  copySummary: CopySummarySchema.optional(),
+  approvedAt: z.string().optional(),
+  mainReview: z.object({
+    path: z.string(), digest: z.string(), copyDigest: z.string(),
+    summary: FolderTrustSummarySchema, copySummary: CopySummarySchema,
+  }).optional(),
   sessionId: z.string(),
   status: z.enum(['trusted', 'untrusted']),
   summary: FolderTrustSummarySchema.optional(),
@@ -184,6 +207,7 @@ export const ServerFolderTrustStateSchema = z.object({
 /** Reply to `trust_folder` / `untrust_folder`. `error` is set when `ok` is false. */
 export const ServerFolderTrustResultSchema = z.object({
   type: z.literal('folder_trust_result'),
+  directWorktrees: z.array(z.string()).optional(),
   sessionId: z.string(),
   ok: z.boolean(),
   status: z.enum(['trusted', 'untrusted']),
@@ -567,6 +591,7 @@ export const ServerFailedRestoresListSchema = z.object({
   code: z.string().optional(),
   restores: z.array(z.object({
     sessionId: z.string(),
+    failureId: z.string().min(1).max(256).optional(),
     name: z.string(),
     provider: z.string(),
     agentConnection: AgentConnectionSchema.optional(),
@@ -575,6 +600,8 @@ export const ServerFailedRestoresListSchema = z.object({
     permissionMode: z.string().nullable().optional(),
     errorCode: z.string(),
     errorMessage: z.string(),
+    /** The parked entry owns a worktree, or its cwd is inside a managed worktree. New threads are refused. */
+    worktreeBacked: z.boolean().optional(),
     needsAttention: z.boolean().optional(),
     historyLength: z.number().optional(),
     /**
@@ -582,6 +609,13 @@ export const ServerFailedRestoresListSchema = z.object({
      * still parked but no longer announced on connect. Absent from older daemons.
      */
     acknowledged: z.boolean().optional(),
+    /** The last automatic archive attempt for this failure reached capacity; absent otherwise. */
+    automaticArchiveReason: z.enum(['archive_full']).optional(),
+    /**
+     * This entry failed during this daemon's boot restore; absent from older daemons.
+     * Acknowledged entries are not counted in the startup report.
+     */
+    fromStartup: z.boolean().optional(),
   })),
 })
 
@@ -602,6 +636,23 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
   code: z.string().optional(),
   message: z.string().optional(),
 })
+
+/**
+ * Reply to an explicit failed-restore successor request; the predecessor stays parked.
+ * FAILED_RESTORE_NEW_THREAD_WORKTREE refuses a worktree-backed predecessor before
+ * creating a successor: the failed entry still owns that working directory.
+ */
+export const ServerFailedRestoreNewThreadResultSchema = z.object({
+  type: z.literal('failed_restore_new_thread_result'),
+  requestId: z.string().min(1).max(200).optional(),
+  ok: z.boolean(),
+  sourceSessionId: z.string(),
+  sessionId: z.string().optional(),
+  seed: z.object({ messagesIncluded: z.number().int().nonnegative(), messagesTotal: z.number().int().nonnegative(), bytes: z.number().int().nonnegative() }).strict().optional(),
+  code: z.string().optional(),
+  message: z.string().optional(),
+  refused: z.boolean().optional(),
+}).strict()
 
 /**
  * #9927: the reply to `failed_restore_action`.
@@ -626,11 +677,13 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
  */
 export const ServerFailedRestoreActionResultSchema = z.object({
   type: z.literal('failed_restore_action_result'),
+  requestId: z.string().min(1).max(200).optional(),
   action: z.enum(['acknowledge', 'discard']).optional(),
   sessionId: z.string().optional(),
   ok: z.boolean(),
   count: z.number().int().nonnegative(),
   kept: z.number().int().nonnegative().optional(),
+  reason: z.enum(['archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large']).optional(),
   remaining: z.number().int().nonnegative().optional(),
   refused: z.boolean().optional(),
   code: z.string().optional(),

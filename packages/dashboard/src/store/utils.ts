@@ -529,12 +529,15 @@ export function createEmptyDaemonSnapshots() {
  */
 export function createEmptyInFlightMarkers() {
   return {
+    failedRestoreNewThreadPending: null as ConnectionState['failedRestoreNewThreadPending'],
+    failedRestoreActionPending: null as ConnectionState['failedRestoreActionPending'],
     // #9786/#9787: create request ids, confirmations and refusals belong to the socket that
     // sent them. An unanswered create must not claim an id-less error after a
     // reconnect, and an earlier refusal must not survive that connection.
+    createDialogId: null as string | null,
     createRecentIds: [] as string[],
     createInFlight: [] as string[],
-    createConfirmedIds: [] as string[],
+    createConfirmedSessions: {} as ConnectionState['createConfirmedSessions'],
     createFailures: [] as ConnectionState['createFailures'],
     // #5277: an in-flight cancel_activity's ack/failure is socket-scoped. The
     // tree re-seeds from activity_snapshot on resubscribe.

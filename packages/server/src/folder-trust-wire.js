@@ -6,7 +6,8 @@
  * comes from the server's record of the session, never from a client message.
  */
 
-import { getFolderTrustState, getFolderTrustStateForDisplay, getFolderTrustStateIfCached, resolveRealPath } from './folder-trust.js'
+import { proveWorktree } from './folder-trust-worktree.js'
+import { getFolderTrustState, getFolderTrustStateForDisplay, getFolderTrustStateIfCached, resolveRealPath, invalidateFolderTrustCache } from './folder-trust.js'
 
 /**
  * When a change reaches a running session of this provider. claude-sdk reads its
@@ -28,9 +29,17 @@ export function folderTrustAppliesFrom(provider) {
 
 /** Frames built from a display scan that timed out: not a finding about the folder. */
 const timedOutFrames = new WeakSet()
+// Retain dependencies across a transient proof failure, not forever after sessions end.
+const MAX_COPY_PARENTS = 1024
+const copyParents = new Map()
 
 function frameFor(sessionId, entry, appliesFrom, state) {
   const { status, summary, digest } = state
+  if (state.copyOf) {
+    copyParents.delete(sessionId)
+    copyParents.set(sessionId, state.copyOf)
+    if (copyParents.size > MAX_COPY_PARENTS) copyParents.delete(copyParents.keys().next().value)
+  }
   // What the RUNNING process was launched with: claude-cli and claude-tui keep it until restart.
   const launched = appliesFrom === 'restart' ? entry.session?.launchedWithProject : undefined
   const frame = {
@@ -40,6 +49,7 @@ function frameFor(sessionId, entry, appliesFrom, state) {
     summary,
     digest,
     appliesFrom,
+    ...Object.fromEntries(['via', 'copyOf', 'copyMismatch', 'copyDigest', 'copyPolicy', 'copySummary', 'approvedAt', 'mainReview'].filter((key) => state[key] !== undefined).map((key) => [key, state[key]])),
     ...(typeof launched === 'boolean' ? { launchedWithProject: launched } : {}),
   }
   if (state.timedOut) timedOutFrames.add(frame)
@@ -113,23 +123,28 @@ export function noteFolderTrustFrame(sessionManager, frame) {
 }
 
 /**
- * Send the fresh state to every session whose folder has the same real path. The
- * folder is scanned once (off-thread), not once per session.
+ * Send fresh state to the changed folder and every linked copy, including copies
+ * whose last frame named this main folder but whose proof now fails.
  * @param {{ sessions: { sessionManager: object }, transport: { broadcastToSession: Function } }} ctx
  * @param {string} realPath
  */
 export async function broadcastFolderTrustState(ctx, realPath) {
   const manager = ctx.sessions?.sessionManager
-  let state = null
-  for (const listed of manager?.listSessions?.() ?? []) {
+  invalidateFolderTrustCache()
+  const states = new Map()
+  const sessions = manager?.listSessions?.() ?? []
+  const active = new Set(sessions.map((entry) => entry.sessionId))
+  for (const id of copyParents.keys()) if (!active.has(id)) copyParents.delete(id)
+  for (const listed of sessions) {
     if (typeof listed.cwd !== 'string') continue
     const r = resolveRealPath(listed.cwd)
-    if (r.error || r.path !== realPath) continue
+    if (r.error || (r.path !== realPath && copyParents.get(listed.sessionId) !== realPath && proveWorktree(r.path)?.main !== realPath)) continue
     const entry = manager.getSession(listed.sessionId)
     if (!entry) continue
     const appliesFrom = folderTrustAppliesFrom(entry.provider)
     if (appliesFrom === 'n/a') continue
-    state ??= await getFolderTrustStateForDisplay(realPath)
+    if (!states.has(r.path)) states.set(r.path, await getFolderTrustStateForDisplay(r.path))
+    const state = states.get(r.path)
     const frame = frameFor(listed.sessionId, entry, appliesFrom, state)
     noteFolderTrustFrame(manager, frame)
     ctx.transport.broadcastToSession(listed.sessionId, frame)

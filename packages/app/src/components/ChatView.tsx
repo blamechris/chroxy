@@ -25,6 +25,7 @@ import type { SelectOptionValue } from './chat/MessageBubble';
 import type { MultiQuestionAnswersMap } from './chat/MultiQuestionForm';
 import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
+import { MissingWorkspaceNotice } from './MissingWorkspaceNotice';
 import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
 import { daemonQueuedMessages, queuedMessagePositions, type QueuedSessionMessage, buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
@@ -98,6 +99,9 @@ export interface ChatViewProps {
   /** #6628 — edit a still-queued follow-up: reopen its text in the composer and
    *  cancel the queued entry. Receives the message id and its current text. */
   onEditQueued?: (id: string, text: string) => void;
+  /** Refs #6907 — queued messages this client positively knows are text-only. Edit restores text
+   *  alone, so every other queued message (files, a peer's, replayed) gets Cancel but no Edit. */
+  queuedEditableIds?: ReadonlySet<string>;
   /** #10088 — put a not-sent message's text back in the composer (only when it is empty). */
   onRestoreNotSent?: (id: string, text: string) => void;
   /** #10088 — the not-sent bubbles this client may offer Edit on (its own queued sends turned away retry-safe). */
@@ -236,6 +240,7 @@ function ChatViewForSession({
   queuedMessages,
   onCancelQueued,
   onEditQueued,
+  queuedEditableIds,
   onRestoreNotSent,
   restorableNotSentIds,
   isPlanPending,
@@ -658,6 +663,13 @@ function ChatViewForSession({
           </AnimatedMessage>
         );
       }
+      if (msg.type === 'system' && msg.missingWorkspace) {
+        return (
+          <AnimatedMessage type={msg.type} timestamp={msg.timestamp} mountTime={mountTimeRef.current} reduceMotion={reduceMotion}>
+            <MissingWorkspaceNotice text={msg.content} />
+          </AnimatedMessage>
+        );
+      }
       // #9541 — the notes around a taken-over conversation's earlier turns. The
       // shared pipeline (and shouldShowInChat) lets exactly these `system` rows in.
       if (msg.type === 'system' && msg.earlierHistory) {
@@ -704,7 +716,8 @@ function ChatViewForSession({
               queued={queuedIds?.has(msg.id) ?? false}
               queuePosition={queuePositions.get(msg.id)}
               onCancelQueued={onCancelQueued}
-              onEditQueued={onEditQueued}
+              onEditQueued={queuedEditableIds?.has(msg.id) && !msg.attachments?.length ? onEditQueued : undefined}
+              editQueuedUnavailable={!!onEditQueued && !(queuedEditableIds?.has(msg.id) && !msg.attachments?.length)}
               onRestoreNotSent={msg.type === 'user_input' && restorableNotSentIds?.has(msg.id) ? onRestoreNotSent : undefined}
               onSelectOption={onSelectOption}
               onSubmitMultiQuestion={onSubmitMultiQuestion}
@@ -754,6 +767,7 @@ function ChatViewForSession({
       queuePositions,
       onCancelQueued,
       onEditQueued,
+      queuedEditableIds,
       onRestoreNotSent,
       restorableNotSentIds,
       chatTailMessageId,

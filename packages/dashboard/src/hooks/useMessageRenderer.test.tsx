@@ -840,3 +840,17 @@ describe('useMessageRenderer — stall Retry skips a discarded follow-up (#9795)
     expect(screen.queryByTestId('stream-stall-chip-retry')).toBeNull()
   })
 })
+
+
+describe('missing workspace warning (#9791)', () => {
+  it('renders a marked system row as an inline warning', () => {
+    const warning: ChatMessage = { id: 'workspace', type: 'system', content: "This session's workspace is missing. Changes saved only there may be lost. Check your commits and backups before continuing.", timestamp: 5, missingWorkspace: true }
+    const { result } = renderHook(() => useMessageRenderer(makeArgs({ storeMsgMap: new Map([[warning.id, warning]]) })))
+    render(<>{result.current(warning as ChatViewMessage)}</>)
+    const note = screen.getByTestId('missing-workspace-notice')
+    expect(note).toHaveClass('missing-workspace-notice')
+    expect(note).toHaveAttribute('role', 'note')
+    expect(note).toHaveTextContent('Workspace warning')
+    expect(note).toHaveTextContent(warning.content)
+  })
+})

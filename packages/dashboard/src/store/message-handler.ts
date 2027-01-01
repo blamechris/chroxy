@@ -234,6 +234,8 @@ import {
   rejectInputDeliveryForConflict,
   // Per-folder trust: shared with the mobile app.
   folderTrustEntryFromFrame,
+  folderTrustNoticeFromReply,
+  folderTrustNoticeAfterFrame,
   findFolderTrustReplySession,
   findFolderTrustErrorSession,
   FOLDER_TRUST_FALLBACK_ERROR,
@@ -2772,12 +2774,6 @@ function noteCreateRefusal(get: MsgGet, set: MsgSet, msg: Record<string, unknown
 }
 
 function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
-  // #9740: the daemon echoes a create's id on the switch that confirms it, which
-  // ends that create's "in flight" (a later id-less error is not its failure).
-  if (typeof msg.requestId === 'string') {
-    const confirmed = afterCreateConfirmed(get(), msg.requestId);
-    if (confirmed) set(confirmed);
-  }
   const switched = sharedSessionSwitched(msg);
   if (!switched) return;
   const { newSessionId: sessionId, conversationId: switchConvId } = switched;
@@ -2828,6 +2824,9 @@ function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: M
     }
     const ss = sessionStates[sessionId];
     return {
+      // A create is confirmed only by its echoed request id and valid session id.
+      // Publish alongside the active session, after its preset seed is available.
+      ...(typeof msg.requestId === 'string' ? afterCreateConfirmed(state, msg.requestId, sessionId) : null),
       activeSessionId: sessionId,
       ...(activeChanges ? createEmptySessionPanels() : {}),
       sessionStates,
@@ -5261,6 +5260,40 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     return;
   }
 
+  const newThreadPending = get().failedRestoreNewThreadPending;
+  if (newThreadPending && msg.requestId === newThreadPending.requestId && ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type)) {
+    set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: {
+      sourceSessionId: newThreadPending.sessionId, ok: false,
+      code: typeof msg.code === 'string' ? msg.code : msg.type,
+      message: typeof msg.message === 'string' ? msg.message : 'Could not start a new thread.',
+    } });
+    return;
+  }
+
+  const failedRestorePending = get().failedRestoreActionPending;
+  const recoveryError = ['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type);
+  const actionError = failedRestorePending && msg.requestId === failedRestorePending.requestId && recoveryError;
+  if (recoveryError && (get().failedRestoresLoading || actionError)) {
+    set({ failedRestoresLoading: false });
+    if (msg.type === 'rate_limited') {
+      const delay = typeof msg.retryAfterMs === 'number' && Number.isFinite(msg.retryAfterMs) ? Math.max(0, msg.retryAfterMs) : 1000;
+      const socket = get().socket;
+      set({ failedRestoresRetryAt: Date.now() + delay });
+      setTimeout(() => { if (get().socket === socket) get().requestFailedRestores(); }, delay);
+    }
+  }
+  if (actionError) {
+    set({ failedRestoreActionPending: null, failedRestoreActionResult: {
+      action: failedRestorePending.action, ok: false,
+      count: failedRestorePending.totals?.count ?? 0, kept: failedRestorePending.totals?.kept ?? 0,
+      failed: (failedRestorePending.totals?.failed ?? 0) + 1,
+      code: typeof msg.code === 'string' ? msg.code : msg.type,
+      message: typeof msg.message === 'string' ? msg.message : 'The recovery action could not be completed.',
+    } });
+    if (msg.type !== 'rate_limited') get().requestFailedRestores();
+    return;
+  }
+
   if (['error', 'server_error', 'session_error', 'rate_limited'].includes(msg.type) &&
       get().settleChatOpenError(msg.requestId, msg.type === 'rate_limited' ? msg.retryAfterMs : undefined)) return;
 
@@ -5437,6 +5470,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           folderTrust: {},
           folderTrustPending: {},
           folderTrustError: {},
+          folderTrustNotice: {},
           mcpConfigWarnings: {},
           cancellingActivityIds: new Set<string>(),
           // #7555 — the FLAT session mirror goes with the roster too, and for
@@ -5866,6 +5900,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.folderTrustNotice = pruneSessionKeyedMap(get().folderTrustNotice ?? {}, removedIds);
         patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         // #7483 — the in-flight cancel_activity keys (#5277). A DIFFERENT
         // shape: a `Set` keyed `${sessionId}:${activityId}`, because activity
@@ -7865,6 +7900,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         patch.folderTrust = pruneSessionKeyedMap(get().folderTrust, removedIds);
         patch.folderTrustPending = pruneSessionKeyedMap(get().folderTrustPending, removedIds);
         patch.folderTrustError = pruneSessionKeyedMap(get().folderTrustError, removedIds);
+        patch.folderTrustNotice = pruneSessionKeyedMap(get().folderTrustNotice ?? {}, removedIds);
         patch.mcpConfigWarnings = pruneSessionKeyedMap(get().mcpConfigWarnings ?? {}, removedIds);
         patch.cancellingActivityIds = pruneSessionScopedKeySet(get().cancellingActivityIds, removedIds);
         // #7470 timeout-reset-end
@@ -7993,6 +8029,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // the flag set would disable its own Refresh button for good, since
         // refreshDisabled = loading || !connected and only a request clears it.
         failedRestoresLoading: false,
+        ...(snapshot.refused !== true && Array.isArray(snapshot.restores) ? { failedRestoreActionAmbiguous: false } : {}),
       });
       break;
     }
@@ -8143,7 +8180,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // the authority; this is display state, replaced wholesale on every frame.
       const parsed = folderTrustEntryFromFrame(msg as unknown as ServerFolderTrustStateMessage);
       if (!parsed) break;
-      set({ folderTrust: { ...get().folderTrust, [parsed.sessionId]: parsed.entry } });
+      // A note about this session's state ends when a later frame changes its status or `via`.
+      const { [parsed.sessionId]: held, ...otherNotices } = get().folderTrustNotice ?? {};
+      const kept = folderTrustNoticeAfterFrame(held, parsed.entry);
+      set({
+        folderTrust: { ...get().folderTrust, [parsed.sessionId]: parsed.entry },
+        ...(held ? { folderTrustNotice: kept ? { ...otherNotices, [parsed.sessionId]: kept } : otherNotices } : {}),
+      });
       break;
     }
     case 'folder_trust_result': {
@@ -8158,10 +8201,45 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!settled) break;
       const { [settled]: _pending, ...pending } = pendingMap;
       const { [settled]: _error, ...errors } = get().folderTrustError;
+      const { [settled]: _notice, ...notices } = get().folderTrustNotice ?? {};
+      // Stopping trust in a main folder leaves worktrees that were approved on their own: say which.
+      const directWorktrees = reply.ok === true ? folderTrustNoticeFromReply(reply.directWorktrees) : null;
       set({
         folderTrustPending: pending,
         folderTrustError: reply.ok === true ? errors : { ...errors, [settled]: reply.error || FOLDER_TRUST_FALLBACK_ERROR },
+        folderTrustNotice: directWorktrees ? { ...notices, [settled]: directWorktrees } : notices,
       });
+      break;
+    }
+    case 'failed_restore_new_thread_result': {
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreNewThreadResult']> & { requestId?: string };
+      const pending = get().failedRestoreNewThreadPending;
+      if (!pending || reply.requestId !== pending.requestId || reply.sourceSessionId !== pending.sessionId) break;
+      set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: reply });
+      if (reply.ok && reply.sessionId) get().switchSession(reply.sessionId, { allowUnlisted: true, allowStarting: true });
+      break;
+    }
+    case 'failed_restore_action_result': {
+      const reply = msg as unknown as NonNullable<ConnectionState['failedRestoreActionResult']> & { requestId?: string; sessionId?: string };
+      const pending = get().failedRestoreActionPending;
+      // No uncorrelated reply may settle a newer action or restart a bulk.
+      // A legacy server without correlation instead settles via timeout/refresh.
+      if (!pending || get().failedRestoreActionAmbiguous || reply.action !== pending.action || reply.sessionId !== pending.sessionId) break;
+      if (reply.requestId !== pending.requestId) break;
+      const totals = {
+        count: (pending.totals?.count ?? 0) + reply.count,
+        // The server recounts previously kept entries on each bulk call.
+        // They are never retried by this loop, so kept is a cumulative roster.
+        kept: Math.max(pending.totals?.kept ?? 0, reply.kept ?? 0),
+        failed: (pending.totals?.failed ?? 0) + (reply.ok ? 0 : 1),
+      };
+      set({ failedRestoreActionPending: null, failedRestoreActionResult: { ...reply, ...totals } });
+      get().requestFailedRestores();
+      if (pending.all && pending.action === 'discard' && reply.action === 'discard' && !reply.sessionId && reply.ok && !reply.code && !['archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large'].includes(reply.reason ?? '') && (reply.remaining ?? 0) > 0) {
+        get().sendFailedRestoreAction('discard', { all: true }, totals);
+      } else if (pending.action === 'acknowledge' && pending.remainingTargets?.length && reply.ok) {
+        get().sendFailedRestoreAction('acknowledge', { targets: pending.remainingTargets }, totals);
+      }
       break;
     }
     case 'retry_failed_restore_result': {

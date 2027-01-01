@@ -74,6 +74,32 @@ describe('MessageBubble queued edit/cancel (#6628)', () => {
     expect(onCancelQueued).toHaveBeenCalledWith('uin-1');
   });
 
+  // Refs #6907 — Edit is withheld (files, or unknown origin) while Cancel stays.
+  it('withholds Edit with a short explanation when editQueuedUnavailable, and keeps Cancel', () => {
+    const onCancelQueued = jest.fn();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MessageBubble
+          message={makeQueuedUserMessage()}
+          queued
+          onCancelQueued={onCancelQueued}
+          editQueuedUnavailable
+          isSelected={false}
+          isSelecting={false}
+          onLongPress={() => {}}
+          onPress={() => {}}
+          onOpenDetail={() => {}}
+          onSelectOption={() => {}}
+        />,
+      );
+    });
+    expect(tree.root.findAllByProps({ testID: 'msg-queued-edit-uin-1' })).toHaveLength(0);
+    expect(JSON.stringify(tree.toJSON())).toContain('Edit unavailable. Cancel to resend.');
+    act(() => { tree.root.findByProps({ testID: 'msg-queued-cancel-uin-1' }).props.onPress(); });
+    expect(onCancelQueued).toHaveBeenCalledWith('uin-1');
+  });
+
   it('omits the Edit control when no onEditQueued handler is supplied', () => {
     const tree = render(makeQueuedUserMessage(), { onCancelQueued: jest.fn() });
     expect(tree.root.findAllByProps({ testID: 'msg-queued-edit-uin-1' })).toHaveLength(0);

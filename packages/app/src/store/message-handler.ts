@@ -1,4 +1,4 @@
-import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
+import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, folderTrustNoticeFromReply, folderTrustNoticeAfterFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -25,6 +25,7 @@ import {
 } from '../utils/crypto';
 import { registerForPushNotifications } from '../notifications';
 import { stripAnsi, filterThinking, nextMessageId } from './utils';
+import { appendServerError, isRestoreFailureSummary } from '../utils/restoreFailureNotices';
 import {
   resolveSessionId,
   handleUserInput as sharedUserInput,
@@ -410,6 +411,8 @@ interface MessageHandlerContext extends EncryptionContext {
   // provider / slash-command / agent lists, so the connect-time list_* request
   // round trip is skipped (in BOTH the eager and discrete key-exchange paths).
   serverWillBootstrap: boolean;
+  /** The first valid roster after auth starts a fresh restore-notice snapshot. */
+  awaitingRestoreFailureRefresh: boolean;
 }
 
 function createDefaultContext(): MessageHandlerContext {
@@ -446,6 +449,7 @@ function createDefaultContext(): MessageHandlerContext {
     lastLatencyLogAt: 0,
     messageQueue: [],
     serverWillBootstrap: false,
+    awaitingRestoreFailureRefresh: false,
   };
   ctx.heartbeat = createHeartbeatController({
     wsSend,
@@ -1718,9 +1722,13 @@ const _dispatchAdapter: ClientStoreAdapter<SessionState> = {
       recoverable: opts?.recoverable ?? true,
       timestamp: Date.now(),
       ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+      ...(opts?.errorCode ? { errorCode: opts.errorCode } : {}),
     };
+    // #10322: a summary from this connection replaces the old snapshot itself, so a
+    // later roster must not treat it as stale (e.g. after a rejected first roster).
+    if (isRestoreFailureSummary(serverError)) _ctx.awaitingRestoreFailureRefresh = false;
     getStore().setState((state: ConnectionState) => ({
-      serverErrors: [...state.serverErrors, serverError].slice(-10),
+      serverErrors: appendServerError(state.serverErrors, serverError),
     }));
     useNotificationStore.getState().addServerError(serverError);
   },
@@ -2595,6 +2603,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         break;
       }
       ctx.authReceived = true;
+      _ctx.awaitingRestoreFailureRefresh = true;
       // #9940 — record what this connection requires, so isEncryptionReadyForSend
       // can tell "plaintext is expected" from "the handshake is still in flight".
       _ctx.encryptionRequired = auth.encryption === 'required';
@@ -2866,6 +2875,18 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         initialActiveId,
       );
       if (!patches) break;
+      if (_ctx.awaitingRestoreFailureRefresh) {
+        _ctx.awaitingRestoreFailureRefresh = false;
+        // #10322: sendPostAuthInfo sends session_list BEFORE its restore notices
+        // (one summary, one individual, or nothing). Retire the old coded snapshot
+        // here, even with no active session/history replay. Later lists and live
+        // failures are not refresh boundaries. Device acknowledgements stay intact.
+        // Touch the stores only when a summary is present (no new state otherwise).
+        const withoutSummaries = (errors: ServerError[] | undefined) =>
+          errors?.some(isRestoreFailureSummary) ? { serverErrors: errors.filter((e) => !isRestoreFailureSummary(e)) } : {};
+        set((state) => withoutSummaries(state.serverErrors));
+        useNotificationStore.setState((state) => withoutSummaries(state.serverErrors));
+      }
       const {
         sessionList,
         removedIds,
@@ -4722,7 +4743,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // switch, so a session that appears later gets its entry then.
       const parsed = folderTrustEntryFromFrame(msg as unknown as Parameters<typeof folderTrustEntryFromFrame>[0]);
       if (!parsed) break;
-      updateSession(parsed.sessionId, () => ({ folderTrust: parsed.entry }));
+      // A note about this session's state ends when a later frame changes its status or `via`.
+      updateSession(parsed.sessionId, (ss) => ({
+        folderTrust: parsed.entry,
+        ...(ss.folderTrustNotice ? { folderTrustNotice: folderTrustNoticeAfterFrame(ss.folderTrustNotice, parsed.entry) } : {}),
+      }));
       break;
     }
 
@@ -4732,12 +4757,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // a success clears the last one. Matched by `requestId`, so a reply never
       // settles a newer request of the same session; a reply without one falls back
       // to the session it names.
-      const reply = msg as unknown as { requestId?: string; sessionId?: string; ok?: boolean; error?: string };
+      const reply = msg as unknown as { requestId?: string; sessionId?: string; ok?: boolean; error?: string; directWorktrees?: string[] };
       const settled = findFolderTrustReplySession(trustPendingBySession(), reply);
       if (!settled) break;
       updateSession(settled, () => ({
         folderTrustPendingRequestId: null,
         folderTrustError: reply.ok === true ? null : (reply.error || FOLDER_TRUST_FALLBACK_ERROR),
+        // Stopping trust in a main folder leaves worktrees that were approved on their own: say which.
+        folderTrustNotice: reply.ok === true ? folderTrustNoticeFromReply(reply.directWorktrees) : null,
       }));
       break;
     }

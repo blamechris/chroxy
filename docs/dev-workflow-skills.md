@@ -98,3 +98,73 @@ The [Pi Coding Agent](https://github.com/earendil-works/pi) has its own "skills"
 
 - [`docs/skills.md`](skills.md) — runtime skills (the user-facing, session-injected system).
 - `AGENTS.md` → **Skills (pull-based registry)** — the authored contributor-facing operational detail; `CLAUDE.md` and `GEMINI.md` import it.
+
+## Contributor instruction reference
+
+### Skills (pull-based registry)
+
+> **"Skills" is overloaded in Chroxy — this section is the DEV-WORKFLOW `/skill` system**
+> (authoring/reviewing commands like `/full-review`, compiled into each coding agent's native
+> format for people *building* Chroxy). It is unrelated to **runtime skills**
+> (`~/.chroxy/skills/*.md`, injected into a live session's prompt). User-facing docs:
+> [docs/dev-workflow-skills.md](dev-workflow-skills.md) (this system) and
+> [docs/skills.md](skills.md) (runtime). This section stays the operational source of truth
+> for the dev-workflow system; both docs link back here in the authored `AGENTS.md`.
+
+Skills live in the `blamechris/skill-templates` **registry** and install **on demand** via the
+`/skill` client — think `npm`/`brew` for `.claude/commands/*.md`. There is no push-deploy and no
+`sync.sh`; the old push/`customizations/` workflow is retired.
+
+- **`/skill add <name>`** — resolve from the registry → fetch `generic/<name>.md` → fill its
+  `{{CUSTOMIZE: ...}}` markers from this repo's `AGENTS.md` + `.claude/skill-profile.md` + code →
+  write a version-stamped `.claude/commands/<name>.md` → **compile to native targets** → record
+  in `.claude/skills.lock`.
+- **`/skill list` / `/skill outdated` / `/skill update [name]` / `/skill remove <name>`** — manage installed skills.
+- **Install-on-miss is a rule:** if `/X` is requested but unavailable, distinguish two
+  cases by the **neutral source** `.claude/commands/X.md`: if it's missing, the skill isn't
+  installed — run `/skill add X` (fetch + customize + compile). If the source exists but the
+  native artifact (`.claude/skills/X/SKILL.md`) is missing, it's just not compiled — run
+  `node scripts/compile-skill-targets.mjs --name X` (no registry fetch needed). Then invoke.
+
+**Model-agnostic compile (multi-target).** `.claude/commands/<name>.md` is the provider-NEUTRAL
+source; `scripts/compile-skill-targets.mjs` compiles each skill into every coding agent's NATIVE
+custom-command format, so the same skill is first-party under whichever model you drive:
+- **claude** → `.claude/skills/<name>/SKILL.md` (the v2.1.x "skills" path; the legacy
+  `.claude/commands/` slash-command discovery is broken — GH anthropics/claude-code#31846 — so
+  Claude loads from `.claude/skills/`). *Version-controlled.*
+- **gemini** → `.gemini/commands/<name>.toml` (TOML; `$ARGUMENTS`→`{{args}}`). *Version-controlled.*
+- **codex** *(opt-in)* → `~/.codex/prompts/<name>.md` (invoked `/prompts:<name>`; user-global,
+  not version-controlled). Codex CLI still supports `~/.codex/prompts/` (recent versions also ship
+  a `~/.codex/skills/` dir); the emitter targets the stable prompts path. Off by default — the
+  compiler prints a hint if `~/.codex` exists but `codex` isn't a selected target.
+- **pi** *(opt-in)* → `~/.pi/agent/skills/<name>/SKILL.md` (Pi Coding Agent, `earendil-works/pi`;
+  invoked `/skill:<name>`; user-global, not version-controlled). Markdown + YAML frontmatter
+  (`name` + `description`) like the claude target, but Pi **appends** invocation args as
+  `User: <args>` rather than substituting inline — so `$ARGUMENTS`/`$N` in the body pass through
+  literally and the compiler `warn`s if a body uses them. Off by default — the compiler prints a
+  hint if `~/.pi` exists but `pi` isn't a selected target. (#6573)
+
+The active target list is the `targets:` line in `.claude/skill-profile.md` (this repo:
+`claude, gemini` — both in-repo/version-controlled; codex and pi are per-machine opt-in via
+`--targets codex` / `--targets pi`, kept out of the committed default so a clone never writes to an
+unaware machine's `~/.codex` or `~/.pi`). With no `targets:` line the compiler falls back to
+`claude` only and `/skill` prompts you. After editing a skill's generic source by hand, recompile:
+`node scripts/compile-skill-targets.mjs --name <name>` (`--dry-run` to preview).
+
+**Forgetting to recompile is a CI failure, not a silent one (#7253).** `Scripts Tests` runs
+`node scripts/compile-skill-targets.mjs --check`, which compiles the repo-local targets in memory
+and compares them against what is committed — the compiled-artifact drift gate. It fails on an
+artifact whose bytes differ from its source, one that was never compiled, one left behind for a
+target that now skips the skill, one whose source was deleted, and on a repo-local target that has
+committed artifacts but is not being checked. It writes nothing, and it refuses `codex`/`pi`
+outright: those compile into `~/.codex` and `~/.pi`, which are per-machine and must never be
+touched by CI. The compiled skills are executable instruction artifacts — `.claude/skills/<name>/SKILL.md`
+is what Claude actually *loads*, so a stale artifact means the skill you edited is not the skill
+that runs.
+
+This repo carries `.claude/skill-profile.md` (the customization profile + `targets:`) and
+`.claude/skills.lock` (what's installed, at which template hash). Maintainers edit templates in
+the registry's `generic/` and run its `scripts/build-index.sh`; consumers pick changes up on the
+next `/skill update`. **Registry follow-up:** the multi-target compile step should also land in the
+registry's `generic/skill.md` so other repos inherit it (this repo's `/skill` is ahead of the
+template until then).

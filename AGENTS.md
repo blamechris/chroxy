@@ -11,24 +11,9 @@ directly; `CLAUDE.md` and `GEMINI.md` import it. References to Claude, the
 
 **Tech Stack:** Node.js (server), React Native/Expo (mobile app), WebSocket over Cloudflare tunnel
 
-**Architecture:** Monorepo with npm workspaces
+Before navigating the monorepo, read [docs/architecture/reference.md](docs/architecture/reference.md) (package layout).
 
-```
-chroxy/
-├── packages/
-│   ├── server/       # Node.js daemon + CLI (ES modules, no TypeScript)
-│   ├── app/          # React Native mobile app (TypeScript, Expo 55)
-│   ├── desktop/      # Tauri tray app (Rust, wraps the dashboard)
-│   ├── dashboard/    # Web dashboard (React + Vite, served by the server)
-│   ├── protocol/     # Shared protocol types and Zod schemas (@chroxy/protocol)
-│   ├── store-core/   # Shared store logic and crypto (@chroxy/store-core)
-│   ├── design-tokens/# Design tokens → generated dashboard theme.css/tokens.ts (@chroxy/design-tokens)
-│   └── claude-hooks/ # Hook emitters for external Claude Code sessions (@chroxy/claude-hooks)
-├── docs/            # Setup guides, architecture
-└── scripts/         # Install helpers
-```
-
-**Current Status (v0.11.17):**
+**Current Status (v0.11.19):**
 - Server works: CLI headless mode, multi-provider registry (Claude SDK/CLI/TUI, BYOK, Gemini, Codex — **app-server driver is now the default (#6616): approvals surfaced in Chroxy's permission pipeline + permission-mode switching incl. unattended Auto behind `allowAutoPermissionMode` (#8619) + image vision + intra-session memory; `CHROXY_CODEX_APPSERVER=0` falls back to legacy `codex exec`** — DeepSeek, Ollama, config-driven Anthropic-compatible + OpenAI-compatible endpoints), WebSocket protocol, Cloudflare tunnel (Quick + Named), supervisor auto-restart, push notifications + Discord status-embed sink, external-session event ingest (`POST /api/events` + ingest secret), session management, model switching, plan mode detection, background agent tracking, container environments (Docker Compose, DevContainer, snapshots), container/worktree isolation, K8s/Rancher backends (config-driven selection; experimental — live-cluster validation pending #6275), embedded user-shell terminal, daemon identity-key rotation (`chroxy identity rotate`), Control Room env/runtime management, queue-while-processing (mid-turn send + auto-flush), permission rule engine, persistent pairing tokens with a configurable sliding TTL (#6598), encrypted credentials at rest (macOS Keychain / Linux libsecret / Windows DPAPI — #6644), opt-in IDE navigation surface (`features.ide` / `CHROXY_ENABLE_IDE=1` — VSCode-style collapsible file-tree navigator, symbol side-panel, go-to-definition, find-references, find-in-project, Cmd+P quick-open, syntax-highlit viewer; epic #6469 P1+P2 complete), extensible provider/handler system
 - Desktop works: Tauri tray app, multi-host LAN client (server picker, mDNS discovery, shared-session join), web dashboard with syntax highlighting, xterm.js terminal, Control Room, notifications, session tabs, voice-to-text (macOS), console page, environment management panel, startup-failure surfacing with retry
 - App works: QR code scanning, connection flow with health checks and retries, ConnectionPhase state machine for resilient reconnection, markdown rendering, dual-view chat/terminal, xterm.js terminal emulation (WebView), plan approval UI, agent monitoring, settings screen, voice-to-text input, session rules UI, worktree toggle
@@ -89,71 +74,19 @@ Claude loads the compiled `.claude/skills/prime-directive/SKILL.md` through nati
 
 ### Skills (pull-based registry)
 
-> **"Skills" is overloaded in Chroxy — this section is the DEV-WORKFLOW `/skill` system**
-> (authoring/reviewing commands like `/full-review`, compiled into each coding agent's native
-> format for people *building* Chroxy). It is unrelated to **runtime skills**
-> (`~/.chroxy/skills/*.md`, injected into a live session's prompt). User-facing docs:
-> [docs/dev-workflow-skills.md](docs/dev-workflow-skills.md) (this system) and
-> [docs/skills.md](docs/skills.md) (runtime). This section stays the operational source of truth
-> for the dev-workflow system; both docs link back here in the authored `AGENTS.md`.
+Before installing, updating or compiling dev-workflow skills, read [docs/dev-workflow-skills.md](docs/dev-workflow-skills.md); runtime session skills are documented in [docs/skills.md](docs/skills.md).
 
 Skills live in the `blamechris/skill-templates` **registry** and install **on demand** via the
 `/skill` client — think `npm`/`brew` for `.claude/commands/*.md`. There is no push-deploy and no
 `sync.sh`; the old push/`customizations/` workflow is retired.
 
-- **`/skill add <name>`** — resolve from the registry → fetch `generic/<name>.md` → fill its
-  `{{CUSTOMIZE: ...}}` markers from this repo's `AGENTS.md` + `.claude/skill-profile.md` + code →
-  write a version-stamped `.claude/commands/<name>.md` → **compile to native targets** → record
-  in `.claude/skills.lock`.
-- **`/skill list` / `/skill outdated` / `/skill update [name]` / `/skill remove <name>`** — manage installed skills.
 - **Install-on-miss is a rule:** if `/X` is requested but unavailable, distinguish two
   cases by the **neutral source** `.claude/commands/X.md`: if it's missing, the skill isn't
   installed — run `/skill add X` (fetch + customize + compile). If the source exists but the
   native artifact (`.claude/skills/X/SKILL.md`) is missing, it's just not compiled — run
   `node scripts/compile-skill-targets.mjs --name X` (no registry fetch needed). Then invoke.
 
-**Model-agnostic compile (multi-target).** `.claude/commands/<name>.md` is the provider-NEUTRAL
-source; `scripts/compile-skill-targets.mjs` compiles each skill into every coding agent's NATIVE
-custom-command format, so the same skill is first-party under whichever model you drive:
-- **claude** → `.claude/skills/<name>/SKILL.md` (the v2.1.x "skills" path; the legacy
-  `.claude/commands/` slash-command discovery is broken — GH anthropics/claude-code#31846 — so
-  Claude loads from `.claude/skills/`). *Version-controlled.*
-- **gemini** → `.gemini/commands/<name>.toml` (TOML; `$ARGUMENTS`→`{{args}}`). *Version-controlled.*
-- **codex** *(opt-in)* → `~/.codex/prompts/<name>.md` (invoked `/prompts:<name>`; user-global,
-  not version-controlled). Codex CLI still supports `~/.codex/prompts/` (recent versions also ship
-  a `~/.codex/skills/` dir); the emitter targets the stable prompts path. Off by default — the
-  compiler prints a hint if `~/.codex` exists but `codex` isn't a selected target.
-- **pi** *(opt-in)* → `~/.pi/agent/skills/<name>/SKILL.md` (Pi Coding Agent, `earendil-works/pi`;
-  invoked `/skill:<name>`; user-global, not version-controlled). Markdown + YAML frontmatter
-  (`name` + `description`) like the claude target, but Pi **appends** invocation args as
-  `User: <args>` rather than substituting inline — so `$ARGUMENTS`/`$N` in the body pass through
-  literally and the compiler `warn`s if a body uses them. Off by default — the compiler prints a
-  hint if `~/.pi` exists but `pi` isn't a selected target. (#6573)
-
-The active target list is the `targets:` line in `.claude/skill-profile.md` (this repo:
-`claude, gemini` — both in-repo/version-controlled; codex and pi are per-machine opt-in via
-`--targets codex` / `--targets pi`, kept out of the committed default so a clone never writes to an
-unaware machine's `~/.codex` or `~/.pi`). With no `targets:` line the compiler falls back to
-`claude` only and `/skill` prompts you. After editing a skill's generic source by hand, recompile:
-`node scripts/compile-skill-targets.mjs --name <name>` (`--dry-run` to preview).
-
-**Forgetting to recompile is a CI failure, not a silent one (#7253).** `Scripts Tests` runs
-`node scripts/compile-skill-targets.mjs --check`, which compiles the repo-local targets in memory
-and compares them against what is committed — the compiled-artifact drift gate. It fails on an
-artifact whose bytes differ from its source, one that was never compiled, one left behind for a
-target that now skips the skill, one whose source was deleted, and on a repo-local target that has
-committed artifacts but is not being checked. It writes nothing, and it refuses `codex`/`pi`
-outright: those compile into `~/.codex` and `~/.pi`, which are per-machine and must never be
-touched by CI. The compiled skills are executable instruction artifacts — `.claude/skills/<name>/SKILL.md`
-is what Claude actually *loads*, so a stale artifact means the skill you edited is not the skill
-that runs.
-
-This repo carries `.claude/skill-profile.md` (the customization profile + `targets:`) and
-`.claude/skills.lock` (what's installed, at which template hash). Maintainers edit templates in
-the registry's `generic/` and run its `scripts/build-index.sh`; consumers pick changes up on the
-next `/skill update`. **Registry follow-up:** the multi-target compile step should also land in the
-registry's `generic/skill.md` so other repos inherit it (this repo's `/skill` is ahead of the
-template until then).
+After editing a skill's neutral source, recompile with `node scripts/compile-skill-targets.mjs --name <name>`; `node scripts/compile-skill-targets.mjs --check` must pass for repo-local targets. Codex and Pi targets remain per-machine opt-in; CI must never write to `~/.codex` or `~/.pi`.
 
 <!-- chroxy-required-rule:end session-start-protocol -->
 <!-- chroxy-required-rule:start git-workflow -->
@@ -261,16 +194,7 @@ AAA) for the web dashboard — WCAG 2.2's AA floor is only 24×24, but we hold t
 the floor on every surface. Android is stricter still: Material's minimum is 48dp, so prefer 48
 in `packages/app` wherever the layout allows.
 
-Two ways to satisfy it, in order of preference:
-
-1. **Grow the visible control** — `minHeight: 44` / `minWidth: 44` (RN), `min-height: 44px` /
-   `min-width: 44px` (dashboard CSS). Prefer this whenever the layout has the room; the target
-   then matches what the user sees. This is what #4893 did for `conversationIdRow` (32 → 44) and
-   #5634 for the permission Approve/Deny buttons.
-2. **`hitSlop`** — for compact, information-dense rows where growing the visible element would
-   break the layout (#4876's session-header badges, #3914's CheckInChip). Mobile app only:
-   `hitSlop` is a React Native prop and does **not** exist in the dashboard, which must use
-   padding or spacing instead.
+Before sizing UI controls, read [docs/ui-target-sizes.md](docs/ui-target-sizes.md) for implementation examples, preferring visible control growth over `hitSlop`. `hitSlop` is mobile-only; dashboard controls must use padding or spacing.
 
 A control whose visible box is smaller than 44pt and which has no `hitSlop` is a bug, not a style
 preference — all five issues above were filed and fixed as such. When you shrink a control's
@@ -285,39 +209,12 @@ padding or font size, re-check the resulting box.
 **When you add or change a check, break the thing it protects and confirm it goes
 red.** If you cannot make it fail, it is not a guard.
 
-Every guard in `docs/false-safety-guards.md` passed unit tests, lint, typecheck
-and CI — continuously, for months in some cases — because **success and
-not-checking were the same observable outcome** (entry 11, `#7273`, is that
-inverted: a check so broken it satisfied its own adversarial tests). Test
-suites cannot find this class, because the green is real and the *coverage* is
-what is wrong.
+Before adding or reviewing a guard, read [docs/false-safety-guards.md](docs/false-safety-guards.md) for the recurring causes and catalogue.
 
 **Don't put a count here.** This sentence used to carry one, and the catalogue
 had already grown past it twice before anyone noticed — a hardcoded number
 beside a growing set, which is the first cause below. The catalogue says so
 itself: consult the entries, not a tally that is stale the moment one merges.
-The recurring causes:
-
-- a hardcoded list next to a set that grows, even one in CI config that no repo check reaches (`#7192`, `#7197`, `#7267`, `#7270`)
-- "cannot check this" silently treated as "nothing to check" (`#7195`, `#7210`)
-- a precondition that is false, so the body never runs and the job is green (`#7184`, `#7198`)
-- testing the source tree when the artifact is what ships (`#7189`)
-- a guard wired to only some of its callers (`#7262`)
-- a check that denies *everything*, so its negative tests pass with the check deleted (`#7273`)
-- a validated value parsed under a different grammar downstream: a pathspec, revision, glob or shell word (`#7281`)
-- a guard whose comment promises a stronger check than its code performs (`#7290`, `#7291`)
-- a real defence against the *neighbouring* class mistaken for cover: quoting stops the shell, not the spawned program's option parser (`#7295`)
-- a guard that HANGS instead of failing, so its two states read as green and "flake" (`#7340`)
-- a guard whose precondition a NEIGHBOURING loop falsifies, so the branch is never reached (`#7399`)
-- the TEST RUNNER dropping results while `# fail 0` and exit 0 (`#7400`)
-- a coverage test whose EXPECTATION is derived from its own subject (`#7424`)
-- a filter whose terms match NOTHING, so zero rows satisfy the gate; ask the same of every tool a gate shells out to (`#7503`, `#7540` review)
-- a roster checked in only ONE direction (`#7199`, `#7216`, `#7544`, `#7639`)
-- a test suite that runs in NO job (`#7504`)
-- a guard that asserts its subject's SPELLING because nothing can execute the subject (`#7646`)
-- a hand-rolled harness that reports success over ZERO cases (`#7653`)
-- a search keyed on a property the subject itself changes (`#9088`)
-- a probe cleared before the observation it waits for can run (`#7041`)
 
 **Collapse to a boolean before asserting against file text.** A failing
 `assert.match(subject, re)` carries the ENTIRE subject as the error's `actual`
@@ -414,134 +311,15 @@ node packages/server/src/test-client.js wss://your-url
 
 ### App Dev Builds (EAS)
 
-The app requires a **custom dev build** (not Expo Go) because `expo-speech-recognition` and `expo-secure-store` include native code. Dev builds are configured via `eas.json` and built in the cloud with [EAS Build](https://expo.dev/eas).
-
-**One-time setup:**
-```bash
-npm install -g eas-cli
-eas login                    # create account at expo.dev if needed
-cd packages/app
-eas build:configure          # already done — created eas.json
-```
-
-**Building the dev client:**
-```bash
-# Build for Android (or --platform ios, or --platform all)
-eas build --profile development --platform android
-```
-
-This uploads to EAS cloud, builds (~10-15 min), and provides a download URL/QR code. Install the APK on your phone. The dev client app ("Chroxy") replaces Expo Go.
-
-**Only rebuild when native dependencies change** (new native modules, SDK upgrades). For normal code changes (components, hooks, styles), hot reload works instantly — same as Expo Go.
-
-**Daily development workflows:**
-
-| Scenario | Command | Notes |
-|----------|---------|-------|
-| Developing at home | `npx expo start` | LAN mode, phone + Mac on same wifi, hot reload |
-| Testing on the go | `eas build --profile preview` | Standalone APK with bundled JS, no Metro needed |
-| Local emulator | `npx expo run:android` or `npx expo run:ios` | Requires local SDK, builds locally |
-
-**Known issues:**
-- `npx expo start --tunnel` fails on Android (ngrok URL triggers `IDN.toASCII` SSL error). Use LAN mode or preview builds instead.
-- First time opening the dev client, enter the Metro URL shown in terminal (e.g., `exp://192.168.x.x:8081`).
+Before setting up or rebuilding the app dev client, read [docs/eas-dev-builds.md](docs/eas-dev-builds.md) for EAS setup, build commands and daily development workflows.
 
 <!-- chroxy-required-rule:end dev-commands -->
 <!-- chroxy-required-rule:start ui-verification-with-maestro -->
 ## UI Verification with Maestro
 
-Maestro E2E flows let agents verify app UI after code changes. Flows live in `packages/app/.maestro/`.
+When you modify app components (screens, UI elements, styling), verify with Maestro.
 
-### Prerequisites
-
-```bash
-# Install Maestro (one-time)
-curl -Ls "https://get.maestro.mobile.dev" | bash
-
-# Boot a simulator
-xcrun simctl boot <device-id>   # e.g. xcrun simctl list devices available
-
-# Build + install the chroxy dev client once (flows target com.blamechris.chroxy;
-# Expo Go can no longer load the app — native modules)
-cd packages/app && npx expo run:ios
-
-# Start Metro dev server (from packages/app/)
-npx expo start
-
-# Session/chat flows need the mock server on port 9876
-bash packages/app/.maestro/scripts/start-mock-server.sh
-```
-
-### Running Flows
-
-```bash
-export PATH="$PATH:$HOME/.maestro/bin"
-
-# Full green gate (recommended) — each flow in its OWN maestro process (#6091).
-# Reliable on a single simulator over long runs: avoids the XCUITest instability
-# that accumulates when all the flows share one process (run-all.yaml). Parses the
-# flow inventory from run-all.yaml, starts/reuses the mock server, retries a
-# failing flow once (env flakiness vs real defect), prints a pass/fail summary.
-bash packages/app/.maestro/scripts/run-all-sequential.sh --device <device-id>
-
-# Single-process run of all flows (fine on stable hosts / for a quick pass, but
-# flaky over long single-simulator runs — see #6091).
-maestro test --device <device-id> packages/app/.maestro/run-all.yaml
-
-# Run a single flow
-maestro test --device <device-id> packages/app/.maestro/connect-screen.yaml
-```
-
-### After App Changes — Verification Workflow
-
-When you modify app components (screens, UI elements, styling), verify with Maestro:
-
-1. Ensure a simulator is booted and Metro is running
-2. Run the relevant flow(s) — screenshots are saved to `packages/app/`
-3. Read the screenshot PNGs with the Read tool to visually verify correctness
-4. Delete screenshots when done (they're gitignored)
-
-### Available Flows
-
-| Flow | What it verifies |
-|------|------------------|
-| `connect-screen.yaml` | ConnectScreen elements: title, QR button, LAN scan, manual entry, port |
-| `manual-connect.yaml` | Manual entry form, URL input, Connect → optimistic SessionScreen + reconnect banner on unreachable server, header Disconnect back to ConnectScreen |
-| `lan-scan.yaml` | LAN scan trigger, in-progress or results state (scan can finish near-instantly) |
-| `chat-todolist.yaml` | TodoList renderer end-to-end (mock-server emits TodoWrite tool_use+tool_result, entry expands, structured TodoList renders with testIDs) |
-| `chat-websearch.yaml` | WebSearch structured renderer (mock-server emits WebSearch tool_start+tool_result via `show-websearch`, entry expands, `WebSearchResultList` renders title/domain/snippet rows; asserts the fixture's `javascript:` result produced no row) |
-| `chat-webfetch.yaml` | WebFetch structured renderer (`show-webfetch` trigger → source-URL link + markdown-formatted body) |
-| `compaction-marker.yaml` | CompactionMarker render (`show-compaction` trigger → `compact_boundary` system event → "Context compacted" headline + token delta + trigger) |
-| `folder-trust.yaml` | Per-folder trust (`show-folder-trust` trigger → untrusted strip → Review dialog lists the MCP server → Trust → trusted confirmation strip (no Stop trusting) → header folder icon → Stop trusting dialog → untrusted strip; the mock answers `trust_folder` / `untrust_folder`) |
-| `run-all.yaml` | Runs every flow sequentially — see its commented list for the full per-flow inventory (session, plan approval, AskUserQuestion, terminal, reconnect, disconnected-permission no-op, diff inline-comment, WebSearch/WebFetch renderers, compaction marker, …) |
-
-### Fixture Seeding for Structured Renderers
-
-Tests for chat message renderers (TodoList, future MCP tools, `tool_input_delta`, etc.) seed fixtures via **mock-server trigger phrases** rather than an in-app debug menu. The pattern:
-
-1. The Maestro flow types a trigger phrase (e.g. `show-todos`) into the chat input.
-2. `mock-server.mjs` detects the phrase in its `case 'input'` handler and emits the corresponding `tool_start` + `tool_result` pair on the WebSocket.
-3. The app processes these through `store-core/handlers/{handleToolStart,handleToolResult}` — the production wire path — and lights up the renderer.
-4. The flow taps the bubble to expand and asserts on `testID` props (`todo-list-header`, `todo-list-item-<id>`, etc.).
-
-Adding a new renderer to the suite:
-
-- Add a `text.includes('<phrase>')` branch alongside the `show-todos` block in `mock-server.mjs` that emits the right `tool_start`/`tool_result` for the renderer.
-- Add `testID` props to the renderer's key elements if not already present.
-- Add `<renderer>.yaml` using `setup/ensure-session-screen.yaml`, the input + send sequence, an `extendedWaitUntil` for the bubble header, tap-to-expand, and `assertVisible: id:` checks.
-- Add the new flow to `run-all.yaml`.
-
-This keeps the app dependency-free (no debug menu, no URL scheme handler) and tests the same path production tool messages take.
-
-### Gotchas
-
-- **For a full multi-flow gate, prefer `scripts/run-all-sequential.sh`** (each flow in its own maestro process) over `run-all.yaml` on a single simulator — the single-process `run-all.yaml` accumulates XCUITest instability and crashes non-deterministically mid-flow (`kAXErrorInvalidUIElement` / abrupt termination) over long runs (#6091). Never pass multiple `.yaml` files to one `maestro test` — that runs them in parallel and breaks on one simulator.
-- **Dev-client menu + onboarding** can appear on launch — flows dismiss them with `optional: true` taps (the dev menu's "Continue" sheet / a top-of-screen tap, then onboarding "Skip"); expect these as WARNED/SKIPPED steps in green runs
-- **Flow `name:` must not contain "/"** — Maestro derives report filenames from it; a slash crashes standalone runs with FileNotFoundException
-- **`wait` is not a valid command** — use `waitForAnimationToEnd` or `extendedWaitUntil`
-- **Emoji/icon text matching** is unreliable — prefer `testID` anchors; an `accessibilityLabel` overrides the visible text in Maestro's matcher, and accessible containers flatten children so exact text matches need `.*wildcards.*`
-- **Screenshots save to CWD** — always clean up after verification
-- **Device compatibility** — tested on iPhone 16 Pro (iOS 18.6), portrait only; iPad and Android are untested (tap coordinates may differ)
+Before changing app UI, read [docs/ui-verification-maestro.md](docs/ui-verification-maestro.md) for prerequisites, verification steps, flows, fixture seeding and gotchas.
 
 <!-- chroxy-required-rule:end ui-verification-with-maestro -->
 <!-- chroxy-required-rule:start repo-memory-mcp -->
@@ -574,4 +352,4 @@ For detailed component tables, WebSocket protocol messages, file listings, and s
 ---
 
 *Last Updated: 2026-07-02*
-*Version: 0.11.17*
+*Version: 0.11.19*

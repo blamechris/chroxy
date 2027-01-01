@@ -80,7 +80,7 @@ const notifications = [
 
 for (const [method, params] of notifications) {
   for (const outcome of ['ack', 'transport loss', 'refusal']) {
-    it(`${method} never reports admission before the RPC ${outcome} (#10160)`, async () => {
+    it(`${method} settles only on completion before the RPC ${outcome} (#10160, #10093)`, async () => {
       const ctx = boot()
       const { session, notify } = ctx
       const admissions = []
@@ -91,7 +91,7 @@ for (const [method, params] of notifications) {
       try {
         notify('turn/started', { turn: { id: 'turn-B' } })
         notify(method, params)
-        assert.deepEqual(admissions, [], 'notifications must never report admission')
+        assert.deepEqual(admissions, method === 'turn/completed' ? [{ status: 'accepted', delivery: 'dispatch_started' }] : [], 'only completion proves admission before the reply')
         assert.deepEqual(session.getQueuedFollowUps(), [], 'dispatch already retired restart recovery')
         if (method !== 'turn/completed') notify('turn/completed', { turn: { id: 'turn-B', status: 'completed' } })
         await assertNotRecovered(ctx)
@@ -100,9 +100,7 @@ for (const [method, params] of notifications) {
         else session.rpc.reject(Object.assign(new Error(outcome), outcome === 'refusal' ? { jsonRpcCode: -32600 } : {}))
         await tick()
         assert.deepEqual(admissions.map(({ status, delivery }) => ({ status, delivery })), [
-          outcome === 'ack' ? { status: 'accepted', delivery: 'dispatch_started' } :
-            outcome === 'refusal' ? { status: 'rejected', delivery: 'not_dispatched' } :
-              { status: 'uncertain', delivery: 'unknown' },
+          { status: 'accepted', delivery: 'dispatch_started' },
         ])
         assert.equal(session._activeTurn?.turnId, 'next-turn', 'a late RPC outcome must not end or rebind the next turn')
       } finally {

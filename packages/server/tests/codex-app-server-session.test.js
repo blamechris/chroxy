@@ -4542,7 +4542,8 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
     s._processReady = true
     s._threadId = THREAD
     let n = 0
-    s._client = { request: async () => ({ turn: { id: `tu-${++n}` } }) }
+    // Only `turn/start` mints a turn id: the `turn/interrupt` reply must not skip one.
+    s._client = { request: async (m) => (m === 'turn/start' ? { turn: { id: `tu-${++n}` } } : {}) }
     const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
     const ctx = { sessionId: 'sess-1', mode: 'multi', getSessionEntry: () => ({ session: { model: 'gpt-5-codex', permissionMode: 'approve' }, name: 'Codex', cwd: '/tmp' }) }
     const frames = []
@@ -5118,5 +5119,398 @@ describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)',
     } finally {
       r.cleanup()
     }
+  })
+
+  // #10325 — the daemon gave up on turn A (result timeout) while codex kept
+  // running it, and opened turn B. A's own `turn/completed` must not end B.
+  describe('a late turn/completed from an abandoned turn (#10325)', () => {
+    // A runner whose `turn/start` replies are held until the test resolves them.
+    function mkHeldRunner(opts) {
+      const r = mkThreadRunner(opts)
+      const replies = []
+      r.s._client = { request: (m) => new Promise((resolve, reject) => { replies.push({ m, resolve, reject }) }) }
+      return { ...r, replies }
+    }
+    const results = (r) => r.ev.filter(([e]) => e === 'result')
+
+    it('an abandoned turn whose id was known does not end the next turn, which still ends on its own completion', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('first')
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('second') // turn/start for B stays unanswered
+        await new Promise((res) => setImmediate(res))
+        assert.equal(r.s.turnActive, true)
+        assert.equal(r.s._activeTurn.turnId, null, 'precondition: B has no id yet')
+
+        r.note(turnCompleted(PARENT, 'turn-A'))
+        assert.equal(r.s.turnActive, true, 'A\'s completion does not end B')
+        assert.equal(results(r).length, 0, 'and emits no result for B')
+        assert.equal(r.s._abandonedNativeTurn, null, 'A is no longer tracked as running')
+        assert.ok(r.s._endedNativeTurnIds.has('turn-A'))
+
+        r.replies[1].resolve({ turn: { id: 'turn-B' } })
+        await new Promise((res) => setImmediate(res))
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s.turnActive, false)
+        assert.equal(results(r).length, 1, 'B ends normally with one result')
+      } finally { r.cleanup() }
+    })
+
+    it('an abandoned turn whose id arrives after it failed is still recognised', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('first') // A's turn/start reply is still pending
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('second')
+        await new Promise((res) => setImmediate(res))
+        // Only now does A's reply land, naming A.
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await new Promise((res) => setImmediate(res))
+
+        r.note(turnCompleted(PARENT, 'turn-A'))
+        assert.equal(r.s.turnActive, true, 'A\'s late completion does not end B')
+        assert.equal(results(r).length, 0)
+        r.replies[1].resolve({ turn: { id: 'turn-B' } })
+        await new Promise((res) => setImmediate(res))
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(results(r).length, 1)
+      } finally { r.cleanup() }
+    })
+
+    it('other notifications naming the abandoned turn stay off the open turn', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('first')
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('second')
+        await new Promise((res) => setImmediate(res))
+        const before = r.ev.length
+        r.note(delta(PARENT, 'turn-A', 'm', 'stale text'))
+        r.note(errorNote(PARENT, 'turn-A', limitError()))
+        assert.equal(r.ev.length, before, 'nothing from A reaches B')
+        assert.equal(r.s.turnActive, true, 'A\'s terminal error does not fail B')
+        assert.ok(r.s._endedNativeTurnIds.has('turn-A'), 'a terminal error ends A for good')
+        assert.equal(r.s._abandonedNativeTurn, null)
+        r.note(turnCompleted(PARENT, 'turn-A', 'failed', limitError()))
+        assert.equal(r.s.turnActive, true)
+        assert.equal(r.ev.length, before)
+      } finally { r.cleanup() }
+    })
+
+    it('older abandoned turns are still recognised after a later one is abandoned too', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a')
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b') // reply never arrives
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('c')
+        await new Promise((res) => setImmediate(res))
+        assert.equal(r.s._activeTurn.turnId, null)
+
+        r.note(turnCompleted(PARENT, 'turn-A'))
+        assert.equal(r.s.turnActive, true, 'A\'s completion does not end C')
+        assert.equal(results(r).length, 0)
+        r.replies[2].resolve({ turn: { id: 'turn-C' } })
+        await new Promise((res) => setImmediate(res))
+        r.note(turnCompleted(PARENT, 'turn-C'))
+        assert.equal(r.s.turnActive, false)
+        assert.equal(results(r).length, 1, 'C ends once, on its own completion')
+      } finally { r.cleanup() }
+    })
+
+    it('a turn/started while an abandoned turn has no id is not adopted by the open turn', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a') // reply pending: A has no id
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b')
+        await new Promise((res) => setImmediate(res))
+        r.note(turnStarted(PARENT, 'turn-A')) // A's start, not B's
+        assert.equal(r.s._activeTurn.turnId, null)
+        r.replies[1].resolve({ turn: { id: 'turn-B' } })
+        await new Promise((res) => setImmediate(res))
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s.turnActive, false, 'B ends on its own completion instead of hanging')
+        assert.equal(results(r).length, 1)
+      } finally { r.cleanup() }
+    })
+
+    it('the open turn\'s result timeout still fires after a straggler error was dropped', async () => {
+      const r = mkHeldRunner({ resultTimeoutMs: 40 })
+      let guard
+      const guardTimeout = new Promise((_, reject) => { guard = setTimeout(() => reject(new Error('the result timeout never fired')), 5000) })
+      try {
+        void r.s.sendMessage('a')
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b')
+        await new Promise((res) => setImmediate(res))
+        const ended = new Promise((resolve) => r.s.once('error', resolve))
+        const reset = mock.method(r.s, '_resetResultTimeout')
+        r.note(errorNote(PARENT, 'turn-A', limitError()))
+        assert.equal(r.s.turnActive, true)
+        assert.equal(reset.mock.callCount(), 0, 'a dropped straggler does not touch the open turn\'s timeout')
+        r.note(delta(PARENT, null, 'm', 'x'))
+        assert.equal(reset.mock.callCount(), 1, 'control: a notification for the open turn does')
+        reset.mock.restore()
+        const err = await Promise.race([ended, guardTimeout])
+        assert.equal(err.message, 'Codex turn timed out with no result')
+        assert.equal(r.s.turnActive, false)
+      } finally {
+        clearTimeout(guard)
+        r.cleanup()
+      }
+    })
+
+    const tick = () => new Promise((res) => setImmediate(res))
+    const spyObserve = (r) => mock.method(r.s, '_observeNativeSettings', () => {})
+
+    it('an abandoned turn evicted past the cap is still rejected', async () => {
+      const r = mkHeldRunner()
+      try {
+        const n = 33 // one more than the cap
+        for (let i = 1; i <= n; i += 1) {
+          void r.s.sendMessage(`t${i}`)
+          r.replies[i - 1].resolve({ turn: { id: `turn-A${i}` } })
+          await tick()
+          r.s._failTurn('Codex turn timed out with no result')
+        }
+        assert.equal(r.s._abandonedNativeTurns.length, 32, 'the list is capped')
+        void r.s.sendMessage('c')
+        await tick()
+        r.note(turnCompleted(PARENT, 'turn-A1')) // the evicted one
+        assert.equal(r.s.turnActive, true)
+        assert.equal(results(r).length, 0)
+      } finally { r.cleanup() }
+    })
+
+    it('a turn abandoned twice is listed once, and settings are read after the next terminal error', async () => {
+      const r = mkHeldRunner()
+      try {
+        const observe = spyObserve(r)
+        for (const [i, id] of ['turn-A', 'turn-B'].entries()) {
+          void r.s.sendMessage(id)
+          r.replies[i].resolve({ turn: { id } })
+          await tick()
+          r.s._failTurn('Codex turn timed out with no result')
+        }
+        // Codex's activity for A, with no turn open, makes the session follow A again.
+        r.note(delta(PARENT, 'turn-A', 'm', 'more'))
+        assert.equal(r.s.turnActive, true)
+        r.s._failTurn('Codex turn timed out with no result') // abandoned again: A twice
+        assert.deepEqual(r.s._abandonedNativeTurns.map((a) => a.turnId), ['turn-B', 'turn-A'].filter((x) => x), 'no duplicate of A')
+        r.note(turnCompleted(PARENT, 'turn-A'))
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s._abandonedNativeTurn, null, 'both ended: nothing is still running')
+        void r.s.sendMessage('c')
+        r.replies[2].resolve({ turn: { id: 'turn-C' } })
+        await tick()
+        observe.mock.resetCalls()
+        r.note(errorNote(PARENT, 'turn-C', limitError()))
+        assert.equal(observe.mock.callCount(), 1, 'settings are read once the last turn has ended')
+      } finally { r.cleanup() }
+    })
+
+    it('an abandoned turn whose turn/start is later refused is forgotten', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a') // reply pending
+        await tick()
+        r.s._failTurn('Codex turn timed out with no result')
+        assert.equal(r.s._abandonedNativeTurns.length, 1)
+        void r.s.sendMessage('b')
+        await tick()
+        r.replies[0].reject(Object.assign(new Error('refused'), { jsonRpcCode: -32600 }))
+        await tick()
+        assert.equal(r.s._abandonedNativeTurns.length, 0, 'it never ran')
+        assert.equal(r.s._abandonedNativeTurn, null)
+        assert.equal(r.s.turnActive, true, 'and the open turn is untouched')
+      } finally { r.cleanup() }
+    })
+
+    it('a native end of the open turn clears the turns abandoned before it, and settings are read', async () => {
+      const r = mkHeldRunner()
+      try {
+        const observe = spyObserve(r)
+        void r.s.sendMessage('a')
+        await tick()
+        r.s._failTurn('Codex turn timed out with no result') // A: id never known
+        void r.s.sendMessage('b')
+        r.replies[1].resolve({ turn: { id: 'turn-B' } })
+        await tick()
+        observe.mock.resetCalls()
+        r.note(errorNote(PARENT, 'turn-B', limitError()))
+        assert.equal(r.s._abandonedNativeTurns.length, 0)
+        assert.equal(r.s._abandonedNativeTurn, null)
+        assert.equal(observe.mock.callCount(), 1)
+      } finally { r.cleanup() }
+    })
+
+    it('a refused open turn says nothing about the turns abandoned before it', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a')
+        r.replies[0].resolve({ turn: { id: 'turn-A' } })
+        await tick()
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b')
+        await tick()
+        r.replies[1].reject(Object.assign(new Error('refused'), { jsonRpcCode: -32600 }))
+        await tick()
+        assert.deepEqual(r.s._abandonedNativeTurns.map((a) => a.turnId), ['turn-A'])
+      } finally { r.cleanup() }
+    })
+
+    it('a turn completing normally clears the abandoned list', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a')
+        await tick()
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b')
+        await tick()
+        assert.equal(r.s._abandonedNativeTurns.length, 1)
+        r.note({ method: 'turn/completed', params: { threadId: PARENT, turn: { status: 'completed' } } })
+        assert.equal(r.s._abandonedNativeTurns.length, 0)
+        assert.equal(r.s._abandonedNativeTurn, null)
+      } finally { r.cleanup() }
+    })
+
+    // A turn the daemon follows for an older abandoned id (#8710) ending proves
+    // only the turns older than it ended.
+    async function abandonAB(r) {
+      void r.s.sendMessage('a'); r.replies[0].resolve({ turn: { id: 'turn-A' } }); await tick()
+      r.s._failTurn('Codex turn timed out with no result')
+      void r.s.sendMessage('b'); r.replies[1].resolve({ turn: { id: 'turn-B' } }); await tick()
+      r.s._failTurn('Codex turn timed out with no result')
+    }
+
+    it('a followed older abandoned turn ending leaves the newer one tracked, and settings unread', async () => {
+      const r = mkHeldRunner()
+      try {
+        const observe = spyObserve(r)
+        await abandonAB(r)
+        r.note(delta(PARENT, 'turn-A', 'm', 'more')) // follow A
+        assert.equal(r.s._activeTurn.turnId, 'turn-A')
+        observe.mock.resetCalls()
+        r.note(turnCompleted(PARENT, 'turn-A'))
+        assert.deepEqual(r.s._abandonedNativeTurns.map((a) => a.turnId), ['turn-B'])
+        assert.equal(observe.mock.callCount(), 0, 'B may still change the settings')
+        void r.s.sendMessage('c') // reply held
+        await tick()
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s.turnActive, true, 'B\'s completion does not end C')
+        assert.equal(results(r).filter((x) => x).length, 1, 'only the followed A produced a result')
+      } finally { r.cleanup() }
+    })
+
+    it('a followed older abandoned turn failing natively leaves the newer one tracked', async () => {
+      const r = mkHeldRunner()
+      try {
+        const observe = spyObserve(r)
+        await abandonAB(r)
+        r.note(delta(PARENT, 'turn-A', 'm', 'more'))
+        observe.mock.resetCalls()
+        r.note(errorNote(PARENT, 'turn-A', limitError()))
+        assert.deepEqual(r.s._abandonedNativeTurns.map((a) => a.turnId), ['turn-B'])
+        assert.equal(r.s._endedNativeTurnIds.has('turn-B'), false, 'B is not noted ended while it runs')
+        assert.equal(observe.mock.callCount(), 0)
+        const before = r.ev.length
+        r.note(delta(PARENT, 'turn-B', 'm2', 'B works')) // B's activity is followed, not dropped
+        assert.ok(r.ev.length > before)
+      } finally { r.cleanup() }
+    })
+
+    it('abandoned turns ended by a newer turn completing are noted ended', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a'); r.replies[0].resolve({ turn: { id: 'turn-A' } }); await tick()
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b'); r.replies[1].resolve({ turn: { id: 'turn-B' } }); await tick()
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s._endedNativeTurnIds.has('turn-A'), true)
+        r.note(itemCompleted(PARENT, 'turn-A', { type: 'commandExecution', id: 'bg', aggregatedOutput: '', status: 'failed' }))
+        assert.equal(r.s.turnActive, false, 'A\'s background item does not open a phantom turn')
+      } finally { r.cleanup() }
+    })
+
+    it('Stop interrupts the turn codex started even when its id was not adopted', async () => {
+      const r = mkHeldRunner()
+      try {
+        const reqs = []
+        const held = r.s._client.request
+        r.s._client = { request: (m, p) => { reqs.push([m, p]); return m === 'turn/start' ? held(m, p) : Promise.resolve({}) } }
+        void r.s.sendMessage('a'); await tick()
+        r.replies[0].reject(new Error('socket closed')) // A abandoned, id never known
+        await tick()
+        void r.s.sendMessage('b'); await tick()
+        r.note(turnStarted(PARENT, 'turn-B'))
+        assert.equal(r.s._activeTurn.turnId, null, 'not adopted')
+        await r.s.interrupt()
+        assert.ok(reqs.some(([m, p]) => m === 'turn/interrupt' && p.turnId === 'turn-B'))
+      } finally { r.cleanup() }
+    })
+
+    it('a terminal error naming an unlisted turn does not fail an open turn whose id is known', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a'); await tick()
+        r.replies[0].reject(new Error('socket closed')) // transport loss: A abandoned, id never known
+        await tick()
+        void r.s.sendMessage('b'); r.replies[1].resolve({ turn: { id: 'turn-B' } }); await tick()
+        const before = r.ev.length
+        r.note(errorNote(PARENT, 'turn-A', limitError()))
+        assert.equal(r.s.turnActive, true, 'A\'s error does not fail B')
+        assert.equal(r.ev.length, before)
+        assert.equal(r.s._endedNativeTurnIds.has('turn-A'), true, 'and A\'s completion that follows is a straggler')
+        r.note(turnCompleted(PARENT, 'turn-A', 'failed', limitError()))
+        assert.equal(r.s.turnActive, true)
+        // Its own error, and a transient one naming another id, still behave as before.
+        r.note(errorNote(PARENT, 'turn-other', limitError(), true))
+        assert.equal(r.s.turnActive, true)
+        r.note(errorNote(PARENT, 'turn-B', limitError()))
+        assert.equal(r.s.turnActive, false, 'B\'s own terminal error still fails it')
+      } finally { r.cleanup() }
+    })
+
+    it('a notification with no turn id still ends the open turn', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('first')
+        await new Promise((res) => setImmediate(res))
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('second')
+        await new Promise((res) => setImmediate(res))
+        r.note({ method: 'turn/completed', params: { threadId: PARENT, turn: { status: 'completed' } } })
+        assert.equal(r.s.turnActive, false)
+        assert.equal(results(r).length, 1)
+      } finally { r.cleanup() }
+    })
+
+    it('an open turn with a known id is not ended by a different, untracked turn', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('go')
+        r.replies[0].resolve({ turn: { id: 'turn-B' } })
+        await new Promise((res) => setImmediate(res))
+        r.note(turnCompleted(PARENT, 'turn-other'))
+        assert.equal(r.s.turnActive, true)
+        assert.equal(results(r).length, 0)
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(results(r).length, 1)
+      } finally { r.cleanup() }
+    })
   })
 })

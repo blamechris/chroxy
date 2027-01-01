@@ -245,7 +245,7 @@ describe('overlapping claude-sdk folder verifications (#10071)', () => {
     assert.equal(h.stopped.length, 0, 'nor at its end')
   })
 
-  it("a hard-timed-out turn's result, arriving after a refused claim while another still verifies, still lands", async () => {
+  it("a hard-timed-out turn's result waits for every starting claim to resolve", async () => {
     const { session, h } = setup()
     session.on('error', () => {}) // the hard timeout's error
     const refuseOnce = () => {
@@ -271,14 +271,14 @@ describe('overlapping claude-sdk folder verifications (#10071)', () => {
     session.on('result', () => seen.push('result'))
     session.on('late_turn_cost', () => seen.push('late_turn_cost'))
     h.end(0) // A's provider result arrives while B1 still verifies
-    await until(() => seen.length > 0)
-    await until(() => session._liveTurnIds.size === 0)
-    assert.deepEqual(seen, ['result'], "A's result is its terminal result: no turn was admitted after it")
+    await until(() => session._pendingTurnTerminals.size === 1)
+    assert.deepEqual(seen, [], 'B1 can still be admitted: A has no terminal disposition yet')
     refuseOnce()
     verifications[0](true)
     await settled(b1)
     assert.equal(h.admissions.B1.at(-1)?.reason, 'not_admitted', 'B1 is refused too')
-    assert.deepEqual(seen, ['result'])
+    await until(() => session._liveTurnIds.size === 0)
+    assert.deepEqual(seen, ['result'], "A's result lands once after all claims are refused")
   })
 
   it('B verifying, C admitted without a scan, B resolves later: B is not admitted, and C ends as the live turn', async () => {

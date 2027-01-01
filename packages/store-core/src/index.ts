@@ -1426,8 +1426,25 @@ export {
   folderTrustReadOnlyReason,
   folderTrustSplitWarnings,
   folderTrustTooLargeOnly,
+  folderTrustPathLabel,
+  folderTrustCopyTrustedText,
+  folderTrustMainReviewEntry,
+  folderTrustCopyNotice,
+  folderTrustReviewFiles,
+  folderTrustReviewEntry,
+  folderTrustReviewChanged,
+  folderTrustApprovalOf,
+  folderTrustReviewText,
+  folderTrustCopyRunsCommands,
+  folderTrustCopyCoverage,
+  folderTrustStackActions,
+  folderTrustDirectWorktreesText,
+  folderTrustCopyUntrustLabels,
+  folderTrustMainGoneText,
+  folderTrustNoticeFromReply,
+  folderTrustNoticeAfterFrame,
 } from './folder-trust'
-export type { FolderTrustEntry, FolderTrustRequest, FolderTrustReadOnlyReason } from './folder-trust'
+export type { FolderTrustEntry, FolderTrustRequest, FolderTrustRequestOptions, FolderTrustReadOnlyReason, FolderTrustReviewTarget, FolderTrustCopyReason, FolderTrustCopyNotice, FolderTrustNotice } from './folder-trust'
 
 export { fuzzyScore, fuzzyRank } from './fuzzy-match'
 
@@ -1435,3 +1452,5 @@ export { daemonQueuedMessages } from './daemon-queued-messages'
 export { queuedMessagePositions } from './queue-positions'
 
 export { isServerAssignedMessageId } from './server-assigned-message-id'
+
+export { isMissingWorkspaceNotice, MISSING_WORKSPACE_NOTICE_TESTID } from './missing-workspace'

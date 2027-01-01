@@ -30,7 +30,7 @@ export const BOUND_OUTGOING_DENIED = Object.freeze([
   'daemon_update_status', 'delete_archived_session_result', 'directory_listing',
   'emulator_action_ack', 'emulator_status_snapshot', 'environment_created',
   'environment_destroyed', 'environment_error', 'environment_info', 'environment_list',
-  'external_sessions_snapshot', 'failed_restore_action_result', 'failed_restore_history', 'failed_restores_list', 'folder_trust_result',
+  'external_sessions_snapshot', 'failed_restore_action_result', 'failed_restore_new_thread_result', 'failed_restore_history', 'failed_restores_list', 'folder_trust_result',
   'git_commit_result', 'git_create_pr_result', 'git_repo_check_result', 'github_webhook_config',
   'host_prune_action_ack', 'host_prune_status_snapshot', 'host_status_snapshot',
   'integration_action_ack', 'integration_status_snapshot', 'mailbox_status_snapshot',
@@ -158,8 +158,9 @@ export function frameForBoundClient(message) {
     if (type === 'folder_trust_state') {
       // The summary lists the commands a folder's settings would run: the
       // owner's to review, not this connection's. The status alone passes.
-      const { summary: _s, digest: _d, ...rest } = message
-      return rest
+      // Named one by one, so a field added to the review later stays with the owner.
+      const passed = ['type', 'sessionId', 'status', 'appliesFrom', 'launchedWithProject']
+      return Object.fromEntries(passed.filter((k) => k in message).map((k) => [k, message[k]]))
     }
     if (type === 'cost_update') {
       // The host-wide running total is not this session's cost.

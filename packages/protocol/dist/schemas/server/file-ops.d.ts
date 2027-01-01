@@ -17,8 +17,8 @@ export declare const ServerGitStatusResultSchema: z.ZodObject<{
         status: z.ZodEnum<{
             unknown: "unknown";
             modified: "modified";
-            deleted: "deleted";
             added: "added";
+            deleted: "deleted";
             renamed: "renamed";
             copied: "copied";
         }>;
@@ -30,8 +30,8 @@ export declare const ServerGitStatusResultSchema: z.ZodObject<{
         status: z.ZodEnum<{
             unknown: "unknown";
             modified: "modified";
-            deleted: "deleted";
             added: "added";
+            deleted: "deleted";
             renamed: "renamed";
             copied: "copied";
         }>;
@@ -59,8 +59,8 @@ export declare const ServerDiffResultSchema: z.ZodObject<{
         status: z.ZodEnum<{
             untracked: "untracked";
             modified: "modified";
-            deleted: "deleted";
             added: "added";
+            deleted: "deleted";
             renamed: "renamed";
         }>;
         additions: z.ZodNumber;

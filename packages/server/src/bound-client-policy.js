@@ -120,6 +120,7 @@ export const BOUND_DENIED_MESSAGE_TYPES = Object.freeze({
   retry_failed_restore: 'acts on sessions other than the bound one',
   get_failed_restore_history: 'host-wide roster',
   failed_restore_action: 'acts on sessions other than the bound one',
+  failed_restore_new_thread: 'acts on sessions other than the bound one',
   list_archived_sessions: 'host-wide roster',
   get_archived_session_history: 'host-wide roster',
   delete_archived_session: 'host-wide roster',

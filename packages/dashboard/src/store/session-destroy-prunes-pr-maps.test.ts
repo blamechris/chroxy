@@ -256,6 +256,7 @@ function baseState(): Partial<ConnectionState> {
     },
     folderTrustPending: { [DEAD]: 'r-dead', [LIVE]: 'r-live' },
     folderTrustError: { [DEAD]: 'dead error', [LIVE]: 'live error' },
+    folderTrustNotice: { [DEAD]: { text: 'dead notice', baseline: null }, [LIVE]: { text: 'live notice', baseline: null } },
   }
 }
 
@@ -363,7 +364,7 @@ describe('#7470 session destroy prunes the per-session PR/CI maps', () => {
   it('prunes the folder trust state of the destroyed session and leaves the survivor', () => {
     handleMessage(listWithoutDead(), ctx() as never)
     const s = store.getState()
-    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError'] as const) {
+    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError', 'folderTrustNotice'] as const) {
       expect(Object.keys(s[field]), field).toEqual([LIVE])
     }
     expect(s.folderTrust[LIVE]!.status).toBe('trusted')
@@ -774,7 +775,7 @@ describe('#7495 session_timeout prunes the per-session roster (the fifth site)',
   it('prunes the folder trust state of the timed-out session and leaves the survivor', () => {
     handleMessage(timeout(), ctx() as never)
     const s = store.getState()
-    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError'] as const) {
+    for (const field of ['folderTrust', 'folderTrustPending', 'folderTrustError', 'folderTrustNotice'] as const) {
       expect(Object.keys(s[field]), field).toEqual([LIVE])
     }
   })
@@ -1168,6 +1169,7 @@ describe('#7470 roster coverage: every session-keyed collection is classified an
     'folderTrust',
     'folderTrustPending',
     'folderTrustError',
+    'folderTrustNotice',
     'mcpConfigWarnings',
   ]
 
@@ -1278,7 +1280,7 @@ describe('#7470 roster coverage: every session-keyed collection is classified an
     // reply), never by a session id: a create has no session until it succeeds.
     createRecentIds: 'string[] of the last few create_session request ids this client sent (#9740); not a session id; cleared by the shared in-flight roster at both full-reset sites and on socket drop; disconnect behaviour checked in create-session-failure.test.ts',
     createInFlight: 'string[] of create_session request ids the daemon has not answered yet (#9740); not a session id; cleared by the shared in-flight roster at both full-reset sites and on socket drop; disconnect behaviour checked in create-session-failure.test.ts',
-    createConfirmedIds: 'string[] of echoed create request ids (#9787); no session ids; bounded by the recent-create window and cleared by the shared in-flight roster on disconnect and full reset',
+    createConfirmedSessions: 'echoed create request id to returned session id (#10238); keyed by request id, not session id; bounded by the recent-create window and cleared by the shared in-flight roster on disconnect and full reset',
     createFailures: 'CreateFailure[] ({ ids, message }, #9740): the create request ids a refusal is about plus its text; no sessionId on the element; cleared by the shared in-flight roster at both full-reset sites and on socket drop; disconnect behaviour checked in create-session-failure.test.ts',
     // Session archive: keyed by the server-generated archiveId of an ENDED
     // session's record. Not a live session id, so `removedIds` has nothing to

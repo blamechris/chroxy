@@ -52,6 +52,7 @@ function renderFeed(messages: ChatMessage[], restorable: string[], queue?: Queue
         ]}
         onCancelQueued={onCancelQueued}
         onEditQueued={noop}
+        queuedEditableIds={new Set(['uin-1'])}
         {...overrides}
       />,
     );
@@ -140,4 +141,14 @@ it('keeps a lone visible authoritative entry unnumbered despite a larger queuedI
   ], [], [{ clientMessageId: 'b', text: 'b', queuedAt: 2, status: 'confirmed' }], { queuedIds: new Set(['a', 'b']) });
   expect(tree.root.findAllByProps({ testID: 'msg-queued-position-a' })).toHaveLength(0);
   expect(tree.root.findAllByProps({ testID: 'msg-queued-position-b' })).toHaveLength(0);
+});
+
+it('withholds Edit from a queued message not known to be text-only, such as a peer or replayed one, and keeps Cancel (Refs #6907)', () => {
+  const { tree, onCancelQueued } = renderFeed([
+    { id: 'peer-1', type: 'user_input', content: 'sent elsewhere', timestamp: 1 },
+  ] as ChatMessage[], [], [{ clientMessageId: 'peer-1', text: 'sent elsewhere', queuedAt: 1, status: 'confirmed', origin: 'user' }], { queuedEditableIds: new Set() });
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-edit-peer-1' })).toHaveLength(0);
+  expect(tree.root.findAllByProps({ testID: 'msg-queued-edit-unavailable-peer-1' }).length).toBeGreaterThan(0);
+  act(() => tree.root.findAllByProps({ testID: 'msg-queued-cancel-peer-1' })[0]!.props.onPress());
+  expect(onCancelQueued).toHaveBeenCalledWith('peer-1');
 });

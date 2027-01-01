@@ -3224,3 +3224,39 @@ real orphan on a gate to prove both directions.
 **Guard against it:** when a test counts calls to prove something did not
 happen, make sure the counting window outlives the work, and prove it by
 running the mutant that does the work late.
+
+## Contributor instruction reference: recurring causes
+
+Every guard in `docs/false-safety-guards.md` passed unit tests, lint, typecheck
+and CI — continuously, for months in some cases — because **success and
+not-checking were the same observable outcome** (entry 11, `#7273`, is that
+inverted: a check so broken it satisfied its own adversarial tests). Test
+suites cannot find this class, because the green is real and the *coverage* is
+what is wrong.
+
+**Don't put a count here.** This sentence used to carry one, and the catalogue
+had already grown past it twice before anyone noticed — a hardcoded number
+beside a growing set, which is the first cause below. The catalogue says so
+itself: consult the entries, not a tally that is stale the moment one merges.
+The recurring causes:
+
+- a hardcoded list next to a set that grows, even one in CI config that no repo check reaches (`#7192`, `#7197`, `#7267`, `#7270`)
+- "cannot check this" silently treated as "nothing to check" (`#7195`, `#7210`)
+- a precondition that is false, so the body never runs and the job is green (`#7184`, `#7198`)
+- testing the source tree when the artifact is what ships (`#7189`)
+- a guard wired to only some of its callers (`#7262`)
+- a check that denies *everything*, so its negative tests pass with the check deleted (`#7273`)
+- a validated value parsed under a different grammar downstream: a pathspec, revision, glob or shell word (`#7281`)
+- a guard whose comment promises a stronger check than its code performs (`#7290`, `#7291`)
+- a real defence against the *neighbouring* class mistaken for cover: quoting stops the shell, not the spawned program's option parser (`#7295`)
+- a guard that HANGS instead of failing, so its two states read as green and "flake" (`#7340`)
+- a guard whose precondition a NEIGHBOURING loop falsifies, so the branch is never reached (`#7399`)
+- the TEST RUNNER dropping results while `# fail 0` and exit 0 (`#7400`)
+- a coverage test whose EXPECTATION is derived from its own subject (`#7424`)
+- a filter whose terms match NOTHING, so zero rows satisfy the gate; ask the same of every tool a gate shells out to (`#7503`, `#7540` review)
+- a roster checked in only ONE direction (`#7199`, `#7216`, `#7544`, `#7639`)
+- a test suite that runs in NO job (`#7504`)
+- a guard that asserts its subject's SPELLING because nothing can execute the subject (`#7646`)
+- a hand-rolled harness that reports success over ZERO cases (`#7653`)
+- a search keyed on a property the subject itself changes (`#9088`)
+- a probe cleared before the observation it waits for can run (`#7041`)

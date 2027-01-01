@@ -12,6 +12,11 @@
  * Session classes must extend EventEmitter and expose start/destroy/sendMessage/
  * interrupt/setModel/setPermissionMode plus a static `capabilities` getter.
  * See sdk-session.js or cli-session.js for a worked example.
+ *
+ * Capability `attachments`: `false` means the provider cannot take attachments,
+ * and a send carrying any (including selected context that becomes one) is
+ * refused before dispatch, evaluation, checkpoint or history. Omitted means
+ * attachments are allowed.
  */
 import { join } from 'path'
 import { CliSession } from './cli-session.js'

@@ -688,8 +688,10 @@ settings environment applied inside the real TUI process; a fresh session-privat
 nonce must confirm the exact Anthropic endpoint and the absence of API-key,
 bearer-token, gateway, and third-party cloud selectors before Chroxy marks the
 session ready. Missing, stale, custom, or unverifiable routes stop that TUI.
-Every respawn repeats the full sequence. User, project, local, and managed
-Claude Code settings, instructions, skills, hooks, and plugins continue to load;
+Every respawn repeats the full sequence. User and managed settings remain available;
+project settings require direct folder approval or verified linked-copy trust.
+The local settings source is never enabled. Instructions, skills, hooks and plugins
+follow that scope decision;
 if any effective setting changes the observed authentication or endpoint route,
 the startup check fails closed. Chroxy runtime skills injected with
 `--append-system-prompt` and Chroxy's permission hook/rules also continue to
@@ -1460,3 +1462,18 @@ An isolated session cannot be opened in a folder that contains the active
 configuration directory, including the configuration directory itself. Open the
 session in the project folder instead. A saved session with such a folder is
 shown as a failed restore and its folder is not registered.
+
+
+## Folder approvals and linked worktree copies
+
+Folder trust is stored separately from daemon configuration. A linked worktree
+can load project settings when its administrative back-link proves its main
+checkout and its compared configuration matches the owner's copy-set approval.
+Existing direct approvals need one new review with `copyDigest` to include copies.
+Repositories with command-bearing configuration, plugins, workflows, unknown
+settings, or an incomplete comparison do not qualify. Direct approvals are unchanged.
+
+Copy trust is unavailable on Windows and for web tasks pending cloud validation.
+The status line uses user settings in a copy. Only `user` and, when trusted,
+`project` are passed as setting sources; never `local`. See
+[copy trust and its limits](../../docs/folder-trust-copies.md).

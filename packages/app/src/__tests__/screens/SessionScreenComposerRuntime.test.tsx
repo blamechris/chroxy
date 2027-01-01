@@ -6,6 +6,7 @@ import { View, Text, TouchableOpacity } from 'react-native';
 import { InputBar, type InputBarHandle } from '../../components/InputBar';
 import { useDictationComposer } from '../../hooks/useDictationComposer';
 import { ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, applyInputAcknowledgement, beginInputDelivery } from '@chroxy/store-core';
+import { rememberTextOnlySend } from '../../utils/edit-queued';
 import { toWireAttachments, MAX_ATTACHMENTS, type Attachment } from '../../utils/attachments';
 const noop = () => { };
 const styles: any = {};
@@ -46,6 +47,8 @@ const body = `
   const streamingMessageId=null,isIdle=true,hasTerminal=false,webFeatures={available:true},sessionCwd='/tmp',viewMode='chat',isPlanPending=false;
   const addUserMessage=noop,clearPlanState=noop;
   const inputRef=useRef(null);
+  const textOnlySendIdsRef=useRef(new Set());
+  const [,setTextOnlySendIds]=useState(()=>new Set());
   useStore(ackStore,s=>s.sessionStates.s1.messages);
   const [sessions,setSessions]=useState([{sessionId:'s1'}]);
   const [activeSessionId,setActiveSessionId]=useState('s1');
@@ -96,7 +99,7 @@ const ui = `  return <View>      {composerRecovery && (
 const javascript = ts.transpileModule(`function Host(){${body}${ui}}`, {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText;
-const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', 'useSpeech', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS, () => speechHook());
+const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', 'useSpeech', 'rememberTextOnlySend', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS, () => speechHook(), rememberTextOnlySend);
 const switchTo = (id: string) => act(() => { ackStore.setState({ activeSessionId: id }); deliveryState.activeSessionId = id; api.setActiveSessionId(id); });
 function mount() { speechHook = stubSpeech; subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
 function reject(id: string, status = 'rejected', retrySafe = true, sid = 's1') {

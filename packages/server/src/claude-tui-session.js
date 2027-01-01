@@ -3874,8 +3874,8 @@ export class ClaudeTuiSession extends BaseSession {
     const cwdReal = realpathSync(this.cwd)
     // The ONE project-settings decision for this spawn: it picks `--setting-sources`
     // and whether the per-session settings file enables `.mcp.json` servers.
-    // A folder with no trust record is decided without a scan; a trusted one is verified by a
-    // fresh scan off the main thread.
+    // Direct approvals and possible linked copies use a fresh worker scan.
+    // A plainly unrelated unrecorded folder is decided without a walk.
     const projectAllowed = await projectSettingsAllowedAsync(cwdReal)
     if (this._destroying) return
     this._launchedWithProject = projectAllowed

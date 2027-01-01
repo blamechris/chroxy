@@ -10,7 +10,7 @@ name: PlanApprovalCard approve path
 #
 # Trigger: 'show-plan-approval' user input → mock-server.mjs emits a
 # `plan_ready` wire message with two `allowedPrompts`. The fixture
-# seeding pattern is documented in CLAUDE.md → "Fixture Seeding for
+# seeding pattern is documented in docs/ui-verification-maestro.md → "Fixture Seeding for
 # Structured Renderers".
 #
 # Tested devices: iPhone 15 Pro (iOS 17), iPhone SE 3 (iOS 17),

@@ -1,4 +1,4 @@
-import { isWireMessage, reconnectConnectionIdentity, captureConnectionIdentity, isSessionStarting, buildFolderTrustRequest, type ConnectionIdentityTarget } from '@chroxy/store-core';
+import { isWireMessage, reconnectConnectionIdentity, captureConnectionIdentity, isSessionStarting, buildFolderTrustRequest, type ConnectionIdentityTarget, type FolderTrustRequestOptions } from '@chroxy/store-core';
 /**
  * Connection store — Zustand store managing WebSocket connection,
  * session state, and all server communication.
@@ -746,16 +746,17 @@ function sendFolderTrust(
   type: 'trust_folder' | 'untrust_folder',
   sessionId: string,
   digest?: string,
+  options: FolderTrustRequestOptions = {},
 ): boolean {
   const { socket, sessionStates } = get();
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
   const session = sessionStates[sessionId];
   if (!session || session.folderTrustPendingRequestId) return false;
   const requestId = `folder-trust-${nextMessageId()}`;
-  const msg = buildFolderTrustRequest(type, sessionId, requestId, digest);
+  const msg = buildFolderTrustRequest(type, sessionId, requestId, digest, options);
   if (!msg) return false;
   if (!wsSend(socket, msg)) return false;
-  updateSession(sessionId, () => ({ folderTrustPendingRequestId: requestId, folderTrustError: null }));
+  updateSession(sessionId, () => ({ folderTrustPendingRequestId: requestId, folderTrustError: null, folderTrustNotice: null }));
   return true;
 }
 
@@ -2425,8 +2426,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   // Per-folder trust: see MultiClientSessionActions.trustFolder. The request is
   // marked in flight on the session only after the frame was handed to the socket;
   // the marker clears on folder_trust_result, the matching error, or a socket close.
-  trustFolder: (sessionId, digest) => sendFolderTrust(get, 'trust_folder', sessionId, digest),
-  untrustFolder: (sessionId) => sendFolderTrust(get, 'untrust_folder', sessionId),
+  trustFolder: (sessionId, digest, options) => sendFolderTrust(get, 'trust_folder', sessionId, digest, options),
+  untrustFolder: (sessionId, scope) =>
+    sendFolderTrust(get, 'untrust_folder', sessionId, undefined, scope ? { scope, ...(scope === 'main' ? { target: 'main' as const } : {}) } : {}),
 
   sendInterrupt: () => {
     const { socket, activeSessionId } = get();

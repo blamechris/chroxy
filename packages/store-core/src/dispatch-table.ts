@@ -532,7 +532,7 @@ export interface ClientStoreAdapter<S extends DispatchSessionBase, Flat = Record
    */
   addServerError?(
     message: string,
-    opts?: { category?: ServerErrorCategory; sessionId?: string; recoverable?: boolean },
+    opts?: { category?: ServerErrorCategory; sessionId?: string; recoverable?: boolean; errorCode?: string },
   ): void
   /**
    * Surface a low-priority INFO notification (#5618 Batch 3). Used by
@@ -2054,6 +2054,7 @@ function dispatchSessionRestoreFailed<S extends DispatchSessionBase>(
     category: 'session',
     recoverable: true,
     ...(r.sessionId ? { sessionId: r.sessionId } : {}),
+    ...(r.errorCode ? { errorCode: r.errorCode } : {}),
   })
   // eslint-disable-next-line no-console
   console.warn('[session_restore_failed]', {

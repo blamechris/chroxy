@@ -25,6 +25,7 @@ createRoot(document.getElementById('root')!).render(
       onEditQueued={(id: string) => { clicks.push(`edit:${id}`) }}
       onCancelQueued={(id: string) => { clicks.push(`cancel:${id}`) }}
       onRestoreNotSent={(id: string) => { clicks.push(`restore:${id}`) }}
+      queuedEditableIds={new Set(['q1'])}
       restorableNotSentIds={new Set(['n1'])}
     />
   </div>,

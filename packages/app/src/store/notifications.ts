@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ServerError, SessionNotification } from './types';
+import { appendServerError } from '../utils/restoreFailureNotices';
 
 interface TimeoutWarning {
   sessionId: string;
@@ -66,7 +67,7 @@ export const useNotificationStore = create<NotificationState>((set) => ({
 
   addServerError: (error) =>
     set((state) => ({
-      serverErrors: [...state.serverErrors, error].slice(-10),
+      serverErrors: appendServerError(state.serverErrors, error),
     })),
 
   dismissServerError: (id) =>

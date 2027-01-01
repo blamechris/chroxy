@@ -489,19 +489,39 @@ describe('store lock: never two holders', () => {
     assert.equal(await until(() => leftovers().length === 0, 10_000), true, 'the background release removed it')
   })
 
-  it('a stale lock that cannot be reclaimed does not freeze the event loop: it waits, ticks, and fails at the deadline', async () => {
+  it('a stale lock that cannot be reclaimed does not freeze the event loop: it waits, ticks, and fails at the deadline', { timeout: 10_000 }, async () => {
     placeJudged('2147483646\nstalelock\n0\n')
     writeFileSync(guardFor('stalelock'), `${process.ppid}\nholder\n`) // a live reclaimer
+    const realNow = Date.now
+    let now = realNow()
+    let attempts = 0
+    let tick
+    const events = []
     setLockWaitForTest(300)
-    let ticks = 0
-    const timer = setInterval(() => { ticks += 1 }, 5)
+    // Each read moves the clock 1 ms, so a retry loop that busy-waits on Date.now still reaches
+    // its next attempt (and fails the order check) rather than spinning forever.
+    Date.now = () => (now += 1)
+    setLockLinkForTest((from, to) => {
+      attempts += 1
+      events.push(`attempt ${attempts}`)
+      if (attempts === 1) {
+        tick = setImmediate(() => { events.push('tick') })
+      } else {
+        // End even a synchronous retry loop, so a frozen loop fails rather than hangs.
+        now += 301
+      }
+      linkSync(from, to)
+    })
     try {
       await assert.rejects(withInterprocessLock(folderTrustStorePath(), async () => {}), /locked by another process/)
+      assert.equal(attempts, 2, 'one retry before the moved clock ends the wait')
+      assert.deepEqual(events, ['attempt 1', 'tick', 'attempt 2'], 'the real event loop runs between lock attempts')
     } finally {
-      clearInterval(timer)
+      clearImmediate(tick)
+      Date.now = realNow
+      setLockLinkForTest()
       setLockWaitForTest()
     }
-    assert.ok(ticks >= 10, `timers ticked while waiting (${ticks})`)
   })
 
   it('a stale lock is taken over and the critical section runs once, with the lock removed afterwards', async () => {

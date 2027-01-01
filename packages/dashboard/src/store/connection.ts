@@ -93,7 +93,7 @@ import {
 import { armDaemonUpdateWatchdog, clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
 import { afterCreateSent } from './create-failure';
 import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, emptyProviderConnection, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
-import { isSessionStarting, buildFolderTrustRequest, deriveStopDisabledReason, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice } from '@chroxy/store-core';
+import { isSessionStarting, buildFolderTrustRequest, type FolderTrustRequestOptions, deriveStopDisabledReason, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice } from '@chroxy/store-core';
 import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeRequests } from './summarizeRequests';
 import { armSchedulerRequest, failAllSchedulerRequests, SCHEDULER_DISCONNECT_ERROR } from './scheduledTaskRequests';
 import { formatQuestionAnswerSummary } from '../utils/questionAnswerSummary';
@@ -1164,18 +1164,23 @@ function sendFolderTrust(
   type: 'trust_folder' | 'untrust_folder',
   sessionId: string,
   reviewedDigest?: string,
+  options: FolderTrustRequestOptions = {},
 ): boolean {
-  const { socket, folderTrustPending, folderTrustError, folderTrust } = get();
+  const { socket, folderTrustPending, folderTrustError, folderTrustNotice, folderTrust } = get();
   if (!sessionId || !socket || socket.readyState !== WebSocket.OPEN) return false;
   if (folderTrustPending[sessionId]) return false;
   const requestId = `folder-trust-${nextMessageId()}`;
-  // Approval is bound to the snapshot the owner reviewed.
-  const digest = type === 'trust_folder' ? (reviewedDigest ?? folderTrust[sessionId]?.digest) : undefined;
-  const msg = buildFolderTrustRequest(type, sessionId, requestId, digest);
+  // Approval is bound to the snapshot the owner reviewed: its digest and copy digest together.
+  // Without a reviewed digest the latest state's own pair is used.
+  const latest = folderTrust[sessionId];
+  const digest = type === 'trust_folder' ? (reviewedDigest ?? latest?.digest) : undefined;
+  const copyDigest = reviewedDigest === undefined ? latest?.copyDigest : options.copyDigest;
+  const msg = buildFolderTrustRequest(type, sessionId, requestId, digest, { ...options, copyDigest });
   if (!msg) return false;
   if (!wsSend(socket, msg)) return false;
   const { [sessionId]: _cleared, ...errors } = folderTrustError;
-  set({ folderTrustPending: { ...folderTrustPending, [sessionId]: requestId }, folderTrustError: errors });
+  const { [sessionId]: _clearedNotice, ...notices } = folderTrustNotice ?? {};
+  set({ folderTrustPending: { ...folderTrustPending, [sessionId]: requestId }, folderTrustError: errors, folderTrustNotice: notices });
   return true;
 }
 
@@ -1407,6 +1412,12 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   environments: [],
   environmentDestroyRefusals: {},
   // #7625: null = never asked; a snapshot with restores: [] = asked, nothing failed.
+  failedRestoreNewThreadPending: null,
+  failedRestoreNewThreadResult: null,
+  failedRestoreActionAmbiguous: false,
+  failedRestoresRetryAt: 0,
+  failedRestoreActionPending: null,
+  failedRestoreActionResult: null,
   failedRestores: null,
   failedRestoresLoading: false,
   retryingRestoreIds: new Set<string>(),
@@ -1426,6 +1437,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   folderTrust: {},
   folderTrustPending: {},
   folderTrustError: {},
+  folderTrustNotice: {},
   pairingRefreshedCount: 0,
   // #7728 — one roster per provider (see ConnectionState.modelsByProvider).
   modelsByProvider: {},
@@ -1492,9 +1504,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connectionQuality: null,
   logEntries: [],
   serverErrors: [],
+  createDialogId: null,
   createRecentIds: [],
   createInFlight: [],
-  createConfirmedIds: [],
+  createConfirmedSessions: {},
   createFailures: [],
   infoNotifications: [],
   sessionNotifications: [],
@@ -2407,18 +2420,49 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // #7625: the failed-restore roster. Same survey shape as
   // requestByokPoolStatus — flip the loading flag, send, let the reply clear it.
   requestFailedRestores: (): boolean => {
-    const { socket } = get();
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      set({ failedRestoresLoading: true });
-      wsSend(socket, { type: 'list_failed_restores' });
-      return true;
+    const { socket, failedRestoresRetryAt } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || Date.now() < failedRestoresRetryAt) {
+      set({ failedRestoresLoading: false });
+      return false;
     }
-    return false;
+    set({ failedRestoresLoading: true });
+    if (!wsSend(socket, { type: 'list_failed_restores' })) {
+      set({ failedRestoresLoading: false });
+      return false;
+    }
+    return true;
   },
 
-  // #7625: retry one parked failed restore. Mirrors sendByokPoolAction — mark
-  // the target pending and DROP its previous inline result, so a stale outcome
-  // cannot sit next to the spinner for the attempt now in flight.
+  sendFailedRestoreNewThread: (sessionId, failureId, includeTranscript): boolean => {
+    const { socket, serverCapabilities, failedRestoreNewThreadPending } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreNewThreadV1 !== true || failedRestoreNewThreadPending) return false;
+    const requestId = `failed-restore-new-thread-${nextMessageId()}`;
+    set({ failedRestoreNewThreadPending: { sessionId, failureId, requestId }, failedRestoreNewThreadResult: null });
+    if (!wsSend(socket, { type: 'failed_restore_new_thread', sessionId, failureId, includeTranscript, requestId })) {
+      set({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: { sourceSessionId: sessionId, ok: false, message: 'Could not send the new-thread request. Check the connection and try again.' } });
+      return false;
+    }
+    return true;
+  },
+
+  // Serialize recovery actions and batch generation-scoped acknowledgements.
+  sendFailedRestoreAction: (action, target, totals): boolean => {
+    const { socket, serverCapabilities, failedRestoreActionPending, failedRestoreActionAmbiguous } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || serverCapabilities.failedRestoreActions !== true || failedRestoreActionPending || failedRestoreActionAmbiguous) return false;
+    const targets = 'targets' in target ? target.targets : undefined;
+    if (targets && (!targets.length || action !== 'acknowledge')) return false;
+    const batch = targets ? { targets: targets.slice(0, 200) } : target;
+    const requestId = `failed-restore-${nextMessageId()}`;
+    set({ failedRestoreActionPending: { action, sessionId: 'sessionId' in target ? target.sessionId : undefined, all: 'all' in target ? target.all : undefined, requestId, targets: targets?.slice(0, 200), remainingTargets: targets?.slice(200), totals }, ...(totals ? {} : { failedRestoreActionResult: null }) });
+    if (!wsSend(socket, { type: 'failed_restore_action', action, ...batch, requestId })) {
+      set({ failedRestoreActionPending: null });
+      get().requestFailedRestores();
+      return false;
+    }
+    return true;
+  },
+
+  // #7625: retry one parked failed restore; clear its previous inline result.
   sendRetryFailedRestore: (sessionId: string): boolean => {
     const { socket } = get();
     if (!sessionId) return false;
@@ -2558,8 +2602,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // Per-folder trust for project settings. The message names only the session:
   // the daemon resolves the folder from its own record and answers with
   // `folder_trust_result` (and a fresh `folder_trust_state`).
-  trustFolder: (sessionId: string, digest?: string): boolean => sendFolderTrust(get, set, 'trust_folder', sessionId, digest),
-  untrustFolder: (sessionId: string): boolean => sendFolderTrust(get, set, 'untrust_folder', sessionId),
+  trustFolder: (sessionId: string, digest?: string, options?: FolderTrustRequestOptions): boolean => sendFolderTrust(get, set, 'trust_folder', sessionId, digest, options),
+  untrustFolder: (sessionId: string, scope?: 'copy' | 'main'): boolean =>
+    sendFolderTrust(get, set, 'untrust_folder', sessionId, undefined, scope ? { scope, ...(scope === 'main' ? { target: 'main' as const } : {}) } : {}),
 
   requestByokPoolStatus: (): boolean => {
     const { socket } = get();
@@ -3983,6 +4028,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreNewThreadResult: null,
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -4135,6 +4182,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       folderTrust: {},
       folderTrustPending: {},
       folderTrustError: {},
+      folderTrustNotice: {},
       mcpConfigWarnings: {},
       // #7483 — moved INSIDE these markers, unchanged in behaviour: this clear
       // predates #7470 (it is #5277's) and was already correct here. Its
@@ -4239,6 +4287,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `disconnect()` literal calls the pair "BOTH full-reset sites". The
       // transcript viewer is the same shape of omission: an overlay of a
       // conversation pulled from the old daemon, nulled by the other two.
+      failedRestoreNewThreadResult: null,
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -4359,6 +4409,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       folderTrust: {},
       folderTrustPending: {},
       folderTrustError: {},
+      folderTrustNotice: {},
       mcpConfigWarnings: {},
       // #7483 — moved inside the markers, behaviour unchanged (see
       // forgetSession above for why).
@@ -4482,6 +4533,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // server, and #7488 is the precedent for what happens when cwd-keyed
       // state is read against the wrong daemon. Back to `null` (not an empty
       // snapshot) so a reconnected tab reads "not asked yet" and re-requests.
+      failedRestoreNewThreadResult: null,
+      failedRestoreActionResult: null,
       failedRestores: null,
       failedRestoreHistories: {},
       archivedSessions: null,
@@ -6004,6 +6057,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // switch to the Files view, and bump fileBrowserPendingOpen so the panel opens
   // it even when the view is already mounted. Used by Cmd+P quick-open.
   openFileInBrowser: (path: string, line?: number, content?: FileContent) => {
+    // #9750 — an explicit open is the latest intent: a chat-open probe still in
+    // flight must not settle later and override it. (A probe's own success
+    // clears itself before it calls here, so this is a no-op for that path.)
+    clearPendingChatOpen();
     const { activeSessionId, sessionStates, setViewMode } = get();
     if (activeSessionId && sessionStates[activeSessionId]) {
       set({
@@ -6507,13 +6564,18 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // falls through to the SessionManager default (which respects
       // `chroxy start --dangerously-skip-permissions` via #4209).
       if (typeof skipPermissions === 'boolean') msg.skipPermissions = skipPermissions;
-      wsSend(socket, msg);
+      if (!wsSend(socket, msg)) {
+        console.warn('[chroxy] createSession: send failed — create request not sent');
+        return null;
+      }
       set(afterCreateSent(get(), requestId));
       return requestId;
     }
     console.warn('[chroxy] createSession: socket not open — create request not sent');
     return null;
   },
+
+  setDialogCreateId: (id) => set({ createDialogId: id }),
 
   // #6006 — operator panic button. Ask the server to immediately revoke the
   // current API token: it severs live user-shells and forces every connection
@@ -7171,7 +7233,10 @@ useConnectionStore.subscribe((state) => {
 
 // Persist session messages, active session, session list when they change
 let _prevActiveSessionId: string | null = null;
-const _prevMessageCounts: Record<string, number> = {};
+// #9699: compare the messages array by reference, not its length: a bubble flipping to
+// "Not sent", a streamed delta or an edit changes content without changing the count.
+// The store replaces the array on every change, so this is O(1) per session per update.
+const _prevMessageRefs: Record<string, unknown[]> = {};
 let _prevSessions: SessionInfo[] = [];
 useConnectionStore.subscribe((state) => {
   // Persist active session ID changes
@@ -7181,7 +7246,7 @@ useConnectionStore.subscribe((state) => {
       const prevSs = state.sessionStates[_prevActiveSessionId];
       if (prevSs) {
         persistSessionMessages(_prevActiveSessionId, prevSs.messages);
-        _prevMessageCounts[_prevActiveSessionId] = prevSs.messages.length;
+        _prevMessageRefs[_prevActiveSessionId] = prevSs.messages;
       }
     }
     _prevActiveSessionId = state.activeSessionId;
@@ -7190,11 +7255,16 @@ useConnectionStore.subscribe((state) => {
 
   // Persist messages for ALL sessions with changed message counts (not just active)
   for (const [sessionId, ss] of Object.entries(state.sessionStates)) {
-    const prevCount = _prevMessageCounts[sessionId] ?? 0;
-    if (ss.messages.length !== prevCount) {
-      _prevMessageCounts[sessionId] = ss.messages.length;
+    const prev = _prevMessageRefs[sessionId];
+    if (ss.messages !== prev && !(prev === undefined && ss.messages.length === 0)) {
+      _prevMessageRefs[sessionId] = ss.messages;
       persistSessionMessages(sessionId, ss.messages);
     }
+  }
+  // Drop references for sessions that are gone (removed, logout, scope reset) so their
+  // message arrays, image data included, are not retained.
+  for (const sessionId of Object.keys(_prevMessageRefs)) {
+    if (!(sessionId in state.sessionStates)) delete _prevMessageRefs[sessionId];
   }
 
   // Persist session list when it changes (reference equality — catches renames, model changes, etc.)
@@ -7244,3 +7314,56 @@ if (typeof document !== 'undefined') {
     }
   });
 }
+
+// One bounded timer follows the pending marker, so every settlement/reset/socket
+// close cancels it. A lost reply must not disable recovery controls indefinitely.
+let failedRestoreActionTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.failedRestoreActionPending === previous.failedRestoreActionPending) return;
+  if (failedRestoreActionTimer !== null) clearTimeout(failedRestoreActionTimer);
+  failedRestoreActionTimer = null;
+  const pending = state.failedRestoreActionPending;
+  if (!pending) return;
+  failedRestoreActionTimer = setTimeout(() => {
+    if (useConnectionStore.getState().failedRestoreActionPending !== pending) return;
+    useConnectionStore.setState({
+      failedRestoreActionPending: null,
+      failedRestoreActionAmbiguous: useConnectionStore.getState().serverCapabilities.failedRestoreActionRequestIdV1 !== true,
+      failedRestoreActionResult: { action: pending.action, ok: false, count: pending.totals?.count ?? 0, kept: pending.totals?.kept ?? 0, failed: (pending.totals?.failed ?? 0) + 1, code: 'FAILED_RESTORE_ACTION_TIMEOUT', message: 'The recovery action timed out. Refresh and try again.' },
+    });
+    useConnectionStore.getState().requestFailedRestores();
+  }, 30_000);
+});
+
+// Roster reads also settle when the send succeeds but no reply arrives.
+let failedRestoreRosterTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.socket !== previous.socket || (state.connectionPhase !== previous.connectionPhase && state.connectionPhase !== 'connected')) {
+    useConnectionStore.setState({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: null, failedRestoreActionPending: null, failedRestoresRetryAt: 0, failedRestoreActionAmbiguous: false, failedRestoresLoading: false });
+    return;
+  }
+  if (state.failedRestoresLoading === previous.failedRestoresLoading) return;
+  if (failedRestoreRosterTimer !== null) clearTimeout(failedRestoreRosterTimer);
+  failedRestoreRosterTimer = null;
+  if (state.failedRestoresLoading) failedRestoreRosterTimer = setTimeout(() => {
+    useConnectionStore.setState({ failedRestoresLoading: false });
+  }, 30_000);
+});
+
+// Leave delivery margin beyond the server's 30s startup-settlement wait.
+// Correlation keeps stale replies from selecting an unrelated session.
+let failedRestoreNewThreadTimer: ReturnType<typeof setTimeout> | null = null;
+useConnectionStore.subscribe((state, previous) => {
+  if (state.failedRestoreNewThreadPending === previous.failedRestoreNewThreadPending) return;
+  if (failedRestoreNewThreadTimer !== null) clearTimeout(failedRestoreNewThreadTimer);
+  failedRestoreNewThreadTimer = null;
+  const pending = state.failedRestoreNewThreadPending;
+  if (!pending) return;
+  failedRestoreNewThreadTimer = setTimeout(() => {
+    if (useConnectionStore.getState().failedRestoreNewThreadPending !== pending) return;
+    useConnectionStore.setState({ failedRestoreNewThreadPending: null, failedRestoreNewThreadResult: {
+      sourceSessionId: pending.sessionId, ok: false, code: 'FAILED_RESTORE_NEW_THREAD_TIMEOUT',
+      message: 'The new-thread request timed out. Check the session list before trying again; the new session may still be starting.',
+    } });
+  }, 60_000);
+});

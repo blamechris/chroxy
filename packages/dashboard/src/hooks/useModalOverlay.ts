@@ -18,14 +18,19 @@ const overlays = new Set<Element>()
 const listeners = new Set<() => void>()
 // useSyncExternalStore needs a snapshot that only changes when the value does.
 let snapshot = false
+let countSnapshot = 0
 
 function emit(): void {
-  const next = overlays.size > 0
-  if (next === snapshot) return
-  snapshot = next
-  // The same registry owns the small-window page lock (#9831): closing one
-  // overlay must not release it while another (e.g. a dialog under the palette) remains.
-  document.documentElement.classList.toggle('modal-overlay-open', next)
+  const count = overlays.size
+  if (count === countSnapshot) return
+  countSnapshot = count
+  const next = count > 0
+  if (next !== snapshot) {
+    snapshot = next
+    // The same registry owns the small-window page lock (#9831): closing one
+    // overlay must not release it while another (e.g. a dialog under the palette) remains.
+    document.documentElement.classList.toggle('modal-overlay-open', next)
+  }
   for (const l of [...listeners]) l()
 }
 
@@ -37,6 +42,11 @@ function subscribe(listener: () => void): () => void {
 /** True while at least one modal overlay element is mounted. */
 export function useAnyModalOverlayOpen(): boolean {
   return useSyncExternalStore(subscribe, () => snapshot, () => false)
+}
+
+/** How many modal overlays are registered; changes whenever one opens or closes (#9751). */
+export function useModalOverlayCount(): number {
+  return useSyncExternalStore(subscribe, () => countSnapshot, () => 0)
 }
 
 /** Number of registered overlay elements (test/diagnostic use). */

@@ -145,16 +145,19 @@ function chroxyWorktreesRoot(env = defaultEnv()) {
     return realResolve(join(home, '.chroxy', 'worktrees'));
 }
 /**
- * If `dir` (already real-resolved) is inside a chroxy session worktree, return
+ * If `dir` is inside a chroxy session worktree, return
  * that worktree's top dir (`<root>/<id>`); else null. The root itself is not one.
  */
-function chroxyWorktreeTopDir(dir, env = defaultEnv()) {
+export function chroxyWorktreeTopDir(dir, env = defaultEnv()) {
+    if (typeof dir !== 'string' || dir.length === 0)
+        return null;
     const root = chroxyWorktreesRoot(env);
-    if (!root)
+    const resolved = realResolve(dir);
+    if (!root || !resolved)
         return null;
     // relative()/sep are separator-agnostic (POSIX `/` and Windows `\`). `dir`
     // must be strictly inside root — a '..'/absolute relative means it escaped.
-    const rel = relative(root, dir);
+    const rel = relative(root, resolved);
     if (!rel || rel.startsWith('..') || isAbsolute(rel))
         return null;
     const id = rel.split(sep)[0];

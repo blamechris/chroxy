@@ -65,7 +65,7 @@ import { assertSafeArgvValue } from './utils/argv-safety.js'
 import { configPath } from './config-dir.js'
 import { ConversationPermissionModes } from './session-permission-default.js'
 import { createSessionNameAllocator, isAllocatorNameForCwd } from './session-name-allocator.js'
-import { canonicalProjectForCwd } from '@chroxy/protocol/project'
+import { canonicalProjectForCwd, chroxyWorktreeTopDir } from '@chroxy/protocol/project'
 import {
   forwardPerSessionSettingsToProviderOpts,
   serializePerSessionSettings,
@@ -1372,6 +1372,7 @@ export class SessionManager extends EventEmitter {
     this._continuationSeeds = new Map()
     this._sessionCounter = 0   // monotonically incrementing; used for auto-naming
     this._locks = new SessionLockManager()
+    this._failedRestoreNewThreads = new Map()
 
     // Failed-restore tracking (#2954 — Guardian FM-01): sessions whose on-disk
     // state could not be re-hydrated (e.g. missing API key env var). We keep
@@ -2055,7 +2056,7 @@ export class SessionManager extends EventEmitter {
    *   effectiveSessionPreamble: (string|undefined),
    * }} the validated create plan.
    */
-  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
+  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
     if (this.maxSessions != null && this._sessions.size >= this.maxSessions) {
       log.error(`Cannot create session: limit reached ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
       throw new SessionLimitError(this.maxSessions)
@@ -2281,6 +2282,7 @@ export class SessionManager extends EventEmitter {
       if (resolve(restoreWorktreePath) === expectedWorktreeDir) {
         if (missingRestoreWorktree) {
           this._recreateMissingWorktree(expectedWorktreeDir, restoreWorktreeRepoDir, sessionId)
+          onMissingWorktreeRecreated?.()
         }
         // Bind the canonical path, not the persisted spelling: they are equal
         // only lexically, and a spelling like `<base>/gone/../<id>` resolves
@@ -2394,6 +2396,7 @@ export class SessionManager extends EventEmitter {
       ProviderClass,
       worktreePath,
       worktreeRepoDir,
+      recreatedMissingWorktree: missingRestoreWorktree && worktreePath !== null,
       presetDescriptor,
       effectiveSessionPreamble,
       connectionResolution,
@@ -2491,9 +2494,11 @@ export class SessionManager extends EventEmitter {
    *   a restore HINT (see `_serializeSessionEntry`): after a restart it is held inert on
    *   the entry, never in `metadata`, until the scheduler adopts the session
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
+   * @param {Function} [options.onMissingWorktreeRecreated] - Internal: mark the saved restore
+   *   snapshot before provider construction/start can fail and leave the checkout behind.
    * @returns {string} sessionId
    */
-  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2516,6 +2521,7 @@ export class SessionManager extends EventEmitter {
       worktree,
       restoreWorktreePath,
       restoreWorktreeRepoDir,
+      onMissingWorktreeRecreated,
       sessionPreamble,
       preserveId,
       resumeSessionId,
@@ -2804,6 +2810,7 @@ export class SessionManager extends EventEmitter {
       // survives a restart (was `worktreePath ? baseCwd : null`, which on
       // restore wrongly resolved to the worktree dir / null).
       worktreeRepoDir,
+      _recreatedMissingWorktree: plan.recreatedMissingWorktree,
       isolation: resolvedIsolation,
       sandbox: Boolean(resolvedSandbox),
       sandboxSettings: resolvedSandbox || null,
@@ -3192,8 +3199,8 @@ export class SessionManager extends EventEmitter {
    *   (Retry) checks it out; it is dropped once a checkout references it.
    *   A pin is deliberately never removed anywhere else (not on destroy or
    *   dismiss): keeping one commit reachable is the point of it.
-   * Either way uncommitted work from the deleted worktree is gone; that is
-   * logged loudly. Without the recreation the session could only ever be
+   * Either way the original directory was missing; changes saved only there
+   * may be lost. Without the recreation the session could only ever be
    * parked as a failed restore whose Retry runs this same path and fails again.
    *
    * `repoDir` comes from the state file, so it is held to an absolute path and
@@ -3240,7 +3247,7 @@ export class SessionManager extends EventEmitter {
     } else {
       try {
         this._addDetachedWorktree(repoDir, worktreeDir, { noHooks: true })
-        log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a fresh detached checkout of ${repoDir} HEAD; uncommitted work from the deleted worktree is not recoverable (#8856)`)
+        log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a fresh detached checkout of ${repoDir} HEAD; changes saved only in the original directory may be lost (#8856)`)
         return
       } catch (plainErr) {
         commit = this._registeredWorktreeHead(repoDir, worktreeDir)
@@ -3265,7 +3272,7 @@ export class SessionManager extends EventEmitter {
     } catch (err) {
       log.warn(`Could not drop ${recoveryRef} in ${repoDir} after recreating the worktree: ${err?.stderr?.trim() || err?.message || err}`)
     }
-    log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a detached checkout of its last HEAD ${commit}; uncommitted work from the deleted worktree is not recoverable (#8856)`)
+    log.warn(`Recreated the deleted worktree for session ${sessionId} at ${worktreeDir} as a detached checkout of its last HEAD ${commit}; changes saved only in the original directory may be lost (#8856)`)
   }
 
   /**
@@ -3684,8 +3691,9 @@ export class SessionManager extends EventEmitter {
 
   /**
    * #9286: tell the person why a deleted scheduled task's session was kept. A `system`
-   * message in the session's own history, so it renders in the chat, replays on
-   * reconnect and survives a restart (flushed now); it is also broadcast live. It
+   * message in the session's own history. Deliberately stays in System (#9791):
+   * it reports preserved work and needs no positional warning. Replays on reconnect
+   * and survives a restart (flushed now); it is also broadcast live. It
    * only informs: nothing is removed, and closing the session stays the person's call.
    * Never throws: a failed notice must not undo the keep.
    * @param {string} sessionId
@@ -4437,14 +4445,19 @@ export class SessionManager extends EventEmitter {
     // out, and dropped it when its container binding resolved. The marker is
     // what lets `restoreState` keep it parked until Retry, Dismiss or the
     // failed-restore TTL. An older file has no marker and behaves as before.
-    // #9927 — `acknowledged` rides in the same marker, keyed to its failureId on
-    // load. An older build ignores the extra field and drops it on its next write,
-    // so a rollback only re-announces the failure; it never fails to read the file.
-    for (const [sessionId, { saved, error, failureId, acknowledged }] of this._failedRestores) {
+    // `acknowledged` and `automaticArchiveReason` ride in the same marker,
+    // keyed to its failureId on load. An older build ignores the extra fields
+    // and drops them on its next write,
+    // so a rollback only loses the notice metadata; it never fails to read the file.
+    for (const [sessionId, { saved, error, failureId, acknowledged, automaticArchiveReason }] of this._failedRestores) {
       state.sessions.push({
         ...saved,
         id: sessionId,
-        failedRestore: { ...this._failedRestoreMarker(error), failureId, ...(acknowledged ? { acknowledged: true } : {}) },
+        failedRestore: {
+          ...this._failedRestoreMarker(error), failureId,
+          ...(acknowledged ? { acknowledged: true } : {}),
+          ...(automaticArchiveReason === 'archive_full' ? { automaticArchiveReason } : {}),
+        },
       })
     }
 
@@ -4552,6 +4565,8 @@ export class SessionManager extends EventEmitter {
         // (pre-#5310) restore as null → treated as a non-worktree session.
         worktreePath: entry.worktreePath || null,
         worktreeRepoDir: entry.worktreeRepoDir || null,
+        // Current disappearance only; observing the directory again resets it.
+        ...(entry.worktreePath ? { worktreeLossWarned: entry._worktreeLossWarned === entry.worktreePath } : {}),
         // #7561: persist the container binding so an environment-backed session
         // rebinds to ITS container on restore instead of silently launching a
         // fresh default one (see the entry comment in createSession, and
@@ -4856,6 +4871,7 @@ export class SessionManager extends EventEmitter {
     // Flushing per-session here would overwrite the on-disk file with
     // empty history for all not-yet-processed sessions, erasing the
     // data we're trying to restore.
+    let alreadyAnnounced = false
     const sessionId = this.createSession({
       // #4983 — reuse the persisted ID so dashboard's localStorage-
       // cached activeSessionId still resolves after a daemon restart.
@@ -4898,6 +4914,17 @@ export class SessionManager extends EventEmitter {
       restoreWorktreeRepoDir: typeof saved.worktreeRepoDir === 'string' && saved.worktreeRepoDir.length > 0
         ? saved.worktreeRepoDir
         : undefined,
+      // Recreation ends the incident even if provider construction/start fails.
+      // Rearm the parked snapshot now; suppress an already delivered notice only
+      // for this attempt. Otherwise keep the debt until history can record it.
+      onMissingWorktreeRecreated: () => {
+        if (saved.worktreeLossWarned === true) {
+          alreadyAnnounced = true
+          delete saved.worktreeLossWarned
+        } else {
+          saved.worktreeLossNoticeOwed = true
+        }
+      },
       // #4664: restore per-session toggle/string settings via the
       // shared registry. Each registry entry's `acceptFromConstructor`
       // predicate drops malformed values to `undefined` so
@@ -5075,8 +5102,18 @@ export class SessionManager extends EventEmitter {
       // entry by createSession, so the next serialize records it as handled and a
       // second restart adds nothing.
       this._restoringHistory = (this._restoringHistory || 0) + 1
+      // #10323: a failed attempt is retried, so the live notice waits until seeding succeeds;
+      // history records it now, and a retry then emits one live notice, not one per attempt.
+      let pendingLiveNotice = null
       try {
         this._history.restoreSeqReservation(sessionId, saved.seqReservedThrough)
+        // Record AFTER saved history is installed so seeding cannot erase the notice.
+        // A live notice already recorded for this disappearance needs no second one.
+        // Recreation ends the incident: a later disappearance must warn again.
+        // No live entry (a stubbed createSession) means nothing to announce on; keep any debt.
+        if (restoredEntry && (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true)) {
+          if (!alreadyAnnounced) pendingLiveNotice = this._noteMissingWorkspace(sessionId, restoredEntry, { deferEmit: true })
+        }
         if (saved.turnInFlight === true) {
           this._history.recordInterruptedTurn(sessionId)
         }
@@ -5103,6 +5140,14 @@ export class SessionManager extends EventEmitter {
       // #8866: an unconsumed new-thread seed (state file: untrusted, re-bounded).
       const continuationSeed = coerceContinuationSeed(saved.continuationSeed)
       if (continuationSeed) this._continuationSeeds.set(sessionId, { seed: continuationSeed, claimed: false, claimedAt: 0, token: null })
+      // Seeding committed: a failed reconciliation tears down the live history and
+      // re-parks `saved`, so keep its notice debt until every seeding step succeeds.
+      if (restoredEntry && (restoredEntry._recreatedMissingWorktree || saved.worktreeLossNoticeOwed === true)) {
+        delete saved.worktreeLossNoticeOwed
+        delete restoredEntry._worktreeLossWarned
+        delete restoredEntry._recreatedMissingWorktree
+      }
+      if (pendingLiveNotice) this._emitMissingWorkspace(sessionId, pendingLiveNotice)
     } catch (err) {
       // The TAIL threw, after createSession() already returned — so a live but
       // half-seeded session exists and must not be left behind.
@@ -5197,7 +5242,12 @@ export class SessionManager extends EventEmitter {
         // new sessions created during this boot don't collide with the name
         // still occupying disk state.
         this._advanceSessionCounterPast(saved.name)
-        log.error(`Failed to restore session ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'}): ${err.message}`)
+        const parked = this._parkedMarker(saved)
+        const current = this._failedRestoreMarker(err)
+        const unchanged = parked && parked.code === current.code && parked.message === current.message
+        const message = `Failed to restore session ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'}): ${err.message}`
+        if (unchanged) log.debug(message)
+        else log.warn(message)
         this._emitFailedRestore(failedId)
       }
     }
@@ -5215,6 +5265,31 @@ export class SessionManager extends EventEmitter {
     // cheap and constructs nothing, so ask, and register the refusals.
     let droppedStale = 0
     for (const saved of Array.isArray(state.staleSessions) ? state.staleSessions : []) {
+      // #8858 — an entry that was ALREADY parked by an earlier boot stays parked.
+      // Its restore failed, usually for a reason this method cannot see (missing
+      // cwd, deleted worktree, no native locator), so "the container binding
+      // resolves" says nothing about whether it would restore. Re-register it
+      // with its persisted error instead of letting the clause below drop it.
+      // Even past the TTL, re-park it here so the later 30-day prune routes it
+      // through the retained-copy check before removing the source.
+      // Snapshot registration errors must also park stale sessions before they
+      // can be archived, using the current error just as the fresh loop does.
+      const registrationError = registrationErrors.get(saved)
+      const parked = this._parkedMarker(saved)
+      if (registrationError || parked) {
+        anyFailure = true
+        const err = registrationError || Object.assign(new Error(parked.message), { code: parked.code })
+        const failedId = this._registerFailedRestore(saved, err, { replay: true })
+        this._advanceSessionCounterPast(saved.name)
+        const unchanged = parked && !registrationError && parked.code === err.code && parked.message === err.message
+        if (unchanged) {
+          log.debug(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)
+        } else {
+          log.warn(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)
+        }
+        this._emitFailedRestore(failedId)
+        continue
+      }
       // Bounded by the failed-restore TTL, not resurrected forever: past that
       // horizon the entry is dropped exactly as before. The worktree exemption
       // mirrors `_pruneStaleFailedRestores` deliberately — #2954 keeps a
@@ -5236,24 +5311,6 @@ export class SessionManager extends EventEmitter {
         droppedStale++
         continue
       }
-      // #8858 — an entry that was ALREADY parked by an earlier boot stays parked.
-      // Its restore failed, usually for a reason this method cannot see (missing
-      // cwd, deleted worktree, no native locator), so "the container binding
-      // resolves" says nothing about whether it would restore. Re-register it
-      // with its persisted error instead of letting the clause below drop it.
-      // Snapshot registration errors must also park stale sessions before they
-      // can be archived, using the current error just as the fresh loop does.
-      const registrationError = registrationErrors.get(saved)
-      const parked = this._parkedMarker(saved)
-      if (registrationError || parked) {
-        anyFailure = true
-        const err = registrationError || Object.assign(new Error(parked.message), { code: parked.code })
-        const failedId = this._registerFailedRestore(saved, err, { replay: true })
-        this._advanceSessionCounterPast(saved.name)
-        log.warn(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)
-        this._emitFailedRestore(failedId)
-        continue
-      }
       try {
         this._resolveRestoredContainerBinding(saved)
         // It would have restored fine — it is merely stale. Not restored and
@@ -5273,6 +5330,16 @@ export class SessionManager extends EventEmitter {
         log.warn(`Stale session ${JSON.stringify(String(saved.name))} cannot be restored and was kept for review: ${err.message}`)
         this._emitFailedRestore(failedId)
       }
+    }
+
+    const replayedCodes = new Map()
+    for (const { error, replayed } of this._failedRestores.values()) {
+      if (!replayed) continue
+      const code = error?.code || 'RESTORE_FAILED'
+      replayedCodes.set(code, (replayedCodes.get(code) || 0) + 1)
+    }
+    if (replayedCodes.size > 0) {
+      log.info(`Startup failed restores: ${[...replayedCodes].sort(([a], [b]) => a.localeCompare(b)).map(([code, count]) => `${code}=${count}`).join(', ')}`)
     }
 
     // #7627 — a boot with nothing restored AND nothing registered must return
@@ -5456,12 +5523,14 @@ export class SessionManager extends EventEmitter {
     // #9927 — an acknowledgement belongs to ONE failure. It survives a restart only
     // with the failureId it was given for; a fresh failure (new id) is announced.
     const acknowledged = reusedFailureId && saved.failedRestore?.acknowledged === true
+    const automaticArchiveReason = reusedFailureId && saved.failedRestore?.automaticArchiveReason === 'archive_full'
+      ? 'archive_full' : undefined
     if (replay && !this._failedRestores.has(sessionId)) {
       // A boot start can fail after the first dashboard already dismissed
       // the report. That failure must be shown as new evidence.
       this._startupRestoreReportId = randomBytes(16).toString('hex')
     }
-    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay, acknowledged })
+    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay, acknowledged, ...(automaticArchiveReason ? { automaticArchiveReason } : {}) })
     return sessionId
   }
 
@@ -5579,6 +5648,7 @@ export class SessionManager extends EventEmitter {
   _pruneStaleFailedRestores(now = Date.now()) {
     const TTL_MS = FAILED_RESTORE_TTL_MS
     let pruned = 0
+    const candidates = []
     for (const [sessionId, entry] of this._failedRestores) {
       const saved = entry?.saved
       // NEVER prune a worktree-backed failed-restore. Removing its id from the
@@ -5592,18 +5662,29 @@ export class SessionManager extends EventEmitter {
         ? saved.lastActivityAt
         : (typeof saved?.createdAt === 'number' && saved.createdAt > 0 ? saved.createdAt : null)
       if (last !== null && Number.isFinite(last) && now - last > TTL_MS) {
-        // Archive BEFORE the entry is dropped (and before the flush that removes
-        // it from disk), so a crash leaves a duplicate the archive dedupes. If the
-        // archive write FAILED the entry stays: #2954 promises its history is
-        // preserved, and this is the only copy. It is retried on the next boot.
-        if (this._archiveSaved(saved, 'failed_restore_expired') === 'failed') {
-          log.warn(`Kept stale failed-restore ${JSON.stringify(String(saved?.name || sessionId))}: it could not be archived first (retried next boot)`)
+        const archiveReady = withPendingFollowUpsMarked(saved)
+        const { status: outcome, archiveId } = this._archiveParkedCopy(saved, 'failed_restore_expired', archiveReady)
+        // Evidence belongs only to this attempted failure, never the rows after a capacity/busy stop.
+        if (outcome === 'archive_full') entry.automaticArchiveReason = 'archive_full'
+        else delete entry.automaticArchiveReason
+        if (outcome !== 'retained') {
+          log.warn(`Kept stale failed-restore ${JSON.stringify(String(saved?.name || sessionId))}: it could not be archived first (${outcome}; retried next boot)`)
+          if (outcome === 'archive_full' || outcome === 'archive_busy') break
           continue
         }
-        this._failedRestores.delete(sessionId)
-        pruned++
-        log.info(`Pruned stale failed-restore "${saved?.name || sessionId}" (inactive since ${new Date(last).toISOString()})`)
+        candidates.push({ sessionId, archiveReady, archiveId, last })
       }
+    }
+    // A later archive can evict an earlier one in this very prune. Only drop
+    // sources whose copies survived ALL writes and retention in this operation.
+    for (const { sessionId, archiveReady, archiveId, last } of candidates) {
+      if (!this._hasRetainedParkedCopy(archiveReady, archiveId)) {
+        log.warn(`Kept stale failed-restore ${sessionId}: no readable copy remains after archive retention`)
+        continue
+      }
+      this._failedRestores.delete(sessionId)
+      pruned++
+      log.info(`Pruned stale failed-restore "${archiveReady?.name || sessionId}" (inactive since ${new Date(last).toISOString()})`)
     }
     if (pruned > 0) log.info(`Pruned ${pruned} stale failed-restore session(s) (inactive > 30d)`)
     return pruned
@@ -5614,14 +5695,26 @@ export class SessionManager extends EventEmitter {
    * UI uses this to show a "needs attention" state with a retry affordance.
    * #9927: each row also says whether that failure was `acknowledged`, so a
    * roster can show which entries no longer announce themselves on connect.
-   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged }>}
+   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged, automaticArchiveReason?, fromStartup, worktreeBacked }>}
    */
   getFailedRestores() {
     const list = []
     for (const [sessionId, entry] of this._failedRestores) {
-      list.push({ ...this._failedRestoreRow(sessionId, entry), acknowledged: entry.acknowledged === true })
+      list.push({
+        ...this._failedRestoreRow(sessionId, entry), failureId: entry.failureId,
+        acknowledged: entry.acknowledged === true, fromStartup: entry.replayed === true,
+        ...(entry.automaticArchiveReason === 'archive_full' ? { automaticArchiveReason: entry.automaticArchiveReason } : {}),
+      })
     }
     return list
+  }
+
+  /** A successor must not borrow a directory a parked predecessor can remove. @private */
+  _failedRestoreWorktreeBacked(saved) {
+    // Only the root override is read once it is set; no copy of the parent env.
+    return !!saved?.worktreePath || !!chroxyWorktreeTopDir(saved?.cwd, {
+      CHROXY_WORKTREES_ROOT: resolve(this._worktreeBase || defaultWorktreeBase()),
+    })
   }
 
   /** One `getFailedRestores()` row. @private */
@@ -5632,6 +5725,7 @@ export class SessionManager extends EventEmitter {
       provider: saved.provider || this._providerType,
       agentConnection: saved.agentConnection || undefined,
       cwd: saved.cwd,
+      worktreeBacked: this._failedRestoreWorktreeBacked(saved),
       model: saved.model || null,
       permissionMode: saved.permissionMode || null,
       errorCode: error?.code || 'RESTORE_FAILED',
@@ -5644,8 +5738,9 @@ export class SessionManager extends EventEmitter {
   /**
    * #9927 — the parked failures a connecting client is still told about: every
    * one not acknowledged. Each row is a `getFailedRestores()` row plus the
-   * entry's `failureId`, which is for the server only (the restore summary's
-   * stable id is derived from it; it is never put on the wire).
+   * entry's `failureId` (the restore summary's stable id is derived from it).
+   * The recovery roster carries it too, so a
+   * dismissal can target a failure generation rather than a reusable session id.
    * @returns {Array<object>}
    */
   getUnacknowledgedFailedRestores() {
@@ -5667,16 +5762,18 @@ export class SessionManager extends EventEmitter {
    * write fails the flags set by this call are rolled back and the result is
    * `ok: false, code: 'FAILED_RESTORE_PERSIST_FAILED'`, so a repeat attempts the
    * write again instead of answering "nothing to do".
-   * @param {{ sessionId?: string, all?: boolean }} target - one entry, or every one
+   * @param {{ sessionId?: string, targets?: Array<{sessionId: string, failureId: string}>, all?: boolean }} target - one entry, a displayed set, or every one
    * @returns {{ ok: boolean, count: number, code?: string, message?: string }}
    */
-  acknowledgeFailedRestores({ sessionId, all = false } = {}) {
-    const targets = all === true
+  acknowledgeFailedRestores({ sessionId, targets, all = false } = {}) {
+    const entries = all === true
       ? [...this._failedRestores.values()]
-      : [this._failedRestores.get(sessionId)]
-    if (targets[0] === undefined && all !== true) return this._failedRestoreNotFound(sessionId)
+      : Array.isArray(targets)
+        ? targets.map(target => this._failedRestores.get(target.sessionId)).filter((entry, i) => entry && entry.failureId === targets[i].failureId)
+        : [this._failedRestores.get(sessionId)]
+    if (entries[0] === undefined && all !== true && !Array.isArray(targets)) return this._failedRestoreNotFound(sessionId)
     const changed = []
-    for (const entry of targets) {
+    for (const entry of entries) {
       if (entry.acknowledged) continue
       entry.acknowledged = true
       changed.push(entry)
@@ -5717,8 +5814,7 @@ export class SessionManager extends EventEmitter {
    * reported (`ok: false`, FAILED_RESTORE_PERSIST_FAILED, `count` = entries
    * archived and dropped) and a debounced write is scheduled to retry. Until a
    * write succeeds the old state file still lists those entries, so a restart
-   * may park them again; discarding again then finds the archived copy
-   * (`duplicate`) and drops them without a second record.
+   * may park them again; discarding again writes and verifies a fresh copy.
    * @param {{ sessionId?: string, all?: boolean }} target - one entry, or every unrecoverable one
    * @returns {{ ok: boolean, count: number, kept: number, remaining?: number, code?: string, message?: string }}
    */
@@ -5734,10 +5830,15 @@ export class SessionManager extends EventEmitter {
     let worktreeKept = 0
     let archiveFailed = 0
     let archiveSkipped = 0
+    let archiveFull = 0
+    let archiveTooLarge = 0
+    let archiveBusy = 0
+    let archiveMismatch = 0
     let attempted = 0
     let remaining = 0
     const startedAt = this._discardClock()
-    for (const [id, entry] of targets) {
+    const candidates = []
+    for (const [index, [id, entry]] of targets.entries()) {
       // Worktree entries cost nothing to keep, so they do not use the batch.
       if (entry.saved?.worktreePath) {
         worktreeKept++
@@ -5745,7 +5846,9 @@ export class SessionManager extends EventEmitter {
       }
       if (all === true && entry.archiveAttempt?.failureId === entry.failureId) {
         // Already tried and kept for an archive reason: not worth another gzip.
-        if (entry.archiveAttempt.outcome === 'skipped') archiveSkipped++
+        if (entry.archiveAttempt.outcome === 'archive_copy_mismatch') archiveMismatch++
+        else if (entry.archiveAttempt.outcome === 'archive_record_too_large') archiveTooLarge++
+        else if (entry.archiveAttempt.outcome === 'skipped') archiveSkipped++
         else archiveFailed++
         continue
       }
@@ -5754,22 +5857,52 @@ export class SessionManager extends EventEmitter {
         continue
       }
       attempted++
-      const outcome = this._discardParked(id)
-      if (outcome === 'discarded') count++
+      const archiveReady = withPendingFollowUpsMarked(entry.saved)
+      const { status: outcome, archiveId } = this._discardParked(id, { archiveReady, deferRemoval: true })
+      if (outcome === 'discarded') candidates.push({ id, entry, archiveReady, archiveId })
+      else if (outcome === 'archive_full') {
+        archiveFull = targets.length - index
+        break
+      } else if (outcome === 'archive_busy') {
+        archiveBusy = targets.length - index
+        break
+      } else if (outcome === 'archive_copy_mismatch') archiveMismatch++
+      else if (outcome === 'archive_record_too_large') archiveTooLarge++
       else if (outcome === 'skipped') archiveSkipped++
       else archiveFailed++
     }
-    const kept = worktreeKept + archiveFailed + archiveSkipped
-    const base = { count, kept, ...(all === true ? { remaining } : {}) }
+    // Parked writes refuse eviction. Recheck all readable, durable copies
+    // after the last write before removing any of their sources.
+    for (const { id, entry, archiveReady, archiveId } of candidates) {
+      if (this._hasRetainedParkedCopy(archiveReady, archiveId)) {
+        this._failedRestores.delete(id)
+        count++
+      } else {
+        entry.archiveAttempt = { failureId: entry.failureId, outcome: 'archive_copy_mismatch' }
+        archiveMismatch++
+      }
+    }
+    const kept = worktreeKept + archiveFailed + archiveSkipped + archiveFull + archiveTooLarge + archiveBusy + archiveMismatch
+    const reason = archiveFull > 0 ? 'archive_full' : archiveBusy > 0 ? 'archive_busy' : archiveMismatch > 0 ? 'archive_copy_mismatch' : archiveTooLarge > 0 ? 'archive_record_too_large' : undefined
+    const base = { count, kept, ...(reason ? { reason } : {}), ...(all === true ? { remaining } : {}) }
     if (count > 0 && !this._flushPersist()) {
       this._schedulePersist()
       return { ok: false, ...base, code: 'FAILED_RESTORE_PERSIST_FAILED', message: `${count} failed restore(s) were archived and removed, but the session state file could not be written: they may reappear after a restart (their history is in the session archive, so discarding them again is safe)` }
     }
+    if (archiveFull > 0) {
+      return { ok: false, ...base, reason: 'archive_full', code: 'FAILED_RESTORE_ARCHIVE_FULL', message: 'The archive is full; remaining failed restores were kept parked.' }
+    }
+    if (archiveBusy > 0 || archiveMismatch > 0) {
+      return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_FAILED', message: archiveBusy > 0 ? 'The archive has pending writes; failed restores were kept parked.' : 'The archive copy did not match the source history; failed restores were kept parked.' }
+    }
     if (archiveFailed > 0) {
       return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_FAILED', message: `${archiveFailed + archiveSkipped} failed restore(s) were kept: their history could not be archived first (the archive write failed${archiveSkipped > 0 ? ', or nothing could be written' : ''})` }
     }
+    if (archiveTooLarge > 0) {
+      return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED', message: `${archiveTooLarge} failed restore(s) were kept: their complete history exceeds the archive record size limit` }
+    }
     if (archiveSkipped > 0) {
-      return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED', message: `${archiveSkipped} failed restore(s) were kept: the session archive did not keep a copy of their history (archiving is turned off, or the history is larger than the archive's size cap)` }
+      return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED', message: `${archiveSkipped} failed restore(s) were kept: the session archive did not keep a copy of their history (archiving is off, the history exceeds the size cap, or no readable copy remains after retention)` }
     }
     if (all !== true && worktreeKept > 0) {
       return { ok: false, ...base, code: 'FAILED_RESTORE_WORKTREE_KEPT', message: 'This failed restore has a preserved worktree, so it is kept; acknowledge it to stop the notice' }
@@ -5782,27 +5915,43 @@ export class SessionManager extends EventEmitter {
    * ONE implementation of dropping a parked entry on request. Does NOT persist;
    * the caller flushes once.
    *
-   * An entry WITH history is dropped only on a confirmed preserved copy: the
-   * archive wrote it (`archived`) or reported `duplicate` (archived, or already
-   * covered by a newer snapshot or the archive's own retention decision). `skipped`
-   * (archiving off, or the record over the size cap: nothing written) and
-   * `failed` keep it, because dropping it would destroy the only copy. An entry
-   * without history has nothing to lose and is dropped whatever the archive says.
+   * The archive-ready history includes pending user follow-ups. A tombstone,
+   * queued write, missing record or copy evicted by retention never permits a
+   * drop. Bulk callers defer removal and recheck after their final write.
    * @private
-   * @returns {'discarded'|'skipped'|'failed'}
+   * @returns {{ status: string, archiveId?: string }}
    */
-  _discardParked(sessionId) {
-    const saved = this._failedRestores.get(sessionId)?.saved
-    const hasHistory = savedHasHistory(saved)
-    const outcome = this._archiveSaved(saved, 'failed_restore_dismissed')
-    if (hasHistory && outcome !== 'archived' && outcome !== 'duplicate') {
-      const entry = this._failedRestores.get(sessionId)
-      if (entry) entry.archiveAttempt = { failureId: entry.failureId, outcome: outcome === 'skipped' ? 'skipped' : 'failed' }
-      log.warn(`Failed restore ${sessionId} was NOT discarded: its history could not be archived first (${outcome})`)
-      return outcome === 'skipped' ? 'skipped' : 'failed'
+  _discardParked(sessionId, { archiveReady = withPendingFollowUpsMarked(this._failedRestores.get(sessionId)?.saved), deferRemoval = false } = {}) {
+    const entry = this._failedRestores.get(sessionId)
+    const { status: outcome, archiveId } = this._archiveParkedCopy(entry?.saved, 'failed_restore_dismissed', archiveReady)
+    // An explicit discard never sets an automatic reason, but newer evidence can clear it.
+    if (entry?.automaticArchiveReason && outcome !== 'archive_full') {
+      delete entry.automaticArchiveReason
+      this._schedulePersist()
     }
-    this._failedRestores.delete(sessionId)
-    return 'discarded'
+    if (outcome !== 'retained') {
+      if (entry && outcome !== 'archive_full' && outcome !== 'archive_busy') entry.archiveAttempt = { failureId: entry.failureId, outcome }
+      log.warn(`Failed restore ${sessionId} was NOT discarded: its history could not be archived first (${outcome})`)
+      return { status: outcome }
+    }
+    if (!deferRemoval) this._failedRestores.delete(sessionId)
+    return { status: 'discarded', archiveId }
+  }
+
+  /** No history needs no copy; otherwise require a readable retained record. */
+  _hasRetainedParkedCopy(archiveReady, archiveId) {
+    return !savedHasHistory(archiveReady) || (!!archiveId && this._sessionArchive.hasRetainedSnapshot?.(archiveReady, archiveId) === true)
+  }
+
+  /** Archive once, using the SAME prepared payload for write and keep decision. */
+  _archiveParkedCopy(saved, reason, archiveReady) {
+    const outcome = this._archiveSavedOutcome(saved, reason, archiveReady, { preserveExisting: true })
+    if (!savedHasHistory(archiveReady) && outcome.status !== 'archive_busy') return { status: 'retained' }
+    if (outcome.status !== 'archived') return outcome
+    const archiveId = outcome.meta?.archiveId
+    return this._hasRetainedParkedCopy(archiveReady, archiveId)
+      ? { status: 'retained', archiveId }
+      : { status: 'archive_copy_mismatch' }
   }
 
   /** Clock for the bulk-discard time budget; a test overrides it. @private */
@@ -5819,14 +5968,17 @@ export class SessionManager extends EventEmitter {
    * Archive a saved session entry SYNCHRONOUSLY and report the outcome. NEVER
    * throws. The callers that are about to DROP the only copy of a session (the
    * failed-restore TTL prune, a discarded failed restore, a stale boot entry)
-   * use the status: on 'failed' they keep the source where they have a choice.
-   * A discard (`_discardParked`) is stricter: it keeps an entry with history on
-   * anything but 'archived' or 'duplicate'.
+   * use the status. Parked removal additionally checks for a readable retained
+   * record; duplicate alone may mean a tombstone or queued job.
    * @param {object} saved - a serialized session entry
    * @param {string} reason
-   * @returns {'archived'|'duplicate'|'skipped'|'failed'}
+   * @returns {'archived'|'duplicate'|'skipped'|'failed'|'archive_full'|'archive_record_too_large'}
    */
-  _archiveSaved(saved, reason) {
+  _archiveSaved(saved, reason, archiveReady = withPendingFollowUpsMarked(saved), options) {
+    return this._archiveSavedOutcome(saved, reason, archiveReady, options).status
+  }
+
+  _archiveSavedOutcome(saved, reason, archiveReady = withPendingFollowUpsMarked(saved), options) {
     try {
       const mode = ALLOWED_PERMISSION_MODE_IDS.has(saved?.preferredPermissionMode) ? saved.preferredPermissionMode : saved?.permissionMode
       this._conversationPermissionModes.save(permissionTranscriptSource(saved?.provider), saved?.sdkSessionId, mode, { ifMissing: true })
@@ -5834,11 +5986,11 @@ export class SessionManager extends EventEmitter {
       log.warn(`Could not retain the saved conversation permission mode (${err?.code || 'error'})`)
     }
     try {
-      const status = this._sessionArchive.archiveOutcome(withPendingFollowUpsMarked(saved), reason)?.status
-      return status === 'archived' || status === 'duplicate' || status === 'skipped' ? status : 'failed'
+      const outcome = this._sessionArchive.archiveOutcome(archiveReady, reason, options)
+      return ['archived', 'duplicate', 'skipped', 'failed', 'archive_full', 'archive_busy', 'archive_copy_mismatch', 'archive_record_too_large'].includes(outcome?.status) ? outcome : { status: 'failed' }
     } catch (err) {
       log.warn(`Session archive failed (${reason}): ${getErrorMessage(err, 'unknown error')}`)
-      return 'failed'
+      return { status: 'failed' }
     }
   }
 
@@ -6227,64 +6379,9 @@ export class SessionManager extends EventEmitter {
           return fail(err?.code || 'ARCHIVE_RESTORE_FAILED', err?.message || String(err))
         }
       } else {
-        let containerBinding
         try {
-          containerBinding = this._resolveRestoredContainerBinding(saved)
+          awaitStart = this._startSuccessorThread(saved, { ...meta, includeTranscript: true, origin: 'archive', allowAuto, settleTimeoutMs })
         } catch (err) {
-          return fail(err?.code || 'ENVIRONMENT_UNAVAILABLE', err?.message || String(err))
-        }
-        const seed = buildContinuationSeed(saved.history, { omittedOldest: meta.omittedOldest })
-        const baseName = typeof saved.name === 'string' && saved.name.trim() ? saved.name.trim() : 'Archived session'
-        let newId
-        try {
-          newId = this.createSession({
-            // Named by the create plan, at its last step (a refused create spends no number).
-            successorOf: { name: baseName, cwd: saved.cwd },
-            cwd: saved.cwd,
-            model: saved.model || undefined,
-            // #7855: a model read back from a saved record is a replay, not a request
-            // someone just made; a since-retired id degrades to the default (#3403).
-            modelSource: 'replay',
-            provider: saved.provider || undefined,
-            allowAuto,
-            connectionId: typeof saved.agentConnection?.id === 'string' && saved.agentConnection.provenance?.source === 'configured'
-              ? saved.agentConnection.id
-              : undefined,
-            restoredAgentConnection: saved.agentConnection?.provenance?.source === 'configured'
-              ? saved.agentConnection
-              : undefined,
-            ...containerBinding,
-            // One flush below, after the seed and the opening line exist.
-            skipPersist: true,
-          })
-          if (seed) {
-            this._continuationSeeds.set(newId, {
-              seed: { ...seed, name: sanitizeSeedText(baseName).slice(0, 256), archivedAt: typeof meta.archivedAt === 'number' ? meta.archivedAt : null },
-              claimed: false,
-              claimedAt: 0,
-              token: null,
-            })
-          }
-          const omitted = seed ? seed.messagesTotal - seed.messagesIncluded : 0
-          this._recordHistory(newId, 'message', {
-            type: 'system',
-            content: seed
-              ? `Continued as a NEW thread from the archived session "${baseName}". The model does not have that conversation natively: ` +
-                `a transcript of ${seed.messagesIncluded} of ${seed.messagesTotal} messages${omitted > 0 ? ` (the ${omitted} oldest left out)` : ''} ` +
-                'will be sent with your first message. Tool calls, file contents and approvals from it are not included.'
-              : `Continued as a NEW thread from the archived session "${baseName}". It had no conversation text to carry over, so the model starts with no earlier context.`,
-            timestamp: Date.now(),
-          })
-          this._flushPersistOrWarn(newId)
-          awaitStart = {
-            restoredId: newId,
-            settled: this._awaitStartSettled(newId, settleTimeoutMs),
-            saved,
-            seed: seed ? { messagesIncluded: seed.messagesIncluded, messagesTotal: seed.messagesTotal, bytes: seed.bytes } : null,
-          }
-        } catch (err) {
-          if (newId && this._sessions.has(newId)) this.destroySession(newId, { archive: false })
-          log.error(`Continue-as-new-thread failed for ${JSON.stringify(String(saved.name))}: ${err?.message || err}`)
           return fail(err?.code || 'ARCHIVE_RESTORE_FAILED', err?.message || String(err))
         }
       }
@@ -6305,6 +6402,136 @@ export class SessionManager extends EventEmitter {
     if (mode === 'native' && !outcome.pending) this._recordSettledRestoreActivity(restoredId)
     log.info(`Archive ${mode === 'native' ? 'restored' : 'continued as a new thread'}: ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'})`)
     return { ok: true, mode, sessionId: restoredId, ...(awaitStart.seed ? { seed: awaitStart.seed } : {}) }
+  }
+
+  /** Shared new-thread create recipe; never replays the predecessor's authority. */
+  _startSuccessorThread(saved, { omittedOldest, archivedAt, includeTranscript, origin, allowAuto, settleTimeoutMs }) {
+    let containerBinding
+    try {
+      containerBinding = this._resolveRestoredContainerBinding(saved)
+    } catch (err) {
+      if (!err.code) err.code = 'ENVIRONMENT_UNAVAILABLE'
+      throw err
+    }
+    const seed = includeTranscript ? buildContinuationSeed(saved.history, { omittedOldest }) : null
+    const baseName = typeof saved.name === 'string' && saved.name.trim() ? saved.name.trim() : (origin === 'archive' ? 'Archived session' : 'Failed restore')
+    let newId
+    try {
+      newId = this.createSession({
+        // Named by the create plan, at its last step (a refused create spends no number).
+        successorOf: { name: baseName, cwd: saved.cwd },
+        cwd: saved.cwd,
+        // A failed restore's explicit null selects the provider default. Keep archive defaulting unchanged.
+        model: origin === 'archive' ? saved.model || undefined : saved.model,
+        // #7855: a model read back from a saved record is a replay, not a request
+        // someone just made; a since-retired id degrades to the default (#3403).
+        modelSource: 'replay',
+        provider: saved.provider || undefined,
+        allowAuto,
+        connectionId: typeof saved.agentConnection?.id === 'string' && saved.agentConnection.provenance?.source === 'configured'
+          ? saved.agentConnection.id
+          : undefined,
+        restoredAgentConnection: saved.agentConnection?.provenance?.source === 'configured'
+          ? saved.agentConnection
+          : undefined,
+        ...containerBinding,
+        // One flush below, after the seed and the opening line exist.
+        skipPersist: true,
+      })
+      if (seed) {
+        this._continuationSeeds.set(newId, {
+          seed: { ...seed, name: sanitizeSeedText(baseName).slice(0, 256), archivedAt: typeof archivedAt === 'number' ? archivedAt : null },
+          claimed: false,
+          claimedAt: 0,
+          token: null,
+        })
+      }
+      const source = origin === 'archive' ? 'archived session' : 'failed restore'
+      const omitted = seed ? seed.messagesTotal - seed.messagesIncluded : 0
+      this._recordHistory(newId, 'message', {
+        type: 'system',
+        content: seed
+          ? `Continued as a NEW thread from the ${source} "${baseName}". The model does not have that conversation natively: ` +
+            `a transcript of ${seed.messagesIncluded} of ${seed.messagesTotal} messages${omitted > 0 ? ` (the ${omitted} oldest left out)` : ''} ` +
+            'will be sent with your first message. Tool calls, file contents and approvals from it are not included.'
+          : origin === 'failed_restore' && !includeTranscript
+          ? `Started fresh as a NEW thread from the failed restore "${baseName}". This session carries no earlier conversation and the model starts with no earlier context.`
+          : `Continued as a NEW thread from the ${source} "${baseName}". It had no conversation text to carry over, so the model starts with no earlier context.`,
+        timestamp: Date.now(),
+      })
+      this._flushPersistOrWarn(newId)
+      return {
+        restoredId: newId,
+        settled: this._awaitStartSettled(newId, settleTimeoutMs),
+        saved,
+        seed: seed ? { messagesIncluded: seed.messagesIncluded, messagesTotal: seed.messagesTotal, bytes: seed.bytes } : null,
+      }
+    } catch (err) {
+      if (newId && this._sessions.has(newId)) this.destroySession(newId, { archive: false })
+      log.error(`Continue-as-new-thread failed for ${JSON.stringify(String(saved.name))}: ${err?.message || err}`)
+      throw err
+    }
+  }
+
+  /** Keep the failed predecessor intact. A second create is refused until start settles. */
+  async startNewThreadFromFailedRestore({ sessionId, failureId, includeTranscript = false }, {
+    isAuthorized, settleTimeoutMs = RETRY_RESTORE_SETTLE_TIMEOUT_MS, allowAuto = true,
+  } = {}) {
+    const fail = (code, message) => ({ ok: false, code, message })
+    const notFound = () => fail('FAILED_RESTORE_NOT_FOUND', 'No usable failed-restore entry with that session and failure id')
+    const getTarget = () => {
+      const parked = this._failedRestores.get(sessionId)
+      return parked && failureId && parked.failureId === failureId && parked.saved &&
+        typeof parked.saved === 'object' && !Array.isArray(parked.saved) ? parked : null
+    }
+    assertAuthorized(isAuthorized)
+    // A stale target stays NOT_FOUND even while another request holds the lock.
+    if (!getTarget()) return notFound()
+    if (this._locks.isLocked(sessionId)) return fail('FAILED_RESTORE_NEW_THREAD_BUSY', 'This failed restore is busy. Wait for the current action to finish.')
+    const release = await this._locks.acquire(sessionId)
+    let started
+    try {
+      assertAuthorized(isAuthorized)
+      const parked = getTarget()
+      if (!parked) return notFound()
+      if (typeof includeTranscript !== 'boolean') {
+        return fail('FAILED_RESTORE_NEW_THREAD_INVALID', 'includeTranscript must be a boolean')
+      }
+      const { saved } = parked
+      if (this._failedRestoreWorktreeBacked(saved)) {
+        return fail('FAILED_RESTORE_NEW_THREAD_WORKTREE', 'This session ran in its own worktree, which the failed entry still owns. Retry it, or archive it and start a new session in the main folder.')
+      }
+      const providerName = saved.provider || this._providerType
+      let ProviderClass = null
+      try { ProviderClass = getProvider(providerName) } catch { /* refused below */ }
+      const refusal = this._archiveCommonRefusal(ProviderClass, providerName, saved.cwd)
+      if (refusal) return fail(refusal.code, refusal.message)
+      // This separate map never mutates the parked record, including after a settle timeout.
+      const prior = this._failedRestoreNewThreads.get(sessionId)
+      if (prior && this._sessions.get(prior)?._starting) {
+        return fail('FAILED_RESTORE_NEW_THREAD_BUSY', 'A new thread from this failed restore is still starting. Wait for it to finish.')
+      }
+      this._failedRestoreNewThreads.delete(sessionId)
+      try {
+        started = this._startSuccessorThread(saved, { includeTranscript, origin: 'failed_restore', allowAuto, settleTimeoutMs })
+      } catch (err) {
+        return fail(err?.code || 'ARCHIVE_RESTORE_FAILED', err?.message || String(err))
+      }
+      this._failedRestoreNewThreads.set(sessionId, started.restoredId)
+      const entry = this._sessions.get(started.restoredId)
+      const clear = () => {
+        if (this._failedRestoreNewThreads.get(sessionId) === started.restoredId) this._failedRestoreNewThreads.delete(sessionId)
+      }
+      if (entry?._startSettled) void entry._startSettled.then(clear)
+      else clear()
+    } finally {
+      // Like archive restore and retry, serialize only creation. The separate
+      // busy map covers the provider start, including after a settle timeout.
+      release()
+    }
+    const outcome = await started.settled
+    if (!outcome.ok) return fail(outcome.error?.code || 'START_FAILED', outcome.error?.message || String(outcome.error))
+    return { ok: true, sessionId: started.restoredId, sourceSessionId: sessionId, ...(started.seed ? { seed: started.seed } : {}) }
   }
 
   /**
@@ -6352,7 +6579,7 @@ export class SessionManager extends EventEmitter {
       held.claimed = false
       held.token = null
       log.warn(`Continuation seed claim for session ${sessionId} could not be confirmed durable; refusing the input rather than risk a replay`)
-      this._flushPersistOrWarn(sessionId) // best effort: put the unclaimed state back on disk
+      if (!this._flushPersistConfirmedDurable(sessionId)) this._schedulePersist() // retry the unclaimed snapshot
       return { unpersisted: true }
     }
     return { token: held.token, item: continuationSeedItem(held.seed) }
@@ -6394,7 +6621,7 @@ export class SessionManager extends EventEmitter {
       // Immediately: the file says claimed:true, and a crash before the debounce
       // would drop a seed that was never sent. #10103: durable, like the claim it
       // undoes (a queued input returns its claim this way at once).
-      this._flushPersistOrWarn(sessionId, null, { durable: true })
+      if (!this._flushPersistConfirmedDurable(sessionId)) this._schedulePersist()
     }
   }
 
@@ -7662,13 +7889,38 @@ export class SessionManager extends EventEmitter {
     }
   }
 
+  /** Record the notice; emit it live now, or with `deferEmit` return it for the caller to emit. */
+  _noteMissingWorkspace(sessionId, entry, { deferEmit = false } = {}) {
+    const data = {
+      type: 'system',
+      subtype: 'missing_workspace',
+      messageId: `workspace-${randomBytes(16).toString('hex')}`,
+      content: "This session's workspace is missing. Changes saved only there may be lost. Check your commits and backups before continuing.",
+      timestamp: Date.now(),
+    }
+    this._recordHistory(sessionId, 'message', data)
+    entry._worktreeLossWarned = entry.worktreePath
+    log.warn(`Workspace missing for session ${sessionId}: ${entry.worktreePath}`)
+    if (deferEmit) return data
+    this._emitMissingWorkspace(sessionId, data)
+    return data
+  }
+
+  _emitMissingWorkspace(sessionId, data) {
+    try {
+      this.emit('session_event', { sessionId, event: 'message', data })
+    } catch (err) {
+      log.warn(`Missing-workspace notice listener threw for ${sessionId}: ${err?.message || err}`)
+    }
+  }
+
   /**
    * #8857: a session in a chroxy-created worktree whose agent deleted that directory
    * keeps running in a folder that is gone. Called at the start and end of every turn
    * (the `turn_state` edges every provider emits), it tells the person ONCE per
-   * deletion, as a `system` message in the session's history (the same surface as
-   * #9286's kept-session notice, which both clients already render), that the next
-   * restore recreates a fresh checkout and uncommitted work in the old one is lost.
+   * deletion, as a `system` message in the session's history and an inline
+   * chat warning, live and on replay. The missing directory is observable; whether
+   * it held unsaved changes is not, so the notice describes possible loss only.
    *
    * Never delays or fails a turn: fire-and-forget, errors caught. Any failure other
    * than "does not exist" is logged at debug and ignored. Silent for a session that is
@@ -7692,26 +7944,10 @@ export class SessionManager extends EventEmitter {
         return
       }
       if (entry._worktreeLossWarned === dir) return
-      // From here to the marker below nothing awaits, so two checks cannot both pass.
-      // The marker is set as soon as the notice is in history: a failed record leaves the
-      // loss unannounced, so the next turn edge tries again, while a throwing listener
-      // must not make the notice repeat on every later edge.
-      const data = {
-        type: 'system',
-        content: `This session's worktree directory no longer exists. ` +
-          'The next restore will recreate a fresh checkout, and any uncommitted work in the deleted directory is lost. ' +
-          `Missing path: ${sanitizeNoticeText(dir, 240)}`,
-        timestamp: Date.now(),
-      }
-      this._recordHistory(sessionId, 'message', data)
-      entry._worktreeLossWarned = dir
-      try {
-        this.emit('session_event', { sessionId, event: 'message', data })
-      } catch (err) {
-        // The notice is in history, so a client sees it on its next replay.
-        log.warn(`A session_event listener threw while announcing the missing worktree of session ${sessionId}: ${getErrorMessage(err, 'unknown error')}`)
-      }
-      log.warn(`Worktree directory for session ${sessionId} is missing: ${dir}`)
+      // Nothing awaits before _noteMissingWorkspace sets the marker after _recordHistory,
+      // so two checks cannot both pass. A failed record leaves the loss unannounced,
+      // so the next turn edge tries again; a throwing listener cannot repeat the notice.
+      this._noteMissingWorkspace(sessionId, entry)
     }).catch((err) => {
       log.debug(`Worktree check for session ${sessionId} did not complete (not treated as a deletion, or the notice failed and will be retried): ${getErrorMessage(err, 'unknown error')}`)
     })

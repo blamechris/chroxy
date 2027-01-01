@@ -11,7 +11,7 @@ name: ChatView AskUserQuestion approve flow (#4697)
 #
 # Trigger: 'show-ask-user-question' user input → mock-server.mjs
 # emits a `user_question` envelope (single question with Approve / Deny
-# options). The fixture seeding pattern is documented in CLAUDE.md →
+# options). The fixture seeding pattern is documented in docs/ui-verification-maestro.md →
 # "Fixture Seeding for Structured Renderers".
 #
 # Selectors:

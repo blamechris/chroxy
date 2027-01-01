@@ -1,6 +1,6 @@
 {
   "name": "chroxy",
-  "version": "0.11.17",
+  "version": "0.11.19",
   "private": true,
   "description": "Remote terminal for Claude Code from your phone",
   "workspaces": [
@@ -33,10 +33,10 @@
       "katex": "~0.18.10"
     },
     "@expo/fingerprint": {
-      "minimatch": "^11.0.19"
+      "minimatch": "^11.0.25"
     },
     "test-exclude@8": {
-      "minimatch": "^11.0.19",
+      "minimatch": "^11.0.25",
       "glob": "^15.0.9"
     },
     "glob@13": "^15.0.9",

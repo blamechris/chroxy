@@ -603,12 +603,19 @@ export declare const RemoveMcpServerSchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const TrustFolderSchema: z.ZodObject<{
     type: z.ZodLiteral<"trust_folder">;
+    target: z.ZodOptional<z.ZodLiteral<"main">>;
+    copyDigest: z.ZodOptional<z.ZodString>;
     sessionId: z.ZodString;
     digest: z.ZodString;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const UntrustFolderSchema: z.ZodObject<{
     type: z.ZodLiteral<"untrust_folder">;
+    target: z.ZodOptional<z.ZodLiteral<"main">>;
+    scope: z.ZodOptional<z.ZodEnum<{
+        main: "main";
+        copy: "copy";
+    }>>;
     sessionId: z.ZodString;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
@@ -1368,6 +1375,13 @@ export declare const GetFailedRestoreHistorySchema: z.ZodObject<{
     offset: z.ZodOptional<z.ZodNumber>;
     limit: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;
+export declare const FailedRestoreNewThreadSchema: z.ZodObject<{
+    type: z.ZodLiteral<"failed_restore_new_thread">;
+    sessionId: z.ZodString;
+    failureId: z.ZodString;
+    includeTranscript: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>;
 export declare const FailedRestoreActionSchema: z.ZodObject<{
     type: z.ZodLiteral<"failed_restore_action">;
     action: z.ZodEnum<{
@@ -1375,7 +1389,12 @@ export declare const FailedRestoreActionSchema: z.ZodObject<{
         discard: "discard";
     }>;
     sessionId: z.ZodOptional<z.ZodString>;
+    targets: z.ZodOptional<z.ZodArray<z.ZodObject<{
+        sessionId: z.ZodString;
+        failureId: z.ZodString;
+    }, z.core.$strict>>>;
     all: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const ListArchivedSessionsSchema: z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
@@ -1834,11 +1853,18 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"trust_folder">;
+    target: z.ZodOptional<z.ZodLiteral<"main">>;
+    copyDigest: z.ZodOptional<z.ZodString>;
     sessionId: z.ZodString;
     digest: z.ZodString;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"untrust_folder">;
+    target: z.ZodOptional<z.ZodLiteral<"main">>;
+    scope: z.ZodOptional<z.ZodEnum<{
+        main: "main";
+        copy: "copy";
+    }>>;
     sessionId: z.ZodString;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
@@ -2407,7 +2433,18 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
         discard: "discard";
     }>;
     sessionId: z.ZodOptional<z.ZodString>;
+    targets: z.ZodOptional<z.ZodArray<z.ZodObject<{
+        sessionId: z.ZodString;
+        failureId: z.ZodString;
+    }, z.core.$strict>>>;
     all: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>, z.ZodObject<{
+    type: z.ZodLiteral<"failed_restore_new_thread">;
+    sessionId: z.ZodString;
+    failureId: z.ZodString;
+    includeTranscript: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"list_archived_sessions">;
 }, z.core.$strip>, z.ZodObject<{

@@ -77,12 +77,12 @@ export declare const ServerPrincipalGapFrameSchema: z.ZodObject<{
     reason: z.ZodEnum<{
         scope: "scope";
         evicted: "evicted";
+        removed: "removed";
         journal_reset: "journal_reset";
         restart_loss: "restart_loss";
         unknown_cursor: "unknown_cursor";
         held_overflow: "held_overflow";
         backpressure: "backpressure";
-        removed: "removed";
     }>;
     fromSeq: z.ZodOptional<z.ZodNumber>;
     toSeq: z.ZodOptional<z.ZodNumber>;

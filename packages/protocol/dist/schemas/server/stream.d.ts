@@ -488,8 +488,8 @@ export declare const ServerPermissionResolvedSchema: z.ZodObject<{
 export declare const PermissionOutcomeSchema: z.ZodEnum<{
     stopped: "stopped";
     expired: "expired";
-    allowed: "allowed";
     denied: "denied";
+    allowed: "allowed";
 }>;
 export declare const ServerPermissionOutcomeSchema: z.ZodObject<{
     type: z.ZodLiteral<"permission_outcome">;
@@ -499,8 +499,8 @@ export declare const ServerPermissionOutcomeSchema: z.ZodObject<{
     outcome: z.ZodEnum<{
         stopped: "stopped";
         expired: "expired";
-        allowed: "allowed";
         denied: "denied";
+        allowed: "allowed";
     }>;
     input: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
     decision: z.ZodOptional<z.ZodEnum<{

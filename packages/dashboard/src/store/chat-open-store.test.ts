@@ -297,3 +297,45 @@ describe('correlated chat-open refusals (#9749)', () => {
     expect(notices()).toEqual([`Could not open "a.ts": ${reason}`])
   })
 })
+
+describe('a Quick Open supersedes a pending open from chat (#9750)', () => {
+  const B = '/work/app/src/deep/nested/b.ts'
+  const startRace = () => {
+    useConnectionStore.setState({ openFileInBrowser: realOpen, viewMode: 'chat' } as never)
+    get().openFileFromChat('/work/app/src/a.ts', 3, 'src/a.ts')
+    const idA = probeId()
+    get().openFileInBrowser(B) // what FileOpenPalette does
+    return idA
+  }
+
+  it('a late success for the chat open leaves the Quick Open file selected, with no notice or second open', () => {
+    const idA = startRace()
+    const nonce = get().fileBrowserPendingOpen?.nonce
+    reply(idA)
+    expect(get().sessionStates.s1?.selectedFilePath).toBe(B)
+    expect(get().fileBrowserPendingOpen).toMatchObject({ path: B, nonce })
+    expect(get().lastFileContentRequestId).not.toBe(idA)
+    expect(get().viewMode).toBe('files')
+    expect(notices()).toEqual([])
+  })
+
+  it('a late failure for the chat open gives no stale error', () => {
+    const idA = startRace()
+    reply(idA, 'File not found')
+    expect(get().sessionStates.s1?.selectedFilePath).toBe(B)
+    expect(notices()).toEqual([])
+  })
+
+  it('a late refusal for the chat open gives no stale error', () => {
+    const idA = startRace()
+    get().settleChatOpenError(idA)
+    expect(notices()).toEqual([])
+  })
+
+  it('without a competing open the chat open still settles as before', () => {
+    useConnectionStore.setState({ openFileInBrowser: realOpen } as never)
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    reply(probeId())
+    expect(get().sessionStates.s1?.selectedFilePath).toBe('/work/app/src/a.ts')
+  })
+})
