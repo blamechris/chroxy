@@ -932,6 +932,26 @@ describe('Supervisor', () => {
       child.simulateExit(0, 'SIGTERM')
     })
 
+    it('accepts a later restart after the child dies mid-drain', () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const first = supervisor.lastChild
+      first.simulateReady()
+
+      supervisor.restartChild()
+      first.simulateExit(1, null) // no drain_complete
+      assert.equal(supervisor._draining, false, 'the dead child cannot still be draining')
+
+      supervisor.startChild()
+      const second = supervisor.lastChild
+      second.simulateReady()
+      supervisor.restartChild()
+      assert.deepEqual(second.send.mock.calls.map((c) => c.arguments[0].type), ['drain'])
+
+      second.simulateDrainComplete()
+      second.simulateExit(0, 'SIGTERM')
+    })
+
     it('starts fresh child when no child running', () => {
       const { supervisor } = setup()
       supervisor._child = null
