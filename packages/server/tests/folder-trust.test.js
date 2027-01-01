@@ -681,6 +681,77 @@ describe('scanFolderSettings: what is considered', () => {
     const listed = (dir) => scanFolderSettings(dir).files.map((f) => f.path)
     const covers = (dir, paths) => { for (const p of paths) assert.ok(listed(dir).includes(p), p) }
 
+    for (const relative of [false, true]) {
+      it(`a .git link to a directory is trusted (${relative ? 'relative' : 'absolute'} target)`, { skip: process.platform === 'win32' }, async () => {
+        const dir = repo('main')
+        const store = join(root, 'git-store')
+        renameSync(join(dir, '.git'), store)
+        symlinkSync(relative ? '../git-store' : store, join(dir, '.git'))
+        const settings = join(dir, '.claude', 'settings.json')
+        write(settings, {})
+        const scan = scanFolderSettings(dir)
+        assert.equal(scan.hardIncomplete, false)
+        assert.equal(scan.summary.warnings.some((w) => w.includes('not a regular file')), false)
+        covers(dir, [settings])
+        assert.equal((await trust(dir)).ok, true)
+        assert.equal(isFolderTrusted(dir), true)
+      })
+    }
+
+    it('a dangling .git link cannot be reviewed or trusted', { skip: process.platform === 'win32' }, async () => {
+      symlinkSync(join(root, 'nowhere'), join(cwd, '.git'))
+      write(join(cwd, '.claude', 'settings.json'), {})
+      const scan = scanFolderSettings(cwd)
+      assert.equal(scan.hardIncomplete, true)
+      assert.ok(scan.summary.warnings.some((w) => w.includes('dangling symlink')))
+      assert.equal((await trust(cwd)).ok, false)
+      assert.equal(isFolderTrusted(cwd), false)
+    })
+
+    it('a looping .git link cannot be reviewed', { skip: process.platform === 'win32' }, () => {
+      symlinkSync('.git', join(cwd, '.git'))
+      assert.equal(scanFolderSettings(cwd).hardIncomplete, true)
+    })
+
+    it('a .git link to a directory with an unsettled name cannot be reviewed', { skip: process.platform === 'win32' }, () => {
+      const dir = repo('main')
+      // U+FFFD marks text that did not decode, so programs may read the name differently.
+      const store = join(root, 'git-store\ufffd')
+      renameSync(join(dir, '.git'), store)
+      symlinkSync(store, join(dir, '.git'))
+      // From a folder inside the repository too: the nested walk never sees an ancestor's .git.
+      mkdirSync(join(dir, 'sub'))
+      for (const folder of [dir, join(dir, 'sub')]) {
+        const scan = scanFolderSettings(folder)
+        assert.equal(scan.hardIncomplete, true, folder)
+        assert.ok(scan.summary.warnings.some((w) => w.includes(join(dir, '.git'))), scan.summary.warnings.join('\n'))
+      }
+    })
+
+    it('a .git link to a worktree admin folder covers main checkout content', { skip: process.platform === 'win32' }, () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      const pointer = readFileSync(join(copy, '.git'), 'utf8')
+      rmSync(join(copy, '.git'))
+      symlinkSync(pointer.slice('gitdir:'.length).trim(), join(copy, '.git'))
+      const paths = content(main)
+      covers(copy, paths)
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+      const before = scanFolderSettings(copy).digest
+      write(paths[0], 'changed')
+      assert.notEqual(scanFolderSettings(copy).digest, before)
+    })
+
+    it('a .git link to a regular pointer file still covers main checkout content', { skip: process.platform === 'win32' }, () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      const pointer = join(root, 'git-pointer')
+      renameSync(join(copy, '.git'), pointer)
+      symlinkSync(pointer, join(copy, '.git'))
+      covers(copy, content(main))
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+    })
+
     it('covers agents, commands and skills, also from a folder inside the worktree', () => {
       const main = repo('main')
       const copy = worktree(main)

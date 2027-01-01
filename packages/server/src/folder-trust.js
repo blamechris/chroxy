@@ -433,26 +433,11 @@ function ancestorsOf(realPath) {
  * `.git` folder of its own (a bare one, or a submodule) it uses the repository folder itself. The
  * folder the usual layout implies is reviewed too, and so is a main checkout whose content the
  * worktree replaces with its own: an extra folder can only make a review refuse, never miss a file.
+ * A `.git` link to a directory is read as the repository folder. A link that leads nowhere
+ * cannot be reviewed.
  */
 function mainCheckouts(realPath, scan) {
-  for (const dir of ancestorsOf(realPath)) {
-    const git = join(dir, '.git')
-    let lst
-    try {
-      lst = lstatSync(git)
-    } catch (err) {
-      if (!isAbsentCode(err)) hard(scan, git, err?.code || 'unreadable')
-      continue
-    }
-    if (lst.isDirectory()) return [] // the folder's own repository, not a linked worktree
-    const r = readRegular(git, scan)
-    if (!r || r.hard) return []
-    const pointer = r.buf.toString('utf8').trim()
-    if (!/^gitdir:[^\r\n\0]+$/.test(pointer)) {
-      hard(scan, git, 'unparsable .git file')
-      return []
-    }
-    const gitdir = resolve(dir, pointer.slice('gitdir:'.length).trim())
+  const fromGitdir = (dir, gitdir) => {
     const found = new Set()
     const implied = dirname(dirname(gitdir))
     if (basename(dirname(gitdir)) === 'worktrees' && basename(implied) === '.git') found.add(dirname(implied))
@@ -463,6 +448,46 @@ function mainCheckouts(realPath, scan) {
     }
     found.delete(dir)
     return [...found]
+  }
+  for (const dir of ancestorsOf(realPath)) {
+    const git = join(dir, '.git')
+    let lst
+    try {
+      lst = lstatSync(git)
+    } catch (err) {
+      if (!isAbsentCode(err)) hard(scan, git, err?.code || 'unreadable')
+      continue
+    }
+    if (lst.isDirectory()) return [] // the folder's own repository, not a linked worktree
+    if (lst.isSymbolicLink()) {
+      let st
+      try {
+        st = statSync(git)
+      } catch (err) {
+        hard(scan, git, err?.code === 'ENOENT' ? 'dangling symlink' : (err?.code || 'unreadable'))
+        return []
+      }
+      if (st.isDirectory()) {
+        let gitdir
+        try {
+          gitdir = realpathSync.native(git)
+        } catch (err) {
+          hard(scan, git, err?.code || 'unreadable')
+          return []
+        }
+        if (hasUnsettledName(gitdir)) hard(scan, git, UNSETTLED_NAME)
+        return fromGitdir(dir, gitdir)
+      }
+    }
+    const r = readRegular(git, scan)
+    if (!r || r.hard) return []
+    const pointer = r.buf.toString('utf8').trim()
+    if (!/^gitdir:[^\r\n\0]+$/.test(pointer)) {
+      hard(scan, git, 'unparsable .git file')
+      return []
+    }
+    const gitdir = resolve(dir, pointer.slice('gitdir:'.length).trim())
+    return fromGitdir(dir, gitdir)
   }
   return []
 }
