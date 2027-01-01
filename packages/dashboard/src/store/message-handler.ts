@@ -20,6 +20,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureC
  */
 import {
   consoleAlert, noopHaptic, noopPush, createStorageAdapter,
+  utf16Prefix,
   resolveSessionId,
   handleUserInput as sharedUserInput,
   handleMessage as sharedMessageHandler,
@@ -3254,7 +3255,7 @@ function handleToolResult(msg: Record<string, unknown>, get: MsgGet, set: MsgSet
   if (result.resultText) {
     const text = unwrapToolResultText(result.resultText);
     const preview = text.length > 500
-      ? text.slice(0, 500) + '...'
+      ? utf16Prefix(text, 500) + '...'
       : text;
     appendTerminalDataForSession(get, msg, `\x1b[2m${preview}\x1b[0m\r\n`);
   }

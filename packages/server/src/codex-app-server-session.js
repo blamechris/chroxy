@@ -3379,7 +3379,9 @@ export class CodexAppServerSession extends BaseSession {
       reason: 'stopped_before_ack', message: 'The turn was stopped before the provider confirmed it started.',
     })
     this.clearOutgoingQueue()
-    this.markIntentionalStop()
+    // A repeat Stop after an unnamed turn ended can still clear queued input.
+    // Only an active turn can consume the marker before the next turn fails.
+    if (this._activeTurn) this.markIntentionalStop()
     this._noteTurnStopRequested() // #9241: so a `turn/completed{interrupted}` takes the Stop path
     // Stop must not wait on a prompt: abort this turn's approval scope so a
     // pending permission_request resolves (deny → decline) immediately, instead

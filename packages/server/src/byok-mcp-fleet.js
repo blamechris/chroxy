@@ -238,6 +238,12 @@ export class MCPFleet extends EventEmitter {
    */
   get disabledServers() { return [...this._disabled].sort() }
 
+  // Internal reconciliation with the owning session only. Keep the actual
+  // definition out of add results and public status snapshots.
+  _definitionForName(name) {
+    return this._configs.find(cfg => cfg.name === name)
+  }
+
   /**
    * #6824: status snapshot for EVERY configured server — the payload the
    * `mcp_servers` broadcast carries. Parked servers report status 'disabled'
