@@ -155,7 +155,8 @@ const MAX_DAEMON_TEXT = 200
 function clip(text: string): string {
   if (text.length <= MAX_DAEMON_TEXT) return text
   let cut = text.slice(0, MAX_DAEMON_TEXT - 1)
-  // Do not leave half of a surrogate pair before the ellipsis.
+  // utf16Prefix only protects valid pairs. Diagnostics also drops a lone
+  // high surrogate at the cut in malformed daemon text, before trimming.
   const last = cut.charCodeAt(cut.length - 1)
   if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
   return `${cut.trimEnd()}…`
