@@ -3274,9 +3274,8 @@ export const DISPATCH_TABLE_TYPES: readonly DispatchMessageType[] = [
   'terminal_output',
 ]
 
-const DELIVERY_RESOLUTION_EVENTS = new Set([
-  'stream_start', 'stream_delta', 'tool_start', 'result', 'agent_idle', 'session_stopped', 'server_error', 'session_activity',
-])
+// Only these live events can carry provider-proven input identity.
+const DELIVERY_RESOLUTION_EVENTS = new Set(['stream_start', 'result'])
 
 /**
  * Run a message through the shared table.
@@ -3294,16 +3293,11 @@ export function runDispatch<S extends DispatchSessionBase>(
 ): boolean {
   const type = msg.type
   if (typeof type !== 'string') return false
-  // These events prove output or end a turn in both clients. Observe them here even
-  // when rendering/cost bookkeeping still belongs to a platform-local handler.
+  // Observe correlation even when rendering/cost bookkeeping belongs to a client.
   if (msg.replayed !== true && typeof msg.historySeq !== 'number'
-    && (DELIVERY_RESOLUTION_EVENTS.has(type)
-      || (type === 'message' && (msg.messageType === 'response' || msg.messageType === 'error')))) {
+    && DELIVERY_RESOLUTION_EVENTS.has(type)) {
     const sessionId = resolveSessionId(msg, adapter.getActiveSessionId())
-    // Untagged server errors may be connection-level; they do not prove a turn ended.
-    if (sessionId && adapter.hasSession(sessionId)
-      && (type !== 'server_error' || typeof msg.sessionId === 'string')
-      && (type !== 'session_activity' || (typeof msg.sessionId === 'string' && msg.isBusy === false))) {
+    if (sessionId && adapter.hasSession(sessionId)) {
       adapter.updateSession(sessionId, ss => {
         if (!hasUnresolvedUncertainDeliveries(ss.inputDeliveries)) return {}
         const inputDeliveries = resolveUncertainDeliveries(ss.inputDeliveries, msg)

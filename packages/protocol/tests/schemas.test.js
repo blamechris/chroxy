@@ -4198,3 +4198,14 @@ describe('folder trust messages', () => {
     assert.ok(!ServerFolderTrustResultSchema.safeParse({ type: 'folder_trust_result', sessionId: 's1', status: 'trusted' }).success)
   })
 })
+
+
+it('result preserves a bounded optional client message id (#10354)', async () => {
+  const { ServerResultSchema } = await import('../src/schemas/server/stream.ts')
+  for (const clientMessageId of ['send', 'x'.repeat(128)]) {
+    assert.equal(ServerResultSchema.parse({ type: 'result', clientMessageId }).clientMessageId, clientMessageId)
+  }
+  assert.ok(ServerResultSchema.safeParse({ type: 'result' }).success)
+  assert.ok(!ServerResultSchema.safeParse({ type: 'result', clientMessageId: 'x'.repeat(129) }).success)
+  assert.ok(!ServerResultSchema.safeParse({ type: 'result', clientMessageId: 42 }).success)
+})

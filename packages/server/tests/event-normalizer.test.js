@@ -2434,3 +2434,14 @@ describe('EVENT_MAP', () => {
     }
   })
 })
+
+
+it('result forwards only a bounded client message id from the provider (#10354)', () => {
+  const normalizer = new EventNormalizer()
+  for (const clientMessageId of ['send', 'x'.repeat(128), undefined, 42, 'x'.repeat(129)]) {
+    const result = normalizer.normalize('result', { cost: null, duration: 1, clientMessageId }, makeCtx())
+    const msg = result.messages.find(({ msg }) => msg.type === 'result').msg
+    assert.equal(msg.clientMessageId, typeof clientMessageId === 'string' && clientMessageId.length <= 128 ? clientMessageId : undefined)
+    assert.equal(result.messages.find(({ msg }) => msg.type === 'agent_idle').msg.clientMessageId, undefined)
+  }
+})

@@ -4613,14 +4613,16 @@ describe('exact uncertain delivery resolution (#10354)', () => {
     expect(records(env).new.retrySafe).toBe(false)
   })
   for (const idle of [{ type: 'agent_idle' }, { type: 'session_activity', isBusy: false }]) {
-    it(`${idle.type} clears every final uncertain record but preserves a provisional send`, () => {
+    it(`${idle.type} cannot resolve final or provisional uncertainty, even with a client id`, () => {
       const env = seed(true)
       dispatch(env, { sessionId: 's1', clientMessageId: 'new', ...idle })
-      expect(isDeliveryUncertain(records(env).old)).toBe(false)
+      expect(isDeliveryUncertain(records(env).old)).toBe(true)
       expect(records(env).new.uncertainResolved).toBeUndefined()
       ack(env, 'new')
       expect(isDeliveryUncertain(records(env).new)).toBe(true)
       dispatch(env, { sessionId: 's1', ...idle })
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new' })
       expect(isDeliveryUncertain(records(env).new)).toBe(false)
       expect(records(env).new.retrySafe).toBe(false)
     })
@@ -4634,6 +4636,10 @@ describe('exact uncertain delivery resolution (#10354)', () => {
     ]) dispatch(env, { sessionId: 's1', ...frame })
     expect(isDeliveryUncertain(records(env).new)).toBe(true)
     dispatch(env, { type: 'agent_idle', sessionId: 's1' })
+    expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new', replayed: true })
+    expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new' })
     expect(isDeliveryUncertain(records(env).new)).toBe(false)
   })
   it('an acknowledgement never resolves itself, and Stop before the deadline shows no note', () => {

@@ -432,11 +432,11 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
       replay([...accepted(), entry('user_input', 'bad', 'queued input', 3), entry('response', 'old-continuation', 'old reply', 4)], fullHistory);
       expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
       send({ type: 'session_activity', sessionId: SID, isBusy: false });
-      expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
+      expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
       expect(state().inputDeliveries!.bad.retrySafe).toBe(false);
     });
   }
-  it('a recovered response waits for the idle session-list snapshot', () => {
+  it('idle snapshots after replay cannot prove a native turn ended', () => {
     seed();
     uncertain();
     replay([entry('response', 'reply', 'reply', 4)], false);
@@ -445,6 +445,14 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
     send({ type: 'session_list', sessions, replayed: true });
     expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
     send({ type: 'session_list', sessions });
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+    send({ type: 'session_activity', sessionId: SID, isBusy: true });
+    send({ type: 'stream_start', sessionId: SID, messageId: 'untracked-native-turn' });
+    send({ type: 'agent_idle', sessionId: SID });
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+    send({ type: 'result', sessionId: SID, clientMessageId: 'peer', cost: null, duration: 1 });
+    expect(state().inputDeliveries!.bad.uncertainResolved).toBeUndefined();
+    send({ type: 'result', sessionId: SID, clientMessageId: 'bad', cost: null, duration: 1 });
     expect(state().inputDeliveries!.bad.uncertainResolved).toBe(true);
   });
 });

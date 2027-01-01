@@ -641,6 +641,8 @@ Object.assign(EVENT_MAP, {
       {
         msg: {
           type: 'result',
+          ...(typeof data.clientMessageId === 'string' && data.clientMessageId.length <= 128
+            ? { clientMessageId: data.clientMessageId } : {}),
           cost: data.cost,
           duration: data.duration,
           usage: data.usage,

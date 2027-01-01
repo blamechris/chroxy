@@ -1780,7 +1780,7 @@ export class CodexAppServerSession extends BaseSession {
       case 'item/agentMessage/delta': {
         const delta = params?.delta ?? params?.text ?? ''
         if (!delta) break
-        this._ensureStreamStart()
+        this._ensureStreamStart(turnId)
         this.emit('stream_delta', { messageId: t.messageId, delta })
         break
       }
@@ -1788,7 +1788,7 @@ export class CodexAppServerSession extends BaseSession {
         this._onItemStarted(params?.item)
         break
       case 'item/completed':
-        this._onItemCompleted(params?.item)
+        this._onItemCompleted(params?.item, turnId)
         break
       case 'turn/completed':
         this._finishTurn(params?.turn, turnId)
@@ -1987,7 +1987,7 @@ export class CodexAppServerSession extends BaseSession {
     this._openTurn(turnId)
     tlog.warn(`codex app-server ${method} for turn ${turnId} with no turn open — following codex's turn`)
     // stream_start is what tells clients the session is busy again.
-    this._ensureStreamStart()
+    this._ensureStreamStart(turnId)
     return true
   }
 
@@ -2101,7 +2101,7 @@ export class CodexAppServerSession extends BaseSession {
     }
   }
 
-  _onItemCompleted(item) {
+  _onItemCompleted(item, turnId = null) {
     if (!item) return
     if (item.type === 'commandExecution') {
       this.emit('tool_result', { toolUseId: item.id, result: item.aggregatedOutput ?? '' })
@@ -2128,7 +2128,7 @@ export class CodexAppServerSession extends BaseSession {
       // Fallback: if the final text never arrived as deltas (short replies can
       // skip the delta stream), emit it once so the message isn't lost.
       if (!this._activeTurn.didStreamStart && item.text) {
-        this._ensureStreamStart()
+        this._ensureStreamStart(turnId)
         this.emit('stream_delta', { messageId: this._activeTurn.messageId, delta: item.text })
       }
     }
@@ -2177,10 +2177,18 @@ export class CodexAppServerSession extends BaseSession {
     return { result: s, truncated: false }
   }
 
-  _ensureStreamStart() {
+  // Only Codex naming this turn's known id proves the output belongs to this send.
+  // startedTurnId alone is ambiguous while a null-id abandoned turn exists (#10325).
+  _correlatedClientMessageId(turnId) {
+    const t = this._activeTurn
+    return turnId && t?.turnId === turnId ? t.clientMessageId : undefined
+  }
+
+  _ensureStreamStart(turnId = null) {
     if (this._activeTurn.didStreamStart) return
     this._activeTurn.didStreamStart = true
-    const { messageId, clientMessageId } = this._activeTurn
+    const { messageId } = this._activeTurn
+    const clientMessageId = this._correlatedClientMessageId(turnId)
     this.emit('stream_start', { messageId, ...(clientMessageId !== undefined ? { clientMessageId } : {}) })
   }
 
@@ -2531,6 +2539,7 @@ export class CodexAppServerSession extends BaseSession {
   _finishTurn(turn, turnId = null) {
     if (!this._activeTurn) return
     const t = this._activeTurn
+    const clientMessageId = this._correlatedClientMessageId(turnId)
     t.settleAdmission?.({ status: 'accepted', delivery: 'dispatch_started' })
     // #8710 — codex ended this turn: a straggler naming it is never taken for a
     // live turn, or for the next one.
@@ -2545,6 +2554,7 @@ export class CodexAppServerSession extends BaseSession {
       {
         cost: null,
         duration: turn?.durationMs ?? null,
+        ...(clientMessageId !== undefined ? { clientMessageId } : {}),
         declarationEligible: turn?.status === 'completed' && !turn?.error,
         usage,
         // #6692: single-model split (codex runs one model per session; cost

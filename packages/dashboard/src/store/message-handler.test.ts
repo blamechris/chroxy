@@ -11331,11 +11331,11 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
       frame({ type: 'history_replay_end', latestSeq: 4 })
       expect(record().uncertainResolved).toBeUndefined()
       frame({ type: 'session_activity', isBusy: false })
-      expect(record().uncertainResolved).toBe(true)
+      expect(record().uncertainResolved).toBeUndefined()
       expect(record().retrySafe).toBe(false)
     })
   }
-  it('a recovered response without an exact id waits for the authoritative idle session-list snapshot', () => {
+  it('idle snapshots after replay cannot prove a native turn ended', () => {
     const { frame, record } = seed()
     frame({ type: 'history_replay_start', fullHistory: false, truncated: false })
     frame({ type: 'message', messageType: 'response', messageId: 'reply', content: 'reply', timestamp: 5, historySeq: 5 })
@@ -11345,6 +11345,14 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
     frame({ type: 'session_list', sessions, replayed: true })
     expect(record().uncertainResolved).toBeUndefined()
     frame({ type: 'session_list', sessions })
+    expect(record().uncertainResolved).toBeUndefined()
+    frame({ type: 'session_activity', isBusy: true })
+    frame({ type: 'stream_start', messageId: 'untracked-native-turn' })
+    frame({ type: 'agent_idle' })
+    expect(record().uncertainResolved).toBeUndefined()
+    frame({ type: 'result', clientMessageId: 'peer', cost: null, duration: 1 })
+    expect(record().uncertainResolved).toBeUndefined()
+    frame({ type: 'result', clientMessageId: 'new', cost: null, duration: 1 })
     expect(record().uncertainResolved).toBe(true)
   })
 })

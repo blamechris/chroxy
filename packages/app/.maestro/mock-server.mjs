@@ -849,7 +849,7 @@ wss.on('connection', (ws) => {
           ack('admission_pending')
           setTimeout(() => ack('turn_start_uncertain'), 1000)
           setTimeout(() => {
-            secureSend(ws, { type: 'result', sessionId: 'mock-sess-1', cost: null, duration: 15000, usage: {} })
+            secureSend(ws, { type: 'result', sessionId: 'mock-sess-1', clientMessageId: msg.clientMessageId, cost: null, duration: 15000, usage: {} })
             secureSend(ws, { type: 'agent_idle', sessionId: 'mock-sess-1' })
           }, 15000)
           break

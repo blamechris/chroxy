@@ -204,7 +204,7 @@ if (params.get('uncertain') === '1') {
     receive({ type: 'input_ack', sessionId: 's1', clientMessageId, status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason })
   }
   ;(window as unknown as Record<string, unknown>).__completeUncertain = () => {
-    receive({ type: 'stream_start', sessionId: 's1', clientMessageId: 'u1', messageId: 'late-reply' })
+    receive({ type: 'result', sessionId: 's1', clientMessageId: 'u1', cost: null, duration: 15000, usage: {} })
     receive({ type: 'agent_idle', sessionId: 's1' })
   }
 }

@@ -336,7 +336,7 @@ it('Codex response starts retain the input id of each dispatched turn', async ()
   const pendingA = h.send('A', 'client-A')
   assert.equal(h.session._activeTurn.clientMessageId, 'client-A')
   h.session._onNotification({ method: 'item/agentMessage/delta', params: { threadId: h.session._threadId, delta: 'A reply' } })
-  assert.equal(starts[0].clientMessageId, 'client-A')
+  assert.equal(starts[0].clientMessageId, undefined, 'output without native identity cannot prove delivery')
   h.rpcs[0].resolve({ turn: { id: 'native-A' } })
   await pendingA
   await h.send('B', 'client-B')

@@ -299,3 +299,21 @@ describe('uncertain delivery notice (#10324)', () => {
     })
   }
 })
+
+
+describe('stopped input retransmission (#10354)', () => {
+  for (const attempt of [undefined, 1]) {
+    it(`preserves deliberate Stop suppression on a same-attempt uncertain re-ack (attempt=${attempt})`, () => {
+      const ack = { type: 'input_ack', sessionId: 's1', clientMessageId: 'stopped', attempt,
+        status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' }
+      let records = applyInputAcknowledgement({}, { ...ack, reason: 'stopped_before_ack' })
+      records = applyInputAcknowledgement(records, { ...ack, reason: 'delivery_uncertain' })
+      expect(records.stopped.reason).toBe('stopped_before_ack')
+      expect(isDeliveryUncertain(records.stopped)).toBe(false)
+      expect(canRestoreNotSent(records.stopped)).toBe(false)
+      expect(records.stopped.retrySafe).toBe(false)
+      records = applyInputAcknowledgement(records, { ...ack, attempt: 2, reason: 'turn_start_uncertain' })
+      expect(isDeliveryUncertain(records.stopped)).toBe(true)
+    })
+  }
+})

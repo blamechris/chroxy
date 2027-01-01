@@ -10,7 +10,7 @@ import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTr
  * Depends on the Zustand store via a late-bound reference (setStore) to
  * avoid circular imports.
  */
-import { resolveUncertainDeliveries, retirePendingPlaceholder, holdsUnackedFakedTurn, markOwnQueuedOnInterruptedResult } from '@chroxy/store-core';
+import { retirePendingPlaceholder, holdsUnackedFakedTurn, markOwnQueuedOnInterruptedResult } from '@chroxy/store-core';
 import { Alert, AppState, Platform } from 'react-native';
 import {
   createKeyPair,
@@ -3007,10 +3007,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         if (desiredIsIdle) noteTurnEnded(sid);
         updateSession(sid, (ss) => {
           const messages = desiredIsIdle ? finalizeThinkingStreams(ss.messages) : ss.messages;
-          const inputDeliveries = desiredIsIdle
-            ? resolveUncertainDeliveries(ss.inputDeliveries, { ...msg, type: 'session_activity', isBusy: false }) : ss.inputDeliveries;
-          return inputDeliveries === ss.inputDeliveries && ss.isIdle === desiredIsIdle && messages === ss.messages
-            ? {} : { isIdle: desiredIsIdle, messages, ...(inputDeliveries !== ss.inputDeliveries ? { inputDeliveries } : {}) };
+          return ss.isIdle === desiredIsIdle && messages === ss.messages
+            ? {} : { isIdle: desiredIsIdle, messages };
         });
       }
       // Sync conversationId from session list into session states
