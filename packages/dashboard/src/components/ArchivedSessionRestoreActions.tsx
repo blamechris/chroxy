@@ -11,8 +11,8 @@
  *
  * Nothing runs unless a button is clicked; viewing history stays read-only. The
  * daemon's `restore` hint is advisory (cheap checks), so the outcome line
- * carries the authoritative reason when a click is refused, and a refused Resume
- * points at the new-thread action.
+ * carries the authoritative reason when a click is refused. Both modes need
+ * the original folder, even if it disappeared after the list loaded.
  *
  * Plain text only; class names only (rules in theme/components.css, 44px floor).
  */
@@ -129,6 +129,9 @@ export function restoreOutcomeText(result: RestoreResult): string {
   if (result.mode === 'native' && result.sessionId) {
     // The session was restored but its provider failed to start: it is now parked.
     return `${who} was restored but could not start (${result.message ?? 'start failed'}). It moved to Failed restores — use Retry there.`;
+  }
+  if (result.code === 'ARCHIVE_RESTORE_CWD_MISSING') {
+    return 'The original folder is missing, so neither restore option is available.';
   }
   const text = result.message ?? 'Could not continue this session.';
   return result.mode === 'native' ? `${text} You can continue it as a new thread instead.` : text;
