@@ -428,6 +428,10 @@ function releaseInputRequest(ctx, record) {
         oldest ??= id
       }
       if (released >= INPUT_RELEASED_MAX_PER_SESSION && oldest !== null) records.delete(oldest)
+      // Re-insert so released records sit in release order and "oldest" is the
+      // least recently released, even when this id replaced an earlier one.
+      records.delete(record.clientMessageId)
+      records.set(record.clientMessageId, record)
     }
     record.released = true
     return

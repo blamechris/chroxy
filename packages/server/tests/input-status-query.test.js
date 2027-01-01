@@ -311,6 +311,25 @@ describe('input status recovery after reconnect', () => {
     assert.equal(records.get(`r${INPUT_RELEASED_MAX_PER_SESSION}`)?.released, true)
   })
 
+  it('drops the least recently released refusal, not the id reserved first', async () => {
+    const f = fixture()
+    f.ctx.inputDedupTtlMs = 60_000
+    for (let i = 0; i < INPUT_RELEASED_MAX_PER_SESSION; i++) {
+      await f.send(`r${i}`)
+      f.finish(refused)
+    }
+    // r0 is refused again: a fresh refusal under the id that was reserved first.
+    await f.send('r0')
+    f.finish(refused)
+    const renewed = f.ctx.runtime.inputDedupRecords.get('s1').get('r0').attempt
+    await f.send('extra')
+    f.finish(refused)
+    const records = f.ctx.runtime.inputDedupRecords.get('s1')
+    assert.equal(records.has('r1'), false, 'the oldest refusal is dropped')
+    assert.equal(records.get('r0')?.attempt, renewed)
+    assert.equal((await f.query(f.client, [{ clientMessageId: 'r0', attempt: renewed }]))[0]?.status, 'rejected')
+  })
+
   it('forgets a retained refusal when its recovery window ends', async () => {
     const f = fixture()
     await f.send('m1')
