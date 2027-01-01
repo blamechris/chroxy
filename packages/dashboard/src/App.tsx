@@ -3132,19 +3132,23 @@ export function App() {
     onNotificationClick: handleSwitchSession,
   })
 
-  // Fetch conversation history when welcome screen is shown
+  // #10356: Welcome and the sidebar share one list. Load immediately, even
+  // without session_list. The first roster replaces an empty or cached count.
+  // Later changes refresh the list on session creation and closure (#9546).
+  const socket = useConnectionStore(s => s.socket)
+  const openSessionCount = useConnectionStore(s => s.hasSessionList ? s.sessions.length : null)
+  const lastRoster = useRef<{ socket: WebSocket | null; count: number | null } | null>(null)
   useEffect(() => {
-    if (showWelcome) fetchConversationHistory()
-  }, [showWelcome, fetchConversationHistory])
-
-  // #9546: with sessions open the sidebar lists conversations to take over, so
-  // refresh the list when the connection comes up and whenever a session is
-  // created or closed (the open session's own conversation drops out, a closed
-  // one comes back). Not on a timer.
-  const openSessionCount = sessions.length
-  useEffect(() => {
-    if (isConnected && openSessionCount > 0) fetchConversationHistory()
-  }, [isConnected, openSessionCount, fetchConversationHistory])
+    if (!isConnected) {
+      lastRoster.current = null
+      return
+    }
+    const previous = lastRoster.current
+    lastRoster.current = { socket, count: openSessionCount }
+    if (!previous || previous.socket !== socket || (previous.count !== null && previous.count !== openSessionCount)) {
+      fetchConversationHistory()
+    }
+  }, [isConnected, socket, openSessionCount, fetchConversationHistory])
 
   // #9649: the read-only viewer's holder banner / Take over control come from the
   // viewed conversation's list entry. While it is held by another process the

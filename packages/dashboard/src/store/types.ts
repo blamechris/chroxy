@@ -1134,6 +1134,8 @@ export interface ConnectionState {
 
   // Multi-session state
   sessions: SessionInfo[];
+  /** The current connection has supplied its first roster, even if empty. */
+  hasSessionList: boolean;
   activeSessionId: string | null;
   sessionStates: Record<string, SessionState>;
 

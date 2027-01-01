@@ -1248,6 +1248,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // StreamStallChip for the humanised headline.
   streamStallTimeoutMs: null,
   sessions: [],
+  hasSessionList: false,
   activeSessionId: null,
   // #7470 not-a-removal: the store's INITIAL empty roster, not a site where a
   // session goes away — nothing session-scoped exists yet to strand. Annotated
@@ -3450,7 +3451,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const errorPatch = _retryCount === 0 && !isReconnect && !keepCredentialRecovery ? { connectionError: null } : {};
     // #8331: a new handshake starts from a clean update banner (see EMPTY_DAEMON_UPDATE).
     clearDaemonUpdateWatchdog();
-    set({ socket: null, connectionPhase: phase, connectionRetryCount: _retryCount, reconnectUncapped: uncapped, reconnectRetryAt: null, credentialRecoveryRequired: keepCredentialRecovery, userDisconnected: false, ...EMPTY_DAEMON_UPDATE, ...errorPatch });
+    set({ socket: null, connectionPhase: phase, hasSessionList: false, connectionRetryCount: _retryCount, reconnectUncapped: uncapped, reconnectRetryAt: null, credentialRecoveryRequired: keepCredentialRecovery, userDisconnected: false, ...EMPTY_DAEMON_UPDATE, ...errorPatch });
 
     if (_retryCount > 0) {
       console.log(`[ws] Connection attempt ${_retryCount + 1}/${uncapped ? 'unlimited' : CONNECT_MAX_RETRIES + 1}...`);
