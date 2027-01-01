@@ -1459,3 +1459,5 @@ export { queuedMessagePositions } from './queue-positions'
 export { isServerAssignedMessageId } from './server-assigned-message-id'
 
 export { isMissingWorkspaceNotice, MISSING_WORKSPACE_NOTICE_TESTID } from './missing-workspace'
+
+export { InputStatusRecovery } from './input-status-recovery'
