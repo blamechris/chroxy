@@ -503,6 +503,9 @@ async function handleDestroySession(ws, client, msg, ctx) {
       destroyed = await manager.destroySessionLocked(targetId, {
         isAuthorized: authorizedFor(ctx, client),
         requireCleanWorktree: true,
+        // Legacy ordinary closes omitted the condition. An explicit clean-only
+        // request stays strict unless the caller accepts retaining isolated files.
+        keepIsolatedWorktree: !msg.requireCleanWorktree || msg.keepIsolatedWorktree === true,
       })
     } else {
       if (targetEntry.worktreePath) return refuseWorktreeClose()

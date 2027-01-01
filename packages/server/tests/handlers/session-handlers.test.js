@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { sessionHandlers } from '../../src/handlers/session-handlers.js'
+import { ClientMessageSchema } from '../../src/ws-schemas.js'
 import { SessionManager } from '../../src/session-manager.js'
 import { createSpy, createMockSession, waitFor, makeSessionIndexCtx, nsCtx } from '../test-helpers.js'
 import { DEFAULT_PROVIDER, CLAUDE_TUI_PTY_SIZE } from '@chroxy/protocol'
@@ -882,6 +883,92 @@ describe('session-handlers', () => {
         })
         return { ctx, manager }
       }
+
+      for (const [label, fields, registrationFails] of [
+        ['legacy', {}],
+        ['ordinary', { requireCleanWorktree: true, keepIsolatedWorktree: true }],
+        ['busy confirmed', { requireCleanWorktree: true, keepIsolatedWorktree: true, force: true }],
+        ['boundary refresh fails', { requireCleanWorktree: true, keepIsolatedWorktree: true }, true],
+      ]) {
+        it(`retains the isolated worktree through teardown (${label})`, async () => {
+          const { ctx, manager } = setup({ running: fields.force })
+          const entry = manager.getSession('task')
+          const events = []
+          manager._locks.acquire = async () => {
+            entry.sandbox = true // It is the entry under the lock that matters.
+            events.push('locked')
+            return () => events.push('released')
+          }
+          Object.assign(entry.session, {
+            removeAllListeners() {},
+            on() {},
+            destroy() {
+              events.push('destroy')
+              entry.sandbox = false
+              entry.worktreePath = 'changed'
+            },
+          })
+          Object.assign(manager, {
+            destroySession: SessionManager.prototype.destroySession,
+            _rememberGitBoundary(live) {
+              events.push([live.worktreePath, live.sandbox])
+              if (registrationFails) throw new Error('synthetic registration failure')
+            },
+            _removeWorktree: createSpy(),
+            _rememberConversationMode() {},
+            _queueLiveEntryForArchive() {},
+            _history: { closePendingStreams: () => [] },
+            _cleanupSessionMaps: id => manager._sessions.delete(id),
+            emit() {},
+            _flushPersistOrWarn() {},
+          })
+          const msg = ClientMessageSchema.parse({ type: 'destroy_session', sessionId: 'task', ...fields })
+          await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
+          assert.deepEqual(events, ['locked', ['synthetic', true], 'destroy', 'released'])
+          assert.equal(manager.hasUnsavedWorktreeWork.callCount, 0)
+          assert.equal(manager._removeWorktree.callCount, 0)
+          assert.equal(manager._sessions.has('task'), false)
+          assert.deepEqual(ctx._broadcasts, [{ type: 'session_destroyed', sessionId: 'task' }])
+        })
+      }
+
+      it('keeps a strict conditional close strict even without a request ID', async () => {
+        for (const requestId of ['close', undefined]) {
+          const { ctx, manager } = setup()
+          manager.getSession('task').sandbox = true
+          await sessionHandlers.destroy_session({ readyState: 1 }, makeClient(), {
+            sessionId: 'task', requireCleanWorktree: true, requestId,
+          }, ctx)
+          assert.deepEqual(manager.hasUnsavedWorktreeWork.calls, [['task']])
+          assert.equal(manager.destroySession.callCount, 0)
+          assert.ok(manager.getSession('task'))
+          if (requestId) assert.equal(ctx._sent[0].code, 'UNSAVED_WORKTREE_WORK')
+          else assert.equal(ctx._sent[0].type, 'session_error')
+        }
+      })
+
+      it('still refuses unreadable non-isolated work on the new client path', async () => {
+        const { ctx, manager } = setup()
+        await sessionHandlers.destroy_session(makeWs(), makeClient(), {
+          sessionId: 'task', requireCleanWorktree: true, keepIsolatedWorktree: true,
+        }, ctx)
+        assert.deepEqual(manager.hasUnsavedWorktreeWork.calls, [['task']])
+        assert.equal(manager.destroySession.callCount, 0)
+        assert.ok(manager.getSession('task'))
+      })
+
+      it('closes an isolated session without a worktree normally', async () => {
+        const { ctx, manager } = setup()
+        Object.assign(manager.getSession('task'), { sandbox: true, worktreePath: null })
+        manager.hasUnsavedWorktreeWork = SessionManager.prototype.hasUnsavedWorktreeWork
+        manager.unsavedWorktreeWork = SessionManager.prototype.unsavedWorktreeWork
+        manager._rememberGitBoundary = createSpy()
+        await sessionHandlers.destroy_session(makeWs(), makeClient(), {
+          sessionId: 'task', requireCleanWorktree: true, keepIsolatedWorktree: true,
+        }, ctx)
+        assert.equal(manager._rememberGitBoundary.callCount, 0)
+        assert.deepEqual(manager.destroySession.calls, [['task', { requireCleanWorktree: true }]])
+      })
 
       for (const force of [false, true]) {
         it(`keeps an unsafe worktree open even without a client guard (force=${force})`, async () => {

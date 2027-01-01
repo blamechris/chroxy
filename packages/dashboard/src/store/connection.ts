@@ -6602,10 +6602,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   destroySession: (sessionId: string, force?: boolean) => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
-      // #5710 — `force` bypasses the server's #5695 "is running" guard so a
-      // wedged session can be deleted. Only sent when the user explicitly
-      // confirms the destructive force-delete (see App.handleCloseSession).
-      wsSend(socket, { type: 'destroy_session', sessionId, requireCleanWorktree: true, ...(force && { force: true }) });
+      // #5710 — force confirms interrupting a busy session only.
+      wsSend(socket, {
+        type: 'destroy_session', sessionId, requireCleanWorktree: true, keepIsolatedWorktree: true,
+        ...(force && { force: true }),
+      });
     }
   },
 

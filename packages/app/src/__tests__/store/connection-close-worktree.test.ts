@@ -12,7 +12,7 @@ it('requests a guarded close and keeps the session on refusal (#10415)', () => {
   try {
     useConnectionStore.getState().destroySession('task');
     expect(sent.map(frame => JSON.parse(frame))).toEqual([
-      { type: 'destroy_session', sessionId: 'task', requireCleanWorktree: true },
+      { type: 'destroy_session', sessionId: 'task', requireCleanWorktree: true, keepIsolatedWorktree: true },
     ]);
     const message = 'Session kept open. Check the worktree before closing.';
     _testMessageHandler.handle({ type: 'session_error', message });

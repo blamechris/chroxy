@@ -3967,11 +3967,11 @@ export class SessionManager extends EventEmitter {
    * Sets _destroying immediately (before lock acquisition) so concurrent
    * getSession() calls see the session as unavailable right away.
    * @param {string} sessionId
-   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, isAuthorized?: () => boolean }} [opts]
+   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, keepIsolatedWorktree?: boolean, isAuthorized?: () => boolean }} [opts]
    * @returns {Promise<boolean>}
    */
   async destroySessionLocked(sessionId, opts) {
-    const { isAuthorized, ...destroyOpts } = opts || {}
+    const { isAuthorized, keepIsolatedWorktree, ...destroyOpts } = opts || {}
     const entry = this._sessions.get(sessionId)
     if (entry) {
       entry._destroying = true
@@ -3980,7 +3980,15 @@ export class SessionManager extends EventEmitter {
     const release = await this._locks.acquire(sessionId)
     try {
       assertAuthorized(isAuthorized)
-      if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
+      const live = this._sessions.get(sessionId)
+      if (keepIsolatedWorktree && live?.worktreePath && sessionRunsIsolated(live)) {
+        // #10415: isolated files remain unreadable. Record the original boundary
+        // and commit to retention before teardown can change the provider or path.
+        destroyOpts.retainWorktree = true
+        try { this._rememberGitBoundary(live) } catch (err) {
+          log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+        }
+      } else if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
         throw new SessionError('The session worktree contains unsaved work or could not be checked.', 'UNSAVED_WORKTREE_WORK')
       }
       return this.destroySession(sessionId, opts === undefined ? undefined : destroyOpts)
@@ -4149,12 +4157,12 @@ export class SessionManager extends EventEmitter {
    * throws and never blocks the teardown.
    *
    * @param {string} sessionId
-   * @param {{ archiveReason?: string, archive?: boolean }} [opts]
+   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, retainWorktree?: boolean }} [opts]
    *   `archiveReason` labels the archive row (default 'closed'); `archive: false`
    *   skips archiving (a session that never started has nothing worth keeping).
    * @returns {boolean}
    */
-  destroySession(sessionId, { archiveReason = 'closed', archive = true, requireCleanWorktree = false } = {}) {
+  destroySession(sessionId, { archiveReason = 'closed', archive = true, requireCleanWorktree = false, retainWorktree = false } = {}) {
     const entry = this._sessions.get(sessionId)
     if (!entry) {
       log.error(`Cannot destroy: session ${sessionId} not found`)
@@ -4194,7 +4202,9 @@ export class SessionManager extends EventEmitter {
       this._releaseDestroyMark(sessionId)
       throw err
     }
-    if (entry.worktreePath) {
+    if (retainWorktree) {
+      log.info(`Kept worktree for isolated session ${sessionId}; host git cleanup is unavailable`)
+    } else if (entry.worktreePath) {
       this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { force: !requireCleanWorktree, entry })
     }
     log.info(`Destroyed session ${sessionId} "${entry.name}" ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
