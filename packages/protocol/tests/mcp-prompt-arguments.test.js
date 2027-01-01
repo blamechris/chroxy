@@ -50,13 +50,33 @@ describe('MCP prompt picker arguments (#9770)', () => {
     assert.equal(clipMcpPromptName('x😀tail', 2), 'x...')
   })
 
+  it('keeps the same suffix when clipped labels pass through another formatter (#10246)', () => {
+    for (const length of [38, 39, 40]) {
+      const name = 'a'.repeat(length) + '😀more'
+      const once = clipMcpPromptName(name)
+      assert.equal(clipMcpPromptName(once), once)
+    }
+    assert.equal(clipMcpPromptName(clipMcpPromptName('x😀more', 2), 2), 'x...')
+  })
+
+  it('preserves literal dots and replaces hidden characters even in a suffix-shaped label', () => {
+    const prefix = 'a'.repeat(39)
+    assert.equal(clipMcpPromptName('report.txt...'), 'report.txt...')
+    assert.equal(clipMcpPromptName(prefix + '...'), prefix + '...')
+    assert.equal(clipMcpPromptName(prefix + '.txt'), prefix + '....')
+    assert.equal(clipMcpPromptName('a'.repeat(38) + '\n...'), 'a'.repeat(38) + '?...')
+  })
+
   it('shares intact clipping across picker text, wire metadata and refusal names (#10198)', () => {
     const name = `${'x'.repeat(39)}😀tail`
     const clipped = `${'x'.repeat(39)}...`
     const raw = [{ name, required: true }]
-    assert.deepEqual(mcpPromptArgumentMetadata(raw), {
+    const metadata = mcpPromptArgumentMetadata(raw)
+    assert.deepEqual(metadata, {
       arguments: [{ name: clipped, required: true }], argumentCount: 1,
     })
+    assert.equal(formatMcpPromptArguments(metadata.arguments, metadata.argumentCount), `Arguments: ${clipped} (required)`)
+    assert.deepEqual(mcpPromptArgumentMetadata(metadata.arguments, metadata.argumentCount), metadata)
     assert.equal(formatMcpPromptArguments(raw), `Arguments: ${clipped} (required)`)
     assert.equal(listMcpPromptArgumentNames([name], ', '), clipped)
     assert.equal(raw[0].name, name, 'full invocation declarations stay untouched')
