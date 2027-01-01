@@ -24,15 +24,19 @@ import { redactAndClip, ERROR_TEXT_MAX } from '../src/message-wire.js'
  */
 
 const SIZES = [8 * 1024, 64 * 1024, 256 * 1024]
-// CPU time for 256 KiB. A linear scan takes up to about 20 ms on a fast machine and has
-// taken 238 ms on a hosted runner with coverage on; a quadratic one takes seconds.
+// CPU time limit. The largest linear case takes about 20 ms on a fast machine and has taken
+// 238 ms on a hosted runner with coverage on.
 const BUDGET_MS = 1_000
+// A timed case over GROWTH_CHECK_MS must also take at most MAX_GROWTH times as long at
+// 256 KiB as at 64 KiB: a linear scan takes about 4 times as long, a quadratic one about 16.
+const GROWTH_CHECK_MS = 200
+const MAX_GROWTH = 8
 // A wall-clock watchdog on purpose: a case stuck in a non-linear match holds the thread and
 // reports nothing, so only elapsed time can tell the parent to kill it. It bounds a held
 // thread; it is not a speed check (BUDGET_MS in CPU time is). The gap it times includes node
 // boot and two module imports before the first case, so the margin is for a starved host:
-// #9376 saw a 330x slowdown (10139 ms against 31 ms). A quadratic scan at 256 KiB burns
-// about 20 s of CPU, so this still kills a held child and names the case.
+// #9376 saw a 330x slowdown (10139 ms against 31 ms). A quadratic scan with a
+// start at every character burns about 20 s of CPU at 256 KiB, so this kills that child and names the case.
 const CASE_DEADLINE_MS = 15_000
 
 // CPU milliseconds (user + system) spent by this process across fn; see CHILD_SOURCE.
@@ -210,11 +214,21 @@ function timeCases(cases, deadlineMs = CASE_DEADLINE_MS, source = CHILD_SOURCE) 
 function assertAllTimed(cases, { results, stuck }) {
   assert.equal(stuck, null, `a case did not finish within ${CASE_DEADLINE_MS} ms: ${stuck}`)
   assert.equal(results.length, cases.length * SIZES.length, 'every case reports a time at every size')
-  const slow = results.filter((r) => r.ms > BUDGET_MS)
-  assert.ok(slow.length === 0, `over ${BUDGET_MS} ms: ${slow.map((r) => `${r.label} @ ${r.size} = ${r.ms.toFixed(0)} ms`).join('; ')}`)
+  const at64K = (label) => results.find((r) => r.label === label && r.size === 64 * 1024).ms
+  const slow = results.filter((r) => r.ms > BUDGET_MS || (r.ms > GROWTH_CHECK_MS && r.size > 64 * 1024 && r.ms > MAX_GROWTH * at64K(r.label)))
+  assert.ok(slow.length === 0, `too slow: ${slow.map((r) => `${r.label} @ ${r.size} = ${r.ms.toFixed(0)} ms (${results.filter((o) => o.label === r.label).map((o) => o.ms.toFixed(0)).join(', ')})`).join('; ')}`)
 }
 
 describe('redaction time is linear in the length of the input', () => {
+  it('a slow linear case passes, and fast growth or a long run fails', () => {
+    const cases = [{ label: 'x' }]
+    const timed = (...ms) => ({ stuck: null, results: SIZES.map((size, i) => ({ label: 'x', size, ms: ms[i] })) })
+    assertAllTimed(cases, timed(8, 60, 240))
+    assertAllTimed(cases, timed(0, 1, 20))
+    assert.throws(() => assertAllTimed(cases, timed(1, 15, 240)), /too slow/)
+    assert.throws(() => assertAllTimed(cases, timed(40, 300, 1_001)), /too slow/)
+  })
+
   it('the grammar table covers every pattern, and only patterns that exist', () => {
     const covered = new Set(GRAMMAR.map(([pattern]) => pattern))
     for (const pattern of [...SENSITIVE_PATTERNS, ...API_KEY_PATTERNS]) {
