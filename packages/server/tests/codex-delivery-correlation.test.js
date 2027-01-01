@@ -39,8 +39,8 @@ for (const knownB of [false, true]) {
     const b = h.send('B')
     if (knownB) { h.rpcs[1].resolve({ turn: { id: 'native-B' } }); await b }
     h.note('item/agentMessage/delta', 'native-A', { delta: 'late A' })
-    // Attribution is #10352; this change only prevents false delivery evidence.
-    assert.equal(h.starts[0].clientMessageId, undefined)
+    if (knownB) assert.equal(h.starts.length, 0, 'a different native id cannot open B’s stream')
+    else assert.equal(h.starts[0].clientMessageId, undefined)
   })
 }
 for (const source of ['delta', 'final text']) {

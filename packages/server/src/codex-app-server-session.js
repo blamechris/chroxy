@@ -1880,21 +1880,18 @@ export class CodexAppServerSession extends BaseSession {
    * it is compared here, when the notification arrives. A notification with no
    * turn id is not filtered (it is read as the open turn, as before), and
    * neither is one naming a turn when the open turn's id is not known yet and
-   * no abandoned turn matches it. Known residual: if an abandoned turn's id is
-   * never known and the open turn's id is not known yet either, that turn's
-   * completion still ends the open one; nothing names it.
+   * no abandoned turn matches it. #10352: before identification a lost reply
+   * or an evicted id can still leave attribution ambiguous. This filter does
+   * not infer how a followed turn ended from another turn's completion.
    * Returns true when the notification is consumed.
    */
   _isOtherTurnStraggler(method, params, turnId) {
     const t = this._activeTurn
     if (t.turnId === turnId) return false
-    const abandoned = this._abandonedNativeTurns.find((a) => a !== t && a.turnId === turnId)
-    const isAbandoned = !!abandoned
+    // A known mismatch is enough to keep text, tools and retry timers separate.
+    // Without an id for the open turn, only a tracked abandonment proves this.
+    if (!t.turnId && !this._abandonedNativeTurns.some(a => a !== t && a.turnId === turnId)) return false
     const terminalError = method === 'error' && !this._codexWillRetry(params, this._errorPayload(params))
-    // An unfamiliar id is only a straggler for a turn end (`turn/completed` or a
-    // terminal `error`), and only once the open turn's own id is known to differ
-    // from it. A transient error or any other notification naming one is not.
-    if (!isAbandoned && !(t.turnId && (method === 'turn/completed' || terminalError))) return false
     const tlog = this._log || log
     // A terminal `error` ends its turn: the `turn/completed` that follows is a
     // straggler too.
