@@ -1796,6 +1796,13 @@ function truncateInput(input: Record<string, unknown>): string {
 // Session notification helper
 // ---------------------------------------------------------------------------
 
+type SessionNotificationDetails = {
+  tool?: string;
+  description?: string;
+  inputPreview?: string;
+  interrupted?: boolean;
+};
+
 /**
  * Push a notification for a background session event.
  * Deduplicates by (sessionId, eventType) — replaces existing rather than stacking.
@@ -1805,7 +1812,7 @@ function pushSessionNotification(
   eventType: SessionNotification['eventType'],
   message: string,
   requestId?: string,
-  extra?: { tool?: string; description?: string; inputPreview?: string; interrupted?: boolean },
+  extra?: SessionNotificationDetails,
 ): void {
   const state = getStore().getState();
   if (sessionId === state.activeSessionId) return;
