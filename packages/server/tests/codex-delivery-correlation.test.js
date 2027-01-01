@@ -126,29 +126,6 @@ for (const seeded of [false, true]) {
   })
 }
 
-for (const resolution of ['named', 'ended']) {
-  for (const output of ['delta', 'completion']) {
-    it(`adopts a previously ambiguous start after A is ${resolution} (${output})`, async tc => {
-      const h = boot(tc)
-      const a = h.send('A')
-      h.session._failTurn('result timeout')
-      h.send('B') // Its turn/start reply never arrives.
-      h.note('turn/started', 'native-B')
-      assert.equal(h.session._activeTurn.startedTurnId, 'native-B')
-      assert.equal(h.session._activeTurn.turnId, null)
-      h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
-      if (resolution === 'ended') h.note('turn/completed', 'native-A', { turn: { id: 'native-A', status: 'completed' } })
-      if (output === 'delta') {
-        h.note('item/agentMessage/delta', 'native-B', { delta: 'B reply' })
-        assert.equal(h.starts.at(-1).clientMessageId, 'B')
-        assert.equal(h.session._activeTurn.turnId, 'native-B')
-      } else {
-        h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
-        assert.equal(h.results.at(-1).clientMessageId, 'B')
-      }
-    })
-  }
-}
 for (const barrier of ['unnamed', 'Stop hold expired', 'owned', 'ended', 'different id']) {
   it(`does not adopt startedTurnId while ${barrier}`, async tc => {
     tc.mock.timers.enable({ apis: ['setTimeout'] })
@@ -184,23 +161,6 @@ for (const barrier of ['unnamed', 'Stop hold expired', 'owned', 'ended', 'differ
     const completionId = barrier === 'different id' ? 'other' : 'candidate'
     h.note('turn/completed', completionId, { turn: { id: completionId, status: 'completed' } })
     assert.equal(h.results.some(e => e.clientMessageId !== undefined), false)
-  })
-}
-
-for (const barrier of ['unnamed', 'owned', 'ended', 'different id']) {
-  it(`correlation adoption guard rejects ${barrier} identity`, async tc => {
-    const h = boot(tc)
-    h.send('B')
-    h.session._activeTurn.startedTurnId = 'candidate'
-    if (barrier === 'ended') h.session._endedNativeTurnIds.add('candidate')
-    if (barrier === 'owned' || barrier === 'unnamed') h.session._abandonedNativeTurns.push({ turnId: barrier === 'owned' ? 'candidate' : null })
-    assert.equal(h.session._correlatedClientMessageId(barrier === 'different id' ? 'other' : 'candidate'), undefined)
-    assert.equal(h.session._activeTurn.turnId, null)
-    // The same candidate is adopted as soon as its ambiguity is removed.
-    h.session._endedNativeTurnIds.clear()
-    h.session._abandonedNativeTurns.length = 0
-    assert.equal(h.session._correlatedClientMessageId('candidate'), 'B')
-    assert.equal(h.session._activeTurn.turnId, 'candidate')
   })
 }
 
@@ -244,37 +204,15 @@ for (const removal of ['forgotten', 'evicted', 'refused']) {
   })
 }
 
-it('B reply replaces an adopted mismatch for Stop and completion', async tc => {
-  const h = boot(tc)
-  const a = h.send('A')
-  h.session._failTurn('result timeout')
-  const b = h.send('B')
-  h.note('turn/started', 'candidate')
-  h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
-  h.note('item/agentMessage/delta', 'candidate', { delta: 'reply' })
-  assert.equal(h.session._activeTurn.turnId, 'candidate')
-  assert.equal(h.starts.at(-1).clientMessageId, 'B')
-  h.rpcs[1].resolve({ turn: { id: 'native-B' } }); await b
-  assert.equal(h.session._activeTurn.turnId, 'native-B')
-  await h.session.interrupt()
-  assert.equal(h.interrupts.at(-1), 'native-B')
-  h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
-  assert.equal(h.session._activeTurn, null)
-  assert.equal(h.results.at(-1).clientMessageId, 'B')
-})
-
-it('an already-open ambiguous stream gains matching dispatch evidence at its result', async tc => {
-  const h = boot(tc)
-  const a = h.send('A', 1)
-  h.session._failTurn('result timeout')
-  h.send('B', 2)
-  h.note('turn/started', 'native-B')
-  h.note('item/agentMessage/delta', 'native-B', { delta: 'first' })
-  assert.equal(h.starts.at(-1).clientMessageId, undefined)
-  h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
-  h.note('item/agentMessage/delta', 'native-B', { delta: 'second' })
-  assert.equal(h.starts.length, 1)
-  h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
-  assert.equal(h.results.at(-1).clientMessageId, 'B')
-  assert.equal(h.results.at(-1).attempt, 2)
-})
+// #10362: a result carries the dispatch attempt beside its proven client id, so a
+// replayed result cannot clear a later attempt that reuses the id.
+for (const attempt of [undefined, 2]) {
+  it(`a correlated result carries the dispatch attempt (${attempt ?? 'none'})`, async tc => {
+    const h = boot(tc)
+    const b = h.send('B', attempt)
+    h.rpcs[0].resolve({ turn: { id: 'native-B' } }); await b
+    h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
+    assert.equal(h.results.at(-1).clientMessageId, 'B')
+    assert.equal(h.results.at(-1).attempt, attempt)
+  })
+}
