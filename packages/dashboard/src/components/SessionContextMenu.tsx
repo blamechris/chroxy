@@ -160,12 +160,12 @@ export function SessionContextMenu({
     const first = itemRefs.current[0]
     if (first) first.focus()
     return () => {
-      // A newly opened modal may already have taken focus (#10341). A menu
-      // opened inside the top modal can still return focus to its trigger.
+      // Leave focus in Shortcut Help once it has moved there (#10341).
+      // A Close dialog can already be mounted but still need the tab
+      // focused here so its opening effect captures the right return target.
       const top = getTopmostOverlay()
-      if (previouslyFocused?.isConnected && (!top || top.contains(previouslyFocused))) {
-        previouslyFocused.focus()
-      }
+      if (top?.contains(document.activeElement) && !top.contains(previouslyFocused)) return
+      if (previouslyFocused?.isConnected) previouslyFocused.focus()
     }
     // Intentionally empty deps — we want this to run once on mount, with
     // the cleanup running once on unmount. x/y changes don't re-focus.
