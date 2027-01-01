@@ -14,6 +14,11 @@ mock.module('../src/byok-mcp-config.js', {
       saved.set(input.scope + '/' + input.name, input.config.command)
       return plan(input)
     },
+    removeMcpServerFromConfig({ scope, name }) {
+      return { ok: true, found: saved.delete(scope + '/' + name) }
+    },
+    // The removal fixture removes its only saved definition before re-adding.
+    discoverMcpServerSpecs: () => ({ servers: [] }),
   },
 })
 const { ClaudeByokSession } = await import('../src/byok-session.js')
@@ -44,7 +49,8 @@ function fixture() {
     requestId: scope + '/' + name, name, scope, config: { command: 'stub-' + scope },
   })
   const disable = (server) => request('set_mcp_server_enabled', { requestId: 'toggle', server, enabled: false })
-  return { session, fleet, lists, errors, serializeState, add, disable }
+  const remove = name => request('remove_mcp_server', { requestId: 'remove', name, scope: 'user' })
+  return { session, fleet, lists, errors, serializeState, add, disable, remove }
 }
 
 for (const partial of [false, true]) {
@@ -113,7 +119,8 @@ it('#10307 a successfully attached but failed client stays visible', async () =>
   assert.deepEqual(lists.at(-1).map(s => [s.name, s.status]), [['target', 'failed']])
 })
 
-it('#10307 a failed predecessor removal is not retried as attachment cleanup', async () => {
+it('#10307 a failed predecessor removal is not retried as attachment cleanup', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const { session, fleet, lists, errors, add } = fixture()
   await add('target')
   const original = fleet.clients[0]
@@ -121,6 +128,10 @@ it('#10307 a failed predecessor removal is not retried as attachment cleanup', a
   await add('target', 'project')
   assert.equal(fleet.removeServer.mock.callCount(), 1)
   assert.equal(fleet.clients[0], original)
+  assert.equal(errors[0].requestId, 'project/target')
+  assert.equal(lists.length, 1, 'the original row must not acknowledge the failed replacement')
+  t.mock.timers.tick(25)
+  assert.equal(lists.length, 2)
   assert.deepEqual(lists.at(-1).map(s => s.scope), ['user'])
   assert.deepEqual(session.mcpServers.map(s => s.command), ['stub-user'])
   assert.equal(saved.get('project/target'), 'stub-project')
@@ -128,7 +139,8 @@ it('#10307 a failed predecessor removal is not retried as attachment cleanup', a
 })
 
 for (const rejected of [false, true]) {
-  it(`#10307 shutdown timeout with a ${rejected ? 'rejected' : 'listed'} deferred replacement`, async () => {
+  it(`#10307 shutdown timeout with a ${rejected ? 'rejected' : 'listed'} deferred replacement`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
     const { session, fleet, lists, errors, add } = fixture()
     const timeout = Object.assign(new Error('target shutdown timed out'), { code: 'MCP_SHUTDOWN_TIMEOUT' })
     fleet._removalFailures.set('target', timeout)
@@ -137,6 +149,8 @@ for (const rejected of [false, true]) {
     assert.equal(saved.get('user/target'), 'stub-user')
     assert.deepEqual(fleet.clients, [])
     assert.deepEqual(session.mcpServers.map(s => s.name), rejected ? [] : ['target'])
+    if (!rejected) assert.equal(lists.length, 0, 'report the failure before the blocked row')
+    t.mock.timers.tick(25)
     assert.deepEqual(lists.at(-1), fleet.getServerStatuses())
     if (!rejected) assert.match(lists.at(-1)[0].status, /blocked/)
     assert.equal(errors.length, 1)
@@ -224,6 +238,90 @@ it('#10307 a pending fleet attachment wins the slot before a newer add can attac
   assert.equal(lists.length, 1, 'a same-name broadcast before the error would acknowledge the refused add')
   t.mock.timers.tick(25)
   assert.deepEqual(lists.map(rows => rows[0].scope), ['user', 'user'])
+})
+
+for (const delayed of [false, true]) {
+  it(`#10379 a restored definition cannot revive its superseded add (${delayed ? 'delayed' : 'immediate'} start)`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { session, fleet, lists, errors, add, disable } = fixture()
+    const start = Promise.withResolvers()
+    const attach = fleet.addServer.bind(fleet)
+    let predecessor, release
+    // Force a second teardown just as the first handler reaches addServer.
+    // Ordinary overlapping adds above wait in removeServer instead.
+    fleet.addServer = (cfg, opts) => {
+      fleet.addServer = attach
+      predecessor = attach({ name: 'target' })
+      release = holdShutdown(fleet)
+      if (delayed) {
+        const make = fleet._makeClient
+        fleet._makeClient = cfg => ({ ...make(cfg), start: () => start.promise })
+      }
+      return attach(cfg, opts)
+    }
+    const first = add('target')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await predecessor).added, true)
+    const original = session._mcpServerConfigs[0]
+    const second = add('target', 'project')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(original && session._mcpServerConfigs[0] !== original)
+    assert.equal(fleet.clients.length, 0)
+
+    await release()
+    await second
+    assert.deepEqual(errors.map(e => [e.requestId, e.code]), [['project/target', 'MCP_SERVER_ADD_NOT_APPLIED']])
+    assert.ok(session._mcpServerConfigs[0] === original)
+    assert.equal(lists.length, 0, 'a matching row would already have acknowledged the failed add')
+    t.mock.timers.tick(25)
+    assert.deepEqual(lists.map(rows => rows.map(s => s.scope)), [['user']])
+    start.resolve()
+    await first
+    assert.equal(lists.length, 1, 'late completion must not publish a second row')
+    assert.equal(fleet.clients.length, 1)
+    assert.deepEqual([...saved.keys()], ['user/target', 'project/target'])
+    await disable('target')
+    assert.equal(lists.at(-1)[0].status, 'disabled', 'later updates still reach the dashboard')
+  })
+}
+
+for (const reAdd of [false, true]) {
+  it(`#10379 a shutdown timeout reports the failed ${reAdd ? 're-add' : 'replacement'} before the blocked row`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { session, fleet, lists, errors, add, remove } = fixture()
+    fleet.on('state', () => session._scheduleMcpServersEmit())
+    await add('target')
+    const shutdown = Promise.withResolvers()
+    fleet.clients[0].destroy = () => shutdown.promise
+    const pending = reAdd ? [remove('target'), add('target')] : []
+    pending.push(add('target', 'project'))
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(fleet._removeTimeoutMs)
+    await Promise.all(pending)
+    assert.deepEqual(errors.filter(e => e.requestId === 'project/target').map(e => e.code), ['MCP_SERVER_ADD_NOT_APPLIED'])
+    assert.equal(lists.length, 1, 'only the initial add has published')
+    t.mock.timers.tick(25)
+    assert.equal(lists.length, 2)
+    assert.match(lists.at(-1)[0].status, /blocked/)
+    assert.equal(fleet.clients.length, 0)
+    shutdown.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(25)
+    assert.deepEqual(lists.at(-1).map(s => [s.scope, s.status]), [['project', 'connected']])
+    assert.equal(fleet.clients.length, 1)
+  })
+}
+
+it('#10379 adding a different name does not supersede a pending add', async () => {
+  const { fleet, lists, errors, add } = fixture()
+  await fleet.addServer({ name: 'target' })
+  const release = holdShutdown(fleet)
+  const pending = add('target')
+  await add('other')
+  await release()
+  await pending
+  assert.deepEqual(errors, [])
+  assert.deepEqual(lists.map(rows => rows.map(s => s.name)), [['other'], ['target', 'other']])
 })
 
 it('#10307 a late older completion cannot undo a newer attachment', { timeout: 5000 }, async () => {
