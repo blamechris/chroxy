@@ -21,13 +21,8 @@ import { TokenManager } from '../src/token-manager.js'
  *      reach `writeFileRestricted` with `durable: true`; a routine `'scheduled'`
  *      rotation is fail-safe and must stay non-durable.
  *
- *   2. The outer `isKeychainAvailable()` guard. `keychain.setToken()` RETURNS
- *      SILENTLY when the keychain is unavailable (keychain.js: `if
- *      (!isKeychainAvailable()) return`) — no throw, no boolean. Without the
- *      outer guard the callback would call it, write NOTHING anywhere, and
- *      resolve as success: a revoke acked for a write that never happened. The
- *      keychain stub below reproduces that silent-return contract exactly, so
- *      deleting the guard makes these tests go red instead of staying green.
+ *   2. Storage selection. An unavailable keychain or an unconfirmed save uses
+ *      the file fallback. A confirmed keychain save removes the file token.
  *
  *   3. The seams' DEFAULTS. Injecting all of them pins the callback's shape and
  *      none of the wiring `startServer` actually runs, so the last block drives
@@ -56,6 +51,7 @@ function spies({ keychainAvailable, setTokenBehaviour = 'ok', writeResult = { du
         if (!available()) return
         keychainWrites.push(token)
       },
+      _getToken: () => keychainWrites.at(-1),
       _write: (file, body, opts) => {
         // Boxed so a FALSY non-Error (`null`, `undefined`, `''`) is expressible —
         // those are precisely the values that break a bare `err.message`.
@@ -107,14 +103,14 @@ describe('token onPersist callback (#7055)', () => {
   })
 
   describe('keychain limb', () => {
-    it('an available keychain takes the token and the config file is left alone', () => {
+    it('an available keychain takes the token and removes the config file token', () => {
       const s = spies({ keychainAvailable: true })
       buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'revoke' })
 
       assert.deepEqual(s.keychainWrites, ['new-token'])
-      assert.equal(s.fileWrites.length, 0, 'the keychain owns the token when it is available')
-      assert.equal(JSON.parse(readFileSync(configFile, 'utf-8')).apiToken, 'old-token',
-        'and config.json is not rewritten behind the keychain')
+      assert.equal(s.fileWrites.length, 1)
+      assert.equal(Object.hasOwn(JSON.parse(s.fileWrites[0].body), 'apiToken'), false)
+      assert.equal(s.fileWrites[0].opts.durable, true)
     })
 
     it('a keychain write FAILURE falls back to the config file and still reports success', () => {
@@ -131,10 +127,7 @@ describe('token onPersist callback (#7055)', () => {
     })
 
     it('an UNAVAILABLE keychain never resolves on a write that went nowhere', () => {
-      // The whole point: `_setToken` here silently no-ops when unavailable, just
-      // like the real one. If the outer availability guard is removed, the
-      // callback calls it, nothing is stored ANYWHERE, and it still returns
-      // cleanly — a revoke acked for a write that never happened.
+      // The fake setter follows the real unavailable-keychain return value.
       const s = spies({ keychainAvailable: false })
       buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'revoke' })
 
@@ -269,7 +262,7 @@ describe('token onPersist callback (#7055)', () => {
       }
     })
 
-    it('a defaulted keychain limb returns SILENTLY and stores nothing when the keychain is unavailable', () => {
+    it('an unconfirmed keychain save falls back to the config file', () => {
       // Force the availability probe true while leaving `_setToken` defaulted:
       // the REAL setToken re-checks availability itself and returns without
       // throwing and without storing anything. That silent-return is the premise
@@ -286,8 +279,8 @@ describe('token onPersist callback (#7055)', () => {
         () => buildTokenPersistCallback({ configFile, _isKeychainAvailable: () => true })('never-stored', { reason: 'revoke' }),
         'the real setToken does not signal failure — no throw, no boolean',
       )
-      assert.equal(JSON.parse(readFileSync(configFile, 'utf-8')).apiToken, 'old-token',
-        'nothing reached the keychain and nothing reached the file: a revoke that would have acked a write that never happened, which is what the outer guard prevents')
+      assert.equal(JSON.parse(readFileSync(configFile, 'utf-8')).apiToken, 'never-stored',
+        'the file contains the token when the keychain save cannot be confirmed')
     })
   })
 })

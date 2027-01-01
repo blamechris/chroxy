@@ -351,7 +351,7 @@ describe('discovery ownership wiring', () => {
 
   it('runs the actual forked child entry with display startup, refresh and rotation IPC', async () => {
     const s = setup()
-    s._apiToken = 'forked-test-token'
+    s._explicitApiToken = 'forked-test-token'
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ apiToken: 'forked-test-token', port: 54321, externalUrl: 'https://child-endpoint.example', host: '127.0.0.1', noEncrypt: true, orphanReap: { enabled: false }, sessionCi: { watch: false } }))
     s._fork = (script, args, opts) => fork(script, args, {
       ...opts,
@@ -477,7 +477,7 @@ describe('discovery ownership wiring', () => {
     assert.ok(!warnings[0].includes('token'))
   })
 
-  it('new parent takes only pairing metadata from old child records', async () => {
+  it('new parent takes the token and pairing metadata from old child records', async () => {
     const s = setup()
     await s.start()
     const child = s._child
@@ -487,8 +487,8 @@ describe('discovery ownership wiring', () => {
       connectionUrl: `chroxy://localhost:1?${query}`,
     })
     const check = (query) => {
-      assert.equal(s._apiToken, 'initial-test-token', 'legacy discovery cannot update the credential cache')
-      assert.equal(read().apiToken, 'initial-test-token', 'published token stays authoritative')
+      assert.equal(s._apiToken, 'legacy-frozen-token')
+      assert.equal(read().apiToken, 'legacy-frozen-token')
       assert.equal(read().pid, process.pid)
       assert.equal(read().port, 54321)
       assert.equal(read().wsUrl, 'wss://public.example')
@@ -503,7 +503,7 @@ describe('discovery ownership wiring', () => {
     check('pair=NEWPAIR&idk=next-identity')
     legacy('token=legacy-frozen-token')
     await until(() => read().pid === process.pid)
-    check('token=initial-test-token')
+    check('token=legacy-frozen-token')
   })
 
   it('recovery consumes a pending legacy refresh before the poll advances', async () => {
@@ -517,8 +517,8 @@ describe('discovery ownership wiring', () => {
     // Recovery resumes on a microtask, before any interval can run.
     await Promise.resolve()
     assert.equal(read().connectionUrl, 'chroxy://recovered.example?pair=NEWPAIR&idk=identity')
-    assert.equal(read().apiToken, 'initial-test-token')
-    assert.equal(s._apiToken, 'initial-test-token')
+    assert.equal(read().apiToken, 'legacy-frozen-token')
+    assert.equal(s._apiToken, 'legacy-frozen-token')
   })
 
   for (const event of ['exit', 'shutdown', 'replacement']) {

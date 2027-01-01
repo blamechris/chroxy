@@ -1774,6 +1774,8 @@ export function validateConfig(config, verbose = false) {
   }
 }
 
+export const API_TOKEN_EXPLICIT = Symbol('apiTokenExplicit')
+
 /**
  * Merge configuration from multiple sources with proper precedence.
  *
@@ -1843,6 +1845,9 @@ export function mergeConfig({ fileConfig = {}, cliOverrides = {}, defaults = {},
     }
   }
 
+  Object.defineProperty(merged, API_TOKEN_EXPLICIT, {
+    value: sources.apiToken === 'CLI' || sources.apiToken === 'ENV',
+  })
   return merged
 }
 
