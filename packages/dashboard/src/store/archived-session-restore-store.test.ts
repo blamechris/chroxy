@@ -12,6 +12,8 @@
  *   - a socket drop clears the pending marker (its reply can never arrive).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { createElement } from 'react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 
 const lsStore: Record<string, string> = {}
 const localStorageMock = {
@@ -30,6 +32,8 @@ const { useConnectionStore } = await import('./connection')
 const { handleMessage, stopHeartbeat, clearDeltaBuffers, clearPermissionSplits, resetReplayFlags } =
   await import('./message-handler')
 const { createEmptyInFlightMarkers } = await import('./utils')
+const { ArchivedSessionsSection } = await import('../components/ArchivedSessionsSection')
+const { SidebarArchivedSection } = await import('../components/SidebarArchivedSection')
 
 type State = ReturnType<typeof useConnectionStore.getState>
 
@@ -48,6 +52,7 @@ beforeEach(() => {
   useConnectionStore.setState({
     archivedSessions: null,
     archivedSessionsLoading: false,
+    archivedSessionHistories: {},
     restoringArchiveIds: new Set<string>(),
     archiveRestoreResults: {},
     sessions: [{ sessionId: 'live-1', name: 'S', cwd: '/w' }],
@@ -57,7 +62,7 @@ beforeEach(() => {
     socket,
   } as unknown as Partial<State>)
 })
-afterEach(() => { stopHeartbeat() })
+afterEach(() => { cleanup(); stopHeartbeat() })
 
 describe('restoreArchivedSession', () => {
   it('sends one restore_archived_session frame with the mode and marks the record pending', () => {
@@ -116,6 +121,42 @@ describe('restore_archived_session_result', () => {
     expect(get().restoringArchiveIds.has(A)).toBe(false)
     expect(get().archiveRestoreResults[A]).toMatchObject({ ok: false, code: 'ARCHIVE_RESTORE_LOCATOR_MISSING', message: 'no transcript' })
     expect(sent.some((m) => m.type === 'switch_session')).toBe(false)
+  })
+
+  it.each(['native', 'new_thread'])('a missing folder after listing rules out both modes on both surfaces (%s)', (mode) => {
+    const reason = 'The directory this session ran in no longer exists.'
+    const row = {
+      archiveId: A, sessionId: 'sid', name: 'Example', cwd: '/example', reason: 'closed',
+      provider: 'claude', model: null, archivedAt: 1, lastActivityAt: 1, createdAt: 1, historyLength: 1, bytes: 32,
+    }
+    const list = (available: boolean) => receive({
+      type: 'archived_sessions_list', generatedAt: '2026-10-01T00:00:00Z',
+      policy: { enabled: true, maxEntries: 200, maxAgeDays: 30, maxMegabytes: 256 },
+      sessions: [{ ...row, restore: available
+        ? { native: true, newThread: true }
+        : { native: false, newThread: false, nativeReason: reason, newThreadReason: reason } }],
+    })
+    list(true)
+    render(createElement(ArchivedSessionsSection))
+    const name = mode === 'native' ? 'Resume archived session Example' : 'Continue archived session Example as a new thread'
+    fireEvent.click(screen.getByRole('button', { name }))
+    expect(sent).toEqual([{ type: 'restore_archived_session', archiveId: A, mode }])
+    act(() => result({ ok: false, mode, sessionId: undefined, code: 'ARCHIVE_RESTORE_CWD_MISSING', message: reason }))
+    expect(get().archiveRestoreResults[A]?.code).toBe('ARCHIVE_RESTORE_CWD_MISSING')
+    const guidance = 'The original folder is missing, so neither restore option is available.'
+    expect(screen.getByTestId(`archived-restore-result-${A}`).textContent).toBe(guidance)
+
+    act(() => list(false))
+    fireEvent.click(screen.getByRole('button', { name: 'View history for Example' }))
+    expect(sent[sent.length - 1]).toMatchObject({ type: 'get_archived_session_history', archiveId: A })
+    act(() => receive({
+      type: 'archived_session_history', archiveId: A, ok: true, total: 1, offset: 0,
+      entries: [{ type: 'message', messageType: 'response', content: 'Example reply' }],
+    }))
+    render(createElement(SidebarArchivedSection))
+    fireEvent.click(screen.getByTestId('sidebar-archived-toggle'))
+    expect(screen.getByTestId(`sidebar-archived-restore-result-${A}`).textContent).toBe(guidance)
+    expect(screen.getAllByText('Example reply')).toHaveLength(2)
   })
 
   it('a refusal settles the marker but does not re-ask for a list that would be refused too', () => {
