@@ -29,6 +29,7 @@ export function createEmptySessionState(): SessionState {
     folderTrust: null,
     folderTrustPendingRequestId: null,
     folderTrustError: null,
+    folderTrustNotice: null,
   };
 }
 

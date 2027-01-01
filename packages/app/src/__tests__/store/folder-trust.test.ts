@@ -376,3 +376,94 @@ describe('session removal', () => {
     expect(Object.keys(useConnectionStore.getState().sessionStates)).toEqual(['s1']);
   });
 });
+
+describe('worktree trust requests (#10311)', () => {
+  const COPY = 'c'.repeat(64);
+  const MAIN_DIGEST = 'd'.repeat(64);
+  const MAIN_COPY = 'e'.repeat(64);
+
+  it('keeps the new fields on the entry', () => {
+    seed({ s1: {} });
+    handle({
+      ...untrustedFrame('s1'), copyDigest: COPY, copyOf: '/repo/main',
+      copyMismatch: { reason: 'approval_stale', files: [], count: 0 },
+    });
+    expect(session('s1').folderTrust).toMatchObject({ copyDigest: COPY, copyOf: '/repo/main', copyMismatch: { reason: 'approval_stale' } });
+  });
+
+  it('sends the reviewed digest with the reviewed copy digest, and no path', async () => {
+    await openSocket();
+    seed({ s1: {} });
+    expect(useConnectionStore.getState().trustFolder('s1', DIGEST, { copyDigest: COPY })).toBe(true);
+    const sent = lastSent();
+    expect(sent).toEqual({ type: 'trust_folder', sessionId: 's1', requestId: sent.requestId, digest: DIGEST, copyDigest: COPY });
+  });
+
+  it('approves main with main\'s own pair and the main target', async () => {
+    await openSocket();
+    seed({ s1: {} });
+    expect(useConnectionStore.getState().trustFolder('s1', MAIN_DIGEST, { copyDigest: MAIN_COPY, target: 'main' })).toBe(true);
+    const sent = lastSent();
+    expect(sent).toEqual({ type: 'trust_folder', sessionId: 's1', requestId: sent.requestId, digest: MAIN_DIGEST, copyDigest: MAIN_COPY, target: 'main' });
+  });
+
+  it('a plain approval is exactly what an older server expects', async () => {
+    await openSocket();
+    seed({ s1: {} });
+    useConnectionStore.getState().trustFolder('s1', DIGEST);
+    expect(Object.keys(lastSent()).sort()).toEqual(['digest', 'requestId', 'sessionId', 'type']);
+  });
+
+  it('untrust sends the scope: copy for the worktree, main (with target main) for the main folder', async () => {
+    await openSocket();
+    seed({ s1: {} });
+    expect(useConnectionStore.getState().untrustFolder('s1', 'copy')).toBe(true);
+    let sent = lastSent();
+    expect(sent).toEqual({ type: 'untrust_folder', sessionId: 's1', requestId: sent.requestId, scope: 'copy' });
+    handle({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', requestId: sent.requestId });
+    expect(useConnectionStore.getState().untrustFolder('s1', 'main')).toBe(true);
+    sent = lastSent();
+    expect(sent).toEqual({ type: 'untrust_folder', sessionId: 's1', requestId: sent.requestId, scope: 'main', target: 'main' });
+  });
+
+  it('an untrust without a scope is exactly what an older server expects', async () => {
+    await openSocket();
+    seed({ s1: {} });
+    useConnectionStore.getState().untrustFolder('s1');
+    expect(Object.keys(lastSent()).sort()).toEqual(['requestId', 'sessionId', 'type']);
+  });
+
+  it('keeps the worktrees that stay approved (one per line) after stopping trust in main, until the next attempt', async () => {
+    await openSocket();
+    seed({ s1: {} });
+    useConnectionStore.getState().untrustFolder('s1', 'main');
+    handle({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: ['/w/a', '/w/b'], requestId: lastSent().requestId });
+    expect(session('s1').folderTrustNotice?.text).toBe('2 worktrees keep their own approval:\n/w/a\n/w/b');
+    // The frame that follows the change, and frames of the same state, do not end it.
+    handle({ ...untrustedFrame('s1') });
+    handle({ ...untrustedFrame('s1') });
+    expect(session('s1').folderTrustNotice).not.toBeNull();
+    useConnectionStore.getState().untrustFolder('s1');
+    expect(session('s1').folderTrustNotice).toBeNull();
+  });
+
+  it('a later frame that changes the status or via ends the note', () => {
+    for (const next of [{ status: 'trusted' }, { via: 'copy' }]) {
+      seed({ s1: { folderTrustPendingRequestId: 'r1' } });
+      handle({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: ['/w/a'], requestId: 'r1' });
+      handle({ ...untrustedFrame('s1') });
+      expect(session('s1').folderTrustNotice).not.toBeNull();
+      handle({ ...untrustedFrame('s1'), ...next });
+      expect(session('s1').folderTrustNotice).toBeNull();
+    }
+  });
+
+  it('says nothing about worktrees when none are listed or the reply failed', () => {
+    seed({ s1: { folderTrustPendingRequestId: 'r1' } });
+    handle({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: [], requestId: 'r1' });
+    expect(session('s1').folderTrustNotice).toBeNull();
+    seed({ s1: { folderTrustPendingRequestId: 'r2' } });
+    handle({ type: 'folder_trust_result', sessionId: 's1', ok: false, status: 'trusted', directWorktrees: ['/w/a'], requestId: 'r2', error: 'nope' });
+    expect(session('s1').folderTrustNotice).toBeNull();
+  });
+});

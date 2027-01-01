@@ -39,6 +39,7 @@ function resetSlice(socket: unknown = null) {
     folderTrust: {},
     folderTrustPending: {},
     folderTrustError: {},
+    folderTrustNotice: {},
     sessions: [],
     activeSessionId: null,
     sessionStates: {},
@@ -178,5 +179,86 @@ describe('folder_trust_result', () => {
     expect(get().folderTrustError.s1).toBe('The folder changed since it was reviewed')
     expect(get().folderTrustPending.s2).toBeTruthy()
     expect(get().folderTrustError.s2).toBeUndefined()
+  })
+})
+
+describe('worktree trust requests (#10311)', () => {
+  const copyDigest = 'c'.repeat(64)
+  const mainDigest = 'd'.repeat(64)
+  const mainCopyDigest = 'e'.repeat(64)
+  const worktreeFrame = () => receive({
+    type: 'folder_trust_state', sessionId: 's1', status: 'untrusted', summary, digest, copyDigest, appliesFrom: 'restart',
+    copyOf: '/repo/main', copyMismatch: { reason: 'approval_stale', files: [], count: 0 },
+    mainReview: { path: '/repo/main', digest: mainDigest, copyDigest: mainCopyDigest, summary, copySummary: { counts: {}, copyRefusals: [] } },
+  })
+
+  it('keeps the new fields on the entry', () => {
+    worktreeFrame()
+    expect(get().folderTrust.s1).toMatchObject({ copyDigest, copyOf: '/repo/main', copyMismatch: { reason: 'approval_stale' } })
+  })
+
+  it('sends the reviewed digest with the reviewed copy digest, and no path', () => {
+    worktreeFrame()
+    expect(get().trustFolder('s1', digest, { copyDigest })).toBe(true)
+    expect(sent[0]).toEqual({ type: 'trust_folder', sessionId: 's1', requestId: sent[0]!.requestId, digest, copyDigest })
+  })
+
+  it('never pairs a reviewed digest with the LATEST copy digest', () => {
+    worktreeFrame()
+    expect(get().trustFolder('s1', digest)).toBe(true)
+    expect(sent[0]).toEqual({ type: 'trust_folder', sessionId: 's1', requestId: sent[0]!.requestId, digest })
+  })
+
+  it('approves main with main\'s own pair and the main target', () => {
+    worktreeFrame()
+    expect(get().trustFolder('s1', mainDigest, { copyDigest: mainCopyDigest, target: 'main' })).toBe(true)
+    expect(sent[0]).toEqual({ type: 'trust_folder', sessionId: 's1', requestId: sent[0]!.requestId, digest: mainDigest, copyDigest: mainCopyDigest, target: 'main' })
+  })
+
+  it('untrust sends the scope: copy for the worktree, main (with target main) for the main folder', () => {
+    expect(get().untrustFolder('s1', 'copy')).toBe(true)
+    expect(sent[0]).toEqual({ type: 'untrust_folder', sessionId: 's1', requestId: sent[0]!.requestId, scope: 'copy' })
+    receive({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', requestId: sent[0]!.requestId })
+    expect(get().untrustFolder('s1', 'main')).toBe(true)
+    expect(sent[1]).toEqual({ type: 'untrust_folder', sessionId: 's1', requestId: sent[1]!.requestId, scope: 'main', target: 'main' })
+  })
+
+  it('an untrust without a scope is exactly what an older server expects', () => {
+    expect(get().untrustFolder('s1')).toBe(true)
+    expect(Object.keys(sent[0]!).sort()).toEqual(['requestId', 'sessionId', 'type'])
+  })
+
+  it('keeps the worktrees that stay approved (one per line) after stopping trust in main, until the next attempt', () => {
+    expect(get().untrustFolder('s1', 'main')).toBe(true)
+    receive({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: ['/w/a', '/w/b'], requestId: sent[0]!.requestId })
+    expect(get().folderTrustNotice.s1!.text).toBe('2 worktrees keep their own approval:\n/w/a\n/w/b')
+    // The frame that follows the reply (the state change itself) does not end it.
+    receive({ type: 'folder_trust_state', sessionId: 's1', status: 'untrusted', appliesFrom: 'restart' })
+    receive({ type: 'folder_trust_state', sessionId: 's1', status: 'untrusted', appliesFrom: 'restart' })
+    expect(get().folderTrustNotice.s1).toBeDefined()
+    expect(get().untrustFolder('s1')).toBe(true)
+    expect(get().folderTrustNotice.s1).toBeUndefined()
+  })
+
+  it('a later frame that changes the session\'s status or via ends the note', () => {
+    for (const next of [{ status: 'trusted' }, { status: 'untrusted', via: 'copy' }]) {
+      useConnectionStore.setState({ folderTrustNotice: {} } as never)
+      receive({ type: 'folder_trust_state', sessionId: 's1', status: 'untrusted', appliesFrom: 'restart' })
+      get().untrustFolder('s1', 'main')
+      receive({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: ['/w/a'], requestId: sent[sent.length - 1]!.requestId })
+      receive({ type: 'folder_trust_state', sessionId: 's1', status: 'untrusted', appliesFrom: 'restart' })
+      expect(get().folderTrustNotice.s1).toBeDefined()
+      receive({ type: 'folder_trust_state', sessionId: 's1', appliesFrom: 'restart', ...next })
+      expect(get().folderTrustNotice.s1).toBeUndefined()
+    }
+  })
+
+  it('says nothing about worktrees when none are listed or the reply failed', () => {
+    expect(get().untrustFolder('s1', 'main')).toBe(true)
+    receive({ type: 'folder_trust_result', sessionId: 's1', ok: true, status: 'untrusted', directWorktrees: [], requestId: sent[0]!.requestId })
+    expect(get().folderTrustNotice.s1).toBeUndefined()
+    expect(get().untrustFolder('s1', 'main')).toBe(true)
+    receive({ type: 'folder_trust_result', sessionId: 's1', ok: false, status: 'trusted', directWorktrees: ['/w/a'], error: 'nope', requestId: sent[1]!.requestId })
+    expect(get().folderTrustNotice.s1).toBeUndefined()
   })
 })

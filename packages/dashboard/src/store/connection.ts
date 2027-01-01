@@ -93,7 +93,7 @@ import {
 import { armDaemonUpdateWatchdog, clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
 import { afterCreateSent } from './create-failure';
 import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, emptyProviderConnection, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
-import { isSessionStarting, buildFolderTrustRequest, deriveStopDisabledReason, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice } from '@chroxy/store-core';
+import { isSessionStarting, buildFolderTrustRequest, type FolderTrustRequestOptions, deriveStopDisabledReason, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice } from '@chroxy/store-core';
 import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeRequests } from './summarizeRequests';
 import { armSchedulerRequest, failAllSchedulerRequests, SCHEDULER_DISCONNECT_ERROR } from './scheduledTaskRequests';
 import { formatQuestionAnswerSummary } from '../utils/questionAnswerSummary';
@@ -1163,18 +1163,23 @@ function sendFolderTrust(
   type: 'trust_folder' | 'untrust_folder',
   sessionId: string,
   reviewedDigest?: string,
+  options: FolderTrustRequestOptions = {},
 ): boolean {
-  const { socket, folderTrustPending, folderTrustError, folderTrust } = get();
+  const { socket, folderTrustPending, folderTrustError, folderTrustNotice, folderTrust } = get();
   if (!sessionId || !socket || socket.readyState !== WebSocket.OPEN) return false;
   if (folderTrustPending[sessionId]) return false;
   const requestId = `folder-trust-${nextMessageId()}`;
-  // Approval is bound to the snapshot the owner reviewed.
-  const digest = type === 'trust_folder' ? (reviewedDigest ?? folderTrust[sessionId]?.digest) : undefined;
-  const msg = buildFolderTrustRequest(type, sessionId, requestId, digest);
+  // Approval is bound to the snapshot the owner reviewed: its digest and copy digest together.
+  // Without a reviewed digest the latest state's own pair is used.
+  const latest = folderTrust[sessionId];
+  const digest = type === 'trust_folder' ? (reviewedDigest ?? latest?.digest) : undefined;
+  const copyDigest = reviewedDigest === undefined ? latest?.copyDigest : options.copyDigest;
+  const msg = buildFolderTrustRequest(type, sessionId, requestId, digest, { ...options, copyDigest });
   if (!msg) return false;
   if (!wsSend(socket, msg)) return false;
   const { [sessionId]: _cleared, ...errors } = folderTrustError;
-  set({ folderTrustPending: { ...folderTrustPending, [sessionId]: requestId }, folderTrustError: errors });
+  const { [sessionId]: _clearedNotice, ...notices } = folderTrustNotice ?? {};
+  set({ folderTrustPending: { ...folderTrustPending, [sessionId]: requestId }, folderTrustError: errors, folderTrustNotice: notices });
   return true;
 }
 
@@ -1431,6 +1436,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   folderTrust: {},
   folderTrustPending: {},
   folderTrustError: {},
+  folderTrustNotice: {},
   pairingRefreshedCount: 0,
   // #7728 — one roster per provider (see ConnectionState.modelsByProvider).
   modelsByProvider: {},
@@ -2595,8 +2601,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // Per-folder trust for project settings. The message names only the session:
   // the daemon resolves the folder from its own record and answers with
   // `folder_trust_result` (and a fresh `folder_trust_state`).
-  trustFolder: (sessionId: string, digest?: string): boolean => sendFolderTrust(get, set, 'trust_folder', sessionId, digest),
-  untrustFolder: (sessionId: string): boolean => sendFolderTrust(get, set, 'untrust_folder', sessionId),
+  trustFolder: (sessionId: string, digest?: string, options?: FolderTrustRequestOptions): boolean => sendFolderTrust(get, set, 'trust_folder', sessionId, digest, options),
+  untrustFolder: (sessionId: string, scope?: 'copy' | 'main'): boolean =>
+    sendFolderTrust(get, set, 'untrust_folder', sessionId, undefined, scope ? { scope, ...(scope === 'main' ? { target: 'main' as const } : {}) } : {}),
 
   requestByokPoolStatus: (): boolean => {
     const { socket } = get();
@@ -4174,6 +4181,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       folderTrust: {},
       folderTrustPending: {},
       folderTrustError: {},
+      folderTrustNotice: {},
       mcpConfigWarnings: {},
       // #7483 — moved INSIDE these markers, unchanged in behaviour: this clear
       // predates #7470 (it is #5277's) and was already correct here. Its
@@ -4400,6 +4408,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       folderTrust: {},
       folderTrustPending: {},
       folderTrustError: {},
+      folderTrustNotice: {},
       mcpConfigWarnings: {},
       // #7483 — moved inside the markers, behaviour unchanged (see
       // forgetSession above for why).

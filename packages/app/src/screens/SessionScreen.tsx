@@ -524,6 +524,10 @@ export function SessionScreen() {
     const id = s.activeSessionId;
     return id && s.sessionStates[id] ? s.sessionStates[id].folderTrustError : null;
   });
+  const folderTrustNotice = useConnectionStore((s) => {
+    const id = s.activeSessionId;
+    return id && s.sessionStates[id] ? s.sessionStates[id].folderTrustNotice : null;
+  });
   const trustFolder = useConnectionStore((s) => s.trustFolder);
   const untrustFolder = useConnectionStore((s) => s.untrustFolder);
   // #4764 — chroxy-side intervention ring for the active session. Drives the
@@ -1639,8 +1643,11 @@ export function SessionScreen() {
           entry={folderTrust}
           pending={folderTrustPending}
           error={folderTrustError}
-          onTrust={(digest) => trustFolder(activeSessionId!, digest)}
-          onUntrust={() => untrustFolder(activeSessionId!)}
+          notice={folderTrustNotice?.text ?? null}
+          sessionId={activeSessionId}
+          folderPath={activeSession?.cwd ?? undefined}
+          onTrust={(digest, options) => trustFolder(activeSessionId!, digest, options)}
+          onUntrust={(scope) => untrustFolder(activeSessionId!, scope)}
           acknowledged={folderTrustAcknowledged}
           onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
           openRequest={folderTrustOpenRequest}

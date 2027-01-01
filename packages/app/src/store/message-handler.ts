@@ -1,4 +1,4 @@
-import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
+import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, folderTrustEntryFromFrame, folderTrustNoticeFromReply, folderTrustNoticeAfterFrame, findFolderTrustReplySession, findFolderTrustErrorSession, FOLDER_TRUST_FALLBACK_ERROR, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, STOP_NOT_SENT_ID_PREFIX, isStopNotSentNotice, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -4743,7 +4743,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // switch, so a session that appears later gets its entry then.
       const parsed = folderTrustEntryFromFrame(msg as unknown as Parameters<typeof folderTrustEntryFromFrame>[0]);
       if (!parsed) break;
-      updateSession(parsed.sessionId, () => ({ folderTrust: parsed.entry }));
+      // A note about this session's state ends when a later frame changes its status or `via`.
+      updateSession(parsed.sessionId, (ss) => ({
+        folderTrust: parsed.entry,
+        ...(ss.folderTrustNotice ? { folderTrustNotice: folderTrustNoticeAfterFrame(ss.folderTrustNotice, parsed.entry) } : {}),
+      }));
       break;
     }
 
@@ -4753,12 +4757,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // a success clears the last one. Matched by `requestId`, so a reply never
       // settles a newer request of the same session; a reply without one falls back
       // to the session it names.
-      const reply = msg as unknown as { requestId?: string; sessionId?: string; ok?: boolean; error?: string };
+      const reply = msg as unknown as { requestId?: string; sessionId?: string; ok?: boolean; error?: string; directWorktrees?: string[] };
       const settled = findFolderTrustReplySession(trustPendingBySession(), reply);
       if (!settled) break;
       updateSession(settled, () => ({
         folderTrustPendingRequestId: null,
         folderTrustError: reply.ok === true ? null : (reply.error || FOLDER_TRUST_FALLBACK_ERROR),
+        // Stopping trust in a main folder leaves worktrees that were approved on their own: say which.
+        folderTrustNotice: reply.ok === true ? folderTrustNoticeFromReply(reply.directWorktrees) : null,
       }));
       break;
     }
