@@ -1402,6 +1402,12 @@ export function App() {
   const dismissSidebarContextMenu = useCallback(() => {
     setSidebarContextMenu(null)
   }, [])
+  // Close the menu in the same update so its cleanup restores the row
+  // before Help captures its opener. The menu item itself is about to disappear.
+  const setHelpFromShortcut = useCallback<typeof setShortcutHelpOpen>((update) => {
+    dismissSidebarContextMenu()
+    setShortcutHelpOpen(update)
+  }, [dismissSidebarContextMenu, setShortcutHelpOpen])
 
   // #7329: sidebar row → Rename. The inline editor lives in the SessionBar tab,
   // so the sidebar only raises a request (new object per request so renaming
@@ -1552,7 +1558,7 @@ export function App() {
     // #5544 — Cmd+, redirects to the Control Room Settings tab.
     openSettings,
     setShowCreateSession,
-    setShortcutHelpOpen,
+    setShortcutHelpOpen: setHelpFromShortcut,
     handleSwitchSession,
     handleCloseSession,
     handleCopyTranscript,

@@ -21,7 +21,7 @@
  * single `useEffect` that wires the dismiss listeners.
  */
 import { useEffect, useRef, useState } from 'react'
-import { isEscapeConsumed, useModalOverlayCount } from '../hooks/useModalOverlay'
+import { isEscapeConsumed, restoreOpener, useModalOverlayCount } from '../hooks/useModalOverlay'
 
 export interface ContextMenuItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -157,17 +157,12 @@ export function SessionContextMenu({
   // menu pattern and keeps keyboard-only users oriented after Esc.
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null
+    const menu = menuRef.current
     const first = itemRefs.current[0]
     if (first) first.focus()
-    return () => {
-      // Guard against the trigger having been removed from the DOM (the
-      // sidebar row might be unmounted in another effect during the same
-      // render cycle). focus() on a detached node is a no-op but the
-      // `isConnected` check makes the intent explicit.
-      if (previouslyFocused && previouslyFocused.isConnected) {
-        previouslyFocused.focus()
-      }
-    }
+    // A dialog opening in the same update can capture the trigger. Leave
+    // focus alone if a dialog or another control already received it.
+    return () => restoreOpener(previouslyFocused, menu)
     // Intentionally empty deps — we want this to run once on mount, with
     // the cleanup running once on unmount. x/y changes don't re-focus.
     // eslint-disable-next-line react-hooks/exhaustive-deps

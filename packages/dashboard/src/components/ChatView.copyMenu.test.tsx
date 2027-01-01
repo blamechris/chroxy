@@ -542,7 +542,11 @@ describe('runs end at every non-inline boundary (#7363)', () => {
   it('with no layout information, phrasing elements join and others split', async () => {
     show('lead')
     const body = appendToBody('<p>docs/<em>guide</em>.md</p><section>src/a.ts<div>src/b.ts</div></section>')
-    vi.spyOn(window, 'getComputedStyle').mockReturnValue({ display: '' } as CSSStyleDeclaration)
+    const getStyle = window.getComputedStyle.bind(window)
+    const noLayout = document.createElement('span').style
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) =>
+      body.contains(element) ? noLayout : getStyle(element, pseudo),
+    )
     const mid = textNode(body, 'guide')
     pointAtNode(mid, 2)
     rightClick(mid.parentElement!)
