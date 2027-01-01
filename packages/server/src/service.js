@@ -1,5 +1,5 @@
 import { homedir, platform } from 'os'
-import { join, dirname, resolve, win32 as pathWin32 } from 'path'
+import { join, basename, dirname, resolve, win32 as pathWin32 } from 'path'
 import { existsSync, readFileSync, mkdirSync, unlinkSync, readdirSync, writeFileSync, chmodSync, realpathSync, statSync } from 'fs'
 import { writeFileRestricted, isWindows } from './platform.js'
 import { execFileSync } from 'child_process'
@@ -560,17 +560,22 @@ function literalShellWord(word) {
   return value
 }
 
+// Commands that start another program: the word after `exec` is then not Node.js.
+const LAUNCHERS = new Set(['env', 'caffeinate', 'nice', 'nohup', 'sudo', 'arch', 'time', 'timeout'])
+
 export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = {}) {
   let target = null
-  for (const raw of String(content).replace(/\\\r?\n/g, '').split(/\r?\n/)) {
+  const text = String(content).replace(/^[ \t]*#.*$/gm, '').replace(/\\\r?\n/g, '')
+  for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim()
     if (!/^exec\s/.test(line) || /^exec\s+(?:\d*[<>])/.test(line)) continue
     const command = line.replace(/^exec\s+/, '')
-    const first = command.match(/^(?:'[^']*'|"[^"]*"|\\.|[^\s'"])+/)?.[0]
-    const cli = command.match(/\s+((?:'[^']*'|"[^"]*"|[^\s])+)[ \t]+start(?:\s|$)/)?.[1]
-    const nodePath = literalShellWord(first)
-    const chroxyBin = literalShellWord(cli)
-    target = nodePath?.startsWith('/') && chroxyBin ? { nodePath, chroxyBin } : null
+    // Whole shell words, so a space inside a quoted path never splits it.
+    const words = command.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g) || []
+    const start = words.indexOf('start', 2)
+    const nodePath = literalShellWord(words[0])
+    const chroxyBin = start > 0 ? literalShellWord(words[start - 1]) : null
+    target = nodePath?.startsWith('/') && chroxyBin && !LAUNCHERS.has(basename(nodePath)) ? { nodePath, chroxyBin } : null
   }
   return target && (!requireAbsoluteCli || isAbsoluteServiceTarget(target.chroxyBin, 'linux')) ? target : null
 }
@@ -581,10 +586,14 @@ export function parseWindowsWrapperExecTarget(content) {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim()
     if (!line.startsWith('"')) continue
-    const match = line.match(/^"([^"\r\n]+)"(?:[ \t]+--?[a-zA-Z][\w-]*(?:=[\w.:/\\-]+)?)*[ \t]+"([^"\r\n]+)"[ \t]+start(?:[ \t]+--[\w-]+(?:=[\w.:-]+)?)*[ \t]+>>[ \t]+"[^"\r\n]+"[ \t]+2>>[ \t]+"[^"\r\n]+"$/)
-    if (!match || /[%!^]/.test(match[1] + match[2]) ||
-      !isAbsoluteServiceTarget(match[1], 'win32') || !isAbsoluteServiceTarget(match[2], 'win32')) return null
-    return { nodePath: match[1], chroxyBin: match[2] }
+    // Whole words, so Node.js options may take separate or quoted values.
+    const words = line.match(/(?:"[^"]*"|[^\s"])+/g) || []
+    const start = words.indexOf('start', 2)
+    const [nodePath, chroxyBin] = [words[0], words[start - 1]].map((word) => word?.match(/^"([^"%!^]+)"$/)?.[1])
+    const unquoted = line.replace(/"[^"]*"/g, '""')
+    if (start < 0 || !/[ \t]>>[ \t]+""[ \t]+2>>[ \t]+""$/.test(unquoted) || /[&|<%!^]/.test(unquoted) ||
+      !isAbsoluteServiceTarget(nodePath, 'win32') || !isAbsoluteServiceTarget(chroxyBin, 'win32')) return null
+    return { nodePath, chroxyBin }
   }
   return null
 }

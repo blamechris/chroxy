@@ -752,6 +752,23 @@ describe('service', () => {
       }
     })
 
+    it('keeps quoted paths with spaces whole, and never takes a launcher for Node.js', () => {
+      const nodePath = "/Users/o'brien/Library/Application Support/fnm/node"
+      const chroxyBin = '/my tree/cli.js'
+      assert.deepEqual(parseWrapperExecTarget(generateServiceWrapper({ nodePath, chroxyBin, pathValue: '/usr/bin' })), { nodePath, chroxyBin })
+      const expected = { nodePath: '/n/node', chroxyBin: '/x/cli.js' }
+      for (const line of [
+        "exec '/n/node' --require '/a b/p.js' '/x/cli.js' start",
+        'exec /n/node --require "/a b/p.js" /x/cli.js start --no-supervisor',
+        'exec /n/node /x/cli.js start >> /log 2>&1',
+        '# a note ending in a backslash \\\nexec /n/node /x/cli.js start',
+      ]) assert.deepEqual(parseWrapperExecTarget(line), expected, line)
+      assert.deepEqual(parseWrapperExecTarget('exec /n/node /my\\ tree/cli.js start'), { nodePath: '/n/node', chroxyBin: '/my tree/cli.js' })
+      for (const launcher of ['/usr/bin/env node', '/usr/bin/caffeinate -i /n/node', '/usr/bin/nohup /n/node']) {
+        assert.equal(parseWrapperExecTarget(`exec ${launcher} /x/cli.js start`), null, launcher)
+      }
+    })
+
     it('uses the last exec target after shell setup and continued lines', () => {
       for (const settings of [
         'if [ -f x ]; then . x; fi',
@@ -817,7 +834,9 @@ describe('service', () => {
       for (const [nodePath, chroxyBin] of cases) {
         const wrapper = generateWindowsServiceWrapper({ nodePath, chroxyBin })
         assert.deepEqual(parseWindowsWrapperExecTarget(wrapper), { nodePath, chroxyBin })
-        assert.deepEqual(parseWindowsWrapperExecTarget(wrapper.replace(`"${nodePath}" "${chroxyBin}"`, `"${nodePath}" --max-old-space-size=4096 "${chroxyBin}"`)), { nodePath, chroxyBin })
+        for (const option of ['--max-old-space-size=4096', '--require "C:\\my app\\preload.cjs"', '--require="C:\\my app\\preload.cjs"', '-r C:\\preload.cjs']) {
+          assert.deepEqual(parseWindowsWrapperExecTarget(wrapper.replace(`"${nodePath}" "${chroxyBin}"`, () => `"${nodePath}" ${option} "${chroxyBin}"`)), { nodePath, chroxyBin }, option)
+        }
       }
       for (const line of ['"node" "cli.js" start', '"%NODE%" "cli.js" start >> "out" 2>> "err"', '"node" "cli.js" start >> "out" 2>> "err" & shutdown', '"unclosed "cli.js" start >> "out" 2>> "err"']) {
         assert.equal(parseWindowsWrapperExecTarget(line), null, line)
