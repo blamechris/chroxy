@@ -39,6 +39,7 @@ function defaultPidFile() {
 }
 
 const DRAIN_TIMEOUT = 30000
+const PUBLISH_RETRY_MS = 5000
 const RESTART_BACKOFFS = [2000, 2000, 3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000]
 const DEPLOY_CRASH_WINDOW = 60000
 const MAX_DEPLOY_FAILURES = 3
@@ -94,6 +95,8 @@ export class Supervisor extends EventEmitter {
     this._childConnectionInfo = null
     this._legacyDiscoveryWatcher = null
     this._pidPublication = null
+    this._publishRetryTimer = null
+    this._publishRetryMs = PUBLISH_RETRY_MS
     this._tunnel = null
     this._heartbeatInterval = null
     this._currentWsUrl = null
@@ -132,8 +135,10 @@ export class Supervisor extends EventEmitter {
     if (this._legacyDiscoveryWatcher) this._readLegacyDiscovery(this._child)
     const info = this._childConnectionInfo || { apiToken: this._apiToken }
     this._apiToken = info.apiToken
-    // A failed write must not stop the caller: the child is serving either way,
-    // and the next publish tries again.
+    this._publishPid()
+    clearTimeout(this._publishRetryTimer)
+    // A failed write must not stop the caller: the child is serving either way.
+    // The previous record is no longer current, so it goes, and the write is retried.
     try {
       writeConnectionInfo(connectionForEndpoint(info, {
         wsUrl: this._tunnelDegraded ? null : this._currentWsUrl,
@@ -144,24 +149,42 @@ export class Supervisor extends EventEmitter {
         startedAt: new Date(this._metrics.startedAt).toISOString(),
         pid: process.pid,
       }))
+    } catch (err) {
+      this._log.error(`Failed to publish connection info: ${err?.message || err}`)
+      removeConnectionInfo(process.pid)
+      this._publishRetryTimer = setTimeout(() => this._publishDiscovery(), this._publishRetryMs)
+      this._publishRetryTimer.unref?.()
+    }
+  }
+
+  // Writes the PID file unless the one this supervisor wrote is still in place.
+  _publishPid() {
+    try {
+      if (this._ownsPidFile()) return
       mkdirSync(dirname(this._pidFilePath), { recursive: true })
       writeFileRestricted(this._pidFilePath, String(process.pid))
       this._pidPublication = lstatSync(this._pidFilePath, { bigint: true })
     } catch (err) {
-      this._log.error(`Failed to publish connection info: ${err?.message || err}`)
+      this._log.error(`Failed to write PID file ${this._pidFilePath}: ${err?.message || err}`)
     }
   }
 
-  _removeDiscovery() {
-    removeConnectionInfo(process.pid)
+  _ownsPidFile() {
+    const ours = this._pidPublication
+    if (!ours) return false
     try {
       const record = readBoundedFile(this._pidFilePath)
       const stat = lstatSync(this._pidFilePath, { bigint: true })
-      const ours = this._pidPublication
-      if (ours && record.state === 'ok' && record.raw === String(process.pid) &&
-          stat.dev === ours.dev && stat.ino === ours.ino && stat.mtimeNs === ours.mtimeNs) {
-        unlinkSync(this._pidFilePath)
-      }
+      return record.state === 'ok' && record.raw === String(process.pid) &&
+        stat.dev === ours.dev && stat.ino === ours.ino && stat.mtimeNs === ours.mtimeNs
+    } catch { return false }
+  }
+
+  _removeDiscovery() {
+    clearTimeout(this._publishRetryTimer)
+    removeConnectionInfo(process.pid)
+    try {
+      if (this._ownsPidFile()) unlinkSync(this._pidFilePath)
     } catch {}
     this._pidPublication = null
   }
@@ -640,6 +663,7 @@ export class Supervisor extends EventEmitter {
         this._ownsDiscovery = false
         this._legacyDiscoveryWatcher?.()
         this._legacyDiscoveryWatcher = null
+        clearTimeout(this._publishRetryTimer)
         // The PID file stays: this supervisor is still running.
         removeConnectionInfo(process.pid)
         stdoutRl?.close()

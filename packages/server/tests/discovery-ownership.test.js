@@ -2,7 +2,8 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { fork } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, renameSync, mkdirSync, chmodSync } from 'node:fs'
+import fs, { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, renameSync, mkdirSync, chmodSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -199,9 +200,45 @@ describe('discovery ownership wiring', () => {
     s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
     assert.equal(ready, 1)
     assert.equal(s._restartCount, 0)
-    rmSync(conn(), { recursive: true })
-    s._child.emit('message', { type: 'connection_info', info: { apiToken: 'initial-test-token' } })
-    assert.equal(read().pid, process.pid, 'the next publish succeeds')
+    assert.equal(readFileSync(pid(), 'utf8'), String(process.pid), 'the PID file does not depend on the connection file')
+  })
+
+  it('a failed publish removes the previous record and retries until the current one is written', async () => {
+    const s = setup()
+    s._publishRetryMs = 20
+    await s.start()
+    s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
+    assert.equal(read().apiToken, 'initial-test-token')
+    const removed = []
+    const realRename = fs.renameSync
+    let fail = true
+    const rename = mock.method(fs, 'renameSync', (from, to) => {
+      if (fail && to === conn()) { removed.push(existsSync(conn())); throw new Error('disk full') }
+      return realRename(from, to)
+    })
+    syncBuiltinESMExports()
+    try {
+      s._child.emit('message', { type: 'connection_info', info: { apiToken: 'rotated-test-token' } })
+      assert.deepEqual(removed, [true])
+      assert.equal(existsSync(conn()), false, 'the earlier record is gone')
+      fail = false
+      await until(() => existsSync(conn()))
+      assert.equal(read().apiToken, 'rotated-test-token')
+    } finally {
+      rename.mock.restore()
+      syncBuiltinESMExports()
+    }
+  })
+
+  it('a child exit cancels a pending publish retry', async () => {
+    const s = setup()
+    await s.start()
+    mkdirSync(conn())
+    s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
+    const timer = s._publishRetryTimer
+    assert.ok(timer)
+    s._child.emit('exit', 1, null)
+    assert.equal(timer._destroyed, true)
   })
 
   it('giving up removes the PID file before the supervisor exits', async () => {
