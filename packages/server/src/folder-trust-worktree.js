@@ -29,7 +29,8 @@ export function proveWorktree(cwd, { io = copyIO(), platform = process.platform 
     if (!pointer.startsWith('gitdir: ')) return null
     const requested = resolve(worktree, pointer.slice(8))
     const admin = io.real(requested)
-    const common = io.real(resolve(admin, pathText(io.read(join(admin, 'commondir'), 4096, true))))
+    const commonText = pathText(io.read(join(admin, 'commondir'), 4096, true))
+    const common = io.real(resolve(admin, commonText))
     const main = dirname(common)
     if (basename(common) !== '.git' || !io.observe(common).isDirectory()) return null
     const worktrees = join(common, 'worktrees')
@@ -38,6 +39,8 @@ export function proveWorktree(cwd, { io = copyIO(), platform = process.platform 
     if (!io.same(dirname(admin), worktrees) || !io.same(join(main, '.git'), common)) return null
     // Validate the path before realpath too: a symlinked admin component cannot be proof.
     if (!io.same(dirname(requested), worktrees) || !io.same(dirname(dirname(requested)), common)) return null
+    // The repository folder must be written exactly as .git.
+    if (basename(resolve(requested, commonText.trim())) !== '.git') return null
     for (const p of [join(main, '.git'), worktrees, requested, dirname(requested), dirname(dirname(requested))]) {
       if (io.observe(p).isSymbolicLink()) return null
     }

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The folder trust review of a linked git worktree covers the main checkout's `.claude/agents`, `.claude/commands` and `.claude/skills`, also for worktrees of bare repositories and submodules. If the main checkout has agents or commands, a worktree you approved directly needs approving once more.
+
 ## [0.11.18] - 2027-01-01
 
 ### Added
