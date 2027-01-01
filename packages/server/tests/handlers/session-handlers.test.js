@@ -893,6 +893,9 @@ describe('session-handlers', () => {
         ['busy isolated', { ...ordinary, force: true }, true],
         ['boundary refresh fails', ordinary, true, [], true],
         ['host check unavailable', ordinary, false, ['unreadable']],
+        ['sparse checkout', ordinary, false, ['hidden-index']],
+        ['populated submodule', ordinary, false, ['submodule']],
+        ['multiple uncertain checks', ordinary, false, ['hidden-index', 'submodule', 'unreadable']],
         ['clean host, busy confirmed', { ...ordinary, force: true }, false, []],
         ['legacy host check unavailable', {}, false, ['unreadable']],
       ]) {
@@ -965,18 +968,29 @@ describe('session-handlers', () => {
         }
       })
 
-      it('refuses a conditional host close on uncertainty but permits a verified clean close', async () => {
-        const { ctx, manager } = setup({ kinds: ['unreadable'] })
-        const msg = { sessionId: 'task', requireCleanWorktree: true }
-        await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
+      for (const kind of ['unreadable', 'hidden-index', 'submodule']) {
+        it(`refuses a conditional host close on ${kind} but permits a verified clean close`, async () => {
+          const { ctx, manager } = setup({ kinds: [kind] })
+          const msg = { sessionId: 'task', requireCleanWorktree: true }
+          await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
+          assert.equal(ctx._sent[0].type, 'session_error')
+          assert.equal(manager.destroySession.callCount, 0)
+          assert.ok(manager.getSession('task'))
+          manager.unsavedWorktreeWork = () => ({ has: false, kinds: [] })
+          await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
+          assert.deepEqual(manager.destroySession.calls, [['task', { requireCleanWorktree: true }]])
+          assert.equal(manager._markWorktreeRetained.callCount, 0)
+          assert.equal(ctx._sent.length, 1)
+        })
+      }
+
+      it('keeps a sparse session open when there is also an unreachable commit', async () => {
+        const { ctx, manager } = setup({ kinds: ['hidden-index', 'unreachable-commits'] })
+        await sessionHandlers.destroy_session(makeWs(), makeClient(), { sessionId: 'task', ...ordinary }, ctx)
         assert.equal(ctx._sent[0].type, 'session_error')
         assert.equal(manager.destroySession.callCount, 0)
         assert.ok(manager.getSession('task'))
-        manager.unsavedWorktreeWork = () => ({ has: false, kinds: [] })
-        await sessionHandlers.destroy_session(makeWs(), makeClient(), msg, ctx)
-        assert.deepEqual(manager.destroySession.calls, [['task', { requireCleanWorktree: true }]])
         assert.equal(manager._markWorktreeRetained.callCount, 0)
-        assert.equal(ctx._sent.length, 1)
       })
 
       it('keeps the session open if retention cannot be confirmed', async () => {
