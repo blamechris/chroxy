@@ -772,6 +772,24 @@ describe('evaluator clarify card after a replay (#10392)', () => {
     expect(clarifyAnsweredInHistory({ ...state, messages })).toBe(false)
   })
 
+  it.each([[false], [true]])('waits for the last of two overlapping replays (answered: %s)', (answered) => {
+    const entries = [
+      { messageType: 'user_input', content: 'older', messageId: 'u0' }, draft,
+      ...(answered ? [{ messageType: 'user_input', content: 'src/a.ts', messageId: 'u2' }] : []),
+    ]
+    const frame = (type: string) => handleMessage({ type, sessionId: 's1', fullHistory: true }, ctx() as any)
+    const rows = () => entries.forEach((e, i) => handleMessage({ type: 'message', sessionId: 's1', timestamp: i + 1, historySeq: i + 1, ...e }, ctx() as any))
+    replay([entries[0]!, draft])
+    frame('history_replay_start')
+    frame('history_replay_start')
+    rows()
+    frame('history_replay_end')
+    expect(store.getState().sessionStates.s1!.pendingEvaluatorClarify).not.toBeNull()
+    rows()
+    frame('history_replay_end')
+    expect((store.getState() as any).sessionStates.s1.pendingEvaluatorClarify === null).toBe(answered)
+  })
+
   it('ignores a replayed real daemon turn carrying its source', () => {
     expect(replay([draft, {
       messageType: 'user_input', messageId: 'chroxy-bg-stop-mjtx0000-2',

@@ -6761,7 +6761,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         }
         // #10392: the echo that retires a clarify card only reaches viewers of the
         // session, so one answered while this client was away shows up only here.
-        if (endTargetId) {
+        // While another replay is open the list can hold the history twice; wait for the last end.
+        if (endTargetId && !isSessionReplaying(endTargetId)) {
           updateSession(endTargetId, (ss) =>
             clarifyAnsweredInHistory(ss) ? { pendingEvaluatorClarify: null } : {});
         }
