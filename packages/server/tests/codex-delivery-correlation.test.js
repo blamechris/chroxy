@@ -124,3 +124,86 @@ for (const seeded of [false, true]) {
     assert.equal(h.starts[0].clientMessageId, undefined)
   })
 }
+
+for (const resolution of ['named', 'ended', 'refused']) {
+  for (const output of ['delta', 'completion']) {
+    it(`adopts a previously ambiguous start after A is ${resolution} (${output})`, async tc => {
+      const h = boot(tc)
+      const a = h.send('A')
+      h.session._failTurn('result timeout')
+      h.send('B') // Its turn/start reply never arrives.
+      h.note('turn/started', 'native-B')
+      assert.equal(h.session._activeTurn.startedTurnId, 'native-B')
+      assert.equal(h.session._activeTurn.turnId, null)
+      if (resolution === 'refused') {
+        h.rpcs[0].reject(Object.assign(new Error('refused'), { jsonRpcCode: -1 }))
+        await a
+      } else {
+        h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a
+        if (resolution === 'ended') h.note('turn/completed', 'native-A', { turn: { id: 'native-A', status: 'completed' } })
+      }
+      if (output === 'delta') {
+        h.note('item/agentMessage/delta', 'native-B', { delta: 'B reply' })
+        assert.equal(h.starts.at(-1).clientMessageId, 'B')
+        assert.equal(h.session._activeTurn.turnId, 'native-B')
+      } else {
+        h.note('turn/completed', 'native-B', { turn: { id: 'native-B', status: 'completed' } })
+        assert.equal(h.results.at(-1).clientMessageId, 'B')
+      }
+    })
+  }
+}
+for (const barrier of ['unnamed', 'Stop hold expired', 'owned', 'ended', 'different id']) {
+  it(`does not adopt startedTurnId while ${barrier}`, async tc => {
+    tc.mock.timers.enable({ apis: ['setTimeout'] })
+    const h = boot(tc)
+    const a = h.send('A')
+    if (barrier === 'Stop hold expired') {
+      await h.session.interrupt()
+      await h.send('B')
+      assert.equal(h.rpcs.length, 1, 'Stop hold still gates B')
+      h.note('turn/started', 'native-A')
+      assert.equal(h.starts.length, 0, 'Stop-held work must stay quiet')
+      // Use another stopped, unnamed turn to exercise the expired hold ambiguity.
+      h.rpcs[0].resolve({ turn: { id: 'native-A' } }); await a; await tick()
+      await h.session.interrupt()
+      tc.mock.timers.tick(TURN_START_ADMISSION_DEADLINE_MS)
+      h.send('C')
+    } else {
+      h.session._failTurn('result timeout')
+      h.send('B')
+    }
+    h.note('turn/started', 'candidate')
+    if (barrier === 'owned' || barrier === 'ended' || barrier === 'different id') {
+      const abandoned = h.session._abandonedNativeTurns.at(-1)
+      const nativeId = barrier === 'different id' ? 'native-A' : 'candidate'
+      // A late native reply identifies the abandoned dispatch, never B's reply.
+      h.rpcs[0].resolve({ turn: { id: nativeId } }); await a
+      assert.equal(abandoned.turnId, nativeId)
+      if (barrier === 'ended') h.note('turn/completed', 'candidate', { turn: { id: 'candidate', status: 'completed' } })
+    }
+    h.note('item/agentMessage/delta', barrier === 'different id' ? 'other' : 'candidate', { delta: 'unproven' })
+    assert.equal(h.starts.some(e => e.clientMessageId !== undefined), false)
+    assert.equal(h.session._activeTurn.turnId, null)
+    const completionId = barrier === 'different id' ? 'other' : 'candidate'
+    h.note('turn/completed', completionId, { turn: { id: completionId, status: 'completed' } })
+    assert.equal(h.results.some(e => e.clientMessageId !== undefined), false)
+  })
+}
+
+for (const barrier of ['unnamed', 'owned', 'ended', 'different id']) {
+  it(`correlation adoption guard rejects ${barrier} identity`, async tc => {
+    const h = boot(tc)
+    h.send('B')
+    h.session._activeTurn.startedTurnId = 'candidate'
+    if (barrier === 'ended') h.session._endedNativeTurnIds.add('candidate')
+    if (barrier === 'owned' || barrier === 'unnamed') h.session._abandonedNativeTurns.push({ turnId: barrier === 'owned' ? 'candidate' : null })
+    assert.equal(h.session._correlatedClientMessageId(barrier === 'different id' ? 'other' : 'candidate'), undefined)
+    assert.equal(h.session._activeTurn.turnId, null)
+    // The same candidate is adopted as soon as its ambiguity is removed.
+    h.session._endedNativeTurnIds.clear()
+    h.session._abandonedNativeTurns.length = 0
+    assert.equal(h.session._correlatedClientMessageId('candidate'), 'B')
+    assert.equal(h.session._activeTurn.turnId, 'candidate')
+  })
+}

@@ -27,6 +27,43 @@ describe('SessionMessageHistory: replay parity (#6630)', () => {
     history = new SessionMessageHistory({ maxHistory: 50 })
   })
 
+  describe('exact delivery evidence (#10362)', () => {
+    it('does not persist stream_start as a history entry for a correlated turn', () => {
+      const { persistNeeded } = history.recordHistory(S, 'stream_start', { messageId: 'reply', clientMessageId: 'send-1' })
+      assert.equal(persistNeeded, false)
+      assert.equal(history.getHistory(S).length, 0)
+      history.recordHistory(S, 'stream_delta', { messageId: 'reply', delta: 'reply text' })
+      history.recordHistory(S, 'stream_end', { messageId: 'reply' })
+      history.recordHistory(S, 'result', { clientMessageId: 'send-1' })
+      const persisted = history.getHistory(S).map(e => history.truncateEntry(e))
+      assert.deepEqual(persisted.map(e => e.type), ['message', 'result'])
+      assert.equal(persisted.some(e => e.type === 'stream_start'), false)
+      assert.equal(persisted[0].content, 'reply text')
+      assert.equal(persisted[1].clientMessageId, 'send-1')
+    })
+    it('keeps result identity through persistence, restore and replay', () => {
+      history.recordHistory(S, 'result', { clientMessageId: 'send-1', cost: null, duration: 10 })
+      const persisted = JSON.parse(JSON.stringify(history.getHistory(S).map(e => history.truncateEntry(e))))
+      const restored = new SessionMessageHistory({ maxHistory: 50 })
+      restored.setHistory(S, persisted)
+      const frames = []
+      for (const entry of restored.getHistory(S)) sendHistoryEntry((_ws, p) => frames.push(p), null, S, entry, null)
+      const result = frames.find(f => f.type === 'result')
+      assert.equal(persisted[0].clientMessageId, 'send-1')
+      assert.equal(result.clientMessageId, 'send-1')
+      assert.equal(result.replayed, true)
+      assert.ok(typeof result.historySeq === 'number')
+    })
+    for (const id of [undefined, null, 42, 'x'.repeat(129), 'x'.repeat(128)]) {
+      it(`records only bounded result identity (${typeof id}, length=${id?.length})`, () => {
+        history.recordHistory(S, 'result', { clientMessageId: id })
+        const entry = history.getHistory(S)[0]
+        assert.equal(entry.clientMessageId, typeof id === 'string' && id.length <= 128 ? id : undefined)
+        if (typeof id !== 'string' || id.length > 128) assert.equal('clientMessageId' in entry, false)
+      })
+    }
+  })
+
   describe('error events', () => {
     it('records an error as the same message envelope the live frame carries (code, resume id, timeout)', () => {
       history.recordHistory(S, 'error', { message: 'No response for 90 seconds', code: 'stream_stall', timeoutMs: 90000 })

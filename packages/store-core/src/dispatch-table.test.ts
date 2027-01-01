@@ -4627,21 +4627,26 @@ describe('exact uncertain delivery resolution (#10354)', () => {
       expect(records(env).new.retrySafe).toBe(false)
     })
   }
-  it('replayed exact-id output and replayed idle never resolve delivery', () => {
-    const env = seed()
-    for (const frame of [
-      { type: 'stream_start', clientMessageId: 'new', messageId: 'response', historySeq: 1 },
-      { type: 'stream_start', clientMessageId: 'new', messageId: 'response', replayed: true },
-      { type: 'agent_idle', replayed: true },
-    ]) dispatch(env, { sessionId: 's1', ...frame })
-    expect(isDeliveryUncertain(records(env).new)).toBe(true)
-    dispatch(env, { type: 'agent_idle', sessionId: 's1' })
-    expect(isDeliveryUncertain(records(env).new)).toBe(true)
-    dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new', replayed: true })
-    expect(isDeliveryUncertain(records(env).new)).toBe(true)
-    dispatch(env, { type: 'result', sessionId: 's1', clientMessageId: 'new' })
-    expect(isDeliveryUncertain(records(env).new)).toBe(false)
-  })
+  for (const replay of [{ historySeq: 1 }, { replayed: true }]) {
+    it(`replayed result resolves only its exact send (${JSON.stringify(replay)})`, () => {
+      const env = seed()
+      for (const clientMessageId of [undefined, 'peer']) {
+        dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', clientMessageId, ...replay })
+        expect(isDeliveryUncertain(records(env).old)).toBe(true)
+        expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      }
+      dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', clientMessageId: 'old', ...replay })
+      expect(isDeliveryUncertain(records(env).old)).toBe(false)
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+      const resolved = records(env).old
+      ack(env, 'old')
+      dispatch(env, { type: 'agent_idle', sessionId: 's1', ...replay })
+      dispatch(env, { type: 'result', sessionId: 's1', messageId: 'response', ...replay })
+      expect(records(env).old.uncertainResolved).toBe(true)
+      expect(records(env).old.retrySafe).toBe(resolved.retrySafe)
+      expect(isDeliveryUncertain(records(env).new)).toBe(true)
+    })
+  }
   it('an acknowledgement never resolves itself, and Stop before the deadline shows no note', () => {
     const env = seed()
     expect(isDeliveryUncertain(records(env).new)).toBe(true)

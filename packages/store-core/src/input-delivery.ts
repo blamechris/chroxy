@@ -119,15 +119,16 @@ export function hasUnresolvedUncertainDeliveries(records: InputDeliveryMap | und
 }
 
 /**
- * Only an exact live client id proves this input produced output. Transcript
- * positions and replayed rows cannot identify which turn produced a response.
+ * Only an exact provider-correlated client id proves this input produced output,
+ * including when that evidence arrives on replay. Transcript positions alone
+ * cannot identify which turn produced a response.
  * Local idle/timeout/Stop state cannot prove that Codex received or ended a turn.
  */
 export function resolveUncertainDeliveries(
   records: InputDeliveryMap | undefined,
   event: Record<string, unknown>,
 ): InputDeliveryMap | undefined {
-  if (!hasUnresolvedUncertainDeliveries(records) || event.replayed === true || typeof event.historySeq === 'number') return records
+  if (!hasUnresolvedUncertainDeliveries(records)) return records
   const clientMessageId = typeof event.clientMessageId === 'string' ? event.clientMessageId : undefined
   if (!clientMessageId || (event.type !== 'stream_start' && event.type !== 'result')) return records
   let next = records!

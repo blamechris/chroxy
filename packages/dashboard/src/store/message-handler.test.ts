@@ -11311,7 +11311,28 @@ describe('exact delivery evidence after reconnect (#10354)', () => {
     const ack = (reason = 'turn_start_uncertain') => frame({ type: 'input_ack', clientMessageId: 'new', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process', reason })
     ack()
     const record = () => store.getState().sessionStates!.s1!.inputDeliveries!.new!
-    return { frame, record, ack }
+    return { frame, record, ack, store }
+  }
+  for (const fullHistory of [false, true]) {
+    for (const replay of [{ historySeq: 5 }, { replayed: true }]) {
+      it(`reconnect resolves only the matching result (${JSON.stringify(replay)}, full=${fullHistory})`, () => {
+        const { frame, record, ack, store } = seed()
+        frame({ type: 'input_ack', clientMessageId: 'newer', status: 'uncertain', delivery: 'unknown', retrySafe: false, dedupScope: 'process' })
+        frame({ type: 'history_replay_start', fullHistory, truncated: false })
+        for (const clientMessageId of [undefined, 'peer']) {
+          frame({ type: 'result', messageId: 'reply', clientMessageId, ...replay })
+          expect(record().uncertainResolved).toBeUndefined()
+        }
+        frame({ type: 'result', messageId: 'reply', clientMessageId: 'new', ...replay })
+        frame({ type: 'history_replay_end', latestSeq: 5 })
+        expect(record().uncertainResolved).toBe(true)
+        ack()
+        frame({ type: 'agent_idle', replayed: true })
+        expect(record().uncertainResolved).toBe(true)
+        expect(record().retrySafe).toBe(false)
+        expect(store.getState().sessionStates!.s1!.inputDeliveries!.newer!.uncertainResolved).toBeUndefined()
+      })
+    }
   }
   it('an older unseen stream item and its next delta never resolve a newer provisional send', () => {
     const { frame, record, ack } = seed()

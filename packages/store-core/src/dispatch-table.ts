@@ -3274,7 +3274,7 @@ export const DISPATCH_TABLE_TYPES: readonly DispatchMessageType[] = [
   'terminal_output',
 ]
 
-// Only these live events can carry provider-proven input identity.
+// These events can carry provider-proven input identity; results also survive replay.
 const DELIVERY_RESOLUTION_EVENTS = new Set(['stream_start', 'result'])
 
 /**
@@ -3294,8 +3294,7 @@ export function runDispatch<S extends DispatchSessionBase>(
   const type = msg.type
   if (typeof type !== 'string') return false
   // Observe correlation even when rendering/cost bookkeeping belongs to a client.
-  if (msg.replayed !== true && typeof msg.historySeq !== 'number'
-    && DELIVERY_RESOLUTION_EVENTS.has(type)) {
+  if (DELIVERY_RESOLUTION_EVENTS.has(type)) {
     const sessionId = resolveSessionId(msg, adapter.getActiveSessionId())
     if (sessionId && adapter.hasSession(sessionId)) {
       adapter.updateSession(sessionId, ss => {

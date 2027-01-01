@@ -2286,9 +2286,15 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   // Only Codex naming this turn's known id proves the output belongs to this send.
-  // startedTurnId alone is ambiguous while a null-id abandoned turn exists (#10325).
+  // A previously ambiguous start becomes usable only once every abandoned turn
+  // is named or gone. Never borrow an ended or abandoned turn's identity (#10325).
   _correlatedClientMessageId(turnId) {
     const t = this._activeTurn
+    if (turnId && t && !t.turnId && t.startedTurnId === turnId &&
+        !this._endedNativeTurnIds.has(turnId) &&
+        !this._abandonedNativeTurns.some(a => !a.turnId || a.turnId === turnId)) {
+      t.turnId = turnId
+    }
     return turnId && t?.turnId === turnId ? t.clientMessageId : undefined
   }
 
