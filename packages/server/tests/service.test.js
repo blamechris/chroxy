@@ -767,6 +767,20 @@ describe('service', () => {
       for (const launcher of ['/usr/bin/env node', '/usr/bin/caffeinate -i /n/node', '/usr/bin/nohup /n/node']) {
         assert.equal(parseWrapperExecTarget(`exec ${launcher} /x/cli.js start`), null, launcher)
       }
+      for (const line of [
+        "exec /n/node /x/cli.js 'start'",
+        'exec /n/node /x/cli.js "start" --no-supervisor',
+        "exec /n/node /x/cli.js start # it's the default",
+      ]) assert.deepEqual(parseWrapperExecTarget(line), expected, line)
+      for (const line of [
+        'exec "/n/node /x/cli.js start',
+        "exec /n/node '/x/cli.js start",
+        'exec /n/node --version && /other/cli.js start',
+        'exec /n/node --version || /other/cli.js start',
+        'exec /n/node --version | /other/cli.js start',
+        'exec /n/node --version ; /other/cli.js start',
+        'exec /n/node --version & /other/cli.js start',
+      ]) assert.equal(parseWrapperExecTarget(line), null, line)
     })
 
     it('uses the last exec target after shell setup and continued lines', () => {

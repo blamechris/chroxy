@@ -563,6 +563,9 @@ function literalShellWord(word) {
 // Commands that start another program: the word after `exec` is then not Node.js.
 const LAUNCHERS = new Set(['env', 'caffeinate', 'nice', 'nohup', 'sudo', 'arch', 'time', 'timeout'])
 
+// Whole shell words, so a space inside a quoted path never splits it.
+const SHELL_WORD = /(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g
+
 export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = {}) {
   let target = null
   const text = String(content).replace(/^[ \t]*#.*$/gm, '').replace(/\\\r?\n/g, '')
@@ -570,9 +573,12 @@ export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = 
     const line = raw.trim()
     if (!/^exec\s/.test(line) || /^exec\s+(?:\d*[<>])/.test(line)) continue
     const command = line.replace(/^exec\s+/, '')
-    // Whole shell words, so a space inside a quoted path never splits it.
-    const words = command.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g) || []
-    const start = words.indexOf('start', 2)
+    const matches = [...command.matchAll(SHELL_WORD)]
+    const words = matches.map(([word]) => word)
+    const start = words.findIndex((word, i) => i > 1 && literalShellWord(word) === 'start')
+    // An unclosed quote, or a second command before `start`, leaves no single target to read.
+    const unread = start > 0 ? command.slice(0, matches[start].index).replace(SHELL_WORD, '').trim() : ''
+    if (unread || words.slice(0, Math.max(start, 0)).some((word) => /^(?:&&?|\|\|?|;)$/.test(word))) { target = null; continue }
     const nodePath = literalShellWord(words[0])
     const chroxyBin = start > 0 ? literalShellWord(words[start - 1]) : null
     target = nodePath?.startsWith('/') && chroxyBin && !LAUNCHERS.has(basename(nodePath)) ? { nodePath, chroxyBin } : null
