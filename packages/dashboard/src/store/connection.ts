@@ -228,6 +228,7 @@ import {
   beginInputDelivery,
   cancelInputDelivery,
   deriveComposerReadiness,
+  handleRateLimited,
   providerInputReadinessFallback,
   // #7411 — shared streaming/plan transient-state clear, single-sourced so
   // the app and dashboard onclose sweeps can't drift apart on this trio
@@ -6037,13 +6038,17 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   // Correlated refusals are consumed before the generic error/toast handlers.
   // Late and superseded replies are consumed too, just like file_content.
-  settleChatOpenError: (requestId) => {
+  settleChatOpenError: (requestId, retryAfterMs) => {
     if (typeof requestId !== 'string' || !requestId.startsWith(CHAT_OPEN_ID_PREFIX)) return false;
     const pending = pendingChatOpen;
     if (!pending || pending.id !== requestId) return true;
     clearPendingChatOpen();
     if (get().activeSessionId === pending.sessionId) {
-      noticeOnce(get(), `Could not open "${pending.written}": the server refused it.`);
+      const message = `Could not open "${pending.written}": the server refused it.`;
+      // Keep the path as written in chat and use the shared throttle wording.
+      noticeOnce(get(), typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? handleRateLimited({ message, retryAfterMs }).chatMessage.content
+        : message);
     }
     return true;
   },

@@ -2347,7 +2347,7 @@ export interface ConnectionState {
   // True when a `file_content` reply is a chat-open probe's (consumed here, never
   // handed to the viewer's callback).
   settleChatOpenProbe: (content: FileContent) => boolean;
-  settleChatOpenError: (requestId: unknown) => boolean;
+  settleChatOpenError: (requestId: unknown, retryAfterMs?: unknown) => boolean;
   // #6476 — request the whole-workspace symbol table for the symbol-search modal.
   requestWorkspaceSymbols: () => void;
   // #6475 — resolve a clicked symbol NAME to its definition (go-to-definition).
