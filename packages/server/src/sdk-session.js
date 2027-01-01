@@ -1521,13 +1521,28 @@ export class SdkSession extends BaseSession {
     } catch (err) {
       // Verification and admission can throw before a turn exists. Release the
       // claim just as a refusal does, including any old terminal waiting on it.
-      // A listener or dequeue can throw after that cleanup already ran.
-      if (!cleanupDone) await endWithoutTurn()
-      try {
-        finishWithoutTurn()
-      } catch (finishError) {
-        // A stopped listener can itself fail after the synthetic result threw.
-        throw new AggregateError([err, finishError], 'Failed to finish SDK claim cleanup', { cause: err })
+      // Busy release, the synthetic result and stopped can each dispatch and
+      // then throw. Resume only after progress and only for the same owner.
+      // At most those three stages and one dequeue attempt remain (#10312).
+      const errors = [err]
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const busy = this._isBusy
+        const hadResult = this._turnResultEmitted
+        const owedStop = this._owedStopNotice
+        try {
+          if (!cleanupDone) await endWithoutTurn()
+          finishWithoutTurn()
+          break
+        } catch (cleanupError) {
+          errors.push(cleanupError)
+          const progressed = (busy && !this._isBusy)
+            || (!hadResult && this._turnResultEmitted)
+            || (owedStop && !this._owedStopNotice)
+          if (!progressed || dequeueAttempted || !canReleaseCleanup()) break
+        }
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, 'Failed to finish SDK claim cleanup', { cause: err })
       }
       throw err
     }
