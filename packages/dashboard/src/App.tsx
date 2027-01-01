@@ -4120,8 +4120,8 @@ export function App() {
         closeConfirmMessage={(() => {
           const name = sessions.find(s => s.sessionId === closeConfirmSessionId)?.name
           return name
-            ? `Close "${name}"? The Claude process will be terminated.`
-            : 'Close this session? The Claude process will be terminated.'
+            ? `Close "${name}"? This will end the session on all connected devices.`
+            : 'Close this session? This will end the session on all connected devices.'
         })()}
         onCloseConfirm={() => {
           if (closeConfirmSessionId) performCloseSession(closeConfirmSessionId)

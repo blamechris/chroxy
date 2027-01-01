@@ -494,6 +494,8 @@ export const ServerEvaluatorRewriteSchema = z.object({
 export const ServerEvaluatorClarifySchema = z.object({
   type: z.literal('evaluator_clarify'),
   sessionId: z.string(),
+  messageId: z.string().min(1).optional(),
+  attempt: z.number().int().positive().safe().optional(),
   originalDraft: z.string(),
   clarification: z.string(),
   reasoning: z.string(),

@@ -44,7 +44,7 @@
     "qrcode": "^1.5.3",
     "tweetnacl": "^1.0.3",
     "tweetnacl-util": "^0.15.1",
-    "ws": "^8.23.1",
+    "ws": "8.23.4",
     "zod": "^4.6.6"
   },
   "engines": {

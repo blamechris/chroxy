@@ -40,7 +40,7 @@ async function withSession(run) {
   const connect = (mgr) => {
     const frames = []
     const primary = new Map()
-    const ctx = nsCtx({ sessionManager: mgr, send: (_ws, frame) => frames.push(frame), broadcast() {},
+    const ctx = nsCtx({ sessionManager: mgr, send: (_ws, frame) => frames.push(frame), broadcast() {}, broadcastToSession() {},
       getPrimary: (id) => primary.get(id), updatePrimary: (id, client) => primary.set(id, client),
       checkpointManager: {}, clients: new Map(), pendingPermissions: new Map(),
       permissionSessionMap: new Map(), questionSessionMap: new Map() })

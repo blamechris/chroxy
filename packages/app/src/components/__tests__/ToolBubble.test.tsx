@@ -69,6 +69,23 @@ function tapToExpand(root: renderer.ReactTestRenderer) {
   });
 }
 
+it('shows live warnings inside an expanded, still running Task (#10274)', () => {
+  const root = renderBubble(makeToolMessage({
+    tool: 'Task', toolUseId: 'task-a', content: 'Task', toolResult: undefined,
+    childAgentEvents: [
+      { type: 'warning', payload: { message: 'Tool round limit reached.', fatal: false } },
+      { type: 'warning', payload: { message: '  ' } },
+    ],
+  }));
+  tapToExpand(root);
+  const [progress] = findByTestId(root, 'child-agent-events-task-a');
+  expect(progress).toBeTruthy();
+  expect(progress!.findAllByType(Text).map((row) => row.props.children)).toEqual([
+    'Subagent progress', 'Warning: Tool round limit reached.',
+  ]);
+  expect(findByTestId(root, 'tool-bubble-pulse-task-a')[0]).toBeTruthy();
+});
+
 describe('ToolBubble preview (#10368)', () => {
   it.each([
     ['a'.repeat(58) + '😀', 'a'.repeat(58) + '😀'],

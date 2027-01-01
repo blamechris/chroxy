@@ -8267,9 +8267,10 @@ export class SessionManager extends EventEmitter {
     // reconnects, either the session was destroyed or the user already saw
     // the confirmation.
     // #5016: `agent_event` carries a Task subagent's intermediate wire
-    // events (tool_start / tool_result / tool_input_delta / stream_delta)
-    // tagged with the parent's toolUseId. Transient (not replayed on
-    // reconnect — the canonical Task tool_result fold lands in history).
+    // events (tool_start / tool_result / tool_input_delta / stream_delta / warning)
+    // tagged with the parent's toolUseId. A full history reload during a Task
+    // loses earlier live warnings. A successful Task's final tool_result
+    // includes the warning notes and is recorded in history.
     // #5160: `activity_delta` / `activity_snapshot` carry the Control Room
     // activity tree (ActivityRegistry on BaseSession). Transient — not
     // replayed from history; a reconnecting client gets the full tree from

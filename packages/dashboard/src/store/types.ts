@@ -587,6 +587,9 @@ export type PermissionDecision = 'allow' | 'deny' | 'allowSession' | 'allowAlway
 // reconnect mid-clarify drops the inline prompt block; the operator
 // re-types and the next round-trip reproduces it.
 export interface PendingEvaluatorClarify {
+  /** Held input identity; absent with older servers. */
+  messageId?: string;
+  attempt?: number;
   /** Server-generated id used to dedup events on replay. */
   evaluatorIterationId: string;
   /** 1-based clarify-loop counter, capped at MAX_EVALUATOR_ITERATIONS (3). */

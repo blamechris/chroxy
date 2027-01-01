@@ -1034,6 +1034,25 @@ describe('App', () => {
     })
 
     describe('#5206 session-close confirmation', () => {
+      it.each([
+        { name: 'Local chat', question: 'Close "Local chat"?' },
+        { name: '', question: 'Close this session?' },
+      ])('explains the shared effect of closing Ollama session "$name" (#10406)', ({ name, question }) => {
+        const destroySession = vi.fn()
+        const sessions = twoSessions.map(s => s.sessionId === 's2'
+          ? { ...s, name, provider: 'ollama', hasTerminal: false }
+          : s)
+        stateOverrides = { connectionPhase: 'connected', sessions, activeSessionId: 's1', destroySession, confirmSessionClose: true }
+        render(<App />)
+        fireEvent.click(within(screen.getByTestId('session-tab-s2')).getByTestId('tab-close'))
+        expect(screen.getByTestId('confirm-dialog-message').textContent).toBe(
+          `${question} This will end the session on all connected devices.`,
+        )
+        fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+        expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+        expect(destroySession).not.toHaveBeenCalled()
+      })
+
       it('clicking a tab × opens the confirm dialog instead of destroying immediately (default on)', () => {
         const destroySession = vi.fn()
         stateOverrides = { connectionPhase: 'connected', sessions: twoSessions, activeSessionId: 's1', destroySession, confirmSessionClose: true }
