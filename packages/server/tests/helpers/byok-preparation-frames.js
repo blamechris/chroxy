@@ -1,6 +1,7 @@
 // Real BYOK → SessionManager → normalizer → wire, without opening a server.
 // Shared by the server regression and dashboard's watching-client regression.
 import { mkdtempSync, rmSync } from 'node:fs'
+import { RM_RETRY } from '../test-helpers.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -13,6 +14,15 @@ export async function byokPreparationFrames({ secondSend = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'byok-prep-frames-'))
   const manager = new SessionManager({ skipPreflight: true, stateFilePath: join(dir, 'state.json') })
   const session = new ClaudeByokSession({ cwd: dir, skillsDir: dir, repoSkillsDir: null })
+  // Teardown waits for context refreshes: they run git with cwd = dir, and
+  // Windows cannot remove a directory in use as a process cwd.
+  const contextReads = []
+  const getSessionContext = manager.getSessionContext.bind(manager)
+  manager.getSessionContext = (...args) => {
+    const read = getSessionContext(...args)
+    contextReads.push(read.catch(() => {}))
+    return read
+  }
   const normalizer = new EventNormalizer()
   const frames = []
   const events = []
@@ -46,6 +56,7 @@ export async function byokPreparationFrames({ secondSend = false } = {}) {
     manager._sessions.clear()
     manager.destroyAll()
     normalizer.destroy()
-    rmSync(dir, { recursive: true, force: true })
+    await Promise.all(contextReads)
+    rmSync(dir, RM_RETRY)
   }
 }
