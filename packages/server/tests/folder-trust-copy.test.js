@@ -416,6 +416,20 @@ describe('copy integration and remaining namespaces', () => {
     assert.equal(proveWorktree(join(root, 'WORK'))?.main, main)
     t.diagnostic('real case-insensitive filesystem alias accepted')
   })
+  it('the repository folder must be written as .git', (t) => {
+    if (!fs.existsSync(join(main, '.GIT'))) { t.diagnostic('case-sensitive volume: no alias to write')
+    return }
+    const pointer = join(work, '.git')
+    const common = join(proveWorktree(work).admin, 'commondir')
+    for (const [file, from, to] of [[pointer, '/.git/', '/.GIT/'], [common, '../..', '../../../.GIT']]) {
+      const text = fs.readFileSync(file, 'utf8')
+      fs.writeFileSync(file, text.replace(from, to))
+      assert.notEqual(fs.readFileSync(file, 'utf8'), text)
+      assert.equal(proveWorktree(work), null, file)
+      fs.writeFileSync(file, text)
+      assert.ok(proveWorktree(work))
+    }
+  })
   it('injected path-identity refusal is enforced throughout proof', () => {
     const io = copyIO()
     assert.ok(proveWorktree(work, { io }))

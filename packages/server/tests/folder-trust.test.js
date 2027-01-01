@@ -1,7 +1,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync, existsSync, readdirSync, symlinkSync, realpathSync, chmodSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync, existsSync, readdirSync, symlinkSync, realpathSync, chmodSync, utimesSync, renameSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { canonicalJson } from '../src/byok-mcp-trust.js'
@@ -657,6 +657,92 @@ describe('scanFolderSettings: what is considered', () => {
     const plain = join(root, 'plain')
     mkdirSync(join(plain, '.git'), { recursive: true })
     assert.equal(scanFolderSettings(plain).hasCommandBearingFiles, false)
+  })
+
+  describe('in a linked git worktree, the main checkout is where its commondir file leads', () => {
+    const git = (dir, ...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { cwd: dir, stdio: 'pipe' })
+    const repo = (name) => {
+      const dir = join(root, name)
+      mkdirSync(dir)
+      git(dir, 'init', '-q')
+      git(dir, 'commit', '-q', '--allow-empty', '-m', 'x')
+      return dir
+    }
+    const worktree = (from) => {
+      const copy = join(root, 'copy')
+      git(from, 'worktree', 'add', '-q', '-b', 'copy', copy)
+      return copy
+    }
+    const content = (dir) => {
+      const paths = [['agents', 'a.md'], ['commands', 'c.md'], ['skills', 's', 'SKILL.md']].map((p) => join(dir, '.claude', ...p))
+      for (const p of paths) write(p, 'text')
+      return paths
+    }
+    const listed = (dir) => scanFolderSettings(dir).files.map((f) => f.path)
+    const covers = (dir, paths) => { for (const p of paths) assert.ok(listed(dir).includes(p), p) }
+
+    it('covers agents, commands and skills, also from a folder inside the worktree', () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      const paths = content(main)
+      covers(copy, paths)
+      mkdirSync(join(copy, 'in', 'side'), { recursive: true })
+      covers(join(copy, 'in', 'side'), paths)
+      const before = scanFolderSettings(copy).digest
+      write(paths[0], 'changed')
+      assert.notEqual(scanFolderSettings(copy).digest, before)
+    })
+
+    it('uses the repository folder itself when it is not a .git folder', () => {
+      const source = repo('source')
+      const bare = join(root, 'bare.git')
+      git(root, 'clone', '-q', '--bare', source, bare)
+      const copy = worktree(bare)
+      const beside = join(root, '.claude', 'skills', 'beside', 'SKILL.md')
+      covers(copy, content(bare))
+      // The folder that holds a bare repository is not its main checkout (it may still be a parent folder).
+      const far = mkdtempSync(join(tmpdir(), 'folder-trust-far-'))
+      try {
+        const away = join(far, 'away')
+        git(bare, 'worktree', 'add', '-q', '-b', 'away', away)
+        write(beside, 'text')
+        assert.equal(listed(away).some((p) => p.endsWith(join('beside', 'SKILL.md'))), false)
+      } finally { rmSync(far, { recursive: true, force: true }) }
+    })
+
+    it('follows commondir when the repository folder is kept elsewhere', () => {
+      const main = repo('main')
+      const store = join(root, 'store')
+      renameSync(join(main, '.git'), store)
+      writeFileSync(join(main, '.git'), `gitdir: ${store}\n`)
+      covers(worktree(main), content(store))
+    })
+
+    it('a .git file with more than one line, or an unreadable commondir, cannot be reviewed', () => {
+      const copy = worktree(repo('main'))
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+      const pointer = readFileSync(join(copy, '.git'), 'utf8')
+      const admin = pointer.slice('gitdir:'.length).trim()
+      rmSync(join(admin, 'commondir'))
+      mkdirSync(join(admin, 'commondir'))
+      assert.equal(scanFolderSettings(copy).hardIncomplete, true)
+      rmSync(join(admin, 'commondir'), { recursive: true })
+      writeFileSync(join(admin, 'commondir'), '../..\n')
+      assert.equal(scanFolderSettings(copy).hardIncomplete, false)
+      rmSync(join(copy, '.git'))
+      writeFileSync(join(copy, '.git'), `${pointer.trim()}\nmore\n`)
+      assert.equal(scanFolderSettings(copy).hardIncomplete, true)
+    })
+
+    it('the digest of a worktree covers the agents of its main checkout', async () => {
+      const main = repo('main')
+      const copy = worktree(main)
+      write(join(copy, '.claude', 'settings.json'), {})
+      await trust(copy)
+      assert.equal(isFolderTrusted(copy), true)
+      write(join(main, '.claude', 'agents', 'new.md'), 'text')
+      assert.equal(isFolderTrusted(copy), false)
+    })
   })
 
 })

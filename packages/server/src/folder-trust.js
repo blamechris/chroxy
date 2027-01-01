@@ -20,7 +20,7 @@
  *   - the same three directories in every nested `.claude` below the folder, found
  *     by a bounded walk (symlinked directories followed, cycles refused) that skips
  *     `.git` and `node_modules`.
- *   - in a linked git worktree, the main checkout's `.claude/skills`.
+ *   - in a linked git worktree, the main checkout's `.claude/skills|agents|commands`.
  *   - the user's own Claude config directory is skipped wherever it appears, and
  *     `.claude/settings.local.json` is never considered.
  *
@@ -427,8 +427,14 @@ function ancestorsOf(realPath) {
   return dirs
 }
 
-/** `<main>/.claude` when `realPath` sits in a linked git worktree, else null. */
-function mainCheckoutDotClaude(realPath, scan) {
+/**
+ * The main checkouts whose `.claude` a session in `realPath` also loads: none unless it sits in a
+ * linked git worktree. Claude follows the worktree's `commondir` file; for a repository without a
+ * `.git` folder of its own (a bare one, or a submodule) it uses the repository folder itself. The
+ * folder the usual layout implies is reviewed too, and so is a main checkout whose content the
+ * worktree replaces with its own: an extra folder can only make a review refuse, never miss a file.
+ */
+function mainCheckouts(realPath, scan) {
   for (const dir of ancestorsOf(realPath)) {
     const git = join(dir, '.git')
     let lst
@@ -438,22 +444,27 @@ function mainCheckoutDotClaude(realPath, scan) {
       if (!isAbsentCode(err)) hard(scan, git, err?.code || 'unreadable')
       continue
     }
-    if (lst.isDirectory()) return null // the folder's own repository, not a linked worktree
+    if (lst.isDirectory()) return [] // the folder's own repository, not a linked worktree
     const r = readRegular(git, scan)
-    if (!r || r.hard) return null
-    const m = /^gitdir:\s*(.+?)\s*$/m.exec(r.buf.toString('utf8'))
-    if (!m) {
+    if (!r || r.hard) return []
+    const pointer = r.buf.toString('utf8').trim()
+    if (!/^gitdir:[^\r\n\0]+$/.test(pointer)) {
       hard(scan, git, 'unparsable .git file')
-      return null
+      return []
     }
-    const gitdir = resolve(dir, m[1])
-    // <main>/.git/worktrees/<name>
-    const worktrees = dirname(gitdir)
-    const mainGit = dirname(worktrees)
-    if (worktrees.endsWith('worktrees') && mainGit.endsWith('.git')) return join(dirname(mainGit), '.claude')
-    return null
+    const gitdir = resolve(dir, pointer.slice('gitdir:'.length).trim())
+    const found = new Set()
+    const implied = dirname(dirname(gitdir))
+    if (basename(dirname(gitdir)) === 'worktrees' && basename(implied) === '.git') found.add(dirname(implied))
+    const common = readRegular(join(gitdir, 'commondir'), scan)
+    if (common && !common.hard) {
+      const target = resolve(gitdir, common.buf.toString('utf8').trim())
+      found.add(basename(target) === '.git' ? dirname(target) : target)
+    }
+    found.delete(dir)
+    return [...found]
   }
-  return null
+  return []
 }
 
 /**
@@ -667,15 +678,11 @@ export function scanFolderSettings(cwd, limits) {
         location(dotClaude)
       }
       for (const nested of findNestedDotClaude(realPath, realPath, scan)) location(nested)
-      const main = mainCheckoutDotClaude(realPath, scan)
-      if (main) {
-        // Both as the .git file writes it and where that leads.
-        if (hasUnsettledName(dirname(main))) hard(scan, dirname(main), UNSETTLED_NAME)
-        realOf(dirname(main), scan)
-      }
-      if (main && !seen.has(main) && !isUserDir(main)) {
-        seen.add(main)
-        scanContentRoot(join(main, 'skills'), 'skills', scan)
+      for (const main of mainCheckouts(realPath, scan)) {
+        // Both as the git files write it and where that leads.
+        if (hasUnsettledName(main)) hard(scan, main, UNSETTLED_NAME)
+        realOf(main, scan)
+        location(join(main, '.claude'))
       }
     } catch (err) {
       // The scan must never throw into a launch path; an unfinished scan cannot be approved.
