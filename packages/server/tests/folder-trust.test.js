@@ -713,6 +713,17 @@ describe('scanFolderSettings: what is considered', () => {
       assert.equal(scanFolderSettings(cwd).hardIncomplete, true)
     })
 
+    it('a .git link to a directory with an unsettled name cannot be reviewed', { skip: process.platform === 'win32' }, () => {
+      const dir = repo('main')
+      // U+FFFD marks text that did not decode, so programs may read the name differently.
+      const store = join(root, 'git-store\ufffd')
+      renameSync(join(dir, '.git'), store)
+      symlinkSync(store, join(dir, '.git'))
+      const scan = scanFolderSettings(dir)
+      assert.equal(scan.hardIncomplete, true)
+      assert.ok(scan.summary.warnings.some((w) => w.includes(join(dir, '.git'))), scan.summary.warnings.join('\n'))
+    })
+
     it('a .git link to a worktree admin folder covers main checkout content', { skip: process.platform === 'win32' }, () => {
       const main = repo('main')
       const copy = worktree(main)

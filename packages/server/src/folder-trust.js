@@ -475,7 +475,6 @@ function mainCheckouts(realPath, scan) {
           hard(scan, git, err?.code || 'unreadable')
           return []
         }
-        if (hasUnsettledName(gitdir)) hard(scan, git, UNSETTLED_NAME)
         return fromGitdir(dir, gitdir)
       }
     }
