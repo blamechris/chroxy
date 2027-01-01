@@ -5387,6 +5387,81 @@ describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)',
       } finally { r.cleanup() }
     })
 
+    // A turn the daemon follows for an older abandoned id (#8710) ending proves
+    // only the turns older than it ended.
+    async function abandonAB(r) {
+      void r.s.sendMessage('a'); r.replies[0].resolve({ turn: { id: 'turn-A' } }); await tick()
+      r.s._failTurn('Codex turn timed out with no result')
+      void r.s.sendMessage('b'); r.replies[1].resolve({ turn: { id: 'turn-B' } }); await tick()
+      r.s._failTurn('Codex turn timed out with no result')
+    }
+
+    it('a followed older abandoned turn ending leaves the newer one tracked, and settings unread', async () => {
+      const r = mkHeldRunner()
+      try {
+        const observe = spyObserve(r)
+        await abandonAB(r)
+        r.note(delta(PARENT, 'turn-A', 'm', 'more')) // follow A
+        assert.equal(r.s._activeTurn.turnId, 'turn-A')
+        observe.mock.resetCalls()
+        r.note(turnCompleted(PARENT, 'turn-A'))
+        assert.deepEqual(r.s._abandonedNativeTurns.map((a) => a.turnId), ['turn-B'])
+        assert.equal(observe.mock.callCount(), 0, 'B may still change the settings')
+        void r.s.sendMessage('c') // reply held
+        await tick()
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s.turnActive, true, 'B\'s completion does not end C')
+        assert.equal(results(r).filter((x) => x).length, 1, 'only the followed A produced a result')
+      } finally { r.cleanup() }
+    })
+
+    it('a followed older abandoned turn failing natively leaves the newer one tracked', async () => {
+      const r = mkHeldRunner()
+      try {
+        const observe = spyObserve(r)
+        await abandonAB(r)
+        r.note(delta(PARENT, 'turn-A', 'm', 'more'))
+        observe.mock.resetCalls()
+        r.note(errorNote(PARENT, 'turn-A', limitError()))
+        assert.deepEqual(r.s._abandonedNativeTurns.map((a) => a.turnId), ['turn-B'])
+        assert.equal(r.s._endedNativeTurnIds.has('turn-B'), false, 'B is not noted ended while it runs')
+        assert.equal(observe.mock.callCount(), 0)
+        const before = r.ev.length
+        r.note(delta(PARENT, 'turn-B', 'm2', 'B works')) // B's activity is followed, not dropped
+        assert.ok(r.ev.length > before)
+      } finally { r.cleanup() }
+    })
+
+    it('abandoned turns ended by a newer turn completing are noted ended', async () => {
+      const r = mkHeldRunner()
+      try {
+        void r.s.sendMessage('a'); r.replies[0].resolve({ turn: { id: 'turn-A' } }); await tick()
+        r.s._failTurn('Codex turn timed out with no result')
+        void r.s.sendMessage('b'); r.replies[1].resolve({ turn: { id: 'turn-B' } }); await tick()
+        r.note(turnCompleted(PARENT, 'turn-B'))
+        assert.equal(r.s._endedNativeTurnIds.has('turn-A'), true)
+        r.note(itemCompleted(PARENT, 'turn-A', { type: 'commandExecution', id: 'bg', aggregatedOutput: '', status: 'failed' }))
+        assert.equal(r.s.turnActive, false, 'A\'s background item does not open a phantom turn')
+      } finally { r.cleanup() }
+    })
+
+    it('Stop interrupts the turn codex started even when its id was not adopted', async () => {
+      const r = mkHeldRunner()
+      try {
+        const reqs = []
+        const held = r.s._client.request
+        r.s._client = { request: (m, p) => { reqs.push([m, p]); return m === 'turn/start' ? held(m, p) : Promise.resolve({}) } }
+        void r.s.sendMessage('a'); await tick()
+        r.replies[0].reject(new Error('socket closed')) // A abandoned, id never known
+        await tick()
+        void r.s.sendMessage('b'); await tick()
+        r.note(turnStarted(PARENT, 'turn-B'))
+        assert.equal(r.s._activeTurn.turnId, null, 'not adopted')
+        await r.s.interrupt()
+        assert.ok(reqs.some(([m, p]) => m === 'turn/interrupt' && p.turnId === 'turn-B'))
+      } finally { r.cleanup() }
+    })
+
     it('a notification with no turn id still ends the open turn', async () => {
       const r = mkHeldRunner()
       try {
