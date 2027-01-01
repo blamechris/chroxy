@@ -420,7 +420,7 @@ const wt = (reason: string, over: Record<string, unknown> = {}): FolderTrustEntr
   mainReview: mainReview(), ...over,
 }) as FolderTrustEntry
 const trustedCopy: FolderTrustEntry = {
-  ...trusted, via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T08:00:00.000Z',
+  ...trusted, via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T12:00:00.000Z',
 }
 
 describe('<FolderTrustBanner> trusted worktree', () => {

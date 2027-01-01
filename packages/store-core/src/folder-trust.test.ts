@@ -261,9 +261,14 @@ describe('buildFolderTrustRequest with copy fields', () => {
 
 describe('folderTrustCopyTrustedText', () => {
   const trusted = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry =>
-    ({ status: 'trusted', appliesFrom: 'next_turn', via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T10:20:30.000Z', ...over }) as FolderTrustEntry
+    ({ status: 'trusted', appliesFrom: 'next_turn', via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T12:00:00.000Z', ...over }) as FolderTrustEntry
   it('names the main folder and the approval date', () => {
     expect(folderTrustCopyTrustedText(trusted())).toBe('Trusted: matches chroxy (approved 2026-12-31)')
+  })
+  it("shows the reader's own day early and late in it", () => {
+    for (const at of [new Date(2026, 11, 31, 0, 30), new Date(2026, 11, 31, 23, 30)]) {
+      expect(folderTrustCopyTrustedText(trusted({ approvedAt: at.toISOString() }))).toBe('Trusted: matches chroxy (approved 2026-12-31)')
+    }
   })
   it('drops the date when it is missing or unreadable', () => {
     expect(folderTrustCopyTrustedText(trusted({ approvedAt: undefined }))).toBe('Trusted: matches chroxy')

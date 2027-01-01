@@ -205,11 +205,13 @@ export function folderTrustPathLabel(path: string, ownPath?: string): string {
   return last
 }
 
-/** "2026-12-31" from an ISO timestamp (UTC, so both clients and every locale agree), or null. */
+/** "2026-12-31" from an ISO timestamp, as the day it was where the reader is, or null. */
 function approvedDate(approvedAt: string | undefined): string | null {
   if (typeof approvedAt !== 'string') return null
   const t = new Date(approvedAt)
-  return Number.isNaN(t.getTime()) ? null : t.toISOString().slice(0, 10)
+  if (Number.isNaN(t.getTime())) return null
+  const two = (n: number) => String(n).padStart(2, '0')
+  return `${t.getFullYear()}-${two(t.getMonth() + 1)}-${two(t.getDate())}`
 }
 
 /**

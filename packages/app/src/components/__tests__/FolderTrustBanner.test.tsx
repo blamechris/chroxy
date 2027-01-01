@@ -559,7 +559,7 @@ describe('FolderTrustBanner worktrees', () => {
     copyMismatch: { reason, files: [], count: 0 } as FolderTrustEntry['copyMismatch'],
     ...over,
   });
-  const trustedCopy: FolderTrustEntry = { status: 'trusted', appliesFrom: 'restart', via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T08:00:00.000Z' };
+  const trustedCopy: FolderTrustEntry = { status: 'trusted', appliesFrom: 'restart', via: 'copy', copyOf: MAIN, approvedAt: '2026-12-31T12:00:00.000Z' };
 
   describe('trusted copy', () => {
     it('adds no strip of its own: the status-row icon opens the dialog', () => {
