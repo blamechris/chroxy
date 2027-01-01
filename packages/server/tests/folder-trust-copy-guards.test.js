@@ -28,8 +28,9 @@ it('IO binds files, directory membership, and selected ancestor membership', () 
   const dir = fixture()
   const io = copyIO()
   io.read(join(dir, 'file'))
-  // A different length: two writes in one clock tick leave the times equal (#10383).
-  fs.writeFileSync(join(dir, 'file'), 'changed content')
+  // The same length, so only the times differ. Two writes in one clock tick leave them equal (#10383), so set one.
+  fs.writeFileSync(join(dir, 'file'), 'changed')
+  fs.utimesSync(join(dir, 'file'), new Date(0), new Date(0))
   assert.throws(() => io.verify(), /path changed/)
   const listing = copyIO()
   listing.list(dir)
