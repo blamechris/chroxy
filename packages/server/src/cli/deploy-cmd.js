@@ -91,10 +91,11 @@ async function recordRunningCommit(supervisorPid, knownGoodFile) {
     // The commit the server started from, in its own checkout; HEAD may have moved since.
     const running = await runningServer(supervisorPid)
     if (running) {
-      if (Date.now() - Date.parse(running.startedAt) >= RAN_WELL_MS) {
+      const age = Date.now() - Date.parse(running.startedAt)
+      if (age >= RAN_WELL_MS) {
         recorded = resolveCommit(running.commit)
         why = 'its commit is not in this repository'
-      } else why = 'it has not been up for 60 seconds'
+      } else why = Number.isNaN(age) ? 'it did not report when it started' : 'it has not been up for 60 seconds'
     }
     if (recorded) {
       why = 'git or the config folder refused the write'

@@ -165,6 +165,7 @@ for (const failure of ['young', 'unreachable', 'wrong pid', 'unknown commit', 'm
     assert.deepEqual(tags(), [])
     assert.equal(existsSync(refFile()), false)
     assert.ok(messages.some(message => message.includes('There is no earlier working version')))
+    if (failure === 'invalid start time') assert.ok(messages.some(message => message.includes('it did not report when it started')))
     if (failure === 'redirect') assert.equal(requests.length, 1, 'redirect must not be followed')
     if (failure === 'wrong pid') assert.equal(requests.length, 0, 'a mismatched record must not send the bearer')
     rollback(false)

@@ -829,9 +829,9 @@ export class Supervisor extends EventEmitter {
         // Deploy crash detection
         if (deployAttempt && this._deployAttempt === deployAttempt) {
           deployAttempt.failures++
-          this._log.error(`Deploy crash detected (${deployAttempt.failures}/${MAX_DEPLOY_FAILURES}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
+          this._log.error(`Deploy crash detected (${deployAttempt.failures}/${deployAttempt.noEarlierVersion ? this._maxRestarts : MAX_DEPLOY_FAILURES}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
 
-          if (deployAttempt.failures >= MAX_DEPLOY_FAILURES) {
+          if (deployAttempt.failures >= MAX_DEPLOY_FAILURES && !deployAttempt.noEarlierVersion) {
             this._log.error('Max deploy failures reached, attempting rollback')
             if (this._rollbackToKnownGood()) {
               this._deployAttempt = null
@@ -848,12 +848,15 @@ export class Supervisor extends EventEmitter {
               this._exit(1)
               return
             }
-            // Nothing to go back to: the ordinary restart limit applies from here.
-            this._deployAttempt = null
+            // Nothing to go back to: keep starting this version up to the restart limit.
+            deployAttempt.noEarlierVersion = true
           }
         }
 
-        if (this._restartCount > this._maxRestarts) {
+        // A child that reports ready resets _restartCount, so a deployed version that
+        // never stays up is counted by its own failures.
+        const deployFailures = this._deployAttempt?.noEarlierVersion ? this._deployAttempt.failures : 0
+        if (Math.max(this._restartCount, deployFailures) > this._maxRestarts) {
           this._log.error(`Max restarts (${this._maxRestarts}) exceeded, giving up`)
           this.emit('max_restarts_exceeded')
           try {
