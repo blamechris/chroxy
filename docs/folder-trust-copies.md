@@ -32,6 +32,8 @@ A nested worktree must still hold its own copy of every approved file.
 Symlinks bind both their relative target and loaded contents. The walk skips `.git`
 and, outside `.claude`, untracked `node_modules`. A `.git` folder below a `.claude`
 subfolder refuses copy trust; tracked dependencies make the copy ineligible.
+A main folder whose own `.git` is a link can be trusted directly, but refuses copy trust:
+its worktrees need their own approval.
 Worktrees are excluded from a main scan only after proving their back-link.
 
 Command-bearing settings, plugins, workflows, nonempty environment overrides,

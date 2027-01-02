@@ -442,7 +442,7 @@ const COPY_REFUSAL_WORDS: Record<string, string> = {
   runs_commands: 'runs commands (hooks, plugins or MCP servers)',
   unverifiable: 'has a setting that Chroxy cannot check',
   scan_error: 'could not be checked',
-  linked_git: 'has a .git that is a link, so no worktree can be matched to it',
+  linked_git: 'uses a link for its .git, so its worktrees cannot share this approval',
 }
 
 /** An instruction or rules file whose import or header could not be checked says so by what it is. */
@@ -481,12 +481,15 @@ export function folderTrustCopyCoverage(
     const n = summary.counts?.[key]
     return typeof n === 'number' ? [`${n} ${n === 1 ? one : many}`] : []
   })
-  const refusals = (Array.isArray(summary.copyRefusals) ? summary.copyRefusals : []).map((r) => {
+  const copyRefusals = Array.isArray(summary.copyRefusals) ? summary.copyRefusals : []
+  // No worktree of such a folder is ever compared with it.
+  const compared = parts.length > 0 && !copyRefusals.some((r) => r.reason === 'linked_git')
+  const refusals = copyRefusals.map((r) => {
     const why = refusalWords(r.reason, r.path)
     return r.path ? `${r.path} ${why}` : `This folder ${why}`
   })
   return {
-    counts: parts.length > 0 ? `Its worktrees are compared on ${parts.join(', ')}.` : null,
+    counts: compared ? `Its worktrees are compared on ${parts.join(', ')}.` : null,
     refusals,
     note: refusals.length > 0 ? 'Its worktrees will still need their own approval.' : null,
   }
