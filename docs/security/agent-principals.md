@@ -11,9 +11,14 @@ commands). It pins the trust boundary, the credential class, the authority tiers
 lease, input and event contracts, and the audit and kill contracts **before any code**, so
 the children S1–S18 of #9112 implement one contract instead of negotiating it in review.
 
-**Status: designed, not yet implemented.** Nothing here exists in code. Where this
-document says a mechanism exists on main it names the symbol; everything else is
-*proposed* and is implemented by the child named in §12. Every guard this document asks
+**Status: observe groundwork implemented; credential creation remains disabled.** The
+store, authentication and policy gates, normalized journal and subscriptions, pending
+permissions, session snapshots, audit writer and kill switch exist in code. The command,
+server handler and store each refuse `grant`; there is no principal token generator.
+Steer, drive, answer, leases and input delivery remain proposed, owned by the children
+in §12. This groundwork includes session-scoped history retention and store upkeep;
+the remaining observe groundwork covers separate limits, session-name provenance,
+read/auth auditing, folder origins and `agent log`. Every guard this document asks
 for must be proven to fail ([`../false-safety-guards.md`](../false-safety-guards.md)); §4.4
 states the common test rules.
 
@@ -87,9 +92,8 @@ additionally rejects any request carrying a proxy-family header and parses the a
 strictly; its own doc-comment states its limit (a proxy that strips every hint header, or
 a local process forwarding for a remote party, passes it). So it is defence in depth;
 **the token remains the authority**, and a remote supervisor is out of scope for v1 (it
-needs its own delta: TLS, host binding, IP policy). **`isLoopbackPeer` has no WebSocket
-caller today** (its only callers are in `http-routes.js`); S1 adds one at the upgrade and
-**retains the upgrade `req` on the client record** so the check re-runs at `auth`. A
+needs its own delta: TLS, host binding, IP policy). The WebSocket upgrade checks `isLoopbackPeer` and
+**retains the upgrade `req` on the client record** so `ws-auth.js` rechecks it at `auth`. A
 principal token presented from any other peer is refused with the same opaque failure as
 an invalid token. Test: a fixture upgrade with a proxy-family header and a loopback
 socket address is refused (mutation: drop the header test; positive control: a plain
@@ -106,7 +110,7 @@ S1 implements the class.
 
 | | agent principal token |
 |---|---|
-| Issued by | `chroxy agent grant --label <label> --scope observe\|steer\|drive\|answer --session <id> \| --cwd <root> [--provider ..] [--model ..] [--ttl <dur>]`, run under **local primary authority** through the management surface below. Until S11 lands, `grant` refuses with "agent principals not yet enabled" (§12) |
+| Issued by | `chroxy agent grant --label <label> --scope observe\|steer\|drive\|answer --session <id> \| --cwd <root> [--provider ..] [--model ..] [--ttl <dur>]`, run under **local primary authority** through the management surface below. `grant` currently refuses with "agent principals not yet enabled" (§12), including after the audit writer and kill switch are present |
 | Token | `randomBytes(32).toString('base64url')`, shown **once**, written to a 0600 file under the config dir's `agents/` subdirectory (atomic write, `CHROXY_CONFIG_DIR` honored). Never printed to argv, env or logs |
 | Daemon stores | **Only** a SHA-256 hash of the token plus `principalId`, `label`, scopes, constraints (session ids / cwd roots / providers / models), `createdAt`, `expiresAt`, `revokedAt`, in a 0600 store read through `readTrustedSecretFile` (`packages/server/src/trusted-file-read.js`: `O_NOFOLLOW` open, `fstat` on the same fd, mode and owner check). A store that is not exactly 0600, not owned by the daemon's uid or a symlink is **refused, not trusted** — every principal is then invalid (fail closed), and `chroxy doctor` names the recovery: re-mode the file to 0600 under the daemon's uid |
 | Label | Operator-authored at grant time; charset `^[a-z0-9_-]{1,32}$`, unique among live grants, validated at load (mirrors discord §5.3: the label is later interpolated into model-visible text). **Never taken from the wire** |
@@ -129,6 +133,20 @@ Discipline (each line is a review checklist item for S1):
   `credential_invalidated` and close code **4401**, drops its queue entries (audited,
   §10) and releases its leases.
 - Renewal is a new `grant` (the old token stays valid until its own expiry or a revoke).
+- **Store upkeep:** the daemon runs one synchronous refresh-and-prune at startup and once
+  a minute. It remains the sole store writer; the CLI does not write the store, and upkeep
+  and revocation have no intervening `await`. Expired entries are removed one day after
+  expiry; revoked entries are removed after both their absolute expiry and one day after
+  revocation. A failed or unconfirmed write retains the in-memory revocation and retries
+  on the next upkeep. Revocation tombstones retire only with confirmed removal after
+  expiry. A tombstone for a record cleared from the store retires one day after its
+  original absolute expiry; a reintroduced expired record remains expired. Cleanup stops
+  on daemon shutdown.
+- **Label reuse:** expired and revoked records do not reserve a label and cannot select
+  or cancel a current grant by label. Two unrevoked, unexpired entries sharing a label
+  are both refused on load; inserting a second is an error. A disabled but otherwise
+  current grant continues to reserve its label. Revocation by id still names that exact
+  record, including an expired or already revoked one.
 
 ### 3.0 Where the credential is re-checked (WebSocket)
 
@@ -142,8 +160,9 @@ in `packages/server/src/ws-server.js`, are:
   with close code 4401 (`WS_CLOSE_CREDENTIAL_INVALID`), after sending
   `credential_invalidated`.
 
-All three are keyed on `client.pairingCredential`. **S1 adds the principal wiring** to
-each (credential live, not expired, not revoked, not killed, loopback origin retained).
+All three handle `client.pairingCredential` and principal connections. Principal checks
+require a live credential, absolute expiry, revocation and kill state, audit availability
+and retained loopback origin.
 Three requirements follow, each with a test:
 
 1. **Every inbound frame** is re-checked before dispatch; **every outbound delivery and
@@ -835,7 +854,7 @@ broadcast frames carry no per-session sequence; `request_full_history` has no
 - **Daemon-side, per session, normalized** like `events.js` — never raw PTY bytes;
   **thinking excluded by default**.
 - **Bounded:** 2000 events per session (D7), per-event cap 4 KiB serialized (oversize is
-  truncated with `truncated: true`), persisted with session state. An eviction advances
+  truncated with `truncated: true`), persisted in session sidecars. An eviction advances
   the window start and is reported as a gap.
 - **Cursor** `{ sessionId, journalId, seq }`. Gap reasons: `evicted`, `journal_reset`,
   `restart_loss`, `unknown_cursor`. (S3: a subscription the daemon ends carries the extra
@@ -845,8 +864,47 @@ broadcast frames carry no per-session sequence; `request_full_history` has no
   synchronously with the strict durable write) and `<hash>.events.json` (the window,
   debounced). One JSON state file rewritten wholesale by many writers, parsed by the restore
   path and written by a lenient writer is the wrong place for up to 2000 x 4 KiB per session and
-  for a reservation that must be confirmed durable. The journal records only while the
-  principal store holds an entry, so a daemon with no principals writes none (§13).
+  for a reservation that must be confirmed durable.
+- **Live coverage:** a session records only while at least one currently live principal
+  covers it through `principalMaySee(..., 'observe')`. Revoked, expired, disabled and
+  unavailable credentials provide no coverage. The last covering principal leaving
+  removes that session's journal, streams, floor tracking, subscriptions and sidecars;
+  a daemon with none records and retains no journal. A shared session retains history
+  for its other live readers when one expires or is revoked. A daemon-owned expiry timer
+  applies even without connections or frames. Store changes schedule a yielding
+  reconciliation; reads check coverage immediately. Startup prunes uncovered, orphaned
+  and unreadable hashed sidecars; shutdown completes removals before flushing.
+- **Reader boundaries:** journal metadata carries a starting sequence per currently
+  covering principal, keyed to its grant identity. A new grant starts after the current
+  head, including when grants are created in the same millisecond. Pages, cursor
+  resolution, replay and held-live delivery enforce this boundary; current-state
+  snapshots never backfill the journal from transcript history. Pending-permission
+  snapshots on both pipelines omit requests with unknown timestamps or creation times
+  at or before the grant/kill-switch window boundary. Session snapshots omit declared
+  text updated at or before that boundary. Principal projections omit the optional
+  `decision` text: it can be inherited across declarations and carries no independent
+  timestamp. `session_status` and `activity_delta` are outside the journal classifier's
+  forwarded-type allowlist. The boundary millisecond is excluded because
+  a timestamp alone cannot establish ordering within it; current status, blockers and
+  explicitly set session names retain their current-state meaning. Existing sidecars
+  without reader metadata start current readers at the head. Reader metadata is written
+  durably before it is used; an unconfirmed write stops delivery under that journal id.
+- **Off/on and streams:** the kill-switch file persists an opaque history generation,
+  with a timestamp and generation per changed label, including changes occurring at the
+  same clock time. Disabling or enabling one label restarts only that label's read window;
+  other readers keep their windows and cursors, including across restart. Disabling or
+  enabling all restarts every window. Old-format files without observation fields still
+  load; malformed observation metadata fails closed. Disabled labels and observation
+  records together are bounded by the existing 256-label cap; the file is bounded at
+  64 KiB to accommodate that metadata. Store upkeep drops an enabled label's record only
+  when no stored entry has that label, after any required store removal is confirmed
+  durable. A newer grant reusing the label retains the record and its reader key. Reader
+  identity hashes are cached until store or kill-switch state changes; recorded frames
+  reuse those keys while checking liveness and absolute expiry each time. Streams keep
+  their starting coverage epoch and timestamp: continuing readers retain in-flight text,
+  while a new reader sees it only if the stream started inside its window. When coverage
+  begins or resumes with unknown prior tool verdicts, results are withheld until the turn
+  ends. Generations are metadata, never credentials.
 - **Seq survives a crash by a *confirmed* reservation (E4, R14).** The journal reuses the
   seq **reservation** idea of `session-message-history.js` (`_nextSeq` / `_seqReserved`,
   `SEQ_RESERVATION_STEP`, #8259) but **not its failure handling**: `_nextSeq` advances
@@ -977,8 +1035,8 @@ honest about what redaction can promise:
   fail closed with a LATCH: a result is let through only when its call is known to have started
   and not to be floored. A result for a call never seen start (it began before journaling or
   crossed a restart), one already retired (a duplicate) and every result while latched are
-  withheld. The latch is set when the tracker drops information (no room for a verdict or an open
-  call, a pending verdict forgotten) and is cleared ONLY at the turn end (`result` or
+  withheld. The latch is set when coverage begins with unknown verdicts, when a floored request does
+  not name its call, and when the tracker has no room for a verdict or an open call. It is cleared ONLY at the turn end (`result` or
   `agent_idle`), which also retires everything the tracker holds, so emptiness never clears it.
 - **A truncated stream is not journaled.** If the accumulator had to cut an assistant stream
   (65536 characters), the event carries a placeholder, `truncated: true` and the length, never a
@@ -1127,8 +1185,9 @@ local attacker.
 | S18 owner-path smoke | acceptance | §1 asymmetries on an isolated daemon with a fixture planner |
 
 **Landing order (H1).** **S2** lands before any child that adds a principal message type.
-**S11** (audit writer and kill) lands **before the first mintable token**: until then
-`chroxy agent grant` refuses with "agent principals not yet enabled". **S10** lands before
+**S11** (audit writer and kill) lands **before the first mintable token**. Its presence
+does not enable creation: the command, server handler and store continue to refuse
+`grant` with "agent principals not yet enabled" during this observe-only groundwork. **S10** lands before
 S9. S8 owns `createdBy` persistence and the gen high-water mark; S12 consumes them.
 
 ## 13. Residual Risks (accepted for v1)
@@ -1151,9 +1210,15 @@ S9. S8 owns `createdBy` persistence and the gen high-water mark; S12 consumes th
 - **Owner lockout bounded by pre-emption, TTL and kill.** A principal can hold a lease and
   fill the cap-3 queue; the owner can always type (human wins), revoke or kill, and
   leases and queue entries expire (2 h, 15 min).
-- **A principal granted late sees the journal from the grant on.** The journal records only
-  while the principal store has an entry (data-at-rest minimisation, S3), so history from before
-  the first grant does not exist. Its cursors and gaps are otherwise unchanged.
+- **A principal granted late sees only its read window (§7.1).** Journaling requires live
+  coverage of that session, and every reader starts after the head at coverage admission.
+  Expiry is checked by time, store changes and startup. Kill-switch transitions start new
+  windows for the affected labels while unrelated readers keep their windows. Pages and subscriptions enforce the same
+  persisted boundaries; no transcript history is backfilled.
+  The daemon keeps an in-memory highest observed time, so new boundaries stay above earlier
+  content even after a clock rollback, and content stamped below a boundary stays hidden until
+  the clock catches up. A clock rollback across a daemon restart can still expose snapshot
+  content stamped while the clock was ahead.
 - **Observe does not show tool inputs (S3).** A supervisor sees tool names, ids, verdicts and
   (unfloored) descriptions, not the inputs; it reads results and assistant text.
 - **Journal lifetime and incarnations (S3).** A journal is deleted with its session on any removal
@@ -1170,10 +1235,9 @@ S9. S8 owns `createdBy` persistence and the gen high-water mark; S12 consumes th
 - **Debounced flush is synchronous (S3).** The events file is rewritten whole, durably, on the main
   thread at most every 5 s per dirty session (up to 2000 x 4 KiB, 8 MB worst case, typically a few
   hundred KB). Accepted for v1; an async or incremental writer is a follow-up.
-- **Floored-result suppression can over-suppress.** One pipeline names the tool call on its
-  `permission_request` (`toolUseId`), the other does not; without it the request is matched to
-  the open or next call of the same tool, so a second call of that tool can be withheld too.
-  It never under-suppresses (§8).
+- **Floored-result suppression can over-suppress.** Some providers name the tool call on their
+  `permission_request` (`toolUseId`), others do not. After a floored request that does not,
+  every tool result is withheld until the turn ends (§8).
 - **New data at rest.** The journal persists up to 2000 normalized events per session, the
   principal store holds label/scope/suppression metadata and the dedup ledger holds ids.
   All are 0600 under the config dir and carry the session history's sensitivity; the

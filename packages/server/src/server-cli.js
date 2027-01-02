@@ -1668,7 +1668,6 @@ export async function startCliServer(config) {
   principalStore.attachBrakes(createPrincipalBrakes())
   const principalJournal = new PrincipalJournal({
     dir: configPath('principal-journal'),
-    enabled: () => principalStore.hasEntries(),
   })
   // A journal whose session no longer exists is dead weight: drop it at boot.
   try { principalJournal.prune((id) => sessionManager.getSession(id) != null) } catch (err) { log.warn(`principal journal prune failed: ${err?.message || err}`) }
@@ -1704,8 +1703,7 @@ export async function startCliServer(config) {
     // is empty.
     principalStore,
     // #9118: the normalized event journal behind the principal read path. It records only
-    // while the principal store has an entry, so a daemon with no principals journals
-    // nothing (and writes nothing). 0600 sidecar files in <config dir>/principal-journal.
+    // while a live sign-in covers the session; uncovered frames write nothing. 0600 sidecar files in <config dir>/principal-journal.
     principalJournal,
     // #5536 — the identity keypair the WsServer uses to sign each connection's
     // ephemeral exchange public key (both eager and discrete paths). Null when

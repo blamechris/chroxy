@@ -80,7 +80,7 @@ describe('journal teardown follows canonical session removal', () => {
     assert.equal(journal._sessions.has(id), true)
     assert.equal(server._principalSubscriptions.size, 1)
     assert.equal(readdirSync(join(dir, 'journal')).length, 2)
-    return { id, messages }
+    return { id, messages, store }
   }
 
   const gone = (id) => {
@@ -131,6 +131,15 @@ describe('journal teardown follows canonical session removal', () => {
     sm.destroySession(id)
     server.broadcast({ type: 'session_destroyed', sessionId: id })
     journal.flush()
+    gone(id)
+  })
+
+  it('shutdown removes a just-revoked journal before the session map clears', async () => {
+    const { id, store } = await boot()
+    server._broadcastToSession(id, { type: 'message', messageType: 'response', content: 'unflushed' })
+    store.revoke({ principalId: 'pr-1' })
+    sm.destroyAll()
+    server.close()
     gone(id)
   })
 

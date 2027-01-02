@@ -11,7 +11,7 @@
  * symlink, not a regular file, oversized or corrupt invalidates EVERY principal, and
  * `health()` says why in words an operator can act on (`chroxy doctor` surfaces it). A
  * single malformed entry is dropped (it grants nothing) without taking the rest down;
- * entries sharing a live label are all dropped (a label must name exactly one grant).
+ * unrevoked entries sharing a label with overlapping lifetimes are all refused.
  *
  * NO TOKEN CAN BE MINTED YET. Contract §12 lands the audit writer and kill switch (S11)
  * BEFORE the first mintable token, so `grant()` always refuses. This module contains no
@@ -30,6 +30,7 @@
  * never un-revokes an id the process has revoked.
  */
 import { createHash } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { readTrustedSecretFile } from './trusted-file-read.js'
@@ -51,6 +52,7 @@ export const PRINCIPAL_STORE_VERSION = 1
 export { PRINCIPAL_LABEL_PATTERN }
 export const DEFAULT_PRINCIPAL_TTL_MS = 24 * 60 * 60 * 1000
 export const MAX_PRINCIPAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
+export const PRINCIPAL_RETENTION_MS = 24 * 60 * 60 * 1000
 /** A store is a few KB; a bigger file is not ours. */
 export const MAX_PRINCIPAL_STORE_BYTES = 256 * 1024
 const MAX_PRINCIPALS = 256
@@ -187,7 +189,7 @@ function describeRefusal(code, mode) {
  * @property {number} expiresAt
  */
 
-export class PrincipalStore {
+export class PrincipalStore extends EventEmitter {
   /**
    * @param {object} [opts]
    * @param {string} [opts.path]  defaults to `<config dir>/principals.json`, resolved per call
@@ -205,6 +207,7 @@ export class PrincipalStore {
    *   the store alone and has no brake.
    */
   constructor({ path, now = Date.now, writeDurable = writeDurableFile, allowTestInsert = false, compare = safeTokenCompare, readSecret = readTrustedSecretFile, brakes = null } = {}) {
+    super()
     this._brakes = brakes
     this._pathOpt = path ?? null
     this._now = now
@@ -212,10 +215,15 @@ export class PrincipalStore {
     this._compare = compare
     this._readSecret = readSecret
     this._allowTestInsert = allowTestInsert === true
+    this._upkeepTimer = null
+    this._historyCache = null
+    this._highestTime = 0
+    this._dirtyRevocations = false
+    this._brakes?.killSwitch?.setClock?.(this)
     /** @type {Map<string, object>} */
     this._entries = new Map()
     this._invalidRaw = []
-    /** ids this process has revoked: a refresh from disk never un-revokes one */
+    /** id -> revocation time and absolute expiry; a refresh never un-revokes one */
     this._revokedInMemory = new Map()
     this._health = { ok: false, status: 'unloaded', code: 'UNLOADED', reason: 'the principal store has not been read yet' }
   }
@@ -236,9 +244,22 @@ export class PrincipalStore {
       throw new Error('principal brakes need a killSwitch and an auditAvailable gate')
     }
     this._brakes = brakes
+    brakes.killSwitch.setClock?.(this)
+    this._historyCache = null
   }
 
   now() { return this._now() }
+
+  /** Observation stamps, unlike future expiry deadlines, seed the daemon's clock fence. */
+  observeTime(time = this._now()) {
+    if (Number.isSafeInteger(time)) this._highestTime = Math.max(this._highestTime, time)
+    return this._highestTime
+  }
+
+  nextStamp() {
+    this._highestTime = Math.max(this._now(), this._highestTime + 1)
+    return this._highestTime
+  }
 
   /** Doctor-readable state: `{ ok, status: 'ok'|'absent'|'invalid', code, reason }`. */
   health() { return { ...this._health } }
@@ -302,29 +323,93 @@ export class PrincipalStore {
       ids.add(parsed.entry.principalId)
       entries.push(parsed.entry)
     }
-    // A label names exactly one live grant: every entry of a duplicated live label is dropped.
-    const liveByLabel = new Map()
-    for (const e of entries) {
-      if (e.revokedAt === null) liveByLabel.set(e.label, (liveByLabel.get(e.label) ?? 0) + 1)
-    }
-    const kept = entries.filter((e) => {
-      if (e.revokedAt === null && liveByLabel.get(e.label) > 1) { invalid.push(e); return false }
-      return true
-    })
-    return this._setHealth({ ok: true, status: 'ok', code: null, reason: null }, kept, invalid)
+    // Keep every record addressable; ambiguity is derived from overlapping lifetimes.
+    return this._setHealth({ ok: true, status: 'ok', code: null, reason: null }, entries, invalid)
   }
 
   _setHealth(health, entries, invalidRaw) {
+    if (JSON.stringify([...this._entries.values()]) !== JSON.stringify(entries)) this._historyCache = null
+    for (const e of entries) this.observeTime(Math.max(e.createdAt, e.revokedAt ?? 0))
     this._health = health
     this._entries = new Map(entries.map((e) => [e.principalId, e]))
     this._invalidRaw = invalidRaw
     if (invalidRaw.length > 0) log.warn(`${invalidRaw.length} principal store entr${invalidRaw.length === 1 ? 'y was' : 'ies were'} ignored (invalid or duplicate label)`)
     if (!health.ok) log.error(`Principal store invalid, every principal is refused: ${health.reason}`)
+    if (!this._revoking) this.emit('change')
     return this.health()
   }
 
   _revokedAt(entry) {
-    return this._revokedInMemory.get(entry.principalId) ?? entry.revokedAt
+    return this._revokedInMemory.get(entry.principalId)?.at ?? entry.revokedAt
+  }
+
+  /** Unrevoked grants with overlapping [createdAt, expiresAt) periods share no identity. */
+  _labelOverlaps(entry) {
+    return [...this._entries.values()].filter((other) => other.principalId !== entry.principalId &&
+      other.label === entry.label && this._revokedAt(other) === null &&
+      entry.createdAt < other.expiresAt && other.createdAt < entry.expiresAt)
+  }
+
+  /** Disabled, unexpired grants still reserve their operator label. */
+  _reservesLabel(entry) {
+    return this._revokedAt(entry) === null && this._now() < entry.expiresAt
+  }
+
+  /**
+   * The daemon is the sole writer. Refresh and publish synchronously, with no await
+   * between them, as in revoke. The read includes entries published before this call.
+   * Revoked records remain until expiry as well as the retention deadline.
+   */
+  prune() {
+    this.observeTime()
+    this.refresh()
+    const now = this._now()
+    for (const [id, revoke] of this._revokedInMemory) {
+      if (!this._entries.has(id) && now >= revoke.expiresAt + PRINCIPAL_RETENTION_MS) this._revokedInMemory.delete(id)
+    }
+    if (!this._health.ok) return { removed: 0, durable: false }
+    const victims = [...this._entries.values()].filter((e) => {
+      const revokedAt = this._revokedAt(e)
+      // Retain evidence of an overlap while its other unrevoked grant could be live.
+      if (revokedAt === null && this._labelOverlaps(e).some((other) => now < other.expiresAt)) return false
+      const deadline = revokedAt === null
+        ? e.expiresAt + PRINCIPAL_RETENTION_MS
+        : Math.max(e.expiresAt, revokedAt + PRINCIPAL_RETENTION_MS)
+      return now >= deadline
+    })
+    if (victims.length === 0) {
+      if (this._dirtyRevocations && !this._persist().durable) return { removed: 0, durable: false }
+      this._pruneHistoryLabels()
+      return { removed: 0, durable: true }
+    }
+    for (const e of victims) this._entries.delete(e.principalId)
+    const outcome = this._persist()
+    if (!outcome.durable) {
+      for (const e of victims) this._entries.set(e.principalId, e)
+      return { removed: 0, durable: false }
+    }
+    for (const e of victims) this._revokedInMemory.delete(e.principalId)
+    this._historyCache = null
+    this.emit('change')
+    this._pruneHistoryLabels()
+    return { removed: victims.length, durable: true }
+  }
+
+  _pruneHistoryLabels() {
+    this._brakes?.killSwitch?.pruneHistoryLabels?.([...this._entries.values(), ...this._invalidRaw])
+  }
+
+  /** One daemon-owned upkeep timer; no CLI writes and no per-client timers. */
+  startUpkeep() {
+    if (this._upkeepTimer !== null) return
+    this.prune()
+    this._upkeepTimer = setInterval(() => this.prune(), 60_000)
+    this._upkeepTimer.unref?.()
+  }
+
+  close() {
+    if (this._upkeepTimer !== null) clearInterval(this._upkeepTimer)
+    this._upkeepTimer = null
   }
 
   /**
@@ -338,6 +423,7 @@ export class PrincipalStore {
     const e = this._entries.get(principalId)
     if (!e) return 'invalid'
     if (this._revokedAt(e) !== null) return 'revoked'
+    if (this._labelOverlaps(e).length > 0) return 'invalid'
     if (!(this._now() < e.expiresAt)) return 'expired'
     const brakes = this._brakes
     if (brakes) {
@@ -409,6 +495,29 @@ export class PrincipalStore {
     return [...this._entries.keys()].filter((id) => this.isLive(id)).map((id) => this._summary(this._entries.get(id)))
   }
 
+  /** The live grant identities used to bound journal retention (no reload). */
+  historyReaders() {
+    const liveIds = new Set([...this._entries.keys()].filter((id) => this.isLive(id)))
+    if (liveIds.size === 0) return []
+    const killSwitch = this._brakes?.killSwitch
+    const revision = killSwitch?.revision ?? killSwitch?.generation
+    if (!this._historyCache || this._historyCache.killSwitch !== killSwitch || this._historyCache.revision !== revision) {
+      const readers = [...this._entries.values()].map((entry) => {
+        const window = killSwitch?.historyWindow?.(entry.label)
+        const identity = [entry, window?.generation ?? killSwitch?.generation ?? null]
+        if (window?.labelGeneration) identity.push(window.labelGeneration)
+        const key = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+        return { principalId: entry.principalId, key, since: Math.max(entry.createdAt, window?.since ?? killSwitch?.historySince ?? 0) }
+      })
+      this._historyCache = { killSwitch, revision, readers }
+    }
+    // Liveness is always checked, even without a change event: expiry and audit gates
+    // can change just through time. Only the immutable identity hashes are cached.
+    return this._historyCache.readers.filter((r) => liveIds.has(r.principalId)).map(({ principalId, key, since }) => ({
+      principal: this._summary(this._entries.get(principalId)), key, since,
+    }))
+  }
+
   /**
    * `grant` refuses until the audit writer and kill switch land (contract §12). There
    * is no token generator in this module and no code behind this refusal.
@@ -424,19 +533,24 @@ export class PrincipalStore {
    * @returns {{ found: false } | { found: true, principalId: string, label: string, alreadyRevoked: boolean, durable: boolean, persistError: string|null }}
    */
   revoke(selector) {
-    this.refresh()
+    this._revoking = true
+    try { this.refresh() } finally { this._revoking = false }
     let target = null
     if (typeof selector?.principalId === 'string') target = this._entries.get(selector.principalId) ?? null
     else if (typeof selector?.label === 'string') {
       for (const e of this._entries.values()) {
-        if (e.label === selector.label && this._revokedAt(e) === null) { target = e; break }
+        if (e.label === selector.label && this._reservesLabel(e)) { target = e; break }
       }
+      target ??= [...this._entries.values()].find((e) => e.label === selector.label && this._revokedAt(e) === null) ?? null
     }
     if (target === null) return { found: false }
     const alreadyRevoked = this._revokedAt(target) !== null
-    if (!alreadyRevoked) this._revokedInMemory.set(target.principalId, this._now())
+    if (!alreadyRevoked) this._revokedInMemory.set(target.principalId, { at: this.nextStamp(), expiresAt: target.expiresAt })
+    this._historyCache = null
+    this._dirtyRevocations = true
     // Persist even when already revoked in memory: an earlier persist may have failed.
     const outcome = this._persist()
+    this.emit('change')
     return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error }
   }
 
@@ -449,6 +563,7 @@ export class PrincipalStore {
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
       const r = this._writeDurable(this.path, text)
+      if (r.durable) this._dirtyRevocations = false
       if (!r.durable) log.error(`Principal store written but not confirmed durable (${r.unconfirmed})`)
       return { durable: r.durable, error: r.durable ? null : (r.unconfirmed ?? 'unconfirmed') }
     } catch (err) {
@@ -468,15 +583,21 @@ export class PrincipalStore {
     if ('reason' in parsed) throw new Error(`invalid principal entry: ${parsed.reason}`)
     this.refresh()
     if (this._entries.has(parsed.entry.principalId)) throw new Error('duplicate principalId')
-    if (parsed.entry.revokedAt === null) {
+    if (this._reservesLabel(parsed.entry)) {
       for (const e of this._entries.values()) {
-        if (e.label === parsed.entry.label && this._revokedAt(e) === null) throw new Error('duplicate live label')
+        if (e.label === parsed.entry.label && this._reservesLabel(e)) throw new Error('duplicate live label')
       }
     }
+    const stamp = this.nextStamp()
+    parsed.entry.createdAt = Math.max(stamp, parsed.entry.createdAt)
+    if (parsed.entry.createdAt >= parsed.entry.expiresAt) throw new Error('principal entry has no remaining lifetime')
     this._entries.set(parsed.entry.principalId, parsed.entry)
     this._health = { ok: true, status: 'ok', code: null, reason: null }
+    this._historyCache = null
     const outcome = this._persist()
+    this.emit('change')
     if (outcome.error) throw new Error(`principal store write failed (${outcome.error})`)
+    return parsed.entry
   }
 }
 

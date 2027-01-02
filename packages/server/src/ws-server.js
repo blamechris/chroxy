@@ -1499,6 +1499,22 @@ export class WsServer {
 
     // Multi-session support: prefer sessionManager, fall back to single cliSession
     this.sessionManager = sessionManager || null
+    this._principalStore?.startUpkeep()
+    this._principalCoverageTimer = null
+    this._principalCoverageChanged = () => this._refreshPrincipalCoverage()
+    if (this._principalJournal) {
+      this._principalJournal.setTimeObserver((time) => this._principalStore?.observeTime(time))
+      this._principalJournal.setCoverage((id) => {
+        const readers = new Map()
+        for (const { principal, key, since } of this._principalStore?.historyReaders() ?? []) {
+          if (principalMaySee({ principal }, id, 'observe', this._principalPolicyOpts()).ok) readers.set(principal.principalId, { key, since })
+        }
+        return readers
+      })
+      this._principalStore?.on('change', this._principalCoverageChanged)
+      this._principalStore?.brakes?.killSwitch?.on('change', this._principalCoverageChanged)
+      this._refreshPrincipalCoverage()
+    }
     this.environmentManager = environmentManager || null
     // #7552: a session opening or closing inside a container environment changes
     // `EnvironmentInfo.sessions`, which the dashboard's Environments panel both
@@ -1599,6 +1615,11 @@ export class WsServer {
         try { this._principalJournal?.removeSession(sessionId) } catch (err) { log.warn(`principal journal removal failed: ${err?.message || err}`) }
       }
       this._sessionDestroyedHandler = ({ sessionId }) => {
+        // destroyAll keeps sessions for restart but clears their runtime map after these
+        // notifications. Settle coverage while their scope can still be checked.
+        if (sessionManager._destroying) {
+          try { this._principalJournal?.close() } catch (err) { log.warn(`principal journal close failed: ${err?.message || err}`) }
+        }
         // Look up the stored secret — the session is already removed from the map
         const secret = this._sessionHookSecrets.get(sessionId)
         if (secret) {
@@ -3789,6 +3810,22 @@ export class WsServer {
     return store.state(client.principal.principalId)
   }
 
+  /** Coverage expiry runs even with no principal connections or incoming frames. */
+  _refreshPrincipalCoverage() {
+    if (this._principalCoverageTimer !== null) this._principalTimers.clearTimeout(this._principalCoverageTimer)
+    this._principalCoverageTimer = null
+    this._principalJournal?.scheduleCoverage()
+    const store = this._principalStore
+    const live = store?.liveSummaries() ?? []
+    if (live.length === 0 || !this._principalJournal) return
+    const delay = Math.min(3_600_000, Math.max(1, Math.min(...live.map((p) => p.expiresAt)) - store.now()))
+    this._principalCoverageTimer = this._principalTimers.setTimeout(() => {
+      this._principalCoverageTimer = null
+      this._refreshPrincipalCoverage()
+    }, delay)
+    this._principalCoverageTimer?.unref?.()
+  }
+
   /**
    * Arm the per-connection expiry timer: at the grant's `expiresAt` the connection ends
    * with `credential_invalidated` and close code 4401, whether or not it sends anything.
@@ -3798,7 +3835,7 @@ export class WsServer {
     this._clearPrincipalExpiry(client)
     const store = this._principalStore
     if (!store) return
-    const delay = Math.max(0, client.principal.expiresAt - store.now())
+    const delay = Math.min(3_600_000, Math.max(1, client.principal.expiresAt - store.now()))
     const timer = this._principalTimers.setTimeout(() => {
       client._principalExpiryTimer = null
       const state = this._principalState(client)
@@ -4223,6 +4260,11 @@ export class WsServer {
     // #9118: flush the journal and mark it cleanly closed, so a restart continues its
     // seq contiguously. A failure here only leaves it marked unclean (a restart then
     // treats it as a crash, which is always safe).
+    this._principalStore?.close()
+    this._principalStore?.off('change', this._principalCoverageChanged)
+    this._principalStore?.brakes?.killSwitch?.off('change', this._principalCoverageChanged)
+    if (this._principalCoverageTimer !== null) this._principalTimers.clearTimeout(this._principalCoverageTimer)
+    this._principalCoverageTimer = null
     try { this._principalJournal?.close() } catch (err) { log.warn(`principal journal close failed: ${err?.message || err}`) }
     // Write any collapsed refusal counts still waiting for their window to end.
     try { principalAuditor.flushRejections() } catch (err) { log.warn(`principal audit flush failed: ${err?.message || err}`) }

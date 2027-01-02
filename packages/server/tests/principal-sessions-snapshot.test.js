@@ -605,6 +605,31 @@ describe('principal_sessions_snapshot', () => {
       assert.equal(sent[0].sessions[1].declaredStatus, null)
     })
 
+    it('principal projections omit a decision inherited by a later declaration', (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+      makeManager()
+      const id = create()
+      mgr.setDeclaredStatus(id, { state: 'blocked', summary: 'earlier', decision: 'Choose a rollout strategy' })
+      t.mock.timers.tick(10)
+      const fixture = tempPrincipalDir()
+      const store = testPrincipalStore(fixture.path, { now: () => Date.now() })
+      try {
+        insertPrincipal(store, { scope: 'observe', constraints: { sessionIds: [id] } })
+        t.mock.timers.tick(10)
+        const status = mgr.setDeclaredStatus(id, { state: 'running', summary: 'current' })
+        assert.equal(status.decision, 'Choose a rollout strategy', 'the canonical declaration retains the decision')
+        const { ctx, sent } = ctxFor(mgr)
+        ctx.services.principalStore = store
+        ask(principal([id]), ctx, { sessionIds: [id] })
+        assert.equal(sent[0].sessions[0].declaredStatus.summary, 'current')
+        assert.equal(Object.hasOwn(sent[0].sessions[0].declaredStatus, 'decision'), false)
+        const frame = frameForPrincipal(principal([id]), {
+          ...sent[0], sessions: [{ ...sent[0].sessions[0], declaredStatus: status }],
+        }, { sessionExists: () => true })
+        assert.equal(Object.hasOwn(frame.sessions[0].declaredStatus, 'decision'), false)
+      } finally { fixture.cleanup() }
+    })
+
     it('declared status that does not validate is not relayed, and secrets in its text are redacted', () => {
       makeManager()
       const id = create()
@@ -815,7 +840,7 @@ describe('principal_sessions_snapshot', () => {
       const all = await reply('q1', {})
       assert.equal(all.type, 'principal_sessions_snapshot_result')
       assert.deepEqual(all.sessions.map((r) => r.sessionId), [a])
-      assert.equal(all.sessions[0].declaredStatus.summary, 'ready')
+      assert.equal(all.sessions[0].declaredStatus, null, 'the declaration predates the principal')
       assert.equal(ServerPrincipalSessionsSnapshotResultSchema.safeParse(all).success, true)
       assert.equal(JSON.stringify(all).includes(hidden), false)
       assert.equal(JSON.stringify(all).includes('Hidden'), false)

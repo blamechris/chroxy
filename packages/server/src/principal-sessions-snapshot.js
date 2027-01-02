@@ -105,7 +105,7 @@ function projectDeclaredStatus(declared) {
  * One row, or null when the session is not there. Every read of the session is guarded: one
  * that throws marks the row `unavailable` and leaves the others untouched.
  */
-function buildRow(sessionId, sessionManager, evaluatorPending) {
+function buildRow(sessionId, sessionManager, evaluatorPending, since) {
   let failed = false
   const read = (fn, fallback = null) => {
     try { return fn() } catch { failed = true; return fallback }
@@ -162,7 +162,10 @@ function buildRow(sessionId, sessionManager, evaluatorPending) {
   }))
   const name = read(() => (typeof entry.name === 'string' ? redactBounded(entry.name, NAME_MAX) : null))
   const provider = read(() => boundedString(entry.provider || sessionManager.providerType, PROVIDER_MAX))
-  const declaredStatus = read(() => projectDeclaredStatus(entry.declaredStatus))
+  const declaredStatus = read(() => {
+    if (since !== undefined && !(entry.declaredStatus?.updatedAt > since)) return null
+    return projectDeclaredStatus(entry.declaredStatus)
+  })
   const activity = read(() => (typeof sessionManager.getLastActivityAt === 'function' ? sessionManager.getLastActivityAt(sessionId) : null))
 
   return {
@@ -186,10 +189,11 @@ function buildRow(sessionId, sessionManager, evaluatorPending) {
  * @param {(sessionId: string) => boolean} opts.evaluatorPending  does the prompt evaluator hold this session's draft
  * @param {number} [opts.now]
  * @param {number} [opts.max]
+ * @param {number} [opts.since]  declared text must have a later update timestamp
  * @returns {{ generatedAt: number, sessions: object[], truncated: boolean }}
  */
 export function collectSessionsSnapshot({
-  sessionIds, sessionManager, evaluatorPending, now = Date.now(), max = PRINCIPAL_SESSIONS_SNAPSHOT_MAX,
+  sessionIds, sessionManager, evaluatorPending, now = Date.now(), max = PRINCIPAL_SESSIONS_SNAPSHOT_MAX, since,
 }) {
   const sessions = []
   let truncated = false
@@ -201,7 +205,7 @@ export function collectSessionsSnapshot({
       if (present) { truncated = true; break }
       continue
     }
-    const row = buildRow(sessionId, sessionManager, evaluatorPending)
+    const row = buildRow(sessionId, sessionManager, evaluatorPending, since)
     if (row !== null) sessions.push(row)
   }
   return { generatedAt: now, sessions, truncated }
