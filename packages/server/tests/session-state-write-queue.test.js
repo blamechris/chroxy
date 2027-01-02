@@ -158,7 +158,7 @@ describe('acknowledged state write queue', { timeout: 5000 }, () => {
     const dir = mkdtempSync(join(tmpdir(), 'state-seq-'))
     try {
       const file = join(dir, 'state.json')
-      const writer = createStateFileWriter({ stateFilePath: file })
+      const writer = createStateFileWriter({ stateFilePath: file, stampAcl: () => {} })
       assert.equal(writer({ seq: 2, bytes: 'new' }).result, 'published')
       assert.equal(writer({ seq: 1, bytes: 'old' }).result, 'superseded')
       assert.equal(writer({ seq: 2, bytes: 'old' }).result, 'superseded')
