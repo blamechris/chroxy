@@ -6137,9 +6137,7 @@ button.sidebar-token-view-session-row:hover {
 
 /* ---- Stdin Forwarding Disabled Banner (#3540 / #3567) ----
    Shown for the active session when its sidecar process latched the
-   `stdin_disabled` flag. Restart is the only recovery — clicking the
-   button calls destroySession so the user can re-create the session
-   with the same cwd. */
+   `stdin_disabled` flag. Starting a new session leaves the original open. */
 .stdin-disabled-banner {
   background: #3b2010;
   color: var(--accent-orange);
@@ -6169,6 +6167,11 @@ button.sidebar-token-view-session-row:hover {
 
 .stdin-disabled-banner-message {
   flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.stdin-disabled-banner .btn-retry {
+  min-height: 44px;
 }
 
 /* ---- Exposure Warning Banner (#5356) ----

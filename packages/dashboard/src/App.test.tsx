@@ -57,7 +57,7 @@ vi.mock('./utils/clipboard', () => ({
 }))
 
 // #3608: capture the `onRestart` prop the App passes into StdinDisabledBanner
-// so the no-op-guard test can invoke `handleRestartSession` directly with a
+// so the no-op-guard test can invoke the recovery handler directly with a
 // missing id (the real banner short-circuits its own render when the active
 // id has no matching session, hiding the button — but we still want to
 // exercise the handler-level `if (!session) return` guard).
@@ -194,29 +194,15 @@ vi.mock('./utils/image-utils', async (importOriginal) => ({
   }),
 }))
 
-vi.mock('./components/StdinDisabledBanner', () => ({
-  StdinDisabledBanner: (props: {
-    visible: boolean
-    sessionId: string | null
-    onRestart: (sessionId: string) => void
-  }) => {
-    capturedOnRestart = props.onRestart
-    if (!props.visible || !props.sessionId) return null
-    // Mirror the real component's DOM contract so existing tests that click
-    // the restart button still work (data-testid + onClick behaviour).
-    return (
-      <div data-testid="stdin-disabled-banner" role="status" aria-live="polite">
-        <button
-          data-testid="stdin-disabled-restart-button"
-          onClick={() => props.onRestart(props.sessionId!)}
-          type="button"
-        >
-          Restart Session
-        </button>
-      </div>
-    )
-  },
-}))
+vi.mock('./components/StdinDisabledBanner', async importOriginal => {
+  const { StdinDisabledBanner } = await importOriginal<typeof import('./components/StdinDisabledBanner')>()
+  return {
+    StdinDisabledBanner: (props: React.ComponentProps<typeof StdinDisabledBanner>) => {
+      capturedOnRestart = props.onRestart
+      return <StdinDisabledBanner {...props} />
+    },
+  }
+})
 
 import { UNTAGGED_MODELS_PROVIDER, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, getHealthCheckErrorMessage } from '@chroxy/store-core'
 import { App } from './App'
@@ -2426,81 +2412,218 @@ describe('App', () => {
     })
   })
 
-  describe('StdinDisabledBanner restart ordering (#3602)', () => {
-    // The server rejects `destroy_session` when it would destroy the last
-    // remaining session ("Cannot destroy the last session" — see
-    // `packages/server/src/handlers/session-handlers.js`). Destroying the
-    // broken session first would therefore fail in the common single-session
-    // case. The handler must create the replacement first, then destroy.
-    it('calls createSession BEFORE destroySession when the banner restart is clicked', () => {
-      const callOrder: string[] = []
-      const createSessionFn = vi.fn(() => {
-        callOrder.push('create')
-      })
-      const destroySessionFn = vi.fn(() => {
-        callOrder.push('destroy')
-      })
+  describe('StdinDisabledBanner recovery (#10476)', () => {
+    const original = {
+      sessionId: 's1', name: 'Notes', cwd: '/project', type: 'cli', hasTerminal: true,
+      model: 'sample', permissionMode: 'default', isBusy: false, createdAt: 1,
+      conversationId: null, provider: 'claude-sdk', worktree: false, stdinForwardingDisabled: true,
+    }
+    const button = () => screen.getByTestId('stdin-disabled-restart-button')
+    const banner = () => screen.getByTestId('stdin-disabled-banner')
+    const destroySession = vi.fn()
+    beforeEach(() => {
+      destroySession.mockClear()
       stateOverrides = {
-        connectionPhase: 'connected',
-        sessions: [
-          {
-            sessionId: 's1',
-            name: 'Wedged',
-            cwd: '/tmp/repo',
-            type: 'cli',
-            hasTerminal: true,
-            model: null,
-            permissionMode: null,
-            isBusy: false,
-            createdAt: Date.now(),
-            conversationId: null,
-            provider: 'claude-sdk',
-            worktree: false,
-            stdinForwardingDisabled: true,
-          },
-        ],
-        activeSessionId: 's1',
-        createSession: createSessionFn,
-        destroySession: destroySessionFn,
+        connectionPhase: 'connected', sessions: [original], activeSessionId: 's1', destroySession,
+        serverCapabilities: { createRequestIdV1: true },
       }
-      render(<App />)
-
-      // Banner must be rendered for the wedged session.
-      expect(screen.getByTestId('stdin-disabled-banner')).toBeInTheDocument()
-      fireEvent.click(screen.getByTestId('stdin-disabled-restart-button'))
-
-      // Both must have been invoked.
-      expect(createSessionFn).toHaveBeenCalledTimes(1)
-      expect(destroySessionFn).toHaveBeenCalledTimes(1)
-
-      // Strict ordering: create then destroy. Destroy-first would fail when
-      // the wedged session is the only one open.
-      expect(callOrder).toEqual(['create', 'destroy'])
-
-      // createSession must receive the original session's spawn options so
-      // the user lands back in the same cwd / provider / etc.
-      expect(createSessionFn).toHaveBeenCalledWith(
-        expect.objectContaining({
-          name: 'Wedged',
-          cwd: '/tmp/repo',
-          provider: 'claude-sdk',
-          worktree: false,
-        }),
-      )
-
-      // destroySession must target the wedged session id.
-      expect(destroySessionFn).toHaveBeenCalledWith('s1')
     })
 
-    // #3608: regression net for the `if (!session) return` guard in
-    // `handleRestartSession`. The guard has been in place since #3567 / #3593
-    // but had no dedicated test — a future refactor that drops it would
-    // silently start dispatching `createSession({ name: undefined, ... })` and
-    // `destroySession(undefined)` against the WS layer when the active session
-    // id no longer corresponds to any entry in `sessions` (e.g. a stale id
-    // referenced after the session was removed). Two layers protect against
-    // this: the banner's visibility check at the render site, and the
-    // handler's own guard. This test exercises both.
+    it('keeps the original and lets the user retry if submission failed', () => {
+      const createSession = vi.fn().mockReturnValueOnce(null).mockReturnValue('second')
+      stateOverrides = { ...stateOverrides, createSession }
+      render(<App />)
+      fireEvent.click(button())
+      expect(createSession).toHaveBeenCalledOnce()
+      expect(destroySession).not.toHaveBeenCalled()
+      expect(banner()).toHaveTextContent(/could not send/i)
+      expect(banner()).toHaveTextContent(/stays open/i)
+      expect(banner()).toHaveTextContent(/may still be changing the same files/i)
+      expect(banner()).toHaveTextContent(/environment settings are not copied/i)
+      fireEvent.click(button())
+      expect(createSession).toHaveBeenCalledTimes(2)
+      expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({
+        name: 'New 2 — Notes', cwd: original.cwd, provider: original.provider,
+        model: original.model, permissionMode: original.permissionMode, worktree: false,
+      }))
+      expect(banner()).toHaveTextContent(/waiting/i)
+      expect(destroySession).not.toHaveBeenCalled()
+    })
+
+    it('requests a fresh worktree once, distinguishes long names and times out without closing', () => {
+      vi.useFakeTimers()
+      const createSession = vi.fn(() => 'pending')
+      stateOverrides = {
+        ...stateOverrides, createSession,
+        sessions: [
+          { ...original, name: 'a'.repeat(191) + '😀', cwd: '/private/copy', worktree: true, repoCwd: '/project' },
+          { ...original, sessionId: 's2', name: 'New 1 — Existing' },
+        ],
+      }
+      const { unmount } = render(<App />)
+      try {
+        expect(banner()).toHaveTextContent(/unsaved changes stay/i)
+        expect(button()).toHaveAccessibleName('Start new session')
+        const press = capturedOnRestart!
+        act(() => { press('s1'); press('s1') })
+        expect(createSession).toHaveBeenCalledOnce()
+        expect(createSession).toHaveBeenCalledWith(expect.objectContaining({
+          name: 'New 2 — ' + 'a'.repeat(191), cwd: '/project', worktree: true,
+        }))
+        expect(button()).toBeDisabled()
+        act(() => { vi.advanceTimersByTime(15_000) })
+        expect(banner()).toHaveTextContent(/check the session list before retrying/i)
+        expect(button()).toBeEnabled()
+        expect(destroySession).not.toHaveBeenCalled()
+      } finally {
+        unmount()
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([
+      { worktree: true, repoCwd: null }, { worktree: true, repoCwd: ' ' },
+      { worktree: true, repoCwd: original.cwd }, { cwd: '' },
+      { worktree: true, repoCwd: '/project/' },
+      { worktree: true, repoCwd: '/example/.chroxy/worktrees/other' },
+      { cwd: '/example/.chroxy/worktrees/old', worktree: undefined },
+      { provider: undefined }, { provider: 'docker-sdk' }, { isolation: 'sandbox' },
+      { worktree: true, repoCwd: '/main', isolation: 'worktree', capabilities: { containerized: true } },
+    ])('does not guess a folder or environment for %j', metadata => {
+      const createSession = vi.fn()
+      stateOverrides = { ...stateOverrides, createSession, sessions: [{ ...original, ...metadata }] }
+      render(<App />)
+      expect(banner()).toHaveTextContent(/use New Session/i)
+      expect(button()).toBeDisabled()
+      capturedOnRestart!('s1')
+      expect(createSession).not.toHaveBeenCalled()
+      expect(destroySession).not.toHaveBeenCalled()
+    })
+
+    it('ignores a late confirmation during retry and drops pending feedback on a server switch', () => {
+      vi.useFakeTimers()
+      const createSession = vi.fn().mockReturnValueOnce('old').mockReturnValueOnce('retry')
+      stateOverrides = { ...stateOverrides, createSession, activeServerId: 'one' }
+      const { rerender, unmount } = render(<App />)
+      try {
+        fireEvent.click(button())
+        act(() => { vi.advanceTimersByTime(15_000) })
+        fireEvent.click(button())
+        expect(createSession).toHaveBeenCalledTimes(2)
+        stateOverrides = {
+          ...stateOverrides, createConfirmedSessions: { old: 'late' },
+          sessions: [original, { ...original, name: 'New 2 — Notes', sessionId: 'another' }],
+        }
+        rerender(<App />)
+        expect(banner()).toHaveTextContent(/waiting.*New 2/i)
+        expect(button()).toBeDisabled()
+        stateOverrides = { ...stateOverrides, activeServerId: 'two', sessions: [original] }
+        rerender(<App />)
+        act(() => { vi.advanceTimersByTime(15_000) })
+        expect(banner()).not.toHaveTextContent(/waiting|no confirmation|server created/i)
+        expect(button()).toBeEnabled()
+        expect(destroySession).not.toHaveBeenCalled()
+      } finally {
+        unmount()
+        vi.useRealTimers()
+      }
+    })
+
+    it('uses real create IDs for refusal and confirmation, independently of other creates and errors', async () => {
+      const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+      const { _testMessageHandler } = await import('./store/message-handler')
+      const send = vi.fn()
+      const socket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket
+      const store = actual.useConnectionStore
+      const initial = store.getState()
+      store.setState({
+        socket, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+      })
+      _testMessageHandler.setContext({ url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket })
+      const addInfoNotification = vi.fn()
+      stateOverrides = {
+        ...stateOverrides, createSession: store.getState().createSession, addInfoNotification,
+        sessions: [{
+          ...original, worktree: true, cwd: '/private/copy', repoCwd: '/project',
+          agentConnection: { id: 'configured-one', provenance: { source: 'configured' } },
+        }],
+      }
+      vi.useFakeTimers()
+      const { rerender, unmount } = render(<App />)
+      const sync = () => {
+        const { createFailures, createConfirmedSessions } = store.getState()
+        stateOverrides = { ...stateOverrides, createFailures, createConfirmedSessions }
+        rerender(<App />)
+      }
+      try {
+        fireEvent.click(button())
+        const first = JSON.parse(send.mock.calls[0]![0])
+        expect(first).toMatchObject({
+          type: 'create_session', requestId: expect.any(String), cwd: '/project', worktree: true,
+          name: 'New 1 — Notes', connectionId: 'configured-one', provider: original.provider,
+          model: original.model, permissionMode: original.permissionMode,
+        })
+        expect(first).not.toHaveProperty('environmentId')
+        expect(banner()).toHaveTextContent(/waiting/i)
+        const other = store.getState().createSession({ name: 'Other' })
+        _testMessageHandler.handle({ type: 'session_error', requestId: other, message: 'Other refusal' })
+        _testMessageHandler.handle({ type: 'session_error', message: 'Unrelated notice' })
+        sync()
+        expect(button()).toBeDisabled()
+        expect(banner()).toHaveTextContent(/waiting/i)
+        _testMessageHandler.handle({ type: 'session_error', requestId: first.requestId, message: 'Refused' })
+        sync()
+        expect(banner()).toHaveTextContent(/server declined/i)
+        expect(button()).toBeEnabled()
+
+        send.mockClear()
+        fireEvent.click(button())
+        const second = JSON.parse(send.mock.calls[0]![0])
+        expect(second.requestId).not.toEqual(first.requestId)
+        _testMessageHandler.handle({ type: 'session_switched', requestId: first.requestId, sessionId: 'late' })
+        sync()
+        expect(button()).toBeDisabled()
+        expect(banner()).toHaveTextContent(/waiting/i)
+        expect(addInfoNotification).not.toHaveBeenCalled()
+        _testMessageHandler.handle({ type: 'session_switched', requestId: second.requestId, sessionId: 'created' })
+        stateOverrides = { ...stateOverrides, activeSessionId: 'created' }
+        sync()
+        expect(addInfoNotification).toHaveBeenCalledWith('The server created “New 2 — Notes”.')
+        stateOverrides = { ...stateOverrides, activeSessionId: 's1' }
+        sync()
+        act(() => { vi.advanceTimersByTime(20_000) })
+        expect(banner()).toHaveTextContent('The server created “New 2 — Notes”.')
+        expect(addInfoNotification).toHaveBeenCalledOnce()
+        expect(destroySession).not.toHaveBeenCalled()
+      } finally {
+        unmount()
+        _testMessageHandler.clearContext()
+        store.setState(initial, true)
+        vi.useRealTimers()
+      }
+    })
+
+    it('only reports an exact new list entry on a legacy server and keeps the lock across tabs', () => {
+      const other = { ...original, sessionId: 's2' }
+      const createSession = vi.fn(() => 'legacy')
+      stateOverrides = { ...stateOverrides, serverCapabilities: {}, sessions: [original, other], createSession }
+      const { rerender } = render(<App />)
+      fireEvent.click(button())
+      stateOverrides = { ...stateOverrides, activeSessionId: 's2' }
+      rerender(<App />)
+      expect(banner()).not.toHaveTextContent(/waiting/i)
+      const renamed = { ...other, name: 'New 1 — Notes' }
+      stateOverrides = { ...stateOverrides, activeSessionId: 's1', sessions: [original, renamed, { ...other, sessionId: 's3' }] }
+      rerender(<App />)
+      expect(button()).toBeDisabled()
+      stateOverrides = { ...stateOverrides, sessions: [original, other, { ...renamed, sessionId: 's4' }] }
+      rerender(<App />)
+      expect(banner()).toHaveTextContent(/appeared in the session list/i)
+      expect(button()).toBeEnabled()
+      expect(destroySession).not.toHaveBeenCalled()
+    })
+
+    // #3608: even a stale callback must not send a request for a missing session.
     it('is a no-op when activeSessionId does not match any session in sessions', () => {
       const createSessionFn = vi.fn()
       const destroySessionFn = vi.fn()
@@ -2554,7 +2677,7 @@ describe('App', () => {
     // #3797 introduced per-session paste-collapse storage in three refs on
     // App: `inputDraftsRef`, `pastedTextBlocksRef`, `pastedTextNextIdRef`.
     // `handleSend` clears the entry for the active session, but
-    // `handleCloseSession` / `handleRestartSession` only invoked the store's
+    // `handleCloseSession` only invoked the store's
     // `destroySession` and left the ref entries behind. For a long-running
     // dashboard with frequent session churn the maps would grow unbounded
     // (each holding the full pasted-text content) — see #3800. Evict only
@@ -2660,11 +2783,9 @@ describe('App', () => {
       expect(screen.queryByTestId('pasted-text-chips')).not.toBeInTheDocument()
     })
 
-    it('evicts paste blocks for the restarted session (handleRestartSession)', () => {
+    it('retains paste blocks through input recovery and evicts them only on actual removal', () => {
       const destroySessionFn = vi.fn()
-      const createSessionFn = vi.fn()
-      // Single session with stdinForwardingDisabled so the StdinDisabledBanner
-      // renders and we can drive `handleRestartSession` via its restart button.
+      const createSessionFn = vi.fn(() => 'recovery')
       const wedged = [{
         sessionId: 's1', name: 'Wedged', cwd: '/tmp', type: 'cli' as const,
         hasTerminal: true, model: null, permissionMode: null, isBusy: false,
@@ -2691,30 +2812,26 @@ describe('App', () => {
       })
       expect(screen.getByTestId('pasted-text-chips')).toBeInTheDocument()
 
-      // Trigger restart via the banner's mocked button (captures handler at
-      // module top). handleRestartSession creates a replacement first then
-      // destroys the wedged one — both must run, but the relevant assertion
-      // here is the cleanup pass on the OLD sessionId.
       fireEvent.click(screen.getByTestId('stdin-disabled-restart-button'))
       expect(createSessionFn).toHaveBeenCalledTimes(1)
-      expect(destroySessionFn).toHaveBeenCalledWith('s1')
+      expect(destroySessionFn).not.toHaveBeenCalled()
 
-      // Simulate the store completing the swap: old 's1' replaced by a fresh
-      // session 's1-restart', which becomes the new active. Switch away first
-      // so the activeSessionId-keyed useEffect that hydrates composer state
-      // fires when we come back to 's1', re-reading from refs.
+      const replacement = { ...wedged[0]!, sessionId: 's1-restart', name: 'New 1 — Wedged', stdinForwardingDisabled: false }
       stateOverrides = {
-        ...stateOverrides,
-        sessions: [{ ...wedged[0]!, sessionId: 's1-restart', name: 'Restarted', stdinForwardingDisabled: false }],
-        activeSessionId: 's1-restart',
+        ...stateOverrides, sessions: [...wedged, replacement], activeSessionId: replacement.sessionId,
+        createConfirmedSessions: { recovery: replacement.sessionId },
       }
       rerender(<App />)
       expect(screen.queryByTestId('pasted-text-chips')).not.toBeInTheDocument()
+      stateOverrides = { ...stateOverrides, activeSessionId: 's1' }
+      rerender(<App />)
+      expect(screen.getByTestId('pasted-text-chips')).toBeInTheDocument()
+      expect(destroySessionFn).not.toHaveBeenCalled()
 
-      // Now re-present a session whose id is the wedged-original 's1' — same
-      // failure-mode probe as the close test. If handleRestartSession had not
-      // evicted the per-session refs, this rehydration would resurrect the
-      // stale paste chip from `pastedTextBlocksRef`.
+      // A later, separate close removes the original. Reusing its ID must
+      // still start with an empty draft (#3800).
+      stateOverrides = { ...stateOverrides, sessions: [replacement], activeSessionId: replacement.sessionId }
+      rerender(<App />)
       stateOverrides = {
         ...stateOverrides,
         sessions: [{ ...wedged[0]!, stdinForwardingDisabled: false }],

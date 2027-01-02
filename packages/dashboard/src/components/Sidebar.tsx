@@ -1174,8 +1174,8 @@ export function Sidebar({
                                   className="sidebar-stdin-disabled-badge"
                                   data-testid={`sidebar-stdin-disabled-${session.sessionId}`}
                                   role="img"
-                                  title="Stdin forwarding lost — restart this session"
-                                  aria-label="Stdin forwarding disabled"
+                                  title="This session can no longer receive messages. Start a new session to continue."
+                                  aria-label="This session can no longer receive messages"
                                 >
                                   !
                                 </span>

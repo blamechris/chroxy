@@ -3,8 +3,7 @@
  *
  * Verifies the banner renders only when the active session has the latched
  * `stdinForwardingDisabled` flag and that the restart button forwards the
- * active sessionId to the parent's `onRestart` handler (which calls
- * `destroySession` so the user can re-create the session with the same cwd).
+ * active sessionId to the parent's recovery handler.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
@@ -16,7 +15,8 @@ describe('StdinDisabledBanner', () => {
   it('renders when visible with a sessionId', () => {
     render(<StdinDisabledBanner visible sessionId="s1" onRestart={vi.fn()} />)
     expect(screen.getByTestId('stdin-disabled-banner')).toBeInTheDocument()
-    expect(screen.getByText(/stdin forwarding lost/i)).toBeInTheDocument()
+    expect(screen.getByText(/can no longer receive messages/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start new session' })).toBeEnabled()
   })
 
   it('renders nothing when visible is false', () => {
