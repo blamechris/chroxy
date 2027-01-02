@@ -645,3 +645,118 @@ describe('namespace change matrix', () => {
     assert.equal(state().status, 'untrusted')
   })
 })
+
+describe('copy review of a folder whose .git is a link (#10402)', () => {
+  let proj, store
+  const dotGit = () => join(proj, '.git')
+  const copyReview = () => scanFolderTrust(proj).copyReview
+  const linkTo = (target) => {
+    fs.rmSync(dotGit(), { recursive: true, force: true })
+    fs.symlinkSync(target, dotGit())
+  }
+  const moveGit = () => {
+    fs.renameSync(dotGit(), store)
+    fs.symlinkSync('../proj-store', dotGit())
+  }
+  const refusesScan = () => assert.deepEqual(copyReview().copyRefusals, [{ reason: 'scan_error' }])
+  beforeEach(() => {
+    proj = join(root, 'proj')
+    store = join(root, 'proj-store')
+    put(proj, '.claude/settings.json', '{}')
+    git(proj, 'init', '-q')
+    git(proj, 'add', '--', '.claude/settings.json')
+    git(proj, 'commit', '-qm', 'fixture')
+    invalidateFolderTrustCache()
+  })
+
+  it('reads the folder as with a real .git, says why worktrees cannot match, saves no copy approval', async () => {
+    const real = copyReview()
+    assert.deepEqual(real.copyRefusals, [])
+    moveGit()
+    const linked = copyReview()
+    assert.deepEqual(linked.copyRefusals, [{ reason: 'linked_git' }])
+    assert.deepEqual(linked.copySet, real.copySet)
+    assert.deepEqual(linked.counts, real.counts)
+    const review = getFolderTrustState(proj)
+    assert.equal((await trustFolder(proj, review.digest, review.copyDigest)).ok, true)
+    assert.equal(getFolderTrustState(proj).status, 'trusted')
+    assert.deepEqual(loadFolderTrustRecords().map((r) => r.kind ?? r.v), [2])
+  })
+  it('a worktree of a linked-.git repository still needs its own approval', async () => {
+    moveGit()
+    const copy = join(root, 'proj-copy')
+    git(proj, 'worktree', 'add', '-qb', 'linked-copy', copy)
+    const review = getFolderTrustState(proj)
+    await trustFolder(proj, review.digest, review.copyDigest)
+    assert.equal(proveWorktree(copy), null)
+    const state = getFolderTrustState(copy)
+    assert.equal(state.status, 'untrusted')
+    assert.equal(state.copyMismatch?.reason, 'not_a_worktree')
+    assert.equal((await getFolderTrustStateForLaunch(copy)).status, 'untrusted')
+  })
+  it('a link replaced by the real folder still asks for a new approval before worktrees match', async () => {
+    moveGit()
+    const review = getFolderTrustState(proj)
+    await trustFolder(proj, review.digest, review.copyDigest)
+    fs.unlinkSync(dotGit())
+    fs.renameSync(store, dotGit())
+    const copy = join(root, 'proj-copy')
+    git(proj, 'worktree', 'add', '-qb', 'later-copy', copy)
+    assert.equal(getFolderTrustState(copy).copyMismatch?.reason, 'policy_old')
+  })
+  it('a dangling link refuses', () => {
+    linkTo(join(root, 'nowhere'))
+    refusesScan()
+  })
+  it('a link to a file refuses', () => {
+    put(root, 'pointer', `gitdir: ${dotGit()}\n`)
+    linkTo(join(root, 'pointer'))
+    refusesScan()
+  })
+  it('a looping link refuses', () => {
+    linkTo('.git')
+    refusesScan()
+  })
+  it('a link to a folder that is not a git directory refuses', () => {
+    fs.mkdirSync(store)
+    linkTo(store)
+    refusesScan()
+    put(store, 'index', 'not an index')
+    refusesScan()
+  })
+  for (const when of ['between the check and the resolve', 'after the index is read']) it(`a link retargeted ${when} refuses`, () => {
+    moveGit()
+    const other = join(root, 'other-store')
+    fs.mkdirSync(other)
+    fs.copyFileSync(join(store, 'index'), join(other, 'index'))
+    const io = copyIO()
+    const call = when === 'after the index is read' ? 'read' : 'real'
+    const trigger = call === 'read' ? join(store, 'index') : dotGit()
+    const original = io[call]
+    let swapped = false
+    io[call] = (path, ...args) => {
+      if (path === trigger && call === 'real' && !swapped) { swapped = true
+      linkTo(other) }
+      const result = original(path, ...args)
+      if (path === trigger && call === 'read' && !swapped) { swapped = true
+      linkTo(other) }
+      return result
+    }
+    const { copyRefusals } = scanCopySet(proj, { io })
+    assert.equal(swapped, true)
+    assert.equal(copyRefusals.some((r) => r.reason === 'scan_error'), true)
+  })
+  it('a linked .git in a nested folder refuses', () => {
+    const nested = join(proj, 'vendor')
+    fs.mkdirSync(nested)
+    fs.symlinkSync(join(proj, '.git'), join(nested, '.git'))
+    refusesScan()
+  })
+  it('a worktree whose nested folder has a linked .git stays untrusted', async () => {
+    await approve()
+    assert.equal(state().status, 'trusted')
+    fs.mkdirSync(join(work, 'vendor'))
+    fs.symlinkSync(join(main, '.git'), join(work, 'vendor/.git'))
+    assert.equal(state().copyMismatch?.reason, 'scan_error')
+  })
+})
