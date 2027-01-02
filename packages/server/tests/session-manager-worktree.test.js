@@ -412,8 +412,8 @@ describe('SessionManager worktree isolation', () => {
 
   // #5310 — regression guard: a restore whose provider start() FAILS must NOT
   // delete the pre-existing worktree (it holds possibly-uncommitted work, and
-  // deleting it would make the #2954-preserved retry unrecoverable). Only a
-  // freshly-created worktree should roll back on start failure.
+  // deleting it would make the #2954-preserved retry unrecoverable). Fresh
+  // start failures are covered separately in start-failure-worktree.test.js.
   it('does NOT delete the worktree when a restore-rebind start() fails (#5310)', () => {
     const mgr = makeManager(gitRepo)
     const id = mgr.createSession({ cwd: gitRepo, worktree: true })

@@ -417,6 +417,20 @@ export class ProviderModelNotSupportedError extends SessionError {
   }
 }
 
+// Keep the original provider error (including its type and code) when writable.
+function startFailureWithWorktree(err, hint) {
+  const message = `${err?.message || String(err)}\n${hint}`
+  if (err instanceof Error) {
+    try {
+      err.message = message
+      if (err.message === message) return err
+    } catch { /* Read-only error: preserve the cause instead. */ }
+  }
+  const failure = new Error(message, { cause: err })
+  if (err?.code != null) failure.code = err.code
+  return failure
+}
+
 /**
  * Default base directory for session worktrees.
  * @type {string}
@@ -2824,8 +2838,8 @@ export class SessionManager extends EventEmitter {
       // #5316 (WP-2.2) — marks a session created by restoreState(). When a
       // provider's start() rejects ASYNCHRONOUSLY (claude-tui spawns its PTY in
       // an async start()), the .catch() below must preserve the restored history
-      // + worktree binding instead of destroying them. Fresh sessions (false)
-      // have nothing to preserve and take the full-destroy path.
+      // + worktree binding instead of destroying them. A fresh start failure
+      // drops the session but also keeps its worktree.
       _isRestore: isRestore === true,
       // Boot recovery can reject after restoreState() returns. Keep the
       // provenance on the attempt until the provider has actually started.
@@ -2908,6 +2922,8 @@ export class SessionManager extends EventEmitter {
     this._timeoutManager.touchActivity(sessionId)
     this._wireSessionEvents(sessionId, session)
 
+    // Use the original plan even if a delayed start changes the live entry.
+    const freshWorktree = Boolean(worktreePath && !isRestore && !restoreWorktreePath)
     try {
       const result = session.start()
       // Guard: if start() returns a thenable, catch async rejections (#1141).
@@ -2962,7 +2978,7 @@ export class SessionManager extends EventEmitter {
           // down the NEW entry.
           if (this._sessions.get(sessionId) === entry) {
             try {
-              this._handleAsyncStartFailure(sessionId, err)
+              this._handleAsyncStartFailure(sessionId, err, freshWorktree)
             } catch (handlerErr) {
               log.error(`Async start() failure handler threw for session ${sessionId}: ${handlerErr?.stack || handlerErr}`)
             }
@@ -2999,6 +3015,7 @@ export class SessionManager extends EventEmitter {
       }
     } catch (err) {
       // Clean up phantom session on start() failure (Guardian FM-03)
+      const hint = freshWorktree && this._retainFailedStartWorktree(sessionId, entry)
       // Mirror destroySession() teardown order: detach listeners before destroy
       session.removeAllListeners()
       session.on('error', () => {})
@@ -3008,12 +3025,9 @@ export class SessionManager extends EventEmitter {
         log.error(`Failed to destroy session ${sessionId} during start() failure cleanup: ${destroyErr?.stack || destroyErr}`)
       }
       this._cleanupSessionMaps(sessionId)
-      // Only fresh worktrees reach the teardown boundary. Restore-rebind
-      // keeps the existing checkout for retry (#5310).
-      if (worktreePath && !restoreWorktreePath) {
-        this._removeWorktree(worktreePath, worktreeRepoDir, sessionId, { entry })
-      }
-      throw err
+      // #10426: even a newly created worktree can contain provider writes.
+      // Keep restore errors unchanged for the existing retry path (#5310).
+      throw hint ? startFailureWithWorktree(err, hint) : err
     }
 
     log.info(`Created session ${sessionId} "${sessionName}" ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
@@ -3046,12 +3060,33 @@ export class SessionManager extends EventEmitter {
     return sessionId
   }
 
+  // A provider can write before rejecting or after destroy() returns. Pin the
+  // decision even for a listener that calls destroySession itself (#10426).
+  _retainFailedStartWorktree(sessionId, entry) {
+    entry._retainWorktreeOnStartFailure = true
+    if (sessionRunsIsolated(entry)) {
+      try { this._rememberGitBoundary(entry) } catch (err) {
+        log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+      }
+    }
+    // The failure may reach other subscribers. Give only the relative folder.
+    const location = `folder ${sessionId} in the host's Chroxy worktrees directory`
+    try {
+      this._markWorktreeRetained(sessionId)
+      return `Chroxy skipped worktree removal. Check ${location}.`
+    } catch {
+      log.warn(`Could not confirm worktree retention after startup failed for session ${sessionId}`)
+      return `Chroxy skipped worktree removal but could not confirm durable retention. Back up any work in ${location}.`
+    }
+  }
+
   /**
    * Handle a provider start() that rejects ASYNCHRONOUSLY (#1141 guard path).
    * claude-tui spawns its PTY in an async start() that, as of #5316 (WP-2.2),
    * rejects when the PTY fails to come up.
    *
-   * For a FRESH session there is no history worth keeping, so end the session.
+   * For a FRESH session, drop the failed session without archiving it,
+   * but keep the worktree in case the provider wrote files (#10426).
    *
    * For a RESTORED session, destroySession() would erase the restored history
    * and drop its binding to the existing checkout. Instead snapshot the entry
@@ -3061,9 +3096,10 @@ export class SessionManager extends EventEmitter {
    * shows the "needs attention" / retry affordance.
    * @param {string} sessionId
    * @param {Error} err - The rejection from start()
+   * @param {boolean} freshWorktree - This start created a new worktree.
    * @private
    */
-  _handleAsyncStartFailure(sessionId, err) {
+  _handleAsyncStartFailure(sessionId, err, freshWorktree) {
     const entry = this._sessions.get(sessionId)
     // Already gone — destroyed elsewhere (e.g. a concurrent destroySession or a
     // respawn_exhausted teardown) before this rejection landed. Nothing to do.
@@ -3072,31 +3108,31 @@ export class SessionManager extends EventEmitter {
     log.error(`Async start() rejected for session ${sessionId}: ${message}${err?.stack ? '\n' + err.stack : ''}`)
 
     if (!entry._isRestore) {
-      // #5731 T6: a fresh session whose async start() rejects (claude-tui's
-      // PTY failing to spawn is the main case) would otherwise vanish with
-      // only a `session_destroyed` — the client that just received
-      // `session_created` + a success ack for createSession gets no reason for
-      // the disappearance. Surface the failure FIRST so the client shows an
-      // error toast, THEN tear down. There's no history worth preserving, so
-      // this stays a full destroy (unlike the restore-rebind path below, which
-      // round-trips history for a retry). Stamp a default code so the message
-      // is consistent with the restore path's START_FAILED.
-      if (err && !err.code) err.code = 'START_FAILED'
-      this.emit('session_create_failed', {
+      // #5731: surface the failure while subscribers can still see the session.
+      // Pin retention before listeners or teardown can change the worktree.
+      const hint = freshWorktree && this._retainFailedStartWorktree(sessionId, entry)
+      if (err && !err.code) {
+        try { err.code = 'START_FAILED' } catch { /* The event still carries the fallback code. */ }
+      }
+      const notify = () => this.emit('session_create_failed', {
         sessionId,
         name: entry.name,
         provider: entry.provider || this._providerType,
         cwd: entry.cwd,
         model: entry.session?.model || null,
         errorCode: err?.code || 'START_FAILED',
-        errorMessage: message,
+        errorMessage: hint ? `${message}\n${hint}` : message,
       })
-      // Full session teardown. The emit above
-      // ran synchronously, so subscribers received the error while the session
-      // was still mapped, before this broadcasts `session_destroyed`.
-      // Not archived: a session whose start() never succeeded has no history
-      // worth keeping (the "no history worth preserving" note above).
-      this.destroySession(sessionId, { archive: false })
+      if (!freshWorktree) {
+        notify()
+        if (this._sessions.get(sessionId) === entry) this.destroySession(sessionId, { archive: false })
+        return
+      }
+      try {
+        notify()
+      } finally {
+        if (this._sessions.get(sessionId) === entry) this.destroySession(sessionId, { archive: false, retainWorktree: true })
+      }
       return
     }
 
@@ -4198,6 +4234,8 @@ export class SessionManager extends EventEmitter {
       log.error(`Cannot destroy: session ${sessionId} not found`)
       return false
     }
+    // A session_create_failed listener may initiate teardown before we do.
+    retainWorktree ||= entry._retainWorktreeOnStartFailure
     if (archive !== false && entry.session?.constructor?.isUserShell !== true) {
       this._rememberConversationMode(entry)
       this._queueLiveEntryForArchive(sessionId, entry, archiveReason)
