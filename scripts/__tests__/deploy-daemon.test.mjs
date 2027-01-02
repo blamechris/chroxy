@@ -42,7 +42,7 @@ import { defaultDeps, deploy, parseArgs, POSTPONE_MAX_MS, REQUEST_SKEW_MS } from
 
 // Every case in this file. Bump it when you add one: a case that vanishes
 // should break the run rather than quietly shrink it.
-const MIN_CASES = 240
+const MIN_CASES = 269
 
 let pass = 0
 let fail = 0
@@ -2601,7 +2601,7 @@ await test('C1b: interrupted signal keeps an atomic attempt and waits instead of
   env.crashAfterKill = true
   eq((await env.run()).outcome, 'failed')
   const attempt = env.state().attempt
-  assert(attempt?.id && attempt.signalledAt, 'attempt exists before interrupted signal')
+  assert(attempt?.id && attempt.signal === 'unknown' && attempt.signalledAt === null, 'interrupted signal retains an uncertain result')
   eq([attempt.target, attempt.previous, env.state().rollbackTo], [target, first, first])
   eq(attempt.protocols, [first, target])
   env.daemon.pendingRestart = null // another owner still answers first
@@ -3281,6 +3281,348 @@ await test('C1b correction: successful retry clears failure and recovery state i
   } }
   eq((await env.run({ retry: true })).outcome, 'deployed')
   assert(snapshots.every(s => s.protocols || s.failedTarget !== target), 'success cannot leave a failed mark after clearing its recovery witnesses')
+})
+
+
+// Expected outcomes and HEADs below follow origin/main without protocol files.
+for (const path of ['build', 'busy', 'down', 'signal', 'postpone', 'runtime']) {
+  await test(`successful ${path} put-back matches main on later down ticks`, async () => {
+    const { env, first, push, head } = makeRepos()
+    const target = push('b.txt', 'two', 'second')
+    if (path === 'build') env.build.failShas.add(target)
+    if (path === 'signal') env.daemon.killOk = false
+    env.onRun = (cmd, args) => {
+      if (cmd !== 'npm' || args[0] !== 'run' || head() !== target) return
+      if (path === 'busy') env.daemon.idleFn = () => BUSY
+      if (path === 'down') env.daemon.dead = true
+      if (path === 'postpone') writePostpone(env, { target })
+      if (path === 'runtime') env.runtime.probeOk = false
+    }
+    const outcomes = [(await env.run()).outcome]
+    eq([env.state().protocols, env.state().previous, env.state().attempt, env.state().rollbackTo],
+      [undefined, undefined, undefined, undefined], 'completed put-back clears its saved build state')
+    env.onRun = null
+    env.daemon.idleFn = () => IDLE
+    env.daemon.dead = true
+    env.daemon.killOk = true
+    env.runtime.probeOk = true
+    env.build.failShas.clear()
+    rmSync(env.path('deploy-postpone.json'), { force: true })
+    const next = push('c.txt', 'three', 'third')
+    env.daemon.brokenCommits.add(next)
+    outcomes.push((await env.run()).outcome, (await env.run()).outcome)
+    outcomes.push((await env.run({ force: true })).outcome)
+    const expectedOnMain = {
+      build: 'rolled-back-build', busy: 'deferred-busy-after-build', down: 'deferred-busy-after-build',
+      signal: 'failed-restart', postpone: 'postponed', runtime: 'refused-runtime',
+    }
+    eq({ outcomes, head: head() }, {
+      outcomes: [expectedOnMain[path], 'deferred-unavailable', 'deferred-unavailable', 'rolled-back-health'], head: first,
+    }, 'same outcomes and final HEAD as main')
+    eq(env.daemon.commit, first)
+  })
+}
+
+for (const phase of ['before-tree', 'during-build', 'after-build', 'before-signal']) {
+  await test(`interrupted ${phase} recovery returns to the earlier good commit`, async () => {
+    const { env, first, push, head } = makeRepos()
+    const target = push('b.txt', 'two', 'second')
+    let prints = 0
+    if (phase === 'before-signal') {
+      const log = env.deps.log
+      env.deps.log = line => {
+        log(line)
+        if (line.includes('restarting:')) throw new Error('stopped before signal')
+      }
+    } else env.crashOn = (cmd, args) => phase === 'before-tree' ? cmd === 'git' && args[0] === 'merge'
+      : phase === 'during-build' ? cmd === 'npm' && args[0] === 'run'
+      : cmd === 'launchctl' && args[0] === 'print' && ++prints === 2
+    eq((await env.run()).outcome, 'failed')
+    eq(env.state().previous, first, 'earlier commit is saved before changing HEAD')
+    env.deps.log = line => env.logs.push(line)
+    env.daemon.dead = true
+    env.daemon.brokenCommits.add(target)
+    const outcomes = [(await env.run()).outcome]
+    // Main has no saved earlier commit once HEAD moves. It needs --force while down.
+    const mainResults = {
+      'before-tree': { outcome: 'rolled-back-health', head: first },
+      'during-build': { outcome: 'rollback-failed', head: target },
+      'after-build': { outcome: 'rollback-failed', head: target },
+      'before-signal': { outcome: 'rollback-completed', head: first },
+    }
+    const actual = { outcome: outcomes[0], head: head() }
+    const expected = phase === 'before-signal' ? { outcome: 'rollback-completed', head: first }
+      : { outcome: 'rolled-back-health', head: first }
+    eq(actual, phase === 'before-tree' || phase === 'before-signal' ? mainResults[phase] : expected,
+      'retain main behavior before HEAD moves; retain the earlier good version after an interrupted build')
+    eq(env.daemon.commit, first)
+    if (phase === 'before-signal') {
+      eq(env.state().failedTarget, undefined, 'an interrupted attempt alone is not a failure')
+      eq((await env.run()).outcome, 'rolled-back-health')
+    } else eq(env.state().failedTarget, target)
+    eq((await env.run()).outcome, 'skipped-failed-target')
+    assert(!env.readLog().includes('no earlier build may run'), 'compatible recovery does not claim a refusal')
+  })
+}
+
+await test('a healed refused target clears its refusal and can receive a later rollback', async () => {
+  const { env, target, push, head } = lockRepos()
+  env.onRun = (cmd, args) => {
+    if (cmd === 'npm' && args[0] === 'run') { env.daemon.commit = target; env.daemon.idleFn = () => BUSY }
+  }
+  eq((await env.run()).outcome, 'restore-refused')
+  const state = env.state()
+  state.failedTarget = target
+  state.failedOutcome = 'failed'
+  saveState(env, state)
+  env.onRun = null
+  env.daemon.idleFn = () => IDLE
+  eq((await env.run()).outcome, 'up-to-date')
+  eq([env.state().refusal, env.state().failedTarget, env.state().protocols, env.state().previous],
+    [undefined, undefined, undefined, undefined])
+  const next = push('c.txt', 'three', 'third')
+  env.daemon.brokenCommits.add(next)
+  eq((await env.run()).outcome, 'rolled-back-health')
+  eq([head(), env.daemon.commit, env.state().failedTarget], [target, target, next])
+})
+
+await test('a healed target keeps its own protocol when the next rollback is incompatible', async () => {
+  const { env, target, first, push, head } = lockRepos()
+  seedRefusal({ env, target, first })
+  env.daemon.dead = false
+  env.daemon.commit = target
+  eq((await env.run()).outcome, 'up-to-date')
+  const next = push('packages/server/state-lock-protocol', '2\n', 'protocol two')
+  env.daemon.brokenCommits.add(next)
+  eq((await env.run()).outcome, 'rollback-refused')
+  eq([head(), env.state().refusal.previous], [next, target])
+})
+
+for (const signal of ['not-sent', 'unknown', 'sent']) {
+  await test(`an interrupted attempt with signal ${signal} and a healthy earlier version`, async () => {
+    const repo = lockRepos()
+    const { env, target, first, head } = repo
+    seedAttempt(repo)
+    const state = env.state()
+    state.attempt.signal = signal
+    if (signal === 'not-sent') state.attempt.signalledAt = null
+    saveState(env, state)
+    if (signal === 'not-sent') {
+      env.daemon.idleFn = () => BUSY // keep the fresh deploy from starting after cancellation
+      eq((await env.run()).outcome, 'deferred-busy')
+      eq([env.state().failedTarget, env.state().refusal, env.state().attempt, env.state().rollbackTo],
+        [undefined, undefined, undefined, undefined], 'no signal and a healthy earlier owner mean not tried')
+      eq(head(), target, 'the service may have exposed this tree, so witnesses stay until a safe move')
+      assert(env.state().protocols.includes(target), 'the floor survives cancellation')
+      env.daemon.idleFn = () => IDLE
+      eq((await env.run()).outcome, 'deployed')
+      eq([head(), env.state().failedTarget], [target, undefined])
+    } else {
+      eq((await env.run()).outcome, 'rollback-refused')
+      eq([head(), env.state().failedTarget, env.state().refusal.previous], [target, target, first])
+    }
+  })
+}
+
+await test('a failed target is never saved as the rollback destination after main advances', async () => {
+  const { env, push, head } = makeRepos()
+  const bad = push('b.txt', 'two', 'second')
+  g(env.checkout, 'fetch', 'origin', 'main')
+  g(env.checkout, 'merge', '--ff-only', bad)
+  env.daemon.commit = bad
+  env.daemon.brokenCommits.add(bad)
+  env.seedStamp(bad)
+  saveState(env, { failedTarget: bad, failedOutcome: 'failed' })
+  const next = push('c.txt', 'three', 'third')
+  const states = []
+  env.onRun = (cmd, args) => { if (cmd === 'launchctl' && args[0] === 'kill') states.push(env.state()) }
+  eq((await env.run()).outcome, 'deployed')
+  eq(head(), next)
+  assert(states.every(s => s.rollbackTo !== bad && s.attempt.previous !== bad), 'known failed code cannot become a rollback destination')
+})
+
+await test('saving the earlier commit fails before the tree changes', async () => {
+  const { env, first, push, head } = makeRepos()
+  push('b.txt', 'two', 'second')
+  env.deps.fs = { ...realFs, renameSync(from, to) {
+    if (to === env.path('deploy-state.json') && JSON.parse(readFileSync(from, 'utf8')).previous) throw new Error('state disk full')
+    return renameSync(from, to)
+  } }
+  eq((await env.run()).outcome, 'state-write-failed')
+  eq([head(), mutating(env)], [first, []])
+})
+
+
+await test('the guide describes the earlier version and each signal interruption', () => {
+  const guide = readFileSync(new URL('../../docs/guides/daemon-auto-deploy.md', import.meta.url), 'utf8')
+  for (const text of ['Recovery has no usable earlier build only while a saved refusal still applies',
+    '| Witnesses and earlier commit saved,', '| Attempt saved with `not-sent`,', '| Signal result `unknown`,',
+    '| Signal `sent`, target healthy', '| Put-back completed', '| Refused target becomes healthy',
+    '| Recovery target fails with a compatible earlier version']) {
+    assert(guide.includes(text), `guide omits: ${text}`)
+  }
+})
+
+
+await test('a healthy recovery without an attempt clears an earlier refusal', async () => {
+  const repo = lockRepos()
+  const { env, push, head } = repo
+  seedRefusal(repo)
+  const good = push('c.txt', 'three', 'third')
+  let prints = 0
+  env.crashOn = (cmd, args) => cmd === 'launchctl' && args[0] === 'print' && ++prints === 2
+  eq((await env.run()).outcome, 'failed')
+  eq(env.state().attempt, undefined)
+  env.daemon.commit = good
+  env.daemon.dead = false
+  eq((await env.run()).outcome, 'up-to-date')
+  eq([env.state().refusal, env.state().protocols], [undefined, undefined])
+  const bad = push('d.txt', 'four', 'fourth')
+  env.daemon.brokenCommits.add(bad)
+  eq((await env.run()).outcome, 'rolled-back-health')
+  eq([head(), env.daemon.commit], [good, good])
+})
+
+
+for (const path of ['diverged', 'build-node']) {
+  await test(`a ${path} refusal before changing the tree grants no down recovery`, async () => {
+    const { env, push, head } = makeRepos()
+    push('b.txt', 'two', 'second')
+    if (path === 'diverged') {
+      writeFileSync(join(env.checkout, 'local.txt'), 'local')
+      g(env.checkout, 'add', 'local.txt')
+      g(env.checkout, 'commit', '-m', 'local')
+      env.daemon.commit = head()
+      env.seedStamp(head())
+    } else env.runtime.buildVersion = 'v18.0.0'
+    const earlier = head()
+    eq((await env.run()).outcome, path === 'diverged' ? 'refused' : 'refused-runtime')
+    eq([env.state().protocols, env.state().previous, head()], [undefined, undefined, earlier])
+    env.daemon.dead = true
+    eq((await env.run()).outcome, 'deferred-unavailable')
+    eq(head(), earlier)
+  })
+}
+
+
+await test('a tick stopped after recording the attempt retries without refusing the target', async () => {
+  const { env, target, first } = lockRepos()
+  env.deps.log = line => {
+    env.logs.push(line)
+    if (line.includes('restarting:')) throw new Error('stopped before signal')
+  }
+  eq((await env.run()).outcome, 'failed')
+  eq([env.state().attempt.signal, env.state().attempt.signalledAt, env.state().rollbackTo, kills(env).length],
+    ['not-sent', null, first, 0])
+  env.deps.log = line => env.logs.push(line)
+  env.daemon.idleFn = () => BUSY
+  eq((await env.run()).outcome, 'deferred-busy')
+  eq([env.state().attempt, env.state().rollbackTo, env.state().failedTarget, env.state().refusal],
+    [undefined, undefined, undefined, undefined])
+  env.daemon.idleFn = () => IDLE
+  eq((await env.run()).outcome, 'deployed')
+  eq(env.daemon.commit, target)
+})
+
+
+await test('a recovery settle failure keeps its refusal until a later tick', async () => {
+  const repo = lockRepos()
+  const { env, first, target, push } = repo
+  seedRefusal(repo)
+  const next = push('c.txt', 'three', 'third')
+  g(env.checkout, 'fetch', 'origin', 'main')
+  g(env.checkout, 'merge', '--ff-only', next)
+  env.seedStamp(next)
+  saveState(env, { ...env.state(), protocols: [first, target, next], attempt: {
+    id: 'recovery', target: next, previous: null, signal: 'sent', signalledAt: isoAt(env.t), protocols: [first, target, next],
+  } })
+  env.daemon.commit = next
+  env.daemon.dead = false
+  const fetch = env.deps.fetch
+  let health = 0
+  env.deps.fetch = async url => {
+    if (url === 'http://127.0.0.1:8765/health' && ++health === 2) return { status: 500 }
+    return fetch(url)
+  }
+  eq((await env.run()).outcome, 'skipped-failed-target')
+  eq([env.state().refusal.target, env.state().failedTarget, env.state().attempt, env.state().rollbackTo, kills(env).length],
+    [target, next, undefined, undefined, 0])
+  eq((await env.run()).outcome, 'up-to-date')
+  eq([env.state().refusal, env.state().failedTarget], [undefined, undefined])
+})
+
+
+for (const path of ['build', 'down']) {
+  await test(`a failed protocol read during ${path} put-back keeps the earlier version owed`, async () => {
+    const { env, first, push, head } = makeRepos()
+    const target = push('b.txt', 'two', 'second')
+    if (path === 'build') env.build.failShas.add(target)
+    env.onRun = (cmd, args) => { if (cmd === 'npm' && args[0] === 'run') env.daemon.dead = true }
+    const run = env.deps.run
+    let failed = false
+    env.deps.run = (cmd, args, options) => {
+      if (!failed && cmd === 'git' && args[0] === 'ls-tree' && args.at(-1) === 'packages/server/state-lock-protocol') {
+        failed = true
+        return { status: 128, stdout: '', stderr: 'temporary git error' }
+      }
+      return run(cmd, args, options)
+    }
+    eq((await env.run()).outcome, 'failed')
+    eq([head(), env.state().rollbackTo, env.state().previous, env.state().refusal, kills(env).length],
+      [target, first, first, undefined, 0])
+    env.onRun = null
+    eq((await env.run()).outcome, 'rollback-completed')
+    eq([head(), env.daemon.commit, env.state().protocols, env.state().previous], [first, first, undefined, undefined])
+  })
+}
+
+
+for (const path of ['build', 'down']) {
+  await test(`an interrupted ${path} put-back keeps the earlier version owed`, async () => {
+    const { env, first, push, head } = makeRepos()
+    const target = push('b.txt', 'two', 'second')
+    if (path === 'build') env.build.failShas.add(target)
+    env.onRun = (cmd, args) => { if (cmd === 'npm' && args[0] === 'run') env.daemon.dead = true }
+    env.crashOn = (cmd, args) => cmd === 'git' && args[0] === 'reset'
+    eq((await env.run()).outcome, 'failed')
+    eq([head(), env.state().rollbackTo, env.state().previous, env.state().refusal, kills(env).length],
+      [target, first, first, undefined, 0])
+    env.onRun = null
+    eq((await env.run()).outcome, 'rollback-completed')
+    eq([head(), env.daemon.commit], [first, first])
+  })
+}
+
+await test('an interrupted failure write saves the earlier version with the failed target', async () => {
+  const { env, first, push, head } = makeRepos()
+  const target = push('b.txt', 'two', 'second')
+  env.build.failShas.add(target)
+  env.onRun = (cmd, args) => { if (cmd === 'npm' && args[0] === 'run') env.daemon.dead = true }
+  env.deps.fs = { ...realFs, renameSync(from, to) {
+    const stop = to === env.path('deploy-state.json') && JSON.parse(readFileSync(from, 'utf8')).failedTarget === target
+    renameSync(from, to)
+    if (stop) throw new Error('stopped after failure write')
+  } }
+  eq((await env.run()).outcome, 'state-write-failed')
+  eq([head(), env.state().rollbackTo, env.state().failedTarget], [target, first, target])
+  env.deps.fs = realFs
+  env.onRun = null
+  eq((await env.run()).outcome, 'rollback-completed')
+  eq([head(), env.daemon.commit], [first, first])
+})
+
+await test('a failed save after the signal still checks the new server', async () => {
+  const { env, target } = lockRepos()
+  let failed = 0
+  env.deps.fs = { ...realFs, renameSync(from, to) {
+    if (to === env.path('deploy-state.json') && JSON.parse(readFileSync(from, 'utf8')).attempt?.signal === 'sent') {
+      failed++
+      throw new Error('state disk full')
+    }
+    return renameSync(from, to)
+  } }
+  eq((await env.run()).outcome, 'deployed')
+  eq([failed, env.daemon.commit, env.state().attempt], [1, target, undefined])
 })
 
 for (const r of roots) rmSync(r, { recursive: true, force: true })

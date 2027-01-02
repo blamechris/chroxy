@@ -74,18 +74,41 @@ A rollback restores the **checkout and the dashboard build**. It cannot undo any
 
 ### Waiting, recovery and the protocol floor
 
-Before each forward signal the script atomically records
-`attempt: { id, target, previous, signalledAt, protocols }` and, for an ordinary
-deploy, `rollbackTo`.
-Recovery after a kept `rollback-refused` or `restore-refused` has no safe earlier
-build: `previous` is null and there is no `rollbackTo`. Saved witnesses from an
-interrupted build also permit recovery if no refusal was recorded yet. A kept refusal also prevents a failed recovery that still answers HTTP from
-becoming a rollback destination. Saved witnesses without a refusal permit recovery
-only when down. Both unavailable checks allow a down daemon during recovery; an
-idle daemon still passes the ordinary gate. Busy
-and unknown retain their normal protection. A failed recovery signal still waits
-for the service to start itself. A failed recovery keeps the refusal and floor,
-marks its target failed and restores nothing. A newer main or `--retry` can try again.
+Before changing the forward tree, the script saves `previous` beside the commit
+witnesses in `protocols`. Before the signal it atomically records
+`attempt: { id, target, previous, signal, signalledAt, protocols }` and, when an
+earlier version is available, `rollbackTo`. `signal` starts as `not-sent`, becomes
+`unknown` immediately before the command, and becomes `sent` or `not-sent` when
+the command returns. `signalledAt` is null until a successful signal is recorded.
+Older attempts without `signal` keep the cautious interrupted-attempt behavior.
+
+Recovery has no usable earlier build only while a saved refusal still applies,
+the earlier version is marked failed, or the rollback floor rejects it. Without
+a refusal, an interrupted build retains its earlier commit; a failed recovery
+returns to it when `rollbackCheck` permits. Both unavailable checks allow a down
+daemon during recovery, while busy and unknown retain their normal protection.
+A failed recovery signal still waits for the service to start itself. When no
+earlier build may run, a failed recovery keeps the refusal and floor, marks its
+target failed and restores nothing. A newer main or `--retry` can try again.
+
+A refused target that later passes the health and settle checks clears its own
+refusal and failed mark. It becomes the earlier version for the next deploy;
+its own protocol still protects later backward moves. Successful put-backs and
+verified deploys clear the saved witnesses and earlier commit through the same
+helper, so a completed build cannot grant later down-server recovery permission.
+A put-back records its rollback debt before restoring the tree; a failed build
+saves that debt with its failed-target mark, so interruption cannot lose it.
+
+| Interrupted or completed step | Next tick |
+| --- | --- |
+| Witnesses and earlier commit saved, before moving HEAD or finishing the build | If down, build the good target; retain the earlier version for a permitted rollback. |
+| Attempt saved with `not-sent`, earlier version still healthy | Cancel the attempt and debt without marking the target failed; retain the floor until a safe put-back or deploy. |
+| Signal result `unknown`, or an older attempt without a signal field | Keep the cautious attempt handling: settle the target, wait for a receipt, or attempt the owed rollback through the floor. |
+| Signal `sent`, target healthy | Settle it as deployed without another signal. |
+| Put-back completed after build failure, busy/down re-check, failed signal, runtime refusal or postpone | Witnesses and earlier commit are cleared; a later down tick follows the ordinary unavailable path. |
+| Refused target becomes healthy | Clear its refusal and its failed mark; a later compatible failure returns to this version. |
+| Recovery target fails with a compatible earlier version | Roll back to the saved version, or keep that rollback owed while busy. |
+| Put-back interrupted before it completes | Finish the saved rollback through the floor, even while the server is down. |
 
 The server's `<configDir>/state-lock-waiting.<pid>.json` contains
 `{ pid, commit, kind, startedAt, updatedAt, instance }`, refreshed every 30 seconds.
@@ -106,9 +129,10 @@ At the health deadline a qualifying receipt returns `waiting-for-lock` (exit 0),
 keeping the attempt without marking its target failed. Each later tick first
 settles a healthy target without another signal, otherwise waits for the receipt,
 otherwise drops the attempt and continues its owed rollback. A target deferred
-at least once is marked failed atomically when its attempt is dropped; a merely
-interrupted ordinary attempt retains the previous behavior. Receipts never prove
-success or lower the protocol floor.
+at least once is marked failed atomically when its attempt is dropped; an attempt
+known not to have signalled is cancelled when its earlier version is still
+healthy. Other interrupted attempts retain the cautious behavior. Receipts never
+prove success or lower the protocol floor.
 
 Before exposing a forward tree, the script persists commit witnesses in
 `protocols`. Every backward path, including put-backs without a restart, calls
@@ -122,7 +146,8 @@ A protocol mismatch records `rollback-refused`, clears the attempt and debt,
 keeps the target failed and sends no rollback signal. A refused put-back records
 `restore-refused` and leaves the new tree in place; an actual build failure keeps
 its failed-target mark so it cannot rebuild every tick. The refusal and witnesses
-survive newer main commits until verified deployment or rollback settles them.
+survive newer main commits until a verified deployment, permitted put-back or
+rollback, or a healed refused target settles them.
 The service manager may have started the new code before any deploy signal.
 
 Before activating lock-enabled code, update every deploy-script installation and
@@ -134,11 +159,11 @@ writer. Histories with no protocol file impose no protocol restriction. Refs #10
 
 ### Safety-critical writes are mandatory
 
-`deploy-state.json` holds the existing failure/debt/log fields plus `attempt`, `protocols`, bounded waiter counters and the retained refusal cause. Old state files without the new fields still load; the script at `5353422ef` ignores and drops the new fields on write, so it cannot enforce their floor or waiting behavior. The earlier C1b reader rejects a null recovery `previous`; update all copies before use. Writes are temp file plus rename. Writes of `failedTarget`, `rollbackTo`, the attempt, protocol floor, waiter counters and the build stamp are **mandatory**: if one fails (a full disk, say), the run aborts before its next change, with exit 1 and a loud `ABORTED: ...` console line (outcome `state-write-failed`). Deleting the stamp is mandatory the same way. A state file that cannot be **read** (as opposed to absent) aborts the run too, because `rollbackTo` might be in it, and so does one that parses but whose `rollbackTo` or `failedTarget` is not a commit: an owed rollback must never silently become "up to date". Both are left on disk for the operator to fix or delete. A state file that is corrupt is moved aside to `deploy-state.json.corrupt-<ts>`, logged, and treated as empty. Only the log dedupe key (`lastKey`) is best effort.
+`deploy-state.json` holds the existing failure/debt/log fields plus `attempt`, `protocols`, `previous`, bounded waiter counters and the retained refusal cause. Old state files without the new fields still load; the script at `5353422ef` ignores and drops the new fields on write, so it cannot enforce their floor or waiting behavior. Earlier C1b readers reject null `signalledAt` or null recovery `previous`; update all copies before use. Writes are temp file plus rename. Writes of `failedTarget`, `rollbackTo`, the attempt, earlier commit, protocol floor, waiter counters and the build stamp are **mandatory**: if one fails (a full disk, say), the run aborts before its next change, with exit 1 and a loud `ABORTED: ...` console line (outcome `state-write-failed`). Deleting the stamp is mandatory the same way. A state file that cannot be **read** (as opposed to absent) aborts the run too, because `rollbackTo` might be in it, and so does one that parses but whose `rollbackTo` or `failedTarget` is not a commit: an owed rollback must never silently become "up to date". Both are left on disk for the operator to fix or delete. A state file that is corrupt is moved aside to `deploy-state.json.corrupt-<ts>`, logged, and treated as empty. Only the log dedupe key (`lastKey`) is best effort.
 
 ### A target that already failed is not retried
 
-When a target rolls back (a failed build, a failed restart, or a local verify failure), its SHA is recorded as `failedTarget` / `failedOutcome`. While `origin/main` is still that commit, later ticks log (once) `skipped: <sha12> already rolled back (<outcome>); waiting for a newer main or --retry` and exit 0 without building anything, so a bad `main` is not rebuilt every ten minutes and the daemon is not restarted twice per retry. A newer `origin/main` clears the record, even when that run only defers. `--retry` tries the recorded target once and clears the record if it succeeds. `--force` skips the idle checks only; it does **not** imply `--retry`.
+When a target rolls back (a failed build, a failed restart, or a local verify failure), its SHA is recorded as `failedTarget` / `failedOutcome`. While `origin/main` is still that commit, later ticks log (once) `skipped: <sha12> already rolled back (<outcome>); waiting for a newer main or --retry` and exit 0 without building anything, so a bad `main` is not rebuilt every ten minutes and the daemon is not restarted twice per retry. A newer `origin/main` clears the record even when that run only defers, except while the failed version is still running, checked out or saved as the earlier commit; keeping that mark prevents rollback to it. `--retry` tries the recorded target once and clears the record if it succeeds. `--force` skips the idle checks only; it does **not** imply `--retry`.
 
 A busy daemon is not a failure: `deferred` outcomes are never recorded as a failed target, so they are retried next tick. A verify failure can be caused by something unrelated to the code (the daemon was hit by something else); the target is then skipped until `main` moves or you run `--retry`.
 
@@ -347,7 +372,7 @@ Run one tick on demand: `launchctl kickstart gui/$UID/com.chroxy.deploy`.
 
 Console only (no `deploy.log` line): `up to date at <sha12>`, `another deploy is running (or port N is in use); skipping this run`, `ABORTED: ...` (a mandatory write or an unreadable state file stopped the run), and every `[dry-run]` line.
 
-`~/.chroxy/pending-update.json`, `deploy-postpone.json` and `deploy-request.json` are the dashboard banner's files (see above). `~/.chroxy/last-deploy.json` holds the most recent verified result, `~/.chroxy/deploy-state.json` holds failure/debt state, the attempt, protocol witnesses, bounded waiter counters, refusal cause and the log dedupe key, `~/.chroxy/deploy-build.json` is the build stamp, and the launchd stdout/stderr logs above hold the one-line-per-tick console output.
+`~/.chroxy/pending-update.json`, `deploy-postpone.json` and `deploy-request.json` are the dashboard banner's files (see above). `~/.chroxy/last-deploy.json` holds the most recent verified result, `~/.chroxy/deploy-state.json` holds failure/debt state, the attempt, earlier commit, protocol witnesses, bounded waiter counters, refusal cause and the log dedupe key, `~/.chroxy/deploy-build.json` is the build stamp, and the launchd stdout/stderr logs above hold the one-line-per-tick console output.
 
 ## Rolling back by hand
 
