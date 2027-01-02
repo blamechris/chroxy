@@ -103,9 +103,9 @@ function handlePrincipalAdminGrant(ws, client, msg, ctx) {
   const failCreation = (code, message) => {
     const tokenFileRemoval = removePrincipalTokenFile(configDir, built.entry)
     const cleanup = tokenFileRemoval === 'failed'
-      ? `The token file remains or could not be checked. Delete ${built.entry.label}.token from the agents folder. If the label still shows in chroxy agent list after a server restart, revoke it.`
+      ? `The token file remains or could not be checked. Delete ${built.entry.label}.token from the agents folder.`
       : 'No token file for this sign-in remains.'
-    return fail(code, `${message} ${cleanup}`, { tokenFileRemoval })
+    return fail(code, `${message} ${cleanup} If the label still shows in chroxy agent list after a server restart, revoke it.`, { tokenFileRemoval })
   }
   let tokenFile
   let result

@@ -171,12 +171,14 @@ so presenting an agent token has no effect.
   sign-ins to be cleaned up, or name fewer sessions or folders. Existing sign-ins
   keep their state. A failed creation is omitted from memory and rollback writes
   are retried by upkeep until confirmed. If token-file removal fails, the reply
-  tells the owner to revoke the label and check the agents folder. Removal reports
+  names the file to delete. If the label still shows after a restart, the owner
+  revokes it. Removal reports
   removed, absent (including a newer sign-in with the same label), or failed.
-- **Confirmed scope:** the CLI and server refuse control or invisible characters
-  in folder paths, session ids and the Chroxy configuration path, including resolved
-  paths. Accepted folder paths and session ids are shown without removing characters;
-  ordinary non-English names are supported.
+- **Confirmed scope:** the CLI and server refuse control or invisible characters,
+  and names that start or end with a space, in folder paths, session ids and the
+  Chroxy configuration path, including resolved paths. Joiners are accepted only
+  inside scripts and emoji that need them. Accepted folder paths and session ids are shown without removing characters;
+  non-English and emoji names are supported.
 - **Label reuse:** expired and revoked records do not reserve a label and cannot select
   or cancel a current grant by label. Two unrevoked, unexpired entries sharing a label
   are both refused on load; inserting a second is an error. A disabled but otherwise

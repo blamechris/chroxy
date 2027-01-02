@@ -11,6 +11,7 @@ import { runAgentGrant, runAgentRevoke } from '../src/cli/agent-cmd.js'
 import { writeDurableFile } from '../src/durable-write.js'
 import { tempPrincipalDir } from './helpers/principal-store-fixture.js'
 import { WsServer } from '../src/ws-server.js'
+import { validatePrincipalDisplay } from '../src/principal-display.js'
 
 describe('Watch POSIX grant corrections', { skip: process.platform === 'win32' }, () => {
 const cleanups = []
@@ -138,6 +139,20 @@ for (const character of ['\n', '\u001b', '\u200b', '\u202e', '\u2066', '\u2028',
     assert.equal(fs.existsSync(f.tokenPath), false)
   })
 }
+for (const name of ['👩‍💻', '❤️', '🏳️‍🌈', '👩🏽‍💻', '1️⃣', 'می‌خواهم', 'پروژه‌ها', 'क्‍ष', 'ශ්‍රී ලංකා', 'my project']) it(`accepts the ordinary name ${name}`, () => {
+  assert.doesNotThrow(() => validatePrincipalDisplay(`/p/${name}/src`))
+})
+for (const name of ['foo\u200dbar', 'foo\u200cbar', '\u200dfoo', 'می\u200c', 'می\u200c\u200cخ', '👩\u200d', 'foo\ufe0f', '1\ufe0f', '❤\ufe0f\ufe0f', 'a\u2800b', 'foo ', ' foo', 'foo\u00a0', 'foo\u3000', 'foo\u{1d159}']) it(`refuses the look-alike name ${JSON.stringify(name)}`, () => {
+  assert.throws(() => validatePrincipalDisplay(`/p/${name}`), { code: 'INVALID_DISPLAY_CHARACTERS' })
+  assert.throws(() => validatePrincipalDisplay(`/p/${name}/src`), { code: 'INVALID_DISPLAY_CHARACTERS' })
+})
+it('names a missing Chroxy folder, not a requested one', async () => {
+  const f = fixture(), c = cliFixture(f.dir)
+  c.deps.configDir = join(f.dir, 'absent')
+  const result = await runAgentGrant({ label: 'codex', scope: 'observe', session: ['s'] }, c.deps)
+  assert.equal(result.reason, 'CONFIG_FOLDER_MISSING')
+  assert.ok(c.errors[0].includes('configuration folder is missing'))
+})
 it('ordinary non-English folders and session ids are displayed and granted unchanged', async () => {
   const f = fixture(), c = cliFixture(f.dir), project = tempPrincipalDir()
   cleanups.push(project.cleanup)

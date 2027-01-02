@@ -15,7 +15,8 @@ or use `--session <id>` for particular sessions. The sign-in lasts seven days by
 default; `--days 1` through `--days 7` choose its lifetime. Review the displayed
 folders, sessions and end date, then type the label to confirm. Control or invisible
 characters in folders, session ids or the Chroxy configuration path are refused
-before confirmation. Ordinary non-English names are supported.
+before confirmation, and so are names that start or end with a space. Non-English
+and emoji names are supported.
 
 Chroxy prints a path such as `/absolute/config/agents/codex.token` and the check
 command. Give the agent that file path. Keep the file owner-only (mode 0600).

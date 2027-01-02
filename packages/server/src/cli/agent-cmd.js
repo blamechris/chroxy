@@ -112,7 +112,7 @@ const refusalMessages = {
   BAD_TTL: 'The sign-in lifetime must be a positive duration.',
   TTL_TOO_LONG: 'The sign-in lifetime cannot exceed 7 days.',
   ID_IN_USE: 'That sign-in identity already exists.',
-  INVALID_DISPLAY_CHARACTERS: 'Folders, session ids and the Chroxy configuration path must not contain control or invisible characters.',
+  INVALID_DISPLAY_CHARACTERS: 'Folders, session ids and the Chroxy configuration path must not contain control or invisible characters, or names that start or end with a space.',
   SESSION_NOT_FOUND: 'A named session does not exist. Check its id and try again.',
   TOKEN_FILE_MISSING: 'The token file is missing.',
   TOKEN_FILE_UNREADABLE: 'The token file cannot be read safely.',
@@ -125,6 +125,7 @@ const refusalMessages = {
   TOKEN_FILE_INVALID: 'The existing token file is not a trusted Chroxy token file.',
   BAD_SCOPE: 'Only Watch (observe) sign-ins can be created.',
   FOLDER_MISSING: 'A requested folder is missing.',
+  CONFIG_FOLDER_MISSING: 'The Chroxy configuration folder is missing or cannot be read.',
   FOLDER_CHANGED: 'A folder changed while you were confirming. Nothing was created. Run the command again.',
   FOLDER_NOT_DIRECTORY: 'A requested folder is not a directory.',
   FOLDER_TOO_BROAD: 'A folder cannot be the filesystem root, the home folder or a parent of the home folder.',
@@ -194,10 +195,12 @@ export async function runAgentGrant(options = {}, deps = {}) {
   if (reply.ok !== true) {
     const reason = reply.code === 'SESSION_NOT_FOUND' && typeof reply.message === 'string' ? printableAuditField(reply.message) : refusedMessage(reply.code)
     const cleanup = reply.tokenFileRemoval === 'failed'
-      ? ` The token file remains or could not be checked. Delete ${options.label}.token from the agents folder. If the label still shows in chroxy agent list after a server restart, revoke it.` : ''
-    return refuse(reply.code || 'refused', reason + cleanup)
+      ? ` The token file remains or could not be checked. Delete ${options.label}.token from the agents folder.` : ''
+    const later = cleanup || reply.code === 'STORE_WRITE_FAILED' ? ' If the label still shows in chroxy agent list after a server restart, revoke it.' : ''
+    return refuse(reply.code || 'refused', reason + cleanup + later)
   }
   if (typeof reply.tokenFile !== 'string' || !Number.isFinite(reply.expiresAt) || !Array.isArray(reply.cwdRoots)) return refuse('invalid_reply', 'The server did not confirm a token file and folders. Check agent list before trying again.')
+  try { for (const root of reply.cwdRoots) validatePrincipalDisplay(root) } catch { return refuse('invalid_reply', 'The server returned folders that cannot be shown safely. Check agent list and revoke this sign-in.') }
   const tokenFile = printableAuditField(reply.tokenFile)
   w(`Token file: ${tokenFile}`)
   w('Granted folders:')

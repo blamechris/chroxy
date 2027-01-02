@@ -46,7 +46,7 @@ export function validatePrincipalFolders(roots, { configDir = activeConfigDir(),
   if (!Array.isArray(roots) || roots.length > 64) throw refusal('BAD_FOLDERS', 'Name at most 64 folders.')
   validatePrincipalDisplay(configDir)
   let canonicalConfig
-  try { canonicalConfig = realpathSync.native(configDir) } catch { throw refusal('FOLDER_MISSING', 'The Chroxy folder identity cannot be read.') }
+  try { canonicalConfig = realpathSync.native(configDir) } catch { throw refusal('CONFIG_FOLDER_MISSING', 'The Chroxy configuration folder is missing or cannot be read.') }
   validatePrincipalDisplay(canonicalConfig)
   if (!roots.length) return []
   let home, config, configIdentity
