@@ -466,6 +466,10 @@ export class OrchestrationManager extends EventEmitter {
       err.code = 'GATE_NOT_FOUND'
       throw err
     }
+    // Older clients can still offer retry. Leave the gate pending for a valid choice.
+    if (gate.handoffUnsupported && gate.status === 'pending' && decision !== 'skip' && decision !== 'reject') {
+      throw new Error('This worker cannot hand off a reviewable change. Skip this subtask or fail the run.')
+    }
     const resolved = resolveGateModel(gate, { decision, note, budgetUsd, resolvedAt: this._now() })
     run.gates.set(gateId, resolved)
     this._appendTimeline(run, { kind: 'gate_resolved', gateId, nodeId: gate.nodeId ?? null, summary: `${gate.kind} gate ${decision}`, detail: note })
@@ -559,6 +563,11 @@ export class OrchestrationManager extends EventEmitter {
       if (run.cancelled || !this._runs.has(run.runId)) return null
       // Initial spawn, redelegation and gate retries all enter here before
       // briefing. Never let a detached worker proceed to review or merge.
+      if (run.ownedSessions.get(sessionId)?.handoffUnsupported) {
+        return this._escalateSubtask(run, subtaskId,
+          'This isolated Codex worker cannot hand off a reviewable change. This attempt stopped before briefing. Skip this subtask or fail the run.',
+          { handoffUnsupported: true })
+      }
       if (st.spec.role === 'implement' && (!st.worktreePath || !st.branch || !st.baseSha)) {
         return this._escalateSubtask(run, subtaskId, st.worktreePath ? 'could not create worker branch' : 'missing worker worktree')
       }
@@ -632,16 +641,22 @@ export class OrchestrationManager extends EventEmitter {
       st.result = null
     }
     const sessionId = this._spawnSession(run, { role, subtaskId })
-    run.ownedSessions.set(sessionId, { role, subtaskId })
+    const worker = { role, subtaskId }
+    run.ownedSessions.set(sessionId, worker)
     if (role === 'implement') {
       // The write worker got an isolated worktree (worktree:true) — put it on a
       // named branch and record the branch-point so the review diff + merge are
       // reproducible. Its writes are confined by the OS sandbox (codex
       // workspace-write), NOT by permission rules, so we do NOT apply read-only
       // rules (they would deny the edits acceptEdits is meant to allow).
-      const worktreePath = this._workerWorktreePath(sessionId)
+      const entry = this._sm.getSession?.(sessionId)
+      const worktreePath = this._workerWorktreePath(sessionId, entry)
       st.worktreePath = worktreePath
-      if (worktreePath) {
+      // The current handoff requires host Git. Only a confirmed isolated Codex
+      // worker is unsupported here. Missing paths and setup errors remain retryable.
+      if (worktreePath && entry.provider === 'codex' && entry.session?.getCodexSandbox?.() === 'workspace-write') {
+        worker.handoffUnsupported = true
+      } else if (worktreePath) {
         const prefix = `chroxy/orch/${run.runId}/${subtaskId}`
         const candidate = st.workerAttempt === 1 ? prefix : `${prefix}-attempt-${st.workerAttempt}`
         try {
@@ -688,14 +703,17 @@ export class OrchestrationManager extends EventEmitter {
     this._schedule(run)
   }
 
-  async _escalateSubtask(run, subtaskId, reason) {
+  async _escalateSubtask(run, subtaskId, reason, { handoffUnsupported = false } = {}) {
     const st = run.subtasks.get(subtaskId)
     if (st) st.state = 'escalated'
     this._setSubtaskStatus(run, subtaskId, 'escalated')
     // Free this subtask's worker so a pending sibling can take the slot while
-    // the user resolves the escalation gate (auto-commits implement work first).
+    // the user resolves the escalation gate.
     await this._releaseSubtaskSessions(run, subtaskId)
-    const gate = this._openGate(run, { kind: 'escalation', nodeId: subtaskId, summary: `Subtask "${st?.spec?.title ?? subtaskId}" escalated`, detail: reason })
+    const title = st?.spec?.title ?? subtaskId
+    const summary = handoffUnsupported ? `Implementation unsupported for "${title}"` : `Subtask "${title}" escalated`
+    const gate = this._openGate(run, { kind: 'escalation', nodeId: subtaskId, summary, detail: reason })
+    if (handoffUnsupported) gate.handoffUnsupported = true
     this.emit('gate_opened', { runId: run.runId, gate })
     this._emitRunDelta(run, { gate })
     this._schedule(run)
@@ -921,8 +939,7 @@ export class OrchestrationManager extends EventEmitter {
   }
 
   // The isolated worktree dir SessionManager created for a worktree:true session.
-  _workerWorktreePath(sessionId) {
-    const entry = this._sm.getSession?.(sessionId)
+  _workerWorktreePath(sessionId, entry = this._sm.getSession?.(sessionId)) {
     return entry?.worktreePath || entry?.session?.worktreePath || null
   }
 
@@ -936,14 +953,12 @@ export class OrchestrationManager extends EventEmitter {
     }
   }
 
-  // The single teardown choke point. For an implement worker, auto-commit its
-  // worktree FIRST — destroySession removes the worktree, which would delete
-  // uncommitted work. This covers every release path (accept, finish, escalate,
-  // redelegate, fail, cancel) at one site.
+  // Auto-commit ordinary implementation work before release. An unsupported
+  // worker never received a brief and its retained folder must stay untouched.
   async _destroySession(run, sessionId) {
     if (!sessionId) return
     const meta = run.ownedSessions.get(sessionId)
-    if (meta?.role === 'implement' && meta.subtaskId) {
+    if (meta?.role === 'implement' && meta.subtaskId && !meta.handoffUnsupported) {
       const st = run.subtasks.get(meta.subtaskId)
       const worktreePath = st?.worktreePath || this._workerWorktreePath(sessionId)
       if (worktreePath) {

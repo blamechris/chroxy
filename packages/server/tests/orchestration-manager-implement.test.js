@@ -86,7 +86,7 @@ class FakeSM extends EventEmitter {
   }
   getSession(id) {
     const s = this._sessions.get(id)
-    return s ? { session: s, worktreePath: s.worktreePath, cumulativeUsage: s.cumulativeUsage ?? null } : null
+    return s ? { session: s, provider: s.opts.provider, worktreePath: s.worktreePath, cumulativeUsage: s.cumulativeUsage ?? null } : null
   }
   destroySession(id) { const s = this._sessions.get(id); if (s) { s.destroyed = true; this._sessions.delete(id); this.destroyedIds.push(id) } }
   listSessions() { return [...this._sessions.keys()] }
@@ -538,6 +538,49 @@ for (const phase of ['poa_review', 'result_review']) {
   })
 }
 
+for (const decision of ['skip', 'reject']) {
+  test(`implement attempt: unsupported isolated handoff allows only skip or fail run (${decision})`, async (t) => {
+    const { mgr, sm, gitOps, record, start } = attemptHarness(t, implementDecider(), { failCreateBranch: true })
+    const spawn = sm.createSession.bind(sm)
+    sm.createSession = (opts) => {
+      const id = spawn(opts)
+      if (opts.provider === 'codex') sm.getSession(id).session.getCodexSandbox = () => opts.codexSandbox
+      return id
+    }
+    let probes = 0
+    gitOps.branchExists = async () => { probes++; return { exists: false } }
+    const deltas = []
+    mgr.on('run_delta', (delta) => { if (delta.gate) deltas.push(delta) })
+
+    const { event, payload } = await start() // auto-approve the plan only
+    assert.equal(event, 'gate_opened')
+    const { gate, runId } = payload
+    assert.equal(gate.kind, 'escalation')
+    assert.match(gate.summary, /Implementation unsupported/)
+    assert.match(gate.detail, /isolated Codex worker cannot hand off a reviewable change/)
+    assert.equal(ServerOrchestrationRunDeltaSchema.parse(deltas[0]).gate.handoffUnsupported, true)
+    const snapshot = () => RunDetailSchema.parse(mgr.getRunSnapshot(runId).run)
+    assert.equal(snapshot().gates[0].handoffUnsupported, true)
+    const worker = sm.created[1].session
+    assert.equal(worker.getCodexSandbox(), 'workspace-write')
+    assert.equal(worker.destroyed, true)
+    assert.deepEqual(worker.sends, [])
+    assert.equal(snapshot().nodes[0].worktreePath, worker.worktreePath)
+    for (const stale of ['approve', 'revise']) {
+      await assert.rejects(mgr.resolveGate(runId, gate.gateId, { decision: stale, note: 'retry' }), /skip.*fail the run/i)
+      assert.equal(snapshot().gates[0].status, 'pending')
+    }
+    const done = waitFor(mgr, ['run_completed', 'gate_opened'])
+    await mgr.resolveGate(runId, gate.gateId, { decision })
+    assert.equal((await done).event, decision === 'skip' ? 'run_completed' : 'run_failed')
+    assert.equal(record.status, decision === 'skip' ? 'completed' : 'failed')
+    if (decision === 'skip') assert.equal(record.subtasks[0].status, 'skipped')
+    assert.equal(sm.created.length, 2, 'one architect and no replacement worker')
+    assert.equal(probes, 0)
+    assert.deepEqual(gitOps.calls, [], 'no branch setup, auto-commit, integration or removal')
+  })
+}
+
 for (const failure of ['missing worktree', 'branch creation']) {
   test(`implement attempt: ${failure} failure on replacement escalates before briefing and permits a fresh retry`, async (t) => {
     const { mgr, sm, gitOps, record, start, calls } = attemptHarness(t, redelegateOnce('result_review'))
@@ -556,6 +599,7 @@ for (const failure of ['missing worktree', 'branch creation']) {
     assert.deepEqual(calls('mergeNoFf'), [], 'never integrate the rejected first branch on setup failure')
     assert.equal(event, 'gate_opened')
     assert.equal(payload.gate.kind, 'escalation')
+    assert.equal(payload.gate.handoffUnsupported, undefined)
     const replacement = sm.created[2].session
     assert.equal(replacement.destroyed, true)
     assert.deepEqual(replacement.sends, [])

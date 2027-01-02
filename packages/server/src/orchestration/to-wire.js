@@ -69,6 +69,7 @@ export function gateToWire(gateArg) {
     resolvedBy: gate.resolvedBy === 'user' || gate.resolvedBy === 'policy' ? gate.resolvedBy : null,
   }
   if (gate.detail != null) out.detail = String(gate.detail)
+  if (gate.handoffUnsupported === true) out.handoffUnsupported = true
   if (Number.isFinite(gate.budgetUsd) && gate.budgetUsd > 0) out.budgetUsd = gate.budgetUsd
   if (gate.note != null) out.note = String(gate.note)
   return out

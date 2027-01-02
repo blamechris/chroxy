@@ -7,7 +7,7 @@
  * The store is mocked (codebase convention) so the test drives plain state.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, cleanup, within } from '@testing-library/react'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -189,6 +189,40 @@ describe('OrchestrationRunsSection (#6691 S-3b)', () => {
   })
 
   // ---- S-3c mutating affordances ----
+
+  it.each([['Skip', 'skip'], ['Fail run', 'reject']])('GateBanner: unsupported handoff offers only Skip and Fail run (%s)', (label, decision) => {
+    const gate = {
+      ...runDetail().gates[0], kind: 'escalation', nodeId: 'st_a', handoffUnsupported: true,
+      summary: 'Implementation unsupported for "Sample"', detail: 'This isolated Codex worker cannot hand off a reviewable change.',
+    }
+    resetStore({
+      orchestrationRuns: snapshot([runSummary()]),
+      selectedRunId: 'run_1',
+      orchestrationRunDetails: { run_1: { detail: runDetail({ gates: [gate] }), seq: 3 } },
+    })
+    render(<OrchestrationRunsSection />)
+    const banner = within(screen.getByTestId('orch-gate-banner'))
+    expect(banner.getByText(gate.detail)).toBeTruthy()
+    expect(banner.getAllByRole('button')).toHaveLength(2)
+    expect(banner.queryByRole('textbox')).toBeNull()
+    fireEvent.click(banner.getByRole('button', { name: label }))
+    expect(gateResponseMock).toHaveBeenCalledTimes(1)
+    expect(gateResponseMock).toHaveBeenCalledWith('run_1', 'g1', decision, undefined, undefined)
+  })
+
+  it('GateBanner: a recoverable branch setup escalation still offers retry', () => {
+    const gate = { ...runDetail().gates[0], kind: 'escalation', nodeId: 'st_a', detail: 'could not create worker branch' }
+    resetStore({
+      orchestrationRuns: snapshot([runSummary()]),
+      selectedRunId: 'run_1',
+      orchestrationRunDetails: { run_1: { detail: runDetail({ gates: [gate] }), seq: 3 } },
+    })
+    render(<OrchestrationRunsSection />)
+    const banner = within(screen.getByTestId('orch-gate-banner'))
+    expect(banner.getByRole('button', { name: 'Request changes' })).toBeTruthy()
+    fireEvent.click(banner.getByRole('button', { name: 'Approve' }))
+    expect(gateResponseMock).toHaveBeenCalledWith('run_1', 'g1', 'approve', undefined, undefined)
+  })
 
   it('GateBanner: approve sends a gate response; request-changes requires a note', () => {
     resetStore({

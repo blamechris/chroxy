@@ -225,6 +225,7 @@ function GateBanner({ runId, gate }: { runId: string; gate: RunGate }) {
   const inFlight = reqId != null && reqId in pending
   const result = reqId != null ? results[reqId] : undefined
   const isBudget = gate.kind === 'budget_overrun'
+  const unsupported = gate.kind === 'escalation' && gate.handoffUnsupported === true
   // Lock once we've sent — inFlight OR a recorded success. Prevents a duplicate
   // gate response in the ack→delta window (the ack clears `pending` and flips
   // inFlight false BEFORE the run-detail delta flips gate.status and unmounts
@@ -248,15 +249,17 @@ function GateBanner({ runId, gate }: { runId: string; gate: RunGate }) {
         <span data-testid="orch-gate-summary">{gate.summary}</span>
       </div>
       {gate.detail && <p className="cr-dim cr-orch-gate-detail">{gate.detail}</p>}
-      <textarea
-        className="cr-orch-gate-note"
-        data-testid="orch-gate-note"
-        placeholder="Note (required to request changes)"
-        value={note}
-        onChange={(e) => setNote(e.target.value)}
-        rows={2}
-        disabled={inFlight}
-      />
+      {!unsupported && (
+        <textarea
+          className="cr-orch-gate-note"
+          data-testid="orch-gate-note"
+          placeholder="Note (required to request changes)"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          rows={2}
+          disabled={inFlight}
+        />
+      )}
       {isBudget && (
         <input
           className="cr-orch-gate-budget"
@@ -271,9 +274,13 @@ function GateBanner({ runId, gate }: { runId: string; gate: RunGate }) {
         />
       )}
       <div className="cr-orch-gate-actions">
-        <button type="button" data-testid="orch-gate-approve" disabled={locked} onClick={() => respond('approve')}>Approve</button>
-        <button type="button" data-testid="orch-gate-revise" disabled={locked || !note.trim()} onClick={() => respond('revise')}>Request changes</button>
-        <button type="button" data-testid="orch-gate-reject" disabled={locked} onClick={() => respond('reject')}>Reject</button>
+        {!unsupported && (
+          <>
+            <button type="button" data-testid="orch-gate-approve" disabled={locked} onClick={() => respond('approve')}>Approve</button>
+            <button type="button" data-testid="orch-gate-revise" disabled={locked || !note.trim()} onClick={() => respond('revise')}>Request changes</button>
+          </>
+        )}
+        <button type="button" data-testid="orch-gate-reject" disabled={locked} onClick={() => respond('reject')}>{unsupported ? 'Fail run' : 'Reject'}</button>
         <button type="button" data-testid="orch-gate-skip" disabled={locked} onClick={() => respond('skip')}>Skip</button>
       </div>
       {inFlight && <span className="cr-dim" data-testid="orch-gate-pending">Sending…</span>}
