@@ -2420,6 +2420,7 @@ describe('App', () => {
     }
     const docker = {
       ...original, provider: 'docker-sdk', isolation: 'container', repoCwd: null,
+      plainDockerRecovery: true,
       capabilities: { containerized: true },
       agentConnection: {
         id: 'legacy:docker-sdk', provider: 'docker-sdk', runtime: { id: 'docker-sdk', version: null },
@@ -2530,6 +2531,25 @@ describe('App', () => {
       expect(destroySession).not.toHaveBeenCalled()
     })
 
+    it.each([docker, configuredWorktree(docker)])('requires affirmative plain Docker recovery for $isolation', source => {
+      const createSession = vi.fn()
+      stateOverrides = { ...stateOverrides, createSession, sessions: [source] }
+      const { rerender } = render(<App />)
+      expectAvailable()
+      const press = capturedOnRestart!
+      for (const plainDockerRecovery of [undefined, false, 'true']) {
+        stateOverrides = { ...stateOverrides, sessions: [{ ...source, plainDockerRecovery }] }
+        rerender(<App />)
+        expect(button()).toBeDisabled()
+        expect(banner()).toHaveTextContent(/stays open/i)
+        expect(banner()).toHaveTextContent(/use New Session/i)
+        expect(banner()).not.toHaveTextContent(/share a folder|this working folder|fresh working folder|default settings/i)
+        press('s1')
+        expect(createSession).not.toHaveBeenCalled()
+        expect(destroySession).not.toHaveBeenCalled()
+      }
+    })
+
     it('keeps the request locked through a brief roster gap and forgets it on session replacement', () => {
       const createSession = vi.fn(() => 'first')
       const other = { ...original, sessionId: 's2' }
@@ -2619,13 +2639,14 @@ describe('App', () => {
       const store = actual.useConnectionStore
       const initial = store.getState()
       store.setState({
-        socket, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
+        socket, sessionStates: {}, createDialogId: null, createRecentIds: [], createInFlight: [], createConfirmedSessions: {}, createFailures: [],
       })
       _testMessageHandler.setContext({ url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket })
+      _testMessageHandler.handle({ type: 'session_list', sessions: [source] })
       const addInfoNotification = vi.fn()
       stateOverrides = {
         ...stateOverrides, createSession: store.getState().createSession, addInfoNotification,
-        sessions: [source],
+        sessions: store.getState().sessions,
       }
       vi.useFakeTimers()
       const { rerender, unmount } = render(<App />)
@@ -2723,6 +2744,7 @@ describe('App', () => {
         rerender(<App />)
         expect(banner()).toHaveTextContent('The server created “New 1 — Notes”.')
         expect(banner()).not.toHaveTextContent(/no confirmation/i)
+        expect(button()).toHaveFocus()
         expect(destroySession).not.toHaveBeenCalled()
       } finally {
         unmount()

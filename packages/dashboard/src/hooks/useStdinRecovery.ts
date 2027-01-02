@@ -12,14 +12,15 @@ type Attempt = {
   timer: ReturnType<typeof setTimeout> | null
 }
 
-type RecoverySession = SessionInfo & { isolation?: string }
+type RecoverySession = SessionInfo & { isolation?: string; plainDockerRecovery?: boolean }
 
 // The manager labels worktrees first, even for a containerized worker.
 // Require the actual Docker SDK route on both kinds of roster row. An
 // explicit provider also makes a changed configured runtime a server refusal.
 function canStartDocker(session: RecoverySession) {
   const connection = session.agentConnection
-  if (session.provider !== 'docker-sdk' || session.capabilities?.containerized !== true ||
+  if (session.plainDockerRecovery !== true ||
+      session.provider !== 'docker-sdk' || session.capabilities?.containerized !== true ||
       connection?.runtime?.id !== 'docker-sdk' || connection.execution?.host !== 'container') return false
   const automatic = connection.provenance?.source === 'legacy' && connection.id === 'legacy:docker-sdk'
   const configured = connection.provenance?.source === 'configured' &&
@@ -39,7 +40,7 @@ function target(session: RecoverySession) {
       session.provider === 'docker' || session.provider.startsWith('docker-') ||
       session.capabilities?.containerized || (host !== undefined && host !== 'daemon') ||
       (session.isolation !== undefined && !['worktree', 'none'].includes(session.isolation)))) {
-    return { worktree, unavailable: 'The original environment settings are unavailable. Use New Session to review the folder and isolation options.' }
+    return { worktree, unavailable: 'This shortcut can’t confirm the original environment. Use New Session to review the folder and isolation options.' }
   }
   if (!cwd?.trim() || cwd !== cwd.trim() || MANAGED_WORKTREE_RE.test(cwd) ||
       (worktree && cwd.replace(/[\\/]+$/, '') === session.cwd?.replace(/[\\/]+$/, ''))) {

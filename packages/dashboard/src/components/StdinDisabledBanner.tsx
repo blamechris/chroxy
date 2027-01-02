@@ -39,9 +39,8 @@ export function StdinDisabledBanner({
       </span>
       <span className="stdin-disabled-banner-message">
         This session can no longer receive messages. It stays open.{' '}
-        {worktree && 'Unsaved changes stay in this working folder. '}
         {unavailable || (worktree
-          ? 'The new session will use a fresh working folder.'
+          ? 'Unsaved changes stay in this working folder. The new session will use a fresh working folder.'
           : 'Both sessions will share a folder. The original may still be changing the same files.')}
         {!unavailable && (docker
           ? ' This requests a new Docker container with default settings. Use New Session to choose an environment.'
