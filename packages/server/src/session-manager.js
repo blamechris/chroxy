@@ -6395,6 +6395,7 @@ export class SessionManager extends EventEmitter {
       newId = this.createSession({
         // Named by the create plan, at its last step (a refused create spends no number).
         successorOf: { name: baseName, cwd: saved.cwd },
+        nameOrigin: saved.nameOrigin,
         cwd: saved.cwd,
         // A failed restore's explicit null selects the provider default. Keep archive defaulting unchanged.
         model: origin === 'archive' ? saved.model || undefined : saved.model,
