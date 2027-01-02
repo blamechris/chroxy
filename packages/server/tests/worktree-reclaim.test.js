@@ -1117,6 +1117,32 @@ removalTest('reclaim carries immediate authorization hooks to move and remove', 
   assert.equal(existsSync(join(base, `.removing-${id}`)), true)
 })
 
+removalTest('sign-in revoked while Git refuses the removal leaves the folder under its removing name', async () => {
+  const listing = await inspection()
+  const renamed = join(base, `.removing-${id}`)
+  let authorized = true
+  service.git = async (cwd, args, options, beforeSpawn) => {
+    if (args[0] === 'worktree' && args[1] === 'remove') {
+      authorized = false
+      throw Object.assign(new Error('refused'), { code: 1 })
+    }
+    beforeSpawn?.()
+    return asyncGit(cwd, args)
+  }
+  const result = await service.remove(await removal(listing), () => authorized)
+  assert.equal(result.ok, false)
+  assert.ok(result.message.includes(renamed), result.message)
+  assert.equal(existsSync(join(renamed, 'tracked')), true)
+  assert.equal(existsSync(path), false)
+})
+
+test('list is empty before the first session worktree exists', async () => {
+  rmSync(base, { recursive: true })
+  assert.deepEqual(await service.list(), { rows: [] })
+  writeFileSync(base, 'not a folder')
+  await assert.rejects(service.list())
+})
+
 for (const outcome of ['killed', 'partial', 'normal']) removalTest(`quarantine survives ${outcome} removal and reports the exact recovery path`, async () => {
   const listing = await inspection()
   const renamed = join(base, `.removing-${id}`)

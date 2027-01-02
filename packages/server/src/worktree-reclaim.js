@@ -276,7 +276,13 @@ export class WorktreeReclaimer {
   }
 
   async list() {
-    if (lstatSync(this.base).isSymbolicLink()) return { rows: [], message: 'The worktrees folder is a link; not listed.' }
+    let base
+    try { base = lstatSync(this.base) } catch (err) {
+      // No session worktree has been created on this server yet.
+      if (err.code === 'ENOENT') return { rows: [] }
+      throw err
+    }
+    if (base.isSymbolicLink()) return { rows: [], message: 'The worktrees folder is a link; not listed.' }
     plainDirectory(this.base)
     const rows = await mapLimited(readdirSync(this.base).filter(id => ID.test(id) || /^\.removing-[a-f0-9]{32}$/.test(id)).sort(), async id => {
       const row = { id, sizeKib: null, modifiedAt: null, check: 'Not checked yet', blocker: null }
@@ -366,7 +372,7 @@ export class WorktreeReclaimer {
                 await folderEvidence(removing, ignored, this.walkBudget) === row.ignoredHash &&
                 JSON.stringify(evidence.lastReferenceCommits) === JSON.stringify(row.lastReferenceCommits) &&
                 evidence.lastReferenceCommitTotal === row.lastReferenceCommitTotal && evidence.historyHash === row.historyHash) {
-              await this.git(row.repo, ['worktree', 'move', removing, path])
+              await this.git(row.repo, ['worktree', 'move', removing, path], COMMAND_OPTIONS, authorize)
               return this.stateAfterFailure(path, id, row.repo)
             }
           } catch { /* uncertainty keeps the quarantined name */ }
