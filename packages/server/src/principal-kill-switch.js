@@ -58,17 +58,19 @@ function parseFlag(content) {
       !doc.labels.every((l) => typeof l === 'string' && PRINCIPAL_LABEL_PATTERN.test(l))) {
     return { reason: 'the kill-switch file has an unrecognised shape' }
   }
+  const validGeneration = (g) => typeof g === 'string' && g.length > 0 && g.length <= 64
+  if (Object.hasOwn(doc, 'historyFloor') && (doc.historyFloor === null || typeof doc.historyFloor !== 'object' || Array.isArray(doc.historyFloor) ||
+      !Number.isSafeInteger(doc.historyFloor.since) || doc.historyFloor.since < 0 || !validGeneration(doc.historyFloor.generation))) {
+    return { reason: 'the kill-switch file has unrecognised history metadata' }
+  }
   const hasHistory = Object.hasOwn(doc, 'historySince') || Object.hasOwn(doc, 'historyLabels')
   if (hasHistory) {
-    const validGeneration = (g) => typeof g === 'string' && g.length > 0 && g.length <= 64
     if (!Number.isSafeInteger(doc.historySince) || doc.historySince < 0 || !validGeneration(doc.generation) ||
         !Array.isArray(doc.historyLabels) || doc.historyLabels.length > MAX_KILL_SWITCH_LABELS ||
         !doc.historyLabels.every((r) => r !== null && typeof r === 'object' && !Array.isArray(r) &&
           typeof r.label === 'string' && PRINCIPAL_LABEL_PATTERN.test(r.label) &&
           validGeneration(r.generation) && Number.isSafeInteger(r.since) && r.since > 0) ||
-        new Set(doc.historyLabels.map((r) => r.label)).size !== doc.historyLabels.length ||
-        (doc.historyFloor !== undefined && (doc.historyFloor === null ||
-          !Number.isSafeInteger(doc.historyFloor.since) || doc.historyFloor.since < 0 || !validGeneration(doc.historyFloor.generation)))) {
+        new Set(doc.historyLabels.map((r) => r.label)).size !== doc.historyLabels.length) {
       return { reason: 'the kill-switch file has unrecognised history metadata' }
     }
   }
@@ -211,9 +213,9 @@ export class PrincipalKillSwitch extends EventEmitter {
     if (!this._health.ok) return
     const kept = [...this._historyLabels.values()].filter((r) => this._labels.has(r.label) ||
       storedEntries.some((e) => e == null || typeof e.label !== 'string' ||
-        (e.label === r.label && (!Number.isSafeInteger(e.createdAt) || e.createdAt <= r.since))))
+        e.label === r.label))
     if (kept.length === this._historyLabels.size) return
-    // Nothing stored precedes these records, so other labels keep their windows.
+    // No stored entry uses these labels, so other labels keep their windows.
     const outcome = this._persist({ ...this.snapshot(), historyLabels: kept })
     if (!outcome.durable) return
     this._historyLabels = new Map(kept.map((r) => [r.label, r]))

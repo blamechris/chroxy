@@ -871,8 +871,9 @@ broadcast frames carry no per-session sequence; `request_full_history` has no
   removes that session's journal, streams, floor tracking, subscriptions and sidecars;
   a daemon with none records and retains no journal. A shared session retains history
   for its other live readers when one expires or is revoked. A daemon-owned expiry timer
-  applies even without connections or frames; store changes reconcile immediately, and
-  startup prunes uncovered, orphaned and unreadable hashed sidecars.
+  applies even without connections or frames. Store changes schedule a yielding
+  reconciliation; reads check coverage immediately. Startup prunes uncovered, orphaned
+  and unreadable hashed sidecars; shutdown completes removals before flushing.
 - **Reader boundaries:** journal metadata carries a starting sequence per currently
   covering principal, keyed to its grant identity. A new grant starts after the current
   head, including when grants are created in the same millisecond. Pages, cursor
@@ -896,13 +897,14 @@ broadcast frames carry no per-session sequence; `request_full_history` has no
   load; malformed observation metadata fails closed. Disabled labels and observation
   records together are bounded by the existing 256-label cap; the file is bounded at
   64 KiB to accommodate that metadata. Store upkeep drops an enabled label's record only
-  when no stored grant with that label could have been created at or before its boundary,
-  after any required store removal is confirmed durable. Newer grants do not depend on
-  retired label records. Reader identity hashes are cached until store or kill-switch
-  state changes; recorded frames reuse those keys while checking liveness and absolute
-  expiry each time. A coverage change discards unfinished streams for that session, so a
-  stream begun before a new reader cannot backfill earlier text when it ends. Generations
-  are metadata, never credentials.
+  when no stored entry has that label, after any required store removal is confirmed
+  durable. A newer grant reusing the label retains the record and its reader key. Reader
+  identity hashes are cached until store or kill-switch state changes; recorded frames
+  reuse those keys while checking liveness and absolute expiry each time. Streams keep
+  their starting coverage epoch and timestamp: continuing readers retain in-flight text,
+  while a new reader sees it only if the stream started inside its window. When coverage
+  begins or resumes with unknown prior tool verdicts, results are withheld until the turn
+  ends. Generations are metadata, never credentials.
 - **Seq survives a crash by a *confirmed* reservation (E4, R14).** The journal reuses the
   seq **reservation** idea of `session-message-history.js` (`_nextSeq` / `_seqReserved`,
   `SEQ_RESERVATION_STEP`, #8259) but **not its failure handling**: `_nextSeq` advances

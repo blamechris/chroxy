@@ -36,7 +36,7 @@ it('a main-format switch file loads without history fields, and a label change p
   assert.deepEqual(store.historyReaders(), before)
 })
 
-it('upkeep retires enabled label history only after the last stored earlier grant is durably removed', () => {
+it('upkeep retires enabled label history only after the last stored grant is durably removed', () => {
   const f = fixture()
   insertPrincipal(f.store, { ttlMs: 100 })
   f.clock.advance(10)
@@ -53,8 +53,11 @@ it('upkeep retires enabled label history only after the last stored earlier gran
   assert.equal(f.doc().historyLabels.length, 1, 'an unconfirmed store removal retains the boundary')
   f.store._writeDurable = writeDurableFile
   f.store.prune()
+  assert.equal(f.doc().historyLabels.length, 1, 'a newer grant still uses this label')
+  assert.equal(f.store.historyReaders()[0].key, key, 'reuse retains the live reader key')
+  f.clock.advance(3 * 24 * 60 * 60 * 1000)
+  f.store.prune()
   assert.deepEqual(f.doc().historyLabels, [])
-  assert.notEqual(f.store.historyReaders()[0].key, key, 'retiring a label generation conservatively starts a new reader window')
 })
 
 it('label history stays bounded across on/off cycles and upkeep recovers capacity without dropping disabled labels', () => {
@@ -104,4 +107,17 @@ for (const bad of [
     assert.equal(sw.health().ok, false)
     assert.equal(sw.isDisabled('any'), true)
   })
+}
+
+
+for (const history of [{}, { historySince: 0, generation: 'g', historyLabels: [] }, { historySince: 0 }, { historyLabels: [] }]) {
+  for (const floor of [null, false, [], { since: -1, generation: 'g' }, { since: 1, generation: '' }]) {
+    it(`malformed historyFloor fails closed independently (${JSON.stringify(history)}, ${JSON.stringify(floor)})`, () => {
+      const f = fixture()
+      writeFileSync(f.path, JSON.stringify({ version: 1, all: false, labels: [], ...history, historyFloor: floor }), { mode: 0o600 })
+      const sw = new PrincipalKillSwitch({ path: f.path, now: f.clock.now })
+      assert.equal(sw.health().ok, false)
+      assert.equal(sw.isDisabled('any'), true)
+    })
+  }
 }

@@ -200,12 +200,12 @@ export class PrincipalSubscriptions {
       }
       return
     }
-    this._sendLive(sub, evt.entry)
+    this._sendLive(sub, evt.entry, evt.readState)
   }
 
   /** Put one journal entry on the wire (an object literal, so the frame roster scanner sees the type). */
-  _emitEvent(sub, entry, replay) {
-    if (!this._journal.canReadEntry(sub.sessionId, sub.client.principal?.principalId, entry)) return
+  _emitEvent(sub, entry, replay, readState) {
+    if (!this._journal.canReadEntry(sub.sessionId, sub.client.principal?.principalId, entry, readState)) return
     this._send(sub.ws, {
       type: 'principal_event',
       requestId: sub.requestId,
@@ -221,7 +221,7 @@ export class PrincipalSubscriptions {
     })
   }
 
-  _sendLive(sub, entry) {
+  _sendLive(sub, entry, readState) {
     if (sub.state === 'ended') return
     if (!this._maySee(sub.client, sub.sessionId)) {
       this._end(sub, 'scope')
@@ -231,7 +231,7 @@ export class PrincipalSubscriptions {
       this._end(sub, 'backpressure')
       return
     }
-    this._emitEvent(sub, entry, false)
+    this._emitEvent(sub, entry, false, readState)
   }
 
   async _pump(sub) {

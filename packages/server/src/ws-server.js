@@ -1615,6 +1615,11 @@ export class WsServer {
         try { this._principalJournal?.removeSession(sessionId) } catch (err) { log.warn(`principal journal removal failed: ${err?.message || err}`) }
       }
       this._sessionDestroyedHandler = ({ sessionId }) => {
+        // destroyAll keeps sessions for restart but clears their runtime map after these
+        // notifications. Settle coverage while their scope can still be checked.
+        if (sessionManager._destroying) {
+          try { this._principalJournal?.close() } catch (err) { log.warn(`principal journal close failed: ${err?.message || err}`) }
+        }
         // Look up the stored secret — the session is already removed from the map
         const secret = this._sessionHookSecrets.get(sessionId)
         if (secret) {

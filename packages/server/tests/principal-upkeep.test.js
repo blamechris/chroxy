@@ -34,7 +34,7 @@ describe('principal store upkeep', () => {
     const a = insertPrincipal(store, { label: 'one', ttlMs: 100 })
     const b = insertPrincipal(store, { principalId: 'pr-2', label: 'two', ttlMs: 200 })
     clock.advance(100)
-    for (const entries of [[a.entry, { ...b.entry, label: 'one' }], [{ ...b.entry, label: 'one' }, a.entry]]) {
+    for (const entries of [[a.entry, { ...b.entry, label: 'one', createdAt: a.entry.expiresAt }], [{ ...b.entry, label: 'one', createdAt: a.entry.expiresAt }, a.entry]]) {
       writeFileSync(d.path, JSON.stringify({ version: 1, principals: entries }), { mode: 0o600 })
       assert.equal(store.validate(b.token)?.principalId, 'pr-2')
     }

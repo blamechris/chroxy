@@ -11,7 +11,7 @@
  * symlink, not a regular file, oversized or corrupt invalidates EVERY principal, and
  * `health()` says why in words an operator can act on (`chroxy doctor` surfaces it). A
  * single malformed entry is dropped (it grants nothing) without taking the rest down;
- * entries sharing a live label are all dropped (a label must name exactly one grant).
+ * unrevoked entries sharing a label with overlapping lifetimes are all refused.
  *
  * NO TOKEN CAN BE MINTED YET. Contract §12 lands the audit writer and kill switch (S11)
  * BEFORE the first mintable token, so `grant()` always refuses. This module contains no
@@ -218,7 +218,6 @@ export class PrincipalStore extends EventEmitter {
     this._upkeepTimer = null
     this._historyCache = null
     this._highestTime = 0
-    this._ambiguousIds = new Set()
     this._dirtyRevocations = false
     this._brakes?.killSwitch?.setClock?.(this)
     /** @type {Map<string, object>} */
@@ -324,16 +323,8 @@ export class PrincipalStore extends EventEmitter {
       ids.add(parsed.entry.principalId)
       entries.push(parsed.entry)
     }
-    // Keep ambiguous records addressable for revoke, and latch refusal for this daemon.
-    const liveByLabel = new Map()
-    for (const e of entries) {
-      if (this._reservesLabel(e)) liveByLabel.set(e.label, (liveByLabel.get(e.label) ?? 0) + 1)
-    }
-    for (const e of entries) {
-      if (this._reservesLabel(e) && liveByLabel.get(e.label) > 1) this._ambiguousIds.add(e.principalId)
-    }
-    const kept = entries
-    return this._setHealth({ ok: true, status: 'ok', code: null, reason: null }, kept, invalid)
+    // Keep every record addressable; ambiguity is derived from overlapping lifetimes.
+    return this._setHealth({ ok: true, status: 'ok', code: null, reason: null }, entries, invalid)
   }
 
   _setHealth(health, entries, invalidRaw) {
@@ -350,6 +341,13 @@ export class PrincipalStore extends EventEmitter {
 
   _revokedAt(entry) {
     return this._revokedInMemory.get(entry.principalId)?.at ?? entry.revokedAt
+  }
+
+  /** Unrevoked grants with overlapping [createdAt, expiresAt) periods share no identity. */
+  _labelOverlaps(entry) {
+    return [...this._entries.values()].filter((other) => other.principalId !== entry.principalId &&
+      other.label === entry.label && this._revokedAt(other) === null &&
+      entry.createdAt < other.expiresAt && other.createdAt < entry.expiresAt)
   }
 
   /** Disabled, unexpired grants still reserve their operator label. */
@@ -372,6 +370,8 @@ export class PrincipalStore extends EventEmitter {
     if (!this._health.ok) return { removed: 0, durable: false }
     const victims = [...this._entries.values()].filter((e) => {
       const revokedAt = this._revokedAt(e)
+      // Retain evidence of an overlap while its other unrevoked grant could be live.
+      if (revokedAt === null && this._labelOverlaps(e).some((other) => now < other.expiresAt)) return false
       const deadline = revokedAt === null
         ? e.expiresAt + PRINCIPAL_RETENTION_MS
         : Math.max(e.expiresAt, revokedAt + PRINCIPAL_RETENTION_MS)
@@ -423,7 +423,7 @@ export class PrincipalStore extends EventEmitter {
     const e = this._entries.get(principalId)
     if (!e) return 'invalid'
     if (this._revokedAt(e) !== null) return 'revoked'
-    if (this._ambiguousIds.has(principalId)) return 'invalid'
+    if (this._labelOverlaps(e).length > 0) return 'invalid'
     if (!(this._now() < e.expiresAt)) return 'expired'
     const brakes = this._brakes
     if (brakes) {
@@ -589,8 +589,8 @@ export class PrincipalStore extends EventEmitter {
       }
     }
     const stamp = this.nextStamp()
-    parsed.entry.expiresAt += stamp - parsed.entry.createdAt
-    parsed.entry.createdAt = stamp
+    parsed.entry.createdAt = Math.max(stamp, parsed.entry.createdAt)
+    if (parsed.entry.createdAt >= parsed.entry.expiresAt) throw new Error('principal entry has no remaining lifetime')
     this._entries.set(parsed.entry.principalId, parsed.entry)
     this._health = { ok: true, status: 'ok', code: null, reason: null }
     this._historyCache = null

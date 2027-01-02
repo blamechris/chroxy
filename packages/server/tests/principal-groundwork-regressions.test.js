@@ -5,7 +5,7 @@ import crypto from 'node:crypto'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { PrincipalJournal } from '../src/principal-journal.js'
-import { PrincipalKillSwitch } from '../src/principal-kill-switch.js'
+import { PrincipalKillSwitch, MAX_KILL_SWITCH_LABELS } from '../src/principal-kill-switch.js'
 import { PrincipalStore } from '../src/principal-store.js'
 import { PrincipalSubscriptions } from '../src/principal-subscriptions.js'
 import { WsServer } from '../src/ws-server.js'
@@ -346,4 +346,280 @@ it('retiring label metadata keeps other windows and places a reused label after 
   assert.ok(f.store.nextStamp() > since)
   const restarted = new PrincipalKillSwitch({ path: f.sw.path, now: f.clock.now })
   assert.ok(restarted.observeTime() >= since)
+})
+
+
+it('a stream started below the reader timestamp fence stays hidden after catchup and reload', () => {
+  const f = fixture()
+  say(f.journal, 'initial')
+  f.clock.advance(-50_000)
+  f.sw.disable({ label: 'label-1' })
+  f.sw.enable({ label: 'label-1' })
+  f.journal.record({ type: 'stream_start', sessionId: 'sess-1', messageId: 'rollback' })
+  f.journal.record({ type: 'stream_delta', sessionId: 'sess-1', messageId: 'rollback', delta: 'below fence' })
+  f.clock.t = f.store.historyReaders()[0].since + 1
+  f.journal.record({ type: 'stream_end', sessionId: 'sess-1', messageId: 'rollback' })
+  assert.deepEqual(f.journal.readFrom('sess-1', 0, 100, undefined, 'pr-1').events, [])
+  f.journal.close()
+  const restored = new PrincipalJournal({ dir: f.journal._dir, now: f.clock.now })
+  cleanups.push(() => restored.close())
+  restored.setCoverage(f.journal._coverage)
+  assert.deepEqual(restored.readFrom('sess-1', 0, 100, undefined, 'pr-1').events, [])
+})
+
+it('overlapping label periods remain refused across restart and upkeep', () => {
+  const f = fixture({ grants: 2 })
+  const doc = JSON.parse(fs.readFileSync(f.d.path, 'utf8'))
+  doc.principals[1].label = 'label-1'
+  doc.principals[0].expiresAt = f.clock.now() + 10
+  doc.principals[1].expiresAt = f.clock.now() + 3 * 86_400_000
+  fs.writeFileSync(f.d.path, JSON.stringify(doc))
+  f.clock.advance(86_400_011)
+  const restored = testPrincipalStore(f.d.path, { now: f.clock.now })
+  assert.equal(restored.state('pr-1'), 'invalid')
+  assert.equal(restored.state('pr-2'), 'invalid')
+  assert.equal(restored.prune().removed, 0)
+  assert.equal(testPrincipalStore(f.d.path, { now: f.clock.now }).state('pr-2'), 'invalid')
+  restored.revoke({ principalId: 'pr-1' })
+  assert.equal(restored.state('pr-2'), 'live')
+})
+
+it('a yielded coverage pass cannot overwrite a replacement session journal', () => {
+  const f = fixture({ grants: 0 })
+  let readers = new Map([['reader', { key: 'a'.repeat(64), since: 0 }]])
+  const journal = new PrincipalJournal({ dir: join(f.d.dir, 'replacement'), now: f.clock.now })
+  cleanups.push(() => journal.close())
+  journal.setCoverage(() => readers)
+  say(journal, 'one')
+  say(journal, 'old', 'sess-2')
+  // Avoid disk sweep yields: the regression concerns the snapshot of loaded objects.
+  mock.method(journal, '_pruneSteps', function* () {})
+  const work = journal._coverageSteps()
+  work.next()
+  journal.beginIncarnation('sess-2')
+  say(journal, 'replacement', 'sess-2')
+  journal.flush()
+  const id = journal.head('sess-2').journalId
+  readers = new Map([['reader', { key: 'b'.repeat(64), since: 0 }]])
+  while (!work.next().done) { /* finish */ }
+  const restored = new PrincipalJournal({ dir: journal._dir, now: f.clock.now })
+  cleanups.push(() => restored.close())
+  assert.equal(restored.head('sess-2').journalId, id)
+  assert.deepEqual(restored.readFrom('sess-2', 0, 10).events.map((e) => e.data.content), ['replacement'])
+})
+
+for (const resumed of [false, true]) for (const withId of [true, false]) {
+  it(`coverage beginning during an unknown turn withholds results (toolUseId=${withId}, resumed=${resumed})`, () => {
+    const f = fixture()
+    if (resumed) f.journal.record({ type: 'agent_idle', sessionId: 'sess-1' })
+    f.sw.disable({ all: true })
+    f.journal.record({ type: 'permission_request', sessionId: 'sess-1', tool: 'Read', floored: true, ...(withId ? { toolUseId: 'call' } : {}) })
+    f.sw.enable({ all: true })
+    f.clock.advance(10)
+    f.journal.record({ type: 'tool_start', sessionId: 'sess-1', toolUseId: 'call', tool: 'Read' })
+    f.journal.record({ type: 'tool_result', sessionId: 'sess-1', toolUseId: 'call', result: 'first result' })
+    f.journal.record({ type: 'agent_idle', sessionId: 'sess-1' })
+    f.journal.record({ type: 'tool_start', sessionId: 'sess-1', toolUseId: 'next', tool: 'Read' })
+    f.journal.record({ type: 'tool_result', sessionId: 'sess-1', toolUseId: 'next', result: 'next result' })
+    const results = f.journal.readFrom('sess-1', 0, 100, undefined, 'pr-1').events.filter((e) => e.type === 'tool_result')
+    assert.equal(results[0].data.withheld, 'floored')
+    assert.equal(results[1].data.result, 'next result')
+  })
+}
+
+for (const action of ['revoke', 'off']) {
+  it(`close finishes pending coverage removals after ${action} before writing text`, () => {
+    const f = fixture()
+    say(f.journal, 'pending text')
+    if (action === 'revoke') f.store.revoke({ principalId: 'pr-1' })
+    else f.sw.disable({ all: true })
+    const pending = f.journal._coverageWork
+    assert.notEqual(pending, null)
+    const cancel = mock.method(globalThis, 'clearImmediate')
+    f.journal.close()
+    assert.ok(cancel.mock.calls.some((call) => call.arguments[0] === pending), 'the scheduled pass was cancelled')
+    assert.equal(f.journal._coverageWork, null)
+    assert.equal(f.journal._sessions.size, 0)
+    assert.deepEqual(fs.readdirSync(f.journal._dir), [])
+  })
+}
+
+it('a coverage change during a pass requests another complete pass', async () => {
+  const f = fixture()
+  say(f.journal)
+  await settle(f.journal)
+  let passes = 0
+  const original = f.journal._coverageSteps.bind(f.journal)
+  mock.method(f.journal, '_coverageSteps', function* () { passes++; yield* original() })
+  f.journal.scheduleCoverage()
+  await turn()
+  f.journal.scheduleCoverage()
+  await settle(f.journal)
+  assert.equal(passes, 2)
+})
+
+it('subscribers reuse one coverage decision per record', async () => {
+  const f = fixture()
+  const sent = []
+  const subs = new PrincipalSubscriptions({ journal: f.journal, send: (_ws, frame) => sent.push(frame) })
+  const clients = [principalClient(), principalClient({ id: 'other' })]
+  for (const client of clients) subs.subscribe({ ws: {}, client, requestId: 'sub', sessions: [{ sessionId: 'sess-1' }] })
+  await turn()
+  const original = f.journal._coverage
+  let calls = 0
+  f.journal._coverage = (id) => { calls++; return original(id) }
+  for (let i = 0; i < 100; i++) {
+    calls = 0
+    say(f.journal, `event ${i}`)
+    assert.equal(calls, 1, 'one decision including both live deliveries')
+  }
+  assert.equal(sent.filter((frame) => frame.type === 'principal_event').length, 200)
+  for (const client of clients) subs.removeClient(client)
+})
+
+it('attaching brakes shares the observed clock high-water mark', () => {
+  const f = fixture({ grants: 0 })
+  const store = testPrincipalStore(join(f.d.dir, 'attach.json'), { now: f.clock.now })
+  store.observeTime(f.clock.now() + 50_000)
+  store.attachBrakes({ killSwitch: f.sw, auditAvailable: () => true })
+  f.sw.disable({ label: 'attached' })
+  assert.ok(f.sw.historyWindow('attached').since > f.clock.now() + 50_000)
+})
+
+it('evicting label history raises the fallback generation as well as its timestamp', () => {
+  const f = fixture({ grants: 0 })
+  const before = f.sw.historyWindow('missing')
+  for (let i = 0; i <= MAX_KILL_SWITCH_LABELS; i++) f.sw.enable({ label: `label${i}` })
+  const after = f.sw.historyWindow('missing')
+  assert.notEqual(after.labelGeneration, before.labelGeneration)
+  assert.ok(after.since > before.since)
+})
+
+it('boot loads the history floor and observes its stamp before the next switch', () => {
+  const f = fixture({ grants: 0 })
+  const high = f.clock.now() + 50_000
+  fs.writeFileSync(f.sw.path, JSON.stringify({ version: 1, all: false, labels: [], generation: 'g', historySince: 0,
+    historyLabels: [], updatedAt: 1, historyFloor: { since: high, generation: 'floor' } }), { mode: 0o600 })
+  const sw = new PrincipalKillSwitch({ path: f.sw.path, now: f.clock.now })
+  assert.deepEqual(sw.historyWindow('missing'), { generation: 'g', labelGeneration: 'floor', since: high })
+  sw.disable({ label: 'next' })
+  assert.ok(sw.historyWindow('next').since > high)
+})
+
+it('coverage timer re-arms after the first expiry to remove the next journal', async () => {
+  const scheduled = []
+  const f = fixture({ grants: 0, timers: { setTimeout: (fn, delay) => { const timer = { fn, delay }; scheduled.push(timer); return timer }, clearTimeout() {} } })
+  insertPrincipal(f.store, { ttlMs: 100 })
+  insertPrincipal(f.store, { principalId: 'pr-2', label: 'longer', constraints: { sessionIds: ['sess-2'] }, ttlMs: 200 })
+  say(f.journal)
+  say(f.journal, 'two', 'sess-2')
+  f.clock.advance(100)
+  scheduled.at(-1).fn()
+  await settle(f.journal)
+  assert.equal(f.journal._sessions.has('sess-1'), false)
+  assert.equal(f.journal._sessions.has('sess-2'), true)
+  assert.equal(scheduled.at(-1).delay, 100)
+  f.clock.advance(100)
+  scheduled.at(-1).fn()
+  await settle(f.journal)
+  assert.equal(f.journal._sessions.has('sess-2'), false)
+})
+
+it('upkeep passes malformed stored records to label pruning', () => {
+  const f = fixture({ grants: 0 })
+  f.sw.enable({ label: 'retained' })
+  const before = f.sw.historyWindow('retained')
+  fs.writeFileSync(f.d.path, JSON.stringify({ version: 1, principals: [{ label: 'retained', scope: 'invalid' }] }), { mode: 0o600 })
+  f.store.prune()
+  assert.deepEqual(f.sw.historyWindow('retained'), before)
+})
+
+it('a dead journal hides retained entries through visibleAfter', () => {
+  const f = fixture()
+  say(f.journal)
+  const entry = f.journal.readFrom('sess-1', 0, 1).events[0]
+  f.journal._kill(f.journal._sessions.get('sess-1'))
+  assert.equal(f.journal.visibleAfter('sess-1', 'pr-1'), Number.MAX_SAFE_INTEGER)
+  assert.equal(f.journal.canReadEntry('sess-1', 'pr-1', entry), false)
+})
+
+it('snapshot text stays hidden when a credential has no current history reader', () => {
+  const f = fixture()
+  const entry = f.manager.getSession('sess-1')
+  entry.declaredStatus = { state: 'running', summary: 'old declaration', updatedAt: f.clock.now(), source: 'api' }
+  mock.method(f.store, 'historyReaders', () => [])
+  const sent = []
+  const ctx = { sessions: { sessionManager: f.manager }, services: { principalStore: f.store }, runtime: {},
+    transport: { send: (_ws, frame) => sent.push(frame) } }
+  principalHandlers.principal_sessions_snapshot({}, principalClient(), { type: 'principal_sessions_snapshot', requestId: 's' }, ctx)
+  assert.equal(sent.at(-1).sessions[0].declaredStatus, null)
+})
+
+it('a suspended coverage pass ignores a closed journal', () => {
+  const f = fixture()
+  say(f.journal)
+  const work = f.journal._coverageSteps()
+  work.next()
+  f.journal.close()
+  const reads = mock.method(f.journal, '_readJson')
+  const sync = mock.method(f.journal, '_syncCoverage')
+  while (!work.next().done) { /* finish */ }
+  assert.equal(reads.mock.callCount(), 0)
+  assert.equal(sync.mock.callCount(), 0)
+})
+
+it('removing a session discards stream text and provenance before its id is reused', () => {
+  const f = fixture()
+  f.journal.record({ type: 'stream_start', sessionId: 'sess-1', messageId: 'old' })
+  f.journal.record({ type: 'stream_delta', sessionId: 'sess-1', messageId: 'old', delta: 'old stream' })
+  f.journal.removeSession('sess-1')
+  assert.equal(f.journal._streamEpochs.size, 0)
+  assert.equal(f.journal._accumulator._streams.size, 0)
+  f.journal.record({ type: 'stream_end', sessionId: 'sess-1', messageId: 'old' })
+  assert.deepEqual(f.journal.readFrom('sess-1', 0, 10, undefined, 'pr-1').events, [])
+})
+
+it('test insertion preserves absolute expiry and refuses a stamp with no remaining lifetime', () => {
+  const f = fixture({ grants: 0 })
+  const expiry = f.clock.now() + 100
+  const inserted = insertPrincipal(f.store, { ttlMs: 100 }).entry
+  assert.equal(inserted.expiresAt, expiry)
+  f.store.observeTime(f.clock.now() + 1000)
+  assert.throws(() => insertPrincipal(f.store, { principalId: 'pr-2', label: 'too-late', ttlMs: 100 }), /lifetime/)
+})
+
+
+it('a 100-event page computes coverage once', () => {
+  const f = fixture()
+  for (let i = 0; i < 100; i++) say(f.journal, `event ${i}`)
+  const original = f.journal._coverage
+  let calls = 0
+  f.journal._coverage = (id) => { calls++; return original(id) }
+  assert.equal(f.journal.readFrom('sess-1', 0, 100, undefined, 'pr-1').events.length, 100)
+  assert.equal(calls, 1)
+})
+
+it('a tracker with unknown prior state withholds results until the turn ends', () => {
+  const f = fixture()
+  f.journal.record({ type: 'agent_idle', sessionId: 'sess-1' })
+  f.journal._floors.delete('sess-1')
+  f.journal.record({ type: 'tool_start', sessionId: 'sess-1', toolUseId: 'unknown', tool: 'Read' })
+  f.journal.record({ type: 'tool_result', sessionId: 'sess-1', toolUseId: 'unknown', result: 'unknown result' })
+  const results = f.journal.readFrom('sess-1', 0, 100, undefined, 'pr-1').events.filter((e) => e.type === 'tool_result')
+  assert.equal(results[0].data.withheld, 'floored')
+})
+
+
+it('a queued coverage callback does not advance work after close', async () => {
+  const f = fixture()
+  await settle(f.journal)
+  const callbacks = []
+  mock.method(globalThis, 'setImmediate', (fn) => { const handle = { fn }; callbacks.push(handle); return handle })
+  mock.method(globalThis, 'clearImmediate', () => {})
+  let advanced = 0
+  mock.method(f.journal, '_coverageSteps', () => ({ next: () => { advanced++; return { done: true } } }))
+  f.journal.scheduleCoverage()
+  f.journal.close()
+  callbacks[0].fn()
+  assert.equal(advanced, 0)
 })
