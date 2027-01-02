@@ -1036,8 +1036,8 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
     it(`an early ${seeded ? 'continued' : 'ordinary'} input through the input lane is queued once and sent after ready`, async () => {
       const { s, cleanup } = mkSession()
       const ev = capture(s, ['ready', 'message_queued', 'message_dequeued', 'result', 'error'])
-      // Stop a repeating queue at once, so a regression fails instead of spinning.
-      s.on('message_dequeued', () => { if (ev.length > 20) s._outgoingQueue.length = 0 })
+      // A repeating queue starves the timers, so end it here: a regression then fails instead of spinning.
+      s.on('message_queued', () => { if (ev.length > 20) s.clearOutgoingQueue({ reason: 'cancelled' }) })
       const sessionManager = seeded ? {
         hasContinuationSeed: () => true,
         claimContinuationSeed: async () => ({ token: 'claim', item: null }),
