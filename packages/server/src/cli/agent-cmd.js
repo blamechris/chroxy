@@ -27,6 +27,7 @@ import { resolvePrincipalCheckConnection } from './principal-check-connection.js
 
 const out = (s) => process.stdout.write(`${s}\n`)
 const err = (s) => process.stderr.write(`${s}\n`)
+const noSignedInServer = 'No Chroxy server with sign-in was found. If one runs without sign-in, agent limits do not apply there.'
 
 /** Connect to the local daemon as the primary client; resolves a `{ request, close }` pair. */
 async function connectToLocalDaemon(deps = {}) {
@@ -45,7 +46,7 @@ async function connectToLocalDaemon(deps = {}) {
   }
   return {
     ok: true,
-    request: (type, fields) => client.request(type, fields, { replyType: 'principal_admin_result' }),
+    request: (type, fields, onSent) => client.request(type, fields, { replyType: 'principal_admin_result', onSent }),
     close: () => client.close(),
   }
 }
@@ -62,17 +63,24 @@ function reportConnectFailure(result) {
 async function ask(type, fields, deps) {
   const conn = await (deps.connect || connectToLocalDaemon)(deps)
   if (!conn.ok) return { ok: false, transport: true, ...conn }
+  let requestSent = false
   try {
-    return { ok: true, reply: await conn.request(type, fields) }
+    return { ok: true, reply: await conn.request(type, fields, () => { requestSent = true }) }
   } catch (e) {
-    return { ok: false, transport: true, reason: 'unavailable', message: e?.message || 'request failed' }
+    return { ok: false, transport: true, requestSent, reason: 'unavailable', message: e?.message || 'request failed' }
   } finally {
     try { await conn.close() } catch { /* already closed */ }
   }
 }
 
 function formatWhen(ms) {
-  return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : '-'
+  return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toLocaleString(undefined, { timeZoneName: 'short' }) : '-'
+}
+
+function jsonPrincipal(principal) {
+  return Object.fromEntries(Object.entries(principal).map(([key, value]) => [key,
+    ['createdAt', 'expiresAt', 'revokedAt'].includes(key) && Number.isFinite(value) ? new Date(value).toISOString() : value,
+  ]))
 }
 
 const repeated = value => value === undefined ? [] : Array.isArray(value) ? value : [value]
@@ -100,6 +108,7 @@ const refusalMessages = {
   TOKEN_FILE_INVALID: 'The existing token file is not a trusted Chroxy token file.',
   BAD_SCOPE: 'Only Watch (observe) sign-ins can be created.',
   FOLDER_MISSING: 'A requested folder is missing.',
+  FOLDER_CHANGED: 'A folder changed while you were confirming. Nothing was created. Run the command again.',
   FOLDER_NOT_DIRECTORY: 'A requested folder is not a directory.',
   FOLDER_TOO_BROAD: 'A folder cannot be the filesystem root, the home folder or a parent of the home folder.',
   FOLDER_CONFIG: 'A folder cannot be, contain or be inside Chroxy configuration.',
@@ -128,6 +137,7 @@ export async function runAgentGrant(options = {}, deps = {}) {
   const days = /^\d+$/.test(String(rawDays)) ? Number(rawDays) : NaN
   if (!Number.isSafeInteger(days) || days < 1 || days > 7) return refuse('bad_days', 'Days must be an integer from 1 to 7.')
   const sessionIds = repeated(options.session)
+  if (sessionIds.length > 64 || repeated(options.cwd).length > 64) return refuse('bad_args', 'Name at most 64 folders and 64 sessions.')
   if (sessionIds.some(id => typeof id !== 'string' || !id || id.length > 128)) return refuse('bad_args', 'Each session id must be a nonempty string of at most 128 characters.')
   if (!repeated(options.cwd).length && !sessionIds.length) return refuse('bad_args', 'Name at least one --cwd folder or --session id.')
   if (options.yes !== undefined || options.ttl !== undefined) return refuse('bad_args', 'Use --days and confirm the label in a terminal. Automatic confirmation is unavailable.')
@@ -157,14 +167,16 @@ export async function runAgentGrant(options = {}, deps = {}) {
   if (confirmed !== options.label) return refuse('confirmation_mismatch', 'Label did not match. No agent sign-in was created.')
   const result = await ask('principal_admin_grant', { label: options.label, scope: 'observe', cwdRoots, sessionIds: [...new Set(sessionIds)], ttlMs }, deps)
   if (!result.ok) {
-    e(result.reason === 'no_token' ? refusalMessages.AUTH_DISABLED : 'Could not reach the local Chroxy server. The outcome is unconfirmed; check agent list before trying again.')
+    e(result.reason === 'no_token' ? refusalMessages.AUTH_DISABLED : result.requestSent ? 'The outcome is unconfirmed; check agent list before trying again.' : result.reason === 'not_running' ? noSignedInServer : 'Could not reach the local Chroxy server. No grant request was sent.')
     return { ok: false, reason: result.reason }
   }
   const reply = result.reply
-  if (reply.ok !== true) return refuse(reply.code || 'refused', refusedMessage(reply.code))
-  if (typeof reply.tokenFile !== 'string' || !Number.isFinite(reply.expiresAt)) return refuse('invalid_reply', 'The server did not confirm a token file. Check agent list before trying again.')
+  if (reply.ok !== true) return refuse(reply.code || 'refused', reply.code === 'SESSION_NOT_FOUND' ? printableAuditField(reply.message) : refusedMessage(reply.code))
+  if (typeof reply.tokenFile !== 'string' || !Number.isFinite(reply.expiresAt) || !Array.isArray(reply.cwdRoots)) return refuse('invalid_reply', 'The server did not confirm a token file and folders. Check agent list before trying again.')
   const tokenFile = printableAuditField(reply.tokenFile)
   w(`Token file: ${tokenFile}`)
+  w('Granted folders:')
+  for (const root of reply.cwdRoots) w(`  ${printableAuditField(root)}`)
   w(`Ends: ${formatWhen(reply.expiresAt)}`)
   w(`Check this sign-in: chroxy agent check --token-file '${tokenFile.replaceAll("'", "'\\''")}'`)
   return { ok: true, tokenFile: reply.tokenFile, expiresAt: reply.expiresAt }
@@ -187,7 +199,7 @@ export async function runAgentCheck(options = {}, deps = {}) {
   const target = resolvePrincipalCheckConnection(options, deps)
   if (!target.ok) return fail(target.reason, target.reason === 'liveness_unverified' ? LIVENESS_UNVERIFIED_MESSAGE
     : target.reason === 'bad_port' ? 'Port must be an integer from 1 to 65535.'
-      : target.reason === 'missing_port' ? 'No local port was recorded. Supply --port <port>.' : 'Chroxy server is not running.')
+      : target.reason === 'missing_port' ? 'No local port was recorded. Supply --port <port>.' : noSignedInServer)
   const { AgentControlClient } = deps.AgentControlClient ? { AgentControlClient: deps.AgentControlClient } : await import('../agent-control/client.js')
   let client
   try {
@@ -201,15 +213,16 @@ export async function runAgentCheck(options = {}, deps = {}) {
     const p = reply.principal
     const principal = clean({ principalId: p.principalId, label: p.label, scope: p.scope, tier: p.tier, constraints: p.constraints, expiresAt: p.expiresAt })
     const sessions = clean(reply.sessions)
-    if (options.json) w(JSON.stringify({ principal, sessions }, null, 2))
+    const truncated = reply.truncated === true
+    if (options.json) w(JSON.stringify({ principal: jsonPrincipal(principal), sessions, truncated }, null, 2))
     else {
       w(`Agent sign-in: ${printableAuditField(principal.label)}\nLevel: Watch (observe)\nEnds: ${formatWhen(principal.expiresAt)}\nFolders:`)
       for (const root of principal.constraints?.cwdRoots || []) w(`  ${printableAuditField(root)}`)
       w(`Granted sessions: ${(principal.constraints?.sessionIds || []).map(printableAuditField).join(', ') || '(folders only)'}`)
-      w(`Visible sessions: ${sessions.length}`)
+      w(`Visible sessions: ${sessions.length}${truncated ? ' (more exist)' : ''}`)
       for (const s of sessions) w(`  ${printableAuditField(s.sessionId || s.id)}${s.name ? `  ${printableAuditField(s.name)}` : ''}`)
     }
-    return { ok: true, principal, sessions }
+    return { ok: true, principal, sessions, truncated }
   } catch (error) {
     if (error?.code === 'AUTH_FAILED') {
       // Auth normally refuses opaquely; use only fixed reasons if supplied.
@@ -229,7 +242,7 @@ export async function runAgentList(options = {}, deps = {}) {
   if (!result.ok) { reportConnectFailure(result); return result }
   const reply = result.reply
   if (reply.ok !== true) { e(`Request refused: ${reply.message || reply.code}`); return { ok: false, reply } }
-  if (options.json) { w(JSON.stringify(reply.principals, null, 2)); return { ok: true, reply } }
+  if (options.json) { w(JSON.stringify(reply.principals.map(jsonPrincipal), null, 2)); return { ok: true, reply } }
   if (reply.health && reply.health.ok !== true) {
     e(`Principal store is not trusted, every principal is refused: ${reply.health.reason}`)
     return { ok: false, reply, reason: 'store_invalid' }
@@ -301,6 +314,7 @@ export async function runAgentRevoke(target, _options = {}, deps = {}) {
   if (!result.ok) { reportConnectFailure(result); return result }
   const reply = result.reply
   if (reply.ok !== true) { e(`Revoke refused: ${reply.message || reply.code}`); return { ok: false, reply } }
+  if (reply.tokenFileRemoved === false) e('The sign-in was revoked, but its token file could not be removed. Check the agents folder.')
   if (reply.durable === false) {
     e(`${reply.message || 'Revoked, but NOT durable: revoke again once the principal store is writable.'}`)
     return { ok: false, reply, reason: 'not_durable' }

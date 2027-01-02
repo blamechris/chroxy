@@ -89,10 +89,12 @@ describe('principal_created owner notice', () => {
       assert.equal(ServerPrincipalCreatedSchema.safeParse({ ...notice, ...patch }).success, false)
     }
   })
-  it('models only the grant receipt path and end date, never the token', () => {
-    const receipt = { type: 'principal_admin_result', requestId: 'r', op: 'grant', ok: true, tokenFile: '/tmp/agents/codex.token', expiresAt: 1_800_000_000_000 }
+  it('models the confirmed folders and token-file removal result without a token', () => {
+    const receipt = { type: 'principal_admin_result', requestId: 'r', op: 'grant', ok: true, tokenFile: '/tmp/agents/codex.token', cwdRoots: ['/confirmed'], tokenFileRemoved: false, expiresAt: 1_800_000_000_000 }
     const parsed = ServerPrincipalAdminResultSchema.parse(receipt)
     assert.equal(parsed.tokenFile, receipt.tokenFile)
     assert.equal(parsed.expiresAt, receipt.expiresAt)
+    assert.deepEqual(parsed.cwdRoots, receipt.cwdRoots)
+    assert.equal(parsed.tokenFileRemoved, false)
   })
 })

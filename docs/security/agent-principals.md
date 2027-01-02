@@ -308,7 +308,11 @@ Only observe has owner approval; the proposed tiers below remain disabled.
 The CLI resolves folders to real paths before displaying the confirmation. The server
 checks them again. Missing folders, files, the filesystem root, the home folder and
 its parents are refused. Chroxy's config folder, its children and any folder containing
-it are refused after realpath. A live, disabled or overlapping sign-in reserves its
+it are refused by device and inode while walking their ancestors after native realpath.
+Folder identities must be readable. A stored grant root matches only while its native
+realpath is still the stored path. The server refuses a noncanonical folder with
+`FOLDER_CHANGED` so the confirmed folders are the granted folders. Session ids must
+name current sessions. A live, disabled or overlapping sign-in reserves its
 label. A damaged store, unavailable activity log, disabled agents or authentication
 turned off each refuses creation with its own code. A phone, a browser dashboard, a session-bound
 client or an agent cannot create a sign-in; admission requires the host-wide token from
@@ -319,10 +323,14 @@ The server is the sole writer and does not await between these steps:
 1. Validate the request, scope, folders, label, store, switches and token-file target.
 2. Write the activity attempt. If it cannot be recorded, refuse creation.
 3. Generate the token and exclusively create a random temporary file with mode 0600
-   inside the owner-only `agents` folder. Sync it, rename it and sync the folder.
+   inside the owner-only `agents` folder. Set and verify exact mode 0600 on the open
+   file, then sync it. Recheck a replaceable incumbent, verify its device and inode
+   against the opened read and remove it. Publish with an exclusive hard link, remove
+   the temporary name and sync the folder. An existing final path refuses publication.
 4. Insert only its hash and metadata through the store's durable write.
-5. Reply with the token-file path and end date, then notify owner clients and record
-   the outcome. The notice contains counts rather than folder paths or session ids.
+5. Record the success outcome, reply with the token-file path, granted folders and
+   end date, then notify owner clients. The notice contains counts rather than folder
+   paths or session ids.
 
 A failed or unconfirmed store write removes the entry in memory and on disk as far
 as possible, removes the matching token file and replies failure. A crash between
@@ -330,10 +338,14 @@ file publication and store insertion leaves a dead file that a later grant can
 replace. Synchronous creation makes concurrent requests for one label resolve to
 one winner; the loser does not modify its file. Existing files belonging to current
 sign-ins and files that are not trusted Chroxy token files cannot be replaced.
-Reads and removals never follow a token-file link. Token folders must belong to the
+Reads and removals never follow a token-file link. Each removal checks that the path
+still names the opened file by device and inode. Startup and grant admission remove
+only user-owned regular files older than ten minutes with the exact generated
+`<label>.token.<pid>.<24 lowercase hex digits>.tmp` name in `agents/`. Token folders must belong to the
 current user and have no shared write access; the `agents` folder must be mode 0700.
 Revocation and final retention cleanup remove a file only when its contents hash to
-that exact sign-in. Turning agents off keeps the file.
+that exact sign-in. A revoke reports when the token file could not be removed.
+Turning agents off keeps the file.
 
 The smallest roster reply, `principal_sessions_snapshot_result`, includes only the
 signed-in agent's own level, constraints and absolute end date as `principal` metadata.

@@ -48,7 +48,7 @@ describe('Watch grant over a real socket', { skip: process.platform === 'win32' 
 
   async function boot({ authRequired = true, logging = true, restart = false } = {}) {
     if (!restart) {
-      root = mkdtempSync(join(tmpdir(), 'chroxy-grant-wire-'))
+      root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-grant-wire-')))
       configDir = join(root, 'config')
       for (const p of [configDir, join(root, 'alpha'), join(root, 'beta')]) mkdirSync(p, { mode: 0o700 })
       clock = { t: Date.now(), now: () => clock.t }

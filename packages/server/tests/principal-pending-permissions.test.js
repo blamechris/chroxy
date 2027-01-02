@@ -10,7 +10,7 @@
  */
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { realpathSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -66,7 +66,7 @@ describe('principal_pending_permissions over a real server', () => {
     const other = second ? insertPrincipal(store, { principalId: 'pr-2', label: 'sibling-planner', scope: 'observe', constraints: second }) : null
     let journal = null
     if (withJournal) {
-      journalDir = mkdtempSync(join(tmpdir(), 'chroxy-pending-journal-'))
+      journalDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-pending-journal-')))
       cleanups.push(() => rmSync(journalDir, { recursive: true, force: true }))
       journal = new PrincipalJournal({ dir: journalDir, timers: { setTimeout: () => null, clearTimeout: () => {} } })
     }
@@ -314,7 +314,7 @@ describe('principal_pending_permissions over a real server', () => {
     })
 
     it('a cwd-root grant covers the sessions under it, and an empty grant gets an empty snapshot, not a refusal', async () => {
-      const root = mkdtempSync(join(tmpdir(), 'chroxy-pending-root-'))
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-pending-root-')))
       cleanups.push(() => rmSync(root, { recursive: true, force: true }))
       const under = join(root, 'project')
       mkdirSync(under)

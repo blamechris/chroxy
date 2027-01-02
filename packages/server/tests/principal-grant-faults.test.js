@@ -1,6 +1,6 @@
 import { it, afterEach, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, realpathSync, symlinkSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { principalAdminHandlers } from '../src/handlers/principal-admin-handlers.js'
 import { PrincipalStore } from '../src/principal-store.js'
@@ -17,6 +17,7 @@ function fixture({ writeDurable = writeDurableFile, attempt = true } = {}) {
   store.refresh()
   const events = [], sent = [], notices = [], filters = []
   const ctx = {
+    sessions: { sessionManager: { getSession: id => id === 's' ? {} : null } },
     services: { authRequired: true, principalStore: store, principalAuditor: {
       attempt: () => { events.push('attempt'); return { ok: attempt } },
       outcome: (_p, _d, result, code) => { events.push([result, code]) },
@@ -142,5 +143,48 @@ for (const brake of ['disabled', 'activity']) {
     assert.equal(f.events.includes('attempt'), false)
   })
 }
+
+it('only the confirmed native path can be granted and success returns that path', () => {
+  const f = fixture()
+  const project = tempPrincipalDir()
+  cleanups.push(project.cleanup)
+  const folder = join(project.dir, 'project'), alias = join(project.dir, 'alias')
+  mkdirSync(folder)
+  symlinkSync(folder, alias)
+  f.grant({ cwdRoots: [alias], sessionIds: [] })
+  assert.equal(f.sent.at(-1).code, 'FOLDER_CHANGED')
+  assert.equal(existsSync(f.tokenPath), false)
+  f.grant({ cwdRoots: [realpathSync.native(folder)], sessionIds: [] })
+  assert.equal(f.sent.at(-1).ok, true)
+  assert.deepEqual(f.sent.at(-1).cwdRoots, [realpathSync.native(folder)])
+})
+it('unknown session ids are quoted and printable and create nothing', () => {
+  const f = fixture()
+  f.grant({ sessionIds: ['absent\u001b[31m\n"id'] })
+  assert.equal(f.sent[0].code, 'SESSION_NOT_FOUND')
+  assert.equal(f.sent[0].message, 'No session has the id "absent\\"id".')
+  assert.equal(existsSync(f.tokenPath), false)
+  assert.equal(existsSync(f.path), false)
+})
+it('grant removes only expired temporary files before admission', () => {
+  const f = fixture()
+  mkdirSync(join(f.dir, 'agents'), { mode: 0o700 })
+  const old = join(f.dir, 'agents', `codex.token.123.${'a'.repeat(24)}.tmp`)
+  writeFileSync(old, '', { mode: 0o600 })
+  const date = new Date(Date.now() - 660_000)
+  utimesSync(old, date, date)
+  f.grant()
+  assert.equal(existsSync(old), false)
+  assert.equal(f.sent[0].ok, true)
+})
+it('revoke reports when a matching token file cannot be removed', () => {
+  const f = fixture()
+  f.grant()
+  writeFileSync(f.tokenPath, 'different file')
+  principalAdminHandlers.principal_admin_revoke({}, { isPrimaryToken: true, _upgradeReq: { headers: {}, socket: { remoteAddress: '127.0.0.1' } } }, { label: 'codex' }, f.ctx)
+  assert.equal(f.sent.at(-1).ok, true)
+  assert.equal(f.sent.at(-1).tokenFileRemoved, false)
+  assert.equal(readFileSync(f.tokenPath, 'utf8'), 'different file')
+})
 
 })

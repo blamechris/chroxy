@@ -25,8 +25,8 @@ chroxy agent check --token-file /absolute/config/agents/codex.token
 ```
 
 Use `--json` for structured metadata and visible sessions. Watch can only read
-sessions within the granted folders or ids, and only output recorded after the
-sign-in's observation window begins. It cannot send messages, edit files, run
+sessions within the granted folders or ids, and only what was recorded after it
+was created, or after agents were last turned back on. It cannot send messages, edit files, run
 shells, answer permissions or create sessions. Work, Message and Decline are
 unavailable. A new sign-in shows one notice to owner clients.
 
@@ -41,5 +41,8 @@ belongs to that sign-in. Expired or revoked tokens remain refused after restart.
 
 If check reports a refusal, inspect `chroxy agent list` and `chroxy agent log codex`
 from the owner terminal. If sign-in is disabled on the server, check reports that
-agent limits do not apply and exits with failure. See the
+agent limits do not apply and exits with failure. Without `--port`, a server started
+with `--no-auth` publishes no discovery record. The command then says, "No Chroxy
+server with sign-in was found. If one runs without sign-in, agent limits do not apply
+there." See the
 [command reference](../agent-commands.md) for options.

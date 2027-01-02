@@ -27,7 +27,8 @@ import { principalAuditor } from '../principal-audit.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
 import { PRINCIPAL_TOKEN_PREFIX } from '../principal-token.js'
-import { validatePrincipalFolders, inspectPrincipalTokenTarget, writePrincipalTokenFile, removePrincipalTokenFile } from '../principal-token-file.js'
+import { validatePrincipalFolders, inspectPrincipalTokenTarget, writePrincipalTokenFile, removePrincipalTokenFile, cleanupPrincipalTokenTemps } from '../principal-token-file.js'
+import { printableAuditField } from '../principal-audit-reader.js'
 
 const log = createLogger('principal-admin')
 
@@ -71,17 +72,21 @@ function handlePrincipalAdminGrant(ws, client, msg, ctx) {
   const store = ctx.services?.principalStore
   if (!store) return fail('UNAVAILABLE', 'The agent sign-in store is unavailable.')
   const configDir = dirname(store.path)
+  cleanupPrincipalTokenTemps(configDir)
   let built
   try {
     const health = store.refresh()
     if (!health.ok) return fail('STORE_INVALID', 'The agent sign-in store is damaged. Restore it before creating a sign-in.')
     if (!store.brakes || store.brakes.killSwitch.isDisabled(msg.label)) return fail('AGENTS_DISABLED', 'Agents are turned off for this label or for the whole server.')
     if (store.brakes.auditAvailable() !== true) return fail('AUDIT_UNAVAILABLE', 'Agent activity cannot be recorded.')
-    const cwdRoots = validatePrincipalFolders(msg.cwdRoots ?? [], { configDir })
+    const cwdRoots = validatePrincipalFolders(msg.cwdRoots ?? [], { configDir, requireCanonical: true })
     const req = { label: msg.label, scope: msg.scope, constraints: { cwdRoots, sessionIds: msg.sessionIds ?? [] }, ttlMs: msg.ttlMs }
     // Validate without generating a credential or publishing any state.
     built = buildPrincipalEntry(req, { tokenHash: '0'.repeat(64), principalId: randomUUID(), now: store.nextStamp() })
     if (!built.ok) return fail(built.code, built.message)
+    for (const id of built.entry.constraints.sessionIds ?? []) {
+      if (!ctx.sessions?.sessionManager?.getSession(id)) return fail('SESSION_NOT_FOUND', `No session has the id ${JSON.stringify(printableAuditField(id))}.`)
+    }
     const admission = store.validateGrant(built.entry)
     if (!admission.ok) return fail(admission.code, admission.message)
     descriptor.label = built.entry.label
@@ -107,7 +112,7 @@ function handlePrincipalAdminGrant(ws, client, msg, ctx) {
     return fail(result.code, result.message)
   }
   auditor.outcome(result.principal, descriptor, 'created', 'durable')
-  reply(ws, ctx, msg, 'grant', { ok: true, principalId: built.entry.principalId, tokenFile, expiresAt: built.entry.expiresAt })
+  reply(ws, ctx, msg, 'grant', { ok: true, principalId: built.entry.principalId, tokenFile, cwdRoots: built.entry.constraints.cwdRoots, expiresAt: built.entry.expiresAt })
   const notice = { type: 'principal_created', label: built.entry.label, scope: 'observe', cwdCount: built.entry.constraints.cwdRoots.length, sessionCount: built.entry.constraints.sessionIds.length, expiresAt: built.entry.expiresAt }
   ctx.transport.broadcast?.(notice, (c) => !c.principal && c.boundSessionId == null && (c.isPrimaryToken === true || c.pairingCredential != null))
   log.info(`New agent sign-in: ${built.entry.label}, Watch, ${notice.cwdCount} folder(s), ${notice.sessionCount} session(s), until ${new Date(notice.expiresAt).toISOString()}`)
@@ -156,6 +161,7 @@ function handlePrincipalAdminRevoke(ws, client, msg, ctx) {
     principalId: out.principalId,
     alreadyRevoked: out.alreadyRevoked,
     durable: out.durable,
+    tokenFileRemoved: out.tokenFileRemoved,
     ...(out.durable ? {} : { message: 'Revoked in this process but NOT durable: a restart before a successful write can revive it. Revoke again once the store is writable.' }),
   })
   // The revoke is acknowledged; now cut the principal's connections.

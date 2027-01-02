@@ -11,12 +11,15 @@ chroxy agent check --token-file /absolute/config/agents/codex.token
 chroxy agent check --token-file /absolute/config/agents/codex.token --port 45678 --json
 ```
 
-`grant` accepts repeated `--cwd` and `--session` options and requires at least one.
+`grant` accepts up to 64 `--cwd` folders and 64 `--session` ids and requires at least one.
+Each session id must name a current session.
 `--days` is an integer from 1 to 7 and defaults to 7. Only `--scope observe` is
 available. It displays the real folder paths, sessions and end date, explains what
 can be read and its same-user limit, and asks the person to type the label. There
 is no `--yes` option. It prints the token file's path and a check command, never
-the token. The server checks folders independently and writes the token file.
+the token. Success repeats the folders returned by the server. The server checks
+folders independently and writes the token file. If a folder is no longer its
+confirmed native real path, `FOLDER_CHANGED` asks you to run the command again.
 
 `check` accepts only `--token-file`, optional `--port`, and optional `--json`.
 It signs in using the supplied regular owner-only file and reports the agent's
@@ -25,6 +28,12 @@ metadata from connection discovery, selects no host token, and uses no credentia
 from the environment or keychain. Without recorded local port metadata, supply
 `--port`; it does not guess a listener. Check exits nonzero if access cannot be
 verified, including when the server runs without sign-in and limits do not apply.
+A `--no-auth` server publishes no discovery record. Without a discoverable server,
+`grant` and `check` say "No Chroxy server with sign-in was found. If one runs without
+sign-in, agent limits do not apply there." With `check --port`, the server can
+explicitly report "This server runs without sign-in. Agent limits do not apply here."
+A cut session list is reported as `Visible sessions: 100 (more exist)` in text and
+`truncated: true` in JSON. Text dates use local time with the zone; JSON uses ISO dates.
 
 | Command | Result |
 |---|---|

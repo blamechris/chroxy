@@ -45,10 +45,12 @@ export const ServerPrincipalAdminResultSchema = z.object({
   principals: z.array(ServerPrincipalAdminEntrySchema).optional(),
   /** `grant`: owner-only token file path; never the credential itself. */
   tokenFile: z.string().max(4096).optional(),
+  cwdRoots: z.array(z.string().max(1024)).max(64).optional(),
   expiresAt: z.number().int().positive().optional(),
   /** `revoke`. */
   principalId: z.string().max(64).optional(),
   alreadyRevoked: z.boolean().optional(),
+  tokenFileRemoved: z.boolean().optional(),
   /** `revoke`: false when the revoke holds in memory but could not be confirmed on disk. */
   durable: z.boolean().optional(),
   /** `disable` / `enable`: what the switch now says (S11). */

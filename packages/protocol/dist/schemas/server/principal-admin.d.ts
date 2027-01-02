@@ -73,9 +73,11 @@ export declare const ServerPrincipalAdminResultSchema: z.ZodObject<{
         }>;
     }, z.core.$strip>>>;
     tokenFile: z.ZodOptional<z.ZodString>;
+    cwdRoots: z.ZodOptional<z.ZodArray<z.ZodString>>;
     expiresAt: z.ZodOptional<z.ZodNumber>;
     principalId: z.ZodOptional<z.ZodString>;
     alreadyRevoked: z.ZodOptional<z.ZodBoolean>;
+    tokenFileRemoved: z.ZodOptional<z.ZodBoolean>;
     durable: z.ZodOptional<z.ZodBoolean>;
     disabled: z.ZodOptional<z.ZodObject<{
         all: z.ZodBoolean;

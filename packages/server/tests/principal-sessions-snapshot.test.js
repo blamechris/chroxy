@@ -11,7 +11,7 @@
  */
 import { describe, it, before, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { realpathSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
@@ -89,7 +89,7 @@ describe('principal_sessions_snapshot', () => {
   })
 
   function makeManager(maxSessions = 10) {
-    dir = mkdtempSync(join(tmpdir(), 'chroxy-roster-'))
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-roster-')))
     mgr = new SessionManager({ skipPreflight: true, maxSessions, defaultCwd: '/tmp', stateFilePath: join(dir, 'state.json') })
     return mgr
   }
@@ -539,7 +539,7 @@ describe('principal_sessions_snapshot', () => {
     })
 
     it('model.requested is the model the daemon resolved, which includes an applied daemon default', () => {
-      dir = mkdtempSync(join(tmpdir(), 'chroxy-roster-'))
+      dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-roster-')))
       mgr = new SessionManager({
         skipPreflight: true, maxSessions: 10, defaultCwd: '/tmp', stateFilePath: join(dir, 'state.json'), defaultModel: 'default-model-x',
       })

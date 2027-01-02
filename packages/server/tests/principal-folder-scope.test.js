@@ -126,7 +126,7 @@ describe('principal folder scope uses recorded worktree origins', () => {
     assert.equal(f.sees(), process.platform === 'win32', 'dot segments follow the system rules before comparing the root')
     f.entry.worktreeOrigin = f.project
     f.client.principal.constraints.cwdRoots = [`${link}/..`]
-    assert.equal(f.sees(), true, 'roots follow filesystem dot-segment semantics')
+    assert.equal(f.sees(), false, 'stored roots must already be native real paths')
     f.client.principal.constraints.cwdRoots = [f.project]
     f.entry.worktreeOrigin = join(f.dir, 'projects', 'one-more')
     mkdirSync(f.entry.worktreeOrigin)
@@ -340,4 +340,21 @@ describe('principal folder scope uses recorded worktree origins', () => {
     assert.equal(journal.readFrom('sess-1', 0, 50, undefined, principal.principalId).events.length, 0)
     while (journal._coverageWork !== null) await new Promise((resolve) => setImmediate(resolve))
   })
+})
+
+
+it('a granted root counts only while it resolves to the stored native path', () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'principal-root-identity-')))
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  const root = join(dir, 'granted'), other = join(dir, 'other'), saved = join(dir, 'saved')
+  mkdirSync(root); mkdirSync(other)
+  const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [root] } } })
+  const sees = () => principalMaySee(client, 's', 'observe', { sessionCwd: () => root }).ok
+  assert.equal(sees(), true)
+  renameSync(root, saved)
+  symlinkSync(other, root)
+  assert.equal(sees(), false)
+  rmSync(root)
+  renameSync(saved, root)
+  assert.equal(sees(), true)
 })

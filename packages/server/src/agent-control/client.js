@@ -641,10 +641,10 @@ export class AgentControlClient extends EventEmitter {
    * retried, so an uncertain outcome is reported as uncertain.
    * @param {string} type
    * @param {object} fields
-   * @param {{ replyType: string, timeoutMs?: number, acceptError?: boolean }} opts
+   * @param {{ replyType: string, timeoutMs?: number, acceptError?: boolean, onSent?: () => void }} opts
    * @returns {Promise<object>}
    */
-  async request(type, fields, { replyType, timeoutMs = this._requestTimeoutMs, acceptError = false }) {
+  async request(type, fields, { replyType, timeoutMs = this._requestTimeoutMs, acceptError = false, onSent }) {
     this._assertReady()
     const requestId = randomUUID()
     return new Promise((resolve, reject) => {
@@ -661,7 +661,7 @@ export class AgentControlClient extends EventEmitter {
         }
       }
       this.on('message', onMsg)
-      try { this._send({ ...fields, type, requestId }) } catch (err) { done(reject, err) }
+      try { this._send({ ...fields, type, requestId }); onSent?.() } catch (err) { done(reject, err) }
     })
   }
 

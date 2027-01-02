@@ -522,6 +522,7 @@ function grantCovers(constraints, sessionId, opts) {
     if (typeof root !== 'string' || root.length === 0) return false
     try {
       const resolvedRoot = realpath(root)
+      if (resolvedRoot !== root) return false
       return directories.some((dir) => underRoot(resolvedRoot, dir))
     } catch {
       return false

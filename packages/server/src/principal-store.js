@@ -39,7 +39,7 @@ import { configPath } from './config-dir.js'
 import { createLogger } from './logger.js'
 import { PRINCIPAL_TIER_ORDER } from './principal-policy.js'
 import { PRINCIPAL_LABEL_PATTERN } from './principal-label.js'
-import { removePrincipalTokenFile } from './principal-token-file.js'
+import { removePrincipalTokenFile, cleanupPrincipalTokenTemps } from './principal-token-file.js'
 
 const log = createLogger('principal-store')
 
@@ -394,6 +394,7 @@ export class PrincipalStore extends EventEmitter {
   /** One daemon-owned upkeep timer; no CLI writes and no per-client timers. */
   startUpkeep() {
     if (this._upkeepTimer !== null) return
+    cleanupPrincipalTokenTemps(dirname(this.path))
     this.prune()
     this._upkeepTimer = setInterval(() => this.prune(), 60_000)
     this._upkeepTimer.unref?.()
@@ -589,9 +590,9 @@ export class PrincipalStore extends EventEmitter {
     this._dirtyRevocations = true
     // Persist even when already revoked in memory: an earlier persist may have failed.
     const outcome = this._persist()
-    removePrincipalTokenFile(dirname(this.path), target)
+    const tokenFileRemoved = removePrincipalTokenFile(dirname(this.path), target)
     this.emit('change')
-    return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error }
+    return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error, tokenFileRemoved }
   }
 
   _persist() {

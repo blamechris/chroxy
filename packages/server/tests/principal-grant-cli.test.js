@@ -28,7 +28,7 @@ function fixture() {
     confirmLabel: async () => 'codex',
     connect: async () => ({ ok: true, request: async (type, fields) => {
       requests.push({ type, ...fields })
-      return { ok: true, tokenFile: join(config, 'agents', 'codex.token'), expiresAt: 1800000000000 }
+      return { ok: true, tokenFile: join(config, 'agents', 'codex.token'), expiresAt: 1800000000000, cwdRoots: fields.cwdRoots }
     }, close() {} }),
   }
   return { dir, folder, config, output, errors, requests, deps }
@@ -171,7 +171,7 @@ describe('principal token check CLI', () => {
     assert.equal(result.ok, true)
     assert.equal(f.connected[0].token, f.token)
     assert.equal(f.connected[0].url, 'ws://127.0.0.1:54321')
-    assert.deepEqual(JSON.parse(f.output[0]), { principal: f.principal, sessions: [{ sessionId: 's1', name: 'Project' }] })
+    assert.deepEqual(JSON.parse(f.output[0]), { principal: { ...f.principal, expiresAt: new Date(f.principal.expiresAt).toISOString() }, sessions: [{ sessionId: 's1', name: 'Project' }], truncated: false })
     assert.equal(JSON.stringify([...f.output, ...f.errors, result]).includes(f.token), false)
     assert.equal(JSON.stringify([...f.output, ...f.errors, result]).includes('host-token-never-used'), false)
   })
@@ -262,5 +262,78 @@ describe('principal token check CLI', () => {
       for (const ws of server.clients) ws.terminate()
       await new Promise(resolve => server.close(resolve))
     }
+  })
+})
+
+describe('Watch command confirmations and bounds', () => {
+  for (const field of ['cwd', 'session']) it(`checks the 64 ${field} limit before confirmation`, async () => {
+    const f = fixture()
+    let confirmations = 0
+    f.deps.confirmLabel = async () => { confirmations++; return 'codex' }
+    const result = await commands.runAgentGrant({ label: 'codex', scope: 'observe', [field]: Array(65).fill(field === 'cwd' ? f.folder : 's1') }, f.deps)
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'bad_args')
+    assert.equal(confirmations, 0)
+    assert.equal(f.requests.length, 0)
+  })
+  for (const sent of [false, true]) it(`reports an unconfirmed outcome only after sending, sent=${sent}`, async () => {
+    const f = fixture()
+    f.deps.connect = async () => ({ ok: true, request: async (_type, _fields, onSent) => {
+      if (sent) onSent()
+      throw new Error('connection lost')
+    }, close() {} })
+    assert.equal((await commands.runAgentGrant({ label: 'codex', scope: 'observe', cwd: [f.folder] }, f.deps)).ok, false)
+    assert.equal(f.errors.join(' ').includes('outcome is unconfirmed'), sent)
+    assert.equal(f.errors.join(' ').includes('No grant request was sent'), !sent)
+  })
+  it('failed connection reports that no grant request was sent', async () => {
+    const f = fixture()
+    f.deps.connect = async () => ({ ok: false, reason: 'unavailable' })
+    await commands.runAgentGrant({ label: 'codex', scope: 'observe', cwd: [f.folder] }, f.deps)
+    assert.ok(f.errors.some(s => s.includes('No grant request was sent')))
+    assert.equal(f.errors.some(s => s.includes('unconfirmed')), false)
+  })
+  it('success repeats the folders supplied by the server', async () => {
+    const f = fixture()
+    f.deps.connect = async () => ({ ok: true, request: async () => ({ ok: true, tokenFile: '/fixture/codex.token', expiresAt: 1800000000000, cwdRoots: ['/server/confirmed'] }), close() {} })
+    assert.equal((await commands.runAgentGrant({ label: 'codex', scope: 'observe', cwd: [f.folder] }, f.deps)).ok, true)
+    assert.ok(f.output.slice(f.output.indexOf('Granted folders:')).includes('  /server/confirmed'))
+  })
+  it('text dates use local time with a zone in grant and list; JSON uses ISO dates', async () => {
+    const f = fixture()
+    const stamp = 1800000000000
+    const formatted = new Date(stamp).toLocaleString(undefined, { timeZoneName: 'short' })
+    await commands.runAgentGrant({ label: 'codex', scope: 'observe', cwd: [f.folder] }, f.deps)
+    assert.ok(f.output.includes(`Ends: ${formatted}`))
+    f.output.length = 0
+    f.deps.connect = async () => ({ ok: true, request: async () => ({ ok: true, principals: [{ label: 'codex', expiresAt: stamp }] }), close() {} })
+    await commands.runAgentList({}, f.deps)
+    assert.ok(f.output[1].includes(formatted))
+    f.output.length = 0
+    await commands.runAgentList({ json: true }, f.deps)
+    assert.equal(JSON.parse(f.output[0])[0].expiresAt, new Date(stamp).toISOString())
+  })
+  it('revoke names token-file removal failure even when revocation is durable', async () => {
+    const f = fixture()
+    f.deps.connect = async () => ({ ok: true, request: async () => ({ ok: true, principalId: 'p', durable: true, tokenFileRemoved: false }), close() {} })
+    assert.equal((await commands.runAgentRevoke('codex', {}, f.deps)).ok, true)
+    assert.ok(f.errors.some(s => s.includes('token file could not be removed')))
+  })
+  it('check reports a truncated list in text and JSON, with local text dates', async () => {
+    const f = fixture()
+    const tokenFile = join(f.config, 'watch.token')
+    writeFileSync(tokenFile, `chroxy_principal_${'A'.repeat(43)}\n`, { mode: 0o600 })
+    f.deps.AgentControlClient = class {
+      async connect() {}
+      async request() { return { principal: { label: 'codex', scope: 'observe', expiresAt: 1800000000000 }, sessions: Array.from({ length: 100 }, (_, i) => ({ sessionId: `s${i}` })), truncated: true } }
+      close() {}
+    }
+    await commands.runAgentCheck({ tokenFile, port: 54321 }, f.deps)
+    assert.ok(f.output.includes('Visible sessions: 100 (more exist)'))
+    assert.ok(f.output[0].includes(new Date(1800000000000).toLocaleString(undefined, { timeZoneName: 'short' })))
+    f.output.length = 0
+    await commands.runAgentCheck({ tokenFile, port: 54321, json: true }, f.deps)
+    assert.equal(JSON.parse(f.output[0]).truncated, true)
+    assert.equal(JSON.parse(f.output[0]).principal.expiresAt, new Date(1800000000000).toISOString())
   })
 })

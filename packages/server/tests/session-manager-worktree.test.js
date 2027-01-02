@@ -144,7 +144,7 @@ describe('SessionManager worktree isolation', () => {
     const restored = makeManager(gitRepo)
     mgr._worktreeBase = externalBase
     restored._worktreeBase = externalBase
-    const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [gitRepo] } } })
+    const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [realpathSync.native(gitRepo)] } } })
     try {
       const id = mgr.createSession({ cwd: gitRepo, worktree: true })
       const maySee = (manager) => principalMaySee(client, id, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: manager } })).ok
@@ -170,7 +170,7 @@ describe('SessionManager worktree isolation', () => {
       const id = mgr.createSession({ cwd: link, worktree: true })
       assert.equal(mgr.getSession(id).worktreeRepoDir, link)
       assert.equal(mgr.getSession(id).worktreeOrigin, realpathSync.native(gitRepo))
-      const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [gitRepo] } } })
+      const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [realpathSync.native(gitRepo)] } } })
       const sees = (sessionId) => principalMaySee(client, sessionId, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: mgr } })).ok
       assert.equal(sees(id), true)
       const other = makeGitRepo()
@@ -209,7 +209,7 @@ describe('SessionManager worktree isolation', () => {
       const mgr = manager()
       const normal = mgr.createSession({ cwd: link })
       const id = mgr.createSession({ cwd: link, worktree: true })
-      const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [link] } } })
+      const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [realpathSync.native(link)] } } })
       const check = (current) => {
         const entry = current.getSession(id)
         assert.equal(entry.worktreeRepoDir, link, 'requested spelling is preserved')
