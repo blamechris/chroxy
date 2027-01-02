@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process'
 import { acquireStateOwner } from '../../src/state-owner.js'
 
+// Started with fork() as a child; the arguments are its input.
+// lint-ignore-entry-point-guard
 const [dir, rawOptions = '{}'] = process.argv.slice(2)
 const options = JSON.parse(rawOptions)
 const send = message => { if (process.connected) process.send(message) }

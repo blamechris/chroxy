@@ -110,6 +110,8 @@ it('a server read and a foreign process open/close cannot drop the keeper lock',
   await own()
   const path = join(dir, 'session-state.lock')
   fs.readFileSync(path)
+  // The child's argv[1] is the file to open, not a script path.
+  // lint-ignore-entry-point-guard
   const reader = spawnSync(process.execPath, ['-e', `const fs=require('node:fs');fs.closeSync(fs.openSync(process.argv[1],'r'))`, path], { timeout: 3000 })
   assert.equal(reader.status, 0)
   const result = await lockAttempt(dir)

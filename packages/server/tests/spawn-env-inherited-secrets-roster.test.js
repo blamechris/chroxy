@@ -110,6 +110,10 @@ const EXEMPT = {
   'checkpoint-manager.js':
     'spawns `git` only (snapshot plumbing under a private index); the inherited ' +
     'secrets are stripped from its env anyway and it is not a permission-hook consumer.',
+  'state-keeper.js':
+    'hands its own environment to the Windows `whoami` and `icacls` tools only. ' +
+    'state-owner.js starts the keeper with cleanEnv(), a short list of allowed ' +
+    'names, so that environment holds no session secrets.',
   'platform.js':
     'runs the Windows `whoami` and `icacls` tools only, to stamp an owner-only ' +
     'ACL (no provider, no hook consumer); like utils/resolve-binary.js it removes ' +
@@ -496,6 +500,7 @@ describe('spawn-env inherited-secrets roster (#7360 / #8113)', () => {
       'environments/backends/docker.js', // #8946 — the `docker compose up` env, stripped of session secrets and parent-session markers
       'instruction-policy.js',
       'platform.js', // the Windows whoami/icacls calls that stamp owner-only ACLs
+      'state-keeper.js', // the whoami/icacls calls, with the keeper's own reduced environment
       'statusline.js',
       'supervisor.js',
       'user-shell-session.js',

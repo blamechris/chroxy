@@ -837,6 +837,8 @@ describe('outgoing roster is exhaustive: every real server frame is classified e
     'server-cli/tunnel-lifecycle-handler.js': [3, 'server_status frames built by the tunnel lifecycle helpers (denied)'],
     'server-cli.js': [3, 'relays of frames built at their producers, and notification titles'],
     'session-ci-watcher.js': [1, 'notification title handed to the sink, not a client frame'],
+    'state-keeper.js': [10, 'messages from the state keeper to the server process that started it, not client frames'],
+    'state-owner.js': [1, 'write requests from the server to its state keeper, not client frames'],
     'supervisor.js': [1, 'notification title handed to the sink, not a client frame'],
     'principal-policy.js': [1, 'the raw transport sink, which writes only the output of principalTransportFrame'],
     'ws-broadcaster.js': [3, 'the broadcaster relays frames its callers built'],
