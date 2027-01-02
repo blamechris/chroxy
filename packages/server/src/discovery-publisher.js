@@ -6,13 +6,13 @@ export const DISCOVERY_PROTOCOL = 'supervisor-v1'
 
 // Keep the child's pairing query, but use the supervisor's routable endpoint.
 export function connectionForEndpoint(info, endpoint) {
-  const query = info.connectionUrl?.split('?')[1] || `token=${info.apiToken}`
+  const query = info.connectionUrl?.split('?')[1] || (info.apiToken ? `token=${info.apiToken}` : '')
   return {
     ...info,
     ...endpoint,
     apiToken: info.apiToken,
     connectionUrl: endpoint.wsUrl
-      ? `chroxy://${endpoint.wsUrl.replace(/^wss?:\/\//, '')}?${query}`
+      ? `chroxy://${endpoint.wsUrl.replace(/^wss?:\/\//, '')}${query ? `?${query}` : ''}`
       : null,
   }
 }

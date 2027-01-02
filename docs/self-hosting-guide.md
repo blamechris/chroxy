@@ -6,7 +6,7 @@ Run Chroxy on your own server or dev machine for persistent remote access to Cla
 
 | Dependency | Version | Install |
 |---|---|---|
-| Node.js | **22.x** | `brew install node@22` or [nvm](https://github.com/nvm-sh/nvm) |
+| Node.js | **`^22.13.0 \|\| >=23.4.0`**, working built-in `node:sqlite` | `brew install node@22` or [nvm](https://github.com/nvm-sh/nvm) |
 | cloudflared | latest | `brew install cloudflared` |
 | git | any | `brew install git` (macOS) / `apt install git` (Linux) |
 | Claude Code | latest | `npm install -g @anthropic-ai/claude-code` |
@@ -23,7 +23,7 @@ cd chroxy && npm install
 # Initialize config (generates API token + default settings)
 npx chroxy init
 
-# Start the server (Node 22!)
+# Start the server (Node.js ^22.13.0 || >=23.4.0)
 PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx chroxy start
 ```
 
@@ -227,7 +227,7 @@ No firewall rules or port forwarding needed. The tunnel handles NAT traversal au
 
 ### Wrong Node.js version
 
-Chroxy requires Node 22.x. Verify: `node -v` should show `v22.x`.
+Chroxy requires Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support. Verify with `node -v` and `chroxy doctor`.
 
 ```bash
 # macOS

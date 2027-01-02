@@ -10,6 +10,7 @@ import { SCHEMA_BACKED_OUTBOUND_TYPES } from '../src/ws-outbound-schemas.js'
 import {
   BOUND_OUTGOING_SCHEMALESS_ALLOWED,
   BOUND_OUTGOING_SCHEMALESS_DENIED,
+  NOT_CLIENT_FRAMES,
 } from '../src/outgoing-policy.js'
 import { refuseBoundMessage } from '../src/bound-client-policy.js'
 import {
@@ -743,7 +744,7 @@ describe('frameForPrincipal and the outgoing roster', () => {
 // hand, independently of outgoing-policy.js, and checked against the emitted set both ways.
 const NOT_CLIENT_FRAMES_LOCAL = [
   'auth', 'connection_info', 'drain', 'drain_complete', 'input', 'interrupt', 'key_exchange', 'list_sessions',
-  'permission_response', 'ping', 'ready', 'shutdown', 'stdin', 'stdin_end', 'subscribe_sessions',
+  'permission_response', 'ping', 'ready', 'shutdown', 'startup_token_replacing', 'stdin', 'stdin_end', 'subscribe_sessions',
   // agent-control's client-to-server sessions and the provider-process plumbing:
   'create_session', 'resume', 'set_thinking_level', 'spawn',
 ]
@@ -763,6 +764,7 @@ describe('outgoing roster is exhaustive: every real server frame is classified e
   })
 
   it('the independent not-a-frame list is real: each name is emitted and none is a schema frame', () => {
+    assert.ok(NOT_CLIENT_FRAMES.includes('startup_token_replacing'))
     for (const t of NOT_CLIENT_FRAMES_LOCAL) {
       assert.ok(emitted.has(t), `${t} is no longer emitted: drop it from the list`)
       assert.equal(schemaTypes.has(t), false, `${t} is a schema-backed frame`)

@@ -32,7 +32,7 @@ import { drainStdioAndExit } from '../flush-and-exit.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync,
+  appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
   renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
@@ -42,7 +42,7 @@ import { defaultDeps, deploy, parseArgs, POSTPONE_MAX_MS, REQUEST_SKEW_MS } from
 
 // Every case in this file. Bump it when you add one: a case that vanishes
 // should break the run rather than quietly shrink it.
-const MIN_CASES = 135
+const MIN_CASES = 161
 
 let pass = 0
 let fail = 0
@@ -70,7 +70,7 @@ const A = 'a'.repeat(40) // the commit the daemon runs
 const B = 'b'.repeat(40) // origin/main
 const C = 'c'.repeat(40) // a later origin/main
 const realFs = {
-  appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  appendFileSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
   renameSync, unlinkSync, writeFileSync, writeSync,
 }
 const roots = []
@@ -120,6 +120,7 @@ function makeEnv(o = {}) {
     root, checkout, configDir,
     calls: [],
     logs: [],
+    runtime: { exe: '/replacement/node', version: 'v22.13.0', probeOk: true, job: null },
     t: Date.now(), // real-time base: nothing here compares against file mtimes any more, but keep timestamps sane
     t0: 0,
     git: {
@@ -161,6 +162,9 @@ function makeEnv(o = {}) {
     mkdirSync(checkout, { recursive: true })
     writeFileSync(join(checkout, 'package-lock.json'), env.locks[sha] ?? 'lock-v1')
     writeFileSync(join(checkout, 'packages-sidecar-lock'), 'x')
+    mkdirSync(join(checkout, 'packages/server/src'), { recursive: true })
+    if (!env.runtime.preA?.has(sha)) writeFileSync(join(checkout, 'packages/server/src/state-keeper.js'), '// fixture')
+    else rmSync(join(checkout, 'packages/server/src/state-keeper.js'), { force: true })
   }
   const treeLocks = () => {
     const out = {}
@@ -206,6 +210,8 @@ function makeEnv(o = {}) {
       if (g0.diverged && x !== y) return bad('', 1)
       return idx(x) <= idx(y) ? ok() : bad('', 1)
     }
+    if (c0 === 'ls-tree') return ok(env.runtime.preA?.has(c1) ? '' : '100644 blob fixture\tpackages/server/src/state-keeper.js\n')
+    if (c0 === 'show') return env.runtime.extractFails ? bad('cannot read blob') : ok('// target keeper fixture')
     if (c0 === 'log' && c1 === '-1') return ok(g0.subject + '\n')
     if (c0 === 'log') return ok(g0.log + '\n')
     if (c0 === 'merge') { if (!g0.mergeOk) return bad('not possible to fast-forward'); g0.head = args[2]; writeTree(args[2]); return ok() }
@@ -230,6 +236,15 @@ function makeEnv(o = {}) {
       if (cmd === 'npm' && args[0] === 'run') {
         if (!env.build.failShas.has(headNow())) return res(0)
         return env.build.error ? { status: null, stdout: '', stderr: '', error: env.build.error } : res(1, env.build.stderr || 'vite exploded')
+      }
+      if (cmd === 'launchctl' && args[0] === 'print') {
+        const job = env.runtime.job ?? `program = ${env.runtime.exe}\narguments = {\n  ${env.runtime.exe}\n  /checkout/packages/server/src/cli.js\n  start\n}\n`
+        return { status: 0, stdout: job, stderr: '', error: null }
+      }
+      if (cmd === process.execPath) return { status: 0, stdout: env.runtime.buildVersion || 'v22.13.0', stderr: '' }
+      if (cmd === env.runtime.exe || cmd === '/running/node') {
+        if (args[0] === '--version') return { status: 0, stdout: cmd === '/running/node' ? 'v24.0.0' : env.runtime.version, stderr: '', error: null }
+        return { status: env.runtime.probeOk ? 0 : 4, stdout: JSON.stringify({ ok: env.runtime.probeOk, probe: 1, code: env.runtime.probeOk ? 'ok' : 'lock-failed' }) + '\n', stderr: '', error: null }
       }
       if (cmd === 'launchctl') {
         if (!env.daemon.killOk) return res(113, 'Could not find service')
@@ -298,8 +313,8 @@ const KILL = 'launchctl kill SIGTERM gui/501/com.chroxy.server'
 const IDLE_URL = 'GET http://127.0.0.1:8765/api/daemon/idle'
 const BUILD = 'npm run build -w @chroxy/dashboard'
 const CI = 'npm ci --no-audit --no-fund'
-const mutating = (env) => env.calls.filter((c) => /^(git merge |git reset|npm |launchctl)/.test(c))
-const kills = (env) => env.calls.filter((c) => c.startsWith('launchctl'))
+const mutating = (env) => env.calls.filter((c) => /^(git merge |git reset|npm |launchctl kill)/.test(c))
+const kills = (env) => env.calls.filter((c) => c.startsWith('launchctl kill'))
 const probes = (env) => env.calls.filter((c) => c === IDLE_URL).length
 // Any mutation of tree, build or daemon at all.
 const untouched = (env) => { eq(mutating(env), [], 'nothing was mutated'); eq(env.stamp()?.sha, A, 'the build stamp is intact') }
@@ -368,6 +383,352 @@ await test('the default runner sets GIT_TERMINAL_PROMPT=0 so an unattended fetch
 // ---------------------------------------------------------------------------
 // refusals and no-ops
 // ---------------------------------------------------------------------------
+
+await test('a target that deletes the keeper uses version-only validation', async () => {
+  const env = makeEnv()
+  env.runtime.preA = new Set([B])
+  eq((await env.run()).outcome, 'deployed')
+  assert(env.readLog().includes('version only'), 'logged version-only scope')
+  assert(!env.calls.some(c => c.includes('--probe')), 'no keeper in target commit')
+})
+
+await test('keeper extraction failure on rollback refuses instead of downgrading', async () => {
+  const env = makeEnv()
+  env.git.head = C
+  env.daemon.commit = C
+  env.runtime.extractFails = true
+  writeFileSync(env.path('deploy-state.json'), JSON.stringify({ rollbackTo: B }))
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(kills(env), [])
+  eq(env.state().rollbackTo, B)
+  eq(env.git.head, C)
+})
+
+await test('build runtime refusal is retryable before engine-strict npm ci', async () => {
+  const env = makeEnv()
+  env.locks[B] = 'changed-lock'
+  env.runtime.buildVersion = 'v22.12.0'
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(env.git.head, A)
+  eq(env.state().failedTarget, undefined)
+  eq(kills(env), [])
+  assert(!env.calls.includes(CI), 'npm cannot classify an engine failure as a bad target')
+  env.runtime.buildVersion = 'v22.13.0'
+  eq((await env.run()).outcome, 'deployed')
+})
+
+await test('a symlinked literal wrapper passes without evaluating options or flags', async () => {
+  const env = makeEnv()
+  const wrapper = join(env.root, 'wrapper.sh')
+  const link = join(env.root, 'wrapper-link.sh')
+  writeFileSync(wrapper, `export NODE_OPTIONS='--require /literal/preload.cjs'\nexport API_TOKEN="$(keychain)"\nexec '${env.runtime.exe}' --no-experimental-sqlite '/checkout/cli.js' start --no-supervisor\n`)
+  symlinkSync(wrapper, link)
+  env.runtime.job = `program = ${link}\n`
+  const original = env.deps.run
+  let seen = 0
+  env.deps.run = (cmd, args, opts) => {
+    if (cmd === env.runtime.exe && args.includes('--probe')) {
+      eq(opts.env.NODE_OPTIONS, undefined)
+      assert(!args.includes('--no-experimental-sqlite'), 'service Node flags are not probed')
+      seen++
+    }
+    return original(cmd, args, opts)
+  }
+  eq((await env.run()).outcome, 'deployed')
+  eq(seen, 2)
+})
+
+await test('dynamic NODE_OPTIONS warns without refusing or printing its value', async () => {
+  const env = makeEnv()
+  const wrapper = join(env.root, 'wrapper.sh')
+  writeFileSync(wrapper, `export NODE_OPTIONS="$(private-options)"\nexec '${env.runtime.exe}' '/checkout/cli.js' start\n`)
+  env.runtime.job = `program = ${wrapper}\n`
+  eq((await env.run()).outcome, 'deployed')
+  assert(env.logs.includes('Node.js options set in the service are not checked'), 'options disclaimer')
+  assert(!env.logs.join(' ').includes('private-options'), 'no environment value in logs')
+})
+
+await test('direct launchd probes only the executable, including custom argv0', async () => {
+  const env = makeEnv()
+  env.runtime.job = `program = ${env.runtime.exe}\narguments = {\ncustom-argv0\n--no-experimental-sqlite\n/checkout/cli.js\nstart\n}\nenvironment = {\nNODE_OPTIONS => --require /literal/preload.cjs\n}\n`
+  const original = env.deps.run
+  let seen = 0
+  env.deps.run = (cmd, args, opts) => {
+    if (cmd === env.runtime.exe && args.includes('--probe')) {
+      assert(!args.includes('--no-experimental-sqlite'), 'service Node flags are not probed')
+      eq(opts.env.NODE_OPTIONS, undefined)
+      seen++
+    }
+    return original(cmd, args, opts)
+  }
+  eq((await env.run()).outcome, 'deployed')
+  eq(seen, 2)
+})
+
+await test('runtime refusal leaves daemon alive and checkout consistent without a failed target', async () => {
+  const env = makeEnv()
+  env.runtime.version = 'v22.12.0'
+  const result = await env.run()
+  eq([result.exitCode, result.outcome], [1, 'refused-runtime'])
+  eq(kills(env), [], 'no daemon signal')
+  eq([env.daemon.livePid, env.daemon.commit, env.git.head, env.stamp().sha], [1000, A, A, A])
+  eq([env.state().failedTarget, env.state().rollbackTo], [undefined, undefined])
+  assert(!env.calls.some((c) => c.includes('--probe')), 'version gate precedes SQLite probe')
+})
+
+await test('three refused ticks preserve tree, dependencies and stamp and re-log daily', async () => {
+  const env = makeEnv()
+  env.runtime.version = 'v22.12.0'
+  for (let i = 0; i < 3; i++) {
+    eq((await env.run()).outcome, 'refused-runtime')
+    untouched(env)
+    assert(existsSync(env.path('pending-update.json')), 'visible pending state')
+  }
+  const first = env.readLog()
+  env.t += 25 * 3600e3
+  eq((await env.run()).outcome, 'refused-runtime')
+  assert(env.readLog().length > first.length, 'daily reminder')
+  untouched(env)
+  env.runtime.version = 'v22.13.0'
+  eq((await env.run()).outcome, 'deployed')
+  eq(kills(env).length, 1)
+})
+
+await test('wrapper replacement node is checked even when the running node would pass', async () => {
+  const env = makeEnv()
+  const wrapper = join(env.root, 'wrapper with spaces.sh')
+  writeFileSync(wrapper, `#!/bin/sh\nexec '${env.runtime.exe}' '/checkout/cli.js' start --no-supervisor\n`)
+  env.runtime.job = `program = ${wrapper}\narguments = {\n  ${wrapper}\n}\n`
+  env.runtime.version = 'v22.12.0'
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(kills(env), [])
+  assert(env.calls.includes('/replacement/node --version'), 'wrapper Node checked')
+  assert(!env.calls.some((c) => c.startsWith('/running/node')), 'no running interpreter fallback')
+})
+
+await test('an unresolved launchd program refuses without signalling', async () => {
+  const env = makeEnv()
+  env.runtime.job = 'arguments = {\n  node\n}\n'
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(kills(env), [])
+  eq(env.git.head, env.daemon.commit)
+})
+
+await test('an unreadable or unparseable wrapper refuses without signalling', async () => {
+  for (const contents of [null, 'exec "$NODE" "$CLI" start\n']) {
+    const env = makeEnv()
+    const wrapper = join(env.root, 'wrapper.sh')
+    if (contents) writeFileSync(wrapper, contents)
+    env.runtime.job = `program = ${wrapper}\n`
+    eq((await env.run()).outcome, 'refused-runtime')
+    eq(kills(env), [])
+  }
+})
+
+await test('a SQLite probe refusal leaves the running daemon and no failed target', async () => {
+  const env = makeEnv()
+  env.runtime.probeOk = false
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(kills(env), [])
+  eq(env.state().failedTarget, undefined)
+  eq(env.git.head, env.daemon.commit)
+})
+
+await test('a pre-A rollback checks only the exact replacement version', async () => {
+  const env = makeEnv()
+  env.git.head = B
+  env.daemon.commit = B
+  env.runtime.preA = new Set([A])
+  env.runtime.probeOk = false
+  writeFileSync(env.path('deploy-state.json'), JSON.stringify({ rollbackTo: A }))
+  eq((await env.run()).outcome, 'rollback-completed')
+  eq(kills(env).length, 1)
+  assert(env.calls.includes('/replacement/node --version'), 'version checked')
+  assert(!env.calls.some((c) => c.includes('--probe')), 'no missing probe launched')
+  eq(env.daemon.commit, A)
+})
+
+await test('an owed rollback stays owed when its replacement version refuses', async () => {
+  const env = makeEnv()
+  env.git.head = B
+  env.daemon.commit = B
+  env.runtime.preA = new Set([A])
+  env.runtime.version = 'v22.12.0'
+  writeFileSync(env.path('deploy-state.json'), JSON.stringify({ rollbackTo: A }))
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(kills(env), [])
+  eq(env.state().rollbackTo, A)
+  eq(env.git.head, B, 'checkout matches the still-running daemon')
+  eq(env.state().failedTarget, undefined)
+  eq(existsSync(env.path('pending-update.json')), false, 'a refused rollback must not offer the old commit')
+})
+
+await test('rollback after a failed forward deploy also checks its replacement', async () => {
+  const env = makeEnv()
+  env.daemon.brokenCommits.add(B)
+  env.onRun = (cmd, args) => {
+    if (cmd === 'launchctl' && args[0] === 'kill') env.runtime.version = 'v22.12.0'
+  }
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(kills(env).length, 1, 'only the previously validated forward signal')
+  eq([env.daemon.commit, env.git.head, env.state().rollbackTo], [B, B, A])
+  eq(existsSync(env.path('pending-update.json')), false, 'a refused rollback is not a pending forward update')
+  assert(env.readLog().includes('The rollback sent no restart signal.'), 'accurate rollback refusal')
+  assert(!env.readLog().includes('This attempt stopped no running Chroxy server.'), 'the forward attempt already restarted the daemon')
+})
+
+await test('runtime commands clear ambient Node options and bound output and time', async () => {
+  const env = makeEnv()
+  const original = env.deps.run
+  const options = []
+  env.deps.run = (cmd, args, opts) => {
+    if (cmd === env.runtime.exe) options.push(opts)
+    return original(cmd, args, opts)
+  }
+  eq((await env.run()).outcome, 'deployed')
+  eq(options.length, 4)
+  for (const opt of options) {
+    assert(!opt.env.NODE_OPTIONS, 'NODE_OPTIONS removed')
+    eq(opt.maxBuffer, 64 * 1024)
+    eq(opt.killSignal, 'SIGKILL')
+    assert(opt.timeoutMs > 0 && opt.timeoutMs <= 15000, 'bounded command')
+  }
+})
+
+await test('a daemon becoming busy during runtime preflight is not signalled', async () => {
+  const env = makeEnv()
+  env.onRun = (cmd, args) => {
+    if (cmd === 'npm' && args[0] === 'run') env.daemon.idleFn = () => BUSY
+  }
+  eq((await env.run()).outcome, 'deferred-busy-after-build')
+  eq(kills(env), [])
+  eq([env.git.head, env.daemon.commit, env.stamp().sha], [A, A, A])
+  eq([env.state().failedTarget, env.state().rollbackTo], [undefined, undefined])
+})
+
+await test('a postpone arriving during runtime preflight is honoured before signalling', async () => {
+  const env = makeEnv()
+  env.onRun = (cmd, args) => {
+    if (cmd !== 'npm' || args[0] !== 'run') return
+    writeFileSync(env.path('deploy-postpone.json'), JSON.stringify({
+      target: B, until: new Date(env.t + 3600e3).toISOString(), requestedAt: new Date(env.t).toISOString(),
+    }))
+  }
+  eq((await env.run()).outcome, 'postponed')
+  eq(kills(env), [])
+  eq([env.git.head, env.daemon.commit, env.stamp().sha], [A, A, A])
+  eq([env.state().failedTarget, env.state().rollbackTo], [undefined, undefined])
+})
+
+await test('three SQLite refusals and extraction refusals preserve every build artifact', async () => {
+  for (const failure of ['probeOk', 'extractFails']) {
+    const env = makeEnv()
+    env.runtime[failure] = failure !== 'probeOk'
+    const stamp = readFileSync(env.path('deploy-build.json'), 'utf8')
+    for (let i = 0; i < 3; i++) {
+      eq((await env.run()).outcome, 'refused-runtime')
+      untouched(env)
+      eq(readFileSync(env.path('deploy-build.json'), 'utf8'), stamp)
+    }
+  }
+})
+
+await test('runtime changing between build and signal refuses without signalling', async () => {
+  const env = makeEnv()
+  env.onRun = (cmd, args) => { if (cmd === 'npm' && args[0] === 'run') env.runtime.probeOk = false }
+  eq((await env.run()).outcome, 'refused-runtime')
+  eq(kills(env), [])
+  eq([env.git.head, env.stamp().sha], [A, A])
+  eq(env.state().rollbackTo, undefined, 'a refused forward restart leaves no false rollback debt')
+})
+
+await test('a postpone arriving inside the final runtime probe prevents restart', async () => {
+  const env = makeEnv()
+  let probes = 0
+  env.onRun = (cmd, args) => {
+    if (cmd === env.runtime.exe && args.includes('--probe') && ++probes === 2) {
+      writeFileSync(env.path('deploy-postpone.json'), JSON.stringify({
+        target: B, until: new Date(env.t + 3600e3).toISOString(), requestedAt: new Date(env.t).toISOString(),
+      }))
+    }
+  }
+  eq((await env.run()).outcome, 'postponed')
+  eq(probes, 2, 'postpone arrived during the final probe')
+  eq(kills(env), [])
+  eq([env.git.head, env.stamp().sha, env.state().rollbackTo], [A, A, undefined])
+})
+
+await test('a daemon becoming busy inside the final runtime probe prevents restart', async () => {
+  const env = makeEnv()
+  let probes = 0
+  env.onRun = (cmd, args) => {
+    if (cmd === env.runtime.exe && args.includes('--probe') && ++probes === 2) env.daemon.idleFn = () => BUSY
+  }
+  eq((await env.run()).outcome, 'deferred-busy-after-build')
+  eq(kills(env), [])
+  eq([env.git.head, env.stamp().sha, env.state().rollbackTo], [A, A, undefined])
+})
+
+await test('service options and version-only notices log once across four repeated refusals', async () => {
+  for (const legacy of [false, true]) {
+    const env = makeEnv()
+    env.runtime.job = `program = ${env.runtime.exe}\nenvironment = {\n NODE_OPTIONS => private-options\n}\n`
+    if (legacy) {
+      env.runtime.preA = new Set([B])
+      env.runtime.buildVersion = 'v22.12.0'
+    } else env.runtime.probeOk = false
+    for (let i = 0; i < 4; i++) eq((await env.run()).outcome, 'refused-runtime')
+    const log = env.readLog()
+    eq(log.split('Node.js options set in the service are not checked').length - 1, 1)
+    eq(log.split('checked Node.js version only.').length - 1, legacy ? 1 : 0)
+    assert(!log.includes('private-options'), 'options values stay out of the log')
+    env.runtime.probeOk = true
+    env.runtime.buildVersion = 'v22.13.0'
+    eq((await env.run()).outcome, 'deployed')
+    eq(env.readLog().split('Node.js options set in the service are not checked').length - 1, 2, 'a new outcome logs its notice')
+  }
+})
+
+await test('owed rollback runtime refusal preserves bad tree for both up and down daemon', async () => {
+  for (const down of [false, true]) {
+    const env = makeEnv()
+    env.git.head = B
+    env.daemon.commit = B
+    env.daemon.dead = down
+    env.runtime.probeOk = false
+    writeFileSync(env.path('deploy-state.json'), JSON.stringify({ rollbackTo: A }))
+    eq((await env.run()).outcome, 'refused-runtime')
+    eq(mutating(env), [])
+    eq(env.git.head, B)
+    eq(env.state().rollbackTo, A)
+  }
+})
+
+await test('dry-run checks the exact executable without mutations, accepting relative CLI', async () => {
+  const env = makeEnv()
+  env.runtime.job = `program = ${env.runtime.exe}\narguments = {\ncustom-argv0\npackages/server/src/cli.js\nstart\n}\n`
+  env.runtime.version = 'v22.12.0'
+  eq((await env.run({ dryRun: true })).outcome, 'refused-runtime')
+  untouched(env)
+  assert(env.logs.some(line => line.includes('[dry-run] replacement runtime:')), 'probe result printed')
+})
+
+await test('booted-out down daemon finishes the owed rollback build without a signal', async () => {
+  const env = makeEnv()
+  env.git.head = B
+  env.daemon.dead = true
+  writeFileSync(env.path('deploy-state.json'), JSON.stringify({ rollbackTo: A }))
+  const run = env.deps.run
+  env.deps.run = (cmd, args, opts) => cmd === 'launchctl' && args[0] === 'print' ? { status: 113 } : run(cmd, args, opts)
+  for (let i = 0; i < 3; i++) {
+    eq((await env.run()).outcome, 'rollback-manual-restart')
+    eq(env.git.head, A)
+    eq(kills(env), [])
+    eq(env.state().rollbackTo, A)
+  }
+  eq(env.calls.filter(c => c === BUILD).length, 1, 'the valid restored build is reused')
+  eq(env.readLog().trim().split('\n').length, 1, 'the repeated manual-restart outcome is logged once')
+})
 
 await test('up to date: exit 0, nothing mutated, deploy.log untouched, lock released', async () => {
   const env = makeEnv()
@@ -500,7 +861,7 @@ await test('forward deploy: probe, delete stamp, merge, build, re-check, SIGTERM
   }
   const r = await env.run()
   eq([r.exitCode, r.outcome], [0, 'deployed'])
-  eq(env.calls.filter((c) => /^(git fetch|git merge --ff-only|npm |launchctl|GET .*idle)/.test(c)).slice(0, 6),
+  eq(env.calls.filter((c) => /^(git fetch|git merge --ff-only|npm |launchctl kill|GET .*idle)/.test(c)).slice(0, 6),
     ['git fetch origin main', IDLE_URL, `git merge --ff-only ${B}`, BUILD, IDLE_URL, KILL])
   eq(seen.stampAtMerge, null, 'the stamp is deleted BEFORE the tree changes')
   eq(seen.stampAtBuild, null, 'and is absent during the build')
@@ -830,7 +1191,7 @@ await test('interrupted DURING THE BUILD (after the merge): the next tick is not
 
 await test('interrupted BEFORE the SIGTERM: a rollback is owed, the daemon still runs the old commit, so the next tick only repairs the checkout', async () => {
   const env = makeEnv()
-  env.crashOn = (cmd) => cmd === 'launchctl'
+  env.crashOn = (cmd, args) => cmd === 'launchctl' && args[0] === 'kill'
   await env.run()
   eq(env.state().rollbackTo, A, 'premise: owed before the signal')
   env.calls.length = 0
@@ -1111,7 +1472,7 @@ await test('confirmLocal checks the pid: a daemon relaunched during settle under
 
 await test('a success line says when the tunnel was NOT checked, and why', async () => {
   const cases = {
-    '--no-tunnel-check': [(e) => {}, { tunnelCheck: false }],
+    '--no-tunnel-check': [(_e) => {}, { tunnelCheck: false }],
     'connection.json has no tunnelMode': [(e) => { e.conn = { tunnelMode: undefined }; e.writeConn(1000) }, {}],
     'tunnel mode is none': [(e) => { e.conn = { tunnelMode: 'none' }; e.writeConn(1000) }, {}],
     'a local URL': [(e) => { e.conn = { httpUrl: 'http://127.0.0.1:8765' }; e.writeConn(1000) }, {}],
@@ -1395,7 +1756,9 @@ function makeRepos() {
   g(dev, 'config', 'commit.gpgsign', 'false')
   writeFileSync(join(dev, 'a.txt'), 'one\n')
   writeFileSync(join(dev, 'package-lock.json'), '{"v":1}\n')
-  g(dev, 'add', 'a.txt', 'package-lock.json')
+  mkdirSync(join(dev, 'packages/server/src'), { recursive: true })
+  writeFileSync(join(dev, 'packages/server/src/state-keeper.js'), '// fixture')
+  g(dev, 'add', 'a.txt', 'package-lock.json', 'packages/server/src/state-keeper.js')
   g(dev, 'commit', '-m', 'first')
   g(dev, 'remote', 'add', 'origin', origin)
   g(dev, 'push', 'origin', 'main')
