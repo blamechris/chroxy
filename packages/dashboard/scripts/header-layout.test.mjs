@@ -91,6 +91,15 @@ async function measure(page, name) {
   })
 }
 
+// The header fixtures only need the loopback Vite origin, never a live connection.
+async function loadHeaderFixture(page, target) {
+  const origin = new URL(target).origin
+  await page.route(/.*/, route => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort('blockedbyclient'))
+  await page.routeWebSocket(/.*/, ws => ws.close())
+  await page.goto(target)
+}
+
 describe('header controls layout (#8618)', () => {
   before(async () => {
     vite = await createServer({
@@ -129,7 +138,7 @@ describe('header controls layout (#8618)', () => {
     browser = await engine.launch({ headless: true })
     const probe = await browser.newPage()
     try {
-      await probe.goto(url)
+      await loadHeaderFixture(probe, url)
       await probe.locator('[data-case="roomy"] select[data-kind="thinking"]').waitFor({ state: 'visible', timeout: 10000 })
     } finally {
       await probe.close()
@@ -145,7 +154,7 @@ describe('header controls layout (#8618)', () => {
       const page = await browser.newPage({ viewport: { width: viewport, height: 800 } })
       try {
         page.setDefaultTimeout(10000)
-        await page.goto(url)
+        await loadHeaderFixture(page, url)
         await fn(await measure(page, name))
       } finally {
         await page.close()
@@ -213,7 +222,7 @@ describe('header controls layout (#8618)', () => {
     const page = await browser.newPage({ viewport: { width: 1660, height: 800 } })
     try {
       page.setDefaultTimeout(10000)
-      await page.goto(url)
+      await loadHeaderFixture(page, url)
       await page.locator('[data-case="gate-off"] select[data-kind="thinking"]').waitFor({ state: 'visible' })
       await page.waitForFunction(() => document.fonts.status === 'loaded')
       const m = await page.locator('[data-case="gate-off"]').evaluate(section => {
@@ -269,18 +278,18 @@ describe('header controls layout (#8618)', () => {
 // edge, which is what `overflow: hidden` used to do), and that the right-hand
 // group (CI chip, bell, More actions) is on screen at every width.
 const KINDS = ['permission', 'model', 'codex-sandbox', 'thinking', 'thinking-effective']
-const COLLAPSE_WIDTHS = [1660, 1200, 900, 760, 640, 520, 390]
+const COLLAPSE_WIDTHS = [1660, 1200, 900, 760, 640, 601, 520, 390]
 // A non-Claude provider (the smoke-acp stub): the read-only model badge instead of selects, the
 // widest CI chip state (no GitHub remote), a dev-preview link and a v0.11.10 left zone.
 const ACP_QUERY = '&variant=acp'
-const ACP_WIDTHS = [1660, 900, 640, 390]
+const ACP_WIDTHS = [1660, 900, 640, 601, 390]
 // Widths where the right-hand group and the page width are checked, for both fixtures.
-const REACH_WIDTHS = [1660, 900, 640, 520, 390]
+const REACH_WIDTHS = [1660, 900, 640, 601, 520, 390]
 
 async function openCollapsePage(width, query = '', height = 800) {
   const page = await browser.newPage({ viewport: { width, height } })
   page.setDefaultTimeout(10000)
-  await page.goto(collapseUrl + query)
+  await loadHeaderFixture(page, collapseUrl + query)
   await page.locator('.header-center [data-kind]').first().waitFor({ state: 'attached' })
   // The hook measures in a layout effect and again on the observers' first
   // callback; wait until the row has settled rather than for a fixed time.
@@ -522,6 +531,83 @@ async function measureCollapse(page) {
     }
   })
 
+  // #10195: the action group moves to a second row on phones. Which settings
+  // fit inline depends on the font, so check the control a person can reach.
+  async function assertReachable(control, label) {
+    const box = await control.evaluate(root => {
+      const el = root.querySelector('select') ?? root
+      const r = el.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      return {
+        left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: innerWidth, vh: innerHeight,
+        topmost: hit !== null && el.contains(hit), cut: el.scrollWidth > el.clientWidth + 1,
+      }
+    })
+    if (process.env.HEADER_LAYOUT_VERBOSE) console.log(`# ${label}: ${JSON.stringify(box)}`)
+    assert.ok(box.left >= -0.5 && box.right <= box.vw + 0.5 && box.top >= -0.5 && box.bottom <= box.vh + 0.5,
+      `${label} leaves the viewport: ${JSON.stringify(box)}`)
+    assert.ok(box.topmost, `${label} is covered at its centre`)
+    assert.ok(!box.cut, `${label} is clipped`)
+  }
+
+  test('520px: the collapsed thinking level is named, enabled and usable (#10195)', async () => {
+    const page = await openCollapsePage(520)
+    try {
+      await page.getByTestId('header-settings-trigger').click()
+      const group = page.getByRole('group', { name: 'More header controls' })
+      const thinking = group.getByRole('combobox', { name: 'Thinking level' })
+      assert.equal(await page.locator('[role="menu"] select').count(), 0)
+      assert.equal(await thinking.isEnabled(), true)
+      assert.equal(await thinking.inputValue(), SELECTED_LEVEL)
+      await assertReachable(thinking, 'Thinking level')
+      await thinking.selectOption('low', { timeout: 3000 })
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('acp 390px: the read-only badge shows the full provider default (#10195)', async () => {
+    const page = await openCollapsePage(390, ACP_QUERY)
+    try {
+      const inline = page.locator('.header-center > [data-kind="model-readonly"]')
+      if (await inline.getAttribute('data-collapsed') === 'true') await page.getByTestId('header-settings-trigger').click()
+      const badge = page.getByTestId('active-model-badge').filter({ visible: true })
+      assert.equal(await badge.count(), 1)
+      assert.equal(await badge.innerText(), 'Provider default')
+      await assertReachable(badge, 'ACP model badge')
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('390x500: every setting is reachable inline or inside the bounded menu (#10195)', async () => {
+    const page = await openCollapsePage(390, '', 500)
+    try {
+      const inline = page.locator('.header-center > [data-kind]:not([data-collapsed="true"])')
+      const kinds = await inline.evaluateAll(els => els.map(el => el.dataset.kind))
+      for (const [i, kind] of kinds.entries()) await assertReachable(inline.nth(i), kind)
+      await page.getByTestId('header-settings-trigger').click()
+      const popover = page.getByTestId('header-settings-popover')
+      const pop = await popover.boundingBox()
+      assert.ok(pop.x >= -0.5 && pop.x + pop.width <= 390.5 && pop.y >= -0.5 && pop.y + pop.height <= 500.5,
+        `the settings menu fits the short window: ${JSON.stringify(pop)}`)
+      const rows = popover.locator('[data-control]')
+      const offered = await rows.evaluateAll(els => els.map(el => el.dataset.control))
+      assert.ok(offered.length > 0, 'some settings must overflow')
+      assert.deepEqual([...kinds, ...offered], KINDS)
+      for (const [i, kind] of offered.entries()) {
+        const row = rows.nth(i)
+        await row.scrollIntoViewIfNeeded()
+        const box = await row.boundingBox()
+        assert.ok(box.y >= pop.y - 0.5 && box.y + box.height <= pop.y + pop.height + 0.5,
+          `${kind} fits the visible part of the menu after scrolling`)
+        await assertReachable(row.locator(`[data-kind="${kind}"]`), kind)
+      }
+    } finally {
+      await page.close()
+    }
+  })
+
   // #9076: the permission-mode and thinking-level selectors carry a visible caption
   // (a real <label> for the select), so `Approve` reads as the selected mode and
   // not as a button. A captioned control has three states: captioned, bare (select
@@ -679,6 +765,40 @@ async function measureCollapse(page) {
       requestAnimationFrame(frame)
     }), { quiet, limit: SETTLE_LIMIT_MS })
   }
+
+  test('600 → 601 → 600px: open settings follows the trigger and the collapsed controls (#10195)', async () => {
+    const page = await openCollapsePage(600)
+    try {
+      const trigger = page.getByTestId('header-settings-trigger')
+      await trigger.click()
+      const popover = page.getByTestId('header-settings-popover')
+      const states = []
+      for (const width of [600, 601, 600]) {
+        await page.setViewportSize({ width, height: 800 })
+        await quietFor(page)
+        assert.equal(await trigger.getAttribute('aria-expanded'), 'true', `${width}px: settings stayed open`)
+        const header = await readHeader(page)
+        const collapsed = header.controls.filter(c => c.collapsed).map(c => c.kind)
+        states.push(collapsed)
+        assert.deepEqual(await popover.locator('[data-control]').evaluateAll(els => els.map(el => el.dataset.control)), collapsed)
+        const button = await trigger.boundingBox()
+        const menu = await popover.boundingBox()
+        if (process.env.HEADER_LAYOUT_VERBOSE) console.log(`# ${width}px: ${JSON.stringify({ collapsed, button, menu })}`)
+        assert.ok(button.width >= 44 && button.height >= 44, `${width}px: settings keeps its tap target`)
+        assert.ok(Math.abs(menu.y - button.y - button.height - 6) < 1, `${width}px: settings follows the trigger`)
+        const anchor = button.x + button.width / 2
+        assert.ok(menu.x <= anchor && menu.x + menu.width >= anchor, `${width}px: settings opens under its trigger`)
+        assert.ok(menu.x >= -0.5 && menu.x + menu.width <= width + 0.5 && menu.y + menu.height <= 800.5,
+          `${width}px: settings left the viewport: ${JSON.stringify(menu)}`)
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px: no horizontal scroll`)
+        await assertReachable(trigger, `${width}px settings trigger`)
+      }
+      assert.notDeepEqual(states[1], states[0], 'the breakpoint actually moves settings between the row and the menu')
+      assert.deepEqual(states[2], states[0], 'returning to 600px restores the original control set')
+    } finally {
+      await page.close()
+    }
+  })
 
   // Everything one shape's cases need, measured once: the 20px sweep, a bisect to
   // every boundary, and the widest window at which each control is collapsed.
