@@ -2516,8 +2516,7 @@ fn handoff_owned_server(app: &tauri::AppHandle, port: u16, epoch: u64) -> bool {
             if !supervision_current(app, epoch) { return false; }
             std::thread::sleep(std::time::Duration::from_millis(800));
             if !supervision_current(app, epoch) { return false; }
-            handoff::finish(&prove, &sink, port);
-            return supervision_current(app, epoch);
+            return handoff::finish(&prove, &sink, port) && supervision_current(app, epoch);
         }
         if !supervision_current(app, epoch) { return false; }
         if attempt + 1 < HANDOFF_ATTEMPTS {
@@ -2619,9 +2618,10 @@ impl OwnedServerMonitor for AppServerMonitor<'_> {
             return;
         }
         if let SupervisionEvent::Adopt(port) = event {
-            if handoff_owned_server(self.app, port, epoch) {
+            let adopted = handoff_owned_server(self.app, port, epoch);
+            emit_supervised(self.app, epoch, |app| update_menu_state(app, MenuState::Stopped));
+            if adopted {
                 emit_supervised(self.app, epoch, move |app| {
-                    update_menu_state(app, MenuState::Stopped);
                     update_port_state(app, PortState::Chroxy(port));
                     let (title, body) = adoption_notice(port, None);
                     send_notification(app, title, &body);
