@@ -50,24 +50,26 @@ function humanSize(kib) {
 // not a completed close. Never feed these rows to the repo planner or du.
 const SESSION_ENTRY_LIMIT = 1000
 
-function sessionListing({ lstat = lstatSync, opendir = opendirSync }) {
+function sessionListing({ lstat = lstatSync, opendir = opendirSync, now = Date.now }) {
   const report = {
     apply: false, listing: 'unknown', sessions: [],
     repository: 'unknown', sessionState: 'unknown', writers: 'unknown', sizeKib: null,
+    strictChecks: 'unknown', localOnlyCommits: 'unknown',
   }
   function evidence(path, kind) {
     try {
       const stat = lstat(path)
-      return (kind === 'folder' ? stat.isDirectory() : stat.isFile()) ? 'present' : 'unknown'
+      if (kind === 'folder') return { state: stat.isDirectory() ? 'present' : 'unknown' }
+      return stat.isFile() ? { state: 'present', mtimeMs: stat.mtimeMs } : { state: 'unknown' }
     } catch (err) {
-      return err?.code === 'ENOENT' ? 'absent' : 'unknown'
+      return { state: err?.code === 'ENOENT' ? 'absent' : 'unknown' }
     }
   }
   const worktreeBase = join(configDir(), 'worktrees')
   // Check the configured root without a trailing separator as well as its
   // worktrees child. Never open a linked directory or enter a session folder.
   for (const path of [dirname(worktreeBase), worktreeBase]) {
-    const state = evidence(path, 'folder')
+    const { state } = evidence(path, 'folder')
     if (state !== 'present') return { ...report, listing: state }
   }
 
@@ -89,14 +91,33 @@ function sessionListing({ lstat = lstatSync, opendir = opendirSync }) {
   } finally {
     try { dir?.closeSync() } catch { report.listing = 'unknown' }
   }
+  const observedAt = now()
   for (const id of [...ids].sort()) {
+    const folder = evidence(join(worktreeBase, id), 'folder')
+    const marker = evidence(join(worktreeBase, `.keep-${id}`), 'marker')
+    // Compare before dropping fractional milliseconds so a future mtime
+    // cannot look like a marker written just now.
+    const { mtimeMs } = marker
+    const modified = Number.isFinite(mtimeMs) && mtimeMs > 0 && mtimeMs <= observedAt
+      ? Math.trunc(mtimeMs) : null
     report.sessions.push({
       path: `worktrees/${id}`,
-      folder: evidence(join(worktreeBase, id), 'folder'),
-      marker: evidence(join(worktreeBase, `.keep-${id}`), 'marker'),
+      folder: folder.state,
+      marker: marker.state,
+      markerModifiedAt: modified === null ? null : new Date(modified).toISOString(),
+      markerAgeMs: modified === null ? null : observedAt - modified,
     })
   }
   return report
+}
+
+function markerTime({ markerModifiedAt, markerAgeMs }) {
+  if (markerModifiedAt === null) return 'marker time unknown'
+  const seconds = Math.floor(markerAgeMs / 1000)
+  const age = seconds >= 86400 ? `${Math.floor(seconds / 86400)}d`
+    : seconds >= 3600 ? `${Math.floor(seconds / 3600)}h`
+      : seconds >= 60 ? `${Math.floor(seconds / 60)}m` : `${seconds}s`
+  return `marker modified ${markerModifiedAt} (age ${age})`
 }
 
 function printSessions(report) {
@@ -105,8 +126,9 @@ function printSessions(report) {
     `Session worktrees (listing only) — ${status}`,
     'Paths are relative to the Chroxy data directory. A marker indicates retention was requested.',
     'A missing marker does not mean a folder is unused.',
-    'Repository, session state, writers and size are unknown.',
-    ...report.sessions.map(row => `  ${row.path}  folder ${row.folder}, marker ${row.marker}`),
+    'Age is measured from marker modification. Last use is unknown.',
+    'Repository, session state, writers, disk size, strict checks and local-only commits are unknown.',
+    ...report.sessions.map(row => `  ${row.path}  folder ${row.folder}, marker ${row.marker}  ${markerTime(row)}`),
   ].join('\n')
 }
 

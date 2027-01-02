@@ -24,15 +24,18 @@ const a = 'a'.repeat(32)
 const b = 'b'.repeat(32)
 const c = 'c'.repeat(32)
 const d = 'd'.repeat(32)
+const now = Date.parse('2027-01-03T12:00:00.000Z')
 
 function fixture(entries, baseType = 'dir', rootType = 'dir') {
   const names = Object.keys(entries)
   const types = new Map([[root, rootType], [base, baseType], ...names.map(n => [join(base, n), entries[n]])])
   const output = []
   const metadata = []
+  const mtimes = new Map()
   let reads = 0
   let closed = false
   const deps = {
+    now: () => now,
     write: line => output.push(line),
     read: unexpected('read'), exists: unexpected('exists'), exec: unexpected('du'),
     planDeps: { git: unexpected('git') },
@@ -40,7 +43,7 @@ function fixture(entries, baseType = 'dir', rootType = 'dir') {
       metadata.push(path)
       const type = types.get(path)
       if (!type || type === 'denied') throw Object.assign(new Error('private path'), { code: type ? 'EACCES' : 'ENOENT' })
-      return { isDirectory: () => type === 'dir', isFile: () => type === 'file' }
+      return { isDirectory: () => type === 'dir', isFile: () => type === 'file', mtimeMs: mtimes.get(path) }
     },
     opendir(path) {
       if (path !== base) return unexpected('descend')()
@@ -53,11 +56,13 @@ function fixture(entries, baseType = 'dir', rootType = 'dir') {
   const cli = new Command().exitOverride().configureOutput({ writeErr() {} })
   registerWorktreeCommand(cli, deps)
   const run = (...args) => cli.parseAsync(['worktree', 'gc', ...args], { from: 'user' })
-  return { deps, output, metadata, run, get reads() { return reads }, get closed() { return closed } }
+  return { deps, output, metadata, mtimes, run, get reads() { return reads }, get closed() { return closed } }
 }
 
 it('lists marker evidence separately from unknown retention without inspecting any checkout', async () => {
   const f = fixture({ [a]: 'dir', [`.keep-${a}`]: 'file', [b]: 'dir', [`.keep-${c}`]: 'file', [d]: 'dir', [`.keep-${d}`]: 'denied', other: 'dir' })
+  f.mtimes.set(join(base, `.keep-${a}`), now - 172800000)
+  f.mtimes.set(join(base, b), now - 1000) // folder mtime cannot stand in for a marker
   await f.run('--sessions', '--json')
   const report = JSON.parse(f.output[0])
   assert.equal(report.applied, null)
@@ -66,12 +71,14 @@ it('lists marker evidence separately from unknown retention without inspecting a
   assert.equal(report.sessionState, 'unknown')
   assert.equal(report.writers, 'unknown')
   assert.equal(report.sizeKib, null)
+  assert.equal(report.strictChecks, 'unknown')
+  assert.equal(report.localOnlyCommits, 'unknown')
   assert.equal(report.listing, 'complete')
   assert.deepEqual(report.sessions, [
-    { path: `worktrees/${a}`, folder: 'present', marker: 'present' },
-    { path: `worktrees/${b}`, folder: 'present', marker: 'absent' },
-    { path: `worktrees/${c}`, folder: 'absent', marker: 'present' },
-    { path: `worktrees/${d}`, folder: 'present', marker: 'unknown' },
+    { path: `worktrees/${a}`, folder: 'present', marker: 'present', markerModifiedAt: '2027-01-01T12:00:00.000Z', markerAgeMs: 172800000 },
+    { path: `worktrees/${b}`, folder: 'present', marker: 'absent', markerModifiedAt: null, markerAgeMs: null },
+    { path: `worktrees/${c}`, folder: 'absent', marker: 'present', markerModifiedAt: null, markerAgeMs: null },
+    { path: `worktrees/${d}`, folder: 'present', marker: 'unknown', markerModifiedAt: null, markerAgeMs: null },
   ])
   assert.deepEqual(f.metadata, [root, base, ...[a, b, c, d].flatMap(id => [join(base, id), join(base, `.keep-${id}`)])])
   assert.equal(f.closed, true)
@@ -80,12 +87,33 @@ it('lists marker evidence separately from unknown retention without inspecting a
 
 it('reports relative paths and unknowns in human output without following link-shaped entries', async () => {
   const f = fixture({ [a]: 'dir', [`.keep-${a}`]: 'file', [b]: 'link', [`.keep-${b}`]: 'link' })
+  f.mtimes.set(join(base, `.keep-${a}`), now - 172800000)
+  f.mtimes.set(join(base, `.keep-${b}`), now - 1000)
   await f.run('--sessions')
   const [text] = f.output
   assert.ok(text.includes(`worktrees/${a}  folder present, marker present`))
   assert.ok(text.includes(`worktrees/${b}  folder unknown, marker unknown`))
-  assert.match(text, /size.*unknown/i)
+  assert.ok(text.includes('marker modified 2027-01-01T12:00:00.000Z (age 2d)'))
+  assert.match(text, /marker unknown.*marker time unknown/)
+  assert.match(text, /last use is unknown/i)
+  assert.match(text, /disk size, strict checks and local-only commits are unknown/i)
   assert.doesNotMatch(text, /reclaim|--apply|synthetic|private path/i)
+  assert.deepEqual(calls, [])
+})
+
+it('withholds invalid or future marker times and distinguishes a newly modified marker', async () => {
+  const entries = { [`.keep-${a}`]: 'file', [`.keep-${b}`]: 'file' }
+  for (const invalid of [NaN, Infinity, -1, 0, '123', now + 0.5, Number.MAX_VALUE]) {
+    const f = fixture(entries)
+    f.mtimes.set(join(base, `.keep-${a}`), invalid)
+    f.mtimes.set(join(base, `.keep-${b}`), now)
+    await f.run('--sessions', '--json')
+    const [unknown, fresh] = JSON.parse(f.output[0]).sessions
+    assert.equal(unknown.marker, 'present')
+    assert.equal(unknown.markerModifiedAt, null)
+    assert.equal(unknown.markerAgeMs, null)
+    assert.equal(fresh.markerAgeMs, 0)
+  }
   assert.deepEqual(calls, [])
 })
 
