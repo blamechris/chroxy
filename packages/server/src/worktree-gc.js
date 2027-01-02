@@ -305,7 +305,26 @@ export function worktreeUnsavedWorkReport(worktreePath, deps = {}) {
   return scanUnsavedWork(worktreePath, deps)
 }
 
-function scanUnsavedWork(worktreePath, deps, { firstOnly = false, requirePresent = false } = {}) {
+// One scan, driven synchronously for ordinary close or asynchronously for reclaim.
+function scanUnsavedWork(worktreePath, deps, options) {
+  const scan = unsavedWorkSteps(worktreePath, deps, options)
+  let step = scan.next()
+  while (!step.done) {
+    try { step = scan.next(step.value()) } catch (err) { step = scan.throw(err) }
+  }
+  return step.value
+}
+
+export async function worktreeUnsavedWorkReportAsync(worktreePath, deps) {
+  const scan = unsavedWorkSteps(worktreePath, deps)
+  let step = scan.next()
+  while (!step.done) {
+    try { step = scan.next(await step.value()) } catch (err) { step = scan.throw(err) }
+  }
+  return step.value
+}
+
+function* unsavedWorkSteps(worktreePath, deps, { firstOnly = false, requirePresent = false } = {}) {
   const { git = strictGit, lstat = lstatSync, readdir = readdirSync } = deps
   const kinds = []
   const samples = {}
@@ -327,8 +346,9 @@ function scanUnsavedWork(worktreePath, deps, { firstOnly = false, requirePresent
     return done()
   }
   if (kinds.length) return done()
-  const status = readStatus(git, worktreePath)
-  if (status === null) {
+  let status
+  try { status = yield () => git(worktreePath, STRICT_STATUS_ARGS) } catch { status = null }
+  if (typeof status !== 'string') {
     found('unreadable')
     return done()
   }
@@ -344,7 +364,7 @@ function scanUnsavedWork(worktreePath, deps, { firstOnly = false, requirePresent
     if (firstOnly) return done()
   }
   try {
-    if (hasUnreachableCommits(git, worktreePath, 'HEAD')) {
+    if ((yield () => git(worktreePath, ['rev-list', '-n', '1', 'HEAD', '--not', '--branches', '--tags', '--remotes'])).trim().length > 0) {
       found('unreachable-commits')
       if (firstOnly) return done()
     }
@@ -356,13 +376,13 @@ function scanUnsavedWork(worktreePath, deps, { firstOnly = false, requirePresent
     // to git: a hand-made file in it is invisible to status. So ANY gitlink whose
     // directory has any entry is kept, initialised or not. Both are the simple fail-safe
     // (keep) rather than recursing into each submodule.
-    for (const rec of git(worktreePath, ['ls-files', '-v', '-z']).split('\0')) {
+    for (const rec of (yield () => git(worktreePath, ['ls-files', '-v', '-z'])).split('\0')) {
       if (/^[a-zS] /.test(rec)) {
         found('hidden-index', rec.slice(2))
         if (firstOnly) return done()
       }
     }
-    for (const rec of git(worktreePath, ['ls-files', '-s', '-z']).split('\0')) {
+    for (const rec of (yield () => git(worktreePath, ['ls-files', '-s', '-z'])).split('\0')) {
       const m = /^160000 [0-9a-f]+ \d\t(.+)$/s.exec(rec)
       if (!m) continue
       let entries
@@ -421,16 +441,6 @@ export function describeUnsavedWork(report) {
   }).join('; ')
 }
 
-/** The strict status output (raw, untrimmed), or null when it cannot be run. */
-function readStatus(git, worktreePath) {
-  try {
-    const out = git(worktreePath, STRICT_STATUS_ARGS)
-    return typeof out === 'string' ? out : null
-  } catch {
-    return null
-  }
-}
-
 // A sibling of the checkout, never a file in it. Presence alone means keep,
 // independent of session restore, archive expiry or a damaged marker body.
 const retentionMarker = id => `.keep-${id}`
@@ -462,6 +472,8 @@ function pruneBlocker(repo, entry, deps) {
 
 export function hasWorktreeRetentionMarker(worktreePath, { lstat = lstatSync } = {}) {
   const id = basename(worktreePath)
+  // Interrupted removals are retained even without a marker, in every GC path.
+  if (/^\.removing-[a-f0-9]{32}$/.test(id)) return true
   if (!/^[a-f0-9]{32}$/.test(id)) return false
   try {
     lstat(joinPath(dirname(worktreePath), retentionMarker(id)))

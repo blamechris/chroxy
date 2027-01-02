@@ -182,6 +182,15 @@ A persisted pairing record whose session binding is present but is not a non-emp
 
 ### Host-level writes a bound token must NOT reach
 
+`POST /api/worktrees/reclaim` lists, inspects one id and manually removes kept session folders.
+All actions require `_validatePrimaryBearerAuth`, with a post-body and post-lock
+bearer recheck. Pairing-bound, hook, ingest and agent credentials cannot use it;
+authentication-disabled servers refuse it too. A removal accepts only an id from
+a fresh server-issued single-id inspect receipt, never a path. Lightweight listing
+issues no receipt. A reservation spans async removal checks and failure handling. See the
+[command and HTTP contract](../guides/worktree-reclaim.md) for confirmation,
+locking, strict-check and process-check requirements.
+
 These host-level mutations are gated against bound tokens even though they arrive on the same WS surface, because each one escalates beyond a single session's scope:
 
 - **Auto permission mode** (`set_permission_mode` with `mode: 'auto'`, [`settings-handlers.js`](../../packages/server/src/handlers/settings-handlers.js)) — flipping a session to auto-approve is a privilege escalation, so a bound token is rejected with `AUTO_MODE_FORBIDDEN_BOUND_CLIENT`. Only the primary token (and only when `allowAutoPermissionMode` is set in the local config) can enable it.

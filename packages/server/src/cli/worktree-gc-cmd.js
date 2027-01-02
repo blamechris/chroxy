@@ -52,7 +52,7 @@ const SESSION_ENTRY_LIMIT = 1000
 
 function sessionListing({ lstat = lstatSync, opendir = opendirSync, now = Date.now }) {
   const report = {
-    apply: false, listing: 'unknown', sessions: [],
+    apply: false, listing: 'unknown', sessions: [], interruptedRemovals: [],
     repository: 'unknown', sessionState: 'unknown', writers: 'unknown', sizeKib: null,
     strictChecks: 'unknown', localOnlyCommits: 'unknown',
   }
@@ -83,6 +83,7 @@ function sessionListing({ lstat = lstatSync, opendir = opendirSync, now = Date.n
       const entry = dir.readSync()
       if (!entry) { report.listing = 'complete'; break }
       if (n === SESSION_ENTRY_LIMIT) { report.listing = 'partial'; break }
+      if (/^\.removing-[a-f0-9]{32}$/.test(entry.name)) report.interruptedRemovals.push(`worktrees/${entry.name}`)
       const match = /^(?:\.keep-)?([a-f0-9]{32})$/.exec(entry.name)
       if (match) ids.add(match[1])
     }
@@ -128,6 +129,7 @@ function printSessions(report) {
     'A missing marker does not mean a folder is unused.',
     'Age is measured from marker modification. Last use is unknown.',
     'Repository, session state, writers, disk size, strict checks and local-only commits are unknown.',
+    ...report.interruptedRemovals.map(path => `  ${path}  interrupted removal; manual recovery required`),
     ...report.sessions.map(row => `  ${row.path}  folder ${row.folder}, marker ${row.marker}  ${markerTime(row)}`),
   ].join('\n')
 }
@@ -276,6 +278,15 @@ export function registerWorktreeCommand(program, deps = {}) {
   const wt = program
     .command('worktree')
     .description('Manage chroxy/agent git worktrees')
+
+  wt.command('reclaim [id]')
+    .description('List session folders, or confirm removal of one folder through the running server')
+    .option('--json', 'List as JSON (cannot remove)')
+    .action(async (id, options) => {
+      const { runWorktreeReclaim } = await import('./worktree-reclaim-cmd.js')
+      const result = await runWorktreeReclaim(id, options, deps)
+      if (!result.ok) process.exitCode = 1
+    })
 
   wt
     .command('gc')

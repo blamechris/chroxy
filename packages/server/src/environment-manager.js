@@ -14,6 +14,7 @@ import {
   validateMounts,
   sanitizeContainerEnv,
 } from './devcontainer-config.js'
+import { worktreeOverlaps } from './worktree-reclaim.js'
 import { liveSessionsError } from './environments/destroy-with-sessions.js'
 
 const log = createLogger('environment-manager')
@@ -63,6 +64,7 @@ export class EnvironmentManager extends EventEmitter {
     super()
     this._statePath = statePath || defaultStatePath()
     this._environments = new Map()
+    this._creatingWorkspaces = new Set()
     // Per-environment mutex: Map<envId, Promise> — serializes operations
     this._locks = new Map()
     // #7575 — environments currently mid-teardown, as Map<envId, holders>. An
@@ -127,6 +129,11 @@ export class EnvironmentManager extends EventEmitter {
     return env
   }
 
+  usesWorktree(path) {
+    return [...[...this._creatingWorkspaces].map(entry => entry.cwd), ...[...this._environments.values()].map(env => env.cwd)]
+      .some(cwd => worktreeOverlaps(path, cwd))
+  }
+
   /**
    * Create a new persistent environment.
    *
@@ -159,7 +166,16 @@ export class EnvironmentManager extends EventEmitter {
    *   for any future dashboard/CLI input).
    * @returns {Promise<Object>} The created environment object
    */
-  async create({ name, cwd, image, memoryLimit, cpuLimit, resources, containerUser, compose, primaryService, devcontainer, workspacePVC } = {}) {
+  async create(options = {}) {
+    this.assertWorktreeAvailable?.(options.cwd?.trim())
+    // Publish the pending mount before the backend's first await; reclaim keeps
+    // both pending and existing environments, including stopped ones.
+    const pending = { cwd: options.cwd?.trim() }
+    this._creatingWorkspaces.add(pending)
+    try { return await this._create(options) } finally { this._creatingWorkspaces.delete(pending) }
+  }
+
+  async _create({ name, cwd, image, memoryLimit, cpuLimit, resources, containerUser, compose, primaryService, devcontainer, workspacePVC } = {}) {
     if (!name?.trim()) throw new Error('Environment name is required')
     if (!cwd?.trim()) throw new Error('Environment cwd is required')
     cwd = cwd.trim()
