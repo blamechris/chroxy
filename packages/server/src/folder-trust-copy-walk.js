@@ -113,8 +113,14 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     if (absent(git)) return
     let admin = git
     const st = io.observe(git)
-    if (st.isSymbolicLink()) throw new Error('symlinked index location')
-    if (st.isFile()) {
+    // The checkout's own `.git` may be a link to a real folder, which direct trust accepts.
+    // Any other linked `.git` stays refused.
+    const linked = st.isSymbolicLink()
+    if (linked) {
+      if (isCopy || dir !== root) throw new Error('symlinked index location')
+      admin = io.real(git)
+      if (hasUnsettledName(admin) || !io.observe(admin).isDirectory()) throw new Error('invalid git directory')
+    } else if (st.isFile()) {
       const text = io.read(git, 4096, true).toString('utf8')
       const match = /^gitdir: ([^\r\n\0]+)\r?\n?$/.exec(text)
       if (!match) throw new Error('invalid git pointer')
@@ -125,6 +131,8 @@ export function scanCopySet(cwd, { main = cwd, isCopy = false, io = copyIO(), pl
     checkedIndexes.add(path)
     const paths = parseCopyIndex(io.read(path, MAX_INDEX_BYTES, true))
     if (!paths || paths.some((p) => p.split('/').some((c) => fold(c) === 'node_modules'))) throw new Error('index not eligible')
+    // The folder was read in full, but proveWorktree never accepts a main whose `.git` is a link.
+    if (linked) refused('linked_git')
   }
   const followedImports = new Set()
   function imports(path, text, hops, chain) {

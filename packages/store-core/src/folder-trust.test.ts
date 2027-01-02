@@ -512,6 +512,11 @@ describe('copy refusals and direct worktrees', () => {
     expect(folderTrustCopyCoverage({ ...review, copySummary: copySummary() }, 'self')?.note).toBeNull()
     expect(folderTrustCopyCoverage({ status: 'untrusted', appliesFrom: 'next_turn' }, 'self')).toBeNull()
   })
+  it('says why worktrees cannot match a folder whose .git is a link', () => {
+    const c = folderTrustCopyCoverage({ status: 'untrusted', appliesFrom: 'next_turn', copySummary: copySummary([{ reason: 'linked_git' }]) }, 'self')
+    expect(c?.refusals).toEqual(['This folder has a .git that is a link, so no worktree can be matched to it'])
+    expect(c?.note).toBe('Its worktrees will still need their own approval.')
+  })
   it('is not shown in a worktree\'s own review, but is in main\'s review', () => {
     const w = worktree('copy_differs', { copySummary: copySummary([{ reason: 'hooks' }]) })
     expect(folderTrustCopyCoverage(w, 'self')).toBeNull()

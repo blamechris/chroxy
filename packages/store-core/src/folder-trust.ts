@@ -442,6 +442,7 @@ const COPY_REFUSAL_WORDS: Record<string, string> = {
   runs_commands: 'runs commands (hooks, plugins or MCP servers)',
   unverifiable: 'has a setting that Chroxy cannot check',
   scan_error: 'could not be checked',
+  linked_git: 'has a .git that is a link, so no worktree can be matched to it',
 }
 
 /** An instruction or rules file whose import or header could not be checked says so by what it is. */
