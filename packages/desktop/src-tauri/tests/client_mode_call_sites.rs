@@ -237,7 +237,9 @@ fn connect_to_daemon_leaves_the_tray_alone_while_the_apps_own_server_is_active()
     let body = body_of(&lib, "fn connect_to_daemon_now(");
     assert!(body.contains("let own = app_server_active(app);"), "the connect must ask whether the app's own server is active");
     assert_eq!(body.matches("if !own { update_port_state(app, held); }").count(), 1, "the Foreign arm must not touch the tray for the app's own server");
-    assert!(body.contains("let owned = mgr.connect_existing_server();"), "Connect must retire the previous supervision epoch");
+    assert!(body.contains("connect_existing_for_attempt("), "Connect must use the attempt-checked supervision change");
+    let connect = body_of(&lib, "fn connect_existing_for_attempt(");
+    assert!(connect.contains("window::with_current_attempt(generation,") && connect.contains("let owned = mgr.connect_existing_server();"), "Connect must check its window attempt under the manager lock before retiring supervision");
     let owned = &body[body.find("if owned {").expect("owned connection branch")..];
     let split = owned.find("} else {").expect("external connection branch");
     assert!(owned[..split].contains("monitor_owned_lifetime_with(") && !owned[..split].contains("update_port_state("), "connecting to our child transfers supervision without showing it as external");

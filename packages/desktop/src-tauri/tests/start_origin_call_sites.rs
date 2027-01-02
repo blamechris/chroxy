@@ -389,7 +389,7 @@ fn every_dashboard_qr_and_ipc_handoff_goes_through_the_verifying_functions() {
     // navigate steps, with epoch guards around delayed UI effects.
     let monitor = fn_body(&lib, "monitor_startup_with");
     assert!(fn_body(&lib, "monitor_startup").contains("monitor_startup_with(&AppServerMonitor { app, manager: app.state() }, context, epoch)"), "the app must use the tested startup loop");
-    assert!(monitor.contains("host.emit(epoch, SupervisionEvent::Ready(port)); return true;")
+    assert!(monitor.contains("host.emit(epoch, SupervisionEvent::Ready(port)); return StartupOutcome::Ready;")
         && app_monitor(&lib).contains("if let SupervisionEvent::Ready(port) = event { emit_supervised(self.app, epoch, |app| update_menu_state(app, MenuState::Running)); handoff_owned_server(self.app, port, epoch); return; }"),
         "a refused readiness handoff must keep the server under crash supervision");
     assert!(!monitor.contains("return window::emit_server_ready"), "one refusal must not end supervision");
@@ -435,11 +435,12 @@ fn adoption_shows_the_daemon_only_after_the_handoff_succeeds() {
     let adopt = fn_body(&lib, "adopt_external_daemon_with");
     let shown = pos(&adopt, "if show() {");
     assert!(
-        fn_body(&lib, "adopt_external_daemon").contains("adopt_external_daemon_with(app, port, || show_adopted_daemon(app, port))"),
+        fn_body(&lib, "adopt_external_daemon").contains("finish_external_daemon_adoption(app, port, || show_adopted_daemon(app, port))"),
         "the plain adopt must hand over through show_adopted_daemon"
     );
-    assert!(pos(&adopt, "update_port_state(app, PortState::Chroxy(port))") > shown, "the tray claims the daemon only after the handoff");
-    assert!(pos(&adopt, "send_notification(") > shown, "the user is told only after the handoff");
+    assert!(pos(&adopt, "adopted(refusal)") > shown, "the tray and notice callback runs only after the handoff");
+    let finish = fn_body(&lib, "finish_external_daemon_adoption");
+    assert!(finish.contains("adopt_external_daemon_with(") && finish.contains("update_port_state(app, PortState::Chroxy(port))") && finish.contains("send_notification("), "the app must route adoption through the tested handoff and its tray/notice callback");
     // Client-mode adoption.
     let squashed = squash(&lib);
     assert!(
@@ -718,7 +719,7 @@ fn only_explicit_start_and_restart_monitors_hand_off_not_running_observations() 
     assert!(app_monitor(&lib).contains("{ monitor_startup(self.app, context, epoch) }"), "the real adapter must run the startup monitor");
     let initial = fn_body(&lib, "supervise_owned_server_with");
     assert_eq!(initial.matches("host.startup(").count(), 1, "an explicit start owns one startup handoff");
-    assert!(initial.contains("let failure_reported = !host.startup(context, epoch); monitor_owned_lifetime_with(host, failure_reported, epoch);"), "initial failures must reach lifetime supervision as already reported");
+    assert!(initial.contains("let failure_reported = host.startup(context, epoch) == StartupOutcome::ReportedDead; monitor_owned_lifetime_with(host, failure_reported, epoch);"), "only a reported dead-child failure must suppress the lifetime report");
     assert_eq!(supervisor.matches("host.startup(").count(), 1, "only a spawned auto-restart owns another startup handoff");
     let spawned = pos(&supervisor, "Ok(StartOutcome::Spawned) => {");
     let automatic = pos(&supervisor, "host.startup(StartupContext::Restart, epoch)");
