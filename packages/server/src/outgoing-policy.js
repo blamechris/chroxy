@@ -114,7 +114,7 @@ export const BOUND_OUTGOING_SCHEMALESS_DENIED = Object.freeze([
 export const NOT_CLIENT_FRAMES = Object.freeze([
   'budget_cap_reached', 'connection_info', 'drain', 'drain_complete', 'input', 'interrupt', 'list_sessions',
   'permission_response', 'ping', 'ready', 'response', 'set_thinking_level', 'shutdown', 'stdin', 'stdin_end',
-  'subscribe_sessions', 'system',
+  'startup_token_replacing', 'subscribe_sessions', 'system',
 ])
 
 const DENIED = new Set([...BOUND_OUTGOING_DENIED, ...BOUND_OUTGOING_SCHEMALESS_DENIED])

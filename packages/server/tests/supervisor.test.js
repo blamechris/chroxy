@@ -9,6 +9,7 @@ import { createServer as createNetServer } from 'net'
 import { Supervisor, isConnectBlockTokenLine } from '../src/supervisor.js'
 import { StartupDisplay, NON_TERMINAL_PAIRING_NOTE, supervisorReportsTerminal } from '../src/server-cli/startup-display.js'
 import { addLogListener, removeLogListener } from '../src/logger.js'
+import { DISCOVERY_PROTOCOL } from '../src/discovery-publisher.js'
 
 // A process.stdout.write stand-in that captures string writes and passes
 // anything else (the test runner's own report stream) through, so no test
@@ -72,7 +73,7 @@ function tryListen(port) {
  * Call mockChild.simulateReady() to send the IPC 'ready' message.
  * Call mockChild.simulateExit(code, signal) to simulate process exit.
  */
-function createMockChild() {
+function createMockChild(apiToken) {
   const child = new EventEmitter()
   child.stdout = new Readable({ read() {} })
   child.stderr = new Readable({ read() {} })
@@ -81,7 +82,7 @@ function createMockChild() {
   child.pid = Math.floor(Math.random() * 90000) + 10000
 
   child.simulateReady = () => {
-    child.emit('message', { type: 'ready' })
+    child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken } })
   }
   child.simulateExit = (code = 0, signal = null) => {
     child.emit('exit', code, signal)
@@ -125,7 +126,7 @@ class TestSupervisor extends Supervisor {
 
   _fork(script, args, opts) {
     this._lastForkOpts = opts
-    const child = createMockChild()
+    const child = createMockChild(opts.env.API_TOKEN)
     this._mockChildren.push(child)
     return child
   }
@@ -304,6 +305,8 @@ describe('Supervisor', () => {
       captureStdout(chunks)
       try {
         await supervisor.start()
+        supervisor.lastChild.simulateReady()
+        await new Promise(resolve => setTimeout(resolve, 50))
       } finally {
         mock.restoreAll()
       }
@@ -413,6 +416,8 @@ describe('Supervisor', () => {
       mock.method(process.stdout, 'write', stringWritesInto(chunks))
       try {
         await supervisor.start()
+        supervisor.lastChild.simulateReady()
+        await new Promise(resolve => setImmediate(resolve))
       } finally {
         mock.restoreAll()
       }
@@ -571,8 +576,7 @@ describe('Supervisor', () => {
 
     it('exits when no API token configured', async () => {
       const { supervisor } = setup({ apiToken: undefined })
-      // Clear the token that constructor may have picked up from env
-      supervisor._apiToken = null
+      supervisor._hasStartupToken = false
       await supervisor.start()
 
       assert.equal(supervisor._exitCalled, 1)
@@ -1418,6 +1422,7 @@ describe('Supervisor', () => {
     it('tunnel_recovered uses this._modeLabel without TDZ error', async () => {
       const { supervisor } = setup({ apiToken: 'abcdef1234567890fulltoken', tunnel: 'quick' })
       await supervisor.start()
+      supervisor.lastChild.simulateReady()
 
       const chunks = []
       mock.method(process.stdout, 'write', stringWritesInto(chunks))
@@ -1492,17 +1497,17 @@ describe('Supervisor', () => {
       assert.equal(supervisor._mockChildren.length, 0, 'never forked the child (failed before fork)')
     })
 
-    it('stops cloudflared and exits(1) when a pre-fork boot step (_displayQr) throws (no leak)', async () => {
-      // #5314 review — the boot guard covers not just waitForTunnel but every
-      // pre-fork step (displayQr/writeConnectionInfo), since each runs while
-      // cloudflared is up but before the child fork.
+    it('keeps the child serving when its connection QR cannot be displayed', async () => {
       const { supervisor } = setup()
       supervisor._stdoutIsTerminal = () => true
       supervisor._displayQr = () => Promise.reject(new Error('QR encode failed'))
       await supervisor.start()
-      assert.equal(supervisor._mockTunnel.stop.mock.callCount(), 1, 'cloudflared stopped on a pre-fork boot throw')
-      assert.equal(supervisor._exitCalled, 1)
-      assert.equal(supervisor._mockChildren.length, 0, 'never forked the child')
+      supervisor.lastChild.simulateReady()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(supervisor._mockTunnel.stop.mock.callCount(), 0)
+      assert.equal(supervisor._exitCalled, null)
+      assert.equal(supervisor._mockChildren.length, 1)
+      assert.equal(supervisor._childReady, true)
     })
 
     it('tunnel_recovered handler contains a waitForTunnel rejection (no unhandledRejection)', async () => {

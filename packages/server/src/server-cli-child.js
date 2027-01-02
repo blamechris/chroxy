@@ -16,7 +16,7 @@
 import { exitAfterPreviewCleanup } from './server-cli/preview-shutdown.js'
 import { existsSync, readFileSync } from 'fs'
 import { isEntryPoint } from './utils/is-entry-point.js'
-import { mergeConfig } from './config.js'
+import { API_TOKEN_EXPLICIT, mergeConfig } from './config.js'
 import { createLogger } from './logger.js'
 import { configPath } from './config-dir.js'
 
@@ -38,13 +38,20 @@ export function loadChildConfig(path = configFile()) {
   if (existsSync(path)) {
     fileConfig = JSON.parse(readFileSync(path, 'utf-8'))
   }
-  return mergeConfig({
+  const config = mergeConfig({
     fileConfig,
     defaults: {
       port: 8765,
       noAuth: false,
     },
   })
+  // New supervisors distinguish an explicit launch from a saved-state restart.
+  if (process.env.CHROXY_TOKEN_EXPLICIT !== undefined) {
+    return Object.defineProperty({ ...config }, API_TOKEN_EXPLICIT, {
+      value: process.env.CHROXY_TOKEN_EXPLICIT === '1',
+    })
+  }
+  return config
 }
 
 // Module-level references for drain handler access
