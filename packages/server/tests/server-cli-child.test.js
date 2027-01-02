@@ -1,3 +1,7 @@
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { flushAndDestroy, handleDrain } from '../src/server-cli-child.js'
@@ -96,4 +100,32 @@ describe('final state write deadline', () => {
     assert.equal(await pending, false)
     assert.equal(attempts, 1)
   })
+})
+
+for (const [kind, code, sentence] of [
+  ['contended', 75, dir => `Another Chroxy server is already using this data folder (${dir}). Stop it, then start Chroxy again.`],
+  ['unsupported', 78, dir => `Chroxy can't lock its data folder (${dir}) on this system, so it did not start. The server log has the reason.`],
+  ['error', 74, dir => `Chroxy couldn't open the lock file in ${dir}. Check the folder's permissions and free space.`],
+  ['ordinary', 1, () => 'Fatal error: Error: original error'],
+]) it(`child entry point exits ${code} for ${kind} with the expected text`, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'child-lock-exit-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const url = name => new URL('../src/' + name, import.meta.url).href
+  const result = spawnSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', `
+    import { mock } from 'node:test'
+    import { StateLockRefusal } from ${JSON.stringify(url('state-owner.js'))}
+    mock.module(${JSON.stringify(url('utils/is-entry-point.js'))}, { namedExports: { isEntryPoint: () => true } })
+    mock.module(${JSON.stringify(url('server-cli.js'))}, { namedExports: {
+      startCliServer: async () => { throw ${kind === 'ordinary' ? "new Error('original error')" : `new StateLockRefusal('${kind}', 'private detail')`} }
+    } })
+    await import(${JSON.stringify(url('server-cli-child.js'))})
+  `], { encoding: 'utf8', timeout: 10000, env: { ...process.env, HOME: dir, USERPROFILE: dir, CHROXY_CONFIG_DIR: dir } })
+  assert.equal(result.status, code, result.stderr)
+  const output = result.stdout + result.stderr
+  assert.ok(output.includes(sentence(dir)), output)
+  if (kind !== 'ordinary') {
+    assert.equal(output.includes('private detail'), false)
+    assert.equal(output.includes('Fatal error:'), false)
+    assert.equal(/\n\s+at /.test(output), false)
+  } else assert.ok(/\n\s+at /.test(output), 'ordinary error retains its stack')
 })

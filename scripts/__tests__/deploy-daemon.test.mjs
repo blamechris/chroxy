@@ -28,6 +28,7 @@
  * Exit status: 0 if every case passes, 1 otherwise.
  */
 
+import { createStateLockReceipt, readStateLockWaiting } from '../../packages/server/src/state-lock-receipt.js'
 import { drainStdioAndExit } from '../flush-and-exit.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -42,7 +43,7 @@ import { defaultDeps, deploy, parseArgs, POSTPONE_MAX_MS, REQUEST_SKEW_MS } from
 
 // Every case in this file. Bump it when you add one: a case that vanishes
 // should break the run rather than quietly shrink it.
-const MIN_CASES = 273
+const MIN_CASES = 276
 
 let pass = 0
 let fail = 0
@@ -2594,6 +2595,40 @@ function receipt(env, target, overrides = {}, namePid = 9000) {
   env.waiterPids.add(value.pid)
   return value
 }
+
+await test('B2b: deploy reader accepts the server receipt writer', async () => {
+  const repo = lockRepos()
+  const { env, target } = repo
+  seedAttempt(repo)
+  const receipt = createStateLockReceipt({ dir: env.configDir, pid: 9000, commit: target, kind: 'error', now: () => env.t })
+  env.waiterPids.add(9000)
+  receipt.update('contended')
+  try {
+    eq((await env.run()).outcome, 'waiting-for-lock')
+    eq(mutating(env), [], 'a valid writer receipt must defer without another restart')
+  } finally { receipt.remove() }
+})
+
+for (const action of ['refresh', 'kind change']) await test(`B2b: both readers accept a receipt after a backward clock on ${action}`, async () => {
+  const repo = lockRepos()
+  const { env, target } = repo
+  seedAttempt(repo)
+  let refresh
+  const receipt = createStateLockReceipt({ dir: env.configDir, pid: 9000, commit: target, kind: 'error', now: () => env.t,
+    setRefresh: fn => { refresh = fn }, clearRefresh: () => {} })
+  env.waiterPids.add(9000)
+  try {
+    if (action === 'refresh') receipt.update('contended')
+    env.t -= 60000
+    if (action === 'refresh') refresh()
+    else receipt.update('contended')
+    const r = readIf(env, 'state-lock-waiting.9000.json')
+    assert(Date.parse(r.startedAt) <= Date.parse(r.updatedAt) && Date.parse(r.updatedAt) <= env.t, 'ordered timestamps after clock rollback')
+    eq(readStateLockWaiting(env.configDir, { now: env.t, probe: () => 'alive' }).kind, 'contended')
+    eq((await env.run()).outcome, 'waiting-for-lock')
+    eq(mutating(env), [], 'backward clock must still defer without another restart')
+  } finally { receipt.remove() }
+})
 
 await test('C1b: interrupted signal keeps an atomic attempt and waits instead of accepting the old owner', async () => {
   const repo = lockRepos()

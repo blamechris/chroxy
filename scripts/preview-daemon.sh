@@ -828,7 +828,8 @@ check_state() {
         const {ALLOWED_PERMISSION_MODE_IDS}=await import(pathToFileURL(root+"/packages/server/src/handler-utils.js"))
         modes=new Set([...modes].filter(m=>ALLOWED_PERMISSION_MODE_IDS.has(m)))
       } catch { /* build may not exist yet; never widen the fallback */ }
-      const fixture=fs.realpathSync(smoke+"/fixture"), out={}
+      const fixture=fs.realpathSync(smoke+"/fixture"), states={}
+      const snapshot=expected ? JSON.parse(expected) : null
       const contained=v=>{
         if(typeof v!=="string" || !path.isAbsolute(v) || /[\x00-\x1f\x7f]/.test(v)) fail("expected absolute fixture directory")
         const real=fs.realpathSync(v)
@@ -868,8 +869,11 @@ check_state() {
       }
       for(const name of ["session-state.json","session-state.json.bak"]){
         file=smoke+"/config/"+name; field="JSON"
-        if(!fs.existsSync(file)) continue
-        const state=JSON.parse(fs.readFileSync(file,"utf8"))
+        const bytes=fs.existsSync(file) ? fs.readFileSync(file) : null
+        states[name]=bytes===null ? null : createHash("sha256").update(bytes).digest("hex")
+        if(snapshot && states[name]!==snapshot.states[name]) fail("state changed after validation; aborting without launching")
+        if(bytes===null) continue
+        const state=JSON.parse(bytes.toString("utf8"))
         if(!object(state)) fail("expected state object")
         for(const [k,v] of Object.entries(state)){
           field=k
@@ -878,13 +882,12 @@ check_state() {
         }
         field="sessions"; if(!Array.isArray(state.sessions)) fail("expected array")
         for(const [i,saved] of state.sessions.entries()) session(saved,"sessions["+i+"]")
-        out[name]=state
       }
       // Archive saved entries reach the same restore path as live state. Hash
       // the compressed bytes we checked, then compare the complete post-stop
       // roster just before launch (including later additions/deletions).
       const archiveDir=smoke+"/config/archive", archives={}
-      const prior=expected ? JSON.parse(expected) : null
+      const prior=snapshot?.archives
       const names=fs.existsSync(archiveDir) ? fs.readdirSync(archiveDir).filter(n=>n.endsWith(".json.gz")).sort() : []
       const maxFileBytes=32*1024*1024, maxArchiveBytes=256*1024*1024, maxRecords=2000
       if(names.length>maxRecords){
@@ -922,25 +925,9 @@ check_state() {
       if(prior) for(const name of Object.keys(prior)) if(!(name in archives)){
         file=archiveDir+"/"+name; field="saved"; fail("archive removed after validation; aborting without launching")
       }
-      process.stdout.write(JSON.stringify({states:out,archives}))
+      process.stdout.write(JSON.stringify({states,archives}))
     })().catch(e=>{console.error("preview-daemon: REFUSING restart state: "+file+" field "+field+": "+e.message);process.exit(2)})
   ' "$1" "$2" "$ROOT" "${3:-}" || exit 2
-}
-
-publish_state() {
-  "$NODE_BIN/node" -e '
-    const fs=require("fs"), crypto=require("crypto"), dir=process.argv[1]+"/config/"
-    const {states}=JSON.parse(fs.readFileSync(0,"utf8"))
-    for(const name of ["session-state.json","session-state.json.bak"]){
-      const f=dir+name
-      if(!(name in states)){fs.rmSync(f,{force:true});continue}
-      const tmp=f+"."+crypto.randomBytes(16).toString("hex")
-      try {
-        fs.writeFileSync(tmp,JSON.stringify(states[name])+"\n",{mode:0o600,flag:"wx"})
-        fs.renameSync(tmp,f)
-      } finally {if(fs.existsSync(tmp))fs.unlinkSync(tmp)}
-    }
-  ' "$1"
 }
 
 cmd_restart() {
@@ -952,7 +939,7 @@ cmd_restart() {
 }
 
 cmd_start() {
-  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' validated_state='' archive_snapshot='' old_pid='' listener='' caller_umask
+  local expect_head='' head parent smoke port token cfg log pid timeout cli rc deadline patch='' stub_port='' stub_acp=0 acp_fixture='' validated_config='' state_snapshot='' old_pid='' listener='' caller_umask
   caller_umask="$(umask)"
   umask 077
   while [ $# -gt 0 ]; do
@@ -982,7 +969,7 @@ cmd_start() {
     acquire_lock "$smoke"
     guard_removable "$smoke" 2
     validated_config="$(check_patch "$smoke/config/config.json" restart "$smoke")" || exit 2
-    validated_state="$(check_state "$smoke" "$validated_config")" || exit 2
+    state_snapshot="$(check_state "$smoke" "$validated_config")" || exit 2
     # A valid override may name our own listener, which stop will free. Any
     # other occupied port must be refused while the old preview is still healthy.
     old_pid="$(rec "$smoke" pid)"
@@ -1038,11 +1025,9 @@ cmd_start() {
     guard_removable "$smoke" 2
     # The daemon may save and exit before we even sample its PID. Always read
     # its final state and shutdown archive drain after stop confirms it is gone.
-    validated_state="$(check_state "$smoke" "$validated_config")" \
+    state_snapshot="$(check_state "$smoke" "$validated_config")" \
       || die "post-stop state validation failed; aborting without launching" 2
-    archive_snapshot="$("$NODE_BIN/node" -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0,"utf8")).archives))' <<<"$validated_state")" || exit 2
     SMOKE_G="$smoke"
-    publish_state "$smoke" <<<"$validated_state" || die "could not publish validated session state" 1
   fi
   # From here on, anything that goes wrong or interrupts us removes the scratch
   # dir for a fresh start, and stops the daemon we launched. Restart retains state.
@@ -1154,7 +1139,7 @@ cmd_start() {
   exec 3>"$log" || die "cannot open preview log" 1
   verify_creation "$smoke"
   if [ -n "$RESTART_DIR" ]; then
-    check_state "$smoke" "$validated_config" "$archive_snapshot" >/dev/null || exit 2
+    check_state "$smoke" "$validated_config" "$state_snapshot" >/dev/null || exit 2
   fi
   # The allowlist. `env -i` empties the environment; only these names exist in
   # the daemon. Do NOT turn this into an `env -u` denylist (#8305).

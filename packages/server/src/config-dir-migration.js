@@ -50,6 +50,17 @@ import { writeFileRestricted } from './platform.js'
  */
 export const EPHEMERAL_ENTRIES = new Set(['supervisor.pid', 'update.lock'])
 
+// Names the lock, its waiting receipts and the state writer generate, exactly.
+const EPHEMERAL_NAMES = [
+  /^session-state\.lock(?:-journal|-wal|-shm)?$/,
+  /^state-lock-waiting\.[1-9][0-9]*\.json(?:\.tmp-[a-f0-9]{16})?$/,
+  /^session-state\.json\.tmp-[0-9]+(?:-async)?$/,
+]
+
+export function isEphemeralEntry(name) {
+  return EPHEMERAL_ENTRIES.has(name) || EPHEMERAL_NAMES.some(pattern => pattern.test(name))
+}
+
 /**
  * The two entries whose absence is actively destructive rather than merely
  * inconvenient, plus the credential store.
@@ -105,7 +116,7 @@ export function detectStrandedState({ source = defaultConfigDir(), target = conf
   }
 
   for (const name of entries) {
-    if (EPHEMERAL_ENTRIES.has(name)) continue
+    if (isEphemeralEntry(name)) continue
     if (!existsSync(join(target, name))) result.stranded.push(name)
   }
   result.stranded.sort()

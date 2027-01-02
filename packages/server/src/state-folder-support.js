@@ -33,6 +33,14 @@ function classifyMount(dir, output) {
   return unknown(`Unverified filesystem (${type})`)
 }
 
+async function existingParent(dir, probe) {
+  for (let current = dir; ; current = path.dirname(current)) {
+    try { return await probe(current) } catch (error) {
+      if (error.code !== 'ENOENT' || current === path.dirname(current)) throw error
+    }
+  }
+}
+
 // Built-ins only: this module also runs inside the state keeper.
 export async function classifyFolder(dir, { platform = process.platform, mount = readMount, statfs = readStatfs, realpath = readRealpath, timeoutMs = 2000 } = {}) {
   const controller = new AbortController()
@@ -47,11 +55,11 @@ export async function classifyFolder(dir, { platform = process.platform, mount =
             : unknown('Windows filesystem has not been verified')
         }
         if (platform === 'darwin') {
-          const [target, mounts] = await Promise.all([realpath(dir), mount({ signal: controller.signal, timeoutMs: limit })])
+          const [target, mounts] = await Promise.all([existingParent(dir, realpath), mount({ signal: controller.signal, timeoutMs: limit })])
           return classifyMount(target, mounts)
         }
         if (platform === 'linux') {
-          const { type } = await statfs(dir)
+          const { type } = await existingParent(dir, statfs)
           const number = typeof type === 'bigint' ? Number(type) : type
           if (NETWORK_TYPES.has(number)) return { supported: false, reason: 'Network filesystem (statfs)' }
           if (LOCAL_TYPES.has(number)) return { supported: true, reason: 'Local filesystem (statfs)' }

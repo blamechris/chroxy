@@ -19,7 +19,9 @@ import { existsSync, readFileSync } from 'fs'
 import { isEntryPoint } from './utils/is-entry-point.js'
 import { API_TOKEN_EXPLICIT, mergeConfig } from './config.js'
 import { createLogger } from './logger.js'
-import { configPath } from './config-dir.js'
+import { configDir, configPath } from './config-dir.js'
+import { StateLockRefusal } from './state-owner.js'
+import { formatStateLockRefusal } from './daemon-exit-codes.js'
 
 const log = createLogger('child')
 
@@ -220,6 +222,10 @@ if (isModuleEntryPoint) {
   })
 
   main().catch((err) => {
+    if (err instanceof StateLockRefusal) {
+      log.error(formatStateLockRefusal(err.exitCode, configDir()))
+      process.exit(err.exitCode)
+    }
     log.error(`Fatal error: ${err?.stack || err}`)
     process.exit(1)
   })

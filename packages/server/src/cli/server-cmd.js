@@ -8,6 +8,9 @@ import { parseTunnelArg } from '../tunnel/index.js'
 import { runDoctorChecks } from '../doctor.js'
 import { resolveBinaryProvenanceMode, isBinarySignatureGateEnabled } from '../config.js'
 import { resolveDaemonDefaultProvider } from '../providers.js'
+import { configDir } from '../config-dir.js'
+import { StateLockRefusal } from '../state-owner.js'
+import { formatStateLockRefusal } from '../daemon-exit-codes.js'
 
 export function registerServerCommands(program) {
   const startCmd = program
@@ -126,12 +129,18 @@ export function registerServerCommands(program) {
         && options.supervisor !== false
         && process.env.CHROXY_SUPERVISED !== '1'
 
-      if (useSupervisor) {
-        const { startSupervisor } = await import('../supervisor.js')
-        await startSupervisor(config)
-      } else {
-        const { startCliServer } = await import('../server-cli.js')
-        await startCliServer(config)
+      try {
+        if (useSupervisor) {
+          const { startSupervisor } = await import('../supervisor.js')
+          await startSupervisor(config)
+        } else {
+          const { startCliServer } = await import('../server-cli.js')
+          await startCliServer(config)
+        }
+      } catch (err) {
+        if (!(err instanceof StateLockRefusal)) throw err
+        console.error(formatStateLockRefusal(err.exitCode, configDir()))
+        process.exit(err.exitCode)
       }
     })
 
@@ -151,12 +160,18 @@ export function registerServerCommands(program) {
         process.exit(1)
       }
 
-      if (process.env.CHROXY_SUPERVISED === '1') {
-        const { startCliServer } = await import('../server-cli.js')
-        await startCliServer(config)
-      } else {
-        const { startSupervisor } = await import('../supervisor.js')
-        await startSupervisor(config)
+      try {
+        if (process.env.CHROXY_SUPERVISED === '1') {
+          const { startCliServer } = await import('../server-cli.js')
+          await startCliServer(config)
+        } else {
+          const { startSupervisor } = await import('../supervisor.js')
+          await startSupervisor(config)
+        }
+      } catch (err) {
+        if (!(err instanceof StateLockRefusal)) throw err
+        console.error(formatStateLockRefusal(err.exitCode, configDir()))
+        process.exit(err.exitCode)
       }
     })
 }

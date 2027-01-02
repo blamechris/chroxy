@@ -18,7 +18,7 @@ export function registerDoctorCommand(program) {
       const providers = options.provider
         ? options.provider.split(',').map(s => s.trim()).filter(Boolean)
         : undefined
-      const result = await runDoctorChecks({ port, portProblem, configFilePath: options.config, providers, checkUserLevelHook: true, includeServiceRuntime: true })
+      const result = await runDoctorChecks({ port, portProblem, configFilePath: options.config, providers, checkUserLevelHook: true, includeServiceRuntime: true, includeDataFolderLock: true })
       const { checks, passed } = result
 
       console.log('\nChroxy Doctor\n')

@@ -36,6 +36,7 @@ import {
   assertChroxyTreeReady,
 } from '../src/service.js'
 import { statSync } from 'fs'
+import { createStateLockReceipt } from '../src/state-lock-receipt.js'
 import { satisfiesNodeRange } from '../src/node-runtime-range.js'
 
 const passingProbe = ({ exe }) => ({ ok: true, exe, code: 'ok', version: 'v22.13.0' })
@@ -1125,6 +1126,40 @@ describe('service', () => {
   })
 
   describe('getServiceStatus()', () => {
+    for (const kind of ['contended', 'unsupported', 'error']) {
+      it(`returns a live ${kind} waiter even without a published PID`, t => {
+        const dir = mkdtempSync(join(tmpdir(), 'chroxy-wait-status-'))
+        t.after(() => rmSync(dir, { recursive: true, force: true }))
+        saveServiceState({ installed: true }, dir)
+        const receipt = createStateLockReceipt({ dir, kind: 'error', commit: null })
+        t.after(receipt.remove)
+        receipt.update(kind)
+        const status = getServiceStatus({ configDir: dir })
+        assert.equal(status.running, false)
+        assert.equal(status.pid, null)
+        assert.equal(status.waiting.pid, process.pid)
+        assert.equal(status.waiting.kind, kind)
+        assert.ok(Number.isFinite(Date.parse(status.waiting.since)))
+        receipt.remove()
+        assert.equal(getServiceStatus({ configDir: dir }).waiting, null)
+      })
+    }
+
+    for (const connection of ['matching', 'foreign', 'malformed', 'missing']) {
+      it(`only a matching ready connection hides receipts (${connection})`, t => {
+        const dir = mkdtempSync(join(tmpdir(), 'chroxy-serving-status-'))
+        t.after(() => rmSync(dir, { recursive: true, force: true }))
+        saveServiceState({ installed: true }, dir)
+        writeFileSync(join(dir, 'supervisor.pid'), String(process.pid))
+        if (connection !== 'missing') writeFileSync(join(dir, 'connection.json'), connection === 'malformed' ? '{' : JSON.stringify({ pid: connection === 'matching' ? process.pid : 123 }))
+        const receipt = createStateLockReceipt({ dir, kind: 'error', commit: null })
+        t.after(receipt.remove)
+        const status = getServiceStatus({ configDir: dir })
+        assert.equal(status.running, true)
+        assert.equal(status.waiting === null, connection === 'matching')
+      })
+    }
+
     it('returns not installed when no state file', () => {
       const dir = mkdtempSync(join(tmpdir(), 'chroxy-status-'))
       try {

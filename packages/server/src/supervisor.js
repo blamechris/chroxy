@@ -18,7 +18,7 @@ import { NON_TERMINAL_PAIRING_NOTE, maskToken, urlForNonTerminal } from './serve
 import { PushManager } from './push.js'
 import { configDir, configPath } from './config-dir.js'
 import { checkRollbackTarget } from './state-lock-protocol.js'
-import { DAEMON_EXIT_LOCKED, DAEMON_EXIT_UNSUPPORTED, DAEMON_EXIT_LOCK_ERROR } from './daemon-exit-codes.js'
+import { formatStateLockRefusal } from './daemon-exit-codes.js'
 import { ISOLATED_GIT_ERROR } from './session-isolation.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
@@ -805,12 +805,7 @@ export class Supervisor extends EventEmitter {
 
         this._log.info(`Server child exited (code ${code}, signal ${signal})`)
         if (!wasReady && !signal) {
-          const dir = configDir()
-          const message = {
-            [DAEMON_EXIT_LOCKED]: `Another Chroxy server is already using this data folder (${dir}). Stop it, then start Chroxy again.`,
-            [DAEMON_EXIT_UNSUPPORTED]: `Chroxy can't lock its data folder (${dir}) on this system, so it did not start. The server log has the reason.`,
-            [DAEMON_EXIT_LOCK_ERROR]: `Chroxy couldn't open the lock file in ${dir}. Check the folder's permissions and free space.`,
-          }[code]
+          const message = formatStateLockRefusal(code, configDir())
           if (message) {
             this._shuttingDown = true
             this._log.error(message)

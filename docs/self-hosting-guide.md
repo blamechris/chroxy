@@ -34,7 +34,17 @@ The server prints a QR code. Scan it with the Chroxy app to connect.
 The keeper/client toolkit for exclusive state ownership is present but is not
 connected to ordinary server startup yet (Refs #10318). Continue to run only one
 server per data folder. Installing this toolkit does not lock a running server's
-folder, change migration behavior or create waiting receipts or a protocol file.
+folder or create waiting receipts or a protocol file. Service status and start
+recognize live waiting receipts, and the receipt writer is available for the
+later startup integration. Without a receipt, service output is unchanged.
+`chroxy doctor` reports a **Data folder lock support** check: a known local filesystem
+passes outside containers; containers, network filesystems and unverified
+filesystems warn with the reason. The check creates no folder or lock file and
+completes within two seconds, including when the data
+folder does not exist yet. It classifies the nearest existing parent in that case.
+Config-directory migration skips lock files, waiting receipts and temporary files;
+it does not yet take locks. Preview restarts leave the two state files untouched
+and refuse to launch if either changes after validation.
 
 When explicitly acquired by a caller, the keeper holds the folder's SQLite lock
 and writes only `session-state.json`, `session-state.json.bak` and their temporary
@@ -119,6 +129,11 @@ Then open `http://localhost:8765/dashboard?token=<the token from the logs>`
 (the entrypoint auto-generates and logs an `API_TOKEN` prefix on first start;
 the full token is written to `~/.chroxy/config.json` inside the `chroxy-data`
 volume, or pass your own with `-e API_TOKEN=...`).
+
+The Docker entrypoint rewrites `config.json` from its environment before starting
+the server. A second container sharing the volume can therefore change that
+configuration even before its server starts. Configuration is outside the
+state-family ownership toolkit's guarantee; use one server per data volume.
 
 The image sets `CHROXY_PROVIDER=claude-sdk` explicitly. That is also the
 daemon's own default since #8266, so the `ENV` now pins the image against a
