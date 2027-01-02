@@ -327,7 +327,7 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
   })
 
   describe('principal access requires file-backed logging', () => {
-    it('with file logging off (checked at boot): the token is refused with audit_unavailable; no grant path exists', async () => {
+    it('with file logging off (checked at boot): the token is refused with audit_unavailable', async () => {
       const b = await boot({ logging: false })
       assert.equal(getAuditLogPath(), null)
       const c = await open(b.port, { token: b.tokens[0] })
@@ -350,12 +350,15 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
       await authOk(await open(b.port, { token: b.tokens[0] }))
     })
 
-    it('grant still refuses from the daemon', async () => {
+    it('grant still refuses every future tier from the daemon', async () => {
       const b = await boot()
       const { admin } = await adminAndPrincipals(b)
-      const r = await ask(admin, { type: 'principal_admin_grant', label: 'newbie', scope: 'observe', sessionIds: ['sess-1'], ttlMs: 60_000 })
-      assert.equal(r.code, 'PRINCIPALS_NOT_ENABLED')
-      assert.equal(r.message, 'agent principals not yet enabled')
+      for (const scope of ['steer', 'drive', 'answer', 'work', 'message', 'decline']) {
+        const r = await ask(admin, { type: 'principal_admin_grant', label: 'newbie', scope, sessionIds: ['sess-1'], ttlMs: 60_000 })
+        assert.equal(r.ok, false)
+        assert.equal(r.code, 'BAD_SCOPE')
+      }
+      assert.equal(b.store.list().principals.length, 2)
     })
   })
 

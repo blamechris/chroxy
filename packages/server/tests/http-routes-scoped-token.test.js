@@ -143,7 +143,8 @@ describe('HTTP routes and a session-scoped bearer token', () => {
       'http-routes.js:allowScoped': 1,
       'ws-server.js:_validateBearerAuth': 2,
       'ws-server.js:allowScoped': 4,
-      'ws-server.js:_isTokenValid': 6,
+      // The no-sign-in reply skips a recognized owner token.
+      'ws-server.js:_isTokenValid': 7,
       'ws-server.js:_isSessionScopedToken': 4,
     }
     assert.deepEqual(Object.fromEntries([...refs].sort()), reviewed)

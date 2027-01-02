@@ -47,8 +47,10 @@ describe('registration and classification', () => {
 describe('the gate is the first statement: every non-strict-primary caller is refused and nothing else is read', () => {
   const cases = {
     'a paired (non-primary) client': host({ isPrimaryToken: false }),
+    'a pairing credential carrying a primary flag': host({ pairingCredential: 'paired-fixture' }),
     'a client with no primary flag': host({ isPrimaryToken: undefined }),
     'a session-bound primary': host({ boundSessionId: 'sess-1' }),
+    'a primary with an empty-string binding': host({ boundSessionId: '' }),
     'a principal that somehow holds isPrimaryToken': host({ principal: { principalId: 'p' } }),
     'a principal with the sentinel': host({ isPrimaryToken: false, principal: {}, boundSessionId: PRINCIPAL_BINDING_SENTINEL }),
     'a primary over a proxy-hinted upgrade': host({ _upgradeReq: { socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': '1.2.3.4' } } }),
@@ -88,13 +90,24 @@ describe('the gate is the first statement: every non-strict-primary caller is re
   })
 })
 
-describe('grant refuses from the handler itself', () => {
-  it('replies not-yet-enabled and calls nothing', async () => {
-    const { sent, touched } = await call('principal_admin_grant', host(), { principalStore: { grant: () => { throw new Error('minted') } } })
-    assert.equal(sent[0].ok, false)
-    assert.equal(sent[0].code, 'PRINCIPALS_NOT_ENABLED')
-    assert.equal(sent[0].message, 'agent principals not yet enabled')
-    assert.deepEqual(touched, [])
+describe('grant keeps future tiers disabled from the handler itself', () => {
+  it('refuses every future tier before reading the store', async () => {
+    for (const scope of ['steer', 'drive', 'answer', 'work', 'message', 'decline', 'unknown', undefined]) {
+      const sent = []
+      let storeReads = 0
+      const ctx = {
+        transport: { send: (_ws, message) => sent.push(message) },
+        services: {
+          authRequired: true,
+          principalAuditor: { outcome() {} },
+          get principalStore() { storeReads++; throw new Error('read the store') },
+        },
+      }
+      await principalAdminHandlers.principal_admin_grant({}, host(), { type: 'principal_admin_grant', ...MSG, scope }, ctx)
+      assert.equal(sent[0].ok, false)
+      assert.equal(sent[0].code, process.platform === 'win32' ? 'WINDOWS_UNSUPPORTED' : 'BAD_SCOPE')
+      assert.equal(storeReads, 0)
+    }
   })
 })
 

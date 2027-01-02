@@ -522,6 +522,7 @@ function grantCovers(constraints, sessionId, opts) {
     if (typeof root !== 'string' || root.length === 0) return false
     try {
       const resolvedRoot = realpath(root)
+      if (resolvedRoot !== root) return false
       return directories.some((dir) => underRoot(resolvedRoot, dir))
     } catch {
       return false
@@ -697,7 +698,7 @@ export const PRINCIPAL_OUTGOING_ALLOWED = Object.freeze({
   principal_pending_permissions_result: Object.freeze(['type', 'requestId', 'generatedAt', 'permissions', 'truncated']),
   // The session roster snapshot (S5). Like the two above it has no top-level session: every
   // row it lists is checked against the grant and rebuilt from the whitelists below.
-  principal_sessions_snapshot_result: Object.freeze(['type', 'requestId', 'generatedAt', 'sessions', 'truncated']),
+  principal_sessions_snapshot_result: Object.freeze(['type', 'requestId', 'generatedAt', 'sessions', 'truncated', 'principal']),
 })
 
 /**
@@ -870,7 +871,7 @@ export const PRINCIPAL_OUTGOING_DENIED = Object.freeze([
   'pair_pending', 'pair_request_pending', 'pair_resolved', 'pair_result', 'pairing_refreshed',
   'permission_audit_result', 'permission_expired', 'permission_input', 'permission_mode_changed',
   'permission_outcome', 'permission_request', 'permission_resolved', 'permission_rules_updated',
-  'plan_ready', 'plan_started', 'primary_changed', 'principal_admin_result', 'prompt_evaluator_changed',
+  'plan_ready', 'plan_started', 'primary_changed', 'principal_admin_result', 'principal_created', 'prompt_evaluator_changed',
   'prompt_evaluator_skip_pattern_changed', 'provider_list', 'provider_runtime_info', 'push_token_error',
   'references_result', 'repo_events_delta', 'repo_events_snapshot', 'repo_list',
   'repo_runtime_config_snapshot', 'restore_archived_session_result', 'result',
@@ -1062,6 +1063,16 @@ export function frameForPrincipal(client, message, opts = {}) {
         if (rows !== undefined) rebuilt.sessions = rows.map((row) => ({
           ...rebuildSessionRow(row), name: opts.sessionName?.(row.sessionId) ?? NEUTRAL_SESSION_NAME,
         }))
+      } else if (field === 'principal') {
+        // Identity metadata belongs to this connection, never a producer-supplied object.
+        rebuilt.principal = {}
+        for (const key of ['principalId', 'label', 'tier', 'scope', 'expiresAt']) {
+          if (Object.hasOwn(client.principal, key)) rebuilt.principal[key] = cloneField(client.principal[key])
+        }
+        rebuilt.principal.constraints = {}
+        for (const key of ['sessionIds', 'cwdRoots', 'providers', 'models']) {
+          if (Array.isArray(client.principal.constraints?.[key])) rebuilt.principal.constraints[key] = [...client.principal.constraints[key]]
+        }
       } else if (Object.hasOwn(message, field)) rebuilt[field] = cloneField(message[field])
     }
     return withoutBindingValue(client, rebuilt)

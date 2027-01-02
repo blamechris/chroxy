@@ -8,8 +8,8 @@
  * a principal are all refused, and every other gate in this module sits behind that one.
  * The daemon is the only writer of the principal store; the CLI asks the daemon.
  *
- * `grant` REFUSES ("agent principals not yet enabled") throughout the observe groundwork
- * (§12). There is no mint path behind the refusal.
+ * `grant` creates only Watch sign-ins after validation and an activity attempt,
+ * token-file publication and durable hash-only store insertion.
  *
  * `revoke` and `disable` follow the §10.2 order: flip in memory, persist durably (file
  * fsync, rename, directory fsync), acknowledge, then end the affected principals'
@@ -22,8 +22,14 @@
  */
 import { createLogger } from '../logger.js'
 import { isLoopbackPeer } from '../connection-locality.js'
-import { PRINCIPALS_NOT_ENABLED_MESSAGE, PRINCIPAL_LABEL_PATTERN } from '../principal-store.js'
+import { buildPrincipalEntry, hashPrincipalToken, PRINCIPAL_LABEL_PATTERN } from '../principal-store.js'
 import { principalAuditor } from '../principal-audit.js'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { dirname } from 'node:path'
+import { PRINCIPAL_TOKEN_PREFIX } from '../principal-token.js'
+import { validatePrincipalFolders, inspectPrincipalTokenTarget, writePrincipalTokenFile, removePrincipalTokenFile, cleanupPrincipalTokenTemps } from '../principal-token-file.js'
+import { printableAuditField } from '../principal-audit-reader.js'
+import { validatePrincipalDisplay } from '../principal-display.js'
 
 const log = createLogger('principal-admin')
 
@@ -38,18 +44,85 @@ function reply(ws, ctx, msg, op, fields) {
 
 /** The strict-primary, unbound, non-principal, loopback gate. True when the caller may proceed. */
 function mayAdminister(client) {
-  return client?.isPrimaryToken === true && !client.boundSessionId && !client.principal &&
+  return client?.isPrimaryToken === true && client.boundSessionId == null && !client.principal && !client.pairingCredential &&
     isLoopbackPeer(client._upgradeReq)
 }
 
 function refuseUnauthorized(ws, client, msg, ctx, op) {
+  if (op === 'grant' && client?.authDisabled === true) {
+    reply(ws, ctx, msg, op, { ok: false, code: 'AUTH_DISABLED', message: 'This server runs without sign-in. Agent limits do not apply here.' })
+    return
+  }
   log.warn(`Denied ${op} from ${client?.id ?? 'a client'} (NOT_AUTHORIZED)`)
   reply(ws, ctx, msg, op, { ok: false, code: 'NOT_AUTHORIZED', message: 'Managing agent principals requires the primary token from this machine.' })
 }
 
 function handlePrincipalAdminGrant(ws, client, msg, ctx) {
   if (!mayAdminister(client)) return refuseUnauthorized(ws, client, msg, ctx, 'grant')
-  reply(ws, ctx, msg, 'grant', { ok: false, code: 'PRINCIPALS_NOT_ENABLED', message: PRINCIPALS_NOT_ENABLED_MESSAGE })
+  if (client._upgradeReq.headers?.origin !== undefined) return refuseUnauthorized(ws, client, msg, ctx, 'grant')
+  const auditor = auditorOf(ctx)
+  // Only validated label syntax enters activity records; never arbitrary request fields.
+  const descriptor = { action: 'grant' }
+  const fail = (code, message, fields = {}) => {
+    auditor.outcome(null, descriptor, 'failed', code)
+    reply(ws, ctx, msg, 'grant', { ok: false, code, message, ...fields })
+  }
+  if (ctx.services?.authRequired !== true) return fail('AUTH_DISABLED', 'This server runs without sign-in. Agent limits do not apply here.')
+  if (process.platform === 'win32') return fail('WINDOWS_UNSUPPORTED', 'Agent sign-in creation is not supported on Windows.')
+  if (msg.scope !== 'observe') return fail('BAD_SCOPE', 'Only Watch (observe) sign-ins can be created.')
+  const store = ctx.services?.principalStore
+  if (!store) return fail('UNAVAILABLE', 'The agent sign-in store is unavailable.')
+  const configDir = dirname(store.path)
+  cleanupPrincipalTokenTemps(configDir)
+  let built
+  try {
+    const health = store.refresh()
+    if (!health.ok) return fail('STORE_INVALID', 'The agent sign-in store is damaged. Restore it before creating a sign-in.')
+    if (!store.brakes || store.brakes.killSwitch.isDisabled(msg.label)) return fail('AGENTS_DISABLED', 'Agents are turned off for this label or for the whole server.')
+    if (store.brakes.auditAvailable() !== true) return fail('AUDIT_UNAVAILABLE', 'Agent activity cannot be recorded.')
+    for (const id of Array.isArray(msg.sessionIds) ? msg.sessionIds : []) validatePrincipalDisplay(id)
+    const cwdRoots = validatePrincipalFolders(msg.cwdRoots ?? [], { configDir, requireCanonical: true })
+    const req = { label: msg.label, scope: msg.scope, constraints: { cwdRoots, sessionIds: msg.sessionIds ?? [] }, ttlMs: msg.ttlMs }
+    // Validate without generating a credential or publishing any state.
+    built = buildPrincipalEntry(req, { tokenHash: '0'.repeat(64), principalId: randomUUID(), now: store.nextStamp() })
+    if (!built.ok) return fail(built.code, built.message)
+    for (const id of built.entry.constraints.sessionIds ?? []) {
+      if (!ctx.sessions?.sessionManager?.getSession(id)) return fail('SESSION_NOT_FOUND', `No session has the id ${JSON.stringify(printableAuditField(id))}.`)
+    }
+    const admission = store.validateGrant(built.entry)
+    if (!admission.ok) return fail(admission.code, admission.message)
+    descriptor.label = built.entry.label
+    inspectPrincipalTokenTarget(configDir, built.entry.label, store)
+  } catch (e) {
+    return fail(e.code || 'GRANT_FAILED', e.code ? e.message : 'The sign-in request could not be validated.')
+  }
+  if (auditor.attempt(null, descriptor).ok !== true) return fail('AUDIT_UNAVAILABLE', 'Agent activity cannot be recorded.')
+  // Sole synchronous writer: no await between validation, file publication and commit.
+  const token = `${PRINCIPAL_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`
+  built.entry.tokenHash = hashPrincipalToken(token)
+  const failCreation = (code, message) => {
+    const tokenFileRemoval = removePrincipalTokenFile(configDir, built.entry)
+    const cleanup = tokenFileRemoval === 'failed'
+      ? `The token file remains or could not be checked. Delete ${built.entry.label}.token from the agents folder.`
+      : 'No token file for this sign-in remains.'
+    return fail(code, `${message} ${cleanup} If the label still shows in chroxy agent list after a server restart, revoke it.`, { tokenFileRemoval })
+  }
+  let tokenFile
+  let result
+  try {
+    tokenFile = writePrincipalTokenFile(configDir, built.entry.label, token, store)
+    result = store.grant(built.entry)
+  } catch {
+    return failCreation('TOKEN_FILE_WRITE_FAILED', 'The sign-in could not be written.')
+  }
+  if (!result.ok) {
+    return failCreation(result.code, result.message)
+  }
+  auditor.outcome(result.principal, descriptor, 'created', 'durable')
+  reply(ws, ctx, msg, 'grant', { ok: true, principalId: built.entry.principalId, tokenFile, cwdRoots: built.entry.constraints.cwdRoots, expiresAt: built.entry.expiresAt })
+  const notice = { type: 'principal_created', label: built.entry.label, scope: 'observe', cwdCount: built.entry.constraints.cwdRoots.length, sessionCount: built.entry.constraints.sessionIds.length, expiresAt: built.entry.expiresAt }
+  ctx.transport.broadcast?.(notice, (c) => !c.principal && c.boundSessionId == null && (c.isPrimaryToken === true || c.pairingCredential != null))
+  log.info(`New agent sign-in: ${built.entry.label}, Watch, ${notice.cwdCount} folder(s), ${notice.sessionCount} session(s), until ${new Date(notice.expiresAt).toISOString()}`)
 }
 
 function handlePrincipalAdminList(ws, client, msg, ctx) {
@@ -95,6 +168,8 @@ function handlePrincipalAdminRevoke(ws, client, msg, ctx) {
     principalId: out.principalId,
     alreadyRevoked: out.alreadyRevoked,
     durable: out.durable,
+    tokenFileRemoved: out.tokenFileRemoved,
+    tokenFileRemoval: out.tokenFileRemoval,
     ...(out.durable ? {} : { message: 'Revoked in this process but NOT durable: a restart before a successful write can revive it. Revoke again once the store is writable.' }),
   })
   // The revoke is acknowledged; now cut the principal's connections.

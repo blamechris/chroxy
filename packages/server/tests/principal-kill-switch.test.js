@@ -351,8 +351,16 @@ describe('the store brakes: state() is the one choke point', () => {
     assert.equal(brakes.auditAvailable(), false, 'no file logging in this process: principal access would be refused')
   })
 
-  it('grant still refuses', () => {
-    const store = new PrincipalStore({ path: '/nonexistent/p.json' })
-    assert.throws(() => store.grant(), /agent principals not yet enabled/)
+  it('grant still independently refuses all future tiers', () => {
+    const d = fresh()
+    try {
+      const store = new PrincipalStore({ path: d.storePath })
+      for (const scope of ['steer', 'drive', 'answer', 'work', 'message', 'decline', undefined]) {
+        const result = store.grant({ scope, tier: scope })
+        assert.equal(result.ok, false)
+        assert.equal(result.code, 'BAD_SCOPE')
+      }
+      assert.equal(existsSync(d.storePath), false)
+    } finally { d.cleanup() }
   })
 })

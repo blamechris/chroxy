@@ -258,6 +258,10 @@ function evaluatorPendingFor(ctx) {
  * `principal_pending_permissions`.
  */
 function handlePrincipalSessionsSnapshot(ws, client, msg, ctx) {
+  if (client?.authDisabled === true) {
+    ctx.transport.send(ws, { type: 'error', requestId: msg.requestId, code: 'AUTH_DISABLED', message: 'This server runs without sign-in. Agent limits do not apply here.' })
+    return
+  }
   if (!isPrincipalClient(client)) return refuseNonPrincipal(ws, msg, ctx)
   const ids = resolveSnapshotSessionIds(ws, client, msg, ctx)
   if (ids === null) return
@@ -274,6 +278,14 @@ function handlePrincipalSessionsSnapshot(ws, client, msg, ctx) {
     generatedAt: snapshot.generatedAt,
     sessions: snapshot.sessions,
     truncated: snapshot.truncated,
+    principal: {
+      principalId: client.principal.principalId,
+      label: client.principal.label,
+      tier: client.principal.tier,
+      scope: client.principal.scope,
+      constraints: client.principal.constraints,
+      expiresAt: client.principal.expiresAt,
+    },
   })
 }
 

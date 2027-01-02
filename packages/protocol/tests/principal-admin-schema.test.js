@@ -2,7 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   PrincipalAdminGrantSchema, PrincipalAdminListSchema, PrincipalAdminRevokeSchema, PrincipalAdminDisableSchema, PrincipalAdminEnableSchema, ClientMessageSchema,
-  ServerPrincipalAdminResultSchema,
+  ServerPrincipalAdminResultSchema, ServerPrincipalCreatedSchema,
 } from '../src/schemas/index.ts'
 
 describe('principal_admin_* client schemas (#9116)', () => {
@@ -63,6 +63,14 @@ describe('principal_admin_result server schema (#9116)', () => {
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, op: 'grant', ok: false, code: 'PRINCIPALS_NOT_ENABLED', message: 'agent principals not yet enabled' }).success, true)
   })
 
+  it('keeps each token file cleanup status and refuses unknown statuses', () => {
+    const base = { type: 'principal_admin_result', requestId: null, op: 'revoke', ok: true }
+    for (const tokenFileRemoval of ['removed', 'absent', 'failed']) {
+      assert.equal(ServerPrincipalAdminResultSchema.parse({ ...base, tokenFileRemoval }).tokenFileRemoval, tokenFileRemoval)
+    }
+    assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, tokenFileRemoval: 'unknown' }).success, false)
+  })
+
   it('accepts audit_unavailable in a listed credential state', () => {
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ type: 'principal_admin_result', requestId: null, op: 'list', ok: true, principals: [{ ...entry, state: 'audit_unavailable' }] }).success, true)
   })
@@ -73,5 +81,28 @@ describe('principal_admin_result server schema (#9116)', () => {
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, op: 'list', principals: [{ ...entry, state: 'zombie' }] }).success, false)
     assert.equal('token' in ServerPrincipalAdminResultSchema.shape, false)
     assert.equal('tokenHash' in ServerPrincipalAdminResultSchema.shape.principals.unwrap().element.shape, false)
+  })
+})
+
+
+describe('principal_created owner notice', () => {
+  const notice = { type: 'principal_created', label: 'codex', scope: 'observe', cwdCount: 1, sessionCount: 0, expiresAt: 1_800_000_000_000 }
+  it('accepts bounded notice fields and ignores unknown fields', () => {
+    assert.equal(ServerPrincipalCreatedSchema.safeParse({ ...notice, future: 'ignored' }).success, true)
+    assert.equal('token' in ServerPrincipalCreatedSchema.shape, false)
+    assert.equal('cwdRoots' in ServerPrincipalCreatedSchema.shape, false)
+  })
+  it('refuses malformed labels, levels, counts and end dates', () => {
+    for (const patch of [{ label: '../codex' }, { scope: 'drive' }, { cwdCount: -1 }, { sessionCount: 1.5 }, { expiresAt: -1 }]) {
+      assert.equal(ServerPrincipalCreatedSchema.safeParse({ ...notice, ...patch }).success, false)
+    }
+  })
+  it('models the confirmed folders and token-file removal result without a token', () => {
+    const receipt = { type: 'principal_admin_result', requestId: 'r', op: 'grant', ok: true, tokenFile: '/tmp/agents/codex.token', cwdRoots: ['/confirmed'], tokenFileRemoved: false, expiresAt: 1_800_000_000_000 }
+    const parsed = ServerPrincipalAdminResultSchema.parse(receipt)
+    assert.equal(parsed.tokenFile, receipt.tokenFile)
+    assert.equal(parsed.expiresAt, receipt.expiresAt)
+    assert.deepEqual(parsed.cwdRoots, receipt.cwdRoots)
+    assert.equal(parsed.tokenFileRemoved, false)
   })
 })

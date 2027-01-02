@@ -92,6 +92,7 @@
  * @property {object|null} daemonUpdate - #8331 DaemonUpdateStatus (pending-update banner + restart-now / postpone request files); null when not wired.
  * @property {object} principalAuditor - Principal sign-in, refusal and read audit writer.
  * @property {object|null} principalStore - #9116: the agent-principal store (principal-store.js) behind the strict-primary `principal_admin_*` handlers. Null where none was built.
+ * @property {boolean} authRequired - Whether sign-in is required; agent limits require authentication.
  * @property {object|null} principalJournal - #9118: the daemon-side normalized event journal (principal-journal.js) behind `principal_events_read`. Null where none was built.
  * @property {object|null} principalSubscriptions - #9118: the per-client journal subscriptions (principal-subscriptions.js) behind `principal_subscribe`. Null where none was built.
  * @property {(selector: string | { principalId?: string, label?: string, all?: true }, reason?: string) => void} endPrincipalConnections - #9116: end every connection of the principal(s) a selector names (a principalId, or S11's label / all) (credential_invalidated + close 4401); called after a revoke is acknowledged.
@@ -223,6 +224,7 @@ export const CTX_NAMESPACES = {
     // `principal_admin_*` handlers, and the call that ends a revoked principal's
     // connections (4401). Null / absent where server-cli built no store.
     'principalStore',
+    'authRequired',
     'principalAuditor',
     'endPrincipalConnections',
     // S11: drops principal-tagged queued work for a selector and returns the dropped

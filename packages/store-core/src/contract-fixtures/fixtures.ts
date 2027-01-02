@@ -2182,6 +2182,16 @@ export const DISPATCH_FIXTURES: ContractFixture[] = [
     },
   },
   {
+    name: 'principal_created stays out of conversations and uses the dashboard notice path',
+    type: 'principal_created',
+    message: { type: 'principal_created', label: 'codex', scope: 'observe', cwdCount: 1, sessionCount: 0, expiresAt: 1_800_000_000_000, futureField: 'ignored' },
+    divergent: {
+      app: { added: [], infoNotifications: [] },
+      dashboard: { added: [], infoNotifications: [`New agent sign-in: codex, Watch, 1 folder, until ${new Date(1_800_000_000_000).toLocaleString()}`] },
+      reason: 'Dashboard uses its existing info toast; app uses its existing native Alert, verified by the app wiring test.',
+    },
+  },
+  {
     // #5618 — budget_warning migrated SWITCH→DISPATCH. Both clients append the SAME
     // system note to the target session (the alert rides the shared adapter.alert,
     // not asserted here).

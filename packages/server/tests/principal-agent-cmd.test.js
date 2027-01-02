@@ -1,5 +1,5 @@
 /**
- * `chroxy agent grant|list|revoke` (src/cli/agent-cmd.js): grant refuses everywhere;
+ * `chroxy agent grant|list|revoke` (src/cli/agent-cmd.js): future grant tiers refuse;
  * list and revoke ask the running daemon over the strict-primary `principal_admin_*`
  * types, here against a real WsServer through the real agent-control client.
  */
@@ -27,15 +27,18 @@ const capture = () => {
   return { out, err, deps: { out: (s) => out.push(s), err: (s) => err.push(s) } }
 }
 
-describe('chroxy agent grant refuses', () => {
-  it('prints "agent principals not yet enabled", fails, and never contacts the daemon', async () => {
-    const c = capture()
-    let connected = 0
-    const r = await runAgentGrant({ label: 'x', scope: 'observe', session: 's' }, { ...c.deps, connect: async () => { connected++; return { ok: false } } })
-    assert.equal(r.ok, false)
-    assert.equal(r.refused, true)
-    assert.deepEqual(c.err, ['agent principals not yet enabled'])
-    assert.equal(connected, 0)
+describe('chroxy agent grant keeps future tiers disabled', () => {
+  it('refuses every unsupported tier before connecting to a daemon', async () => {
+    for (const scope of ['steer', 'drive', 'answer', 'work', 'message', 'decline', 'unknown', undefined]) {
+      const c = capture()
+      let connected = 0
+      const r = await runAgentGrant({ label: 'x', scope, session: 's' }, { ...c.deps, platform: 'linux', connect: async () => { connected++; return { ok: false } } })
+      assert.equal(r.ok, false, String(scope))
+      assert.equal(r.refused, true)
+      assert.equal(r.reason, 'scope_not_enabled')
+      assert.deepEqual(c.err, ['Only Watch (--scope observe) can be granted. Work, Message and Decline are unavailable.'])
+      assert.equal(connected, 0)
+    }
   })
 
   it('through the real command: exit code 1, the refusal on stderr, nothing on stdout', async () => {
@@ -50,14 +53,16 @@ describe('chroxy agent grant refuses', () => {
     process.stdout.write = (s) => { outs.push(String(s)); return true }
     const before = process.exitCode
     try {
-      await program.parseAsync(['node', 'chroxy', 'agent', 'grant', '--label', 'x', '--scope', 'drive', '--session', 's1', '--ttl', '1h'])
+      await program.parseAsync(['node', 'chroxy', 'agent', 'grant', '--label', 'x', '--scope', 'drive', '--session', 's1', '--days', '1'])
       assert.equal(process.exitCode, 1)
     } finally {
       process.stderr.write = origErr
       process.stdout.write = origOut
       process.exitCode = before
     }
-    assert.deepEqual(writes, ['agent principals not yet enabled\n'])
+    assert.deepEqual(writes, [process.platform === 'win32'
+      ? 'Creating agent sign-ins is not supported on Windows.\n'
+      : 'Only Watch (--scope observe) can be granted. Work, Message and Decline are unavailable.\n'])
     assert.deepEqual(outs, [])
   })
 })

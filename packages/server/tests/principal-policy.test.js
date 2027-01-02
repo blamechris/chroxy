@@ -1,6 +1,6 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, symlinkSync, rmSync } from 'node:fs'
+import { realpathSync, mkdtempSync, mkdirSync, symlinkSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -459,7 +459,7 @@ describe('refusePrincipalMessage / dispatchPolicyFor', () => {
 })
 
 describe('principalMaySee', () => {
-  const root = mkdtempSync(join(tmpdir(), 'principal-maysee-'))
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'principal-maysee-')))
   const inside = join(root, 'granted', 'proj')
   const outside = join(root, 'elsewhere', 'proj')
   const lookalike = join(root, 'granted-evil')

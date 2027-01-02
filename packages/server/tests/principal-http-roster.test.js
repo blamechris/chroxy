@@ -197,7 +197,7 @@ describe('the HTTP route roster, checked in both directions against the source (
     for (const f of srcFiles(SRC)) {
       if (/from '[^']*principal-store\.js'/.test(readFileSync(f.path, 'utf8'))) importers.push(f.rel)
     }
-    assert.deepEqual(importers.sort(), ['cli/agent-cmd.js', 'handlers/principal-admin-handlers.js', 'server-cli.js'])
+    assert.deepEqual(importers.sort(), ['handlers/principal-admin-handlers.js', 'server-cli.js'])
     for (const name of ['_validateBearerAuth', '_validatePrimaryBearerAuth', '_authenticateDashboardRequest', '_validateHookAuth', '_isTokenValid', '_isSessionScopedToken']) {
       const text = methodSource('ws-server.js', name)
       assert.ok(typeof text === 'string' && text.length > 50, `${name} not found`)

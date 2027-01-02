@@ -41,6 +41,7 @@ import { RateLimiter, getClientIp, getRateLimitKey, LOOPBACK_ADDRESSES } from '.
 import { isUserShellApprovalRequired } from './config.js'
 import { writeShellApprovalInfo, removeShellApprovalInfo } from './shell-approval-info.js'
 import { createLogger, addLogListener, removeLogListener, loggableValue } from './logger.js'
+import { isPrincipalToken } from './principal-token.js'
 import { PermissionAuditLog } from './permission-audit.js'
 import { WsBroadcaster } from './ws-broadcaster.js'
 import { WsClientManager } from './ws-client-manager.js'
@@ -516,7 +517,7 @@ function _isSecureRequest(req) {
  *   { type: 'scheduled_task_action', action, taskId?, handle?, task?, requestId? } — #6871 create/update/pause/resume/delete a scheduled task, or (#7079) `discard_unreadable` a load-refused stored entry by its opaque server-derived `handle` (UNBOUND-STRICT-PRIMARY gate — a scheduled task makes this machine run an agent session unattended; a pairing-BOUND client is rejected even if it is primary, #7025)
  *   { type: 'set_scheduler_enabled', enabled, requestId? } — #6871 flip the PERSISTED global scheduled-execution gate (features.scheduler); same unbound-strict-primary gate, and a daemon restart is required for it to take effect (reported as scheduler.restartRequired)
  *   { type: 'daemon_update_action', action: 'restart-now'|'postpone', target, confirmBusy?, requestId? } — #8331 apply or hold off the update the idle-only auto-deploy has queued for the daily daemon (STRICT-PRIMARY + UNBOUND gate — restarting kills every live session; a pairing or bound client gets daemon_update_action_result{code:NOT_AUTHORIZED} and nothing is written). restart-now with busy sessions and no confirmBusy replies daemon_update_confirm_required instead of writing
- *   { type: 'principal_admin_grant', label, scope, sessionIds?, cwdRoots?, ttlMs?, requestId? } | { type: 'principal_admin_list', requestId? } | { type: 'principal_admin_revoke', principalId?, label?, requestId? } | { type: 'principal_admin_disable', all?: true, label?, requestId? } | { type: 'principal_admin_enable', all?: true, label?, requestId? } — #9116 agent-principal management (S11 adds the kill switch pair: disable persists a flag in the config dir and closes the affected principals' connections 4401; enable is explicit and refused while the audit log is unwritable) (STRICT-PRIMARY + UNBOUND + loopback-only; refused to bound clients and principals at dispatch). grant refuses throughout the observe groundwork; reply is principal_admin_result
+ *   { type: 'principal_admin_grant', label, scope, sessionIds?, cwdRoots?, ttlMs?, requestId? } | { type: 'principal_admin_list', requestId? } | { type: 'principal_admin_revoke', principalId?, label?, requestId? } | { type: 'principal_admin_disable', all?: true, label?, requestId? } | { type: 'principal_admin_enable', all?: true, label?, requestId? } — #9116 agent-principal management (S11 adds the kill switch pair: disable persists a flag in the config dir and closes the affected principals' connections 4401; enable is explicit and refused while the audit log is unwritable) (STRICT-PRIMARY + UNBOUND + loopback-only; refused to bound clients and principals at dispatch). grant creates only Watch (observe) sign-ins; reply is principal_admin_result
  *   { type: 'principal_subscribe', requestId, sessionIds[], cursors?[{ sessionId, journalId, seq }] } | { type: 'principal_unsubscribe', requestId?, sessionIds? } | { type: 'principal_events_read', requestId, sessionId, cursor?, limit? } — #9118 (S3 of #9112) the agent principal's journal read path (observe tier; every session id must be granted or the whole request is refused scope_denied); refused to every client that is not a principal; replies are principal_subscribed / principal_event / principal_live_fence / principal_gap / principal_events_page
  *   { type: 'principal_pending_permissions', requestId, sessionIds? } — #9119 (S4 of #9112) a read-only snapshot of the permission requests still pending on the principal's granted sessions, from the canonical state of both pipelines (observe tier; every explicit session id must be granted or the whole request is refused scope_denied, indistinguishable from a nonexistent session; omitted = every granted session); refused to every client that is not a principal; grants no decision authority; reply is principal_pending_permissions_result
  *   { type: 'principal_sessions_snapshot', requestId, sessionIds? } — #9120 (S5 of #9112) a read-only roster of the principal's granted sessions: observed status, declared status, handoff blockers, model requested/observed (observe tier; every explicit session id must be granted or the whole request is refused scope_denied, indistinguishable from a nonexistent session; omitted = every granted session); refused to every client that is not a principal; reply is principal_sessions_snapshot_result
@@ -771,14 +772,15 @@ function _isSecureRequest(req) {
  *   { type: 'daemon_update_status', running, pending, lastDeploy, postponedUntil, requestPending, applying } — #8331 the queued daily-daemon update + last deploy result; sent on auth and on change to STRICT-PRIMARY, UNBOUND clients ONLY
  *   { type: 'daemon_update_confirm_required', requestId, target, reasons[], sessions[] } — #8331 reply to restart-now while sessions are busy; nothing was written
  *   { type: 'daemon_update_action_result', requestId, action, ok, force?, postponedUntil?, code?, message? } — #8331 outcome of daemon_update_action (codes: NOT_AUTHORIZED, STALE_TARGET, NO_PENDING_UPDATE, APPLYING, WRITE_FAILED, UNAVAILABLE, UNSUPPORTED_ACTION)
- *   { type: 'principal_admin_result', requestId, op: 'grant'|'list'|'revoke'|'disable'|'enable', ok, code?, message?, health?, principals?, principalId?, alreadyRevoked?, durable?, disabled? } — #9116 reply to principal_admin_grant|list|revoke|disable|enable, sent ONLY to the strict-primary, loopback requester (codes: NOT_AUTHORIZED, PRINCIPALS_NOT_ENABLED, UNAVAILABLE, BAD_REQUEST, NOT_FOUND, AUDIT_UNAVAILABLE, ALL_DISABLED, PERSIST_FAILED); `grant` always refuses throughout the observe groundwork; `revoke` is acknowledged only after the durable write (durable:false = revoked in memory, not confirmed on disk); carries no token and no hash
+ *   { type: 'principal_created', label, scope: 'observe', cwdCount, sessionCount, expiresAt } — Owner notice for a new Watch sign-in.
+ *   { type: 'principal_admin_result', requestId, op: 'grant'|'list'|'revoke'|'disable'|'enable', ok, code?, message?, health?, principals?, principalId?, alreadyRevoked?, tokenFileRemoved?, tokenFileRemoval?, tokenFile?, cwdRoots?, expiresAt?, durable?, disabled? } — #9116 reply to principal_admin_grant|list|revoke|disable|enable, sent ONLY to the strict-primary, loopback requester (codes: NOT_AUTHORIZED, AUTH_DISABLED, WINDOWS_UNSUPPORTED, UNAVAILABLE, BAD_REQUEST, NOT_FOUND, BAD_SCOPE, BAD_ENTRY, BAD_LABEL, BAD_CONSTRAINTS, BAD_TTL, TTL_TOO_LONG, STORE_INVALID, STORE_FULL, STORE_WRITE_FAILED, AGENTS_DISABLED, AUDIT_UNAVAILABLE, LABEL_IN_USE, ID_IN_USE, BAD_FOLDERS, BAD_FOLDER, FOLDER_MISSING, FOLDER_NOT_DIRECTORY, FOLDER_TOO_BROAD, FOLDER_CONFIG, FOLDER_CHANGED, INVALID_DISPLAY_CHARACTERS, SESSION_NOT_FOUND, TOKEN_FILE_IN_USE, TOKEN_FILE_UNREADABLE, TOKEN_FILE_PERMISSIONS, TOKEN_FILE_UNSAFE, TOKEN_FILE_INVALID, TOKEN_DIRECTORY_UNSAFE, TOKEN_FILE_WRITE_FAILED, GRANT_FAILED, TOO_MANY_LABELS, ALL_DISABLED, PERSIST_FAILED, PERSIST_UNCONFIRMED, plus filesystem error codes during validation); `grant` returns tokenFile, cwdRoots and expiresAt on durable creation; `revoke` is acknowledged only after the durable write (durable:false = revoked in memory, not confirmed on disk); carries no token and no hash
  *   { type: 'principal_subscribed', requestId, sessions: [{ sessionId, journalId, headSeq, gap? }] } — #9118 (S3 of #9112) reply to principal_subscribe, sent ONLY to the agent principal that asked; `gap` ({ reason, fromSeq?, toSeq? }) says the cursor could not be honored exactly (evicted, journal_reset, restart_loss, unknown_cursor)
  *   { type: 'principal_event', requestId?, sessionId, journalId, journalSeq, ts, eventType, data, truncated?, replay? } — #9118 one normalized, redacted journal event for a subscribed principal (never raw PTY, never thinking text); `journalSeq` not `seq`: the transport stamps its own `seq` on every frame; replay:true for a replayed event
  *   { type: 'principal_live_fence', requestId, sessionId, journalId, journalSeq } — #9118 end of the replay: every event after this journalSeq is live
  *   { type: 'principal_gap', requestId?, sessionId, journalId, reason, fromSeq?, toSeq?, ended } — #9118 events the principal cannot get (reason evicted|journal_reset|restart_loss|unknown_cursor) or, with ended:true, a subscription the daemon ended (held_overflow, backpressure, audit_unavailable): subscribe again
  *   { type: 'principal_events_page', requestId, sessionId, journalId, events[], headSeq, cursor, more, gap? } — #9118 reply to principal_events_read (limit <= 200); `cursor` is what the next read passes
  *   { type: 'principal_pending_permissions_result', requestId, generatedAt, permissions[{ requestId, sessionId, tool, floored, explicitConsent, nonDelegable, origin: 'in_process'|'hook', createdAt|null, expiresAt|null, description? }], truncated } — #9119 reply to principal_pending_permissions, sent ONLY to the agent principal that asked; at most 100 requests oldest first (`truncated` says more existed); resolved and expired requests are excluded (`generatedAt` is the freshness); `description` is the bounded, sanitised one and is present ONLY when `floored` is false; NEVER the tool input
- *   { type: 'principal_sessions_snapshot_result', requestId, generatedAt, sessions[{ sessionId, name, provider, status: { isBusy, busyReason: 'turn'|'background-shells'|null, starting }|null, declaredStatus: { state, summary, next?, blockedOn?, etaMinutes?, decision?, updatedAt, source }|null, model: { requested, observed }|null, blockers[{ code, detail? }], leaseHolder: null (S8), lastActivityAt|null }], truncated } — #9120 reply to principal_sessions_snapshot, sent ONLY to the agent principal that asked; at most 100 rows in request order (`truncated` says more existed); `blockers` is the #8281 handoff-blocker list (EMPTY means nothing can still act; a row whose read failed carries [{ code: 'unavailable' }], never an empty list); no cwd, history, cost or capability field
+ *   { type: 'principal_sessions_snapshot_result', requestId, generatedAt, sessions[{ sessionId, name, provider, status: { isBusy, busyReason: 'turn'|'background-shells'|null, starting }|null, declaredStatus: { state, summary, next?, blockedOn?, etaMinutes?, decision?, updatedAt, source }|null, model: { requested, observed }|null, blockers[{ code, detail? }], leaseHolder: null (S8), lastActivityAt|null }], truncated, principal? } — #9120 reply to principal_sessions_snapshot, sent ONLY to the agent principal that asked; at most 100 rows in request order (`truncated` says more existed); `blockers` is the #8281 handoff-blocker list (EMPTY means nothing can still act; a row whose read failed carries [{ code: 'unavailable' }], never an empty list); no cwd, history, cost or capability field
  *   { type: 'orchestration_action_ack', requestId?, action, runId, gateId? } — terminal success echo for a mutating orchestration action (#6691)
  *
  * Encrypted envelope (bidirectional, wraps any message above after key exchange):
@@ -1215,6 +1217,7 @@ export class WsServer {
         // #9116: the agent-principal store and the call that ends one principal's
         // connections (revoke): the strict-primary `principal_admin_*` handlers.
         get principalStore() { return self._principalStore },
+        get authRequired() { return self.authRequired },
         get principalAuditor() { return self._principalAuditor },
         get principalJournal() { return self._principalJournal },
         get principalSubscriptions() { return self._principalSubscriptions },
@@ -2725,6 +2728,7 @@ export class WsServer {
       // When auth is disabled, auto-authenticate immediately
       if (!this.authRequired) {
         const client = this.clients.get(ws)
+        client.authDisabled = true
         client.authenticated = true
         client.authTime = Date.now()
         // --no-auth is dev-only and trusts itself — pin to the server's own
@@ -3219,7 +3223,14 @@ export class WsServer {
 
     }
 
-    if (msg.type === 'auth') return
+    if (msg.type === 'auth') {
+      // No-auth auto-login can precede a CLI's handshake listener. Answer a
+      // principal's explicit sign-in too, so check reports that limits do not apply.
+      if (client.authDisabled === true && isPrincipalToken(msg.token) && !this._isTokenValid(msg.token)) {
+        this._send(ws, { type: 'auth_fail', reason: 'auth_disabled' })
+      }
+      return
+    }
 
     // Key exchange for E2E encryption (delegates to ws-auth.js)
     if (handleKeyExchange(this._authCtx, ws, msg)) return

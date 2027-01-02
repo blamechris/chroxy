@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 import { parse } from 'acorn'
 import {
   PrincipalStore, createPrincipalStore, buildPrincipalEntry, parsePrincipalEntry, hashPrincipalToken,
-  PrincipalGrantsDisabledError, PRINCIPALS_NOT_ENABLED_MESSAGE, MAX_PRINCIPAL_TTL_MS, DEFAULT_PRINCIPAL_TTL_MS,
+  MAX_PRINCIPAL_TTL_MS, DEFAULT_PRINCIPAL_TTL_MS,
   principalStorePath,
 } from '../src/principal-store.js'
 import { safeTokenCompare } from '../src/token-compare.js'
@@ -384,13 +384,19 @@ describe('grant validation (buildPrincipalEntry): TTL, label, scope, constraints
   })
 })
 
-describe('grant refuses until the brakes land; nothing mints a token', () => {
-  it('store.grant() throws the not-yet-enabled refusal and writes nothing', () => {
+describe('grant keeps future tiers disabled and minting belongs only to the owner handler', () => {
+  it('store.grant() independently refuses every future tier and writes nothing', () => {
     const d = fresh()
     const store = testPrincipalStore(d.path)
-    assert.throws(() => store.grant({ label: 'x', scope: 'observe' }), (e) => e instanceof PrincipalGrantsDisabledError && e.message === 'agent principals not yet enabled')
-    assert.equal(PRINCIPALS_NOT_ENABLED_MESSAGE, 'agent principals not yet enabled')
+    const built = buildPrincipalEntry({ label: 'x', scope: 'observe', constraints: { sessionIds: ['s'] } }, { tokenHash: hashPrincipalToken('fixture'), principalId: 'p', now: Date.now() })
+    assert.equal(built.ok, true)
+    for (const scope of ['steer', 'drive', 'answer', 'work', 'message', 'decline', 'unknown', undefined]) {
+      const result = store.grant({ ...built.entry, scope, tier: scope })
+      assert.equal(result.ok, false, String(scope))
+      assert.equal(result.code, 'BAD_SCOPE', String(scope))
+    }
     assert.deepEqual(store.list().principals, [])
+    assert.equal(store.health().status, 'absent')
   })
 
   it('the test-only insert refuses on a store that was not built for tests', () => {
@@ -400,7 +406,7 @@ describe('grant refuses until the brakes land; nothing mints a token', () => {
     assert.throws(() => store._testOnlyInsertEntry(built.entry), /test-only/)
   })
 
-  it('no production source generates a principal token or reaches the test-only insert (AST)', () => {
+  it('only the server admin handler can grant or generate credentials; production cannot reach the test-only insert (AST)', () => {
     const files = []
     const collect = (dir) => {
       for (const name of readdirSync(dir, { withFileTypes: true })) {
@@ -411,7 +417,7 @@ describe('grant refuses until the brakes land; nothing mints a token', () => {
     }
     collect(SRC)
     assert.ok(files.length > 100)
-    const rel = (f) => f.slice(SRC.length + 1)
+    const rel = (f) => f.slice(SRC.length + 1).replaceAll('\\', '/')
     const seen = { allowTestInsert: new Set(), testInsert: new Set(), newStore: new Set(), createStore: new Set(), attachBrakes: new Set(), grantCalls: [], cryptoImports: {} }
     const walk = (n, file) => {
       if (!n || typeof n.type !== 'string') return
@@ -426,7 +432,7 @@ describe('grant refuses until the brakes land; nothing mints a token', () => {
       }
       if (n.type === 'CallExpression' && n.callee.type === 'MemberExpression' && !n.callee.computed && n.callee.property.name === 'attachBrakes') seen.attachBrakes.add(rel(file))
       if (n.type === 'CallExpression' && n.callee.type === 'MemberExpression' && !n.callee.computed && n.callee.property.name === 'grant') seen.grantCalls.push(rel(file))
-      if (n.type === 'ImportDeclaration' && n.source.value === 'node:crypto') seen.cryptoImports[rel(file)] = n.specifiers.map((sp) => sp.imported?.name)
+      if (n.type === 'ImportDeclaration' && ['node:crypto', 'crypto'].includes(n.source.value)) seen.cryptoImports[rel(file)] = n.specifiers.map((sp) => sp.imported?.name)
       for (const key of Object.keys(n)) {
         const v = n[key]
         if (Array.isArray(v)) v.forEach((c) => walk(c, file))
@@ -440,12 +446,13 @@ describe('grant refuses until the brakes land; nothing mints a token', () => {
     assert.deepEqual([...seen.createStore].sort(), ['server-cli.js'])
     // The daemon's store carries the S11 brakes (kill switch, audit gate): it attaches them.
     assert.deepEqual([...seen.attachBrakes].sort(), ['server-cli.js'])
-    assert.deepEqual(seen.grantCalls, [], 'nothing in src calls .grant() on a principal store')
-    // The principal modules import no random-byte generator.
-    for (const f of ['principal-store.js', 'principal-binding.js', 'principal-effect.js', 'durable-write.js', 'handlers/principal-admin-handlers.js', 'cli/agent-cmd.js']) {
+    assert.deepEqual(seen.grantCalls, ['handlers/principal-admin-handlers.js'], 'only the strict-primary server handler commits a grant')
+    // The owner handler generates credentials. Durable writers draw randomness for
+    // temporary filenames; the CLI and store still cannot generate credentials.
+    for (const f of ['principal-store.js', 'principal-binding.js', 'principal-effect.js', 'principal-token-file.js', 'durable-write.js', 'handlers/principal-admin-handlers.js', 'cli/agent-cmd.js']) {
       const imported = seen.cryptoImports[f] ?? []
-      // durable-write.js draws random bytes for a TEMP FILE name, never a credential.
-      const allowed = f === 'durable-write.js' ? ['createHash', 'randomBytes'] : ['createHash']
+      const allowed = f === 'handlers/principal-admin-handlers.js' ? ['createHash', 'randomBytes', 'randomUUID']
+        : ['durable-write.js', 'principal-token-file.js'].includes(f) ? ['createHash', 'randomBytes'] : ['createHash']
       assert.deepEqual(imported.filter((x) => !allowed.includes(x)), [], `${f} imports a generator from node:crypto`)
       assert.equal(/createPrincipalToken|mintPrincipal/.test(readFileSync(join(SRC, f), 'utf8')), false, f)
     }

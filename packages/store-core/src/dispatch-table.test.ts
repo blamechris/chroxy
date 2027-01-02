@@ -4725,3 +4725,34 @@ describe('exact uncertain delivery resolution (#10354)', () => {
     expect(allocations).toBe(0)
   })
 })
+
+
+describe('principal_created owner notice', () => {
+  const event = { type: 'principal_created', label: 'codex', scope: 'observe', cwdCount: 1, sessionCount: 0, expiresAt: 1_800_000_000_000 }
+  const message = `New agent sign-in: codex, Watch, 1 folder, until ${new Date(event.expiresAt).toLocaleString()}`
+  it('shows exactly one dashboard notice, ignores unknown fields, and leaves conversations untouched', () => {
+    const env = makeAdapter({ infoToast: true })
+    const alert = vi.spyOn(env.adapter, 'alert')
+    expect(dispatch(env, { ...event, futureField: 'ignored' })).toBe(true)
+    expect(env.infoNotifications).toEqual([message])
+    expect(alert).not.toHaveBeenCalled()
+    expect(env.addedMessages).toEqual([])
+    expect(env.sessions).toEqual({})
+  })
+  it('uses the existing app alert once and includes plural folders and sessions', () => {
+    const env = makeAdapter()
+    const alert = vi.spyOn(env.adapter, 'alert')
+    expect(dispatch(env, { ...event, cwdCount: 2, sessionCount: 1 })).toBe(true)
+    expect(alert).toHaveBeenCalledExactlyOnceWith('New agent sign-in', `New agent sign-in: codex, Watch, 2 folders, 1 session, until ${new Date(event.expiresAt).toLocaleString()}`)
+    expect(env.addedMessages).toEqual([])
+  })
+  it('ignores malformed notices without surfacing partial text', () => {
+    for (const patch of [{ label: '../codex' }, { scope: 'drive' }, { cwdCount: -1 }, { sessionCount: 1.5 }, { expiresAt: -1 }]) {
+      const env = makeAdapter({ infoToast: true })
+      const alert = vi.spyOn(env.adapter, 'alert')
+      dispatch(env, { ...event, ...patch })
+      expect(env.infoNotifications).toEqual([])
+      expect(alert).not.toHaveBeenCalled()
+    }
+  })
+})

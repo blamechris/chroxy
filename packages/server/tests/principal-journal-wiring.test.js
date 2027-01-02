@@ -10,7 +10,7 @@
  */
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { realpathSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
@@ -52,7 +52,7 @@ describe('the principal journal over a real server', () => {
     cleanups.push(fixture.cleanup)
     const store = testPrincipalStore(fixture.path)
     const { token } = insertPrincipal(store, { principalId: 'pr-1', label: 'sup', scope, constraints })
-    journalDir = mkdtempSync(join(tmpdir(), 'chroxy-journal-wire-'))
+    journalDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-journal-wire-')))
     cleanups.push(() => rmSync(journalDir, { recursive: true, force: true }))
     const journal = withJournal
       ? new PrincipalJournal({ dir: journalDir, timers: { setTimeout: () => null, clearTimeout: () => {} }, ...journalOpts })
@@ -334,7 +334,7 @@ describe('the principal journal over a real server', () => {
 
     it('a cwd-root grant covers the sessions under it and no others', async () => {
       // realpath is taken of both sides, so the directories must exist
-      const root = mkdtempSync(join(tmpdir(), 'chroxy-journal-roots-'))
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-journal-roots-')))
       cleanups.push(() => rmSync(root, { recursive: true, force: true }))
       for (const d of ['project-1', 'project-2']) mkdirSync(join(root, d))
       sessionsOverride = [

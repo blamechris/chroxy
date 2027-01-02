@@ -11,7 +11,7 @@
  */
 import { describe, it, before, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { realpathSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
@@ -89,7 +89,7 @@ describe('principal_sessions_snapshot', () => {
   })
 
   function makeManager(maxSessions = 10) {
-    dir = mkdtempSync(join(tmpdir(), 'chroxy-roster-'))
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-roster-')))
     mgr = new SessionManager({ skipPreflight: true, maxSessions, defaultCwd: '/tmp', stateFilePath: join(dir, 'state.json') })
     return mgr
   }
@@ -108,7 +108,7 @@ describe('principal_sessions_snapshot', () => {
     }
     return { ctx, sent }
   }
-  const principal = (ids, tier = 'observe') => principalClient({ principal: { tier, scope: tier, constraints: { sessionIds: ids } } })
+  const principal = (ids, tier = 'observe') => principalClient({ principal: { tier, scope: tier, constraints: { sessionIds: ids }, expiresAt: 1_900_000_000_000 } })
   const ask = (client, ctx, msg) => snapshotHandler({}, client, { type: 'principal_sessions_snapshot', requestId: 'req-1', ...msg }, ctx)
 
   describe('only granted sessions appear, and a refusal looks like absence', () => {
@@ -539,7 +539,7 @@ describe('principal_sessions_snapshot', () => {
     })
 
     it('model.requested is the model the daemon resolved, which includes an applied daemon default', () => {
-      dir = mkdtempSync(join(tmpdir(), 'chroxy-roster-'))
+      dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-roster-')))
       mgr = new SessionManager({
         skipPreflight: true, maxSessions: 10, defaultCwd: '/tmp', stateFilePath: join(dir, 'state.json'), defaultModel: 'default-model-x',
       })
@@ -730,7 +730,7 @@ describe('principal_sessions_snapshot', () => {
   })
 
   describe('frameForPrincipal rebuilds every row from its whitelists', () => {
-    const client = principalClient({ principal: { tier: 'observe', constraints: { sessionIds: ['sess-1'] } } })
+    const client = principalClient({ principal: { tier: 'observe', scope: 'observe', constraints: { sessionIds: ['sess-1'] }, expiresAt: 1_900_000_000_000 } })
     const opts = { sessionExists: (id) => id === 'sess-1' || id === 'sess-2', sessionName: () => 'One' }
     const goodRow = () => ({
       sessionId: 'sess-1', name: 'One', provider: 'claude-sdk',
@@ -740,7 +740,7 @@ describe('principal_sessions_snapshot', () => {
       blockers: [{ code: 'background_shells', detail: { count: 1, soft: true } }],
       leaseHolder: null, lastActivityAt: 9,
     })
-    const frame = (rows) => ({ type: 'principal_sessions_snapshot_result', requestId: 'r', generatedAt: 1, sessions: rows, truncated: false })
+    const frame = (rows) => ({ type: 'principal_sessions_snapshot_result', requestId: 'r', generatedAt: 1, sessions: rows, truncated: false, principal: client.principal })
 
     it('a well-formed row passes through unchanged', () => {
       assert.deepEqual(frameForPrincipal(client, frame([goodRow()]), opts), frame([goodRow()]))
@@ -754,7 +754,7 @@ describe('principal_sessions_snapshot', () => {
       row.declaredStatus.internal = 'leak'
       row.blockers[0].detail.command = 'rm -rf /'
       row.blockers[0].extra = 'leak'
-      const out = frameForPrincipal(client, frame([row]), opts)
+      const out = frameForPrincipal(client, { ...frame([row]), principal: { token: 'private-token', label: 'another-agent', constraints: { cwdRoots: ['/another-agent'] } } }, opts)
       assert.deepEqual(out, frame([goodRow()]))
       const text = JSON.stringify(out)
       for (const leak of ['secret-project', '4242', 'sk-leak', 'rm -rf', '"internal"']) assert.equal(text.includes(leak), false, leak)

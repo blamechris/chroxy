@@ -72,11 +72,29 @@ export declare const ServerPrincipalAdminResultSchema: z.ZodObject<{
             audit_unavailable: "audit_unavailable";
         }>;
     }, z.core.$strip>>>;
+    tokenFile: z.ZodOptional<z.ZodString>;
+    cwdRoots: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    expiresAt: z.ZodOptional<z.ZodNumber>;
     principalId: z.ZodOptional<z.ZodString>;
     alreadyRevoked: z.ZodOptional<z.ZodBoolean>;
+    tokenFileRemoved: z.ZodOptional<z.ZodBoolean>;
+    tokenFileRemoval: z.ZodOptional<z.ZodEnum<{
+        failed: "failed";
+        removed: "removed";
+        absent: "absent";
+    }>>;
     durable: z.ZodOptional<z.ZodBoolean>;
     disabled: z.ZodOptional<z.ZodObject<{
         all: z.ZodBoolean;
         labels: z.ZodArray<z.ZodString>;
     }, z.core.$strip>>;
+}, z.core.$strip>;
+/** Owner notice: no paths, session ids, principal hash or token. */
+export declare const ServerPrincipalCreatedSchema: z.ZodObject<{
+    type: z.ZodLiteral<"principal_created">;
+    label: z.ZodString;
+    scope: z.ZodLiteral<"observe">;
+    cwdCount: z.ZodNumber;
+    sessionCount: z.ZodNumber;
+    expiresAt: z.ZodNumber;
 }, z.core.$strip>;

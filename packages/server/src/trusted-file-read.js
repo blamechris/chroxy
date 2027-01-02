@@ -240,15 +240,16 @@ export function _openTrustedFdSync(path, deps) {
  *   credential file here is a few KB; this bounds what a same-uid attacker
  *   who can also satisfy the mode/owner checks can force the daemon to
  *   allocate on a read.
+ * @param {boolean} [opts.includeIdentity] - include the opened file's device and inode for checked removal.
  * @param {object} [opts.deps] - test seam; defaults to
  *   `defaultTrustedFileReadDeps`.
  * @returns {
  *   | { status: 'absent' }
  *   | { status: 'refused', code: string, mode: number|null, uid: number|null, cause: Error|null }
- *   | { status: 'ok', content: string, mode: number, uid: number }
+ *   | { status: 'ok', content: string, mode: number, uid: number, identity?: { dev: bigint, ino: bigint } }
  * }
  */
-export function readTrustedSecretFile(path, { mode = 0o600, checkOwner = false, maxSize = DEFAULT_TRUSTED_FILE_MAX_SIZE, deps = defaultTrustedFileReadDeps } = {}) {
+export function readTrustedSecretFile(path, { mode = 0o600, checkOwner = false, maxSize = DEFAULT_TRUSTED_FILE_MAX_SIZE, includeIdentity = false, deps = defaultTrustedFileReadDeps } = {}) {
   let opened
   try {
     opened = _openTrustedFdSync(path, deps)
@@ -295,7 +296,7 @@ export function readTrustedSecretFile(path, { mode = 0o600, checkOwner = false, 
     // Read from the SAME fd that was just fstat'd — never re-open or re-stat
     // the path. This is the line the whole module exists for.
     const content = deps.readFileSync(fd, 'utf8')
-    return { status: 'ok', content, mode: actualMode, uid: actualUid }
+    return { status: 'ok', content, mode: actualMode, uid: actualUid, ...(includeIdentity ? { identity: { dev: stat.dev, ino: stat.ino } } : {}) }
   } finally {
     try { deps.closeSync(fd) } catch { /* best-effort */ }
   }

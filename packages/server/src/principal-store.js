@@ -13,11 +13,10 @@
  * single malformed entry is dropped (it grants nothing) without taking the rest down;
  * unrevoked entries sharing a label with overlapping lifetimes are all refused.
  *
- * NO TOKEN CAN BE MINTED YET. Contract §12 lands the audit writer and kill switch (S11)
- * BEFORE the first mintable token, so `grant()` always refuses. This module contains no
- * token generator. `buildPrincipalEntry` is the pure validator a later grant will use;
- * it takes a hash, never a token. Tests insert entries through `_testOnlyInsertEntry`,
- * which exists only on a store constructed with `allowTestInsert: true`.
+ * Watch creation accepts validated hash-only entries through `grant`, after the server
+ * has recorded the attempt and published the token file. All other tiers are refused.
+ * `buildPrincipalEntry` is the shared pure validator; `_testOnlyInsertEntry` remains
+ * available only on stores explicitly constructed for tests.
  *
  * TRUST BOUNDARY. Anyone who can write files as the daemon's uid can hand-write a valid
  * 0600 store and so create a principal. That is the same boundary as reading
@@ -40,6 +39,7 @@ import { configPath } from './config-dir.js'
 import { createLogger } from './logger.js'
 import { PRINCIPAL_TIER_ORDER } from './principal-policy.js'
 import { PRINCIPAL_LABEL_PATTERN } from './principal-label.js'
+import { removePrincipalTokenFile, cleanupPrincipalTokenTemps } from './principal-token-file.js'
 
 const log = createLogger('principal-store')
 
@@ -55,6 +55,7 @@ export const MAX_PRINCIPAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const PRINCIPAL_RETENTION_MS = 24 * 60 * 60 * 1000
 /** A store is a few KB; a bigger file is not ours. */
 export const MAX_PRINCIPAL_STORE_BYTES = 256 * 1024
+const STORE_FULL_MESSAGE = 'The agent sign-in store is full. Wait for old sign-ins to be cleaned up, or name fewer sessions or folders.'
 const MAX_PRINCIPALS = 256
 const MAX_CONSTRAINT_ENTRIES = 64
 const MAX_CONSTRAINT_LENGTH = 1024
@@ -62,20 +63,13 @@ const MAX_PRESENTED_TOKEN_LENGTH = 512
 const TOKEN_HASH_PATTERN = /^[0-9a-f]{64}$/
 const PRINCIPAL_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 
-/** The refusal text for `grant` throughout the observe groundwork. */
-export const PRINCIPALS_NOT_ENABLED_MESSAGE = 'agent principals not yet enabled'
-
-export class PrincipalGrantsDisabledError extends Error {
-  constructor() {
-    super(PRINCIPALS_NOT_ENABLED_MESSAGE)
-    this.name = 'PrincipalGrantsDisabledError'
-    this.code = 'PRINCIPALS_NOT_ENABLED'
-  }
-}
-
 /** @param {string} token @returns {string} */
 export function hashPrincipalToken(token) {
   return createHash('sha256').update(token, 'utf8').digest('hex')
+}
+
+function serializeStore(principals) {
+  return JSON.stringify({ version: PRINCIPAL_STORE_VERSION, principals }, null, 2) + '\n'
 }
 
 function stringList(value) {
@@ -328,6 +322,7 @@ export class PrincipalStore extends EventEmitter {
   }
 
   _setHealth(health, entries, invalidRaw) {
+    entries = entries.filter(e => !this._revokedInMemory.get(e.principalId)?.creationFailed)
     if (JSON.stringify([...this._entries.values()]) !== JSON.stringify(entries)) this._historyCache = null
     for (const e of entries) this.observeTime(Math.max(e.createdAt, e.revokedAt ?? 0))
     this._health = health
@@ -388,7 +383,10 @@ export class PrincipalStore extends EventEmitter {
       for (const e of victims) this._entries.set(e.principalId, e)
       return { removed: 0, durable: false }
     }
-    for (const e of victims) this._revokedInMemory.delete(e.principalId)
+    for (const e of victims) {
+      removePrincipalTokenFile(dirname(this.path), e)
+      this._revokedInMemory.delete(e.principalId)
+    }
     this._historyCache = null
     this.emit('change')
     this._pruneHistoryLabels()
@@ -402,6 +400,7 @@ export class PrincipalStore extends EventEmitter {
   /** One daemon-owned upkeep timer; no CLI writes and no per-client timers. */
   startUpkeep() {
     if (this._upkeepTimer !== null) return
+    cleanupPrincipalTokenTemps(dirname(this.path))
     this.prune()
     this._upkeepTimer = setInterval(() => this.prune(), 60_000)
     this._upkeepTimer.unref?.()
@@ -524,12 +523,58 @@ export class PrincipalStore extends EventEmitter {
     }))
   }
 
-  /**
-   * `grant` refuses throughout the observe groundwork (contract §12). There
-   * is no token generator in this module and no code behind this refusal.
-   */
-  grant() {
-    throw new PrincipalGrantsDisabledError()
+  /** Validate before token publication, then repeat at the store commit point. */
+  validateGrant(raw) {
+    const fail = (code, message) => ({ ok: false, code, message })
+    // Independent of the CLI and handler gates. Other tiers remain unmintable.
+    if (raw?.scope !== 'observe' || raw?.tier !== 'observe') return fail('BAD_SCOPE', 'Only Watch (observe) sign-ins can be created.')
+    const parsed = parsePrincipalEntry(raw)
+    if ('reason' in parsed || parsed.entry.revokedAt !== null) return fail('BAD_ENTRY', 'The sign-in entry is invalid.')
+    const entry = parsed.entry
+    this.refresh()
+    if (!this._health.ok || this._invalidRaw.length > 0) return fail('STORE_INVALID', 'The agent sign-in store is damaged. Restore it before creating a sign-in.')
+    // Reserve the longest revocation timestamp for every record using the disk format.
+    const reserved = [...this._entries.values(), entry].map(e => ({ ...e, revokedAt: Number.MAX_SAFE_INTEGER }))
+    if (this._entries.size >= MAX_PRINCIPALS || Buffer.byteLength(serializeStore(reserved), 'utf8') > MAX_PRINCIPAL_STORE_BYTES) {
+      return fail('STORE_FULL', STORE_FULL_MESSAGE)
+    }
+    if (this._entries.has(entry.principalId)) return fail('ID_IN_USE', 'That sign-in identity already exists.')
+    if ([...this._entries.values()].some((e) => e.label === entry.label && this._revokedAt(e) === null &&
+      (this._reservesLabel(e) || (entry.createdAt < e.expiresAt && e.createdAt < entry.expiresAt)))) {
+      return fail('LABEL_IN_USE', 'A live or overlapping sign-in already has this label.')
+    }
+    if (entry.expiresAt <= this.now()) return fail('BAD_ENTRY', 'The sign-in lifetime is invalid.')
+    if (this._brakes?.killSwitch.isDisabled(entry.label)) return fail('AGENTS_DISABLED', 'Agents are turned off for this label or for the whole server.')
+    if (this._brakes && this._brakes.auditAvailable() !== true) return fail('AUDIT_UNAVAILABLE', 'Agent activity cannot be recorded.')
+    return { ok: true, entry }
+  }
+
+  /** Commit a Watch hash-only entry, or roll back when durability is unconfirmed. */
+  grant(raw) {
+    const validated = this.validateGrant(raw)
+    if (!validated.ok) return validated
+    const { entry } = validated
+    this._entries.set(entry.principalId, entry)
+    this._historyCache = null
+    const outcome = this._persist()
+    if (!outcome.durable) {
+      // A rename may have happened even when its durability is unconfirmed. Retain a
+      // memory tombstone as well as removing the disk entry as far as possible.
+      this._revokedInMemory.set(entry.principalId, { at: this.nextStamp(), expiresAt: entry.expiresAt, creationFailed: true })
+      this._entries.delete(entry.principalId)
+      this._dirtyRevocations = true
+      this._persist()
+      return { ok: false, code: 'STORE_WRITE_FAILED', message: 'The sign-in could not be confirmed on disk.' }
+    }
+    this.observeTime(entry.createdAt)
+    this.emit('change')
+    return { ok: true, principal: this._summary(entry) }
+  }
+
+  /** Does a file's token belong to an unrevoked, unexpired record, including a disabled one? */
+  reservesToken(token) {
+    const hash = hashPrincipalToken(token)
+    return [...this._entries.values()].some((e) => this._compare(hash, e.tokenHash) && this._reservesLabel(e))
   }
 
   /**
@@ -556,8 +601,10 @@ export class PrincipalStore extends EventEmitter {
     this._dirtyRevocations = true
     // Persist even when already revoked in memory: an earlier persist may have failed.
     const outcome = this._persist()
+    const tokenFileRemoval = removePrincipalTokenFile(dirname(this.path), target)
+    const tokenFileRemoved = tokenFileRemoval !== 'failed'
     this.emit('change')
-    return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error }
+    return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error, tokenFileRemoved, tokenFileRemoval }
   }
 
   _persist() {
@@ -565,7 +612,7 @@ export class PrincipalStore extends EventEmitter {
       ...[...this._entries.values()].map((e) => ({ ...e, revokedAt: this._revokedAt(e) })),
       ...this._invalidRaw,
     ]
-    const text = JSON.stringify({ version: PRINCIPAL_STORE_VERSION, principals }, null, 2) + '\n'
+    const text = serializeStore(principals)
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
       const r = this._writeDurable(this.path, text)
