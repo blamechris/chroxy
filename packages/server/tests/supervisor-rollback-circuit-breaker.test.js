@@ -188,4 +188,56 @@ describe('Supervisor rollback circuit breaker', () => {
     assert.ok(supervisor._restartTimer !== null, 'a restart timer should be scheduled after successful rollback')
     assert.strictEqual(supervisor._restartDelayMs, 2000, 'restart delay should be 2000ms after rollback')
   })
+
+  for (const ready of [false, true]) {
+    it(`stops at the ordinary restart limit when there is no earlier version (${ready ? 'crashing after' : 'before'} ready)`, async () => {
+      const { supervisor } = setup({ maxRestarts: 5 })
+      supervisor._rollbackToKnownGood = Supervisor.prototype._rollbackToKnownGood
+      let down = 0
+      supervisor._serveTerminalDown = () => { down++ }
+      supervisor._sendPushNotification = async () => {}
+      await supervisor.start()
+
+      supervisor.lastChild.simulateReady()
+      await supervisor.restartChild()
+      supervisor.lastChild.simulateExit(0, 'SIGTERM')
+      let crashes = 0
+      while (!down && crashes < 12) {
+        clearTimeout(supervisor._restartTimer)
+        supervisor._restartTimer = null
+        supervisor.startChild()
+        if (ready) supervisor.lastChild.simulateReady()
+        supervisor.lastChild.simulateExit(1)
+        crashes++
+        await new Promise(r => setTimeout(r, 20))
+        if (!down) assert.ok(supervisor._restartTimer, `another start must follow crash ${crashes}`)
+      }
+
+      assert.strictEqual(down, 1, 'the supervisor must report that the server is down')
+      assert.ok(crashes > 3 && crashes <= 6, `stopped after ${crashes} crashes`)
+      assert.strictEqual(supervisor._exitCalled, null)
+    })
+  }
+
+  it('forgets the crashes once the version stays up', async () => {
+    const { supervisor } = setup({ maxRestarts: 5 })
+    supervisor._rollbackToKnownGood = Supervisor.prototype._rollbackToKnownGood
+    await supervisor.start()
+    supervisor.lastChild.simulateReady()
+    await supervisor.restartChild()
+    supervisor.lastChild.simulateExit(0, 'SIGTERM')
+    for (let i = 0; i < 3; i++) {
+      clearTimeout(supervisor._restartTimer)
+      supervisor.startChild()
+      supervisor.lastChild.simulateExit(1)
+      await new Promise(r => setTimeout(r, 20))
+    }
+    clearTimeout(supervisor._restartTimer)
+    supervisor.startChild()
+    const deployAttempt = supervisor._deployAttempt
+    assert.strictEqual(deployAttempt.noEarlierVersion, true)
+    supervisor.lastChild.simulateReady()
+    deployAttempt.stableTimer._onTimeout()
+    assert.strictEqual(supervisor._deployAttempt, null)
+  })
 })

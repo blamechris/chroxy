@@ -14,6 +14,15 @@ not count. Validation ends once a replacement stays up for 60 seconds after
 reporting ready; time spent waiting to become ready does not consume that period.
 A refused preflight preserves the earlier attempt.
 
+Just before requesting a restart, deploy asks the running server for its commit
+and start time. A version that has run for at least 60 seconds is tagged and recorded
+as known good, even when redeploying that same version. If it cannot be recorded,
+deploy says why, keeps an existing valid record and names the version a rollback
+would try, or says that there is none. The supervisor still checks that version
+before using it. Rollback never checks out the commit already at HEAD. With no
+earlier working version, Chroxy keeps trying to start the new one up to its
+ordinary restart limit; deploy a fixed version if it doesn't recover.
+
 The supervisor refuses rollback when Git cannot establish compatibility, or when
 the target's tracked `packages/server/state-lock-protocol` value differs from one
 seen at supervisor startup, a child fork, or any accepted deploy. A commit without that file

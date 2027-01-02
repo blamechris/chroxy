@@ -3,12 +3,147 @@
  */
 import { existsSync, mkdirSync, writeFileSync, readFileSync, unlinkSync } from 'fs'
 import { join } from 'path'
+import { get } from 'node:http'
 import { configDir } from './shared.js'
 import { isWindows } from '../platform.js'
 import { isGitShaRef } from '../utils/argv-safety.js'
-import { readBoundedJson } from '../utils/small-file.js'
+import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
+import { execFileWithGitConfigSync } from '../git-hardening.js'
 
 const SERVER_SRC_PATHSPEC = 'packages/server/src/'
+// The answer lists the sessions, so it grows with them.
+const MAX_RUNNING_REPLY_BYTES = 1024 * 1024
+const RAN_WELL_MS = 60_000
+
+function resolveCommit(ref) {
+  if (!isGitShaRef(ref)) return null
+  try {
+    return execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], {
+      encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
+    }).trim()
+  } catch {
+    return null
+  }
+}
+
+// Stay on loopback, never follow redirects, and bound the whole response.
+async function runningServer(supervisorPid) {
+  const record = readBoundedJson(join(configDir(), 'connection.json'))
+  if (record.state !== 'ok') return null
+  const { pid, port, apiToken } = record.value
+  if (pid !== supervisorPid || !Number.isInteger(port) || port < 1 || port > 65535 ||
+      typeof apiToken !== 'string' || !apiToken) return null
+
+  try {
+    return await new Promise((resolve) => {
+      const request = get({
+        hostname: '127.0.0.1', port, path: '/api/daemon/idle',
+        headers: { Authorization: `Bearer ${apiToken}` },
+        signal: AbortSignal.timeout(5000),
+      }, (response) => {
+        if (response.statusCode !== 200) {
+          response.destroy()
+          resolve(null)
+          return
+        }
+        let bytes = 0
+        const chunks = []
+        response.on('data', (chunk) => {
+          bytes += chunk.length
+          if (bytes > MAX_RUNNING_REPLY_BYTES) {
+            response.destroy()
+            resolve(null)
+          } else chunks.push(chunk)
+        })
+        response.on('error', () => resolve(null))
+        response.on('end', () => {
+          try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { resolve(null) }
+        })
+      })
+      request.on('error', () => resolve(null))
+    })
+  } catch {
+    return null
+  }
+}
+
+function knownGoodTags() {
+  return execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*', '--sort=-creatordate'], {
+    encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
+  }).trim().split('\n').filter(Boolean)
+}
+
+// Null when the tag doesn't name a commit.
+function tagCommit(tag) {
+  try {
+    return execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${tag}^{commit}`], {
+      encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
+    }).trim()
+  } catch {
+    return null
+  }
+}
+
+async function recordRunningCommit(supervisorPid, knownGoodFile) {
+  let recorded = null
+  let running = null
+  let why = 'the running server did not answer'
+  try {
+    // The commit the server started from, in its own checkout; HEAD may have moved since.
+    running = await runningServer(supervisorPid)
+    if (running) {
+      const age = Date.now() - Date.parse(running.startedAt)
+      if (age >= RAN_WELL_MS) {
+        recorded = resolveCommit(running.commit)
+        why = isGitShaRef(running.commit) ? 'git could not find or check its commit here' : 'it did not report its commit'
+      } else why = Number.isNaN(age) ? 'it did not report when it started' : 'it has not been up for 60 seconds'
+    }
+    if (recorded) {
+      why = 'git or the config folder refused the write'
+      let tagName = knownGoodTags().find(tag => tagCommit(tag) === recorded)
+      if (!tagName) {
+        tagName = `known-good-${Date.now()}`
+        execFileWithGitConfigSync('git', ['tag', '--no-sign', tagName, recorded], { stdio: 'pipe', timeout: 5000 })
+      }
+      writeFileAtomic(knownGoodFile, recorded)
+      console.log(`[deploy] Recorded running version ${recorded.slice(0, 8)} as ${tagName}`)
+    }
+  } catch {
+    recorded = null
+  }
+
+  if (!recorded) {
+    let earlier = null
+    try {
+      const ref = existsSync(knownGoodFile) ? readFileSync(knownGoodFile, 'utf-8').trim() : null
+      const commit = resolveCommit(ref)
+      const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', timeout: 5000, stdio: 'pipe' }).trim()
+      if (commit && commit !== head && knownGoodTags().some(tag => tagCommit(tag) === commit)) earlier = commit
+    } catch { /* An unverifiable record cannot promise a rollback. */ }
+    console.log(earlier
+      ? `[deploy] Could not record the running version: ${why}. A rollback would try ${earlier.slice(0, 8)}, the last version on record.`
+      : `[deploy] Could not record the running version: ${why}. There is no earlier working version to go back to.`)
+    return running
+  }
+
+  try {
+    // One tag for each of the last five versions, the recorded one always among them.
+    const tags = knownGoodTags().map(tag => ({ tag, commit: tagCommit(tag) })).filter(({ commit }) => commit)
+    const current = tags.filter(({ commit }) => commit === recorded)
+    const others = tags.filter(({ commit }) => commit !== recorded)
+    const kept = new Set()
+    for (const { tag, commit } of [...current, ...others]) {
+      if (!kept.has(commit) && kept.size < 5) {
+        kept.add(commit)
+        continue
+      }
+      execFileWithGitConfigSync('git', ['tag', '-d', tag], { stdio: 'pipe', timeout: 5000 })
+    }
+  } catch {
+    console.warn('[deploy] Warning: could not prune old known-good tags.')
+  }
+  return running
+}
 
 /**
  * #7296 — the git argv that lists the server sources to syntax-check.
@@ -155,24 +290,6 @@ export function registerDeployCommand(program) {
           }
         }
 
-        // 4. Tag known-good commit
-        const headHash = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim()
-        const tagName = `known-good-${Date.now()}`
-        execFileSync('git', ['tag', tagName])
-        writeFileSync(KNOWN_GOOD_FILE, headHash)
-        console.log(`[deploy] Tagged ${headHash.slice(0, 8)} as ${tagName}`)
-
-        try {
-          const allTags = execFileSync('git', ['tag', '--list', 'known-good-*', '--sort=-creatordate'], { encoding: 'utf-8' }).trim().split('\n').filter(Boolean)
-          const stale = allTags.slice(5)
-          for (const old of stale) {
-            execFileSync('git', ['tag', '-d', old], { stdio: 'pipe' })
-          }
-          if (stale.length > 0) console.log(`[deploy] Pruned ${stale.length} old known-good tag(s)`)
-        } catch (err) {
-          console.warn(`[deploy] Warning: failed to prune old tags: ${err.message}`)
-        }
-
         // 5. Signal supervisor
         if (!existsSync(PID_FILE)) {
           console.error('[deploy] Supervisor PID file not found. Is chroxy running with supervisor mode?')
@@ -180,8 +297,8 @@ export function registerDeployCommand(program) {
           return
         }
 
-        const supervisorPid = parseInt(readFileSync(PID_FILE, 'utf-8').trim(), 10)
-        if (isNaN(supervisorPid)) {
+        const supervisorPid = Number(readFileSync(PID_FILE, 'utf-8').trim())
+        if (!Number.isSafeInteger(supervisorPid) || supervisorPid <= 0) {
           console.error('[deploy] Invalid supervisor PID')
           process.exitCode = 1
           return
@@ -200,6 +317,19 @@ export function registerDeployCommand(program) {
           console.error('   Restart the server manually: chroxy start')
           process.exitCode = 1
           return
+        }
+
+        // Record only a running version, after restart prerequisites pass.
+        const running = await recordRunningCommit(supervisorPid, KNOWN_GOOD_FILE)
+        // A restart signal could be ignored, or miss a replacement that already started,
+        // if the server restarted during the check.
+        if (running) {
+          const now = await runningServer(supervisorPid)
+          if (now?.pid !== running.pid || now.startedAt !== running.startedAt) {
+            console.error('[deploy] Chroxy restarted or stopped answering while this deploy was getting ready. Wait until it is running, then deploy again.')
+            process.exitCode = 1
+            return
+          }
         }
 
         console.log(`[deploy] Signaling supervisor (pid ${supervisorPid}) to restart...`)

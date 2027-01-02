@@ -48,6 +48,7 @@ const DRAIN_TIMEOUT = 30000
 const PUBLISH_RETRY_MS = 5000
 const RESTART_BACKOFFS = [2000, 2000, 3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000]
 const DEPLOY_STABLE_MS = 60000
+const NO_EARLIER_VERSION = "There is no earlier working version to go back to. Chroxy keeps trying to start this one. If it doesn't recover, deploy a fixed version."
 const MAX_DEPLOY_FAILURES = 3
 const MAX_STANDBY_EADDRINUSE_RETRIES = 20
 const STANDBY_EADDRINUSE_RETRY_DELAY_MS = 500
@@ -143,6 +144,7 @@ export class Supervisor extends EventEmitter {
     // Deploy rollback tracking
     this._nodeArgs = [...process.execArgv]
     this._deployAttempt = null
+    this._noEarlierVersion = false
     this._rollbackHeads = new Set()
     this._rollbackHeadUnknown = new Set()
     this._startupHeadCapture = this._rememberDeployHead()
@@ -827,9 +829,9 @@ export class Supervisor extends EventEmitter {
         // Deploy crash detection
         if (deployAttempt && this._deployAttempt === deployAttempt) {
           deployAttempt.failures++
-          this._log.error(`Deploy crash detected (${deployAttempt.failures}/${MAX_DEPLOY_FAILURES}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
+          this._log.error(`Deploy crash detected (${deployAttempt.failures}${deployAttempt.noEarlierVersion ? '' : `/${MAX_DEPLOY_FAILURES}`}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
 
-          if (deployAttempt.failures >= MAX_DEPLOY_FAILURES) {
+          if (deployAttempt.failures >= MAX_DEPLOY_FAILURES && !deployAttempt.noEarlierVersion) {
             this._log.error('Max deploy failures reached, attempting rollback')
             if (this._rollbackToKnownGood()) {
               this._deployAttempt = null
@@ -840,14 +842,21 @@ export class Supervisor extends EventEmitter {
               this._restartTimer = setTimeout(() => this.startChild(), 2000)
               return
             }
-            this._log.error('Rollback failed — exiting to prevent crash loop')
-            this._removeDiscovery()
-            this._exit(1)
-            return
+            if (!this._noEarlierVersion) {
+              this._log.error('Rollback failed — exiting to prevent crash loop')
+              this._removeDiscovery()
+              this._exit(1)
+              return
+            }
+            // Nothing to go back to: keep starting this version up to the restart limit.
+            deployAttempt.noEarlierVersion = true
           }
         }
 
-        if (this._restartCount > this._maxRestarts) {
+        // A child that reports ready resets _restartCount, so a deployed version that
+        // never stays up is counted by its own failures.
+        const deployFailures = this._deployAttempt?.noEarlierVersion ? this._deployAttempt.failures : 0
+        if (Math.max(this._restartCount, deployFailures) > this._maxRestarts) {
           this._log.error(`Max restarts (${this._maxRestarts}) exceeded, giving up`)
           this.emit('max_restarts_exceeded')
           try {
@@ -1123,7 +1132,7 @@ export class Supervisor extends EventEmitter {
    *
    * 2. This function validates that the ref resolves to the SAME
    *    commit as an existing `known-good-*` git tag. The tag is
-   *    written by `chroxy deploy` immediately after the ref file, is
+   *    written by `chroxy deploy` immediately before the ref file, is
    *    never updated from the WS handlers, and lives in the git
    *    object database (not the filesystem). Even if layer 1 were
    *    bypassed, the attacker would need to also create a matching
@@ -1132,8 +1141,10 @@ export class Supervisor extends EventEmitter {
    *    machine compromise.
    */
   _rollbackToKnownGood() {
+    this._noEarlierVersion = false
     if (!existsSync(this._knownGoodFile)) {
-      this._log.error('No known-good ref file found, cannot rollback')
+      this._noEarlierVersion = true
+      this._log.error(NO_EARLIER_VERSION)
       return false
     }
 
@@ -1161,7 +1172,7 @@ export class Supervisor extends EventEmitter {
       // A9 defense: require the ref to match a `known-good-*` tag's
       // commit. This guarantees the ref was written by `chroxy deploy`
       // and not by a compromised WS handler — deploy creates the tag
-      // immediately before/after writing the ref file.
+      // before writing the ref file.
       let refFullSha
       try {
         refFullSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -1199,6 +1210,13 @@ export class Supervisor extends EventEmitter {
         this._log.error(floor.reason === 'cannot-tell'
           ? `Can't roll back: git could not confirm that the earlier version is compatible. Chroxy stays on the current version. Check git in ${repoRoot}, then restart Chroxy or deploy a fixed version.`
           : "Can't roll back: the earlier version can't safely use this data folder. Deploy a fixed version instead.")
+        return false
+      }
+
+      const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      if (head === refFullSha) {
+        this._noEarlierVersion = true
+        this._log.error(NO_EARLIER_VERSION)
         return false
       }
 
