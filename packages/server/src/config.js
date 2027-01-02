@@ -42,7 +42,7 @@ const log = createLogger('config')
  */
 const CONFIG_SCHEMA = {
   apiToken: 'string',
-  apiTokenReplacesKeychainHash: 'string',
+  replacedTokenHashes: 'array',
   port: 'number',
   // Bind address for the server socket. Default (unset) binds 0.0.0.0 so the
   // mobile app / LAN clients can reach it. Set to '127.0.0.1' for a
@@ -1202,6 +1202,7 @@ function validateDiscordNotificationsBlock(discord, warnings) {
  */
 export function sanitizeConfig(config) {
   const safe = { ...config }
+  delete safe.replacedTokenHashes
   for (const key of SENSITIVE_KEYS) {
     if (safe[key]) safe[key] = '***'
   }
@@ -1348,7 +1349,8 @@ export function validateConfig(config, verbose = false) {
   // separated by '|' (#5419 — `providers` accepts the legacy array OR the
   // object form); single-type entries keep the exact legacy wording.
   for (const [key, expectedType] of Object.entries(CONFIG_SCHEMA)) {
-    if (key in config) {
+    // The persistence record tolerates malformed entries and is normalized when read.
+    if (key in config && key !== 'replacedTokenHashes') {
       const value = config[key]
       const actualType = Array.isArray(value) ? 'array' : typeof value
       const expectedTypes = expectedType.split('|')
@@ -1777,10 +1779,15 @@ export function validateConfig(config, verbose = false) {
 }
 
 export const API_TOKEN_EXPLICIT = Symbol('apiTokenExplicit')
-export const API_TOKEN_KEYCHAIN_HASH = Symbol('apiTokenKeychainHash')
 
 export function hashApiToken(token) {
   return createHash('sha256').update(token).digest('hex')
+}
+
+export function normalizeReplacedTokenHashes(value) {
+  return [...new Set((Array.isArray(value) ? value : [])
+    .filter(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/i.test(hash))
+    .map(hash => hash.toLowerCase()))]
 }
 
 function isSameFile(a, b) {
@@ -1825,8 +1832,13 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
     ...Object.keys(CONFIG_SCHEMA),
   ])
 
+  const defaultConfig = isSameFile(configFilePath, configPath('config.json'))
+  const replacedHashes = defaultConfig ? normalizeReplacedTokenHashes(fileConfig.replacedTokenHashes) : []
+
   // Apply precedence for each key
   for (const key of allKeys) {
+    // Persistence metadata is read only from the default file.
+    if (key === 'replacedTokenHashes') continue
     if (cliOverrides[key] !== undefined) {
       setValue(key, cliOverrides[key], 'CLI')
     } else {
@@ -1834,7 +1846,8 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
       if (process.env[envKey] !== undefined) {
         const envValue = parseEnvValue(key, process.env[envKey])
         if (key === 'apiToken' && envValue && fileConfig.apiToken &&
-            fileConfig.apiTokenReplacesKeychainHash === hashApiToken(envValue)) {
+            replacedHashes.includes(hashApiToken(envValue))) {
+          log.warn('Using the saved token; update or remove API_TOKEN.')
           setValue(key, fileConfig.apiToken, 'saved token')
           continue
         }
@@ -1871,12 +1884,6 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
   Object.defineProperty(merged, API_TOKEN_EXPLICIT, {
     value: sources.apiToken === 'CLI' || sources.apiToken === 'ENV' ||
       (sources.apiToken === 'config file' && !isSameFile(configFilePath, configPath('config.json'))),
-  })
-  // Capture the wrapper export before the CLI copies the chosen token to ENV.
-  Object.defineProperty(merged, API_TOKEN_KEYCHAIN_HASH, {
-    value: process.env.CHROXY_SUPERVISED === '1'
-      ? process.env.CHROXY_KEYCHAIN_TOKEN_HASH
-      : (process.env.CHROXY_DAEMON === '1' && process.env.API_TOKEN ? hashApiToken(process.env.API_TOKEN) : undefined),
   })
   return merged
 }

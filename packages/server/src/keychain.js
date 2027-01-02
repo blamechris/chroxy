@@ -400,7 +400,7 @@ export function migrateToken(config, service = DEFAULT_SERVICE) {
   }
 
   // Return config without apiToken
-  const { apiToken: _apiToken, apiTokenReplacesKeychainHash: _replacedHash, ...rest } = config
+  const { apiToken: _apiToken, replacedTokenHashes: _replacedHashes, ...rest } = config
   return { migrated: true, config: rest }
 }
 
