@@ -113,10 +113,17 @@ history is gone.` A disconnected client does not cancel removal.
 3. If the folder is intact and registered, and the original `<id>` path is absent,
    use `git -C /path/to/repo worktree move /base/.removing-<id> /base/<id>`.
    Substitute the actual paths. Then inspect the id again through reclaim.
+   If Git says the renamed folder is not a working tree, the move was cut short.
+   Run `git -C /path/to/repo worktree repair /base/.removing-<id>` first, then
+   the move.
 4. If it is partially deleted, recover wanted files and commits first. If you have
    verified nothing remains to save and the old remover has exited, run plain
    `git -C /path/to/repo worktree remove /base/.removing-<id>`. A refusal means
    keep it and investigate. Never add `--force` merely to make reclaim finish.
+   Git always refuses when tracked files are already missing, and cannot use the
+   folder at all once its `.git` file is gone. In both cases, once everything you
+   want is copied out, delete that exact `.removing-<id>` folder by hand, then run
+   `git -C /path/to/repo worktree prune` if it is still registered.
 5. If Git registration or the folder is missing, inspect and back up the surviving
    state before using Git's manual repair/prune tools. Reclaim does not repair it.
    Remove the old `.keep-<id>` marker manually only after verifying the removal is
@@ -162,13 +169,15 @@ runner's async config reads each have a 5-second, 16 MiB cap. The recursive walk
 streams directory reads, yields to the event loop at least every 128 entries and
 allows one million entries and 60 seconds per walk. A directory is sorted within
 that entry budget for deterministic evidence. Budget exhaustion or unreadable
-metadata keeps the folder. Private HEAD reflogs exceeding 10,000 entries refuse;
+metadata keeps the folder. Private HEAD reflogs exceeding 10,000 entries refuse,
+and so does a folder with no HEAD reflog file (reftable repositories, or reflogs
+turned off), because its private commits could not be shown;
 commit counts are exact within Git's command limits, with display capped at 100.
 Filesystem calls that have not returned are subject to the underlying OS; the
 walk checks its deadline between asynchronous operations. Small registration and
 synchronous lifecycle-admission metadata checks remain synchronous.
 
-The CLI uses a 10-second list deadline and five minutes for each inspect/remove
+The CLI uses a 60-second list deadline and five minutes for each inspect/remove
 request. These client deadlines do not cancel the server operation. A lost or
 timed-out removal reply says `Folder state is unknown. List it again.` List
 again and follow the interrupted-removal recovery steps if applicable.

@@ -93,12 +93,12 @@ export async function folderEvidence(path, ignored, { entries = 1_000_000, milli
     const dir = await opendir(join(path, directory))
     for await (const entry of dir) { await budget(); names.push(entry.name) }
     names.sort()
-    if (directory && names.includes('HEAD') && names.includes('objects')) throw new Error('Nested bare Git repository. Folder kept.')
+    if (directory && names.includes('HEAD') && names.includes('objects')) throw new Error(`Nested bare Git repository at ${JSON.stringify(directory)}. Folder kept.`)
     for (const name of names) {
       await budget(0)
       const rel = directory ? directory + '/' + name : name
       if (rel === '.git') continue
-      if (name === '.git') throw new Error('Nested Git repository or worktree pointer. Folder kept.')
+      if (name === '.git') throw new Error(`Nested Git repository or worktree pointer at ${JSON.stringify(directory)}. Folder kept.`)
       const stat = await lstat(join(path, rel), { bigint: true })
       const type = stat.isSymbolicLink() ? 'link' : stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : 'special'
       const isIgnored = inherited || roots.has(rel)
@@ -112,7 +112,8 @@ export async function folderEvidence(path, ignored, { entries = 1_000_000, milli
 
 async function privateGitState(admin, path, git) {
   const names = await readdir(admin)
-  const paused = ['modules', 'rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', 'MERGE_AUTOSTASH', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'BISECT_START', 'BISECT_HEAD', 'autostash']
+  // AUTO_MERGE alone is not listed: Git also leaves it after a finished rebase.
+  const paused = ['modules', 'rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', 'MERGE_AUTOSTASH', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'BISECT_START', 'BISECT_HEAD', 'autostash']
   const state = paused.find(name => names.includes(name))
   if (state) throw new Error(`Private Git state (${state}). Folder kept.`)
   if ((await git(path, ['for-each-ref', '--format=%(refname)', 'refs/worktree', 'refs/bisect', 'refs/rewritten'])).trim()) {
@@ -139,7 +140,12 @@ async function privateGitState(admin, path, git) {
       if (!match) throw new Error('HEAD history is unreadable. Folder kept.')
       history.push(...match.slice(1).filter(oid => !/^0+$/.test(oid)))
     }
-  } catch (err) { if (err.code !== 'ENOENT') throw err } finally { await log?.close() }
+  } catch (err) {
+    // Absent is not empty: reftable repositories and disabled reflogs keep no
+    // such file, so commits only this folder remembers could not be shown.
+    if (err.code === 'ENOENT') throw new Error('HEAD history is missing or stored in another format. Folder kept.')
+    throw err
+  } finally { await log?.close() }
   const revisions = ['HEAD', ...new Set(history), '--not', '--branches', '--tags', '--remotes']
   const total = Number((await git(path, ['rev-list', '--count', ...revisions])).trim())
   if (!Number.isSafeInteger(total) || total < 0) throw new Error('HEAD history is unreadable. Folder kept.')

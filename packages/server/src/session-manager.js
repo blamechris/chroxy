@@ -3379,7 +3379,7 @@ export class SessionManager extends EventEmitter {
       try { names = readdirSync(base) } catch { names = [] }
       for (const name of names.filter(n => /^\.removing-[a-f0-9]{32}$/.test(n))) {
         if ((mount ? worktreeOverlaps : worktreeContains)(resolve(base, name), path, { creation: true })) {
-          throw new WorktreeError('Interrupted worktree removal. Manual recovery required.')
+          throw new WorktreeError(`Interrupted worktree removal at ${name} in the worktrees folder. Manual recovery required.`)
         }
       }
     }

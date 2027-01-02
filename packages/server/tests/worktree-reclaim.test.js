@@ -698,7 +698,7 @@ test('CLI uses five-minute inspect/remove deadlines and reports unknown state on
   const timeout = mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return originalTimeout(ms) })
   try {
     await runWorktreeReclaim(undefined, {}, cliDeps())
-    assert.deepEqual(deadlines, [10_000])
+    assert.deepEqual(deadlines, [60_000])
     deadlines.length = 0
     const deps = cliDeps({ confirm: async () => true })
     const fetch = deps.fetchFn
@@ -923,6 +923,32 @@ async function detachedCommit(text = 'private work') {
   return (await asyncGit(path, ['rev-parse', 'HEAD'])).trim()
 }
 
+test('missing HEAD history refuses, at inspection and final check', async () => {
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+  const listing = await inspection()
+  let checks = 0
+  service.checkProcesses = () => { if (++checks === 2) rmSync(join(admin, 'logs/HEAD')) }
+  await assert.rejects(service.remove(await removal(listing)), /HEAD history is missing/)
+  assert.ok((await inspection()).rows[0].blocker.includes('HEAD history is missing'))
+  kept()
+})
+
+test('a reftable repository refuses instead of hiding commits only HEAD history holds', async t => {
+  const other = join(root, 'reftable-repo'); mkdirSync(other)
+  try { await asyncGit(other, ['init', '--ref-format=reftable', '-b', 'main']) } catch { return t.skip('this Git has no reftable support') }
+  await asyncGit(other, ['config', 'user.email', 'test@example.com'])
+  await asyncGit(other, ['config', 'user.name', 'Test'])
+  await asyncGit(other, ['commit', '--allow-empty', '-m', 'main'])
+  const otherId = 'e'.repeat(32)
+  const otherPath = join(base, otherId)
+  await asyncGit(other, ['worktree', 'add', '--detach', otherPath, 'main'])
+  await asyncGit(otherPath, ['commit', '--allow-empty', '-m', 'private work'])
+  await asyncGit(otherPath, ['checkout', '--detach', 'main'])
+  const { row } = await service.inspect(otherId)
+  assert.ok(row.blocker?.includes('HEAD history is missing'), String(row.blocker))
+  assert.equal(existsSync(otherPath), true)
+})
+
 test('real paused rebase autostash is kept', async () => {
   await asyncGit(path, ['switch', '-c', 'topic'])
   await detachedCommit('topic')
@@ -935,6 +961,21 @@ test('real paused rebase autostash is kept', async () => {
   assert.equal(existsSync(join(admin, 'rebase-merge/autostash')), true)
   assert.ok((await inspection()).rows[0].blocker)
   kept()
+})
+
+test('a finished rebase that left AUTO_MERGE behind does not block removal', async () => {
+  await asyncGit(path, ['switch', '-c', 'topic'])
+  writeFileSync(join(path, 'topic-file'), 'topic')
+  await asyncGit(path, ['add', '--', 'topic-file'])
+  await asyncGit(path, ['commit', '-m', 'topic'])
+  writeFileSync(join(repo, 'main-file'), 'main')
+  await asyncGit(repo, ['add', '--', 'main-file'])
+  await asyncGit(repo, ['commit', '-m', 'main'])
+  await asyncGit(path, ['rebase', 'main'])
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+  // Not every Git version leaves the file, so make the leftover state certain.
+  writeFileSync(join(admin, 'AUTO_MERGE'), await asyncGit(path, ['rev-parse', 'HEAD^{tree}']))
+  assert.equal((await inspection()).rows[0].blocker, null)
 })
 
 test('HEAD history commits losing their last reference need named confirmation, branches remain', async () => {
@@ -1078,6 +1119,9 @@ for (const outcome of ['killed', 'partial', 'normal']) test(`quarantine survives
   if (outcome !== 'normal') {
     const row = (await service.list()).rows.find(r => r.id === `.removing-${id}`)
     assert.ok(row.blocker.includes('Interrupted removal'))
+    const deps = cliDeps()
+    assert.equal((await runWorktreeReclaim(undefined, {}, deps)).ok, true)
+    assert.ok(deps.messages.includes(`Folder: ${JSON.stringify(renamed)}`))
     await assert.rejects(service.inspect(row.id), /server list/)
     const restarted = Object.assign(Object.create(SessionManager.prototype), { _worktreeBase: base })
     assert.throws(() => restarted._assertWorktreeNotReclaiming({ cwd: renamed }), /Interrupted/)

@@ -12,7 +12,7 @@ async function confirm(question) {
 
 export async function runWorktreeReclaim(id, options = {}, deps = {}) {
   const write = deps.write || console.log
-  const ask = body => daemonRequest('POST', '/api/worktrees/reclaim', deps, { body, timeoutMs: body.action === 'list' ? 10_000 : 300_000 })
+  const ask = body => daemonRequest('POST', '/api/worktrees/reclaim', deps, { body, timeoutMs: body.action === 'list' ? 60_000 : 300_000 })
   const fail = message => { write(sanitizeNoticeText(message, 1000)); return { ok: false, message } }
   if (id !== undefined) write('Checking this folder can take a while.')
   const listed = await ask(id === undefined ? { action: 'list' } : { action: 'inspect', id })
@@ -27,6 +27,7 @@ export async function runWorktreeReclaim(id, options = {}, deps = {}) {
   if (!chosen.length) write('No session worktree folders.')
   for (const row of chosen) {
     write(`${row.id}  ${size(row.sizeKib)}  modified ${row.modifiedAt || 'unknown'}`)
+    if (row.path) write(`Folder: ${quoted(row.path)}`)
     write(sanitizeNoticeText(row.check || row.blocker || 'Available for removal.', 1000))
     if (row.check && row.blocker) write(sanitizeNoticeText(row.blocker, 1000))
     for (const entry of row.ignored || []) write(`Ignored: ${quoted(entry.name)}  ${size(entry.sizeKib)}`)
