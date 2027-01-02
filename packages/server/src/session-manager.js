@@ -8,7 +8,7 @@ import { assertAuthorized } from './connection-authority.js'
 import { DeclaredStatusInputSchema, DeclaredStatusSchema, isExplicitNoDecision } from '@chroxy/protocol'
 import { extractDeclaredStatus } from './declared-status.js'
 import { randomBytes } from 'crypto'
-import { statSync, mkdirSync, realpathSync } from 'fs'
+import { statSync, mkdirSync, realpathSync, readdirSync } from 'fs'
 import { stat as statAsync } from 'fs/promises'
 import { join, resolve, dirname, basename, isAbsolute } from 'path'
 import { USER_SHELL_PROVIDER, permissionOutcomeForReason } from '@chroxy/protocol'
@@ -51,7 +51,7 @@ import { permissionDecisionToken } from './permission-scope.js'
 import { ScheduledTaskStore, defaultScheduledTasksPath, isScheduledTaskIdShape } from './scheduled-task-store.js'
 import { createLogger } from './logger.js'
 import { ExternalSessionRegistry, EXTERNAL_SESSION_TTL_MS } from './external-session-registry.js'
-import { worktreeContains } from './worktree-reclaim.js'
+import { worktreeContains, worktreeOverlaps } from './worktree-reclaim.js'
 
 /** Cap on remembered conversation ids of destroyed managed sessions (#9529). */
 export const RETIRED_CONVERSATION_ID_MAX = 1000
@@ -1049,7 +1049,7 @@ export class SessionManager extends EventEmitter {
     // #7552: null when container environments are disabled — every call site
     // is optional-chained rather than branched.
     this._environmentManager = environmentManager || null
-    if (environmentManager) environmentManager.assertWorktreeAvailable = cwd => this._assertWorktreeNotReclaiming({ cwd })
+    if (environmentManager) environmentManager.assertWorktreeAvailable = cwd => this._assertWorktreeNotReclaiming({ cwd, mount: true })
 
     // Session defaults
     // null = no limit (the default); a positive number is an opt-in cap.
@@ -3370,9 +3370,21 @@ export class SessionManager extends EventEmitter {
     log.info(`Kept worktree for session ${sessionId}; writer exit unconfirmed`)
   }
 
-  _assertWorktreeNotReclaiming({ cwd, restoreWorktreePath, preserveId }) {
+  _assertWorktreeNotReclaiming({ cwd, restoreWorktreePath, preserveId, mount = false }) {
+    const base = this._worktreeBase || defaultWorktreeBase()
+    for (const path of [cwd, restoreWorktreePath]) {
+      if (typeof path !== 'string') continue
+      // Interrupted removers must never receive new session work, after restart too.
+      let names
+      try { names = readdirSync(base) } catch { names = [] }
+      for (const name of names.filter(n => /^\.removing-[a-f0-9]{32}$/.test(n))) {
+        if ((mount ? worktreeOverlaps : worktreeContains)(resolve(base, name), path, { creation: true })) {
+          throw new WorktreeError('Interrupted worktree removal. Manual recovery required.')
+        }
+      }
+    }
     for (const [id, path] of this._reclaimingWorktrees || []) {
-      if (id === preserveId || worktreeContains(path, cwd) || worktreeContains(path, restoreWorktreePath)) {
+      if (id === preserveId || (mount ? worktreeOverlaps : worktreeContains)(path, cwd, { creation: true }) || worktreeContains(path, restoreWorktreePath, { creation: true })) {
         throw new WorktreeError('This worktree is being reclaimed. Try again after it finishes.')
       }
     }
@@ -3384,6 +3396,8 @@ export class SessionManager extends EventEmitter {
     if (this._sessions.has(id) || this._failedRestores.has(id)) return true
     const entries = [...this._sessions.values(), ...[...this._failedRestores.values()].map(e => e.saved),
       ...(this._externalSessions?.getSessions() || [])]
+    if (this.scheduledTaskStore?.unreadableCount()) throw new Error('Scheduled tasks are unreadable. Folder kept.')
+    if (this.scheduledTaskStore?.list().some(task => worktreeContains(path, task.target?.cwd))) return true
     return this._environmentManager?.usesWorktree?.(path) || entries.some(e =>
       [e?.cwd, e?.worktreePath, e?.environmentCwd, e?.session?.cwd].some(p => worktreeContains(path, p)))
   }

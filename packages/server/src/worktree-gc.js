@@ -472,6 +472,8 @@ function pruneBlocker(repo, entry, deps) {
 
 export function hasWorktreeRetentionMarker(worktreePath, { lstat = lstatSync } = {}) {
   const id = basename(worktreePath)
+  // Interrupted removals are retained even without a marker, in every GC path.
+  if (/^\.removing-[a-f0-9]{32}$/.test(id)) return true
   if (!/^[a-f0-9]{32}$/.test(id)) return false
   try {
     lstat(joinPath(dirname(worktreePath), retentionMarker(id)))

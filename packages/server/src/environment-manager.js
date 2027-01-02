@@ -14,7 +14,7 @@ import {
   validateMounts,
   sanitizeContainerEnv,
 } from './devcontainer-config.js'
-import { worktreeContains } from './worktree-reclaim.js'
+import { worktreeOverlaps } from './worktree-reclaim.js'
 import { liveSessionsError } from './environments/destroy-with-sessions.js'
 
 const log = createLogger('environment-manager')
@@ -131,7 +131,7 @@ export class EnvironmentManager extends EventEmitter {
 
   usesWorktree(path) {
     return [...[...this._creatingWorkspaces].map(entry => entry.cwd), ...[...this._environments.values()].map(env => env.cwd)]
-      .some(cwd => worktreeContains(path, cwd))
+      .some(cwd => worktreeOverlaps(path, cwd))
   }
 
   /**

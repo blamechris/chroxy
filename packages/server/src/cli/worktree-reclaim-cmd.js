@@ -30,18 +30,20 @@ export async function runWorktreeReclaim(id, options = {}, deps = {}) {
     write(sanitizeNoticeText(row.check || row.blocker || 'Available for removal.', 1000))
     if (row.check && row.blocker) write(sanitizeNoticeText(row.blocker, 1000))
     for (const entry of row.ignored || []) write(`Ignored: ${quoted(entry.name)}  ${size(entry.sizeKib)}`)
-    for (const entry of row.localOnlyCommits || []) write(`Local-only commit: ${entry.commit}  branches ${entry.branches.map(quoted).join(', ')} (kept)`)
-    if (row.localOnlyCommitsTruncated) write('Local-only commits: first 100 shown (more exist). Branches kept.')
+    if (row.lastReferenceCommitTotal) {
+      write(`Commits losing their last reference: ${row.lastReferenceCommitTotal} total; first ${row.lastReferenceCommits.length} shown.`)
+      for (const commit of row.lastReferenceCommits) write(`Last reference lost: ${commit}`)
+    }
   }
   if (id === undefined) return { ok: true }
   if (chosen[0].blocker) return { ok: false, message: chosen[0].blocker }
   if (options.json || !(deps.interactive ?? (process.stdin.isTTY && process.stdout.isTTY))) return fail('Interactive confirmation required. Nothing removed.')
-  if (!await (deps.confirm || confirm)(`Remove ${id}${chosen[0].ignored.length ? ' and its ignored entries' : ''}? [y/N] `)) {
+  if (!await (deps.confirm || confirm)(`Remove ${id}${chosen[0].ignored.length ? ' and its ignored entries' : ''}${chosen[0].lastReferenceCommitTotal ? `, discarding the private Git history and last references to ${chosen[0].lastReferenceCommitTotal} commits (${chosen[0].lastReferenceCommits.join(', ')}${chosen[0].lastReferenceCommitTotal > chosen[0].lastReferenceCommits.length ? ', remaining commits not shown' : ''})` : ''}? [y/N] `)) {
     write('Folder kept.')
     return { ok: true, removed: false }
   }
   write('Removing this folder can take a while.')
-  const result = await ask({ action: 'remove', id, receipt, confirmed: true, confirmIgnored: chosen[0].ignored.length > 0 })
+  const result = await ask({ action: 'remove', id, receipt, confirmed: true, confirmIgnored: chosen[0].ignored.length > 0, confirmHistory: chosen[0].lastReferenceCommitTotal > 0 })
   if (!result.ok) return fail(result.status === 403 ? 'Not authorized. Owner token required.'
     : result.status === 409 ? result.message : 'Chroxy server could not answer. Folder state is unknown. List it again.')
   write(result.json.message)

@@ -1,13 +1,13 @@
 import { test, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFile, execFileSync, spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { once } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync, realpathSync, openSync, closeSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
-import { WorktreeReclaimer, assertNoWorktreeProcesses } from '../src/worktree-reclaim.js'
+import { WorktreeReclaimer, assertNoWorktreeProcesses, worktreeContains, folderEvidence } from '../src/worktree-reclaim.js'
 import { SessionManager } from '../src/session-manager.js'
 import { SessionLockManager } from '../src/session-lock.js'
 import { OrchestrationManager } from '../src/orchestration/orchestration-manager.js'
@@ -15,11 +15,14 @@ import { runWorktreeReclaim } from '../src/cli/worktree-reclaim-cmd.js'
 import { createHttpHandler } from '../src/http-routes.js'
 import { WsServer } from '../src/ws-server.js'
 import { EnvironmentManager } from '../src/environment-manager.js'
+import { execFileWithGitConfig } from '../src/git-hardening.js'
+import { planRepoGc, applyPlan, sweepOrphanChroxyWorktrees } from '../src/worktree-gc.js'
+import { collectWorktreeGc } from '../src/cli/worktree-gc-cmd.js'
 import { GIT } from '../src/git.js'
 
 let root, repo, base, path, manager, service
 const id = 'a'.repeat(32)
-const git = (cwd, args) => execFileSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] })
+const git = (cwd, args) => asyncGit(cwd, args)
 const add = (name, text = 'data') => writeFileSync(join(path, name), text)
 const exec = promisify(execFile)
 const asyncGit = async (cwd, args) => (await exec(GIT, ['-C', cwd, ...args], { encoding: 'utf8', timeout: 10_000, maxBuffer: 4 * 1024 * 1024 })).stdout
@@ -27,19 +30,19 @@ const inspection = async () => { const { row, receipt } = await service.inspect(
 const removal = async (listing, extra = {}) => ({ id, receipt: (listing || await inspection()).receipt, confirmed: true, ...extra })
 const kept = () => { assert.equal(existsSync(path), true); assert.equal(existsSync(join(base, `.keep-${id}`)), true) }
 
-beforeEach(() => {
+beforeEach(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-reclaim-')))
   repo = join(root, 'repo'); base = join(root, 'worktrees'); path = join(base, id)
   mkdirSync(repo); mkdirSync(base)
-  git(repo, ['init', '-b', 'main'])
-  git(repo, ['config', 'user.name', 'Test'])
-  git(repo, ['config', 'user.email', 'test@example.invalid'])
-  git(repo, ['config', 'gc.auto', '0'])
+  await git(repo, ['init', '-b', 'main'])
+  await git(repo, ['config', 'user.name', 'Test'])
+  await git(repo, ['config', 'user.email', 'test@example.invalid'])
+  await git(repo, ['config', 'gc.auto', '0'])
   writeFileSync(join(repo, '.gitignore'), 'node_modules/\n.cache/\n.env\n')
   writeFileSync(join(repo, 'tracked'), 'original\n')
-  git(repo, ['add', '--', '.gitignore', 'tracked'])
-  git(repo, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'initial'])
-  git(repo, ['worktree', 'add', '--detach', path])
+  await git(repo, ['add', '--', '.gitignore', 'tracked'])
+  await git(repo, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'initial'])
+  await git(repo, ['worktree', 'add', '--detach', path])
   writeFileSync(join(base, `.keep-${id}`), 'keep\n')
   // Real production locking/occupancy/creation methods, without booting providers,
   // restore timers, persistence or any daemon. All state belongs to this fixture.
@@ -58,21 +61,20 @@ test('lists size and modification time; removes a clean folder and then its mark
   assert.equal(listing.rows[0].blocker, null)
   assert.ok(listing.rows[0].sizeKib > 0)
   assert.ok(Date.parse(listing.rows[0].modifiedAt))
-  assert.deepEqual(await service.remove(await removal(listing)), { ok: true, message: 'Folder removed. Branches kept.' })
+  assert.deepEqual(await service.remove(await removal(listing)), { ok: true, message: "Folder removed. Branches kept; this folder's private Git history is gone." })
   assert.equal(existsSync(path), false)
   assert.equal(existsSync(join(base, `.keep-${id}`)), false)
-  assert.equal(git(repo, ['worktree', 'list', '--porcelain']).includes(path), false)
+  assert.equal((await git(repo, ['worktree', 'list', '--porcelain'])).includes(path), false)
 })
 
 for (const [name, change, finding] of [
   ['modified', () => add('tracked', 'edit'), 'tracked files'],
   ['untracked', () => add('new-file'), 'untracked files'],
-  ['assume unchanged', () => { git(path, ['update-index', '--assume-unchanged', 'tracked']); add('tracked', 'hidden') }, 'hidden from status'],
-  ['skip worktree', () => { git(path, ['update-index', '--skip-worktree', 'tracked']); add('tracked', 'hidden') }, 'hidden from status'],
-  ['populated submodule', () => { const head = git(repo, ['rev-parse', 'HEAD']).trim(); git(path, ['update-index', '--add', '--cacheinfo', `160000,${head},sub`]); git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'gitlink']); git(path, ['branch', 'gitlink-saved']); mkdirSync(join(path, 'sub')); add('sub/secret') }, 'submodule'],
-  ['unreachable commit', () => { add('tracked', 'detached'); git(path, ['add', '--', 'tracked']); git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'detached']) }, 'no branch'],
+  ['assume unchanged', async () => { (await git(path, ['update-index', '--assume-unchanged', 'tracked'])); add('tracked', 'hidden') }, 'hidden from status'],
+  ['skip worktree', async () => { (await git(path, ['update-index', '--skip-worktree', 'tracked'])); add('tracked', 'hidden') }, 'hidden from status'],
+  ['populated submodule', async () => { const head = (await git(repo, ['rev-parse', 'HEAD'])).trim(); (await git(path, ['update-index', '--add', '--cacheinfo', `160000,${head},sub`])); (await git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'gitlink'])); (await git(path, ['branch', 'gitlink-saved'])); mkdirSync(join(path, 'sub')); add('sub/secret') }, 'submodule'],
 ]) test(`refuses ${name}, even with ignored confirmation`, async () => {
-  change()
+  await change()
   const listing = await inspection()
   assert.ok(listing.rows[0].blocker?.includes(finding), `Expected ${name} to block removal; got ${listing.rows[0].blocker}`)
   await assert.rejects(service.remove(await removal(listing, { confirmIgnored: true })))
@@ -80,7 +82,7 @@ for (const [name, change, finding] of [
 })
 
 test('unreadable git state fails closed', async () => {
-  service.git = (cwd, args) => { if (args.includes('ls-files')) throw new Error('unreadable'); return git(cwd, args) }
+  service.git = async (cwd, args) => { if (args.includes('ls-files')) throw new Error('unreadable'); return (await git(cwd, args)) }
   const listing = await inspection()
   assert.ok(listing.rows[0].blocker.includes('could not be read'))
   await assert.rejects(service.remove(await removal(listing)))
@@ -129,7 +131,7 @@ for (const kind of ['folder', 'base', 'git-pointer']) test(`refuses a symlink at
     const pointer = readFileSync(join(path, '.git'))
     rmSync(join(path, '.git')); writeFileSync(join(root, 'pointer'), pointer); symlinkSync(join(root, 'pointer'), join(path, '.git'))
   } else if (kind === 'folder') {
-    git(repo, ['worktree', 'move', path, join(root, 'outside')]); symlinkSync(join(root, 'outside'), path)
+    await git(repo, ['worktree', 'move', path, join(root, 'outside')]); symlinkSync(join(root, 'outside'), path)
   } else {
     const link = join(root, 'linked-base'); symlinkSync(base, link); service.base = link
     assert.deepEqual(await service.list(), { rows: [], message: 'The worktrees folder is a link; not listed.' })
@@ -142,12 +144,12 @@ for (const kind of ['folder', 'base', 'git-pointer']) test(`refuses a symlink at
 
 test('refuses an unregistered directory or a pointer claiming another repository', async () => {
   const listing = await inspection()
-  git(repo, ['worktree', 'remove', path]); mkdirSync(path)
+  await git(repo, ['worktree', 'remove', path]); mkdirSync(path)
   await assert.rejects(service.remove(await removal(listing)), /unreadable|registration/)
   // The registration still names the original repo; a pointer to a second
   // repo's admin directory must not permit a claimed ownership swap.
-  rmSync(path, { recursive: true }); git(repo, ['worktree', 'add', '--detach', path])
-  const other = join(root, 'other'); mkdirSync(other); git(other, ['init'])
+  rmSync(path, { recursive: true }); (await git(repo, ['worktree', 'add', '--detach', path]))
+  const other = join(root, 'other'); mkdirSync(other); (await git(other, ['init']))
   writeFileSync(join(path, '.git'), `gitdir: ${join(other, '.git/worktrees/fake')}\n`)
   assert.ok((await inspection()).rows[0].blocker)
   kept()
@@ -208,36 +210,36 @@ test('creation and restore cannot enter a folder reserved for reclaim, and reser
   assert.doesNotThrow(() => manager._assertWorktreeNotReclaiming({ cwd: path }))
 })
 
-test('names local-only commits and preserves their branches after removal', async () => {
-  git(path, ['switch', '-c', 'local-work'])
-  add('tracked', 'saved locally'); git(path, ['add', '--', 'tracked']); git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'local work'])
-  const head = git(path, ['rev-parse', 'HEAD']).trim()
+test('commits reached by local branches keep their references after removal', async () => {
+  await git(path, ['switch', '-c', 'local-work'])
+  add('tracked', 'saved locally'); (await git(path, ['add', '--', 'tracked'])); (await git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'local work']))
+  const head = (await git(path, ['rev-parse', 'HEAD'])).trim()
   const listing = await inspection()
-  assert.ok(listing.rows[0].localOnlyCommits.some(e => e.commit === head && e.branches.includes('local-work')))
+  assert.deepEqual(listing.rows[0].lastReferenceCommits, [])
   assert.equal((await service.remove(await removal(listing))).ok, true)
-  assert.equal(git(repo, ['rev-parse', 'local-work']).trim(), head)
+  assert.equal((await git(repo, ['rev-parse', 'local-work'])).trim(), head)
 })
 
 test('reports partial removal state and leaves retention marker on failure', async () => {
   const listing = await inspection()
-  service.git = (cwd, args) => {
-    if (args[0] === 'worktree' && args[1] === 'remove') { git(cwd, args); throw new Error('post-remove failure') }
-    return git(cwd, args)
+  service.git = async (cwd, args) => {
+    if (args[0] === 'worktree' && args[1] === 'remove') { (await git(cwd, args)); throw new Error('post-remove failure') }
+    return (await git(cwd, args))
   }
   const result = await service.remove(await removal(listing))
   assert.equal(result.ok, false)
-  assert.equal(result.message, 'Removal failed. Folder absent; registration absent; retention marker present. Branches kept.')
+  assert.equal(result.message, `Removal failed at ${join(base, `.removing-${id}`)}. Folder absent; registration absent; retention marker present. Branches kept.`)
   assert.equal(existsSync(join(base, `.keep-${id}`)), true)
 })
 
 test('reports a failed non-forced removal without deleting its marker', async () => {
   const listing = await inspection()
-  service.git = (cwd, args) => {
-    if (args[0] === 'worktree' && args[1] === 'remove') { assert.equal(args.includes('--force'), false); throw new Error('failed') }
-    return git(cwd, args)
+  service.git = async (cwd, args) => {
+    if (args[0] === 'worktree' && args[1] === 'remove') { assert.equal(args.includes('--force'), false); throw Object.assign(new Error('failed'), { code: 1 }) }
+    return (await git(cwd, args))
   }
   const result = await service.remove(await removal(listing))
-  assert.equal(result.message, 'Removal failed. Folder present; registration present; retention marker present. Branches kept.')
+  assert.equal(result.message, `Removal failed at ${path}. Folder present; registration present; retention marker present. Branches kept.`)
   kept()
 })
 
@@ -251,7 +253,7 @@ test('process checker refuses missing lsof, warnings and unknown results; accept
 })
 
 test('real lsof detects an open file and a process cwd in the temp worktree', async t => {
-  try { execFileSync('lsof', ['-v'], { stdio: 'pipe' }) } catch (err) {
+  try { await exec('lsof', ['-v']) } catch (err) {
     if (err.code === 'ENOENT') { t.skip('lsof unavailable; refusal is tested above'); return }
   }
   await assert.doesNotReject(() => assertNoWorktreeProcesses(path))
@@ -356,34 +358,38 @@ test('production hardened git path removes a clean temporary worktree', async ()
   assert.equal((await service.remove(await removal(listing))).ok, true)
 })
 
-for (const dirty of [false, true]) test(`forced fallback rechecks ignored-only state (late untracked: ${dirty})`, async () => {
-  mkdirSync(join(path, 'node_modules')); add('node_modules/a')
+test('deinitialised submodule admin data refuses even with ignored files; never forces Git', async () => {
+  const sub = join(root, 'subsource'); mkdirSync(sub)
+  await asyncGit(sub, ['init', '-b', 'main'])
+  await asyncGit(sub, ['config', 'user.name', 'Test'])
+  await asyncGit(sub, ['config', 'user.email', 'test@example.invalid'])
+  writeFileSync(join(sub, 'file'), 'submodule')
+  await asyncGit(sub, ['add', '--', 'file'])
+  await asyncGit(sub, ['commit', '-m', 'initial submodule'])
+  await asyncGit(path, ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'])
+  await asyncGit(path, ['add', '--', '.gitmodules', 'sub'])
+  await asyncGit(path, ['commit', '-m', 'submodule'])
+  const inner = join(path, 'sub')
+  writeFileSync(join(inner, 'file'), 'private commit')
+  await asyncGit(inner, ['add', '--', 'file'])
+  await asyncGit(inner, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'private submodule work'])
+  const precious = (await asyncGit(inner, ['rev-parse', 'HEAD'])).trim()
+  await asyncGit(path, ['submodule', 'deinit', '-f', 'sub'])
+  add('.env')
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
   const listing = await inspection()
-  let nonForced = 0, forced = 0
-  service.git = (cwd, args) => {
-    if (args[0] === 'worktree' && args[1] === 'remove') {
-      if (!args.includes('--force')) {
-        nonForced++
-        if (dirty) add('late-unsaved')
-        throw new Error('Git requires force')
-      }
-      forced++
-    }
-    return git(cwd, args)
-  }
-  const result = await service.remove(await removal(listing, { confirmIgnored: true }))
-  assert.equal(nonForced, 1)
-  assert.equal(forced, dirty ? 0 : 1)
-  assert.equal(result.ok, !dirty)
-  if (dirty) kept()
+  assert.ok(listing.rows[0].blocker?.includes('modules'), listing.rows[0].blocker)
+  await assert.rejects(service.remove(await removal(listing, { confirmIgnored: true, confirmHistory: true })), /modules/)
+  assert.equal((await asyncGit(join(admin, 'modules/sub'), ['cat-file', '-t', precious])).trim(), 'commit')
+  kept()
 })
 
 test('even an ignored-only folder uses non-forced removal when Git allows it', async () => {
   mkdirSync(join(path, 'node_modules')); add('node_modules/a')
   const listing = await inspection()
-  service.git = (cwd, args) => {
+  service.git = async (cwd, args) => {
     if (args[0] === 'worktree' && args[1] === 'remove') assert.equal(args.includes('--force'), false)
-    return git(cwd, args)
+    return (await git(cwd, args))
   }
   assert.equal((await service.remove(await removal(listing, { confirmIgnored: true }))).ok, true)
 })
@@ -410,8 +416,8 @@ test('a folder swapped for a symlink during the final strict scan is kept', asyn
   const listing = await inspection()
   const parked = join(root, 'parked')
   let scans = 0
-  service.git = (cwd, args) => {
-    const output = git(cwd, args)
+  service.git = async (cwd, args) => {
+    const output = (await git(cwd, args))
     if (args[0] === 'ls-files' && args[1] === '-s' && ++scans === 2) {
       renameSync(path, parked); symlinkSync(parked, path)
     }
@@ -558,7 +564,7 @@ test('only folder removal gets the 30 minute limit, so a big folder is not stopp
   }
   assert.equal((await service.remove(request)).ok, true)
   assert.deepEqual(limits.filter(([removing]) => removing), [[true, 30 * 60_000]])
-  assert.ok(limits.filter(([removing]) => !removing).every(([, timeout]) => timeout === undefined))
+  assert.ok(limits.filter(([removing]) => !removing).every(([, timeout]) => timeout === undefined || timeout === 30_000))
 })
 
 test('two removals and an inspect cannot overlap, including while awaiting the session mutex', async () => {
@@ -577,7 +583,7 @@ test('two removals and an inspect cannot overlap, including while awaiting the s
 
 test('inspection receipt authorizes one id only and list grants no receipt', async () => {
   const second = 'b'.repeat(32)
-  git(repo, ['worktree', 'add', '--detach', join(base, second)])
+  await git(repo, ['worktree', 'add', '--detach', join(base, second)])
   const { row, receipt } = await service.inspect(id)
   assert.equal(row.id, id)
   assert.equal(service.receipts.get(receipt).id, id)
@@ -587,41 +593,33 @@ test('inspection receipt authorizes one id only and list grants no receipt', asy
   assertReleased()
 })
 
-test('local-only commits exclude other branches, remotes and tags; only HEAD containment is queried', async () => {
-  const original = git(path, ['rev-parse', 'HEAD']).trim()
-  git(repo, ['update-ref', 'refs/remotes/fixture/main', original])
-  git(repo, ['switch', '-c', 'unrelated'])
+test('last-reference commits exclude all branches, remotes and tags', async () => {
+  const original = (await git(path, ['rev-parse', 'HEAD'])).trim()
+  await git(repo, ['update-ref', 'refs/remotes/fixture/main', original])
+  await git(repo, ['switch', '-c', 'unrelated'])
   writeFileSync(join(repo, 'tracked'), 'unrelated')
-  git(repo, ['add', '--', 'tracked']); git(repo, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'unrelated'])
-  const unrelated = git(repo, ['rev-parse', 'HEAD']).trim()
-  git(path, ['switch', '-c', 'chosen'])
-  add('tracked', 'tagged'); git(path, ['add', '--', 'tracked']); git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'tagged'])
-  const tagged = git(path, ['rev-parse', 'HEAD']).trim()
-  git(path, ['tag', 'saved-tag'])
-  add('tracked', 'chosen'); git(path, ['add', '--', 'tracked']); git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'chosen'])
-  const head = git(path, ['rev-parse', 'HEAD']).trim()
+  await git(repo, ['add', '--', 'tracked'])
+  await git(repo, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'unrelated'])
+  const unrelated = (await git(repo, ['rev-parse', 'HEAD'])).trim()
+  await git(path, ['switch', '-c', 'chosen'])
+  add('tracked', 'tagged'); (await git(path, ['add', '--', 'tracked'])); (await git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'tagged']))
+  const tagged = (await git(path, ['rev-parse', 'HEAD'])).trim()
+  await git(path, ['tag', 'saved-tag'])
+  add('tracked', 'chosen'); (await git(path, ['add', '--', 'tracked'])); (await git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'chosen']))
+  const head = (await git(path, ['rev-parse', 'HEAD'])).trim()
   const calls = []
   service.git = async (cwd, args) => { calls.push(args); return asyncGit(cwd, args) }
   const { row } = await service.inspect(id)
   assert.equal(row.blocker, null)
-  assert.deepEqual(row.localOnlyCommits, [{ commit: head, branches: ['chosen'] }])
-  assert.ok(!row.localOnlyCommits.some(entry => [original, unrelated, tagged].includes(entry.commit)))
-  assert.equal(calls.filter(args => args[0] === 'log').length, 1)
-  assert.deepEqual(calls.find(args => args[0] === 'log'), ['log', '--format=%H', '--max-count=101', 'HEAD', '--not', '--remotes', '--tags'])
-  assert.deepEqual(calls.filter(args => args[0] === 'for-each-ref'), [['for-each-ref', '--contains=HEAD', '--format=%(refname:short)', 'refs/heads/']])
-})
-
-test('local-only commit output is capped at 100 with an explicit truncation flag', async () => {
-  service.git = async (cwd, args) => args[0] === 'log' ? Array.from({ length: 101 }, (_, i) => String(i).padStart(40, '0')).join('\n') : asyncGit(cwd, args)
-  const { row } = await service.inspect(id)
-  assert.equal(row.blocker, null)
-  assert.equal(row.localOnlyCommits.length, 100)
-  assert.equal(row.localOnlyCommitsTruncated, true)
+  assert.deepEqual(row.lastReferenceCommits, [])
+  assert.equal(row.lastReferenceCommitTotal, 0)
+  assert.equal(new Set([original, unrelated, tagged, head]).size, 4)
+  assert.ok(calls.some(args => args.includes('--branches') && args.includes('--tags') && args.includes('--remotes')))
 })
 
 test('orchestration and environment starts respect reservations; pending mounts also keep folders', async () => {
   const environment = new EnvironmentManager({ statePath: join(root, 'environments.json'), backend: {} })
-  environment.assertWorktreeAvailable = cwd => manager._assertWorktreeNotReclaiming({ cwd })
+  environment.assertWorktreeAvailable = cwd => manager._assertWorktreeNotReclaiming({ cwd, mount: true })
   manager._environmentManager = environment
   const orchestration = Object.assign(Object.create(OrchestrationManager.prototype), { _sm: manager })
   await manager.withWorktreeReclaimLock(id, async () => {
@@ -814,4 +812,498 @@ test('inspect process timeout keeps the folder and releases the reservation', as
   assert.equal(row.blocker, 'Could not check processes. Folder kept.')
   kept()
   assertReleased()
+})
+
+for (const nested of ['registered', 'repository', 'pointer', 'bare']) test(`walk refuses ignored nested ${nested} work`, async () => {
+  const nestedPath = join(path, '.cache', 'deep', 'project')
+  mkdirSync(join(path, '.cache', 'deep'), { recursive: true })
+  if (nested === 'registered' || nested === 'pointer') {
+    await asyncGit(repo, ['worktree', 'add', '--detach', nestedPath])
+    if (nested === 'registered') await asyncGit(repo, ['worktree', 'lock', nestedPath])
+    else {
+      // A different repository's linked worktree is absent from the outer list.
+      await asyncGit(repo, ['worktree', 'remove', nestedPath])
+      const other = join(root, 'other'); mkdirSync(other)
+      await asyncGit(other, ['clone', repo, '.'])
+      await asyncGit(other, ['worktree', 'add', '--detach', nestedPath])
+    }
+    writeFileSync(join(nestedPath, 'precious'), 'unsaved work')
+  } else {
+    mkdirSync(nestedPath)
+    await asyncGit(nestedPath, ['init', ...(nested === 'bare' ? ['--bare'] : [])])
+  }
+  const listing = await inspection()
+  assert.ok((nested === 'registered' ? /registered worktree/ : nested === 'bare' ? /Nested bare/ : /Nested Git/).test(listing.rows[0].blocker), listing.rows[0].blocker)
+  await assert.rejects(service.remove(await removal(listing, { confirmIgnored: true })), /registered worktree|Nested/)
+  assert.equal(existsSync(nestedPath), true)
+  kept()
+})
+
+test('walk never enters an ignored directory link', async () => {
+  const outside = join(root, 'outside'); mkdirSync(outside)
+  await asyncGit(outside, ['init', '--bare'])
+  mkdirSync(join(path, 'node_modules'))
+  symlinkSync(outside, join(path, 'node_modules', 'external'))
+  const listing = await inspection()
+  assert.equal(listing.rows[0].blocker, null)
+  assert.equal((await service.remove(await removal(listing, { confirmIgnored: true }))).ok, true)
+  assert.equal(existsSync(join(outside, 'HEAD')), true)
+})
+
+for (const budget of [{ entries: 3 }, { milliseconds: 0 }]) test(`walk budget refuses: ${JSON.stringify(budget)}`, async () => {
+  mkdirSync(join(path, 'node_modules'))
+  for (let n = 0; n < 10; n++) add(`node_modules/${n}`)
+  service.walkBudget = budget
+  const listing = await inspection()
+  assert.ok(listing.rows[0].blocker?.includes('budget exceeded'), listing.rows[0].blocker)
+  await assert.rejects(service.remove(await removal(listing, { confirmIgnored: true })), /budget exceeded/)
+  kept()
+})
+
+test('large ignored walk yields to a timer while inventorying and notices deep same-size edits', async () => {
+  mkdirSync(join(path, 'node_modules', 'deep'), { recursive: true })
+  for (let n = 0; n < 512; n++) add(`node_modules/deep/${n}`, 'A=1')
+  let ticked = false
+  const timer = setTimeout(() => { ticked = true }, 0)
+  try {
+    await folderEvidence(path, [{ name: 'node_modules/' }])
+    assert.equal(ticked, true, 'walk blocked the event loop')
+  } finally { clearTimeout(timer) }
+  const listing = await inspection()
+  assert.equal(listing.rows[0].blocker, null)
+  add('node_modules/deep/0', 'B=2')
+  await assert.rejects(service.remove(await removal(listing, { confirmIgnored: true })), /changed/)
+  kept()
+})
+
+test('final walk catches an ignored file edited after the first removal check', async () => {
+  mkdirSync(join(path, '.cache')); add('.cache/draft', 'A=1')
+  const listing = await inspection()
+  let checks = 0
+  service.checkProcesses = () => { if (++checks === 2) add('.cache/draft', 'B=2') }
+  await assert.rejects(service.remove(await removal(listing, { confirmIgnored: true })), /changed/)
+  kept()
+})
+
+for (const state of ['rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', 'MERGE_AUTOSTASH', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'autostash']) {
+  test(`private Git state refuses ${state} at inspection and final check`, async () => {
+    const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+    const listing = await inspection()
+    const statePath = join(admin, state)
+    const create = () => {
+      if (state.includes('-') || state === 'sequencer') mkdirSync(statePath)
+      else writeFileSync(statePath, 'private state\n')
+    }
+    create()
+    assert.ok((await inspection()).rows[0].blocker)
+    rmSync(statePath, { recursive: true })
+    let checks = 0
+    service.checkProcesses = () => { if (++checks === 2) create() }
+    await assert.rejects(service.remove(await removal(listing)), /Private Git state|unreadable/)
+    kept()
+  })
+}
+
+for (const ref of ['refs/worktree/save', 'refs/bisect/save', 'refs/rewritten/save']) test(`private ref ${ref} refuses, including after inspection`, async () => {
+  const head = (await asyncGit(path, ['rev-parse', 'HEAD'])).trim()
+  const listing = await inspection()
+  await asyncGit(path, ['update-ref', ref, head])
+  assert.ok((await inspection()).rows[0].blocker?.includes('Private worktree refs'))
+  await asyncGit(path, ['update-ref', '-d', ref])
+  let checks = 0
+  service.checkProcesses = async () => { if (++checks === 2) await asyncGit(path, ['update-ref', ref, head]) }
+  await assert.rejects(service.remove(await removal(listing)), /Private worktree refs/)
+  kept()
+})
+
+async function detachedCommit(text = 'private work') {
+  add('tracked', text)
+  await asyncGit(path, ['add', '--', 'tracked'])
+  await asyncGit(path, ['commit', '-m', text])
+  return (await asyncGit(path, ['rev-parse', 'HEAD'])).trim()
+}
+
+test('real paused rebase autostash is kept', async () => {
+  await asyncGit(path, ['switch', '-c', 'topic'])
+  await detachedCommit('topic')
+  writeFileSync(join(repo, 'tracked'), 'main conflict')
+  await asyncGit(repo, ['add', '--', 'tracked'])
+  await asyncGit(repo, ['commit', '-m', 'main conflict'])
+  add('tracked', 'unsaved autostash')
+  await assert.rejects(asyncGit(path, ['rebase', '--autostash', 'main']))
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+  assert.equal(existsSync(join(admin, 'rebase-merge/autostash')), true)
+  assert.ok((await inspection()).rows[0].blocker)
+  kept()
+})
+
+test('HEAD history commits losing their last reference need named confirmation, branches remain', async () => {
+  const precious = await detachedCommit()
+  await asyncGit(path, ['reset', '--hard', 'main'])
+  const listing = await inspection()
+  assert.equal(listing.rows[0].blocker, null)
+  assert.deepEqual(listing.rows[0].lastReferenceCommits, [precious])
+  assert.equal(listing.rows[0].lastReferenceCommitTotal, 1)
+  await assert.rejects(service.remove(await removal(listing)), /Confirm commits/)
+  kept()
+  let prompted = false
+  const deps = cliDeps({ confirm: async question => { prompted = true; assert.ok(question.includes(precious)); assert.ok(question.includes('1 commits')); return true } })
+  assert.equal((await runWorktreeReclaim(id, {}, deps)).ok, true)
+  assert.equal(prompted, true)
+  assert.ok(deps.messages.some(m => m.includes('private Git history is gone')))
+  assert.equal((await asyncGit(repo, ['rev-parse', '--verify', 'main'])).trim().length, 40)
+})
+
+test('current detached HEAD can be confirmed; new reflog work after inspection cannot', async () => {
+  const precious = await detachedCommit()
+  const listing = await inspection()
+  assert.deepEqual(listing.rows[0].lastReferenceCommits, [precious])
+  assert.equal(listing.rows[0].blocker, null)
+  await detachedCommit('later work')
+  await asyncGit(path, ['reset', '--hard', precious])
+  await assert.rejects(service.remove(await removal(listing, { confirmHistory: true })), /changed/)
+  kept()
+})
+
+test('last-reference display caps at 100 but the real Git total is 105', async () => {
+  const tree = (await asyncGit(path, ['rev-parse', 'HEAD^{tree}'])).trim()
+  let head = (await asyncGit(path, ['rev-parse', 'HEAD'])).trim()
+  for (let n = 0; n < 105; n++) head = (await asyncGit(repo, ['commit-tree', tree, '-p', head, '-m', `private ${n}`])).trim()
+  await asyncGit(path, ['reset', '--hard', head])
+  const listing = await inspection()
+  assert.equal(listing.rows[0].blocker, null)
+  assert.equal(listing.rows[0].lastReferenceCommitTotal, 105)
+  assert.equal(listing.rows[0].lastReferenceCommits.length, 100)
+})
+
+test('unreadable private Git history refuses', async () => {
+  const original = service.git
+  service.git = (cwd, args) => { if (args[0] === 'rev-list' && args[1] === '--count') throw Object.assign(new Error('cannot read history'), { code: 'EACCES' }); return original(cwd, args) }
+  assert.ok((await inspection()).rows[0].blocker?.includes('unreadable'))
+  kept()
+})
+
+test('OS path comparison preserves alias/.., missing descendants and native letter case', async t => {
+  mkdirSync(join(path, 'child'))
+  const alias = join(root, 'alias'); symlinkSync(join(path, 'child'), alias)
+  const spelling = alias + '/..'
+  assert.equal(worktreeContains(path, spelling), true)
+  assert.equal(worktreeContains(path, spelling + '/future/nested'), true)
+  manager._sessions.set('alias-user', { cwd: spelling })
+  assert.equal(manager.worktreeInUse(id, path), true)
+  manager._sessions.clear()
+  await manager.withWorktreeReclaimLock(id, async () => {
+    assert.throws(() => manager._assertWorktreeNotReclaiming({ cwd: spelling }), /being reclaimed/)
+    assert.throws(() => manager._assertWorktreeNotReclaiming({ restoreWorktreePath: spelling + '/future' }), /being reclaimed/)
+  })
+  if (existsSync(path.toUpperCase())) assert.equal(worktreeContains(path, path.toUpperCase()), true)
+  else t.diagnostic('case-sensitive filesystem: native case alias not applicable')
+  const loop = join(root, 'loop'); symlinkSync(loop, loop)
+  assert.throws(() => worktreeContains(path, loop), /ELOOP/)
+  await manager.withWorktreeReclaimLock(id, async () => {
+    assert.doesNotThrow(() => manager._assertWorktreeNotReclaiming({ cwd: loop }))
+    writeFileSync(join(root, 'not-directory'), '')
+    assert.doesNotThrow(() => manager._assertWorktreeNotReclaiming({ cwd: join(root, 'not-directory/child') }))
+  })
+})
+
+for (const mount of ['ancestor', 'descendant', 'same', 'root']) test(`environment ${mount} mount overlaps in both directions, pending and existing`, async () => {
+  const cwd = mount === 'root' ? '/' : mount === 'ancestor' ? root : mount === 'same' ? path : join(path, 'future')
+  const environment = new EnvironmentManager({ statePath: join(root, 'envs.json'), backend: {} })
+  environment.assertWorktreeAvailable = cwd => manager._assertWorktreeNotReclaiming({ cwd, mount: true })
+  manager._environmentManager = environment
+  await manager.withWorktreeReclaimLock(id, async () => {
+    await assert.rejects(environment.create({ name: 'blocked', cwd }), /being reclaimed/)
+  })
+  environment._environments.set('stopped', { cwd, status: 'stopped' })
+  assert.equal(manager.worktreeInUse(id, path), true)
+  environment._environments.clear()
+  let finish
+  environment._create = () => new Promise(resolve => { finish = resolve })
+  const pending = environment.create({ name: 'pending', cwd })
+  assert.equal(manager.worktreeInUse(id, path), true)
+  finish(); await pending
+})
+
+test('hardened runner authorizes after async preparation and before starting Git', async () => {
+  let allowed = true, ticks = 0
+  const timer = setInterval(() => { ticks++; allowed = false }, 0)
+  try {
+    await assert.rejects(execFileWithGitConfig(GIT, ['-C', repo, 'worktree', 'remove', path], { encoding: 'utf8', timeout: 10_000 }, () => {
+      assert.ok(ticks > 0, 'authorization ran before async configuration reads')
+      if (!allowed) throw new Error('revoked during config')
+    }), /revoked during config/)
+  } finally { clearInterval(timer) }
+  kept()
+})
+
+test('reclaim carries immediate authorization hooks to move and remove', async () => {
+  const listing = await inspection()
+  let authorized = true, starts = 0
+  service.git = async (cwd, args, options, beforeSpawn) => {
+    if (args[0] === 'worktree' && ['move', 'remove'].includes(args[1])) {
+      assert.equal(typeof beforeSpawn, 'function')
+      starts++
+      if (args[1] === 'remove') authorized = false
+      beforeSpawn()
+    }
+    return asyncGit(cwd, args)
+  }
+  const result = await service.remove(await removal(listing), () => authorized)
+  assert.equal(result.ok, false)
+  assert.equal(starts, 2)
+  assert.equal(existsSync(path), false)
+  assert.equal(existsSync(join(base, `.removing-${id}`)), true)
+})
+
+for (const outcome of ['killed', 'partial', 'normal']) test(`quarantine survives ${outcome} removal and reports the exact recovery path`, async () => {
+  const listing = await inspection()
+  const renamed = join(base, `.removing-${id}`)
+  service.git = async (cwd, args) => {
+    if (args[0] === 'worktree' && args[1] === 'remove') {
+      assert.equal(args.at(-1), renamed)
+      assert.equal(existsSync(path), false)
+      assert.equal(existsSync(join(renamed, 'tracked')), true)
+      if (outcome === 'partial') rmSync(join(renamed, 'tracked'))
+      throw Object.assign(new Error('interrupted'), outcome === 'killed' ? { signal: 'SIGKILL', killed: true } : { code: 1 })
+    }
+    return asyncGit(cwd, args)
+  }
+  const result = await service.remove(await removal(listing))
+  assert.equal(result.ok, false)
+  const expected = outcome === 'normal' ? path : renamed
+  assert.ok(result.message.includes(expected), result.message)
+  assert.equal(existsSync(expected), true)
+  assert.equal(existsSync(join(base, `.keep-${id}`)), true)
+  if (outcome !== 'normal') {
+    const row = (await service.list()).rows.find(r => r.id === `.removing-${id}`)
+    assert.ok(row.blocker.includes('Interrupted removal'))
+    await assert.rejects(service.inspect(row.id), /server list/)
+    const restarted = Object.assign(Object.create(SessionManager.prototype), { _worktreeBase: base })
+    assert.throws(() => restarted._assertWorktreeNotReclaiming({ cwd: renamed }), /Interrupted/)
+    assert.throws(() => restarted._assertWorktreeNotReclaiming({ restoreWorktreePath: renamed }), /Interrupted/)
+    const plan = planRepoGc(repo)
+    assert.equal(plan.items.find(i => i.path === renamed).action, 'skip')
+    const swept = sweepOrphanChroxyWorktrees({ worktreeBase: base, liveSessionIds: new Set() })
+    assert.equal(swept.scanned, 0)
+    assert.equal(existsSync(renamed), true)
+    manager._sessions.set('other', { cwd: renamed })
+    assert.equal(manager.worktreeInUse('other-id', renamed), true)
+  }
+})
+
+test('an orphan remover can only delete the renamed folder, never a restarted session folder', async () => {
+  const listing = await inspection()
+  const renamed = join(base, `.removing-${id}`)
+  const removed = []
+  service.git = async (cwd, args) => {
+    if (args[0] === 'worktree' && args[1] === 'remove') {
+      // Model restart after move: the old session-id path may be reused safely.
+      await asyncGit(repo, ['worktree', 'add', '--detach', path])
+      add('new-session-work', 'must survive')
+      removed.push(args.at(-1))
+    }
+    return asyncGit(cwd, args)
+  }
+  const result = await service.remove(await removal(listing))
+  assert.equal(result.ok, true)
+  assert.deepEqual(removed, [renamed])
+  assert.equal(readFileSync(join(path, 'new-session-work'), 'utf8'), 'must survive')
+})
+
+test('GC preserves interrupted names, even missing registrations during repo-wide prune', async () => {
+  const renamed = join(base, `.removing-${id}`)
+  await asyncGit(repo, ['worktree', 'move', path, renamed])
+  rmSync(renamed, { recursive: true })
+  const gone = join(root, 'gone')
+  await asyncGit(repo, ['worktree', 'add', '--detach', gone])
+  rmSync(gone, { recursive: true })
+  const plan = planRepoGc(repo)
+  assert.equal(plan.items.find(i => i.path === renamed).action, 'skip')
+  const result = applyPlan(repo, plan)
+  assert.ok(result.every(r => !r.ok))
+  assert.ok((await asyncGit(repo, ['worktree', 'list', '--porcelain'])).includes(renamed))
+})
+
+test('retention report lists interrupted removals separately without inventing session ids', async () => {
+  // The report's synthetic filesystem seam keeps its normal config root untouched.
+  const renamed = `.removing-${id}`
+  let reads = 0
+  const report = collectWorktreeGc({ sessions: true }, {
+    lstat: () => ({ isDirectory: () => true, isFile: () => false }),
+    opendir: () => ({ readSync: () => reads++ ? null : { name: renamed }, closeSync() {} }),
+  })
+  assert.deepEqual(report.sessions, [])
+  assert.deepEqual(report.interruptedRemovals, [`worktrees/${renamed}`])
+})
+
+for (const late of [false, true]) test(`scheduled cwd keeps the folder (late: ${late})`, async () => {
+  const tasks = []
+  manager.scheduledTaskStore = { list: () => tasks, unreadableCount: () => 0 }
+  const listing = await inspection()
+  if (late) {
+    let checks = 0
+    service.checkProcesses = () => { if (++checks === 2) tasks.push({ enabled: false, target: { cwd: join(path, 'future') } }) }
+  } else tasks.push({ enabled: false, target: { cwd: join(path, 'future') } })
+  await assert.rejects(service.remove(await removal(listing)), /session or orchestration/)
+  kept()
+})
+
+test('unreadable scheduled tasks fail closed', async () => {
+  manager.scheduledTaskStore = { unreadableCount: () => 1, list: () => [] }
+  assert.ok((await inspection()).rows[0].blocker?.includes('Scheduled tasks are unreadable'))
+  kept()
+})
+
+test('real orphaned removal after parent death cannot delete a new session folder', { skip: process.platform === 'win32' }, async () => {
+  const ready = join(root, 'orphan-ready'), release = join(root, 'orphan-release'), done = join(root, 'orphan-done')
+  const remover = `
+const fs = require('node:fs')
+const { execFile } = require('node:child_process')
+fs.writeFileSync(${JSON.stringify(ready)}, '')
+const deadline = setTimeout(() => process.exit(2), 20000)
+const poll = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(release)})) return
+  clearInterval(poll)
+  execFile(${JSON.stringify(GIT)}, ['-C', ${JSON.stringify(repo)}, 'worktree', 'remove', ${JSON.stringify(join(base, `.removing-${id}`))}], { timeout: 10000 }, err => {
+    clearTimeout(deadline)
+    fs.writeFileSync(${JSON.stringify(done)}, err ? 'failed' : 'removed')
+  })
+}, 10)
+`
+  const parentSource = `
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
+import { WorktreeReclaimer } from './src/worktree-reclaim.js'
+import { SessionManager } from './src/session-manager.js'
+import { SessionLockManager } from './src/session-lock.js'
+const exec = promisify(execFile)
+const manager = Object.assign(Object.create(SessionManager.prototype), {
+  _worktreeBase: ${JSON.stringify(base)}, _sessions: new Map(), _failedRestores: new Map(), _locks: new SessionLockManager(),
+})
+const git = async (cwd, args, options, hook) => {
+  hook?.()
+  if (args[0] === 'worktree' && args[1] === 'remove') {
+    const child = spawn(process.execPath, ['-e', ${JSON.stringify(remover)}], { stdio: 'ignore' })
+    return new Promise((resolve, reject) => { child.on('exit', code => code === 0 ? resolve('') : reject(new Error('failed'))); child.on('error', reject) })
+  }
+  return (await exec(${JSON.stringify(GIT)}, ['-C', cwd, ...args], { timeout: 10000 })).stdout
+}
+const service = new WorktreeReclaimer(manager, null, { git, checkProcesses: () => {} })
+const { receipt } = await service.inspect(${JSON.stringify(id)})
+await service.remove({ id: ${JSON.stringify(id)}, receipt, confirmed: true })
+`
+  const parent = spawn(process.execPath, ['--import', './tests/_setup.mjs', '--input-type=module', '-e', parentSource], { stdio: ['ignore', 'ignore', 'pipe'] })
+  let errors = ''
+  parent.stderr.on('data', data => { errors += data })
+  const ended = once(parent, 'exit')
+  const waitFor = async file => {
+    const deadline = Date.now() + 30_000
+    while (!existsSync(file)) {
+      assert.ok(Date.now() < deadline, `orphan marker missing: ${file}; ${errors}`)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+  try {
+    await waitFor(ready)
+    parent.kill('SIGKILL')
+    await ended
+    assert.equal(existsSync(path), false)
+    await asyncGit(repo, ['worktree', 'add', '--detach', path])
+    add('new-session-work', 'survives orphan')
+    writeFileSync(release, '')
+    await waitFor(done)
+    assert.equal(readFileSync(done, 'utf8'), 'removed')
+    assert.equal(readFileSync(join(path, 'new-session-work'), 'utf8'), 'survives orphan')
+  } finally {
+    writeFileSync(release, '')
+    if (parent.exitCode === null && parent.signalCode === null) { parent.kill('SIGKILL'); await ended }
+    // Settle the orphan before temporary-repo teardown, even if an assertion fails.
+    if (existsSync(ready)) await waitFor(done)
+  }
+})
+
+test('a normal refusal with ignored content never retries or forces removal', async () => {
+  add('.env')
+  const listing = await inspection()
+  let attempts = 0, forced = false
+  service.git = async (cwd, args) => {
+    if (args[0] === 'worktree' && args[1] === 'remove') {
+      attempts++
+      forced ||= args.includes('--force')
+      throw Object.assign(new Error('ordinary Git refusal'), { code: 1 })
+    }
+    return asyncGit(cwd, args)
+  }
+  const result = await service.remove(await removal(listing, { confirmIgnored: true }))
+  assert.equal(result.ok, false)
+  assert.equal(attempts, 1)
+  assert.equal(forced, false)
+  kept()
+})
+
+test('the old oid in the oldest retained HEAD reflog entry is included', async () => {
+  const precious = await detachedCommit('old reflog value')
+  await asyncGit(path, ['reset', '--hard', 'main'])
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+  const log = join(admin, 'logs/HEAD')
+  const last = readFileSync(log, 'utf8').trimEnd().split('\n').at(-1)
+  writeFileSync(log, last + '\n')
+  const listing = await inspection()
+  assert.equal(listing.rows[0].blocker, null)
+  assert.deepEqual(listing.rows[0].lastReferenceCommits, [precious])
+})
+
+test('malformed private HEAD reflog is kept', async () => {
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+  writeFileSync(join(admin, 'logs/HEAD'), 'unreadable history\n')
+  assert.ok((await inspection()).rows[0].blocker?.includes('unreadable'))
+  kept()
+})
+
+test('a killed move that finished its rename reports the interrupted path', async () => {
+  const listing = await inspection()
+  service.git = async (cwd, args) => {
+    const output = await asyncGit(cwd, args)
+    if (args[0] === 'worktree' && args[1] === 'move') throw Object.assign(new Error('move reply lost'), { killed: true, signal: 'SIGKILL' })
+    return output
+  }
+  const result = await service.remove(await removal(listing))
+  const renamed = join(base, `.removing-${id}`)
+  assert.equal(result.ok, false)
+  assert.ok(result.message.includes(renamed))
+  assert.equal(existsSync(renamed), true)
+  assert.equal(existsSync(path), false)
+})
+
+for (const limit of ['bytes', 'entries']) test(`private HEAD history ${limit} limit keeps the folder`, async () => {
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+  const log = join(admin, 'logs/HEAD')
+  const line = readFileSync(log, 'utf8').split('\n')[0]
+  writeFileSync(log, limit === 'bytes' ? line + 'x'.repeat(4 * 1024 * 1024) + '\n' : (line + '\n').repeat(10_001))
+  const listing = await inspection()
+  assert.ok(listing.rows[0].blocker?.includes('too large'), listing.rows[0].blocker)
+  await assert.rejects(service.remove(await removal(listing)), /too large/)
+  kept()
+})
+
+test('a linked private HEAD log refuses without following it', async () => {
+  const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
+  const log = join(admin, 'logs/HEAD'), outside = join(root, 'saved-reflog')
+  renameSync(log, outside); symlinkSync(outside, log)
+  assert.ok((await inspection()).rows[0].blocker?.includes('unreadable'))
+  assert.equal(existsSync(outside), true)
+  kept()
+})
+
+test('GC execution also preserves an interrupted folder in a previously prepared plan', async () => {
+  const renamed = join(base, `.removing-${id}`)
+  await asyncGit(repo, ['worktree', 'move', path, renamed])
+  const reason = 'old writer (pid 999999)'
+  await asyncGit(repo, ['worktree', 'lock', '--reason', reason, renamed])
+  const result = applyPlan(repo, { items: [{ path: renamed, action: 'remove', locked: true, lockReason: reason, pid: 999999 }] }, {
+    kill: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }) },
+  })
+  assert.equal(result[0].ok, false)
+  assert.equal(existsSync(join(renamed, 'tracked')), true)
 })

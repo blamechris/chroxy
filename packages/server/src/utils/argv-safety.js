@@ -730,8 +730,8 @@ export const AUDITED_SINKS = [
   },
   {
     file: 'worktree-reclaim.js',
-    match: "execFileWithGitConfig(GIT, ['-C', cwd, ...args], options)",
-    reason: 'Private hardened Git runner: cwd is an absolute verified repository or server-resolved worktree path; args are fixed operations, absolute verified removal paths, or a literal --contains=HEAD. Requests supply only a hex id and a server-issued receipt, never argv or a path.',
+    match: "execFileWithGitConfig(GIT, ['-C', cwd, ...args], options, beforeSpawn)",
+    reason: 'Private hardened Git runner: cwd is an absolute verified repository or server-resolved worktree path; args are fixed operations, absolute verified removal paths, or validated hexadecimal HEAD reflog ids. Requests supply only a hex id and a server-issued receipt, never argv or a path.',
   },
   {
     file: "git-hardening.js",

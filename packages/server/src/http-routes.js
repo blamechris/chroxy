@@ -915,7 +915,7 @@ export function createHttpHandler(server, { dashboardDist } = {}) {
           let result
           if (body.action === 'list' && Object.keys(body).length === 1) result = await reclaimer.list()
           else if (body.action === 'inspect' && Object.keys(body).every(k => ['action', 'id'].includes(k))) result = await reclaimer.inspect(body.id, authorized)
-          else if (body.action === 'remove' && Object.keys(body).every(k => ['action', 'id', 'receipt', 'confirmed', 'confirmIgnored'].includes(k))) {
+          else if (body.action === 'remove' && Object.keys(body).every(k => ['action', 'id', 'receipt', 'confirmed', 'confirmIgnored', 'confirmHistory'].includes(k))) {
             result = await reclaimer.remove(body, authorized)
           } else throw new Error('Use list, inspect or remove with a listed id.')
           if (res.destroyed || res.writableEnded) return
