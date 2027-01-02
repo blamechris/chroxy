@@ -841,6 +841,11 @@ export function createAcpSessionClass(rawEntry) {
       return !wasIntentional
     }
 
+    // A send during start is queued again, and the end of start drains the queue.
+    _resumeInputDrain() {
+      if (this._processReady) super._resumeInputDrain()
+    }
+
     _maybeDequeue() {
       // #9780: after the agent exited nothing can be sent; `_failQueuedSends` fails the queue.
       if (this._teardownReported) return
