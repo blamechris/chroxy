@@ -252,7 +252,7 @@ import { deriveActivityState } from './session-activity';
 import { recordCachedStateOwner, repointCachedStateOwner, cachedStateBelongsToOtherIdentity } from './cached-state-owner';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
-import { getCallback } from './imperative-callbacks';
+import { getCallback, takeCreateReply } from './imperative-callbacks';
 import { attributeDirectoryListing } from './directory-listing-requests';
 import type { CallbackName } from './imperative-callbacks';
 import { useMultiClientStore } from './multi-client';
@@ -3125,6 +3125,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     case 'session_switched': {
       const switched = sharedSessionSwitched(msg);
       if (!switched) break;
+      if (typeof msg.requestId === 'string') takeCreateReply(msg.requestId)?.('created');
       const { newSessionId: sessionId, conversationId: switchConvId } = switched;
       set((state: ConnectionState) => {
         // Initialize session state if it doesn't exist
@@ -3160,6 +3161,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
 
     case 'session_error': {
+      if (typeof msg.requestId === 'string') takeCreateReply(msg.requestId)?.('declined');
       // Crash branch: flip session health + notify; non-crash branch: special-
       // case SESSION_TOKEN_MISMATCH with the platform-native disconnect flow,
       // otherwise show a generic Alert. Parser is shared via store-core; the

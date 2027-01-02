@@ -13,6 +13,7 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { COLORS } from '../constants/colors';
+import type { StdinRecoveryRequest } from '../hooks/useStdinRecovery';
 import { Icon } from './Icon';
 
 const actionLabel = 'Start new session';
@@ -22,7 +23,7 @@ export interface StdinDisabledBannerProps {
   sessionId: string | null;
   worktree?: boolean;
   available: boolean;
-  request?: { label: string; pending: boolean };
+  request?: StdinRecoveryRequest;
   onRestart: (sessionId: string) => void;
 }
 
@@ -39,39 +40,37 @@ export function StdinDisabledBanner({
   const guidance = !available
     ? `The original ${worktree ? 'repository ' : ''}folder is unknown. Choose a folder manually in New Session.`
     : worktree
-      ? 'The new session uses a fresh working folder. Unsaved changes stay here.'
-      : 'Both sessions share a folder. The original session may still be changing the same files.';
-  const status = !request ? '' : request.pending
-    ? ` Requested “${request.label}”.`
-    : ` We can’t confirm that “${request.label}” started. Check the session list before retrying.`;
-  const message = `This session can no longer receive messages. It stays open. ${guidance}${status}`;
-  const buttonLabel = request?.pending ? 'Waiting…' : actionLabel;
+      ? 'The new session will use a fresh working folder. Unsaved changes stay here.'
+      : 'Both sessions will share a folder. The original session may still be changing the same files.';
+  const status = request && {
+    pending: `Requested “${request.label}”.`,
+    created: `The server created “${request.label}”.`,
+    declined: `The server declined the request for “${request.label}”.`,
+    listed: `“${request.label}” appears in the session list.`,
+    unknown: `We can’t confirm that “${request.label}” was created. Check the session list before retrying.`,
+  }[request.status];
+  const message = `This session can no longer receive messages. It stays open. ${guidance}`;
+  const pending = request?.status === 'pending';
+  const buttonLabel = pending ? 'Waiting…' : actionLabel;
 
   return (
-    // accessibilityRole="alert" so screen readers announce the disabled
-    // state — pairs with the dashboard's role="status" + aria-live="polite"
-    // semantics. RN's "alert" role maps to assertive-live on iOS/Android,
-    // but the disabled state is a recovery hint, not an emergency. Use
-    // accessibilityLiveRegion="polite" on Android to soften the urgency.
-    <View
-      style={styles.container}
-      accessibilityRole="alert"
-      accessibilityLiveRegion="polite"
-      accessibilityLabel={message}
-      testID="stdin-disabled-banner"
-    >
-      <View style={styles.content}>
+    <View style={styles.container} testID="stdin-disabled-banner">
+      <View style={styles.content} accessibilityRole="alert" accessibilityLiveRegion="polite"
+        accessibilityLabel={message} testID="stdin-disabled-guidance">
         <Icon name="alertCircle" size={16} color={COLORS.accentOrange} />
-        <Text style={styles.text}>{message}</Text>
+        <Text style={[styles.text, styles.guidance]}>{message}</Text>
       </View>
+      {status && (
+        <Text style={styles.text} accessibilityLiveRegion="polite" testID="stdin-recovery-status">{status}</Text>
+      )}
       {available && (
         <TouchableOpacity
           style={styles.restartButton}
           onPress={() => onRestart(sessionId)}
-          disabled={!!request?.pending}
+          disabled={pending}
           accessibilityRole="button"
           accessibilityLabel={buttonLabel}
-          accessibilityState={{ disabled: !!request?.pending, busy: !!request?.pending }}
+          accessibilityState={{ disabled: pending, busy: pending }}
           testID="stdin-disabled-restart-button"
         >
           <Text style={styles.restartText}>{buttonLabel}</Text>
@@ -98,9 +97,13 @@ const styles = StyleSheet.create({
   text: {
     color: COLORS.textPrimary,
     fontSize: 13,
+  },
+  guidance: {
     flex: 1,
   },
   restartButton: {
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 6,

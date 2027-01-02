@@ -582,6 +582,8 @@ export interface ConnectionActions {
  * across platforms — adding a new field is a single-place change. (#3611)
  */
 export interface CreateSessionOptions {
+  /** Optional correlation for the create reply. Ordinary creates omit it. */
+  requestId?: string;
   /** Omit to let the daemon name the session. */
   name?: string;
   nameExplicit?: boolean;

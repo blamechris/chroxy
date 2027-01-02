@@ -1542,6 +1542,15 @@ describe('createSession store action', () => {
     expect(JSON.parse(sent[0])).toEqual({ type: 'create_session', name: 'NewSession' });
   });
 
+  it('forwards a recovery request ID on create_session', () => {
+    const { socket, sent } = makeMockSocket();
+    useConnectionStore.setState({ socket });
+    useConnectionStore.getState().createSession({ name: 'New 1 — Example', requestId: 'recover-1' });
+    expect(sent.map(frame => JSON.parse(frame))).toEqual([
+      { type: 'create_session', name: 'New 1 — Example', requestId: 'recover-1' },
+    ]);
+  });
+
   it('sends cwd, worktree, provider, and explicit connection when provided', () => {
     const { socket, sent } = makeMockSocket();
     useConnectionStore.setState({ socket });

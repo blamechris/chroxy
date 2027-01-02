@@ -824,7 +824,8 @@ export function SessionScreen() {
   const handleRestartStdinSession = (sessionId: string) => {
     const session = activeSession;
     if (!session?.stdinForwardingDisabled || session.sessionId !== sessionId) return;
-    const sent = stdinRecovery.start((name, cwd) => createSession({
+    const sent = stdinRecovery.start((name, cwd, requestId) => createSession({
+      requestId,
       name,
       cwd,
       worktree: session.worktree,
