@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events'
 
 import { RunSummarySchema, RunDetailSchema, ServerOrchestrationRunDeltaSchema } from '@chroxy/protocol'
 import { OrchestrationManager } from '../src/orchestration/orchestration-manager.js'
+import { createGitOps } from '../src/orchestration/git-ops.js'
 import { RunLedger } from '../src/orchestration/run-ledger.js'
 import { applyEvent, makeRunRecord } from '../src/orchestration/run-record.js'
 import { TurnDriver } from '../src/orchestration/turn-driver.js'
@@ -472,7 +473,7 @@ test('two implement subtasks merge sequentially into ONE integration worktree (n
 
 // Exercise the public run entry point and the real status transitions, without
 // writing a journal or creating any of the simulated worker directories.
-function attemptHarness(t, decide, gitOpts = {}, roles = ROLES_CODEX) {
+function attemptHarness(t, decide, gitOpts = {}, roles = ROLES_CODEX, config = {}) {
   const record = makeRunRecord({ runId: 'run_attempts' })
   const apply = (type, fields) => applyEvent(record, { type, seq: record.lastSeq + 1, ts: Date.now(), ...fields })
   const ledger = {
@@ -490,7 +491,7 @@ function attemptHarness(t, decide, gitOpts = {}, roles = ROLES_CODEX) {
   const sm = new FakeSM(decide, { wtRoot: '/synthetic' })
   const driver = new TurnDriver({ sessionManager: sm })
   const gitOps = makeFakeGitOps(gitOpts)
-  const mgr = new OrchestrationManager({ sessionManager: sm, ledger, turnDriver: driver, gitOps, roles })
+  const mgr = new OrchestrationManager({ sessionManager: sm, ledger, turnDriver: driver, gitOps, roles, config })
   t.after(() => { driver.dispose(); return mgr.dispose() })
   const start = () => {
     const settled = waitFor(mgr, ['gate_opened', 'run_completed'])
@@ -543,6 +544,53 @@ class IsolatedCodexSession extends FakeSession {
   getCodexSandbox() { return this.opts.codexSandbox }
 }
 
+// Copy only the production adapter's static requirement. Every operation still
+// goes to the in-memory fake, including if the preflight regresses.
+const { requiresHostGit } = createGitOps({ git: null, fs: {}, worktreesRoot: '/synthetic' })
+
+for (const registered of [false, true]) {
+  const scenario = registered ? 'an already registered repo' : 'two sequential implementations'
+  test(`implement attempt: a non-isolated architect gets a handoff gate for ${scenario}`, async (t) => {
+    const titles = registered ? ['A'] : ['A', 'B']
+    const decide = implementDecider()
+    const { mgr, sm, gitOps, record, start } = attemptHarness(t, (turn) => turn.kind === 'epic_plan'
+      ? { kind: 'epic_plan', subtasks: titles.map((title) => ({ title, goal: 'edit', role: 'implement' })) }
+      : decide(turn), {}, ROLES_CODEX, { maxParallelWorkers: 1 })
+    gitOps.requiresHostGit = requiresHostGit
+    const spawn = sm.createSession.bind(sm)
+    let isolated = registered
+    let attempts = 0
+    sm.createSession = (opts) => {
+      if (!opts.worktree) return spawn(opts)
+      attempts++
+      if (isolated) throw new Error('synthetic worktree refusal')
+      isolated = true // a first worker would register the shared repo
+      return spawn(opts, IsolatedCodexSession)
+    }
+    const gates = []
+    mgr.on('gate_opened', ({ gate }) => gates.push(gate))
+    const { event } = await start()
+    await new Promise(setImmediate) // drain the single-slot scheduler
+    assert.equal(sm.created[0].opts.provider, 'claude-sdk')
+    assert.equal(event, 'gate_opened')
+    assert.deepEqual(record.subtasks.map((st) => st.status), titles.map(() => 'escalated'))
+    assert.deepEqual(gates.map((gate) => gate.nodeId), record.subtasks.map((st) => st.subtaskId))
+    assert.ok(gates.every((gate) => gate.handoffUnsupported === true))
+    assert.equal(attempts, 0)
+    assert.equal(sm.created.length, 1)
+    const { runId } = record
+    await assert.rejects(mgr.resolveGate(runId, gates[0].gateId, { decision: 'approve' }), /skip.*fail the run/i)
+    if (gates.length === 2) {
+      await mgr.resolveGate(runId, gates[0].gateId, { decision: 'skip' })
+      assert.deepEqual(record.subtasks.map((st) => st.status), ['skipped', 'escalated'])
+    }
+    await mgr.resolveGate(runId, gates.at(-1).gateId, { decision: 'reject' })
+    assert.equal(record.status, 'failed')
+    assert.equal(attempts, 0)
+    assert.deepEqual(gitOps.calls, [])
+  })
+}
+
 const ROLES_CODEX_ARCHITECT = { ...ROLES_CODEX, architect: { provider: 'codex', model: 'fable' } }
 
 test('implement attempt: an isolated architect blocks handoff before worker creation', async (t) => {
@@ -574,6 +622,7 @@ test('implement attempt: an isolated architect blocks handoff before worker crea
 
 test('implement attempt: the same isolated architect can still delegate an audit', async (t) => {
   const { sm, gitOps, record, start } = attemptHarness(t, implementDecider('audit'), {}, ROLES_CODEX_ARCHITECT)
+  gitOps.requiresHostGit = requiresHostGit
   const spawn = sm.createSession.bind(sm)
   sm.createSession = (opts) => spawn(opts, IsolatedCodexSession)
   assert.equal((await start()).event, 'run_completed')
@@ -690,6 +739,7 @@ for (const decision of ['skip', 'reject']) {
 for (const failure of ['missing worktree', 'branch creation']) {
   test(`implement attempt: ${failure} failure on replacement escalates before briefing and permits a fresh retry`, async (t) => {
     const { mgr, sm, gitOps, record, start, calls } = attemptHarness(t, redelegateOnce('result_review'))
+    gitOps.requiresHostGit = false // the in-memory adapter can complete the handoff
     const spawn = sm.createSession.bind(sm)
     sm.createSession = (opts) => {
       const id = spawn(opts)

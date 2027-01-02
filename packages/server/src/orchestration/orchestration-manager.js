@@ -640,12 +640,13 @@ export class OrchestrationManager extends EventEmitter {
       st.worktreePath = null
       st.poa = null
       st.result = null
-      // SessionManager registers an isolated architect's cwd before planning.
-      // The Codex handoff needs host Git there even to create the worktree.
-      // Use the live entry, never an error string or a provider name alone.
-      const architect = this._sm.getSession?.(run.architectSessionId)
-      if (run.roleModels.worker.provider === 'codex' && architect?.cwd === run.cwd && sessionRunsIsolated(architect)) {
-        return UNSUPPORTED_HANDOFF
+      if (run.roleModels.worker.provider === 'codex') {
+        // _spawnSession always requests workspace-write for implementation.
+        // Even a fresh repo would become isolated before host branch setup.
+        if (this._gitOps.requiresHostGit === true) return UNSUPPORTED_HANDOFF
+        // An isolated architect can also rule out worktree creation itself.
+        const architect = this._sm.getSession?.(run.architectSessionId)
+        if (architect?.cwd === run.cwd && sessionRunsIsolated(architect)) return UNSUPPORTED_HANDOFF
       }
     }
     const sessionId = this._spawnSession(run, { role, subtaskId })
