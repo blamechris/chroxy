@@ -782,6 +782,8 @@ describe('service', () => {
         'exec /n/node --version | /other/cli.js start',
         'exec /n/node --version ; /other/cli.js start',
         'exec /n/node --version & /other/cli.js start',
+        'exec /n/node /x/a.js; /other/cli.js start',
+        'exec /n/node /x/a.js&& /other/cli.js start',
       ]) assert.equal(parseWrapperExecTarget(line), null, line)
     })
 

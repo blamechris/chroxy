@@ -565,6 +565,7 @@ const LAUNCHERS = new Set(['env', 'caffeinate', 'nice', 'nohup', 'sudo', 'arch',
 
 // Whole shell words, so a space inside a quoted path never splits it.
 const SHELL_WORD = /(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g
+const SHELL_QUOTED = /'[^']*'|"(?:\\.|[^"\\])*"|\\./g
 
 export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = {}) {
   let target = null
@@ -579,7 +580,7 @@ export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = 
     const start = words.findIndex((word, i) => i > 1 && literalShellWord(word) === 'start' && !literalShellWord(words[i - 1])?.startsWith('-'))
     // An unclosed quote, or a second command before `start`, leaves no single target to read.
     const unread = start > 0 ? command.slice(0, matches[start].index).replace(SHELL_WORD, '').trim() : ''
-    if (unread || words.slice(0, Math.max(start, 0)).some((word) => /^(?:&&?|\|\|?|;)$/.test(word))) { target = null; continue }
+    if (unread || words.slice(0, Math.max(start, 0)).some((word) => /[;|&]/.test(word.replace(SHELL_QUOTED, '')))) { target = null; continue }
     const nodePath = literalShellWord(words[0])
     const chroxyBin = start > 0 ? literalShellWord(words[start - 1]) : null
     target = nodePath?.startsWith('/') && chroxyBin && !LAUNCHERS.has(basename(nodePath)) ? { nodePath, chroxyBin } : null
