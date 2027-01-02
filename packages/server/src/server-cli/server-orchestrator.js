@@ -98,25 +98,15 @@ export class ServerOrchestrator {
       return
     }
     this._shuttingDown = true
-    let timer
     let finished = false
     const finish = () => {
       if (finished) return
       finished = true
       this._exit(this._fatalExit ? 1 : 0)
     }
-    try {
-      await Promise.race([
-        this._shutdown(signal, finish),
-        new Promise(resolve => {
-          timer = setTimeout(() => {
-            log.error('Shutdown cleanup exceeded its 4.5s budget; process exit will proceed')
-            finish()
-            resolve()
-          }, 4500)
-        }),
-      ])
-    } finally { clearTimeout(timer) }
+    // Only the final state write is bounded here. Foreground cleanup may
+    // take longer; supervised processes retain their existing outer kill timer.
+    await this._shutdown(signal, finish)
   }
 
   async _shutdown(signal, finish) {

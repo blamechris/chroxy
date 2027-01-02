@@ -206,9 +206,10 @@ export function rotateStateToBak(mainPath, bakPath, { onWindows = isWindows, sta
 }
 
 export function createStateFileWriter({ stateFilePath, onWindows = isWindows, stampAcl, log = console, asyncWriteOptions, rotate: rotateOverride } = {}) {
-  let lastPublishedSeq = 0
-  return function write({ seq, durable, bytes, async: useAsync = false }) {
-    if (seq <= lastPublishedSeq) return { seq, result: 'superseded', durabilityUnconfirmed: null }
+  let lastAcceptedSeq = 0
+  function write({ seq, durable, bytes, async: useAsync = false }) {
+    if (seq <= lastAcceptedSeq) return { seq, result: 'superseded', durabilityUnconfirmed: null }
+    lastAcceptedSeq = seq
     fs.mkdirSync(dirname(stateFilePath), { recursive: true })
     const rotate = () => {
       if (fs.existsSync(stateFilePath)) {
@@ -218,7 +219,6 @@ export function createStateFileWriter({ stateFilePath, onWindows = isWindows, st
     }
     const published = (result) => {
       if (result?.written === false) return { seq, result: 'superseded', durabilityUnconfirmed: null }
-      lastPublishedSeq = seq
       return { seq, result: 'published', durabilityUnconfirmed: result?.durabilityUnconfirmed ?? null }
     }
     if (useAsync && !durable) {
@@ -226,7 +226,7 @@ export function createStateFileWriter({ stateFilePath, onWindows = isWindows, st
         tmpSuffix: `.tmp-${process.pid}-async`, _isWindowsOverride: onWindows,
         _stampAcl: stampAcl, _log: log, ...asyncWriteOptions,
         beforeCommit: () => {
-          if (seq <= lastPublishedSeq) return false
+          if (seq !== lastAcceptedSeq) return false
           rotate()
           return true
         },
@@ -238,4 +238,6 @@ export function createStateFileWriter({ stateFilePath, onWindows = isWindows, st
       _stampAcl: stampAcl, _log: log,
     }))
   }
+  write.synchronous = true
+  return write
 }

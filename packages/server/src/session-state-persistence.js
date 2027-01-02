@@ -53,6 +53,7 @@ export class SessionStatePersistence {
     this._writeSeq = 0
     this._acceptedSeq = 0
     this._inFlight = null
+    this._flights = new Set()
     this._pending = null
     this._finalRequest = null
     this._trailingFn = null
@@ -116,17 +117,23 @@ export class SessionStatePersistence {
     const request = { seq: requestSeq, durable, rebuild: rebuild ?? (() => state), final, async, waiters: [waiter] }
     if (final) {
       request.bytes = JSON.stringify(state)
+      request.sessionCount = state.sessions?.length ?? 0
       request.rebuild = null
       this._finalRequest = request
       this.cancelPersist({ cancelQueued: false })
     }
-    if (this._inFlight) {
+    if (this._inFlight && !(this._writer.synchronous && !async)) {
       if (this._pending) {
         request.durable ||= this._pending.durable
         request.waiters.unshift(...this._pending.waiters)
       }
       this._pending = request
       return state
+    }
+    if (this._pending) {
+      request.durable ||= this._pending.durable
+      request.waiters.unshift(...this._pending.waiters)
+      this._pending = null
     }
     this._startRequest(request, true, state)
     return state
@@ -153,14 +160,28 @@ export class SessionStatePersistence {
   }
 
   _startRequest(request, rethrow = false, initialState = null) {
+    const startedAt = performance.now()
+    let sessionCount = request.sessionCount ?? 0
     let settleFlight
-    this._inFlight = new Promise((resolve) => { settleFlight = resolve })
+    const flight = new Promise((resolve) => { settleFlight = resolve })
+    this._inFlight = flight
+    this._flights.add(flight)
     const finish = (ack) => {
       ack = { seq: request.seq, durabilityUnconfirmed: null, ...ack }
-      if (ack.result === 'published') this.lastDurabilityUnconfirmed = ack.durabilityUnconfirmed
+      if (ack.result === 'published') {
+        this.lastDurabilityUnconfirmed = ack.durabilityUnconfirmed
+        log.info(`Serialized ${sessionCount} session(s) to ${this._stateFilePath} (${Buffer.byteLength(request.bytes)} bytes, ${Math.round(performance.now() - startedAt)}ms, ${request.async ? 'async' : 'sync'})`)
+      }
+      if (ack.result === 'failed') {
+        log.error(`Failed to persist session state: ${ack.error?.stack || ack.error}`)
+        if (this._lastPersistFn && !this._finalRequest) this.schedulePersist(this._lastPersistFn)
+      }
       for (const waiter of request.waiters) this._answerWaiter(waiter, ack)
-      this._inFlight = null
+      this._flights.delete(flight)
       settleFlight()
+      if (this._inFlight !== flight) return
+      this._inFlight = this._flights.values().next().value ?? null
+      if (this._inFlight) return
       const pending = this._pending
       this._pending = null
       if (pending) this._startRequest(pending)
@@ -178,6 +199,7 @@ export class SessionStatePersistence {
           finish({ result: 'cancelled' })
           return
         }
+        sessionCount = state.sessions?.length ?? 0
         request.bytes = JSON.stringify(state)
       }
       request.rebuild = null
@@ -187,9 +209,7 @@ export class SessionStatePersistence {
       } else finish(result)
     } catch (error) {
       finish({ result: 'failed', error })
-      if (this._lastPersistFn && !this._finalRequest) this.schedulePersist(this._lastPersistFn)
       if (rethrow) throw error
-      log.error(`Failed to persist session state: ${error?.stack || error}`)
     }
   }
 
@@ -203,7 +223,7 @@ export class SessionStatePersistence {
   }
 
   async whenIdle() {
-    while (this._inFlight || this._persistInFlight) await (this._persistInFlight ?? this._inFlight)
+    while (this._flights.size || this._persistInFlight) await Promise.all([...this._flights, this._persistInFlight])
   }
 
   _rotateToBak(mainPath, bakPath) {

@@ -532,6 +532,75 @@ describe('#9927 discarding parked failures', () => {
     }
     assert.deepEqual(readDisk(statePath).sessions, [])
   })
+  for (const action of ['acknowledgeFailedRestores', 'discardFailedRestores']) {
+    it(`${action} keeps the original failure in the frozen shutdown write`, async () => {
+      const { sm, statePath } = bootDaemon([parkedEntry(0)])
+      const real = sm._persistence._writer
+      let entered
+      const writing = new Promise(resolve => { entered = resolve })
+      let acknowledge
+      sm._persistence._writer = request => {
+        entered()
+        return new Promise(resolve => { acknowledge = () => resolve(real(request)) })
+      }
+      const actionResult = sm[action]({ sessionId: hex(1) })
+      await writing
+      const final = sm.destroyAll()
+      sm._persistence._writer = real
+      acknowledge()
+      assert.equal((await actionResult).ok, false, 'shutdown cancels the pending action')
+      assert.equal((await final).result, 'published')
+      const saved = readDisk(statePath).sessions.find(entry => entry.id === hex(1))
+      assert.ok(saved, 'the frozen final snapshot keeps the failure')
+      assert.equal(!!saved.failedRestore.acknowledged, false)
+    })
+
+    it(`${action} rejects a published write with an unconfirmed durability caveat`, async () => {
+      const { sm, statePath } = bootDaemon([parkedEntry(0)])
+      const real = sm._persistence._writer
+      let first = true
+      sm._persistence._writer = request => {
+        const ack = real(request)
+        if (!first) return ack
+        first = false
+        return { ...ack, durabilityUnconfirmed: 'directory fsync unavailable' }
+      }
+      assert.equal((await sm[action]({ sessionId: hex(1) })).ok, false)
+      await sm._persistence.whenIdle()
+      const saved = readDisk(statePath).sessions.find(entry => entry.id === hex(1))
+      assert.ok(saved)
+      assert.equal(!!saved.failedRestore.acknowledged, false)
+    })
+
+    it(`${action} corrects an unconfirmed write after its late publication`, async () => {
+      const { sm, statePath } = bootDaemon([parkedEntry(0)])
+      const real = sm._persistence._writer
+      let acknowledge
+      let entered
+      const writing = new Promise(resolve => { entered = resolve })
+      const timers = []
+      const oldSetTimeout = sm._persistence._setTimeout
+      sm._persistence._setTimeout = callback => { timers.push(callback); return { unref() {} } }
+      sm._persistence._writer = request => {
+        entered()
+        return new Promise(resolve => { acknowledge = () => resolve(real(request)) })
+      }
+      const result = sm[action]({ sessionId: hex(1) })
+      await writing
+      timers[0]()
+      assert.equal((await result).ok, false)
+      assert.equal(sm._failedRestores.has(hex(1)), true)
+      assert.equal(!!sm._failedRestores.get(hex(1)).acknowledged, false)
+      sm._persistence._writer = real
+      sm._persistence._setTimeout = oldSetTimeout
+      acknowledge()
+      await sm._persistence.whenIdle()
+      const saved = readDisk(statePath).sessions.find(entry => entry.id === hex(1))
+      assert.ok(saved, 'late publication must not remove the restored failure')
+      assert.equal(!!saved.failedRestore.acknowledged, false)
+    })
+  }
+
   it('a failed state write after a discard schedules a retry write', async () => {
     const { sm } = bootDaemon([parkedEntry(0)])
     sm._flushPersist = () => false

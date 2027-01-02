@@ -876,6 +876,17 @@ export class BaseSession extends EventEmitter {
     // means a Stop landed in between, so the item is cancelled with the rest of the queue
     // instead of being announced as flushed and sent.
     this._queueStopGen = 0
+    this._inputStopGen = 0
+    this._inputStopController = new AbortController()
+    // Count every Stop before a provider can return early for an idle session.
+    const interrupt = this.interrupt
+    if (typeof interrupt === 'function') this.interrupt = (...args) => {
+      this._inputStopGen++
+      const stopped = this._inputStopController
+      this._inputStopController = new AbortController()
+      stopped.abort()
+      return interrupt.apply(this, args)
+    }
     this._activeAgents = new Map()
     // #7397: toolUseId -> the provider's `task_id` for the same task, recorded
     // from `task_started` (which carries both). `_activeAgents` is keyed by
@@ -1245,6 +1256,18 @@ export class BaseSession extends EventEmitter {
    */
   get hasDequeueInFlight() {
     return this._dequeuesInFlight > 0 || this._inputPreparationInFlight > 0
+  }
+
+  _canPrepareInputDispatch(ready = this._processReady) {
+    return ready && !this._hasTurnInFlight() && !this.hasDequeueInFlight
+      && this._outgoingQueue.length === 0 && this._extraQueuedPromptCount() === 0
+  }
+
+  _resumeInputDrain() {
+    if (this._destroying || this._hasTurnInFlight() || this.hasDequeueInFlight) return
+    if (typeof this._drainQueueOnReady === 'function') this._drainQueueOnReady()
+    else if (typeof this._maybeDequeue === 'function') this._maybeDequeue()
+    else this._continueDrainAfterRefusal()
   }
 
   // Keep ordinary sends behind an input whose seed acknowledgement is pending.
@@ -1618,24 +1641,23 @@ export class BaseSession extends EventEmitter {
   _dispatchPrompt(item) {
     const seed = item.sendOptions?.continuationSeed
     if (!seed) return { prompt: item.prompt }
-    const attach = async () => {
-      try {
-        const out = await seed.attach()
-        if (out && typeof out === 'object' && 'prompt' in out) {
-          return { prompt: out.prompt, ...(typeof out.release === 'function' ? { release: out.release } : {}), ...(typeof out.isCurrent === 'function' ? { isCurrent: out.isCurrent } : {}) }
-        }
-        if (out?.admission) return { admission: out.admission }
-      } catch (err) {
-        ;(this._log || log).warn(`Continuation seed attach threw; refusing the send: ${err?.message || err}`)
-      }
-      return {
-        admission: {
-          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-          reason: 'continuation_seed_unavailable', message: 'The archived transcript could not be attached, so nothing was sent. Try again.',
-        },
-      }
+    const refusal = () => ({ admission: {
+      status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+      reason: 'continuation_seed_unavailable', message: 'The archived transcript could not be attached, so nothing was sent. Try again.',
+    } })
+    const attached = (out) => {
+      if (out && typeof out === 'object' && 'prompt' in out) return out
+      if (out?.admission) return { admission: out.admission }
+      return refusal()
     }
-    return attach()
+    const failed = (err) => {
+      ;(this._log || log).warn(`Continuation seed attach threw; refusing the send: ${err?.message || err}`)
+      return refusal()
+    }
+    try {
+      const out = seed.attach()
+      return out && typeof out.then === 'function' ? Promise.resolve(out).then(attached, failed) : attached(out)
+    } catch (err) { return failed(err) }
   }
 
   /**
@@ -1763,6 +1785,7 @@ export class BaseSession extends EventEmitter {
     this._dequeuesInFlight++
     // #10104: a Stop between here and the dispatch below changes this; see `_queueStopGen`.
     const stopGen = this._queueStopGen
+    const inputStopGen = this._inputStopGen
     this._deferredDequeues.set(item, stopGen)
     const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
       ? item.sendOptions.clientMessageId
@@ -1792,7 +1815,7 @@ export class BaseSession extends EventEmitter {
       // `interrupted` dequeue the Stop gave the items still queued, and no send. Input that
       // arrived after the Stop waited behind this item; it is drained now, as the refusal
       // branch does, so it is not stranded on an idle session.
-      const stoppedSinceShift = () => stopGen !== this._queueStopGen
+      const stoppedSinceShift = () => stopGen !== this._queueStopGen || inputStopGen !== this._inputStopGen
       // #10108: `remaining` counts every other item still waiting, queued or shifted, but not
       // this one (still counted in `_dequeuesInFlight` until `release()`). Nothing prevents two
       // dequeues overlapping, so this is `- 1`, which equals the queue length when they do not.
@@ -2013,6 +2036,7 @@ export class BaseSession extends EventEmitter {
         ;(this._log || log).warn(`Queued follow-up dispatch failed: ${err?.message || err}`)
       } finally {
         release()
+        if (item.sendOptions?.continuationSeed) this._resumeInputDrain()
       }
     })
     return item

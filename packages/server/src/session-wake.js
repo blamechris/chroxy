@@ -178,6 +178,7 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
     ...(typeof admitAtFlush === 'function' ? { admitAtFlush } : {}),
     onInputAdmission,
   }
+  const stopGeneration = session._inputStopGen
   const finish = (sent) => {
     if (sent.refused) {
       onInputAdmission(sent.refused)
@@ -193,7 +194,7 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
     if (thrownBeforeDispatch(err)) {
       log.warn(`wake continuation-seed text failed to build; sending without it: ${err?.message || err}`)
       try {
-        const plain = sendWithContinuationSeed({ session, text: line, sendOptions })
+        const plain = sendWithContinuationSeed({ session, text: line, sendOptions, stopGeneration })
         return plain && typeof plain.then === 'function' ? plain.then(finish, failedPlain) : finish(plain)
       } catch (plainError) { return failedPlain(plainError) }
     }
@@ -211,6 +212,7 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
       text: line,
       sendOptions,
       plainIfUnclaimable: true,
+      stopGeneration,
     })
     return sent && typeof sent.then === 'function' ? sent.then(finish, failed) : finish(sent)
   } catch (err) { return failed(err) }

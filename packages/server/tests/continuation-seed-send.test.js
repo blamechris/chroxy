@@ -105,9 +105,9 @@ describe('sendWithContinuationSeed settle rules (#10116)', () => {
       sessionManager: store.sessionManager,
       sessionId: 's1',
       session: {
-        sendMessage: async (_p, _a, opts) => {
+        sendMessage: (_p, _a, opts) => {
           opts.continuationSeed.release() // t1 returned
-          await opts.continuationSeed.attach() // the flush claims t2
+          opts.continuationSeed.attach() // the flush claims t2
           return undefined
         },
       },

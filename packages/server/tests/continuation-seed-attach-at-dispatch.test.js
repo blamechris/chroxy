@@ -78,7 +78,7 @@ function attachDisk(mgr, disk) {
     if (durable && disk.failDurable) throw new Error('ENOSPC: no space left on device')
     land(state)
     if (durable) disk.durable.push(JSON.parse(JSON.stringify(state)))
-    return state
+    return Object.defineProperty(state, 'done', { value: Promise.resolve({ result: 'published' }) })
   }
   p.writeStateAsync = async (state) => { land(state); return { written: true } }
   p.restoreState = () => (disk.state ? JSON.parse(JSON.stringify(disk.state)) : null)
@@ -179,8 +179,7 @@ describe('continuation seed: attached when the input is written, not when it is 
     assert.equal(t.held()?.claimed, false, 'no claim is held while it waits')
     assert.deepEqual(t.saved().pendingFollowUps, [{ id: 'u1', text: 'first' }], 'on disk: the user\'s own text')
     assert.equal(t.saved().continuationSeed.claimed, undefined, 'on disk: the seed is still owed')
-    const seedOnDurableWrites = t.disk.durable.map((st) => st.sessions.find((x) => x.id === t.sid)?.continuationSeed?.claimed === true)
-    assert.deepEqual(seedOnDurableWrites.slice(-2), [true, false], 'the claim and its release are both durable writes')
+    assert.deepEqual(t.disk.durable, [], 'waiting startup input takes no seed claim or durable claim write')
     await t.startChild()
     assert.equal(writes.length, 1)
     assert.ok(carriesTranscript(writes[0]) && writes[0].endsWith('User request:\nfirst'))

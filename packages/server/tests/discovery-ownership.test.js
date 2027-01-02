@@ -601,7 +601,7 @@ describe('discovery ownership wiring', () => {
       await new ServerOrchestrator(deps).shutdown('SIGTERM')
       assert.equal(existsSync(conn()), owner !== process.pid)
       writeConnectionInfo({ pid: owner })
-      emergencyCleanupSync({ logger: { error() {} } })
+      await emergencyCleanupSync({ logger: { error() {} } })
       assert.equal(existsSync(conn()), owner !== process.pid)
     }
     writeFileSync(conn(), JSON.stringify({ pid: process.pid }))

@@ -135,6 +135,7 @@ class FakeTurnSession extends BaseSession {
   static get capabilities() { return { daemonTurnInput: true } }
   constructor(opts = {}) {
     super({ cwd: '/tmp', ...opts })
+    this._processReady = true
     this.sent = []
   }
   sendMessage(prompt, attachments, sendOptions = {}) {

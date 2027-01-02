@@ -53,22 +53,27 @@ function build(overrides = {}) {
 const tick = () => new Promise((r) => setTimeout(r, 10))
 
 describe('ServerOrchestrator — graceful shutdown order (SIGTERM)', () => {
-  it('starts the final write before awaiting a stalled orchestration disposal and exits within 5s', async t => {
+  it('bounds the final write but lets foreground cleanup finish after 4.5s', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] })
-    let acknowledge
+    let finishDisposal
     const { orchestrator, seq, exits } = build({
-      orchestrationManager: { dispose: () => new Promise(() => {}) },
+      orchestrationManager: { dispose: () => new Promise(resolve => { finishDisposal = resolve }) },
       sessionManager: { destroyAll() {
         seq.push(['destroyAll'])
-        return new Promise(resolve => { acknowledge = resolve })
+        return new Promise(() => {})
       } },
     })
     const pending = orchestrator.shutdown('SIGTERM')
     assert.ok(seq.some(entry => entry[0] === 'destroyAll'))
-    assert.deepEqual(exits, [])
-    acknowledge(true)
     t.mock.timers.tick(4500)
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    assert.deepEqual(exits, [], 'foreground cleanup must not be cut short by a whole-shutdown timer')
+    assert.ok(!seq.some(entry => entry[0] === 'wsServer.close'))
+    t.mock.timers.tick(6000)
+    assert.deepEqual(exits, [])
+    finishDisposal()
     await pending
+    assert.ok(seq.some(entry => entry[0] === 'wsServer.close'))
     assert.deepEqual(exits, [0])
   })
 

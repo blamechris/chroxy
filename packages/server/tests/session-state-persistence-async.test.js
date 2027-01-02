@@ -99,17 +99,16 @@ describe('async state persistence (#9928)', () => {
     assert.equal(readV(file), 'new')
   })
 
-  it('queues a frozen final write behind an in-flight async write', async () => {
+  it('flushPersist (shutdown) completes synchronously and supersedes an in-flight async write', async () => {
     const gate = deferred()
     const p = make({ asyncWriteOptions: { _fs: makeFs(ops, { gate }) } })
     const inflight = p.writeStateAsync(stateOf('stale'))
     p.schedulePersist(() => p.writeStateAsync(stateOf('queued')))
-    const final = p.serializeState(stateOf('final'), { durable: true, final: true })
-    p.destroy()
-    assert.equal(existsSync(file), false, 'the active write still owns the transport slot')
+    assert.equal(p.flushPersist(() => p.serializeState(stateOf('final'))), true)
+    assert.equal(readV(file), 'final', 'flush is on disk before flushPersist returns')
     gate.resolve()
-    assert.equal((await inflight).written, true)
-    assert.equal((await final.done).result, 'published')
+    const result = await inflight
+    assert.equal(result.written, false, 'the stale async write refused to publish')
     await p.whenIdle()
     assert.equal(readV(file), 'final', 'nothing rolled the final flush back')
     assert.deepEqual(readdirSync(dir).filter((f) => f.includes('.tmp')), [], 'no temp file left behind')
@@ -207,16 +206,21 @@ describe('async state persistence (#9928)', () => {
     assert.equal(restored.sessions[0].history[0].v, 'old')
   })
 
-  it('a failed async write does not wedge later writes', async () => {
-    const p = make({ asyncWriteOptions: { _fs: makeFs(ops, { failWriteOn: 1 }) } })
+  it('a failed async write retries and does not wedge later writes', async () => {
+    const gate = deferred()
+    const p = make({ asyncWriteOptions: { _fs: makeFs(ops, { gate, failWriteOn: 1 }) } })
     let calls = 0
-    p.schedulePersist(() => { calls++; return p.writeStateAsync(stateOf(calls)) })
-    await sleep(40)
+    const serialize = () => { calls++; return p.writeStateAsync(stateOf(calls)) }
+    p.persistNow(serialize)
+    gate.resolve()
     await p.whenIdle()
-    p.schedulePersist(() => { calls++; return p.writeStateAsync(stateOf(calls)) })
-    await sleep(40)
+    await waitFor(() => calls === 2, 'automatic retry')
     await p.whenIdle()
-    assert.equal(readV(file), 2)
+    assert.equal(readV(file), 2, 'retry published the next snapshot')
+    p.persistNow(serialize)
+    await p.whenIdle()
+    assert.equal(readV(file), 3, 'later writes still publish')
+    assert.equal(calls, 3)
   })
 
   it('a 39 x 1000 entry persist yields to the event loop between stringify and commit', async () => {

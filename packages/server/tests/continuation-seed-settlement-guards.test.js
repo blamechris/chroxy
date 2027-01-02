@@ -23,7 +23,8 @@ afterEach(async () => {
 })
 class PreparingSession extends BaseSession {
   static get providerName() { return 'seed-guards-10093' }
-  start() {}
+  start() { this._processReady = true }
+  _hasTurnInFlight() { return this.holdQueue || super._hasTurnInFlight() }
   destroy() {
     this._destroying = true
     this.removeAllListeners() 
@@ -153,11 +154,12 @@ it('F4 a flush listener that presses Stop and then throws still returns the clai
 
 it('F4 a listener that throws on a refusal gets one dequeue, and the sender gets the real reason', async () => {
   const h = boot()
-  // Another send holds the seed, so this item is refused at its flush.
+  // A failed claim write refuses this item at its flush. Busy claims wait.
   h.session.holdQueue = true
   await h.send('first')
   h.session.holdQueue = false
-  const other = await h.mgr.claimContinuationSeed(h.sid)
+  const claim = h.mgr.claimContinuationSeed
+  h.mgr.claimContinuationSeed = () => ({ unpersisted: true })
   const events = []
   h.session.on('message_dequeued', (event) => {
     events.push(`${event.clientMessageId}:${event.reason}:${event.queueLength}`)
@@ -166,10 +168,10 @@ it('F4 a listener that throws on a refusal gets one dequeue, and the sender gets
   h.session.dequeueNextOutgoing()
   await tick()
   assert.deepEqual(events, ['first:cancelled:0'], 'one cancellation, with nothing left waiting')
-  assert.deepEqual(h.admissions.map((a) => a.reason ?? a.status), ['queued', 'continuation_seed_pending'], 'the real refusal, once')
+  assert.deepEqual(h.admissions.map((a) => a.reason ?? a.status), ['queued', 'continuation_seed_unpersisted'], 'the real refusal, once')
   assert.equal(h.session.hasDequeueInFlight, false, 'dequeue window is closed')
   h.session.removeAllListeners('message_dequeued')
-  await h.mgr.settleContinuationSeed(h.sid, other.token, false)
+  h.mgr.claimContinuationSeed = claim
   await h.send('resend')
   assertSeedOutcome(h, { seedText: h.seedText })
 })

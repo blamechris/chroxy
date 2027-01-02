@@ -51,7 +51,7 @@ class ThrowingResumeProvider extends ResumeProvider {
   }
 }
 class DeadStartResumeProvider extends ResumeProvider {
-  start() { return new Promise((_resolve, reject) => { this._reject = reject }) }
+  start() { return new Promise((resolve, reject) => { this._resolve = resolve; this._reject = reject }) }
 }
 class ClaudeFamilyResumeProvider extends ResumeProvider {
   static claudeFamily = true
@@ -397,6 +397,30 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       const r = await sm.restoreArchivedSession(row.archiveId, 'native')
       assert.equal(r.ok, true, 'the session itself is live')
       assert.equal(sm.listArchivedSessions().sessions.length, 1, 'but the archive copy stays: durability was not confirmed')
+    })
+
+    it('releases the archive when a native start succeeds after the 30 second response deadline', async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      makeSm()
+      const { row } = await archived({ provider: 'test-restore-dead-start' })
+      const waiting = Promise.withResolvers()
+      const awaitStart = sm._awaitStartSettled.bind(sm)
+      sm._awaitStartSettled = (...args) => {
+        const settled = awaitStart(...args)
+        waiting.resolve()
+        return settled
+      }
+      const restoring = sm.restoreArchivedSession(row.archiveId, 'native')
+      await waiting.promise
+      t.mock.timers.tick(30_001)
+      const result = await restoring
+      assert.equal(result.ok, true)
+      assert.equal(sm.listArchivedSessions().sessions.length, 1)
+      const entry = sm._sessions.get(result.sessionId)
+      entry.session._resolve()
+      await entry._startSettled
+      await sm.whenArchiveIdle()
+      assert.equal(sm.listArchivedSessions().sessions.length, 0)
     })
 
     it('keeps the archive and reports start failure while the durable acknowledgement is held', { timeout: 5000 }, async () => {

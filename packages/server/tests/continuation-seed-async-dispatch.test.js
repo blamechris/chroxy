@@ -26,6 +26,7 @@ class DispatchSession extends BaseSession {
   static get capabilities() { return { daemonTurnInput: true } }
   constructor() {
     super({ cwd: root })
+    this._processReady = true
     this.writes = []
     this.on('error', () => {})
   }

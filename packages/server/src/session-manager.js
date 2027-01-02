@@ -1544,6 +1544,7 @@ export class SessionManager extends EventEmitter {
     this._daemonWakeCount.delete(sessionId)
     this._turnDriven.delete(sessionId)
     this._continuationSeeds.delete(sessionId)
+    this.emit('continuation_seed_available', { sessionId })
     for (const [requestId, pending] of this._permissionRequests) {
       if (pending.sessionId === sessionId) this._permissionRequests.delete(requestId)
     }
@@ -4385,6 +4386,11 @@ export class SessionManager extends EventEmitter {
    */
   destroyAll() {
     if (this._finalWrite) return this._finalWrite
+    const failedRestoreAction = this._failedRestoreMutation
+    if (failedRestoreAction) {
+      failedRestoreAction.cancelled = true
+      failedRestoreAction.rollback()
+    }
     this.stopSessionTimeouts()
     // #8275: the session-less Claude model refresh owns a child `claude` that no
     // session tracks. Every shutdown path ends here, so cancel it (SIGKILL, and a
@@ -5891,11 +5897,15 @@ export class SessionManager extends EventEmitter {
   }
 
   async _runFailedRestoreAction(action) {
+    if (this._destroying) return { ok: false, count: 0, code: 'FAILED_RESTORE_PERSIST_FAILED', message: 'The server is shutting down; failed restores were kept.' }
     if (this._failedRestoreActionPending) {
       return { ok: false, count: 0, code: 'FAILED_RESTORE_BUSY', message: 'A failed restore action is being saved. Wait for it to finish.' }
     }
     this._failedRestoreActionPending = true
-    try { return await action() } finally { this._failedRestoreActionPending = false }
+    try { return await action() } finally {
+      this._failedRestoreActionPending = false
+      this._failedRestoreMutation = null
+    }
   }
 
   async _acknowledgeFailedRestores({ sessionId, targets, all = false } = {}) {
@@ -5911,8 +5921,13 @@ export class SessionManager extends EventEmitter {
       entry.acknowledged = true
       changed.push(entry)
     }
-    if (changed.length > 0 && !await this._flushPersist()) {
-      for (const entry of changed) entry.acknowledged = false
+    const mutation = { cancelled: false, rollback: () => { for (const entry of changed) entry.acknowledged = false } }
+    this._failedRestoreMutation = mutation
+    let writeAck
+    const flushed = changed.length === 0 || await this._flushPersist({ onAcknowledgement: ack => { writeAck = ack } })
+    if (!flushed || writeAck?.durabilityUnconfirmed || mutation.cancelled) {
+      mutation.rollback()
+      if (!mutation.cancelled && (writeAck?.result === 'unconfirmed' || writeAck?.durabilityUnconfirmed)) void this._flushPersist()
       return { ok: false, count: 0, code: 'FAILED_RESTORE_PERSIST_FAILED', message: `Could not save the acknowledgement of ${changed.length} failed restore(s) (the session state file could not be written); nothing was acknowledged, try again` }
     }
     return { ok: true, count: changed.length }
@@ -5945,8 +5960,9 @@ export class SessionManager extends EventEmitter {
    * PERSISTENCE: a dropped entry's history is already in the archive, so the
    * drop stands in memory even when the state write fails. That failure is
    * reported (`ok: false`, FAILED_RESTORE_PERSIST_FAILED, `count` = entries
-   * archived and dropped) and a debounced write is scheduled to retry. Until a
-   * write succeeds the old state file still lists those entries, so a restart
+   * archived and dropped) and a debounced write is scheduled to retry.
+   * An unconfirmed write instead restores the entries and queues the corrected
+   * state behind the outstanding write. Until a confirmed retry succeeds the old state file still lists those entries, so a restart
    * may park them again; discarding again writes and verifies a fresh copy.
    * @param {{ sessionId?: string, all?: boolean }} target - one entry, or every unrecoverable one
    * @returns {{ ok: boolean, count: number, kept: number, remaining?: number, code?: string, message?: string }}
@@ -5964,6 +5980,7 @@ export class SessionManager extends EventEmitter {
       targets = [[sessionId, this._failedRestores.get(sessionId)]]
     }
     let count = 0
+    const removed = []
     let worktreeKept = 0
     let archiveFailed = 0
     let archiveSkipped = 0
@@ -6013,6 +6030,7 @@ export class SessionManager extends EventEmitter {
     for (const { id, entry, archiveReady, archiveId } of candidates) {
       if (this._hasRetainedParkedCopy(archiveReady, archiveId)) {
         this._failedRestores.delete(id)
+        removed.push({ id, entry })
         count++
       } else {
         entry.archiveAttempt = { failureId: entry.failureId, outcome: 'archive_copy_mismatch' }
@@ -6022,7 +6040,20 @@ export class SessionManager extends EventEmitter {
     const kept = worktreeKept + archiveFailed + archiveSkipped + archiveFull + archiveTooLarge + archiveBusy + archiveMismatch
     const reason = archiveFull > 0 ? 'archive_full' : archiveBusy > 0 ? 'archive_busy' : archiveMismatch > 0 ? 'archive_copy_mismatch' : archiveTooLarge > 0 ? 'archive_record_too_large' : undefined
     const base = { count, kept, ...(reason ? { reason } : {}), ...(all === true ? { remaining } : {}) }
-    if (count > 0 && !await this._flushPersist()) {
+    const mutation = { cancelled: false, rollback: () => {
+      for (const { id, entry } of removed) {
+        if (!this._failedRestores.has(id)) this._failedRestores.set(id, entry)
+      }
+    } }
+    this._failedRestoreMutation = mutation
+    let writeAck
+    const flushed = count === 0 || await this._flushPersist({ onAcknowledgement: ack => { writeAck = ack } })
+    if (!flushed || writeAck?.durabilityUnconfirmed || mutation.cancelled) {
+      if (writeAck?.result === 'unconfirmed' || writeAck?.durabilityUnconfirmed || mutation.cancelled) {
+        mutation.rollback()
+        if (!mutation.cancelled) void this._flushPersist()
+        return { ok: false, ...base, count: 0, code: 'FAILED_RESTORE_PERSIST_FAILED', message: 'The discard could not be confirmed; failed restores were kept. Try again.' }
+      }
       this._schedulePersist()
       return { ok: false, ...base, code: 'FAILED_RESTORE_PERSIST_FAILED', message: `${count} failed restore(s) were archived and removed, but the session state file could not be written: they may reappear after a restart (their history is in the session archive, so discarding them again is safe)` }
     }
@@ -6493,7 +6524,7 @@ export class SessionManager extends EventEmitter {
             : saved
           const restoredId = this._attemptRestoreOne(reopen, true, { allowAuto })
           const entry = this._sessions.get(restoredId)
-          awaitStart = { restoredId, settled: this._awaitStartSettled(restoredId, settleTimeoutMs), saved, entry }
+          awaitStart = { restoredId, settled: this._awaitStartSettled(restoredId, settleTimeoutMs), startSettled: entry?._startSettled, saved, entry }
           // Older archives have only cumulative usage. Ignore any previously
           // saved latches and evaluate the balance against today's limit.
           const balance = Number.isFinite(saved.sessionBudget?.cost) ? saved.sessionBudget.cost : saved.cumulativeUsage?.costUsd
@@ -6531,10 +6562,16 @@ export class SessionManager extends EventEmitter {
       if (this._destroying || this._sessions.get(restoredId) !== awaitStart.entry || awaitStart.entry?._destroying) {
         return fail('ARCHIVE_RESTORE_FAILED', 'The restored session closed before its state could be confirmed', { sessionId: restoredId })
       }
-      if (awaitStart.archiveTransfer && !outcome.pending) {
-        const released = this._sessionArchive.release(awaitStart.archiveTransfer)
-        if (released !== 'released') log.warn(`Restored archived session ${restoredId} but its archive record was not released (${released})`)
+      const completeTransfer = result => {
+        if (!result.ok || this._destroying || this._sessions.get(restoredId) !== awaitStart.entry || awaitStart.entry?._destroying) return
+        if (awaitStart.archiveTransfer) {
+          const released = this._sessionArchive.release(awaitStart.archiveTransfer)
+          if (released !== 'released') log.warn(`Restored archived session ${restoredId} but its archive record was not released (${released})`)
+        }
+        if (outcome.pending) this._recordSettledRestoreActivity(restoredId)
       }
+      if (outcome.pending) void awaitStart.startSettled?.then(completeTransfer)
+      else completeTransfer(outcome)
     }
     // The new-thread path already stamped activity in createSession().
     if (mode === 'native' && !outcome.pending) this._recordSettledRestoreActivity(restoredId)
@@ -6707,6 +6744,7 @@ export class SessionManager extends EventEmitter {
       if (now - held.claimedAt < CONTINUATION_CLAIM_TTL_MS) return { busy: true }
       log.warn(`Continuation seed for session ${sessionId} was claimed ${now - held.claimedAt}ms ago and never settled; counting it as consumed`)
       this._continuationSeeds.delete(sessionId)
+      this.emit('continuation_seed_available', { sessionId })
       await this._flushPersistOrWarn(sessionId, null, { durable: true })
       return null
     }
@@ -6721,6 +6759,7 @@ export class SessionManager extends EventEmitter {
       if (this._continuationSeeds.get(sessionId) !== held || held.token !== token) return { unpersisted: true }
       held.claimed = false
       held.token = null
+      this.emit('continuation_seed_available', { sessionId })
       log.warn(`Continuation seed claim for session ${sessionId} could not be confirmed durable; refusing the input rather than risk a replay`)
       if (!await this._flushPersistConfirmedDurable(sessionId)) this._schedulePersist()
       return { unpersisted: true }
@@ -6737,6 +6776,24 @@ export class SessionManager extends EventEmitter {
     const held = this._continuationSeeds.get(sessionId)
     return !this._destroying && !!entry && !entry._destroying && entry.session === session &&
       !!held?.claimed && held.token === token
+  }
+
+  waitForContinuationSeed(sessionId, { signal } = {}) {
+    const held = this._continuationSeeds.get(sessionId)
+    if (!held?.claimed || this._destroying || !this._sessions.has(sessionId) || signal?.aborted) return Promise.resolve()
+    return new Promise(resolve => {
+      const available = ({ sessionId: changedId }) => {
+        if (changedId !== sessionId) return
+        this.off('continuation_seed_available', available)
+        this.off('session_destroyed', available)
+        signal?.removeEventListener('abort', stopped)
+        resolve()
+      }
+      const stopped = () => available({ sessionId })
+      this.on('continuation_seed_available', available)
+      this.on('session_destroyed', available)
+      signal?.addEventListener('abort', stopped, { once: true })
+    })
   }
 
   hasContinuationSeed(sessionId) {
@@ -6770,12 +6827,14 @@ export class SessionManager extends EventEmitter {
     if (!held || !held.claimed || held.token !== token) return
     if (consumed) {
       this._continuationSeeds.delete(sessionId)
+      this.emit('continuation_seed_available', { sessionId })
       // Immediately, not on the debounce: a crash right after delivery must not
       // bring the transcript back.
       await this._flushPersistOrWarn(sessionId, null, { durable: true })
     } else {
       held.claimed = false
       held.token = null
+      this.emit('continuation_seed_available', { sessionId })
       // Immediately: the file says claimed:true, and a crash before the debounce
       // would drop a seed that was never sent. #10103: durable, like the claim it
       // undoes (a queued input returns its claim this way at once).
@@ -7950,8 +8009,12 @@ export class SessionManager extends EventEmitter {
    * shutdown erases a user's session. History/budget updates should keep
    * using the debounced path to avoid write amplification.
    */
-  _flushPersist({ durable = false } = {}) {
-    return this._persistence.flushPersistAsync(() => this.serializeState({ durable }), { durable })
+  _flushPersist({ durable = false, onAcknowledgement } = {}) {
+    return this._persistence.flushPersistAsync(() => {
+      const snapshot = this.serializeState({ durable })
+      if (onAcknowledgement && snapshot?.done) void snapshot.done.then(onAcknowledgement, () => {})
+      return snapshot
+    }, { durable })
   }
 
   /**

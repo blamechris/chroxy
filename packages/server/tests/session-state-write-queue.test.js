@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, promises as fsPromises } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionStatePersistence } from '../src/session-state-persistence.js'
@@ -41,6 +41,84 @@ describe('acknowledged state write queue', { timeout: 5000 }, () => {
       assert.equal(Object.keys(snapshot).includes('done'), false)
       assert.equal((await snapshot.done).result, 'published')
     } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it('publishes final bytes before returning while an older async write is held', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'state-final-'))
+    const gate = barrier()
+    let earlier
+    let persistence
+    try {
+      const file = join(dir, 'state.json')
+      persistence = new SessionStatePersistence({ stateFilePath: file, asyncWriteOptions: { _fs: {
+        ...fsPromises,
+        async writeFile(...args) { await gate.promise; return fsPromises.writeFile(...args) },
+      } } })
+      earlier = persistence.writeStateAsync(state('old'))
+      const final = persistence.serializeState(state('final'), { durable: true, final: true })
+      assert.equal(JSON.parse(readFileSync(file)).sessions[0].value, 'final')
+      assert.equal((await final.done).result, 'published')
+      gate.resolve()
+      assert.equal((await earlier).written, false)
+      await persistence.whenIdle()
+      assert.equal(JSON.parse(readFileSync(file)).sessions[0].value, 'final')
+    } finally {
+      gate.resolve()
+      await earlier
+      await persistence?.whenIdle()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the old async slot occupied after a synchronous write overtakes it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'state-slot-'))
+    const gate = barrier()
+    let writes = 0
+    const persistence = new SessionStatePersistence({ stateFilePath: join(dir, 'state.json'), asyncWriteOptions: { _fs: {
+      ...fsPromises,
+      async writeFile(...args) { writes++; await gate.promise; return fsPromises.writeFile(...args) },
+    } } })
+    const earlier = persistence.writeStateAsync(state('old'))
+    try {
+      persistence.serializeState(state('sync'))
+      const later = persistence.writeStateAsync(state('new'))
+      assert.equal(writes, 1, 'two async writes must never share the async temp')
+      gate.resolve()
+      assert.equal((await earlier).written, false)
+      assert.equal((await later).written, true)
+      await persistence.whenIdle()
+      assert.equal(JSON.parse(readFileSync(join(dir, 'state.json'))).sessions[0].value, 'new')
+    } finally {
+      gate.resolve()
+      await earlier
+      await persistence.whenIdle()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('logs and schedules retry after an ignored async done rejects', async (t) => {
+    const gate = barrier()
+    const errors = []
+    const infos = []
+    t.mock.method(console, 'error', (line) => errors.push(line))
+    t.mock.method(console, 'log', (line) => infos.push(line))
+    let calls = 0
+    const persistence = new SessionStatePersistence({ writer: (request) => {
+      calls++
+      return calls === 1 ? gate.promise.then(() => { throw new Error('barrier write failed') }) : ack(request)
+    } })
+    const retries = []
+    t.mock.method(persistence, 'schedulePersist', (fn) => retries.push(fn))
+    const retry = () => persistence.serializeState(state('retried'))
+    persistence.persistNow(retry)
+    gate.resolve()
+    await persistence.whenIdle()
+    assert.equal(errors.some((line) => line.includes('barrier write failed')), true)
+    assert.deepEqual(retries, [retry])
+    retries[0]()
+    await persistence.whenIdle()
+    assert.equal(calls, 2)
+    assert.equal(infos.some((line) => /Serialized 1 session\(s\).*bytes, .*ms, sync/.test(line)), true)
   })
 
   it('coalesces pending work, rebuilds when sent and inherits every durability request', async () => {
