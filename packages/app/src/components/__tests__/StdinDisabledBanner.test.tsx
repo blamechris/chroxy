@@ -16,14 +16,14 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId="s1" onRestart={jest.fn()} />
+        <StdinDisabledBanner visible available sessionId="s1" onRestart={jest.fn()} />
       );
     });
 
     const banner = component!.root.findByProps({ testID: 'stdin-disabled-banner' });
     expect(banner).toBeTruthy();
 
-    const message = 'Input forwarding lost. Starting a new session leaves this one open.';
+    const message = 'Input forwarding lost. This session stays open. Both sessions can edit the same files.';
     expect(banner.props.accessibilityLabel).toBe(message);
     expect(banner.findAllByType(Text).some(node => node.props.children === message)).toBe(true);
     const button = banner.findByProps({ testID: 'stdin-disabled-restart-button' });
@@ -35,7 +35,7 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible={false} sessionId="s1" onRestart={jest.fn()} />
+        <StdinDisabledBanner visible={false} available sessionId="s1" onRestart={jest.fn()} />
       );
     });
 
@@ -46,7 +46,7 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId={null} onRestart={jest.fn()} />
+        <StdinDisabledBanner visible available sessionId={null} onRestart={jest.fn()} />
       );
     });
 
@@ -60,7 +60,7 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId="s1" onRestart={jest.fn()} />
+        <StdinDisabledBanner visible available sessionId="s1" onRestart={jest.fn()} />
       );
     });
 
@@ -74,7 +74,7 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId="s1" onRestart={onRestart} />
+        <StdinDisabledBanner visible available sessionId="s1" onRestart={onRestart} />
       );
     });
 

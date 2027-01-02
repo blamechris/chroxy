@@ -64,6 +64,7 @@ import { SessionCiChip, hasSessionCiState } from '../components/SessionCiChip';
 import { DevPreviewBanner } from '../components/DevPreviewBanner';
 import { SessionTimeoutBanner } from '../components/SessionTimeoutBanner';
 import { StdinDisabledBanner } from '../components/StdinDisabledBanner';
+import { useStdinRecovery } from '../hooks/useStdinRecovery';
 import { CostThresholdBanner } from '../components/CostThresholdBanner';
 import { ObserverBanner } from '../components/ObserverBanner';
 import { FolderTrustBanner, type FolderTrustStrip } from '../components/FolderTrustBanner';
@@ -819,26 +820,25 @@ export function SessionScreen() {
     }
   }, []);
 
-  // createSession only reports whether the request was sent. Leave the
-  // original open for the user to review and close explicitly.
-  const handleRestartStdinSession = useCallback((sessionId: string) => {
-    const session = sessions.find((s) => s.sessionId === sessionId);
-    if (!session) return;
-    const sent = createSession({
-      name: session.name,
-      cwd: session.cwd || undefined,
+  const stdinRecovery = useStdinRecovery(sessions, activeSession);
+  const handleRestartStdinSession = (sessionId: string) => {
+    const session = activeSession;
+    if (!session?.stdinForwardingDisabled || session.sessionId !== sessionId) return;
+    const sent = stdinRecovery.start((name, cwd) => createSession({
+      name,
+      cwd,
       worktree: session.worktree,
       provider: session.provider,
       model: session.model || undefined,
       permissionMode: session.permissionMode || undefined,
-    });
+    }));
     if (sent === false) {
       Alert.alert(
         'New session request not sent',
         'Your original session was left open. Check your connection and try again.',
       );
     }
-  }, [sessions, createSession]);
+  };
 
   // Multi-select state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -1874,6 +1874,9 @@ export function SessionScreen() {
         <StdinDisabledBanner
           visible={!!activeSession?.stdinForwardingDisabled}
           sessionId={activeSessionId}
+          worktree={activeSession?.worktree}
+          available={stdinRecovery.available}
+          request={stdinRecovery.request}
           onRestart={handleRestartStdinSession}
         />
       ),

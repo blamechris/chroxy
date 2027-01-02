@@ -15,21 +15,37 @@ import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { COLORS } from '../constants/colors';
 import { Icon } from './Icon';
 
-const message = 'Input forwarding lost. Starting a new session leaves this one open.';
 const actionLabel = 'Start new session';
 
 export interface StdinDisabledBannerProps {
   visible: boolean;
   sessionId: string | null;
+  worktree?: boolean;
+  available: boolean;
+  request?: { label: string; pending: boolean };
   onRestart: (sessionId: string) => void;
 }
 
 export function StdinDisabledBanner({
   visible,
   sessionId,
+  worktree,
+  available,
+  request,
   onRestart,
 }: StdinDisabledBannerProps) {
   if (!visible || !sessionId) return null;
+
+  const guidance = !available
+    ? `The original ${worktree ? 'repository ' : ''}folder is unknown. Choose a folder manually in New Session.`
+    : worktree
+      ? 'The new session uses a fresh working folder. Unsaved changes stay here.'
+      : 'Both sessions can edit the same files.';
+  const status = !request ? '' : request.pending
+    ? ` Requested “${request.label}”.`
+    : ` We can’t confirm that “${request.label}” started. Check the session list before retrying.`;
+  const message = `Input forwarding lost. This session stays open. ${guidance}${status}`;
+  const buttonLabel = request?.pending ? 'Waiting…' : actionLabel;
 
   return (
     // accessibilityRole="alert" so screen readers announce the disabled
@@ -48,24 +64,26 @@ export function StdinDisabledBanner({
         <Icon name="alertCircle" size={16} color={COLORS.accentOrange} />
         <Text style={styles.text}>{message}</Text>
       </View>
-      <TouchableOpacity
-        style={styles.restartButton}
-        onPress={() => onRestart(sessionId)}
-        accessibilityRole="button"
-        accessibilityLabel={actionLabel}
-        testID="stdin-disabled-restart-button"
-      >
-        <Text style={styles.restartText}>{actionLabel}</Text>
-      </TouchableOpacity>
+      {available && (
+        <TouchableOpacity
+          style={styles.restartButton}
+          onPress={() => onRestart(sessionId)}
+          disabled={!!request?.pending}
+          accessibilityRole="button"
+          accessibilityLabel={buttonLabel}
+          accessibilityState={{ disabled: !!request?.pending, busy: !!request?.pending }}
+          testID="stdin-disabled-restart-button"
+        >
+          <Text style={styles.restartText}>{buttonLabel}</Text>
+        </TouchableOpacity>
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: 6,
     backgroundColor: COLORS.accentOrangeLight,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.accentOrangeBorder,
@@ -76,7 +94,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    flex: 1,
   },
   text: {
     color: COLORS.textPrimary,
@@ -88,7 +105,7 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderRadius: 6,
     backgroundColor: COLORS.accentOrange,
-    marginLeft: 8,
+    alignSelf: 'flex-end',
   },
   restartText: {
     color: '#fff',
