@@ -20,7 +20,7 @@ import { createFileOps } from './ws-file-ops/index.js'
 import { createPermissionHandler } from './ws-permissions.js'
 import { setupForwarding } from './ws-forwarding.js'
 import { handleSessionMessage, handleCliMessage } from './ws-message-handlers.js'
-import { dispatchPolicyFor, isPrincipalClient, frameForPrincipal, principalMaySee, principalPolicyOptsFromCtx, sendPrincipalRefusal, PRINCIPAL_ALLOWED_MESSAGE_TYPES } from './principal-policy.js'
+import { dispatchPolicyFor, isPrincipalClient, frameForPrincipal, principalMaySee, principalPolicyOptsFromCtx, sendPrincipalRefusal, principalMessageType, PRINCIPAL_ALLOWED_MESSAGE_TYPES } from './principal-policy.js'
 import { PrincipalSubscriptions } from './principal-subscriptions.js'
 import { createPrincipalAuditor } from './principal-audit.js'
 import { principalSessionName } from './principal-session-name.js'
@@ -775,7 +775,7 @@ function _isSecureRequest(req) {
  *   { type: 'principal_subscribed', requestId, sessions: [{ sessionId, journalId, headSeq, gap? }] } — #9118 (S3 of #9112) reply to principal_subscribe, sent ONLY to the agent principal that asked; `gap` ({ reason, fromSeq?, toSeq? }) says the cursor could not be honored exactly (evicted, journal_reset, restart_loss, unknown_cursor)
  *   { type: 'principal_event', requestId?, sessionId, journalId, journalSeq, ts, eventType, data, truncated?, replay? } — #9118 one normalized, redacted journal event for a subscribed principal (never raw PTY, never thinking text); `journalSeq` not `seq`: the transport stamps its own `seq` on every frame; replay:true for a replayed event
  *   { type: 'principal_live_fence', requestId, sessionId, journalId, journalSeq } — #9118 end of the replay: every event after this journalSeq is live
- *   { type: 'principal_gap', requestId?, sessionId, journalId, reason, fromSeq?, toSeq?, ended } — #9118 events the principal cannot get (reason evicted|journal_reset|restart_loss|unknown_cursor) or, with ended:true, a subscription the daemon ended (held_overflow, backpressure): subscribe again
+ *   { type: 'principal_gap', requestId?, sessionId, journalId, reason, fromSeq?, toSeq?, ended } — #9118 events the principal cannot get (reason evicted|journal_reset|restart_loss|unknown_cursor) or, with ended:true, a subscription the daemon ended (held_overflow, backpressure, audit_unavailable): subscribe again
  *   { type: 'principal_events_page', requestId, sessionId, journalId, events[], headSeq, cursor, more, gap? } — #9118 reply to principal_events_read (limit <= 200); `cursor` is what the next read passes
  *   { type: 'principal_pending_permissions_result', requestId, generatedAt, permissions[{ requestId, sessionId, tool, floored, explicitConsent, nonDelegable, origin: 'in_process'|'hook', createdAt|null, expiresAt|null, description? }], truncated } — #9119 reply to principal_pending_permissions, sent ONLY to the agent principal that asked; at most 100 requests oldest first (`truncated` says more existed); resolved and expired requests are excluded (`generatedAt` is the freshness); `description` is the bounded, sanitised one and is present ONLY when `floored` is false; NEVER the tool input
  *   { type: 'principal_sessions_snapshot_result', requestId, generatedAt, sessions[{ sessionId, name, provider, status: { isBusy, busyReason: 'turn'|'background-shells'|null, starting }|null, declaredStatus: { state, summary, next?, blockedOn?, etaMinutes?, decision?, updatedAt, source }|null, model: { requested, observed }|null, blockers[{ code, detail? }], leaseHolder: null (S8), lastActivityAt|null }], truncated } — #9120 reply to principal_sessions_snapshot, sent ONLY to the agent principal that asked; at most 100 rows in request order (`truncated` says more existed); `blockers` is the #8281 handoff-blocker list (EMPTY means nothing can still act; a row whose read failed carries [{ code: 'unavailable' }], never an empty list); no cwd, history, cost or capability field
@@ -2893,7 +2893,7 @@ export class WsServer {
         if (client) client.isAlive = true
         if (client?.encryptionState) {
           if (msg.type !== 'encrypted') {
-            log.error(`Plaintext frame from ${client.id} after encryption established (type=${loggableValue(msg?.type)}); closing connection`)
+            log.error(`Plaintext frame from ${client.id} after encryption established (type=${client.principal ? principalMessageType(msg?.type) : loggableValue(msg?.type)}); closing connection`)
             ws.close(1008, 'encryption required')
             return
           }
@@ -2907,14 +2907,14 @@ export class WsServer {
             msg = decrypt(msg, client.encryptionState.sharedKey, client.encryptionState.recvNonce, DIRECTION_CLIENT)
             client.encryptionState.recvNonce++
           } catch (err) {
-            log.error(`Decryption failed from ${client.id}: ${err.message}`)
+            log.error(`Decryption failed from ${client.id}: ${client?.principal ? 'transport error' : err.message}`)
             ws.close()
             return
           }
         }
         this._handleMessage(ws, msg).catch((err) => {
-          log.error(`Unhandled error in message handler: ${err.message}`)
-          if (err.stack) log.error(err.stack)
+          log.error(`Unhandled error in message handler: ${client?.principal ? 'transport error' : err.message}`)
+          if (!client?.principal && err.stack) log.error(err.stack)
           try {
             this._send(ws, { type: 'server_error', message: sanitizeErrorMessage(err), recoverable: true })
           } catch {
@@ -2964,12 +2964,13 @@ export class WsServer {
       })
 
       ws.on('error', (err) => {
+        const client = this.clients.get(ws)
         // Input refused after the socket was dropped (dropBeforeLogin).
         if (droppedBeforeLogin.has(ws)) {
-          log.debug(`Client error after a pre-login drop: ${err.message}`)
+          log.debug(`Client error after a pre-login drop: ${client?.principal ? 'transport error' : err.message}`)
           return
         }
-        log.error(`Client error: ${err.message}`)
+        log.error(`Client error: ${client?.principal ? 'transport error' : err.message}`)
         if (beforeFirstLogin()) {
           // Receiver errors may already have started ws's closing handshake.
           // Apply the same grace period as other pre-login limit closures.
@@ -3210,7 +3211,7 @@ export class WsServer {
     if (client.principal != null) {
       const { allowed, retryAfterMs } = this._principalRateLimiter.check(client.principal.principalId)
       if (!allowed) {
-        this._principalAuditor.rejected(client.principal, { action: 'request', requestType: Object.hasOwn(PRINCIPAL_ALLOWED_MESSAGE_TYPES, msg.type) ? msg.type : 'unknown' }, 'rate_limited')
+        this._principalAuditor.rejected(client.principal, { action: 'request', requestType: principalMessageType(msg.type) }, 'rate_limited')
         this._send(ws, { type: 'rate_limited', retryAfterMs, message: 'Too many messages. Please slow down.' })
         return
       }
@@ -3326,7 +3327,7 @@ export class WsServer {
         log.info(`[${correlationId}] ${validatedMsg.type} from ${client.id} not started: connection no longer authorized`)
         return
       }
-      log.error(`[${correlationId}] Handler error for ${validatedMsg.type}: ${err.message}`)
+      log.error(`[${correlationId}] Handler error for ${validatedMsg.type}: ${client.principal ? 'handler error' : err.message}`)
       this._send(ws, { type: 'server_error', ...fileRequest, correlationId, message: err.message, recoverable: true })
     }
   }
@@ -4015,7 +4016,6 @@ export class WsServer {
     this._clearPrincipalExpiry(departingClient)
     // #9118: a departing principal (disconnect, revoke, expiry) keeps no journal subscription.
     this._principalSubscriptions?.removeClient(departingClient)
-    if (departingClient.principal != null) this._principalAuditor.flushReads(departingClient)
     void this._devPreview.closeClient(departingClient.id)
     // #5563: vacate primary for every session this client owned. Promotion
     // policy is NOBODY-UNTIL-CLAIM — we clear the slot (broadcast null) rather

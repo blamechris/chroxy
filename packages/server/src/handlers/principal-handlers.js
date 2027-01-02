@@ -67,11 +67,9 @@ function sessionIdList(value) {
 /** Count admitted reads, including an empty snapshot, without recording request content. */
 function admitRead(ws, client, msg, ctx, ids) {
   const auditor = ctx.services?.principalAuditor ?? principalAuditor
-  for (const id of ids) {
-    if (!auditor.read(client, id)) {
-      sendPrincipalRefusal(ws, client, msg, ctx, 'audit_capacity')
-      return false
-    }
+  if (!auditor.readBatch(client, ids)) {
+    sendPrincipalRefusal(ws, client, msg, ctx, 'audit_unavailable')
+    return false
   }
   return true
 }

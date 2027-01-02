@@ -388,10 +388,15 @@ export function dispatchPolicyFor(client) {
 /** The one refusal text. It carries no detail beyond the code. */
 export const PRINCIPAL_REFUSAL_MESSAGE = 'Not permitted for this credential'
 
-/** The one refusal code. */
+/** The default policy-refusal code; audit admission has its own code. */
 export const PRINCIPAL_REFUSAL_CODE = 'scope_denied'
 
 const MAX_ECHOED_LENGTH = 128
+
+/** Render only protocol-owned type names in agent activity and transport logs. */
+export function principalMessageType(type) {
+  return typeof type === 'string' && (Object.hasOwn(PRINCIPAL_ALLOWED_MESSAGE_TYPES, type) || Object.hasOwn(PRINCIPAL_DENIED_MESSAGE_TYPES, type) || PRINCIPAL_TRANSPORT_EXEMPT.includes(type) || type === 'encrypted') ? type : 'unknown'
+}
 
 /**
  * Send the one refusal reply. The reply names no session (the sentinel binding
@@ -405,17 +410,17 @@ const MAX_ECHOED_LENGTH = 128
  * @param {object} client
  * @param {object} msg
  * @param {object} ctx
- * @param {string} reason  an internal reason word, logged but never sent
+ * @param {string} reason  an internal reason word; audit_unavailable is also the reply code
  */
 export function sendPrincipalRefusal(ws, client, msg, ctx, reason) {
   const type = msg?.type
-  const requestType = typeof type === 'string' && (Object.hasOwn(PRINCIPAL_ALLOWED_MESSAGE_TYPES, type) || Object.hasOwn(PRINCIPAL_DENIED_MESSAGE_TYPES, type)) ? type : 'unknown'
+  const requestType = principalMessageType(type)
   const auditor = ctx.services?.principalAuditor ?? principalAuditor
   auditor.rejected(client?.principal, { action: 'request', requestType }, reason)
   ctx.transport.send(ws, {
     type: 'session_error',
-    code: PRINCIPAL_REFUSAL_CODE,
-    message: PRINCIPAL_REFUSAL_MESSAGE,
+    code: reason === 'audit_unavailable' ? 'audit_unavailable' : PRINCIPAL_REFUSAL_CODE,
+    message: reason === 'audit_unavailable' ? 'Activity record unavailable' : PRINCIPAL_REFUSAL_MESSAGE,
     ...(typeof type === 'string' && type.length <= MAX_ECHOED_LENGTH ? { requestType: type } : {}),
     ...(typeof msg?.requestId === 'string' && msg.requestId.length <= MAX_ECHOED_LENGTH ? { requestId: msg.requestId } : {}),
   })

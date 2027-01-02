@@ -58,6 +58,20 @@ describe('principal session names', () => {
     assert.equal(frame().sessions[0].name, 'Release work')
   })
 
+  it('a supplied name without provenance stays hidden', () => {
+    const f = fixture()
+    const id = f.manager.createSession({ cwd: f.d.dir, provider: 'test-principal-names', name: 'Synthetic prompt title' })
+    assert.equal(collectSessionsSnapshot({ sessionIds: [id], sessionManager: f.manager, evaluatorPending: () => false }).sessions[0].name, 'Session')
+  })
+
+  it('a prompt-named successor stays hidden', () => {
+    const f = fixture()
+    f.manager.recordUserInput(f.id, 'Synthetic first prompt')
+    const id = f.manager.createSession({ cwd: f.d.dir, provider: 'test-principal-names', successorOf: { name: f.entry.name, cwd: f.d.dir } })
+    assert.equal(f.manager.getSession(id).name, 'Synthetic first prompt (continued)')
+    assert.equal(collectSessionsSnapshot({ sessionIds: [id], sessionManager: f.manager, evaluatorPending: () => false }).sessions[0].name, 'Session')
+  })
+
   it('project names show and missing or unrecognized provenance is neutral', () => {
     const f = fixture()
     f.entry.name = 'Project 42'

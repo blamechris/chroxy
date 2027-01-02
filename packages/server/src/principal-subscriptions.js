@@ -107,8 +107,8 @@ export class PrincipalSubscriptions {
     }
     this._send(ws, { type: 'principal_subscribed', requestId, sessions: infos })
     for (const sub of subs) {
-      this._pump(sub).catch((err) => {
-        log.warn(`principal replay failed: ${err?.message || err}`)
+      this._pump(sub).catch(() => {
+        log.warn('principal replay failed')
         this._end(sub, 'backpressure')
       })
     }
@@ -208,7 +208,7 @@ export class PrincipalSubscriptions {
   _emitEvent(sub, entry, replay, readState) {
     if (!this._journal.canReadEntry(sub.sessionId, sub.client.principal?.principalId, entry, readState)) return
     if (!this._auditRead(sub.client, sub.sessionId)) {
-      this._end(sub, 'backpressure')
+      this._end(sub, 'audit_unavailable')
       return
     }
     this._send(sub.ws, {

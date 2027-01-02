@@ -7,10 +7,11 @@
  *
  *   - `attempt`: written BEFORE a principal effect. If it cannot be written the effect
  *     does not happen (`withPrincipalEffect`, principal-effect.js). FAIL CLOSED.
- *   - `outcome`: accepted sign-ins before authentication, per-session read counters,
- *     and one per transition (`delivered | queued | expired | dropped:<reason> |
+ *   - `outcome`: the first accepted sign-in before authentication, counted reconnects,
+ *     per-principal/session read counters, and one per transition (`delivered | queued | expired | dropped:<reason> |
  *     rejected:<reason> | killed | revoked | enabled`). Written after the fact, so it is
- *     best effort: it cannot un-do a transition. It reports whether it landed.
+ *     best effort except for sign-in admission: it cannot un-do a transition.
+ *     It reports whether it landed.
  *
  * What a line carries: `ts, principalId, label, action, sessionId, requestId, leaseId,
  * gen, result, reason`, and for any input text ONLY `sha256` and `length`. The text
@@ -85,6 +86,7 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
   /** @type {Map<string, { firstAt: number, suppressed: number, principal: object, descriptor: object, reason: string }>} */
   const rejections = new Map()
   const reads = new Map()
+  const signIns = new Map()
   let readTimer = null
   let overflow = 0
   let overflowTimer = null
@@ -103,9 +105,8 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
     readTimer.unref?.()
   }
 
-  function flushReads(client) {
+  function flushReads() {
     for (const [key, entry] of reads) {
-      if (client && entry.clientId !== client.id) continue
       const { kind, fields } = buildFields('outcome', new Date(now()).toISOString(), entry.principal,
         { action: 'read', sessionId: entry.sessionId }, { result: 'read', count: entry.count })
       if (write(kind, fields).ok || ++entry.failures >= MAX_FLUSH_FAILURES) reads.delete(key)
@@ -155,6 +156,45 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
     if (entry.timer) clearTimeout(entry.timer)
     entry.timer = setTimeout(() => { entry.timer = null; if (rejections.get(key) === entry) flushCollapsed(key, entry) }, collapseMs)
     entry.timer.unref?.()
+  }
+
+  function flushSignIn(key, entry) {
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.timer = null
+    if (entry.count > 0) {
+      const { kind, fields } = buildFields('outcome', new Date(now()).toISOString(), entry.principal,
+        { action: 'sign_in' }, { result: 'accepted', count: entry.count, collapsed: true })
+      if (!write(kind, fields).ok) {
+        if (!closed) armSignIn(key, entry)
+        return false
+      }
+    }
+    signIns.delete(key)
+    return true
+  }
+
+  function armSignIn(key, entry) {
+    entry.timer = setTimeout(() => flushSignIn(key, entry), collapseMs)
+    entry.timer.unref?.()
+  }
+
+  function readBatch(client, sessionIds) {
+    if (closed) return false
+    const ids = [...new Set(sessionIds)]
+    const keyFor = (id) => `${client.principal.principalId}\u0000${id}`
+    // Reserve the complete batch before changing any count.
+    if (reads.size + ids.filter((id) => !reads.has(keyFor(id))).length > MAX_READ_KEYS) return false
+    for (const sessionId of ids) {
+      const key = keyFor(sessionId)
+      let entry = reads.get(key)
+      if (!entry) {
+        entry = { principal: { principalId: client.principal.principalId, label: client.principal.label }, sessionId, count: 0, failures: 0 }
+        reads.set(key, entry)
+      }
+      entry.count = Math.min(Number.MAX_SAFE_INTEGER, entry.count + 1)
+    }
+    armReads()
+    return true
   }
 
   return {
@@ -221,26 +261,38 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
       return { pending: [...rejections.values()].filter((e) => e.suppressed > 0).length }
     },
 
-    /** Reserve bounded counter space before a read. A full counter table refuses admission. */
-    read(client, sessionId) {
-      if (closed) return false
-      const key = `${client.id}\u0000${sessionId}`
-      let entry = reads.get(key)
-      if (!entry) {
-        if (reads.size >= MAX_READ_KEYS) return false
-        entry = { clientId: client.id, principal: { principalId: client.principal.principalId, label: client.principal.label }, sessionId, count: 0, failures: 0 }
-        reads.set(key, entry)
+    /** The first sign-in is written before auth; reconnects reserve a bounded count. */
+    signIn(principal) {
+      if (closed) return { ok: false, reason: 'audit_unavailable' }
+      const key = principal.principalId
+      const existing = signIns.get(key)
+      if (existing && now() - existing.firstAt < collapseMs) {
+        existing.count = Math.min(Number.MAX_SAFE_INTEGER, existing.count + 1)
+        return { ok: true, collapsed: true }
       }
-      entry.count = Math.min(Number.MAX_SAFE_INTEGER, entry.count + 1)
-      armReads()
-      return true
+      if (existing && !flushSignIn(key, existing)) return { ok: false, reason: 'audit_unavailable' }
+      if (signIns.size >= MAX_COLLAPSE_KEYS) return { ok: false, reason: 'audit_unavailable' }
+      const { kind, fields } = buildFields('outcome', new Date(now()).toISOString(), principal,
+        { action: 'sign_in' }, { result: 'accepted' })
+      const result = write(kind, fields)
+      if (!result.ok) return result
+      const entry = { principal: { principalId: principal.principalId, label: principal.label }, firstAt: now(), count: 0, timer: null }
+      signIns.set(key, entry)
+      armSignIn(key, entry)
+      return result
     },
+
+    /** Reserve all session counters or none, shared across a principal's connections. */
+    readBatch,
+    read(client, sessionId) { return readBatch(client, [sessionId]) },
 
     flushReads,
 
     /** A final flush at daemon shutdown; no retry timer survives this writer. */
     close() {
       closed = true
+      for (const [key, entry] of signIns) flushSignIn(key, entry)
+      signIns.clear()
       flushReads()
       if (readTimer) clearTimeout(readTimer)
       readTimer = null

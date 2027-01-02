@@ -1,4 +1,4 @@
-/** Reserved credential-class marker; recognition does not depend on a stored record. */
+/** Reserved marker for otherwise unrecognized credentials; existing token classes take precedence. */
 export const PRINCIPAL_TOKEN_PREFIX = 'chroxy_principal_'
 
 export function isPrincipalToken(token) {

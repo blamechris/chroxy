@@ -144,6 +144,18 @@ function replayedFrames(sent) {
 const textsOf = (chat) => chat.map((m) => `${m.messageType}:${m.content}`)
 
 describe('taking over a Claude conversation shows its earlier turns (#9541)', () => {
+  for (const name of [undefined, 'Owner choice']) {
+    it(`takeover name provenance follows its source (${name ?? 'first prompt'})`, async () => {
+      writeTranscript(CONV, 3)
+      const env = makeEnv()
+      await resume(env, name === undefined ? {} : { name })
+      const entry = [...env.manager._sessions.values()][0]
+      assert.ok(entry)
+      assert.equal(entry.nameOrigin, name === undefined ? 'prompt' : 'explicit')
+      if (name) assert.equal(entry.name, name)
+    })
+  }
+
   it('session_switched, then a replay: leading note, the earlier turns in order, trailing note', async () => {
     writeTranscript(CONV, 3)
     const env = makeEnv()

@@ -125,12 +125,19 @@ Discipline (each line is a review checklist item for S1):
   which principal matched; the token is never logged; `maskToken` on diagnostics.
 - **No fallback in either direction.** Accepted at WS `auth` only; no primary, pairing,
   hook or ingest path accepts it, and it never satisfies `isPrimaryToken`.
+
+With authentication disabled, every connection is the owner before any token is read,
+so presenting an agent token has no effect.
+
 - **Auth failure** uses a separate principal exponential-backoff map in `ws-auth.js`,
-  keyed by the trusted source address. Unknown, expired, revoked and wrong-peer tokens
+  keyed by the trusted source address plus a hash prefix of the presented token,
+  retained only in memory and never logged. Unknown, expired, revoked and wrong-peer tokens
   receive the same opaque `invalid_token`; throttled attempts receive `rate_limited`.
-  Principal success leaves the owner's failure map untouched. The reserved token prefix
-  identifies the class even after its store record is cleared; it never selects primary
-  or pairing authority. The production paths still generate no principal token.
+  Principal success leaves the owner's failure map untouched. Existing valid primary,
+  pairing and session credentials
+  retain their class regardless of prefix, consistently on HTTP and WS. Only otherwise
+  unrecognized credentials with the reserved prefix are principal attempts, even after
+  their store record is cleared. The production paths still generate no principal token.
 - **Separate limits:** principal application messages share a 120-per-minute sliding
   window per principal id, across all its connections and request types. Principal
   unauthenticated sign-in attempts have a separate 120-per-minute sliding window per
@@ -886,7 +893,7 @@ broadcast frames carry no per-session sequence; `request_full_history` has no
   the window start and is reported as a gap.
 - **Cursor** `{ sessionId, journalId, seq }`. Gap reasons: `evicted`, `journal_reset`,
   `restart_loss`, `unknown_cursor`. (S3: a subscription the daemon ends carries the extra
-  reasons `held_overflow`, `backpressure`, `scope` and `removed` on `principal_gap { ended: true }`.)
+  reasons `held_overflow`, `backpressure`, `audit_unavailable`, `scope` and `removed` on `principal_gap { ended: true }`.)
 - **Persistence (S3): a 0600 sidecar, not the session state file** —
   `<config dir>/principal-journal/<hash>.meta.json` (id, reservation, clean flag; written
   synchronously with the strict durable write) and `<hash>.events.json` (the window,
@@ -1139,8 +1146,12 @@ for each principal attempt. A pre-effect attempt line precedes every proposed ef
 (enqueue, send, interrupt, create, destroy, permission answer, lease change); no written
 line means no effect. Credential creation and those effects remain disabled.
 
-- **Sign-ins:** an `action: sign_in, result: accepted` line must be written before the
-  client is authenticated. A failed write refuses authentication. Refused known
+- **Sign-ins:** the first `action: sign_in, result: accepted` line for a principal in
+  a minute is written before authentication. Later accepted sign-ins in that window
+  reserve a counted record, flushed at the window end and shutdown. At most 256
+  principal windows are retained; when neither a line nor a counter can be recorded,
+  authentication is refused with `audit_unavailable`. A valid credential at its eight
+  open-connection cap receives `connection_limit`. Refused known
   credentials carry their stored principal id, label and reason (including expiry,
   revocation, disable, peer, protocol and connection-cap refusals). Unknown attempts
   carry no credential identifier, token, hash or token fragment. Rate-limited attempts
@@ -1148,11 +1159,12 @@ line means no effect. Credential creation and those effects remain disabled.
 - **Refused requests:** `action: request` carries `requestType` and the reason. A type
   in the dispatch roster keeps its type; all other types are recorded as `unknown`.
   No request body or message text is copied into these records.
-- **Reads:** counters are per connection and session. Each admitted subscribe, page or
+- **Reads:** counters are per principal and session across connections. Each admitted subscribe, page or
   snapshot request counts once per session, including empty snapshots; every replay
-  and live subscription event counts once more. Counters flush once a minute, at that
-  connection's departure, and on server shutdown. They hold at most 4,096 keys; a read
-  needing another key is refused until space is available. Failed flushes retain the
+  and live subscription event counts once more. Counters flush once a minute
+  and on server shutdown, independently of disconnects. They hold at most 4,096 keys; a read
+  needing another key is refused with `audit_unavailable` until space is available;
+  subscriptions end with that reason. Multi-session requests reserve all counters or none. Failed flushes retain the
   counts for up to five attempts; shutdown makes a final attempt and stops retry timers.
   These are admission/delivery-attempt counts, not
   acknowledgements from the reader.

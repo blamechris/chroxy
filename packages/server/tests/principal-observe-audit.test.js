@@ -55,9 +55,11 @@ describe('observe audit', () => {
     assert.equal(f.lines[0]?.principalId, f.made.entry.principalId)
     f.beforeWrite(() => {})
     f.setWritable(false)
-    const refused = f.auth()
+    const second = insertPrincipal(f.store, { principalId: 'pr-2', label: 'second', scope: 'observe' })
+    const refused = f.auth(second.token)
     assert.equal(refused.client.authenticated, false)
     assert.equal(refused.ws.sent[0]?.type, 'auth_fail')
+    assert.equal(refused.ws.sent[0]?.reason, 'audit_unavailable')
     assert.equal(f.auth('owner').client.authenticated, true)
   })
 
@@ -94,7 +96,7 @@ describe('observe audit', () => {
     assert.ok(f.lines.some((l) => l.action === 'request' && l.requestType === 'unknown'))
   })
 
-  it('counts reads per session and connection, once a minute and at disconnect/shutdown, without text', () => {
+  it('counts reads per principal and session, once a minute and at shutdown, without text', () => {
     const f = fixture()
     const { manager } = createMockSessionManager([{ id: 'sess-1', name: 'One', cwd: '/tmp/project' }])
     const server = new WsServer({ sessionManager: manager, principalStore: f.store, principalAuditor: f.auditor, noEncrypt: true })
@@ -106,14 +108,15 @@ describe('observe audit', () => {
     f.auditor.read(two, 'sess-1')
     assert.equal(f.lines.length, 0)
     mock.timers.tick(60_000)
-    assert.deepEqual(f.lines.map((l) => [l.sessionId, l.count]), [['sess-1', 5], ['sess-2', 1], ['sess-1', 1]])
+    assert.deepEqual(f.lines.map((l) => [l.sessionId, l.count]), [['sess-1', 6], ['sess-2', 1]])
     f.auditor.read(one, 'sess-1')
     f.auditor.read(two, 'sess-1')
     server._handleClientDeparture(one)
     assert.equal(f.lines.at(-1)?.count, 1)
-    assert.equal(f.lines.length, 4)
+    assert.equal(f.lines.length, 2)
     server.close()
-    assert.equal(f.lines.length, 5)
+    assert.equal(f.lines.length, 3)
+    assert.equal(f.lines.at(-1)?.count, 2)
   })
   it('counts empty snapshot reads, paged reads and replay/live event delivery through the server wiring', async () => {
     const f = fixture()
