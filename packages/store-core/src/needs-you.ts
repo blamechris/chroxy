@@ -25,7 +25,8 @@ interface Shortcut {
   reason: string
 }
 
-const reasonOrder = ['Permission', 'Question', 'Plan approval', 'Decision']
+// isPlanPending is local UI state and can outlive acceptance on another device.
+const reasonOrder = ['Permission', 'Question', 'Decision']
 
 // The two stores replace message arrays on update. Keep only a prompt index
 // per array so a streaming session doesn't rescan every other transcript.
@@ -74,8 +75,13 @@ export function createNeedsYouSelector() {
         for (const m of cards) {
           const id = m.requestId || m.toolUseId
           if (!id) continue
-          const status = events?.byId['blocked:' + id]?.status
-          if (status === 'done' || status === 'failed') continue
+          if (events?.endedPrompts) {
+            if (events.endedPrompts.has(m)) continue
+          } else {
+            // Activity supplied without the corresponding session transcript.
+            const entry = events?.byId['blocked:' + id]
+            if (entry?.kind === 'tool' && (entry.status === 'done' || entry.status === 'failed')) continue
+          }
           if (m.requestId) {
             if (endedPermissions.has(id) || resolvedPermissions?.[id] || !isLivePermissionPrompt(m, now)) continue
             next = Math.min(next, m.expiresAt!)
@@ -95,7 +101,6 @@ export function createNeedsYouSelector() {
           }
         }
       }
-      if (state?.isPlanPending) reasons.add('Plan approval')
       if (pendingSessionDecision(events)) reasons.add('Decision')
       if (reasons.size) rows.push({ sessionId, name, reason: reasonOrder.filter(r => reasons.has(r)).join(', ') })
     }

@@ -4943,7 +4943,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const parsed = ServerActivitySnapshotSchema.safeParse(msg);
       if (!parsed.success) return;
       const prev = get().activity;
-      const next = applyActivitySnapshot(prev, parsed.data);
+      const messages = get().sessionStates[parsed.data.sessionId]?.messages ?? [];
+      const next = applyActivitySnapshot(prev, parsed.data, undefined, messages);
       if (next === prev) return;
       set({ activity: next });
       return;
@@ -4958,7 +4959,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const parsed = ServerActivityDeltaSchema.safeParse(msg);
       if (!parsed.success) return;
       const prev = get().activity;
-      const next = applyActivityDelta(prev, parsed.data);
+      const messages = get().sessionStates[parsed.data.sessionId]?.messages ?? [];
+      const next = applyActivityDelta(prev, parsed.data, undefined, messages);
       if (next === prev) return;
       set({ activity: next });
       // #6248 — a delta is a genuine live state change (a background shell /

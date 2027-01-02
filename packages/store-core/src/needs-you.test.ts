@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ActivityEntry } from '@chroxy/protocol'
 import { createNeedsYouSelector } from './needs-you'
+import { applyActivityDelta, applyActivitySnapshot, clearSessionActivity, createEmptyActivityState } from './activity-state'
 import { handleUserQuestion, markQuestionEnded } from './handlers/user-question'
 import { noteLivePromptDuringReplay, reconcileReplayStart, resetReplayReconcile } from './replay-reconcile'
 import { AWAITING_PERMISSION_GRACE_MS } from './ask-user-question-permission'
@@ -30,12 +31,12 @@ describe('Needs you shortcuts', () => {
     }
     const first = select(state, 99)
     expect(first.rows.map(r => [r.sessionId, r.reason])).toEqual([
-      ['a', 'Permission, Question, Plan approval, Decision'], ['b', 'Permission'],
+      ['a', 'Permission, Question, Decision'], ['b', 'Permission'],
     ])
     expect(first.nextChangeAt).toBe(100)
     const a = state.sessionStates.a
     expect(select({ ...state, sessionStates: { ...state.sessionStates, a: { ...a, messages: [question, permission] } } }, 99)).toBe(first)
-    expect(select(state, 100).rows.map(r => r.reason)).toEqual(['Question, Plan approval, Decision'])
+    expect(select(state, 100).rows.map(r => r.reason)).toEqual(['Question, Decision'])
     expect(select({ ...state, sessions: [] }, 100).rows).toEqual([])
   })
 
@@ -50,13 +51,46 @@ describe('Needs you shortcuts', () => {
     expect(select({ ...inputs([question, permission]), activity: activity(done, { ...done, id: 'blocked:req', status: 'failed' }) }, 50).rows).toEqual([])
   })
 
-  it('keeps plan approval visible after a decision ends, then clears the session', () => {
+  it('binds the end to the held cards in one session, including an immediately pruned snapshot entry', () => {
+    const end: ActivityEntry = { id: 'blocked:q', kind: 'tool', status: 'failed', label: '', startedAt: 1, endedAt: 20 }
+    const cards = [question, { ...question, id: 'copy' }]
+    const activity = applyActivitySnapshot(createEmptyActivityState(), {
+      type: 'activity_snapshot', sessionId: 'a', schemaVersion: 1, entries: [end],
+    }, 0, cards)
+    const state = { sessions, sessionStates: { a: { messages: cards }, b: { messages: [question] } } }
     const select = createNeedsYouSelector()
-    const ready = { sessions, sessionStates: { a: { isPlanPending: true } } }
-    expect(select({ ...ready, activity: activity(decision) }).rows[0]?.reason).toBe('Plan approval, Decision')
+    expect(activity.bySession.a?.order).toEqual([])
+    expect(select({ ...state, activity }).rows.map(r => r.sessionId)).toEqual(['b'])
+    expect(select({ ...inputs([...cards, { ...question, id: 'fresh', toolUseId: 'other' }]), activity }).rows[0]?.reason).toBe('Question')
+    expect(select({ ...inputs([question]), activity: clearSessionActivity(activity, 'a') }).rows[0]?.reason).toBe('Question')
+  })
+
+  it('does not silence another prompt on a reused id, duplicate end or permission/question collision', () => {
+    const entry: ActivityEntry = { id: 'blocked:q', kind: 'tool', status: 'done', label: '', startedAt: 1, endedAt: 20 }
+    const delta = { type: 'activity_delta', sessionId: 'a', schemaVersion: 1, op: 'ended', entry } as const
+    const before = createEmptyActivityState()
+    const ended = applyActivityDelta(before, delta, undefined, [question])
+    const select = createNeedsYouSelector()
+    expect(select({ ...inputs([question]), activity: ended }, 50).rows).toEqual([])
+    expect(select({ ...inputs([question]), activity: before }, 50).rows[0]?.reason).toBe('Question')
+    const fresh = { ...question, id: 'new' }
+    const beforeArrival = applyActivityDelta(before, delta, undefined, [])
+    expect(select({ ...inputs([fresh]), activity: beforeArrival }, 50).rows[0]?.reason).toBe('Question')
+    const duplicate = applyActivityDelta(ended, delta, undefined, [fresh])
+    expect(select({ ...inputs([fresh]), activity: duplicate }, 50).rows[0]?.reason).toBe('Question')
+    const cards = [question, { ...permission, requestId: 'q' }]
+    const ambiguous = applyActivityDelta(before, delta, undefined, cards)
+    expect(select({ ...inputs(cards), activity: ambiguous }, 50).rows[0]?.reason).toBe('Permission, Question')
+    expect(select({ ...inputs(cards), activity: ended }, 50).rows[0]?.reason).toBe('Permission')
+  })
+
+  it.each([{}, { isPlanPending: true }])('requires independent evidence regardless of the plan flag (%o)', flags => {
+    const select = createNeedsYouSelector()
+    const ready = { sessions, sessionStates: { a: { messages: [], ...flags } } }
+    expect(select(ready).rows).toEqual([])
+    expect(select({ ...ready, activity: activity(decision) }).rows[0]?.reason).toBe('Decision')
     const ended = { ...decision, status: 'done' as const, endedAt: 15 }
-    expect(select({ ...ready, activity: activity(ended) }).rows[0]?.reason).toBe('Plan approval')
-    expect(select({ ...inputs([]), activity: activity(ended) }).rows).toEqual([])
+    expect(select({ ...ready, activity: activity(ended) }).rows).toEqual([])
   })
 
   it('uses the same question availability as chat and wakes at the grace deadline', () => {
