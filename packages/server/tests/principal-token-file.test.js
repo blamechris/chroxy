@@ -78,7 +78,7 @@ for (const kind of ['non-token', 'symlink', 'dangling', 'directory', 'wide-file'
       t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
     }
     assert.throws(() => inspectPrincipalTokenTarget(f.config, 'codex', f.store))
-    assert.equal(removePrincipalTokenFile(f.config, f.entry), false)
+    assert.equal(removePrincipalTokenFile(f.config, f.entry), 'failed')
     assert.equal(readFileSync(outside, 'utf8'), 'unrelated-data')
     assert.equal(f.store.hasEntries(), false)
   })
@@ -100,7 +100,7 @@ it('revoke and final cleanup remove only the exact sign-in file; disable retains
   const f = fixture()
   writePrincipalTokenFile(f.config, 'codex', f.token, f.store)
   f.store.grant(f.entry)
-  assert.equal(removePrincipalTokenFile(f.config, { ...f.entry, tokenHash: '0'.repeat(64) }), false)
+  assert.equal(removePrincipalTokenFile(f.config, { ...f.entry, tokenHash: '0'.repeat(64) }), 'absent')
   assert.equal(existsSync(f.path), true)
   f.store.revoke({ principalId: f.entry.principalId })
   assert.equal(existsSync(f.path), false)
@@ -135,7 +135,7 @@ it('reading a link to a valid token is refused, and removal does not follow it',
   writeFileSync(target, f.token, { mode: 0o600 })
   symlinkSync(target, f.path)
   assert.equal(readPrincipalTokenFile(f.path).ok, false)
-  assert.equal(removePrincipalTokenFile(f.config, f.entry), false)
+  assert.equal(removePrincipalTokenFile(f.config, f.entry), 'failed')
   assert.equal(readFileSync(target, 'utf8') === f.token, true)
 })
 
@@ -189,7 +189,7 @@ it('removal checks the identity returned by the open file read', async t => {
   })
   syncBuiltinESMExports()
   try {
-    assert.equal(removePrincipalTokenFile(f.config, f.entry), false)
+    assert.equal(removePrincipalTokenFile(f.config, f.entry), 'failed')
     assert.equal(original(f.path, 'utf8'), 'replacement')
   } finally { t.mock.restoreAll(); syncBuiltinESMExports() }
 })
@@ -226,7 +226,7 @@ it('folder admission uses native paths and supports a linked config root', () =>
   assert.deepEqual(validatePrincipalFolders([join(f.root, 'project')], { configDir: join(f.root, 'config-link'), homeDir: join(f.root, 'home') }), [realpathSync.native(join(f.root, 'project'))])
   assert.doesNotThrow(() => writePrincipalTokenFile(join(f.root, 'config-link'), 'codex', f.token, f.store))
   assert.equal(readPrincipalTokenFile(f.path).ok, true)
-  assert.equal(removePrincipalTokenFile(join(f.root, 'config-link'), f.entry), true)
+  assert.equal(removePrincipalTokenFile(join(f.root, 'config-link'), f.entry), 'removed')
 })
 it('folder admission refuses an unreadable identity', async t => {
   const f = fixture()

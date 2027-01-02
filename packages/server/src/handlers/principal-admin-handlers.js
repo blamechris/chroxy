@@ -29,6 +29,7 @@ import { dirname } from 'node:path'
 import { PRINCIPAL_TOKEN_PREFIX } from '../principal-token.js'
 import { validatePrincipalFolders, inspectPrincipalTokenTarget, writePrincipalTokenFile, removePrincipalTokenFile, cleanupPrincipalTokenTemps } from '../principal-token-file.js'
 import { printableAuditField } from '../principal-audit-reader.js'
+import { validatePrincipalDisplay } from '../principal-display.js'
 
 const log = createLogger('principal-admin')
 
@@ -62,9 +63,9 @@ function handlePrincipalAdminGrant(ws, client, msg, ctx) {
   const auditor = auditorOf(ctx)
   // Only validated label syntax enters activity records; never arbitrary request fields.
   const descriptor = { action: 'grant' }
-  const fail = (code, message) => {
+  const fail = (code, message, fields = {}) => {
     auditor.outcome(null, descriptor, 'failed', code)
-    reply(ws, ctx, msg, 'grant', { ok: false, code, message })
+    reply(ws, ctx, msg, 'grant', { ok: false, code, message, ...fields })
   }
   if (ctx.services?.authRequired !== true) return fail('AUTH_DISABLED', 'This server runs without sign-in. Agent limits do not apply here.')
   if (process.platform === 'win32') return fail('WINDOWS_UNSUPPORTED', 'Agent sign-in creation is not supported on Windows.')
@@ -79,6 +80,7 @@ function handlePrincipalAdminGrant(ws, client, msg, ctx) {
     if (!health.ok) return fail('STORE_INVALID', 'The agent sign-in store is damaged. Restore it before creating a sign-in.')
     if (!store.brakes || store.brakes.killSwitch.isDisabled(msg.label)) return fail('AGENTS_DISABLED', 'Agents are turned off for this label or for the whole server.')
     if (store.brakes.auditAvailable() !== true) return fail('AUDIT_UNAVAILABLE', 'Agent activity cannot be recorded.')
+    for (const id of Array.isArray(msg.sessionIds) ? msg.sessionIds : []) validatePrincipalDisplay(id)
     const cwdRoots = validatePrincipalFolders(msg.cwdRoots ?? [], { configDir, requireCanonical: true })
     const req = { label: msg.label, scope: msg.scope, constraints: { cwdRoots, sessionIds: msg.sessionIds ?? [] }, ttlMs: msg.ttlMs }
     // Validate without generating a credential or publishing any state.
@@ -98,18 +100,23 @@ function handlePrincipalAdminGrant(ws, client, msg, ctx) {
   // Sole synchronous writer: no await between validation, file publication and commit.
   const token = `${PRINCIPAL_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`
   built.entry.tokenHash = hashPrincipalToken(token)
+  const failCreation = (code, message) => {
+    const tokenFileRemoval = removePrincipalTokenFile(configDir, built.entry)
+    const cleanup = tokenFileRemoval === 'failed'
+      ? `The token file remains or could not be checked. Delete ${built.entry.label}.token from the agents folder. If the label still shows in chroxy agent list after a server restart, revoke it.`
+      : 'No token file for this sign-in remains.'
+    return fail(code, `${message} ${cleanup}`, { tokenFileRemoval })
+  }
   let tokenFile
   let result
   try {
     tokenFile = writePrincipalTokenFile(configDir, built.entry.label, token, store)
     result = store.grant(built.entry)
   } catch {
-    removePrincipalTokenFile(configDir, built.entry)
-    return fail('TOKEN_FILE_WRITE_FAILED', 'The sign-in could not be written. No token file was retained.')
+    return failCreation('TOKEN_FILE_WRITE_FAILED', 'The sign-in could not be written.')
   }
   if (!result.ok) {
-    removePrincipalTokenFile(configDir, built.entry)
-    return fail(result.code, result.message)
+    return failCreation(result.code, result.message)
   }
   auditor.outcome(result.principal, descriptor, 'created', 'durable')
   reply(ws, ctx, msg, 'grant', { ok: true, principalId: built.entry.principalId, tokenFile, cwdRoots: built.entry.constraints.cwdRoots, expiresAt: built.entry.expiresAt })
@@ -162,6 +169,7 @@ function handlePrincipalAdminRevoke(ws, client, msg, ctx) {
     alreadyRevoked: out.alreadyRevoked,
     durable: out.durable,
     tokenFileRemoved: out.tokenFileRemoved,
+    tokenFileRemoval: out.tokenFileRemoval,
     ...(out.durable ? {} : { message: 'Revoked in this process but NOT durable: a restart before a successful write can revive it. Revoke again once the store is writable.' }),
   })
   // The revoke is acknowledged; now cut the principal's connections.

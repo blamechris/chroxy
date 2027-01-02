@@ -63,6 +63,14 @@ describe('principal_admin_result server schema (#9116)', () => {
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, op: 'grant', ok: false, code: 'PRINCIPALS_NOT_ENABLED', message: 'agent principals not yet enabled' }).success, true)
   })
 
+  it('keeps each token file cleanup status and refuses unknown statuses', () => {
+    const base = { type: 'principal_admin_result', requestId: null, op: 'revoke', ok: true }
+    for (const tokenFileRemoval of ['removed', 'absent', 'failed']) {
+      assert.equal(ServerPrincipalAdminResultSchema.parse({ ...base, tokenFileRemoval }).tokenFileRemoval, tokenFileRemoval)
+    }
+    assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, tokenFileRemoval: 'unknown' }).success, false)
+  })
+
   it('accepts audit_unavailable in a listed credential state', () => {
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ type: 'principal_admin_result', requestId: null, op: 'list', ok: true, principals: [{ ...entry, state: 'audit_unavailable' }] }).success, true)
   })

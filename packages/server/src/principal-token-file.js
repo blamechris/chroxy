@@ -7,6 +7,7 @@ import { configDir as activeConfigDir } from './config-dir.js'
 import { readTrustedSecretFile } from './trusted-file-read.js'
 import { PRINCIPAL_TOKEN_PREFIX } from './principal-token.js'
 import { PRINCIPAL_LABEL_PATTERN } from './principal-label.js'
+import { validatePrincipalDisplay } from './principal-display.js'
 
 function refusal(code, message) { return Object.assign(new Error(message), { code }) }
 function sameIdentity(a, b) {
@@ -43,25 +44,31 @@ function ancestorHasIdentity(path, identity) {
 /** A canonical folder list for both confirmation and server admission. Never reflects input in errors. */
 export function validatePrincipalFolders(roots, { configDir = activeConfigDir(), homeDir = homedir(), requireCanonical = false } = {}) {
   if (!Array.isArray(roots) || roots.length > 64) throw refusal('BAD_FOLDERS', 'Name at most 64 folders.')
+  validatePrincipalDisplay(configDir)
+  let canonicalConfig
+  try { canonicalConfig = realpathSync.native(configDir) } catch { throw refusal('FOLDER_MISSING', 'The Chroxy folder identity cannot be read.') }
+  validatePrincipalDisplay(canonicalConfig)
   if (!roots.length) return []
   let home, config, configIdentity
   try {
     home = realpathSync.native(homeDir)
-    config = realpathSync.native(configDir)
+    config = canonicalConfig
     configIdentity = folderIdentity(config)
   } catch { throw refusal('FOLDER_MISSING', 'The home or Chroxy folder identity cannot be read.') }
   return [...new Set(roots.map((root) => {
     if (typeof root !== 'string' || !root || root.length > 1024) throw refusal('BAD_FOLDER', 'A folder path is invalid.')
+    validatePrincipalDisplay(root)
     let path
     try {
       path = realpathSync.native(root)
+      validatePrincipalDisplay(path)
       if (requireCanonical && path !== root) throw refusal('FOLDER_CHANGED', 'A folder changed while you were confirming. Nothing was created. Run the command again.')
       if (!statSync(path).isDirectory()) throw refusal('FOLDER_NOT_DIRECTORY', 'A named path is not a folder.')
       const identity = folderIdentity(path)
       if (path === dirname(path) || ancestorHasIdentity(home, identity)) throw refusal('FOLDER_TOO_BROAD', 'The root, home folder and parents of home cannot be granted.')
       if (ancestorHasIdentity(config, identity) || ancestorHasIdentity(path, configIdentity)) throw refusal('FOLDER_CONFIG', 'Chroxy’s own folder, its contents and folders containing it cannot be granted.')
     } catch (e) {
-      if (['FOLDER_NOT_DIRECTORY', 'FOLDER_TOO_BROAD', 'FOLDER_CONFIG', 'FOLDER_CHANGED'].includes(e.code)) throw e
+      if (['FOLDER_NOT_DIRECTORY', 'FOLDER_TOO_BROAD', 'FOLDER_CONFIG', 'FOLDER_CHANGED', 'INVALID_DISPLAY_CHARACTERS'].includes(e.code)) throw e
       throw refusal('FOLDER_MISSING', 'A named folder is missing or cannot be read.')
     }
     return path
@@ -181,17 +188,23 @@ export function writePrincipalTokenFile(configDir, label, token, store, { sync =
   }
 }
 
-/** Never follow a link, and never delete a newer sign-in's token under a reused label. */
+/** Return removed, absent (no matching file), or failed; never follow links. */
 export function removePrincipalTokenFile(configDir, entry) {
+  let removed = false
   try {
     tokenDirectory(configDir, false)
     const path = principalTokenFilePath(configDir, entry.label)
     const read = readPrincipalTokenFile(path)
-    if (!read.ok && read.code === 'TOKEN_FILE_MISSING') return true
-    if (!read.ok || createHash('sha256').update(read.token).digest('hex') !== entry.tokenHash) return false
+    if (!read.ok && read.code === 'TOKEN_FILE_MISSING') return 'absent'
+    if (!read.ok) return 'failed'
+    if (createHash('sha256').update(read.token).digest('hex') !== entry.tokenHash) return 'absent'
     removeReadFile(path, read.identity)
+    removed = true
     const fd = openSync(dirname(path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try { fsyncSync(fd) } finally { closeSync(fd) }
-    return true
-  } catch { return false }
+    return 'removed'
+  } catch (error) {
+    if (removed) return 'removed'
+    return error.code === 'ENOENT' ? 'absent' : 'failed'
+  }
 }

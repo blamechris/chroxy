@@ -13,7 +13,9 @@ chroxy agent grant --label codex --scope observe --cwd /absolute/project
 Replace the folder with a real project folder. Repeat `--cwd` for more folders
 or use `--session <id>` for particular sessions. The sign-in lasts seven days by
 default; `--days 1` through `--days 7` choose its lifetime. Review the displayed
-folders, sessions and end date, then type the label to confirm.
+folders, sessions and end date, then type the label to confirm. Control or invisible
+characters in folders, session ids or the Chroxy configuration path are refused
+before confirmation. Ordinary non-English names are supported.
 
 Chroxy prints a path such as `/absolute/config/agents/codex.token` and the check
 command. Give the agent that file path. Keep the file owner-only (mode 0600).
@@ -37,7 +39,12 @@ requires a separate user, container or sandbox that cannot read those credential
 To stop access, run `chroxy agent revoke codex`. To pause all agent access, run
 `chroxy agent disable --all`; only an explicit `chroxy agent enable --all` turns
 it back on. Disabling keeps the token file; revoking removes it only if it still
-belongs to that sign-in. Expired or revoked tokens remain refused after restart.
+belongs to that sign-in. A missing file or a newer sign-in with the same label
+does not cause a removal warning. Expired or revoked tokens remain refused after restart.
+
+If creation fails and says a token file remains or could not be checked, delete
+`<label>.token` from the `agents` folder. If the label still shows in
+`chroxy agent list` after a server restart, revoke it.
 
 If check reports a refusal, inspect `chroxy agent list` and `chroxy agent log codex`
 from the owner terminal. If sign-in is disabled on the server, check reports that

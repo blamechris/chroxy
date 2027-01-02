@@ -12,7 +12,9 @@ chroxy agent check --token-file /absolute/config/agents/codex.token --port 45678
 ```
 
 `grant` accepts up to 64 `--cwd` folders and 64 `--session` ids and requires at least one.
-Each session id must name a current session.
+Each session id must name a current session. Folders, session ids and the Chroxy
+configuration path must not contain control or invisible characters. Such input is
+refused before confirmation and checked again by the server; non-English names work.
 `--days` is an integer from 1 to 7 and defaults to 7. Only `--scope observe` is
 available. It displays the real folder paths, sessions and end date, explains what
 can be read and its same-user limit, and asks the person to type the label. There
@@ -20,6 +22,15 @@ is no `--yes` option. It prints the token file's path and a check command, never
 the token. Success repeats the folders returned by the server. The server checks
 folders independently and writes the token file. If a folder is no longer its
 confirmed native real path, `FOLDER_CHANGED` asks you to run the command again.
+
+The store reserves enough bytes for every sign-in to be revoked. `STORE_FULL`
+means wait for old sign-ins to be cleaned up, or name fewer sessions or folders.
+Cleanup runs at startup and once a minute. Expired records are kept until one day
+after expiry; revoked records are kept until both expiry and one day after revocation.
+If creation fails and its token file remains or cannot be checked, the command tells
+you to revoke the label and check the agents folder. A failed rollback write is retried
+by upkeep. Revoke warns about a failed removal, but not a missing file or a newer
+sign-in with the same label. Filesystem refusals include their code, such as `(EACCES)`.
 
 `check` accepts only `--token-file`, optional `--port`, and optional `--json`.
 It signs in using the supplied regular owner-only file and reports the agent's

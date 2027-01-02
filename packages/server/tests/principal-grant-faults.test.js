@@ -160,7 +160,7 @@ it('only the confirmed native path can be granted and success returns that path'
 })
 it('unknown session ids are quoted and printable and create nothing', () => {
   const f = fixture()
-  f.grant({ sessionIds: ['absent\u001b[31m\n"id'] })
+  f.grant({ sessionIds: ['absent"id'] })
   assert.equal(f.sent[0].code, 'SESSION_NOT_FOUND')
   assert.equal(f.sent[0].message, 'No session has the id "absent\\"id".')
   assert.equal(existsSync(f.tokenPath), false)

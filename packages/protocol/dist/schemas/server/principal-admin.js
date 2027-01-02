@@ -46,7 +46,10 @@ export const ServerPrincipalAdminResultSchema = z.object({
     /** `revoke`. */
     principalId: z.string().max(64).optional(),
     alreadyRevoked: z.boolean().optional(),
+    /** No matching token file remains; false when cleanup failed. */
     tokenFileRemoved: z.boolean().optional(),
+    /** File cleanup result for revoke or failed creation. Absent includes a newer sign-in. */
+    tokenFileRemoval: z.enum(['removed', 'absent', 'failed']).optional(),
     /** `revoke`: false when the revoke holds in memory but could not be confirmed on disk. */
     durable: z.boolean().optional(),
     /** `disable` / `enable`: what the switch now says (S11). */

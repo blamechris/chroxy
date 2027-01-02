@@ -55,6 +55,7 @@ export const MAX_PRINCIPAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const PRINCIPAL_RETENTION_MS = 24 * 60 * 60 * 1000
 /** A store is a few KB; a bigger file is not ours. */
 export const MAX_PRINCIPAL_STORE_BYTES = 256 * 1024
+const STORE_FULL_MESSAGE = 'The agent sign-in store is full. Wait for old sign-ins to be cleaned up, or name fewer sessions or folders.'
 const MAX_PRINCIPALS = 256
 const MAX_CONSTRAINT_ENTRIES = 64
 const MAX_CONSTRAINT_LENGTH = 1024
@@ -65,6 +66,10 @@ const PRINCIPAL_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 /** @param {string} token @returns {string} */
 export function hashPrincipalToken(token) {
   return createHash('sha256').update(token, 'utf8').digest('hex')
+}
+
+function serializeStore(principals) {
+  return JSON.stringify({ version: PRINCIPAL_STORE_VERSION, principals }, null, 2) + '\n'
 }
 
 function stringList(value) {
@@ -317,6 +322,7 @@ export class PrincipalStore extends EventEmitter {
   }
 
   _setHealth(health, entries, invalidRaw) {
+    entries = entries.filter(e => !this._revokedInMemory.get(e.principalId)?.creationFailed)
     if (JSON.stringify([...this._entries.values()]) !== JSON.stringify(entries)) this._historyCache = null
     for (const e of entries) this.observeTime(Math.max(e.createdAt, e.revokedAt ?? 0))
     this._health = health
@@ -527,7 +533,11 @@ export class PrincipalStore extends EventEmitter {
     const entry = parsed.entry
     this.refresh()
     if (!this._health.ok || this._invalidRaw.length > 0) return fail('STORE_INVALID', 'The agent sign-in store is damaged. Restore it before creating a sign-in.')
-    if (this._entries.size >= MAX_PRINCIPALS) return fail('STORE_FULL', 'The agent sign-in store is full.')
+    // Reserve the longest revocation timestamp for every record using the disk format.
+    const reserved = [...this._entries.values(), entry].map(e => ({ ...e, revokedAt: Number.MAX_SAFE_INTEGER }))
+    if (this._entries.size >= MAX_PRINCIPALS || Buffer.byteLength(serializeStore(reserved), 'utf8') > MAX_PRINCIPAL_STORE_BYTES) {
+      return fail('STORE_FULL', STORE_FULL_MESSAGE)
+    }
     if (this._entries.has(entry.principalId)) return fail('ID_IN_USE', 'That sign-in identity already exists.')
     if ([...this._entries.values()].some((e) => e.label === entry.label && this._revokedAt(e) === null &&
       (this._reservesLabel(e) || (entry.createdAt < e.expiresAt && e.createdAt < entry.expiresAt)))) {
@@ -550,10 +560,11 @@ export class PrincipalStore extends EventEmitter {
     if (!outcome.durable) {
       // A rename may have happened even when its durability is unconfirmed. Retain a
       // memory tombstone as well as removing the disk entry as far as possible.
-      this._revokedInMemory.set(entry.principalId, { at: this.nextStamp(), expiresAt: entry.expiresAt })
+      this._revokedInMemory.set(entry.principalId, { at: this.nextStamp(), expiresAt: entry.expiresAt, creationFailed: true })
       this._entries.delete(entry.principalId)
+      this._dirtyRevocations = true
       this._persist()
-      return { ok: false, code: 'STORE_WRITE_FAILED', message: 'The sign-in could not be confirmed on disk. No token file was retained.' }
+      return { ok: false, code: 'STORE_WRITE_FAILED', message: 'The sign-in could not be confirmed on disk.' }
     }
     this.observeTime(entry.createdAt)
     this.emit('change')
@@ -590,9 +601,10 @@ export class PrincipalStore extends EventEmitter {
     this._dirtyRevocations = true
     // Persist even when already revoked in memory: an earlier persist may have failed.
     const outcome = this._persist()
-    const tokenFileRemoved = removePrincipalTokenFile(dirname(this.path), target)
+    const tokenFileRemoval = removePrincipalTokenFile(dirname(this.path), target)
+    const tokenFileRemoved = tokenFileRemoval !== 'failed'
     this.emit('change')
-    return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error, tokenFileRemoved }
+    return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error, tokenFileRemoved, tokenFileRemoval }
   }
 
   _persist() {
@@ -600,7 +612,7 @@ export class PrincipalStore extends EventEmitter {
       ...[...this._entries.values()].map((e) => ({ ...e, revokedAt: this._revokedAt(e) })),
       ...this._invalidRaw,
     ]
-    const text = JSON.stringify({ version: PRINCIPAL_STORE_VERSION, principals }, null, 2) + '\n'
+    const text = serializeStore(principals)
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
       const r = this._writeDurable(this.path, text)

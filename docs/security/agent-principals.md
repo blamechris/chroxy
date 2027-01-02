@@ -165,6 +165,18 @@ so presenting an agent token has no effect.
   expiry. A tombstone for a record cleared from the store retires one day after its
   original absolute expiry; a reintroduced expired record remains expired. Cleanup stops
   on daemon shutdown.
+- **Creation capacity:** before publishing a token file, admission measures the UTF-8
+  bytes of the same JSON format used to persist the store, reserving the longest
+  `revokedAt` value for every record. `STORE_FULL` asks the owner to wait for old
+  sign-ins to be cleaned up, or name fewer sessions or folders. Existing sign-ins
+  keep their state. A failed creation is omitted from memory and rollback writes
+  are retried by upkeep until confirmed. If token-file removal fails, the reply
+  tells the owner to revoke the label and check the agents folder. Removal reports
+  removed, absent (including a newer sign-in with the same label), or failed.
+- **Confirmed scope:** the CLI and server refuse control or invisible characters
+  in folder paths, session ids and the Chroxy configuration path, including resolved
+  paths. Accepted folder paths and session ids are shown without removing characters;
+  ordinary non-English names are supported.
 - **Label reuse:** expired and revoked records do not reserve a label and cannot select
   or cancel a current grant by label. Two unrevoked, unexpired entries sharing a label
   are both refused on load; inserting a second is an error. A disabled but otherwise

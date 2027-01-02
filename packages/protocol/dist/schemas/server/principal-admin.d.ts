@@ -78,6 +78,11 @@ export declare const ServerPrincipalAdminResultSchema: z.ZodObject<{
     principalId: z.ZodOptional<z.ZodString>;
     alreadyRevoked: z.ZodOptional<z.ZodBoolean>;
     tokenFileRemoved: z.ZodOptional<z.ZodBoolean>;
+    tokenFileRemoval: z.ZodOptional<z.ZodEnum<{
+        failed: "failed";
+        removed: "removed";
+        absent: "absent";
+    }>>;
     durable: z.ZodOptional<z.ZodBoolean>;
     disabled: z.ZodOptional<z.ZodObject<{
         all: z.ZodBoolean;

@@ -24,6 +24,7 @@ import { resolveFileLoggingConfig } from '../logger.js'
 import { LIVENESS_UNVERIFIED_MESSAGE } from './connection-state.js'
 import { readPrincipalAuditLog, printableAuditField, PRINCIPAL_LOG_DEFAULT_LIMIT, PRINCIPAL_LOG_MAX_LIMIT } from '../principal-audit-reader.js'
 import { resolvePrincipalCheckConnection } from './principal-check-connection.js'
+import { validatePrincipalDisplay } from '../principal-display.js'
 
 const out = (s) => process.stdout.write(`${s}\n`)
 const err = (s) => process.stderr.write(`${s}\n`)
@@ -100,6 +101,22 @@ const refusalMessages = {
   connection_limit: 'This agent has too many open connections.',
   rate_limited: 'Agent sign-in attempts are temporarily limited. Try again later.',
   PRINCIPAL_CONNECTION_LIMIT: 'This agent has too many open connections.',
+  STORE_WRITE_FAILED: 'The sign-in could not be confirmed on disk.',
+  STORE_FULL: 'The agent sign-in store is full. Wait for old sign-ins to be cleaned up, or name fewer sessions or folders.',
+  NOT_AUTHORIZED: 'Managing agent sign-ins requires the owner token from this machine.',
+  UNAVAILABLE: 'The agent sign-in store is unavailable on this server.',
+  GRANT_FAILED: 'The sign-in request could not be validated.',
+  BAD_LABEL: 'Use a label with 1 to 32 lowercase letters, digits, underscores or hyphens.',
+  BAD_ENTRY: 'The sign-in entry is invalid.',
+  BAD_CONSTRAINTS: 'Name at least one valid session id or folder, with at most 64 of each.',
+  BAD_TTL: 'The sign-in lifetime must be a positive duration.',
+  TTL_TOO_LONG: 'The sign-in lifetime cannot exceed 7 days.',
+  ID_IN_USE: 'That sign-in identity already exists.',
+  INVALID_DISPLAY_CHARACTERS: 'Folders, session ids and the Chroxy configuration path must not contain control or invisible characters.',
+  SESSION_NOT_FOUND: 'A named session does not exist. Check its id and try again.',
+  TOKEN_FILE_MISSING: 'The token file is missing.',
+  TOKEN_FILE_UNREADABLE: 'The token file cannot be read safely.',
+  TOKEN_FILE_CHANGED: 'The token file changed. Check the agents folder before trying again.',
   STORE_INVALID: 'The agent sign-in store is damaged or cannot be trusted.',
   store_invalid: 'The agent sign-in store is damaged or cannot be trusted.',
   DUPLICATE_LABEL: 'A live or overlapping agent sign-in already has this label.',
@@ -123,7 +140,9 @@ const refusalMessages = {
 }
 
 function refusedMessage(code) {
-  return refusalMessages[code] || 'Agent sign-in request refused.'
+  return refusalMessages[code] || (/^E[A-Z0-9]+$/.test(code)
+    ? `The sign-in request could not access its files. Check folder permissions and available disk space. (${code})`
+    : 'Agent sign-in request refused.')
 }
 
 export async function runAgentGrant(options = {}, deps = {}) {
@@ -141,6 +160,7 @@ export async function runAgentGrant(options = {}, deps = {}) {
   if (sessionIds.some(id => typeof id !== 'string' || !id || id.length > 128)) return refuse('bad_args', 'Each session id must be a nonempty string of at most 128 characters.')
   if (!repeated(options.cwd).length && !sessionIds.length) return refuse('bad_args', 'Name at least one --cwd folder or --session id.')
   if (options.yes !== undefined || options.ttl !== undefined) return refuse('bad_args', 'Use --days and confirm the label in a terminal. Automatic confirmation is unavailable.')
+  try { for (const id of sessionIds) validatePrincipalDisplay(id) } catch (error) { return refuse(error.code, refusedMessage(error.code)) }
   const input = deps.stdin || process.stdin
   const output = deps.stdout || process.stdout
   if (!input.isTTY || !output.isTTY) return refuse('interactive_required', 'Creating an agent sign-in requires an interactive terminal and typing its label.')
@@ -151,8 +171,8 @@ export async function runAgentGrant(options = {}, deps = {}) {
   }
   const ttlMs = days * 86400000
   w(`New agent sign-in: ${options.label}\nLevel: Watch (observe)\nFolders:`)
-  for (const root of cwdRoots) w(`  ${printableAuditField(root)}`)
-  w(`Sessions: ${sessionIds.length ? sessionIds.map(printableAuditField).join(', ') : '(folders only)'}`)
+  for (const root of cwdRoots) w(`  ${root}`)
+  w(`Sessions: ${sessionIds.length ? sessionIds.join(', ') : '(folders only)'}`)
   w(`Ends: ${formatWhen((deps.now || Date.now)() + ttlMs)}`)
   w('It can read those sessions\' replies and tool results, which can include file contents.')
   w('It limits an agent that follows the rules, and does not stop a program running as this user.')
@@ -171,12 +191,17 @@ export async function runAgentGrant(options = {}, deps = {}) {
     return { ok: false, reason: result.reason }
   }
   const reply = result.reply
-  if (reply.ok !== true) return refuse(reply.code || 'refused', reply.code === 'SESSION_NOT_FOUND' ? printableAuditField(reply.message) : refusedMessage(reply.code))
+  if (reply.ok !== true) {
+    const reason = reply.code === 'SESSION_NOT_FOUND' && typeof reply.message === 'string' ? printableAuditField(reply.message) : refusedMessage(reply.code)
+    const cleanup = reply.tokenFileRemoval === 'failed'
+      ? ` The token file remains or could not be checked. Delete ${options.label}.token from the agents folder. If the label still shows in chroxy agent list after a server restart, revoke it.` : ''
+    return refuse(reply.code || 'refused', reason + cleanup)
+  }
   if (typeof reply.tokenFile !== 'string' || !Number.isFinite(reply.expiresAt) || !Array.isArray(reply.cwdRoots)) return refuse('invalid_reply', 'The server did not confirm a token file and folders. Check agent list before trying again.')
   const tokenFile = printableAuditField(reply.tokenFile)
   w(`Token file: ${tokenFile}`)
   w('Granted folders:')
-  for (const root of reply.cwdRoots) w(`  ${printableAuditField(root)}`)
+  for (const root of reply.cwdRoots) w(`  ${root}`)
   w(`Ends: ${formatWhen(reply.expiresAt)}`)
   w(`Check this sign-in: chroxy agent check --token-file '${tokenFile.replaceAll("'", "'\\''")}'`)
   return { ok: true, tokenFile: reply.tokenFile, expiresAt: reply.expiresAt }
@@ -315,6 +340,8 @@ export async function runAgentRevoke(target, _options = {}, deps = {}) {
   const reply = result.reply
   if (reply.ok !== true) { e(`Revoke refused: ${reply.message || reply.code}`); return { ok: false, reply } }
   if (reply.tokenFileRemoved === false) e('The sign-in was revoked, but its token file could not be removed. Check the agents folder.')
+  else if (reply.tokenFileRemoval === 'removed') w('Token file removed.')
+  else if (reply.tokenFileRemoval === 'absent') w('No token file for this sign-in needed removal.')
   if (reply.durable === false) {
     e(`${reply.message || 'Revoked, but NOT durable: revoke again once the principal store is writable.'}`)
     return { ok: false, reply, reason: 'not_durable' }
