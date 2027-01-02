@@ -24,6 +24,7 @@
  * runs at a time per connection (a second is refused `WAIT_IN_PROGRESS`).
  */
 import { randomUUID } from 'node:crypto'
+import { redactPublicText } from './client.js'
 
 /** Upper bound for `chroxy_wait_events`' `timeoutMs` (the issue's 60 s). */
 export const MAX_WAIT_EVENTS_MS = 60_000
@@ -274,7 +275,8 @@ export class PrincipalObserver {
       : [...new Set([...given.keys()].filter(id => visible.has(id)).concat([...visible]))]
     const sessionIds = candidates.slice(0, MAX_SESSION_IDS)
     const extras = {
-      ...(unavailable.length ? { unavailable } : {}),
+      // These ids are the caller's own text, which may be its token by mistake.
+      ...(unavailable.length ? { unavailable: unavailable.map(id => redactPublicText(id, this._client._token)) } : {}),
       ...(!opts.sessionIds && (roster.truncated || candidates.length > MAX_SESSION_IDS) ? { sessionsTruncated: true } : {}),
     }
     const cursors = new Map(sessionIds.map(id => [id, given.get(id)]))
@@ -309,7 +311,10 @@ export class PrincipalObserver {
     }
     const hasCaptured = () => endedGaps.size > 0 || otherGaps.length > 0
 
+    // Sessions whose events the last read left out because the limit ran out.
+    const withheld = new Set()
     const readAll = async (targets = sessionIds) => {
+      withheld.clear()
       const events = []
       const pageGaps = []
       let more = false
@@ -335,7 +340,10 @@ export class PrincipalObserver {
         if (share > 0 || page.events.length === 0) {
           if (page._daemonCursor) cursors.set(sid, page._daemonCursor)
           events.push(...page.events)
-        } else if (page.events.length) more = true
+        } else {
+          withheld.add(sid)
+          more = true
+        }
         if (page.more) more = true
         if (page.gap) pageGaps.push({ sessionId: sid, ...page.gap })
       }
@@ -381,10 +389,15 @@ export class PrincipalObserver {
       dirty.add(msg.sessionId)
       if (msg.type === 'principal_gap') capture(msg.sessionId, msg)
     }
-    const readDirty = () => {
-      const targets = sessionIds.filter(sid => dirty.has(sid))
-      for (const sid of targets) dirty.delete(sid)
-      return readAll(targets)
+    const readDirty = async () => {
+      for (;;) {
+        const targets = sessionIds.filter(sid => dirty.has(sid))
+        for (const sid of targets) dirty.delete(sid)
+        const read = await readAll(targets)
+        for (const sid of withheld) dirty.add(sid)
+        // The sessions that got the whole limit may all have been empty.
+        if (isNews(read) || withheld.size === 0 || now() >= deadline) return read
+      }
     }
     const arm = () => {
       const b = this._client.waitForMessage(rings, Math.max(0, deadline - now()), { signal })

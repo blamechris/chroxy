@@ -18,6 +18,7 @@ import { WsServer as _WsServer } from '../../src/ws-server.js'
 import { setLogListener } from '../../src/logger.js'
 import { PrincipalJournal } from '../../src/principal-journal.js'
 import { createAgentControlMcpServer } from '../../src/agent-control/mcp-server.js'
+import { encodeCursor } from '../../src/agent-control/principal-observer.js'
 import { createMockSessionManager } from '../test-helpers.js'
 import { tempPrincipalDir } from '../helpers/principal-store-fixture.js'
 import { PrincipalStore, buildPrincipalEntry, hashPrincipalToken } from '../../src/principal-store.js'
@@ -285,6 +286,29 @@ describe('agent-control --principal over a real encrypted server', { skip: proce
     assert.equal(reply.structuredContent.code, 'RATE_LIMITED')
     assert.ok(reply.structuredContent.retryAfterMs > 0)
     assert.equal(client._pendingRequests.size, 0)
+  })
+
+  it('a reconnect inside the message limit says so at once, with the delay', async () => {
+    const { call, clientManager } = await boot()
+    await call('chroxy_list_sessions')
+    await (await clientManager.get()).close()
+    fillMessageLimit()
+    const startedAt = Date.now()
+    const reply = await call('chroxy_list_sessions')
+    assert.equal(reply.structuredContent.code, 'RATE_LIMITED')
+    assert.ok(reply.structuredContent.retryAfterMs > 0)
+    assert.ok(Date.now() - startedAt < 5000, 'not after the connect timeout')
+  })
+
+  it('a token passed as a session id is not repeated in a successful wait', async () => {
+    const { call, token } = await boot()
+    const reply = await call('chroxy_wait_events', { sessionIds: ['sess-1', token], timeoutMs: 0 })
+    assert.equal(reply.isError, undefined)
+    assert.equal(reply.structuredContent.unavailable.length, 1)
+    const viaCursor = await call('chroxy_wait_events', { cursors: [encodeCursor({ sessionId: token, journalId: 'j', seq: 0 })], timeoutMs: 0 })
+    assert.equal(viaCursor.isError, undefined)
+    assert.equal(viaCursor.structuredContent.unavailable.length, 1)
+    for (const r of [reply, viaCursor]) assert.equal(JSON.stringify(r).includes(token), false)
   })
 
   for (const retry of [true, false]) it(`ends a rate-limited unsubscribe by ${retry ? 'retrying after the limit' : 'closing within the call budget'}`, async () => {

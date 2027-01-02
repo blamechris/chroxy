@@ -1802,6 +1802,10 @@ export class AgentControlClient extends EventEmitter {
         if (this._preReadyBuffer.length >= MAX_PRE_READY_BUFFER) this._preReadyBuffer.shift()
         this._preReadyBuffer.push({ msg, authenticated })
       }
+      if (this.principal && msg.type === 'rate_limited') {
+        this._abortHandshakeWaiters(this._principalRateLimit(msg))
+        return
+      }
       this.emit('_handshake', msg)
       return
     }
@@ -1811,6 +1815,13 @@ export class AgentControlClient extends EventEmitter {
     // message reaching this point is as authenticated as the connection is.
     this._trackPermissionObservation(msg)
     this._processReadyMessage(msg)
+  }
+
+  /** The error for the daemon's `rate_limited` frame; also records when to try again. */
+  _principalRateLimit(msg) {
+    const retryAfterMs = Number.isFinite(msg.retryAfterMs) && msg.retryAfterMs >= 0 ? msg.retryAfterMs : 60_000
+    this._principalRetryAt = Date.now() + retryAfterMs
+    return Object.assign(new Error('Chroxy message limit reached. Retry after the indicated delay.'), { code: 'RATE_LIMITED', retryAfterMs })
   }
 
   /**
@@ -1832,11 +1843,9 @@ export class AgentControlClient extends EventEmitter {
   _processReadyMessage(rawMsg) {
     const msg = this._redactMessageDeep(rawMsg)
     if (this.principal && msg.type === 'rate_limited') {
-      const retryAfterMs = Number.isFinite(msg.retryAfterMs) && msg.retryAfterMs >= 0 ? msg.retryAfterMs : 60_000
-      this._principalRetryAt = Date.now() + retryAfterMs
       // The daemon supplies no requestId. No outstanding request can safely assume
       // it was admitted; settle all of them, including a blocked doorbell, at once.
-      this._rejectAllPending(Object.assign(new Error('Chroxy message limit reached. Retry after the indicated delay.'), { code: 'RATE_LIMITED', retryAfterMs }))
+      this._rejectAllPending(this._principalRateLimit(msg))
     }
     if (msg.type === 'input_ack' && typeof msg.clientMessageId === 'string') {
       const key = this._inputAckKey(msg.sessionId, msg.clientMessageId)
@@ -2039,6 +2048,7 @@ export class AgentControlClient extends EventEmitter {
     safe.name = redactPublicText(err?.name || 'Error', this._token)
     if (typeof err?.code === 'string') safe.code = redactPublicText(err.code, this._token)
     else if (typeof err?.code === 'number') safe.code = err.code
+    if (Number.isFinite(err?.retryAfterMs)) safe.retryAfterMs = err.retryAfterMs
     if (typeof err?.stack === 'string') safe.stack = redactPublicText(err.stack, this._token)
     return safe
   }

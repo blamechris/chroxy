@@ -481,6 +481,19 @@ describe('PrincipalObserver.waitEvents', () => {
     assert.equal(client.listenerCount(), 0, 'no listener outlives the wait')
   })
 
+  it('a session left out by the limit is read next when the others turn out empty', async () => {
+    let reads = 0
+    const client = scriptedClient({
+      pages: { b: () => ({ type: 'principal_events_page', journalId: 'j1', events: reads++ ? [ev(1)] : [], headSeq: 1, cursor: { sessionId: 'b', journalId: 'j1', seq: reads > 1 ? 1 : 0 }, more: false }) },
+      subscribeReply: { type: 'principal_subscribed', sessions: ['a', 'b'].map(sessionId => ({ sessionId, journalId: 'j1', headSeq: 1 })) },
+    })
+    const observer = new PrincipalObserver(client)
+    observer._fairOffset = 1 // the read after subscribing gives the whole limit to 'a'
+    const r = await observer.waitEvents({ timeoutMs: 1000, limit: 1 })
+    assert.equal(r.timedOut, false)
+    assert.deepEqual(r.events.map(e => e.seq), [1])
+  })
+
   it('times out with no events, cursor kept, and unsubscribes', async () => {
     const client = scriptedClient()
     const cursor = encodeCursor({ sessionId: 'a', journalId: 'j1', seq: 5 })
