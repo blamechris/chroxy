@@ -829,7 +829,7 @@ export class Supervisor extends EventEmitter {
         // Deploy crash detection
         if (deployAttempt && this._deployAttempt === deployAttempt) {
           deployAttempt.failures++
-          this._log.error(`Deploy crash detected (${deployAttempt.failures}/${deployAttempt.noEarlierVersion ? this._maxRestarts : MAX_DEPLOY_FAILURES}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
+          this._log.error(`Deploy crash detected (${deployAttempt.failures}${deployAttempt.noEarlierVersion ? '' : `/${MAX_DEPLOY_FAILURES}`}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
 
           if (deployAttempt.failures >= MAX_DEPLOY_FAILURES && !deployAttempt.noEarlierVersion) {
             this._log.error('Max deploy failures reached, attempting rollback')

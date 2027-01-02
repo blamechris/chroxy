@@ -94,7 +94,7 @@ async function recordRunningCommit(supervisorPid, knownGoodFile) {
       const age = Date.now() - Date.parse(running.startedAt)
       if (age >= RAN_WELL_MS) {
         recorded = resolveCommit(running.commit)
-        why = 'its commit is not in this repository'
+        why = isGitShaRef(running.commit) ? 'git could not find or check its commit here' : 'it did not report its commit'
       } else why = Number.isNaN(age) ? 'it did not report when it started' : 'it has not been up for 60 seconds'
     }
     if (recorded) {
