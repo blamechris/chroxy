@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, promises as fsPromises } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
@@ -297,18 +297,15 @@ describe('a replay never brings back a follow-up the person cancelled by hand (#
 })
 
 describe('test cleanup (#10216)', () => {
-  it('waits for a pending async state write before allowing the temp directory to be removed', async () => {
+  it('waits for a pending async state write before allowing the temp directory to be removed', { timeout: 5000 }, async () => {
     const mgr = new SessionManager({ skipPreflight: true, stateFilePath: tmpStateFile() })
     const gate = Promise.withResolvers()
     const started = Promise.withResolvers()
-    mgr._persistence._asyncWriteOptions = { _fs: {
-      ...fsPromises,
-      async writeFile(...args) {
-        started.resolve()
-        await gate.promise
-        return fsPromises.writeFile(...args)
-      },
-    } }
+    const writer = mgr._persistence._writer
+    mgr._persistence._writer = (request) => {
+      started.resolve()
+      return gate.promise.then(() => writer(request))
+    }
     let cleanedUp = false
     let cleanup
     try {

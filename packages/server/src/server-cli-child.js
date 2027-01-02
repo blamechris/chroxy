@@ -14,6 +14,7 @@
  *   { type: 'drain', timeout } — Drain in-flight work, serialize state, then ack
  */
 import { exitAfterPreviewCleanup } from './server-cli/preview-shutdown.js'
+import { awaitFinalStateWrite, FINAL_STATE_WRITE_TIMEOUT_MS, CRASH_STATE_WRITE_TIMEOUT_MS } from './server-cli/final-state-write.js'
 import { existsSync, readFileSync } from 'fs'
 import { isEntryPoint } from './utils/is-entry-point.js'
 import { API_TOKEN_EXPLICIT, mergeConfig } from './config.js'
@@ -64,13 +65,11 @@ let _wsServer = null
 // Guards the flush/exit sequence so a crash arriving during an IPC shutdown
 // (or vice-versa) doesn't double-run it.
 let _shuttingDown = false
+let _exitCode = 0
+let _crashExitPending = false
 
 /**
- * Persist + tear down before the child exits. Mirrors the foreground handler in
- * server-cli.js (#3697): broadcast the shutdown, serialize session state to disk
- * BEFORE destroying anything (losing the user's restored state on stop/crash is
- * worse than risking a partial write), then destroyAll() (idempotent — it
- * serializes again and sets _destroying so late persists no-op) and close the WS.
+ * Wait for the one final snapshot before closing sockets and exiting.
  *
  * Exported (no process.exit) so it can be unit-tested with fakes. #5308 / WP-0.2.
  *
@@ -79,20 +78,12 @@ let _shuttingDown = false
  * @param {string} reason — broadcastShutdown reason ('shutdown' | 'crash')
  * @param {object} [logger]
  */
-export function flushAndDestroy(sessionManager, wsServer, reason, logger = log) {
+export async function flushAndDestroy(sessionManager, wsServer, reason, logger = log) {
   try { if (wsServer) wsServer.broadcastShutdown(reason, 0) } catch {}
-  try {
-    if (sessionManager) sessionManager.serializeState()
-  } catch (err) {
-    logger.error(`Failed to serialize session state before ${reason}: ${err?.stack || err}`)
-  }
-  // Isolate each teardown step so one failure can't abort the rest, but log it —
-  // a throw here during a crash/shutdown is exactly when observability matters.
-  try {
-    if (sessionManager) sessionManager.destroyAll()
-  } catch (err) {
-    logger.error(`Failed to destroy sessions during ${reason}: ${err?.stack || err}`)
-  }
+  await awaitFinalStateWrite(sessionManager, {
+    timeoutMs: reason === 'crash' ? CRASH_STATE_WRITE_TIMEOUT_MS : FINAL_STATE_WRITE_TIMEOUT_MS,
+    log: logger,
+  })
   try {
     if (wsServer) wsServer.close()
   } catch (err) {
@@ -102,15 +93,23 @@ export function flushAndDestroy(sessionManager, wsServer, reason, logger = log) 
 
 // Flush state, then exit. Idempotent via _shuttingDown. The 100ms defer lets the
 // broadcastShutdown frame + socket close flush before the process goes away.
-function gracefulExit(code, reason) {
-  // Idempotent: the first call already armed the exit timer below, so a second
-  // path firing during the 100ms window (e.g. a crash mid-shutdown) just returns
-  // — the in-flight timer guarantees the process exits.
-  if (_shuttingDown) return
+async function gracefulExit(code, reason) {
+  _exitCode = Math.max(_exitCode, code)
+  if (reason === 'crash') {
+    if (_crashExitPending) return
+    _crashExitPending = true
+  }
+  if (_shuttingDown) {
+    if (reason !== 'crash') return
+    // Reuse the existing final request with the shorter crash wait.
+    await awaitFinalStateWrite(_sessionManager, { timeoutMs: CRASH_STATE_WRITE_TIMEOUT_MS, log })
+    exitAfterPreviewCleanup(_wsServer, { exit: () => process.exit(_exitCode), ceilingMs: 1000, log })
+    return
+  }
   _shuttingDown = true
-  flushAndDestroy(_sessionManager, _wsServer, reason, log)
+  await flushAndDestroy(_sessionManager, _wsServer, reason, log)
   // 100ms defer lets the broadcastShutdown frame + socket close flush first.
-  exitAfterPreviewCleanup(_wsServer, { exit: () => process.exit(code), log })
+  exitAfterPreviewCleanup(_wsServer, { exit: () => process.exit(_exitCode), ceilingMs: 1000, log })
 }
 
 async function main() {
@@ -144,42 +143,39 @@ async function main() {
  * 1. Broadcast server_shutdown to connected clients (reason + ETA)
  * 2. Set draining flag on WsServer (reject new input)
  * 3. Wait for all sessions to idle
- * 4. Serialize session state to disk
+ * 4. Await the final state write and destroy sessions
  * 5. Send drain_complete back to supervisor
  */
-async function handleDrain(timeout) {
+export async function handleDrain(timeout, {
+  sessionManager = _sessionManager,
+  wsServer = _wsServer,
+  send = process.send?.bind(process),
+} = {}) {
   log.info(`Drain requested (timeout: ${timeout}ms)`)
 
   // Broadcast structured shutdown event before draining
   // ETA: drain timeout (~30s) + ~5s for child startup
-  if (_wsServer) {
-    _wsServer.broadcastShutdown('restart', timeout + 5000)
-    _wsServer.setDraining(true)
+  if (wsServer) {
+    wsServer.broadcastShutdown('restart', timeout + 5000)
+    wsServer.setDraining(true)
   }
 
   // Wait for busy sessions to idle
-  if (_sessionManager) {
-    const deadline = Date.now() + timeout - 2000 // Leave 2s buffer for serialization
-    while (!_sessionManager.allIdle() && Date.now() < deadline) {
+  if (sessionManager) {
+    const deadline = Date.now() + timeout - FINAL_STATE_WRITE_TIMEOUT_MS - 500
+    while (!sessionManager.allIdle() && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 500))
     }
 
-    if (!_sessionManager.allIdle()) {
+    if (!sessionManager.allIdle()) {
       log.warn('Drain timeout reached with sessions still busy, proceeding anyway')
     }
 
-    // Serialize session state
-    try {
-      _sessionManager.serializeState()
-    } catch (err) {
-      log.error(`Failed to serialize state: ${err.message}`)
-    }
+    await awaitFinalStateWrite(sessionManager, { log })
   }
 
   // Ack drain complete
-  if (process.send) {
-    process.send({ type: 'drain_complete' })
-  }
+  send?.({ type: 'drain_complete' })
 }
 
 // Only wire process-global handlers + run main() when this file is the forked
@@ -212,10 +208,7 @@ if (isModuleEntryPoint) {
     })
   }
 
-  // #5308 (WP-0.2) — crash handlers previously called destroyAll() (which does
-  // serialize internally) but omitted the explicit pre-destroy serializeState the
-  // foreground handler runs. gracefulExit() now serializes BEFORE destroyAll for
-  // parity with server-cli.js, isolating a serialize failure from teardown.
+  // Crash and requested shutdown both use the single final write.
   process.on('uncaughtException', (err) => {
     log.error(`Uncaught exception: ${err?.stack || err}`)
     gracefulExit(1, 'crash')

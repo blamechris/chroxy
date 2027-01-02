@@ -113,7 +113,7 @@ for (const seeded of [false, true]) {
       claimContinuationSeed: () => owed ? { token: 'seed', item: { text: 'history' } } : null,
       settleContinuationSeed: (_id, _token, consumed) => { if (consumed) owed = false },
     }
-    const outcome = sendWithContinuationSeed({ sessionManager: manager, sessionId: 's1', session: h.session,
+    const outcome = await sendWithContinuationSeed({ sessionManager: manager, sessionId: 's1', session: h.session,
       text: 'B', buildText: item => item ? 'history\n\nB' : 'B', sendOptions: { clientMessageId: 'B' } })
     await outcome.result
     h.session._failTurn('local timeout')

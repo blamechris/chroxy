@@ -47,7 +47,7 @@ class FakeSession extends BaseSession {
   }
 }
 
-const tick = () => new Promise((resolve) => process.nextTick(resolve))
+const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 describe('outgoing-message queue (#5936)', () => {
   describe('enqueue while busy', () => {
@@ -754,7 +754,7 @@ describe('continuation seed rides the item that is written, not the one queued (
     assert.equal('position' in wire(frames[1]), false)
   })
 
-  it('a send that throws synchronously at the flush returns the claim', () => {
+  it('a send that throws synchronously at the flush returns the claim', async () => {
     const log = []
     const s = busyWith({ continuationSeed: seedOptions(log) })
     s.sendMessage = () => { throw new Error('write failed') }
@@ -768,7 +768,7 @@ describe('continuation seed rides the item that is written, not the one queued (
       process.nextTick = realNextTick
     }
     assert.equal(deferred.length, 1)
-    assert.throws(() => deferred[0](), /write failed/)
+    await assert.doesNotReject(deferred[0](), 'deferred dispatch observes the provider failure')
     assert.deepEqual(log, ['release', 'attach', 'release-flush'])
     assert.deepEqual(s.getQueuedFollowUps(), [], 'a throwing dispatch must retire its recovery entry (#10160)')
     assert.equal(s.getOutgoingQueueSnapshot().recentlyDequeued.at(-1).reason, 'cancelled')

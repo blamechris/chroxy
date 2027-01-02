@@ -53,6 +53,37 @@ function build(overrides = {}) {
 const tick = () => new Promise((r) => setTimeout(r, 10))
 
 describe('ServerOrchestrator — graceful shutdown order (SIGTERM)', () => {
+  it('starts the final write before awaiting a stalled orchestration disposal and exits within 5s', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let acknowledge
+    const { orchestrator, seq, exits } = build({
+      orchestrationManager: { dispose: () => new Promise(() => {}) },
+      sessionManager: { destroyAll() {
+        seq.push(['destroyAll'])
+        return new Promise(resolve => { acknowledge = resolve })
+      } },
+    })
+    const pending = orchestrator.shutdown('SIGTERM')
+    assert.ok(seq.some(entry => entry[0] === 'destroyAll'))
+    assert.deepEqual(exits, [])
+    acknowledge(true)
+    t.mock.timers.tick(4500)
+    await pending
+    assert.deepEqual(exits, [0])
+  })
+
+  it('waits for the final acknowledgement before socket cleanup', async () => {
+    let acknowledge
+    const { orchestrator, seq } = build({
+      sessionManager: { destroyAll() { return new Promise(resolve => { acknowledge = resolve }) } },
+    })
+    const pending = orchestrator.shutdown('SIGTERM')
+    assert.ok(!seq.some(entry => entry[0] === 'wsServer.close'))
+    acknowledge(true)
+    await pending
+    assert.ok(seq.some(entry => entry[0] === 'wsServer.close'))
+  })
+
   it('runs the full teardown sequence in order, ending in exit(0)', async () => {
     const { orchestrator, seq } = build({ getWorktreeReapTimer: () => 'TIMER' })
     await orchestrator.shutdown('SIGTERM')
@@ -61,7 +92,6 @@ describe('ServerOrchestrator — graceful shutdown order (SIGTERM)', () => {
       'mdns.stop',
       'bonjour.destroy',
       'token.destroy',
-      'serializeState',
       'destroyAll',
       'wsServer.close',
       // After the sockets are closed: destroying it earlier makes live connections'
@@ -92,11 +122,10 @@ describe('ServerOrchestrator — graceful shutdown order (SIGTERM)', () => {
     assert.deepEqual(cleared, ['LATE'], 'the late-assigned timer is cleared (getter, not captured value)')
   })
 
-  it('a serializeState throw is caught — teardown continues to exit(0)', async () => {
+  it('a failed final write is caught — teardown continues to exit(0)', async () => {
     const { orchestrator, seq } = build({
       sessionManager: {
-        serializeState: () => { seq.push(['serializeState']); throw new Error('disk full') },
-        destroyAll: () => seq.push(['destroyAll']),
+        destroyAll: () => { seq.push(['destroyAll']); throw new Error('disk full') },
       },
     })
     await orchestrator.shutdown('SIGTERM')
@@ -161,6 +190,22 @@ describe('ServerOrchestrator — pattern matcher teardown', () => {
 })
 
 describe('ServerOrchestrator — crash handlers (onFatal)', () => {
+  it('a crash during shutdown waits for the existing final write', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let acknowledge
+    const finalWrite = new Promise(resolve => { acknowledge = resolve })
+    const { orchestrator, exits } = build({ sessionManager: { destroyAll: () => finalWrite } })
+    const shutdown = orchestrator.shutdown('SIGTERM')
+    const crash = orchestrator._onFatal('Unhandled rejection', new Error('late'))
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+    t.mock.timers.tick(1)
+    assert.deepEqual(exits, [], 'the crash must not exit while its final acknowledgement is pending')
+    acknowledge({ result: 'published' })
+    await shutdown
+    await crash
+    assert.ok(exits.includes(1), 'normal shutdown preserves the crash exit code')
+  })
+
   it('uncaughtException (not during shutdown) runs emergencyCleanupSync then exit(1)', async () => {
     const { orchestrator, seq, cleanups } = build()
     orchestrator._onFatal('Uncaught exception', new Error('boom'))
@@ -223,7 +268,7 @@ describe('ServerOrchestrator — install', () => {
       addedHup[0]() // simulate the signal
       await tick()
       // The graceful path ran: state was serialized before exit (not a hard kill).
-      assert.ok(seq.some((e) => e[0] === 'serializeState'), 'serializeState ran on SIGHUP')
+      assert.ok(seq.some((e) => e[0] === 'destroyAll'), 'final write ran on SIGHUP')
       assert.deepEqual(seq.at(-1), ['exit', 0], 'exited cleanly after the flush')
     } finally {
       for (const s of signals) {

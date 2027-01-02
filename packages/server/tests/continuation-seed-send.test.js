@@ -20,9 +20,9 @@ function seedStore() {
 }
 
 describe('sendWithContinuationSeed settle rules (#10116)', () => {
-  it('a provider that queues the seeded text itself (claim still held) consumes the seed', () => {
+  it('a provider that queues the seeded text itself (claim still held) consumes the seed', async () => {
     const store = seedStore()
-    sendWithContinuationSeed({
+    await sendWithContinuationSeed({
       sessionManager: store.sessionManager,
       sessionId: 's1',
       session: { sendMessage: (_p, _a, opts) => { opts.onInputAdmission({ status: 'queued', delivery: 'queued' }) } },
@@ -32,11 +32,11 @@ describe('sendWithContinuationSeed settle rules (#10116)', () => {
     assert.deepEqual(store.settles, [['t1', true]], 'consumed, never returned to be sent again')
   })
 
-  it('a flush\'s release returns only the claim that flush took', () => {
+  it('a flush\'s release returns only the claim that flush took', async () => {
     const store = seedStore()
     let seed = null
     let admit = null
-    sendWithContinuationSeed({
+    await sendWithContinuationSeed({
       sessionManager: store.sessionManager,
       sessionId: 's1',
       // A provider that holds the input and flushes it later (the shared queue).
@@ -45,9 +45,9 @@ describe('sendWithContinuationSeed settle rules (#10116)', () => {
       buildText: (item) => (item ? 'seeded hi' : 'hi'),
     })
     assert.deepEqual(store.settles, [['t1', false]], 'the send-time claim was returned when it queued')
-    const firstFlush = seed.attach() // claims t2
+    const firstFlush = await seed.attach() // claims t2
     admit({ status: 'rejected', delivery: 'not_dispatched' }) // t2 returned by its refusal
-    seed.attach() // a later flush claims t3
+    await seed.attach() // a later flush claims t3
     firstFlush.release() // the first flush's late no-outcome release
     assert.deepEqual(store.settles, [['t1', false], ['t2', false]], 't3 is left to its own send')
   })
@@ -62,7 +62,7 @@ describe('sendWithContinuationSeed settle rules (#10116)', () => {
     let seed = null
     let finish
     const pending = new Promise((resolve) => { finish = resolve })
-    sendWithContinuationSeed({
+    await sendWithContinuationSeed({
       sessionManager: store.sessionManager,
       sessionId: 's1',
       session: { sendMessage: (_p, _a, opts) => { seed = opts.continuationSeed; return pending } },
@@ -71,7 +71,7 @@ describe('sendWithContinuationSeed settle rules (#10116)', () => {
     })
     seed.release() // t1 returned after the return, so the call's handler is registered
     assert.deepEqual(store.settles, [['t1', false]])
-    const flush = seed.attach() // claims t2
+    const flush = await seed.attach() // claims t2
     assert.equal(flush.prompt, 'seeded hi')
     finish(undefined)
     await pending
@@ -81,14 +81,14 @@ describe('sendWithContinuationSeed settle rules (#10116)', () => {
 
   it('inner guard (async body): release, attach, then resolve with no outcome', async () => {
     const store = seedStore()
-    sendWithContinuationSeed({
+    await sendWithContinuationSeed({
       sessionManager: store.sessionManager,
       sessionId: 's1',
       session: {
         sendMessage: async (_p, _a, opts) => {
           await null
           opts.continuationSeed.release() // t1 returned
-          opts.continuationSeed.attach() // the flush claims t2
+          await opts.continuationSeed.attach() // the flush claims t2
           // resolves with no outcome
         },
       },
@@ -99,15 +99,15 @@ describe('sendWithContinuationSeed settle rules (#10116)', () => {
     assert.deepEqual(store.settles, [['t1', false]], 't2 is not returned by the first send')
   })
 
-  it('outer guard: a synchronous send that releases, attaches, then returns nothing leaves the flush\'s claim alone', () => {
+  it('outer guard: a synchronous send that releases, attaches, then returns nothing leaves the flush\'s claim alone', async () => {
     const store = seedStore()
-    sendWithContinuationSeed({
+    await sendWithContinuationSeed({
       sessionManager: store.sessionManager,
       sessionId: 's1',
       session: {
-        sendMessage: (_p, _a, opts) => {
+        sendMessage: async (_p, _a, opts) => {
           opts.continuationSeed.release() // t1 returned
-          opts.continuationSeed.attach() // the flush claims t2
+          await opts.continuationSeed.attach() // the flush claims t2
           return undefined
         },
       },

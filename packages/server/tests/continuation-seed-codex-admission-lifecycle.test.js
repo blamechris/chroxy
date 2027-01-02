@@ -13,7 +13,7 @@ import { outcomeRecorder, assertSeedInvariant, assertSeedOutcome } from './helpe
 
 const root = mkdtempSync(join(tmpdir(), 'seed-codex-lifecycle-'))
 const harnesses = []
-const tick = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)) }
+const tick = async () => { for (let i = 0; i < 6; i++) { await Promise.all(harnesses.map((h) => h.mgr._persistence.whenIdle())); await new Promise((r) => setImmediate(r)) } }
 after(() => rmSync(root, { recursive: true, force: true }))
 afterEach(async () => {
   for (const h of harnesses.splice(0)) {
@@ -48,8 +48,8 @@ function boot() {
   mgr._continuationSeeds.set('s1', { seed, claimed: false, claimedAt: 0, token: null })
   const admissions = []
   const h = { mgr, session, recorder, rpcs, admissions, client, seedText: seed.text,
-    send(text, id = text, callback) {
-      const out = sendWithContinuationSeed({ sessionManager: mgr, sessionId: 's1', session, text,
+    async send(text, id = text, callback) {
+      const out = await sendWithContinuationSeed({ sessionManager: mgr, sessionId: 's1', session, text,
         sendOptions: { clientMessageId: id, onInputAdmission(a) {
           admissions.push({ id, ...a })
           callback?.(a) 
@@ -83,6 +83,7 @@ async function nextPlain(h, kind = 'uncertain') {
   }
   if (h.session._activeTurn) h.session._finishTurn({ status: 'completed' })
   const p = h.send('next')
+  await tick()
   h.rpcs.at(-1).resolve({ turn: { id: 'next-turn' } })
   await p
   assertSeedOutcome(h, { kind, seedText: h.seedText, acknowledgements: h.admissions.filter((a) => a.id === 'next') })
@@ -129,6 +130,7 @@ it('F1 explicit refusal before settlement returns the seed to the admitted resen
   assert.equal(h.session._isBusy, false)
   assert.equal(h.mgr._continuationSeeds.get('s1')?.claimed, false)
   const p = h.send('resend')
+  await tick()
   h.rpcs[1].resolve({ turn: { id: 'resend-turn' } })
   await p
   h.session._finishTurn({ status: 'completed' })
@@ -183,6 +185,7 @@ for (const late of ['success', 'refusal']) {
     h.session._finishTurn({ status: 'completed' })
     assert.deepEqual(h.admissions.map((a) => a.status), ['queued', 'accepted'], 'completion proves admission before reply')
     const p = h.send('next')
+    await tick()
     const newer = h.session._activeTurn
     if (late === 'success') h.rpcs[0].resolve({ turn: { id: 'old-id' } })
     else h.rpcs[0].reject(Object.assign(new Error('refused'), { jsonRpcCode: -32600 }))
@@ -217,6 +220,7 @@ for (const ending of ['failure', 'completion', 'Stop', 'destroy', 'reply', 'dead
     tc.mock.timers.enable({ apis: ['setTimeout'] })
     const h = boot()
     const p = h.send('first', 'first', () => { throw new Error('caller callback') })
+    await tick()
     const old = h.session._activeTurn
     if (ending === 'failure') assert.doesNotThrow(() => h.session._failTurn('failed'))
     if (ending === 'completion') assert.doesNotThrow(() => h.session._finishTurn({ status: 'completed' }))
@@ -310,6 +314,7 @@ for (const expired of [false, true]) {
     tc.mock.timers.enable({ apis: ['setTimeout'] })
     const h = boot()
     const pendingA = h.send('A')
+    await tick()
     const turnA = h.session._activeTurn
     if (expired) tc.mock.timers.tick(TURN_START_ADMISSION_DEADLINE_MS)
     const stopped = []
@@ -345,6 +350,7 @@ it('Codex response starts retain the input id of each dispatched turn', async ()
   const starts = []
   h.session.on('stream_start', e => starts.push(e))
   const pendingA = h.send('A', 'client-A')
+  await tick()
   assert.equal(h.session._activeTurn.clientMessageId, 'client-A')
   h.session._onNotification({ method: 'item/agentMessage/delta', params: { threadId: h.session._threadId, delta: 'A reply' } })
   assert.equal(starts[0].clientMessageId, undefined, 'output without native identity cannot prove delivery')

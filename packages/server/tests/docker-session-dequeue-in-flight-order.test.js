@@ -198,7 +198,7 @@ describe('CliSession: input during an in-flight dequeue waits behind it (#10098)
     process.nextTick = (fn, ...args) => { deferred.push(() => fn(...args)) }
     try { ctx.s._clearMessageState() } finally { process.nextTick = real }
     assert.equal(ctx.s.hasDequeueInFlight, true)
-    for (const run of deferred) { try { run() } catch (err) { assert.match(err.message, /listener boom/) } }
+    for (const run of deferred) { try { await run() } catch (err) { assert.match(err.message, /listener boom/) } }
     assert.equal(ctx.s.hasDequeueInFlight, false)
     // destroyed
     ctx = await windowOpen(t); ctx.s._clearMessageState(); ctx.s._destroying = true; await settle()

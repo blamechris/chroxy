@@ -37,10 +37,10 @@ function stubCtx() {
 
 describe('#9927 failed_restore_action authority', () => {
   for (const [label, client] of [['the primary token', hostClient()], ['an unbound pairing client', PAIRED_PHONE]]) {
-    it(`${label} may acknowledge and discard`, () => {
+    it(`${label} may acknowledge and discard`, async () => {
       const { ctx, sent, calls } = stubCtx()
-      handle({}, client, { type: 'failed_restore_action', action: 'acknowledge', all: true }, ctx)
-      handle({}, client, { type: 'failed_restore_action', action: 'discard', sessionId: 'b'.repeat(32) }, ctx)
+      await handle({}, client, { type: 'failed_restore_action', action: 'acknowledge', all: true }, ctx)
+      await handle({}, client, { type: 'failed_restore_action', action: 'discard', sessionId: 'b'.repeat(32) }, ctx)
       assert.deepEqual(calls, [['acknowledge', { all: true }], ['discard', { sessionId: 'b'.repeat(32) }]])
       assert.deepEqual(sent.map((m) => ServerFailedRestoreActionResultSchema.parse(m)), [
         { type: 'failed_restore_action_result', action: 'acknowledge', ok: true, count: 2 },
@@ -49,9 +49,9 @@ describe('#9927 failed_restore_action authority', () => {
     })
   }
 
-  it('a session-bound client is refused by the handler before anything is looked up', () => {
+  it('a session-bound client is refused by the handler before anything is looked up', async () => {
     const { ctx, sent, touched } = recordingCtx()
-    handle({}, BOUND, { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
+    await handle({}, BOUND, { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
     assert.deepEqual(touched, [], 'no session manager, service or runtime read')
     assert.equal(sent.length, 1)
     const reply = ServerFailedRestoreActionResultSchema.parse(sent[0])
@@ -60,9 +60,9 @@ describe('#9927 failed_restore_action authority', () => {
     assert.equal(reply.code, 'FAILED_RESTORE_ACTION_FORBIDDEN_BOUND_CLIENT')
   })
 
-  it('an agent principal is refused by the handler on its own (dispatch bypassed)', () => {
+  it('an agent principal is refused by the handler on its own (dispatch bypassed)', async () => {
     const { ctx, sent, touched } = recordingCtx()
-    handle({}, principalClient(), { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
+    await handle({}, principalClient(), { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
     assert.deepEqual(touched, [])
     assert.equal(sent[0].code, 'FAILED_RESTORE_ACTION_FORBIDDEN_BOUND_CLIENT')
   })
@@ -86,7 +86,7 @@ describe('#9927 failed_restore_action authority', () => {
     assert.deepEqual(calls, [], 'nothing acknowledged or discarded')
   })
 
-  it('an invalid request gets one schema-valid refusal and acts on nothing', () => {
+  it('an invalid request gets one schema-valid refusal and acts on nothing', async () => {
     for (const msg of [
       { type: 'failed_restore_action', all: true },
       { type: 'failed_restore_action', action: 'delete', all: true },
@@ -95,22 +95,22 @@ describe('#9927 failed_restore_action authority', () => {
       { type: 'failed_restore_action', action: 'acknowledge', all: false },
     ]) {
       const { ctx, sent, calls } = stubCtx()
-      handle({}, PAIRED_PHONE, msg, ctx)
+      await handle({}, PAIRED_PHONE, msg, ctx)
       assert.deepEqual(calls, [], JSON.stringify(msg))
       assert.equal(sent.length, 1)
       assert.equal(ServerFailedRestoreActionResultSchema.parse(sent[0]).code, 'FAILED_RESTORE_ACTION_INVALID')
     }
   })
 
-  it('an over-long sessionId is rejected, not truncated into a different id, and not echoed', () => {
+  it('an over-long sessionId is rejected, not truncated into a different id, and not echoed', async () => {
     const { ctx, sent, calls } = stubCtx()
-    handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(257) }, ctx)
+    await handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(257) }, ctx)
     assert.deepEqual(calls, [])
     const reply = ServerFailedRestoreActionResultSchema.parse(sent[0])
     assert.equal(reply.code, 'FAILED_RESTORE_ACTION_INVALID')
     assert.equal('sessionId' in reply, false)
     // Control: the longest accepted id reaches the manager unchanged.
-    handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(256) }, ctx)
+    await handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(256) }, ctx)
     assert.deepEqual(calls, [['discard', { sessionId: 'a'.repeat(256) }]])
   })
 })
@@ -187,7 +187,7 @@ describe('#9956 failed restore sibling refresh', () => {
       for (const observer of observers.values()) assert.equal(observer.restores[0].automaticArchiveReason, 'archive_full')
       assert.equal(sm._sessionArchive.enqueue(saved).status, 'queued')
       const discard = { type: 'failed_restore_action', action: 'discard', sessionId: id }
-      handle(origin, client, discard, ctx)
+      await handle(origin, client, discard, ctx)
       const refused = observers.get(origin).messages.find(m => m.type === 'failed_restore_action_result')
       assert.equal(refused.ok, false)
       assert.equal(refused.reason, 'archive_busy')
@@ -199,7 +199,7 @@ describe('#9956 failed restore sibling refresh', () => {
       assert.deepEqual(observers.get(sibling).restores, expected, 'second dashboard clears its stale archive-full note')
 
       await sm._sessionArchive.whenIdle()
-      handle(origin, client, discard, ctx)
+      await handle(origin, client, discard, ctx)
       const retried = observers.get(origin).messages.findLast(m => m.type === 'failed_restore_action_result')
       assert.equal(retried.ok, true)
       assert.equal(retried.count, 1)
@@ -213,7 +213,7 @@ describe('#9956 failed restore sibling refresh', () => {
   })
 
   for (const action of ['acknowledge', 'discard']) {
-    it(`${action} refreshes every unbound connected client and clears the last failure report`, () => {
+    it(`${action} refreshes every unbound connected client and clears the last failure report`, async () => {
       const { ctx } = stubCtx()
       const origin = { readyState: 1 }
       const sibling = { readyState: 1 }
@@ -232,7 +232,7 @@ describe('#9956 failed restore sibling refresh', () => {
       sm.getFailedRestores = () => action === 'discard' ? [] : [{ sessionId: 'parked', acknowledged: true }]
       sm.listSessions = () => []
       sm[action === 'discard' ? 'discardFailedRestores' : 'acknowledgeFailedRestores'] = () => { acted = true; return { ok: true, count: 1 } }
-      handle(origin, hostClient(), { type: 'failed_restore_action', action, all: true }, ctx)
+      await handle(origin, hostClient(), { type: 'failed_restore_action', action, all: true }, ctx)
       assert.deepEqual(received.get(sibling).map(m => m.type), ['failed_restores_list', 'session_list'])
       assert.deepEqual(received.get(sibling)[0].restores, sm.getFailedRestores())
       assert.equal(received.get(sibling)[1].startupRestoreReport.failedRestore, 0)
@@ -243,7 +243,7 @@ describe('#9956 failed restore sibling refresh', () => {
 })
 
 describe('displayed failure generation acknowledgement', () => {
-  it('acknowledges only the displayed generation, even if the same session re-fails', () => {
+  it('acknowledges only the displayed generation, even if the same session re-fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'chroxy-dismiss-snapshot-'))
     const sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
     try {
@@ -258,7 +258,7 @@ describe('displayed failure generation acknowledgement', () => {
       const sent = []
       const msg = { type: 'failed_restore_action', action: 'acknowledge', targets, requestId: 'dismiss-snapshot' }
       assert.equal(FailedRestoreActionSchema.safeParse(msg).success, true)
-      handle({}, hostClient(), msg, { transport: { send: (_ws, m) => sent.push(m) }, sessions: { sessionManager: sm } })
+      await handle({}, hostClient(), msg, { transport: { send: (_ws, m) => sent.push(m) }, sessions: { sessionManager: sm } })
       assert.equal(ServerFailedRestoreActionResultSchema.parse(sent[0]).requestId, 'dismiss-snapshot')
       assert.equal(sent[0].count, 1)
       assert.deepEqual(sm.getFailedRestores().map(r => [r.sessionId, r.acknowledged]), [[first, false], [second, true]])
@@ -268,25 +268,25 @@ describe('displayed failure generation acknowledgement', () => {
     }
   })
 
-  it('caps targets at 200 in schema and handler and rejects invalid combinations', () => {
+  it('caps targets at 200 in schema and handler and rejects invalid combinations', async () => {
     const target = { sessionId: 'a', failureId: 'generation' }
     const valid = { type: 'failed_restore_action', action: 'acknowledge', targets: Array(200).fill(target) }
     assert.equal(FailedRestoreActionSchema.safeParse(valid).success, true)
     const accepted = stubCtx()
-    handle({}, hostClient(), valid, accepted.ctx)
+    await handle({}, hostClient(), valid, accepted.ctx)
     assert.equal(accepted.calls.length, 1)
     for (const extra of [{ targets: Array(201).fill(target) }, { targets: [target], sessionId: 'b' }, { targets: [target], all: true }, { targets: [] }, { targets: [{ sessionId: 'a' }] }, { targets: [{ ...target, failureId: '' }] }, { targets: [{ ...target, sessionId: 'a'.repeat(257) }] }, { targets: 'a' }, { ids: [] }]) {
       const msg = { type: 'failed_restore_action', action: 'acknowledge', ...extra }
       assert.equal(FailedRestoreActionSchema.safeParse(msg).success, false)
       const { ctx, calls, sent } = stubCtx()
-      handle({}, hostClient(), msg, ctx)
+      await handle({}, hostClient(), msg, ctx)
       assert.deepEqual(calls, [])
       assert.equal(sent[0].code, 'FAILED_RESTORE_ACTION_INVALID')
     }
     const msg = { type: 'failed_restore_action', action: 'discard', targets: [target] }
     assert.equal(FailedRestoreActionSchema.safeParse(msg).success, false)
     const { ctx, calls } = stubCtx()
-    handle({}, hostClient(), msg, ctx)
+    await handle({}, hostClient(), msg, ctx)
     assert.deepEqual(calls, [])
   })
 })
@@ -314,7 +314,7 @@ describe('failed restore request correlation (D)', () => {
   }
 })
 
-it('a stale row on one client cannot acknowledge the failure created after another client acts', () => {
+it('a stale row on one client cannot acknowledge the failure created after another client acts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'chroxy-two-client-ack-'))
   const sm = new SessionManager({ stateFilePath: join(dir, 'state.json') })
   try {
@@ -334,10 +334,10 @@ it('a stale row on one client cannot acknowledge the failure created after anoth
     } }
     const displayedTargets = sm.getFailedRestores().map(({ sessionId, failureId }) => ({ sessionId, failureId }))
     const acknowledge = { type: 'failed_restore_action', action: 'acknowledge', targets: displayedTargets }
-    handle(secondSocket, client, acknowledge, ctx)
+    await handle(secondSocket, client, acknowledge, ctx)
     assert.equal(sm.getFailedRestores()[0].acknowledged, true)
     park('replacement')
-    handle(firstSocket, client, acknowledge, ctx)
+    await handle(firstSocket, client, acknowledge, ctx)
     assert.equal(received.get(firstSocket).findLast(m => m.type === 'failed_restore_action_result').count, 0)
     assert.equal(sm.getFailedRestores()[0].acknowledged, false)
     assert.equal(sm.getFailedRestores()[0].failureId, 'replacement')

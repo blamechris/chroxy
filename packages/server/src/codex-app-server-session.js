@@ -255,7 +255,7 @@ export class CodexAppServerSession extends BaseSession {
       permissionMode: this.permissionMode,
       model: { requested: this.model || null, observed: this.bootedModel, provider: this._nativeLocator.model.provider },
       effort: { requested: this._reasoningEffortOverride, observed: this._bootedReasoningEffort },
-      settingsVerified: !this._nativeSettingsUnverified,
+      settingsVerified: !this._nativeSettingsUnverified || this._nativeResumePersistState?.fingerprint === this._nativeSettingsFingerprint(),
       skillsPrepended: this._skillsPrepended,
       threadTotals: this._threadTotals ? { ...this._threadTotals } : null,
     }
@@ -371,6 +371,8 @@ export class CodexAppServerSession extends BaseSession {
     // mode switch). Once per session object: a restored session may say it again after a later switch.
     this._notRestorableNoted = false
     this._nativeSettingsUnverified = false
+    this._nativeSettingsGeneration = 0
+    this._nativeResumePersistState = null
     this._nativeHostResolver = typeof opts.nativeHostResolver === 'function' ? opts.nativeHostResolver : nativeMachineId
     this._nativeOwnerResolver = typeof opts.nativeOwnerResolver === 'function' ? opts.nativeOwnerResolver : () => process.getuid?.()
     this._nativeResumePersist = typeof opts.nativeResumePersist === 'function' ? opts.nativeResumePersist : null
@@ -759,8 +761,11 @@ export class CodexAppServerSession extends BaseSession {
     if (this._nativeLocator) {
       this.resumeSessionId = this._threadId
       if (this._nativeRestore && !this._nativeResumePersist) throw nativeRestoreError('PERSIST_UNAVAILABLE', 'durable native state writer is unavailable')
-      if (this._nativeResumePersist && this._nativeResumePersist() !== true) {
-        throw nativeRestoreError('PERSIST_FAILED', 'native identity could not be saved before readiness')
+      if (this._nativeResumePersist) {
+        const { persisted, current } = await this._persistNativeSettings()
+        if (this._destroying) return
+        if (!persisted) throw nativeRestoreError('PERSIST_FAILED', 'native identity could not be saved before readiness')
+        if (current) this._setNativeSettingsUnverified(false)
       }
       if (this._nativeRestore) this._nativeResumeCapability = true
     }
@@ -1013,17 +1018,30 @@ export class CodexAppServerSession extends BaseSession {
       if (!(thread.reasoningEffort === null || this._readModelId(thread.reasoningEffort))) return
       this.bootedModel = thread.model
       this._bootedReasoningEffort = thread.reasoningEffort
-      // Serialize verified settings before announcing resume availability.
-      // A failed or missing writer must leave the live capability unverified.
-      let persisted = false
-      this._nativeSettingsUnverified = false
-      try {
-        persisted = this._nativeResumePersist?.() === true
-      } finally {
-        this._nativeSettingsUnverified = true
-      }
-      if (persisted) this._setNativeSettingsUnverified(false)
+      const { persisted, current } = await this._persistNativeSettings()
+      if (persisted && current) this._setNativeSettingsUnverified(false)
     } catch { /* retain unverified state rather than invent a settings echo */ }
+  }
+
+  _nativeSettingsFingerprint() {
+    return JSON.stringify([this._threadId, this.model, this.bootedModel, this._reasoningEffortOverride,
+      this._bootedReasoningEffort, this.permissionMode, this._messageCounter, this._nativeSettingsGeneration])
+  }
+
+  async _persistNativeSettings() {
+    // Keep the verified projection available to a coalesced snapshot rebuild,
+    // while the live capability stays unverified until acknowledgement.
+    this._nativeSettingsUnverified = true
+    const pending = { fingerprint: this._nativeSettingsFingerprint() }
+    this._nativeResumePersistState = pending
+    try {
+      const persisted = await this._nativeResumePersist?.() === true
+      const current = !this._destroying && !this._isBusy && this._nativeResumePersistState === pending
+        && pending.fingerprint === this._nativeSettingsFingerprint()
+      return { persisted, current }
+    } finally {
+      if (this._nativeResumePersistState === pending) this._nativeResumePersistState = null
+    }
   }
 
   // #10245 — a turn ended without completing: codex refused it (no id) or ended
@@ -1260,9 +1278,22 @@ export class CodexAppServerSession extends BaseSession {
    */
   setThinkingLevel(level) {
     const next = typeof level === 'string' && level.length > 0 ? level : null
+    if (next !== this._reasoningEffortOverride) this._nativeSettingsGeneration += 1
     this._reasoningEffortOverride = next
     ;(this._log || log).info(`codex reasoning effort set to ${next ?? 'unset'} (rides the next turn/start)`)
     return true
+  }
+
+  setModel(model) {
+    const changed = super.setModel(model)
+    if (changed) this._nativeSettingsGeneration += 1
+    return changed
+  }
+
+  setPermissionMode(mode) {
+    const changed = super.setPermissionMode(mode)
+    if (changed) this._nativeSettingsGeneration += 1
+    return changed
   }
 
   /**

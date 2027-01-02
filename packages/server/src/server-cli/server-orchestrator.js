@@ -20,6 +20,7 @@
 //     so tests can drive shutdown + onFatal without killing the test process.
 
 import { exitAfterPreviewCleanup } from './preview-shutdown.js'
+import { awaitFinalStateWrite, CRASH_STATE_WRITE_TIMEOUT_MS } from './final-state-write.js'
 import { boundedRegex } from '../utils/bounded-regex.js'
 import { removeConnectionInfo as defaultRemoveConnectionInfo } from '../connection-info.js'
 import { getSharedPool as defaultGetSharedPool, isPoolEnabled as defaultIsPoolEnabled } from '../docker-byok-pool.js'
@@ -97,6 +98,29 @@ export class ServerOrchestrator {
       return
     }
     this._shuttingDown = true
+    let timer
+    let finished = false
+    const finish = () => {
+      if (finished) return
+      finished = true
+      this._exit(this._fatalExit ? 1 : 0)
+    }
+    try {
+      await Promise.race([
+        this._shutdown(signal, finish),
+        new Promise(resolve => {
+          timer = setTimeout(() => {
+            log.error('Shutdown cleanup exceeded its 4.5s budget; process exit will proceed')
+            finish()
+            resolve()
+          }, 4500)
+        }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
+
+  async _shutdown(signal, finish) {
+    const log = this._log
     log.info(`[${signal}] Shutting down...`)
     // Notify connected clients (ETA 0 = not coming back unless supervised)
     this._wsServer.broadcastShutdown('shutdown', 0)
@@ -135,15 +159,14 @@ export class ServerOrchestrator {
     if (this._sessionCiWatcher) {
       try { this._sessionCiWatcher.stop() } catch {}
     }
-    // #6691 (E-4): tear down the orchestration engine BEFORE destroying the
-    // sessions it may own — dispose unhooks its listeners and flushes the run
-    // ledger, so the subsequent destroyAll can't race a debounced snapshot write.
+    // Unhook orchestration synchronously, but do not delay the final state
+    // request behind background starts that may never settle.
+    let orchestrationDisposal
     if (this._orchestrationManager) {
-      // #7142: dispose() settles once the backgrounded run starts have, so await
-      // it — otherwise the ledger flush below could race an in-flight start.
-      try { await this._orchestrationManager.dispose() } catch (err) {
-        log.warn(`Orchestration engine dispose failed: ${err?.message || err}`)
-      }
+      try {
+        orchestrationDisposal = Promise.resolve(this._orchestrationManager.dispose())
+          .catch(err => log.warn(`Orchestration engine dispose failed: ${err?.message || err}`))
+      } catch (err) { log.warn(`Orchestration engine dispose failed: ${err?.message || err}`) }
     }
     // #6865: stop the scheduler BEFORE destroying sessions — destroy() clears its
     // armed timer and detaches its permission answerer, so no scheduled task can
@@ -153,12 +176,9 @@ export class ServerOrchestrator {
         log.warn(`Scheduler engine destroy failed: ${err?.message || err}`)
       }
     }
-    // Persist sessions before destroying (enables restore on restart)
-    try { this._sessionManager.serializeState() } catch (err) {
-      log.error(`Failed to serialize session state: ${err?.message || err}`)
-    }
     try { boundedRegex.close() } catch {}
-    this._sessionManager.destroyAll()
+    await awaitFinalStateWrite(this._sessionManager, { log })
+    await orchestrationDisposal
     // #5042: drain the docker-byok across-session pool so the `sleep
     // infinity` containers it holds don't outlive the server. Default-OFF
     // (`isPoolEnabled` returns false unless `CHROXY_DOCKER_BYOK_POOL=1`),
@@ -180,7 +200,7 @@ export class ServerOrchestrator {
     if (this._pairingManager) this._pairingManager.destroy()
     if (this._tunnel) await this._tunnel.stop()
     this._removeConnectionInfo(process.pid)
-    this._exit(0)
+    finish()
   }
 
   // #5369: uncaughtException and unhandledRejection share an identical body —
@@ -190,15 +210,17 @@ export class ServerOrchestrator {
   // tunnel.stop() — could leave the process alive forever).
   _onFatal(kind, err) {
     const log = this._log
+    this._fatalExit = true
     if (this._shuttingDown) {
       log.error(`${kind} during shutdown: ${err?.stack || err}`)
-      exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, log })
-      return
+      return awaitFinalStateWrite(this._sessionManager, { timeoutMs: CRASH_STATE_WRITE_TIMEOUT_MS, log })
+        .finally(() => exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, ceilingMs: 1000, log }))
     }
     this._shuttingDown = true
     log.error(`${kind}: ${err?.stack || err}`)
-    this._emergencyCleanupSync({ kind, tunnel: this._tunnel, wsServer: this._wsServer, sessionManager: this._sessionManager })
-    exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, log })
+    Promise.resolve(this._emergencyCleanupSync({ kind, tunnel: this._tunnel, wsServer: this._wsServer, sessionManager: this._sessionManager }))
+      .catch(err => log.error(`Crash cleanup failed: ${err?.message || err}`))
+      .finally(() => exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, ceilingMs: 1000, log }))
   }
 
   /** Register the signal + crash handlers on `process`. */

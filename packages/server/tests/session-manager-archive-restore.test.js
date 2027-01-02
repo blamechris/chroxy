@@ -130,6 +130,36 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
     return { id, row }
   }
 
+  it('freezes one final durable request behind an in-flight write and returns the same promise', { timeout: 5000 }, async () => {
+    makeSm()
+    const id = sm.createSession({ cwd: workDir, name: 'Final session' })
+    const real = sm._persistence._writer
+    const requests = []
+    let acknowledge
+    sm._persistence._writer = request => {
+      requests.push(request)
+      if (requests.length > 1) return real(request)
+      return new Promise(resolve => { acknowledge = () => resolve(real(request)) })
+    }
+    const earlier = sm.serializeState()
+    const final = sm.destroyAll()
+    assert.equal(sm.destroyAll(), final)
+    assert.equal(sm.serializeState(), null)
+    assert.equal(requests.length, 1)
+    acknowledge()
+    await earlier.done
+    assert.equal((await final).result, 'published')
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].durable, true)
+    assert.equal(JSON.parse(requests[1].bytes).sessions[0].id, id)
+    assert.equal(sm._sessions.size, 0)
+    assert.equal(await sm._flushPersistOrWarn(id), false)
+    await sm._persistence.whenIdle()
+    assert.equal(requests.length, 2)
+    const disk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+    assert.equal(disk.sessions[0].name, 'Final session')
+  })
+
   describe('roster hints', () => {
     it('offers both actions for a resumable provider with a recorded conversation and an existing directory', async () => {
       makeSm()
@@ -362,23 +392,47 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
     it('keeps the record when the write was published but its DIRECTORY entry could not be fsynced (durability unconfirmed)', async () => {
       makeSm()
       const { row } = await archived()
-      const real = sm._persistence.serializeState.bind(sm._persistence)
-      sm._persistence.serializeState = (state, opts) => {
-        const out = real(state, opts)
-        sm._persistence.lastDurabilityUnconfirmed = 'EIO: directory fsync failed'
-        return out
-      }
+      const real = sm._persistence._writer
+      sm._persistence._writer = request => ({ ...real(request), durabilityUnconfirmed: 'EIO: directory fsync failed' })
       const r = await sm.restoreArchivedSession(row.archiveId, 'native')
       assert.equal(r.ok, true, 'the session itself is live')
       assert.equal(sm.listArchivedSessions().sessions.length, 1, 'but the archive copy stays: durability was not confirmed')
     })
 
-    it('never reports a write as confirmed durable once destroyAll() has run (serializeState writes nothing then)', () => {
+    it('keeps the archive and reports start failure while the durable acknowledgement is held', { timeout: 5000 }, async () => {
       makeSm()
-      assert.equal(sm._flushPersistConfirmedDurable('x'), true, 'control: a normal durable flush is confirmed')
+      const { row } = await archived({ provider: 'test-restore-dead-start' })
+      const real = sm._persistence._writer
+      let entered
+      const writing = new Promise(resolve => { entered = resolve })
+      let acknowledge
+      sm._persistence._writer = request => {
+        const ack = real(request)
+        if (!request.durable) return ack
+        return new Promise(resolve => {
+          acknowledge = () => resolve(ack)
+          entered()
+        })
+      }
+      const restoring = sm.restoreArchivedSession(row.archiveId, 'native')
+      await writing
+      const entry = [...sm._sessions.values()][0]
+      entry.session._reject(Object.assign(new Error('start failed during save'), { code: 'START_FAILED' }))
+      await entry._startSettled
+      acknowledge()
+      const result = await restoring
+      assert.equal(result.ok, false)
+      assert.equal(result.code, 'START_FAILED')
+      assert.equal(sm.listArchivedSessions().sessions.some(item => item.archiveId === row.archiveId), true)
+      sm._persistence._writer = real
+    })
+
+    it('never reports a write as confirmed durable once destroyAll() has run (serializeState writes nothing then)', async () => {
+      makeSm()
+      assert.equal((await sm._flushPersistConfirmedDurable('x')), true, 'control: a normal durable flush is confirmed')
       sm._destroying = true
       try {
-        assert.equal(sm._flushPersistConfirmedDurable('x'), false)
+        assert.equal((await sm._flushPersistConfirmedDurable('x')), false)
       } finally {
         sm._destroying = false
       }
@@ -549,18 +603,18 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       const { row } = await archived()
       const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
 
-      const claim = sm.claimContinuationSeed(r.sessionId)
+      const claim = (await sm.claimContinuationSeed(r.sessionId))
       assert.ok(claim.item.content.text.includes('pass --flag to the CLI'))
       assert.equal(claim.item.lifetime, 'one_turn')
       assert.equal(claim.item.provenance.source, 'archived_session')
-      assert.deepEqual(sm.claimContinuationSeed(r.sessionId), { busy: true }, 'an unresolved claim is exclusive and says so')
+      assert.deepEqual((await sm.claimContinuationSeed(r.sessionId)), { busy: true }, 'an unresolved claim is exclusive and says so')
 
-      sm.settleContinuationSeed(r.sessionId, claim.token, false)
-      const again = sm.claimContinuationSeed(r.sessionId)
+      await sm.settleContinuationSeed(r.sessionId, claim.token, false)
+      const again = (await sm.claimContinuationSeed(r.sessionId))
       assert.ok(again.token, 'a rejected input returns the seed to pending')
 
-      sm.settleContinuationSeed(r.sessionId, again.token, true)
-      assert.equal(sm.claimContinuationSeed(r.sessionId), null, 'consumed: gone for good')
+      await sm.settleContinuationSeed(r.sessionId, again.token, true)
+      assert.equal((await sm.claimContinuationSeed(r.sessionId)), null, 'consumed: gone for good')
     })
 
     it('an unconsumed seed survives a daemon restart, and a consumed one does not come back', async () => {
@@ -573,10 +627,10 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
 
       const sm2 = new SessionManager({ skipPreflight: true, maxSessions: 10, stateFilePath: join(dir, 'state.json'), providerType: 'test-restore-plain' })
       sm2.restoreState()
-      assert.ok(sm2.claimContinuationSeed(r.sessionId).token, 'restored from the state file')
+      assert.ok((await sm2.claimContinuationSeed(r.sessionId)).token, 'restored from the state file')
 
-      const claim = sm.claimContinuationSeed(r.sessionId)
-      sm.settleContinuationSeed(r.sessionId, claim.token, true)
+      const claim = (await sm.claimContinuationSeed(r.sessionId))
+      await sm.settleContinuationSeed(r.sessionId, claim.token, true)
       assert.equal(sm.serializeState().sessions.find((s) => s.id === r.sessionId).continuationSeed, undefined)
     })
 
@@ -584,21 +638,21 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       makeSm()
       const { row } = await archived()
       const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
-      sm.claimContinuationSeed(r.sessionId) // writes the state file itself; no explicit flush here
+      await sm.claimContinuationSeed(r.sessionId) // writes the state file itself; no explicit flush here
       const onDisk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       assert.equal(onDisk.sessions.find((s) => s.id === r.sessionId).continuationSeed.claimed, true, 'the file records it as in flight')
 
       const sm2 = new SessionManager({ skipPreflight: true, maxSessions: 10, stateFilePath: join(dir, 'state.json'), providerType: 'test-restore-plain' })
       sm2.restoreState()
-      assert.equal(sm2.claimContinuationSeed(r.sessionId), null)
+      assert.equal((await sm2.claimContinuationSeed(r.sessionId)), null)
     })
 
     it('consumption is written to the state file immediately (not on the debounce)', async () => {
       makeSm()
       const { row } = await archived()
       const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
-      const claim = sm.claimContinuationSeed(r.sessionId)
-      sm.settleContinuationSeed(r.sessionId, claim.token, true)
+      const claim = (await sm.claimContinuationSeed(r.sessionId))
+      await sm.settleContinuationSeed(r.sessionId, claim.token, true)
       const onDisk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       assert.equal(onDisk.sessions.find((s) => s.id === r.sessionId).continuationSeed, undefined)
     })
@@ -613,7 +667,7 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
         seen.push({ opts, claimed: state.sessions.find((x) => x.id === r.sessionId)?.continuationSeed?.claimed })
         return real(state, opts)
       }
-      assert.ok(sm.claimContinuationSeed(r.sessionId).token)
+      assert.ok((await sm.claimContinuationSeed(r.sessionId)).token)
       assert.deepEqual(seen.map((x) => [x.opts?.durable, x.claimed]), [[true, true]])
     })
 
@@ -621,26 +675,22 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       makeSm()
       const { row } = await archived()
       const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
-      const real = sm._persistence.serializeState.bind(sm._persistence)
-      sm._persistence.serializeState = (state, opts) => {
-        const out = real(state, opts)
-        if (opts?.durable) sm._persistence.lastDurabilityUnconfirmed = 'EIO'
-        return out
-      }
-      assert.deepEqual(sm.claimContinuationSeed(r.sessionId), { unpersisted: true })
+      const real = sm._persistence._writer
+      sm._persistence._writer = request => ({ ...real(request), ...(request.durable ? { durabilityUnconfirmed: 'EIO' } : {}) })
+      assert.deepEqual((await sm.claimContinuationSeed(r.sessionId)), { unpersisted: true })
       assert.equal(sm._continuationSeeds.get(r.sessionId).claimed, false)
       const onDisk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       assert.equal(onDisk.sessions.find((x) => x.id === r.sessionId).continuationSeed.claimed, undefined, 'disk is put back to unclaimed')
-      sm._persistence.serializeState = real
-      assert.ok(sm.claimContinuationSeed(r.sessionId).token, 'a later attempt can claim it')
+      sm._persistence._writer = real
+      assert.ok((await sm.claimContinuationSeed(r.sessionId)).token, 'a later attempt can claim it')
     })
 
     it('a rejected settle writes the unclaimed state immediately', async () => {
       makeSm()
       const { row } = await archived()
       const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
-      const claim = sm.claimContinuationSeed(r.sessionId)
-      sm.settleContinuationSeed(r.sessionId, claim.token, false)
+      const claim = (await sm.claimContinuationSeed(r.sessionId))
+      await sm.settleContinuationSeed(r.sessionId, claim.token, false)
       const onDisk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       assert.equal(onDisk.sessions.find((x) => x.id === r.sessionId).continuationSeed.claimed, undefined)
     })
@@ -649,9 +699,9 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       makeSm()
       const { row } = await archived()
       const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
-      sm.claimContinuationSeed(r.sessionId)
+      await sm.claimContinuationSeed(r.sessionId)
       sm._continuationSeeds.get(r.sessionId).claimedAt = Date.now() - 10 * 60 * 1000
-      assert.equal(sm.claimContinuationSeed(r.sessionId), null)
+      assert.equal((await sm.claimContinuationSeed(r.sessionId)), null)
       assert.equal(sm._continuationSeeds.has(r.sessionId), false)
     })
 
@@ -664,7 +714,7 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       sm.serializeState()
       const sm2 = new SessionManager({ skipPreflight: true, maxSessions: 10, stateFilePath: join(dir, 'state.json'), providerType: 'test-restore-plain' })
       sm2.restoreState()
-      const claim = sm2.claimContinuationSeed(r.sessionId)
+      const claim = (await sm2.claimContinuationSeed(r.sessionId))
       assert.ok(!claim.item.content.text.includes('[/context]'))
       assert.ok(!claim.item.content.text.includes('\u001b'))
       assert.equal(claim.item.provenance.label, 'nx')
@@ -683,7 +733,7 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
       assert.equal(r.ok, true)
       assert.equal(r.seed, undefined)
-      assert.equal(sm.claimContinuationSeed(r.sessionId), null)
+      assert.equal((await sm.claimContinuationSeed(r.sessionId)), null)
       assert.match(sm._history.getHistory(r.sessionId)[0].content, /no conversation text/)
     })
 

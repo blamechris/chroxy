@@ -515,10 +515,10 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     assert.equal(sm.getFailedRestores().length, 1)
   })
 
-  it('Dismiss removes the re-registered entry from disk for good', () => {
+  it('Dismiss removes the re-registered entry from disk for good', async () => {
     const statePath = parkThenAge({ ageMs: 25 * HOUR })
     reboot(statePath)
-    assert.deepEqual(sm.discardFailedRestores({ sessionId: ID }), { ok: true, count: 1, kept: 0 })
+    assert.deepEqual((await sm.discardFailedRestores({ sessionId: ID })), { ok: true, count: 1, kept: 0 })
     assert.equal(JSON.parse(readFileSync(statePath, 'utf-8')).sessions.length, 0)
   })
 

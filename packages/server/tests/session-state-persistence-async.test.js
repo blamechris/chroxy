@@ -99,16 +99,17 @@ describe('async state persistence (#9928)', () => {
     assert.equal(readV(file), 'new')
   })
 
-  it('flushPersist (shutdown) completes synchronously and supersedes an in-flight async write', async () => {
+  it('queues a frozen final write behind an in-flight async write', async () => {
     const gate = deferred()
     const p = make({ asyncWriteOptions: { _fs: makeFs(ops, { gate }) } })
     const inflight = p.writeStateAsync(stateOf('stale'))
     p.schedulePersist(() => p.writeStateAsync(stateOf('queued')))
-    assert.equal(p.flushPersist(() => p.serializeState(stateOf('final'))), true)
-    assert.equal(readV(file), 'final', 'flush is on disk before flushPersist returns')
+    const final = p.serializeState(stateOf('final'), { durable: true, final: true })
+    p.destroy()
+    assert.equal(existsSync(file), false, 'the active write still owns the transport slot')
     gate.resolve()
-    const result = await inflight
-    assert.equal(result.written, false, 'the stale async write refused to publish')
+    assert.equal((await inflight).written, true)
+    assert.equal((await final.done).result, 'published')
     await p.whenIdle()
     assert.equal(readV(file), 'final', 'nothing rolled the final flush back')
     assert.deepEqual(readdirSync(dir).filter((f) => f.includes('.tmp')), [], 'no temp file left behind')

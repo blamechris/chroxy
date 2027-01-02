@@ -49,8 +49,8 @@ describe('continuation seed on the first input (#8866)', () => {
         recordUserInput: (...a) => mgr.recordUserInput(...a),
         recordUserIntent: (id) => mgr.recordUserIntent(id),
         touchActivity: (id) => mgr.touchActivity(id),
-        claimContinuationSeed: (id) => mgr.claimContinuationSeed(id),
-        settleContinuationSeed: (id, token, ok) => mgr.settleContinuationSeed(id, token, ok),
+        claimContinuationSeed: async (id) => (await mgr.claimContinuationSeed(id)),
+        settleContinuationSeed: async (id, token, ok) => (await mgr.settleContinuationSeed(id, token, ok)),
         getHistoryCount: () => 0,
         listSessions: () => [],
       },
@@ -124,8 +124,8 @@ describe('continuation seed on the first input (#8866)', () => {
 
   it('#10116: building the text with the seed fails: a rejected, not-dispatched ack (not uncertain), and the seed stays owed', async () => {
     // A seed item prepareInputContext refuses makes the build throw before sendMessage.
-    ctx.sessions.sessionManager.claimContinuationSeed = (id) => {
-      const c = mgr.claimContinuationSeed(id)
+    ctx.sessions.sessionManager.claimContinuationSeed = async (id) => {
+      const c = (await mgr.claimContinuationSeed(id))
       return c?.item ? { ...c, item: { ...c.item, lifetime: 'durable' } } : c
     }
     await assert.rejects(() => send('first try', 'u1'))
@@ -300,11 +300,11 @@ describe('continuation seed on the first input (#8866)', () => {
   })
 
   it('a stale settle (wrong token) cannot consume or release a newer claim', async () => {
-    const claim = mgr.claimContinuationSeed('s1')
-    mgr.settleContinuationSeed('s1', 'not-the-token', true)
+    const claim = (await mgr.claimContinuationSeed('s1'))
+    await mgr.settleContinuationSeed('s1', 'not-the-token', true)
     assert.equal(pending(), true)
     assert.equal(mgr._continuationSeeds.get('s1').claimed, true)
-    mgr.settleContinuationSeed('s1', claim.token, false)
+    await mgr.settleContinuationSeed('s1', claim.token, false)
     assert.equal(mgr._continuationSeeds.get('s1').claimed, false)
   })
 })

@@ -1,7 +1,8 @@
 import fs from 'fs'
 import { performance } from 'perf_hooks'
 import { dirname, basename, join } from 'path'
-import { isWindows, writeFileRestricted, writeFileRestrictedAsync } from './platform.js'
+import { isWindows, stampWindowsAcl } from './platform.js'
+import { createStateFileWriter, rotateStateToBak } from './state-file-writer.js'
 import { createLogger } from './logger.js'
 import { savedHasHistory } from './session-archive-limits.js'
 
@@ -15,12 +16,6 @@ function pidIsAlive(pid) {
     return err?.code !== 'ESRCH'
   }
 }
-
-// Codes we treat as "destination is temporarily locked" on Windows.
-// EPERM/EACCES: antivirus or another process holds a handle.
-// EBUSY: destination is in use.
-// EEXIST: destination already exists and rename won't atomically replace (NTFS).
-const WINDOWS_LOCK_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EEXIST'])
 
 /**
  * Handles serialization/deserialization of session state to/from disk.
@@ -37,7 +32,7 @@ export class SessionStatePersistence {
    * @param {boolean} [options.isWindowsOverride] - Test-only: force Windows-specific branches regardless of host platform
    * @param {object} [options.asyncWriteOptions] - Test-only: seams forwarded to writeFileRestrictedAsync (`_fs`, `_rename`)
    */
-  constructor({ stateFilePath, stateTtlMs, persistDebounceMs = 2000, persistMaxWaitMs = 10_000, now = () => performance.now(), isWindowsOverride, asyncWriteOptions } = {}) {
+  constructor({ stateFilePath, stateTtlMs, persistDebounceMs = 2000, persistMaxWaitMs = 10_000, now = () => performance.now(), isWindowsOverride, asyncWriteOptions, writer, stateWriter, ackTimeoutMs = 30_000, setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout } = {}) {
     this._stateFilePath = stateFilePath
     this._stateTtlMs = stateTtlMs ?? 24 * 60 * 60 * 1000
     this._persistDebounceMs = persistDebounceMs
@@ -51,18 +46,17 @@ export class SessionStatePersistence {
     this._isWindows = isWindowsOverride ?? isWindows
     /** @type {string|null} the last write's unconfirmed-durability verdict (see serializeState) */
     this.lastDurabilityUnconfirmed = null
-    this._asyncWriteOptions = asyncWriteOptions ?? {}
-    /**
-     * #9928 — bumped by every synchronous write. An async write snapshots it
-     * when it starts and refuses to publish if it moved: a synchronous write
-     * (session-list mutation, shutdown flush) holds newer state, and a stale
-     * rename landing after it would silently roll it back.
-     */
-    this._writeGen = 0
-    /** @type {Promise<void>|null} the one async write in flight, if any */
+    this._writer = writer ?? stateWriter ?? createStateFileWriter({ stateFilePath, onWindows: this._isWindows, stampAcl: stampWindowsAcl, log, asyncWriteOptions, rotate: (main, bak) => this._rotateToBak(main, bak) })
+    this._ackTimeoutMs = ackTimeoutMs
+    this._setTimeout = setTimeoutFn
+    this._clearTimeout = clearTimeoutFn
+    this._writeSeq = 0
+    this._acceptedSeq = 0
     this._inFlight = null
-    /** @type {(() => unknown)|null} serializeFn queued while a write was in flight (coalesced: only the latest) */
+    this._pending = null
+    this._finalRequest = null
     this._trailingFn = null
+    this._persistInFlight = null
     /** @type {(() => unknown)|null} most recent debounced serializeFn, to re-arm after a failed sync write */
     this._lastPersistFn = null
   }
@@ -106,210 +100,114 @@ export class SessionStatePersistence {
     }
   }
 
-  /**
-   * Serialize session state to disk.
-   *
-   * Write order (audited in #4908): rotate the current file to `.bak` FIRST,
-   * then call `writeFileRestricted(mainPath, data)` which atomically writes
-   * via its own internal `.tmp` + rename on POSIX (and direct `writeFileSync`
-   * on Windows — see {@link writeFileRestricted}).
-   *
-   * Why rotate-then-write (not write-then-rotate)? Both orders are crash-safe,
-   * but rotate-first lets us reuse the shared atomic-write helper rather than
-   * hand-rolling a second `.tmp` + rename layer (the bespoke wrapper that
-   * #4874 collapsed elsewhere — this file was deferred per the #4874 issue
-   * body and audited separately in #4908):
-   *   - If we crash AFTER rotate but BEFORE the write completes, `restoreState`
-   *     falls back to `.bak` (see {@link restoreState} — when the main file is
-   *     missing or unparseable it reads from `.bak`) which still holds the
-   *     prior generation.
-   *   - `writeFileRestricted` is atomic on POSIX (internal rename replaces the
-   *     destination), so a partial write of the new generation cannot leave
-   *     half-written bytes at `mainPath`.
-   *   - On Windows, `writeFileRestricted` also writes to a temp file then
-   *     `renameSync`s it into place (#4913) — the `renameSync` is the atomic
-   *     step (it depends on the OS), and the temp write itself uses
-   *     `writeFileSync` (no POSIX mode bits apply). Same temp+rename shape as
-   *     POSIX since #4913; only the mode handling differs.
-   *
-   * `_rotateToBak`'s Windows retry-and-restore-`.bak` flow stays intact under
-   * the new order: the snapshot-and-restore happens before the main write, so
-   * a failed rotation leaves `.bak` holding whichever generation it held
-   * before serialize ran. The Windows `unlinkSync(mainPath)` step (NTFS
-   * EEXIST workaround) is no longer needed — after rotation, `mainPath`
-   * either does not exist (rotate succeeded) or holds the same bytes as
-   * `.bak` (rotate failed). `writeFileSync` on Windows overwrites either way.
-   *
-   * @param {object} state - The complete state object to write (version, timestamp, sessions, costs, etc.)
-   * @param {{ durable?: boolean }} [opts] - `durable` fsyncs the temp file before the rename, for
-   *   a caller about to drop its only other copy of the data (#8866)
-   * @returns {object} The state that was written
-   */
-  serializeState(state, { durable = false } = {}) {
-    // Reset first: a throw before the write must not leave a previous verdict.
+  /** Return the snapshot immediately; done answers only after publication. */
+  serializeState(state, { durable = false, rebuild, final = false, seq, async = false } = {}) {
     this.lastDurabilityUnconfirmed = null
-    // Supersede any async write in flight (#9928): this write carries newer state.
-    this._writeGen++
-    try {
-      return this._serializeStateSync(state, { durable })
-    } catch (err) {
-      // The generation bump above invalidated any good in-flight async write, and
-      // this write failed too: re-arm a debounced persist so the data is retried.
-      if (this._lastPersistFn) this.schedulePersist(this._lastPersistFn)
-      throw err
+    const requestSeq = seq ?? ++this._writeSeq
+    this._writeSeq = Math.max(this._writeSeq, requestSeq)
+    const { waiter, done } = this._createWaiter(requestSeq)
+    Object.defineProperty(state, 'done', { value: done, configurable: true, enumerable: false })
+    if (requestSeq <= this._acceptedSeq || this._finalRequest) {
+      this._answerWaiter(waiter, { seq: requestSeq, result: 'superseded', durabilityUnconfirmed: null })
+      return state
     }
-  }
-
-  /** @private */
-  _serializeStateSync(state, { durable }) {
-    const startedAt = performance.now()
-    const dir = dirname(this._stateFilePath)
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    const bakPath = this._stateFilePath + '.bak'
-    // Rotate the current file to .bak BEFORE writing the new generation so
-    // one generation survives a crash mid-write. Best-effort — a missing
-    // source file (first write) or rename failure must not block the new write.
-    if (fs.existsSync(this._stateFilePath)) {
-      this._rotateToBak(this._stateFilePath, bakPath)
+    this._acceptedSeq = requestSeq
+    // Pending requests retain one rebuild function, not every caller's snapshot.
+    const request = { seq: requestSeq, durable, rebuild: rebuild ?? (() => state), final, async, waiters: [waiter] }
+    if (final) {
+      request.bytes = JSON.stringify(state)
+      request.rebuild = null
+      this._finalRequest = request
+      this.cancelPersist({ cancelQueued: false })
     }
-    // writeFileRestricted does an atomic temp+rename on both POSIX and Windows
-    // (#4913); cleanup of the orphan temp on rename failure is handled inside.
-    // #5309 (WP-0.3) — pass a per-pid tmpSuffix so two processes writing the
-    // SAME state file (e.g. an accidental second `chroxy start` against
-    // ~/.chroxy/session-state.json, or a test runner + the daemon) don't race
-    // on a shared intermediate `.tmp` and clobber each other mid-write,
-    // corrupting the file. PIDs are unique among live processes, so the temp
-    // paths can't collide. Mirrors the models-cache precedent (models.js:488).
-    // Trade-off vs. the bare `.tmp`: the shared `.tmp` was self-healing (the
-    // next write O_TRUNC-reused it), whereas a per-pid temp orphaned by a
-    // hard-kill mid-write (between writeFileSync and renameSync) is never
-    // reused by a later process and no sweeper reclaims it. Accepted: such
-    // mid-write hard-kills are rare and the sidecar is tiny (matches models.js).
-    const json = JSON.stringify(state)
-    const written = writeFileRestricted(this._stateFilePath, json, { tmpSuffix: `.tmp-${process.pid}`, durable })
-    // A post-rename directory-fsync failure does NOT throw: the file is live but
-    // its durability is unproven. Keep the verdict for callers that drop another
-    // copy on the strength of this write (`SessionManager._flushPersistConfirmedDurable`).
-    this.lastDurabilityUnconfirmed = written?.durabilityUnconfirmed ?? null
-    log.info(`Serialized ${state.sessions?.length ?? 0} session(s) to ${this._stateFilePath} (${Buffer.byteLength(json)} bytes, ${Math.round(performance.now() - startedAt)}ms, sync)`)
+    if (this._inFlight) {
+      if (this._pending) {
+        request.durable ||= this._pending.durable
+        request.waiters.unshift(...this._pending.waiters)
+      }
+      this._pending = request
+      return state
+    }
+    this._startRequest(request, true, state)
     return state
   }
 
-  /**
-   * #9928 — asynchronous counterpart of {@link serializeState} for the hot,
-   * debounced path. `JSON.stringify` still runs on the event loop (it cannot be
-   * moved off it), but the file write, the dominant cost on a ~30 MB state, does
-   * not. The JSON is produced synchronously BEFORE the first await, so the write
-   * is a consistent snapshot of `state` however the caller mutates it afterwards.
-   *
-   * Same crash-safety contract as the sync path: the new generation is written to
-   * its own temp file, and only then, in one synchronous tick, is the current
-   * file rotated to `.bak` and the temp renamed over it. A crash at any point
-   * leaves the old or the new complete file (or `.bak` between rotate and rename,
-   * which `restoreState` falls back to). The temp name differs from the sync
-   * path's so a concurrent synchronous write never shares a temp file with it.
-   *
-   * Non-durable by design: no fsync, and `lastDurabilityUnconfirmed` is neither
-   * read nor set. Callers needing a durability verdict use the sync path.
-   *
-   * @param {object} state
-   * @returns {Promise<{ written: boolean }>} `written: false` when a synchronous
-   *   write superseded this one before it could publish.
-   */
-  async writeStateAsync(state) {
-    const gen = this._writeGen
-    const startedAt = performance.now()
-    const json = JSON.stringify(state)
-    const stringifyMs = performance.now() - startedAt
-    const dir = dirname(this._stateFilePath)
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    const bakPath = this._stateFilePath + '.bak'
-    const result = await writeFileRestrictedAsync(this._stateFilePath, json, {
-      tmpSuffix: this._asyncTmpPath().slice(this._stateFilePath.length),
-      _isWindowsOverride: this._isWindows,
-      ...this._asyncWriteOptions,
-      beforeCommit: () => {
-        if (gen !== this._writeGen) return false
-        if (fs.existsSync(this._stateFilePath)) this._rotateToBak(this._stateFilePath, bakPath)
-        return true
-      },
-    })
-    const bytes = Buffer.byteLength(json)
-    if (result.written) {
-      log.info(`Serialized ${state.sessions?.length ?? 0} session(s) to ${this._stateFilePath} (${bytes} bytes, ${Math.round(stringifyMs)}ms blocking stringify, ${Math.round(performance.now() - startedAt)}ms total, async)`)
-    } else {
-      log.info(`Async state write superseded by a synchronous write; discarded (${bytes} bytes)`)
-    }
-    return { written: result.written }
+  _createWaiter(seq) {
+    let resolve
+    const done = new Promise((answer) => { resolve = answer })
+    const waiter = { resolve, deadline: this._now() + this._ackTimeoutMs, timer: null, settled: false }
+    // The deadline closure must not retain serializeState's snapshot.
+    waiter.timer = this._setTimeout(() => this._answerWaiter(waiter, { seq, result: 'unconfirmed', durabilityUnconfirmed: 'Acknowledgement deadline expired' }), this._ackTimeoutMs)
+    waiter.timer?.unref?.()
+    return { waiter, done }
   }
 
-  /**
-   * Resolves once no async write is in flight (including a coalesced trailing
-   * one it spawns). Does not flush a pending debounce timer.
-   * @returns {Promise<void>}
-   */
-  async whenIdle() {
-    while (this._inFlight) await this._inFlight
+  _answerWaiter(waiter, ack) {
+    if (waiter.settled) return
+    waiter.settled = true
+    this._clearTimeout(waiter.timer)
+    if (ack.result !== 'unconfirmed' && this._now() >= waiter.deadline) {
+      ack = { seq: ack.seq, result: 'unconfirmed', durabilityUnconfirmed: 'Acknowledgement deadline expired' }
+    }
+    waiter.resolve(ack)
   }
 
-  /**
-   * Rotate the current state file to `.bak`. On POSIX `rename` atomically
-   * replaces the destination, but on Windows a pre-existing or locked `.bak`
-   * (antivirus / open handle) causes EPERM/EACCES/EBUSY/EEXIST. When that
-   * happens, remove the stale `.bak` and retry once before giving up — a
-   * missing rotation is acceptable (the write still proceeds) but silently
-   * skipping it leaves no prior-generation file to recover from.
-   *
-   * Subtlety: EPERM/EACCES/EBUSY are ambiguous — they can indicate either a
-   * locked *destination* (which our unlink+retry fixes) or a locked *source*
-   * (which our retry cannot fix). If we unlinked `.bak` on a source-locked
-   * error and the retry then failed, we would have silently deleted the prior
-   * generation for nothing. To stay crash-safe we snapshot the `.bak` bytes
-   * before unlinking and restore them if the retry fails, so the caller is
-   * never worse off than if rotation had simply been skipped.
-   * @private
-   */
-  _rotateToBak(mainPath, bakPath) {
-    try {
-      fs.renameSync(mainPath, bakPath)
-      return
-    } catch (err) {
-      if (!this._isWindows || !err || !WINDOWS_LOCK_CODES.has(err.code)) {
-        log.warn(`Failed to rotate state file to .bak: ${err?.message || err}`)
-        return
-      }
-      log.warn(`Rotation to .bak failed with ${err.code}; clearing stale .bak and retrying`)
-    }
-    // Snapshot the prior-generation .bak so we can restore it if the retry
-    // still fails (e.g. when the source file was actually the locked one).
-    let priorBak = null
-    try {
-      priorBak = fs.readFileSync(bakPath)
-    } catch (readErr) {
-      if (readErr && readErr.code !== 'ENOENT') {
-        log.warn(`Failed to snapshot existing .bak before retry: ${readErr.message}`)
-      }
-    }
-    try { fs.unlinkSync(bakPath) } catch (unlinkErr) {
-      if (unlinkErr && unlinkErr.code !== 'ENOENT') {
-        log.warn(`Failed to clear stale .bak: ${unlinkErr.message}`)
+  _startRequest(request, rethrow = false, initialState = null) {
+    let settleFlight
+    this._inFlight = new Promise((resolve) => { settleFlight = resolve })
+    const finish = (ack) => {
+      ack = { seq: request.seq, durabilityUnconfirmed: null, ...ack }
+      if (ack.result === 'published') this.lastDurabilityUnconfirmed = ack.durabilityUnconfirmed
+      for (const waiter of request.waiters) this._answerWaiter(waiter, ack)
+      this._inFlight = null
+      settleFlight()
+      const pending = this._pending
+      this._pending = null
+      if (pending) this._startRequest(pending)
+      else {
+        const next = this._trailingFn
+        this._trailingFn = null
+        if (next && !this._finalRequest) this._runPersist(next)
       }
     }
     try {
-      fs.renameSync(mainPath, bakPath)
-    } catch (retryErr) {
-      // Still locked — give up on rotation; the primary write below will
-      // still proceed so the user's state is not lost. Restore the prior
-      // generation bytes (if any) so a recovery path remains available.
-      log.warn(`Retry of .bak rotation failed: ${retryErr?.message || retryErr}`)
-      if (priorBak !== null) {
-        try {
-          writeFileRestricted(bakPath, priorBak)
-        } catch (restoreErr) {
-          log.warn(`Failed to restore prior .bak after retry failure: ${restoreErr?.message || restoreErr}`)
+      if (request.bytes === undefined) {
+        const state = initialState ?? request.rebuild()
+        initialState = null
+        if (state == null) {
+          finish({ result: 'cancelled' })
+          return
         }
+        request.bytes = JSON.stringify(state)
       }
+      request.rebuild = null
+      const result = this._writer({ seq: request.seq, durable: request.durable, bytes: request.bytes, async: request.async })
+      if (result && typeof result.then === 'function') {
+        Promise.resolve(result).then(finish, (error) => finish({ result: 'failed', error }))
+      } else finish(result)
+    } catch (error) {
+      finish({ result: 'failed', error })
+      if (this._lastPersistFn && !this._finalRequest) this.schedulePersist(this._lastPersistFn)
+      if (rethrow) throw error
+      log.error(`Failed to persist session state: ${error?.stack || error}`)
     }
+  }
+
+  writeStateAsync(state, opts = {}) {
+    const done = this.serializeState(state, { ...opts, async: true }).done
+    state = null
+    return done.then((ack) => {
+      if (ack.result === 'failed') throw ack.error
+      return { ...ack, written: ack.result === 'published' }
+    })
+  }
+
+  async whenIdle() {
+    while (this._inFlight || this._persistInFlight) await (this._persistInFlight ?? this._inFlight)
+  }
+
+  _rotateToBak(mainPath, bakPath) {
+    return rotateStateToBak(mainPath, bakPath, { onWindows: this._isWindows, stampAcl: stampWindowsAcl, log })
   }
 
   /**
@@ -453,6 +351,7 @@ export class SessionStatePersistence {
    * @param {() => void} serializeFn - Function to call when the debounce fires
    */
   schedulePersist(serializeFn) {
+    if (this._finalRequest) return
     this._lastPersistFn = serializeFn
     const now = this._now()
     if (this._persistTimer === null || this._persistPendingSince === null) {
@@ -483,25 +382,24 @@ export class SessionStatePersistence {
    * @private
    */
   _runPersist(serializeFn) {
-    if (this._inFlight) {
+    if (this._finalRequest) return
+    if (this._inFlight || this._persistInFlight) {
       this._trailingFn = serializeFn
       return
     }
     let result
-    try {
-      result = serializeFn()
-    } catch (err) {
+    try { result = serializeFn() } catch (err) {
       log.error(`Failed to persist session state: ${err?.stack || err}`)
       return
     }
     if (result && typeof result.then === 'function') {
-      this._inFlight = Promise.resolve(result)
+      this._persistInFlight = Promise.resolve(result)
         .catch((err) => { log.error(`Failed to persist session state: ${err?.stack || err}`) })
         .finally(() => {
-          this._inFlight = null
+          this._persistInFlight = null
           const next = this._trailingFn
           this._trailingFn = null
-          if (next) this._runPersist(next)
+          if (next && !this._finalRequest) this._runPersist(next)
         })
     }
   }
@@ -521,8 +419,12 @@ export class SessionStatePersistence {
   /**
    * Cancel any pending debounced persist.
    */
-  cancelPersist() {
+  cancelPersist({ cancelQueued = true } = {}) {
     this._trailingFn = null
+    if (cancelQueued && this._pending && !this._pending.final) {
+      for (const waiter of this._pending.waiters) this._answerWaiter(waiter, { seq: this._pending.seq, result: 'cancelled', durabilityUnconfirmed: null })
+      this._pending = null
+    }
     clearTimeout(this._persistTimer)
     this._persistTimer = null
     this._persistPendingSince = null
@@ -544,9 +446,27 @@ export class SessionStatePersistence {
    * @returns {boolean} false if the write was skipped or threw, true otherwise.
    */
   flushPersist(serializeFn) {
-    this.cancelPersist()
+    this.cancelPersist({ cancelQueued: false })
     try {
       return serializeFn() !== null
+    } catch (err) {
+      log.error(`Failed to flush session state: ${err?.stack || err}`)
+      return false
+    }
+  }
+
+  async flushPersistAsync(serializeFn, { durable = false } = {}) {
+    this.cancelPersist({ cancelQueued: false })
+    try {
+      let snapshot = serializeFn()
+      serializeFn = null
+      if (snapshot == null) return false
+      const done = snapshot.done ?? snapshot
+      snapshot = null
+      const ack = await done
+      const confirmed = ack?.result === 'published' && (!durable || !ack.durabilityUnconfirmed)
+      if (!confirmed) log.warn(`Session state write was not confirmed (${ack?.error?.message || ack?.durabilityUnconfirmed || ack?.result || 'no acknowledgement'})`)
+      return confirmed
     } catch (err) {
       log.error(`Failed to flush session state: ${err?.stack || err}`)
       return false

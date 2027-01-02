@@ -674,9 +674,9 @@ async function handleInput(ws, client, msg, ctx) {
     if (retainedRecord) return retainedRecord.attempt
     if (attempt === undefined) {
       attempt = allocateInputAttempt(entry.session, ctx.sessions.sessionManager.getHistory?.(targetSessionId) ?? [], () => {
-        if (ctx.sessions.sessionManager._flushPersistOrWarn?.(targetSessionId) === false) {
-          log.warn('Input attempt reservation could not be persisted; input continues with restart identity unconfirmed.')
-        }
+        Promise.resolve(ctx.sessions.sessionManager._flushPersistOrWarn?.(targetSessionId)).then((saved) => {
+          if (saved === false) log.warn('Input attempt reservation could not be persisted; input continues with restart identity unconfirmed.')
+        }, (err) => log.warn(`Input attempt reservation could not be persisted: ${err?.message || err}`))
       })
     }
     return attempt
@@ -1356,12 +1356,17 @@ async function handleInput(ws, client, msg, ctx) {
   }
   let sent
   try {
-    sent = sendWithContinuationSeed({
+    sent = await sendWithContinuationSeed({
       sessionManager: sm,
       sessionId: targetSessionId,
       session: entry.session,
       text: textToSend,
       buildText: buildDispatchText,
+      canDispatch: () => {
+        if (sm.getSession?.(targetSessionId)?.session !== entry.session || sm.isBudgetPaused(targetSessionId)) return false
+        const primary = ctx.transport.getPrimary(targetSessionId)
+        return !entry.session.isRunning || !primary || primary === client.id
+      },
       attachments,
       sendOptions: {
         isVoice: !!msg.isVoice,

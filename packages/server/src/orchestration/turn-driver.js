@@ -244,7 +244,7 @@ export class TurnDriver {
     try { return admit() === true } catch { return false }
   }
 
-  _beginTurn(sessionId, prompt, { label, timeoutMs, admit = null, onLateUsage = null }, resolve, reject) {
+  async _beginTurn(sessionId, prompt, { label, timeoutMs, admit = null, onLateUsage = null }, resolve, reject) {
     // Re-fetch the session at START time, not at driveTurn() time: a queued turn
     // may have waited behind the mutex while its session was destroyed/replaced.
     const entry = this._sm.getSession?.(sessionId)
@@ -294,11 +294,12 @@ export class TurnDriver {
     // now (another input's claim is open, or the claim could not be recorded durably)
     // refuses the turn, retry-safe: nothing was sent.
     try {
-      const sent = sendWithContinuationSeed({
+      const sent = await sendWithContinuationSeed({
         sessionManager: this._sm,
         sessionId,
         session: entry.session,
         text: prompt,
+        canDispatch: () => !ctx.settled && this._active.get(sessionId) === ctx && this._admitted(admit),
         sendOptions: {
           clientMessageId: `orch-${label || 'turn'}`,
           // #10116: a definite refusal ends the turn now. A queued turn can be refused at
@@ -315,8 +316,8 @@ export class TurnDriver {
           ...(typeof admit === 'function'
             ? {
                 admitAtFlush: () => {
-                  const ok = this._admitted(admit)
-                  if (!ok) this._finishTurn(ctx, () => ctx.reject(new TurnError('NOT_ADMITTED', `queued turn for session ${sessionId} was not admitted at flush`, { partialText: ctx.text() })))
+                  const ok = !ctx.settled && this._active.get(sessionId) === ctx && this._admitted(admit)
+                  if (!ok && !ctx.settled) this._finishTurn(ctx, () => ctx.reject(new TurnError('NOT_ADMITTED', `queued turn for session ${sessionId} was not admitted at flush`, { partialText: ctx.text() })))
                   return ok
                 },
               }

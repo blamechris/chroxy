@@ -257,17 +257,59 @@ describe('#9927 restore-failure-notices builders', () => {
 })
 
 describe('#9927 acknowledging parked failures', () => {
-  it('an acknowledged failure is not announced on connect nor counted in the startup report', () => {
+  it('an acknowledged failure is not announced on connect nor counted in the startup report', async () => {
     const { sm } = bootDaemon(twentySeven())
-    assert.deepEqual(sm.acknowledgeFailedRestores({ all: true }), { ok: true, count: 27 })
+    assert.deepEqual((await sm.acknowledgeFailedRestores({ all: true })), { ok: true, count: 27 })
     assert.deepEqual(connect(sm, PHONE).restoreFrames, [])
     assert.equal(connect(sm, DASHBOARD).roster.startupRestoreReport, undefined)
     assert.equal(sm.getFailedRestores().length, 27, 'still parked: listed, retryable, readable')
   })
 
-  it('the acknowledgement survives a daemon restart', () => {
+  it('does not acknowledge the same entry twice while the write is held', { timeout: 5000 }, async () => {
+    const { sm } = bootDaemon([parkedEntry(0)])
+    const real = sm._persistence._writer
+    let acknowledge
+    sm._persistence._writer = request => {
+      const ack = real(request)
+      return new Promise(resolve => { acknowledge = () => resolve(ack) })
+    }
+    const first = sm.acknowledgeFailedRestores({ sessionId: hex(1) })
+    assert.equal(typeof acknowledge, 'function')
+    try {
+      const second = await sm.acknowledgeFailedRestores({ sessionId: hex(1) })
+      assert.equal(second.ok, false)
+      assert.equal(second.count, 0)
+    } finally {
+      acknowledge()
+      sm._persistence._writer = real
+    }
+    assert.deepEqual(await first, { ok: true, count: 1 })
+  })
+
+  it('does not discard the same entry twice while the removal write is held', { timeout: 5000 }, async () => {
+    const { sm } = bootDaemon([parkedEntry(0)])
+    const real = sm._persistence._writer
+    let acknowledge
+    sm._persistence._writer = request => {
+      const ack = real(request)
+      return new Promise(resolve => { acknowledge = () => resolve(ack) })
+    }
+    const first = sm.discardFailedRestores({ sessionId: hex(1) })
+    assert.equal(typeof acknowledge, 'function')
+    try {
+      const second = await sm.discardFailedRestores({ sessionId: hex(1) })
+      assert.equal(second.ok, false)
+      assert.equal(second.count, 0)
+    } finally {
+      acknowledge()
+      sm._persistence._writer = real
+    }
+    assert.equal((await first).count, 1)
+  })
+
+  it('the acknowledgement survives a daemon restart', async () => {
     const { sm, statePath } = bootDaemon(twentySeven())
-    sm.acknowledgeFailedRestores({ all: true })
+    await sm.acknowledgeFailedRestores({ all: true })
     const marker = readDisk(statePath).sessions.find((s) => s.id === hex(1)).failedRestore
     assert.equal(marker.acknowledged, true)
     assert.equal(marker.failureId, hex(1000), 'keyed to the same failure')
@@ -278,17 +320,17 @@ describe('#9927 acknowledging parked failures', () => {
     assert.equal(readDisk(statePath).sessions.find((s) => s.id === hex(1)).failedRestore.acknowledged, true, 'and is written again')
   })
 
-  it('one acknowledged failure leaves the others announced', () => {
+  it('one acknowledged failure leaves the others announced', async () => {
     const { sm } = bootDaemon([parkedEntry(0), parkedEntry(1)])
-    assert.deepEqual(sm.acknowledgeFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1 })
-    assert.deepEqual(sm.acknowledgeFailedRestores({ sessionId: hex(1) }), { ok: true, count: 0 }, 'idempotent')
+    assert.deepEqual((await sm.acknowledgeFailedRestores({ sessionId: hex(1) })), { ok: true, count: 1 })
+    assert.deepEqual((await sm.acknowledgeFailedRestores({ sessionId: hex(1) })), { ok: true, count: 0 }, 'idempotent')
     assert.deepEqual(connect(sm, PHONE).restoreFrames.map((f) => f.sessionId), [hex(2)])
-    assert.equal(sm.acknowledgeFailedRestores({ sessionId: 'f'.repeat(32) }).code, 'FAILED_RESTORE_NOT_FOUND')
+    assert.equal((await sm.acknowledgeFailedRestores({ sessionId: 'f'.repeat(32) })).code, 'FAILED_RESTORE_NOT_FOUND')
   })
 
-  it('a NEW failure after the acknowledgement is announced: a new parked entry', () => {
+  it('a NEW failure after the acknowledgement is announced: a new parked entry', async () => {
     const { sm, statePath } = bootDaemon(twentySeven())
-    sm.acknowledgeFailedRestores({ all: true })
+    await sm.acknowledgeFailedRestores({ all: true })
     sm.destroyAll()
     const disk = readDisk(statePath)
     disk.sessions.push(parkedEntry(40))
@@ -300,7 +342,7 @@ describe('#9927 acknowledging parked failures', () => {
 
   it('a NEW failure of an acknowledged session (a Retry that fails again) is announced', async () => {
     const { sm, statePath } = bootDaemon([parkedEntry(0)])
-    sm.acknowledgeFailedRestores({ all: true })
+    await sm.acknowledgeFailedRestores({ all: true })
     assert.deepEqual(connect(sm, PHONE).restoreFrames, [])
     sm._attemptRestoreOne = () => { throw Object.assign(new Error('still no locator'), { code: 'CODEX_NATIVE_LOCATOR_MISSING' }) }
     const retry = await sm.retryFailedRestore(hex(1))
@@ -362,27 +404,27 @@ describe('#9927 acknowledging parked failures', () => {
     assert.equal('acknowledged' in marker, false)
   })
 
-  it('failed_restores_list rows say which failures are acknowledged', () => {
+  it('failed_restores_list rows say which failures are acknowledged', async () => {
     const { sm } = bootDaemon([parkedEntry(0), parkedEntry(1)])
     assert.deepEqual(sm.getFailedRestores().map((r) => r.acknowledged), [false, false])
-    sm.acknowledgeFailedRestores({ sessionId: hex(2) })
+    await sm.acknowledgeFailedRestores({ sessionId: hex(2) })
     const wire = ServerFailedRestoresListSchema.parse({ type: 'failed_restores_list', generatedAt: new Date().toISOString(), restores: sm.getFailedRestores() })
     assert.deepEqual(wire.restores.map((r) => [r.sessionId, r.acknowledged]), [[hex(1), false], [hex(2), true]])
   })
 
-  it('a failed state write is reported, acknowledges nothing, and a repeat writes again', () => {
+  it('a failed state write is reported, acknowledges nothing, and a repeat writes again', async () => {
     const { sm, statePath } = bootDaemon([parkedEntry(0)])
     let writes = 0
     sm._flushPersist = () => { writes++; return false }
-    const failed = sm.acknowledgeFailedRestores({ sessionId: hex(1) })
+    const failed = (await sm.acknowledgeFailedRestores({ sessionId: hex(1) }))
     assert.deepEqual(failed, { ...failed, ok: false, count: 0, code: 'FAILED_RESTORE_PERSIST_FAILED' })
     assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...failed }))
     assert.equal(sm.getFailedRestores()[0].acknowledged, false, 'rolled back in memory')
     assert.equal(connect(sm, PHONE).restoreFrames.length, 1, 'still announced')
-    assert.equal(sm.acknowledgeFailedRestores({ all: true }).code, 'FAILED_RESTORE_PERSIST_FAILED', 'a repeat tries the write again')
+    assert.equal((await sm.acknowledgeFailedRestores({ all: true })).code, 'FAILED_RESTORE_PERSIST_FAILED', 'a repeat tries the write again')
     assert.equal(writes, 2)
     delete sm._flushPersist
-    assert.deepEqual(sm.acknowledgeFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1 })
+    assert.deepEqual((await sm.acknowledgeFailedRestores({ sessionId: hex(1) })), { ok: true, count: 1 })
     assert.equal(readDisk(statePath).sessions[0].failedRestore.acknowledged, true)
   })
 
@@ -400,10 +442,10 @@ describe('#9927 discarding parked failures', () => {
     const { sm, statePath } = bootDaemon([...twentySeven(), recoverable, withWorktree])
     sm._discardClock = () => 0 // the count cap is under test, not the time budget
     // 27 is over the 25-entry batch: the first call says how many it left.
-    assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 25, kept: 1, remaining: 2 })
+    assert.deepEqual((await sm.discardFailedRestores({ all: true })), { ok: true, count: 25, kept: 1, remaining: 2 })
     assert.equal(sm.getFailedRestores().length, 4)
-    assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 2, kept: 1, remaining: 0 })
-    assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 0, kept: 1, remaining: 0 }, 'nothing left to do')
+    assert.deepEqual((await sm.discardFailedRestores({ all: true })), { ok: true, count: 2, kept: 1, remaining: 0 })
+    assert.deepEqual((await sm.discardFailedRestores({ all: true })), { ok: true, count: 0, kept: 1, remaining: 0 }, 'nothing left to do')
     assert.deepEqual(sm.getFailedRestores().map((f) => f.sessionId).sort(), [hex(31), hex(32)])
     const archived = sm.listArchivedSessions().sessions
     assert.equal(archived.length, 27)
@@ -414,32 +456,32 @@ describe('#9927 discarding parked failures', () => {
     assert.equal(readDisk(statePath).sessions.length, 2, 'dropped from the state file')
   })
 
-  it('discards one failure by id, refuses a worktree-backed one and reports a stale id', () => {
+  it('discards one failure by id, refuses a worktree-backed one and reports a stale id', async () => {
     const withWorktree = parkedEntry(1, { extra: { worktreePath: '/tmp/fixture-9927/wt' } })
     const { sm } = bootDaemon([parkedEntry(0), withWorktree])
-    assert.deepEqual(sm.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
-    const refused = sm.discardFailedRestores({ sessionId: hex(2) })
+    assert.deepEqual((await sm.discardFailedRestores({ sessionId: hex(1) })), { ok: true, count: 1, kept: 0 })
+    const refused = (await sm.discardFailedRestores({ sessionId: hex(2) }))
     assert.equal(refused.ok, false)
     assert.equal(refused.code, 'FAILED_RESTORE_WORKTREE_KEPT')
     assert.equal(sm.getFailedRestores().length, 1)
-    assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_NOT_FOUND')
+    assert.equal((await sm.discardFailedRestores({ sessionId: hex(1) })).code, 'FAILED_RESTORE_NOT_FOUND')
   })
 
-  it('keeps the entry when its history cannot be archived (archiving turned off)', () => {
+  it('keeps the entry when its history cannot be archived (archiving turned off)', async () => {
     const { sm } = bootDaemon([parkedEntry(0)], { sessionArchive: { enabled: false } })
-    const result = sm.discardFailedRestores({ sessionId: hex(1) })
+    const result = (await sm.discardFailedRestores({ sessionId: hex(1) }))
     assert.equal(result.ok, false)
     assert.equal(result.code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
     assert.equal(result.kept, 1)
     assert.equal(sm.getFailedRestores().length, 1, 'the only copy is not dropped')
   })
 
-  it('keeps the entry when the archive writes nothing because the record is over its size cap', () => {
+  it('keeps the entry when the archive writes nothing because the record is over its size cap', async () => {
     // ~100 bytes: any record of this history is over it, so the archive skips it.
     const { sm, statePath } = bootDaemon([parkedEntry(0), parkedEntry(1)], { sessionArchive: { enabled: true, maxMegabytes: 0.0001 } })
-    const one = sm.discardFailedRestores({ sessionId: hex(1) })
+    const one = (await sm.discardFailedRestores({ sessionId: hex(1) }))
     assert.deepEqual(one, { ...one, ok: false, count: 0, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' })
-    const all = sm.discardFailedRestores({ all: true })
+    const all = (await sm.discardFailedRestores({ all: true }))
     assert.deepEqual(all, { ...all, ok: false, count: 0, kept: 2, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' })
     assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...all }))
     assert.equal(sm.listArchivedSessions().sessions.length, 0, 'control: nothing was archived')
@@ -448,29 +490,29 @@ describe('#9927 discarding parked failures', () => {
     assert.equal(readDisk(statePath).sessions.length, 2, 'and still on disk')
   })
 
-  it('keeps the entry when the archive write fails', () => {
+  it('keeps the entry when the archive write fails', async () => {
     const { sm, statePath } = bootDaemon([parkedEntry(0)])
     const archiveDir = join(dir, 'archive')
     rmSync(archiveDir, { recursive: true, force: true })
     writeFileSync(archiveDir, 'a file where the archive directory should be')
-    const result = sm.discardFailedRestores({ sessionId: hex(1) })
+    const result = (await sm.discardFailedRestores({ sessionId: hex(1) }))
     assert.deepEqual(result, { ...result, ok: false, count: 0, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_FAILED' })
     assert.equal(sm.getFailedRestores().length, 1)
     assert.equal(readDisk(statePath).sessions.length, 1)
     rmSync(archiveDir, { force: true })
-    assert.deepEqual(sm.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 }, 'discarded once the archive works')
+    assert.deepEqual((await sm.discardFailedRestores({ sessionId: hex(1) })), { ok: true, count: 1, kept: 0 }, 'discarded once the archive works')
   })
 
-  it('discards an entry with no history whatever the archive does', () => {
+  it('discards an entry with no history whatever the archive does', async () => {
     const { sm } = bootDaemon([parkedEntry(0, { extra: { history: [] } })], { sessionArchive: { enabled: false } })
-    assert.deepEqual(sm.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
+    assert.deepEqual((await sm.discardFailedRestores({ sessionId: hex(1) })), { ok: true, count: 1, kept: 0 })
     assert.deepEqual(sm.getFailedRestores(), [])
   })
 
   it('a failed state write after the archive is reported, not claimed as persisted; discarding again after a restart is safe', async () => {
     const { sm, statePath } = bootDaemon([parkedEntry(0)])
     sm._flushPersist = () => false
-    const result = sm.discardFailedRestores({ sessionId: hex(1) })
+    const result = (await sm.discardFailedRestores({ sessionId: hex(1) }))
     assert.deepEqual(result, { ...result, ok: false, count: 1, kept: 0, code: 'FAILED_RESTORE_PERSIST_FAILED' })
     assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...result }))
     assert.equal(sm.listArchivedSessions().sessions.length, 1, 'the history is in the archive')
@@ -479,7 +521,7 @@ describe('#9927 discarding parked failures', () => {
     // writes and verifies its own complete record instead of reusing the first.
     const { sm: restarted } = reboot(statePath)
     assert.equal(restarted.getFailedRestores().length, 1)
-    assert.deepEqual(restarted.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
+    assert.deepEqual((await restarted.discardFailedRestores({ sessionId: hex(1) })), { ok: true, count: 1, kept: 0 })
     const copies = restarted.listArchivedSessions().sessions
     assert.equal(copies.length, 2, 'a restarted parked move writes its own new record')
     assert.equal(new Set(copies.map(row => row.archiveId)).size, 2)
@@ -490,21 +532,21 @@ describe('#9927 discarding parked failures', () => {
     }
     assert.deepEqual(readDisk(statePath).sessions, [])
   })
-  it('a failed state write after a discard schedules a retry write', () => {
+  it('a failed state write after a discard schedules a retry write', async () => {
     const { sm } = bootDaemon([parkedEntry(0)])
     sm._flushPersist = () => false
     let scheduled = 0
     sm._schedulePersist = () => { scheduled++ }
-    assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_PERSIST_FAILED')
+    assert.equal((await sm.discardFailedRestores({ sessionId: hex(1) })).code, 'FAILED_RESTORE_PERSIST_FAILED')
     assert.equal(scheduled, 1, 'a debounced retry write is scheduled')
   })
 
-  it('a repeat acknowledge after a failed state write attempts the write again', () => {
+  it('a repeat acknowledge after a failed state write attempts the write again', async () => {
     const { sm } = bootDaemon([parkedEntry(0)])
     let writes = 0
     sm._flushPersist = () => { writes++; return false }
-    assert.equal(sm.acknowledgeFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_PERSIST_FAILED')
-    assert.equal(sm.acknowledgeFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_PERSIST_FAILED')
+    assert.equal((await sm.acknowledgeFailedRestores({ sessionId: hex(1) })).code, 'FAILED_RESTORE_PERSIST_FAILED')
+    assert.equal((await sm.acknowledgeFailedRestores({ sessionId: hex(1) })).code, 'FAILED_RESTORE_PERSIST_FAILED')
     assert.equal(writes, 2)
   })
 
@@ -518,52 +560,52 @@ describe('#9927 discarding parked failures', () => {
       return booted
     }
 
-    it('stops bulk at archive_full and keeps every unprocessed entry for a later explicit choice', () => {
+    it('stops bulk at archive_full and keeps every unprocessed entry for a later explicit choice', async () => {
       const { sm } = boot()
       let asked = []
       const real = sm._sessionArchive.archiveOutcome.bind(sm._sessionArchive)
       sm._sessionArchive.archiveOutcome = (saved, reason, options) => { asked.push(saved.id); return real(saved, reason, options) }
-      const first = sm.discardFailedRestores({ all: true })
+      const first = (await sm.discardFailedRestores({ all: true }))
       assert.deepEqual(first, { ...first, ok: false, count: 0, kept: 30, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_FULL', reason: 'archive_full' })
       assert.equal(asked.length, 1, 'full stops the bulk immediately')
-      const second = sm.discardFailedRestores({ all: true })
+      const second = (await sm.discardFailedRestores({ all: true }))
       assert.equal(second.reason, 'archive_full')
       assert.equal(asked.length, 2, 'capacity can be retried, but never bypassed')
       assert.equal(sm.getFailedRestores().length, 30)
       assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...second }))
       asked = []
-      assert.equal(sm.discardFailedRestores({ sessionId: hex(26) }).count, 1, 'an explicitly selected smaller record can still fit')
+      assert.equal((await sm.discardFailedRestores({ sessionId: hex(26) })).count, 1, 'an explicitly selected smaller record can still fit')
       assert.equal(asked.length, 1)
     })
 
-    it('a single-session discard always retries the archive', () => {
+    it('a single-session discard always retries the archive', async () => {
       const { sm } = boot()
-      sm.discardFailedRestores({ all: true })
+      await sm.discardFailedRestores({ all: true })
       let asked = 0
       const real = sm._sessionArchive.archiveOutcome.bind(sm._sessionArchive)
       sm._sessionArchive.archiveOutcome = (saved, reason, options) => { asked++; return real(saved, reason, options) }
-      assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_ARCHIVE_FULL')
+      assert.equal((await sm.discardFailedRestores({ sessionId: hex(1) })).code, 'FAILED_RESTORE_ARCHIVE_FULL')
       assert.equal(asked, 1)
     })
 
-    it('stops starting archive work once the time budget is spent, always attempting at least one', () => {
+    it('stops starting archive work once the time budget is spent, always attempting at least one', async () => {
       const { sm } = bootDaemon(Array.from({ length: 6 }, (_, i) => parkedEntry(i)))
       let t = 0
       sm._discardClock = () => { t += 100; return t }
-      const result = sm.discardFailedRestores({ all: true })
+      const result = (await sm.discardFailedRestores({ all: true }))
       // Clock reads: start=100; each later check advances 100 ms, so entries are
       // started while elapsed < 250: the first (forced) plus two more.
       assert.ok(result.count >= 1 && result.count < 6, `partial batch, got ${result.count}`)
       assert.equal(result.count + result.remaining, 6)
       sm._discardClock = () => 0
-      assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: result.remaining, kept: 0, remaining: 0 })
+      assert.deepEqual((await sm.discardFailedRestores({ all: true })), { ok: true, count: result.remaining, kept: 0, remaining: 0 })
     })
 
-    it('attempts one entry even when the budget is already spent', () => {
+    it('attempts one entry even when the budget is already spent', async () => {
       const { sm } = bootDaemon(Array.from({ length: 3 }, (_, i) => parkedEntry(i)))
       let t = 0
       sm._discardClock = () => { t += 10_000; return t }
-      assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 1, kept: 0, remaining: 2 })
+      assert.deepEqual((await sm.discardFailedRestores({ all: true })), { ok: true, count: 1, kept: 0, remaining: 2 })
     })
   })
 })

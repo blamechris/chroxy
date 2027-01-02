@@ -1244,7 +1244,18 @@ export class BaseSession extends EventEmitter {
    * @returns {boolean}
    */
   get hasDequeueInFlight() {
-    return this._dequeuesInFlight > 0
+    return this._dequeuesInFlight > 0 || this._inputPreparationInFlight > 0
+  }
+
+  // Keep ordinary sends behind an input whose seed acknowledgement is pending.
+  _reserveInputDispatch() {
+    this._inputPreparationInFlight = (this._inputPreparationInFlight || 0) + 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this._inputPreparationInFlight--
+    }
   }
 
   /**
@@ -1254,7 +1265,7 @@ export class BaseSession extends EventEmitter {
    * @returns {boolean}
    */
   _mustWaitForDequeue(own = false) {
-    return this._dequeuesInFlight > 0 && !own
+    return (this._dequeuesInFlight > 0 || this._inputPreparationInFlight > 0) && !own
   }
 
   /**
@@ -1589,7 +1600,9 @@ export class BaseSession extends EventEmitter {
     const seed = sendOptions?.continuationSeed
     if (!seed) return prompt
     try {
-      seed.release()
+      Promise.resolve(seed.release()).catch((err) => {
+        ;(this._log || log).warn(`Continuation seed release failed: ${err?.message || err}`)
+      })
     } catch (err) {
       ;(this._log || log).warn(`Continuation seed release threw: ${err?.message || err}`)
     }
@@ -1605,21 +1618,24 @@ export class BaseSession extends EventEmitter {
   _dispatchPrompt(item) {
     const seed = item.sendOptions?.continuationSeed
     if (!seed) return { prompt: item.prompt }
-    try {
-      const out = seed.attach()
-      if (out && typeof out === 'object' && 'prompt' in out) {
-        return { prompt: out.prompt, ...(typeof out.release === 'function' ? { release: out.release } : {}) }
+    const attach = async () => {
+      try {
+        const out = await seed.attach()
+        if (out && typeof out === 'object' && 'prompt' in out) {
+          return { prompt: out.prompt, ...(typeof out.release === 'function' ? { release: out.release } : {}), ...(typeof out.isCurrent === 'function' ? { isCurrent: out.isCurrent } : {}) }
+        }
+        if (out?.admission) return { admission: out.admission }
+      } catch (err) {
+        ;(this._log || log).warn(`Continuation seed attach threw; refusing the send: ${err?.message || err}`)
       }
-      if (out?.admission) return { admission: out.admission }
-    } catch (err) {
-      ;(this._log || log).warn(`Continuation seed attach threw; refusing the send: ${err?.message || err}`)
+      return {
+        admission: {
+          status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+          reason: 'continuation_seed_unavailable', message: 'The archived transcript could not be attached, so nothing was sent. Try again.',
+        },
+      }
     }
-    return {
-      admission: {
-        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'continuation_seed_unavailable', message: 'The archived transcript could not be attached, so nothing was sent. Try again.',
-      },
-    }
+    return attach()
   }
 
   /**
@@ -1759,9 +1775,9 @@ export class BaseSession extends EventEmitter {
     // path emits `result` then drains; the abnormal paths drain via
     // _emitInterruptedTurnResult then emit `result`), so a client never sees the
     // dequeue ahead of the result that triggered it.
-    process.nextTick(() => {
+    process.nextTick(async () => {
       // A terminal clear may already have settled this item and released its count.
-      if (!this._deferredDequeues.delete(item)) return
+      if (!this._deferredDequeues.has(item)) return
       // #8281: the deferred send begins here. #10098: the window stays open through the
       // `message_dequeued` event below (a synchronous listener sending input must queue behind
       // this item) and closes exactly once, on every exit: destroyed, refused, thrown, sent.
@@ -1769,7 +1785,7 @@ export class BaseSession extends EventEmitter {
       const release = () => {
         if (released) return
         released = true
-        this._dequeuesInFlight = Math.max(0, this._dequeuesInFlight - 1)
+        if (this._deferredDequeues.delete(item)) this._dequeuesInFlight = Math.max(0, this._dequeuesInFlight - 1)
       }
       // #10104: a Stop landed after the shift. The item was still queued as far as the Stop's
       // caller and every client could tell, so it is cancelled with the queue: the same
@@ -1898,7 +1914,8 @@ export class BaseSession extends EventEmitter {
           // stays pending for the next input.
           let seedRefusal = null
           if (!refused) {
-            const dispatch = this._dispatchPrompt(item)
+            const pendingDispatch = this._dispatchPrompt(item)
+            const dispatch = pendingDispatch && typeof pendingDispatch.then === 'function' ? await pendingDispatch : pendingDispatch
             if ('admission' in dispatch) {
               refused = true
               deferredAdmission = dispatch.admission
@@ -1906,9 +1923,27 @@ export class BaseSession extends EventEmitter {
             } else {
               prompt = dispatch.prompt
               releaseSeedClaim = dispatch.release || null
+              // Recheck admission after an asynchronous attachment, while still reserved.
+              if (pendingDispatch && typeof pendingDispatch.then === 'function') refused = !this._admitQueuedItem(item) || dispatch.isCurrent?.() === false
+              if (refused) deferredAdmission = NOT_ADMITTED_ADMISSION
             }
           }
+          if (!this._deferredDequeues.has(item) || this._destroying) {
+            if (releaseSeedClaim) await releaseSeedClaim()
+            return
+          }
+          if (stoppedSinceShift()) {
+            if (releaseSeedClaim) await releaseSeedClaim()
+            cancelByStop()
+            return
+          }
           if (refused) {
+            if (releaseSeedClaim) await releaseSeedClaim()
+            if (!this._deferredDequeues.has(item) || this._destroying) return
+            if (stoppedSinceShift()) {
+              cancelByStop()
+              return
+            }
             const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
             this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
             refusalReported = true
@@ -1922,6 +1957,13 @@ export class BaseSession extends EventEmitter {
           const remaining = this._outgoingQueue.length + this._dequeuesInFlight - 1 // #10108: see cancelByStop
           this._emitMessageDequeued({ clientMessageId, ...(item.sendOptions?.attempt ? { attempt: item.sendOptions.attempt } : {}), queueLength: remaining, reason: 'flush' })
           ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
+          if (releaseSeedClaim && (this._destroying || stoppedSinceShift() || !this._deferredDequeues.has(item))) {
+            if (releaseSeedClaim) await releaseSeedClaim()
+            settleUnreported()
+            release()
+            this._continueDrainAfterRefusal()
+            return
+          }
           // The send begins now: this item's own dispatch bypasses the window check, input
           // that arrived meanwhile waits behind it.
           release()
@@ -1967,6 +2009,8 @@ export class BaseSession extends EventEmitter {
             ;(this._log || log).warn(`Queued follow-up send failed: ${err?.message || err}`)
           })
         } else releaseSeedClaim?.()
+      } catch (err) {
+        ;(this._log || log).warn(`Queued follow-up dispatch failed: ${err?.message || err}`)
       } finally {
         release()
       }

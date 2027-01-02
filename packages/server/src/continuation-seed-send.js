@@ -29,6 +29,13 @@
  * once its seed is consumed) costs one map lookup: the text and options pass through.
  */
 import { prepareInputContext } from './input-context.js'
+import { stillAuthorized } from './connection-authority.js'
+
+const dispatchTails = new WeakMap()
+const cancelledAdmission = () => ({
+  status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+  reason: 'input_cancelled', message: 'The input was cancelled before it was sent.',
+})
 
 // #8866: the refusal while another input's continuation-seed claim is open. A typed
 // `/model` (#9912) is refused with the same words for the same state.
@@ -89,13 +96,24 @@ export function thrownBeforeDispatch(err) {
  *   after the seed has observed the admission.
  * @param {boolean} [args.plainIfUnclaimable] - a seed that cannot be claimed (now, or at
  *   a queued item's flush) sends the text without it instead of refusing the input.
- * @returns {{ refused: object } | { result: any }} `refused`: nothing was sent, and the
+ * @param {() => boolean} [args.canDispatch] - rechecks caller admission after preparation.
+ * @returns {Promise<{ refused: object } | { result: any }> | { refused: object } | { result: any }} `refused`: nothing was sent, and the
  *   value is the retry-safe rejection (never with `plainIfUnclaimable`). Otherwise
  *   `result` is what `sendMessage` returned.
  *   A synchronous throw from `sendMessage` propagates, with the claim returned first; a
  *   throw while building the text propagates marked `thrownBeforeDispatch`.
  */
-export function sendWithContinuationSeed({
+export function sendWithContinuationSeed(args) {
+  const { sessionManager, sessionId, session, text, buildText = withSeedContext(text), attachments = [], sendOptions = {} } = args
+  if (!dispatchTails.has(session) && (!sessionManager?.claimContinuationSeed || sessionManager.hasContinuationSeed?.(sessionId) === false)) {
+    let prompt
+    try { prompt = buildText(null) } catch (err) { throw notDispatched(err) }
+    return { result: session.sendMessage(prompt, attachments, sendOptions) }
+  }
+  return sendWithClaim(args)
+}
+
+async function sendWithClaim({
   sessionManager,
   sessionId,
   session,
@@ -104,102 +122,134 @@ export function sendWithContinuationSeed({
   attachments = [],
   sendOptions = {},
   plainIfUnclaimable = false,
+  canDispatch = null,
 }) {
   const sm = sessionManager
-  // The claim this input holds right now (at most one), settled exactly once.
+  const stopGen = session._queueStopGen
+  // A later wake may send plain, but must still wait behind this preparation.
+  const predecessor = dispatchTails.get(session)
+  let unlock
+  const tail = new Promise((resolve) => { unlock = resolve })
+  dispatchTails.set(session, tail)
+  let releaseReservation = null
   let heldClaim = null
+  let settlement = Promise.resolve()
+  let dispatched = false
   const settle = (consumed) => {
-    if (!heldClaim) return
+    if (!heldClaim) return settlement
     const { token } = heldClaim
     heldClaim = null
-    sm?.settleContinuationSeed?.(sessionId, token, consumed)
+    // Admission callbacks cannot await, so retain and observe their acknowledgement.
+    settlement = Promise.resolve(sm?.settleContinuationSeed?.(sessionId, token, consumed)).catch(() => false)
+    return settlement
   }
-  // Claim the seed (if one is still owed) and build the text to write: for this call,
-  // and again at a queued item's flush.
-  const claimText = () => {
-    const claim = sm?.claimContinuationSeed?.(sessionId) ?? null
+  const claimCurrent = () => !heldClaim || !sm?.isContinuationSeedClaimCurrent ||
+    sm.isContinuationSeedClaimCurrent(sessionId, heldClaim.token, session)
+  const dispatchAllowed = () => {
+    if (session._destroying || session.destroyed === true || session._queueStopGen !== stopGen) return false
+    if (sm?._destroying || (typeof sm?.getSession === 'function' && sm.getSession(sessionId)?.session !== session)) return false
+    if (!stillAuthorized(sendOptions.isAuthorized)) return false
+    if (typeof sendOptions.admitAtFlush === 'function' && sendOptions.admitAtFlush() !== true) return false
+    if (typeof canDispatch === 'function' && canDispatch() !== true) return false
+    return !session._destroying && session.destroyed !== true && session._queueStopGen === stopGen && claimCurrent()
+  }
+  const claimText = async () => {
+    await settlement
+    const claim = await sm?.claimContinuationSeed?.(sessionId) ?? null
     if (claim?.busy || claim?.unpersisted) return { refusal: claim.busy ? 'busy' : 'unpersisted' }
     if (claim) heldClaim = claim
     try {
       return { text: buildText(claim?.item ?? null) }
     } catch (err) {
-      settle(false)
+      await settle(false)
       throw notDispatched(err)
     }
   }
-
-  let first = claimText()
-  if (first.refusal) {
-    if (!plainIfUnclaimable) return { refused: seedRefusalAdmission(first.refusal) }
-    first = { text: buildText(null) } // no claim held: a plain send, options untouched
-  }
-  const firstClaim = heldClaim
-  let options = sendOptions
-  if (firstClaim) {
-    let plainPrompt
-    try {
-      plainPrompt = buildText(null)
-    } catch (err) {
-      settle(false)
-      throw notDispatched(err)
-    }
-    const observe = (admission) => {
-      if (!heldClaim || !admission || typeof admission !== 'object') return
-      if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settle(false)
-      // `queued` with a claim still held: a provider that queued the text with the seed in
-      // it outside the shared queue (which would have returned the claim). It goes with
-      // that text, so it counts as consumed, as before #10103.
-      else if (
-        (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
-        (admission.status === 'queued' && admission.delivery === 'queued') ||
-        (admission.status === 'uncertain' && admission.delivery === 'unknown')
-      ) settle(true)
-    }
-    const callerAdmission = sendOptions.onInputAdmission
-    options = {
-      ...sendOptions,
-      onInputAdmission: (admission) => {
-        observe(admission)
-        if (typeof callerAdmission === 'function') callerAdmission(admission)
-      },
-      continuationSeed: {
-        plainPrompt,
-        release: () => settle(false),
-        attach: () => {
-          const next = claimText()
-          if (next.refusal) {
-            return plainIfUnclaimable ? { prompt: plainPrompt } : { admission: seedRefusalAdmission(next.refusal) }
-          }
-          const claimed = heldClaim
-          // Returns only the claim this attach took, if its send ends with no outcome.
-          return { prompt: next.text, release: () => { if (claimed && heldClaim === claimed) settle(false) } }
-        },
-      },
-    }
-  }
-
-  let result
   try {
-    result = session.sendMessage(first.text, attachments, options)
-  } catch (err) {
-    settle(false)
-    throw err
-  }
-  // #8866 / #10114: a claimed seed whose provider reported no admission while its call
-  // ran. Every in-tree provider reports one before its send settles on every branch that
-  // writes the prompt, and an outcome it cannot know is reported as `uncertain` (consumed
-  // above). So a send that settles with no outcome wrote nothing: the claim is returned
-  // and the next input carries the transcript, the rule a queued item's flush follows
-  // (#10103). A rejected call included; a synchronous return settles it now.
-  // #10103: only the claim this call took; one a queued item's flush takes later is
-  // settled by that send's own admission.
-  if (firstClaim && heldClaim === firstClaim) {
-    if (result && typeof result.then === 'function') {
-      const settleFirst = () => { if (heldClaim === firstClaim) settle(false) }
-      result.then(settleFirst, settleFirst)
-    } else {
-      settle(false)
+    if (predecessor) await predecessor
+    releaseReservation = session._reserveInputDispatch?.() ?? null
+    if (!dispatchAllowed()) return { refused: cancelledAdmission() }
+    let first = await claimText()
+    if (first.refusal) {
+      if (!plainIfUnclaimable) return { refused: seedRefusalAdmission(first.refusal) }
+      first = { text: buildText(null) }
     }
+    const firstClaim = heldClaim
+    let options = sendOptions
+    if (firstClaim) {
+      let plainPrompt
+      try { plainPrompt = buildText(null) } catch (err) {
+        await settle(false)
+        throw notDispatched(err)
+      }
+      const observe = (admission) => {
+        if (!heldClaim || !admission || typeof admission !== 'object') return
+        if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settle(false)
+        else if (
+          (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
+          (admission.status === 'queued' && admission.delivery === 'queued') ||
+          (admission.status === 'uncertain' && admission.delivery === 'unknown')
+        ) settle(true)
+      }
+      const callerAdmission = sendOptions.onInputAdmission
+      options = {
+        ...sendOptions,
+        onInputAdmission: (admission) => {
+          observe(admission)
+          if (typeof callerAdmission === 'function') callerAdmission(admission)
+        },
+        continuationSeed: {
+          plainPrompt,
+          release: () => settle(false),
+          attach: async () => {
+            const next = await claimText()
+            if (next.refusal) {
+              return plainIfUnclaimable ? { prompt: plainPrompt } : { admission: seedRefusalAdmission(next.refusal) }
+            }
+            const claimed = heldClaim
+            return {
+              prompt: next.text,
+              isCurrent: () => !claimed || (heldClaim === claimed && (!sm?.isContinuationSeedClaimCurrent || sm.isContinuationSeedClaimCurrent(sessionId, claimed.token, session))),
+              release: () => claimed && heldClaim === claimed ? settle(false) : settlement,
+            }
+          },
+        },
+      }
+    }
+    // Stop, teardown, authority and claim ownership can change at either await.
+    if (!dispatchAllowed()) {
+      await settle(false)
+      return { refused: cancelledAdmission() }
+    }
+    releaseReservation?.()
+    releaseReservation = null
+    let result
+    try {
+      dispatched = true
+      result = session.sendMessage(first.text, attachments, options)
+    } catch (err) {
+      await settle(false)
+      throw err
+    }
+    unlock()
+    if (dispatchTails.get(session) === tail) dispatchTails.delete(session)
+    if (firstClaim && heldClaim === firstClaim) {
+      const settleFirst = () => heldClaim === firstClaim ? settle(false) : settlement
+      if (result && typeof result.then === 'function') result.then(settleFirst, settleFirst)
+      else await settleFirst()
+    }
+    await settlement
+    return { result }
+  } catch (err) {
+    if (!dispatched) {
+      await settle(false)
+      throw notDispatched(err)
+    }
+    throw err
+  } finally {
+    releaseReservation?.()
+    unlock()
+    if (dispatchTails.get(session) === tail) dispatchTails.delete(session)
+    if (!dispatched && !session._hasTurnInFlight?.() && !session.hasDequeueInFlight) session._continueDrainAfterRefusal?.()
   }
-  return { result }
 }

@@ -37,7 +37,7 @@ const SESSION_ID_MAX_CHARS = 256
  * `failed_restore_action_result`, so the caller never waits on a reply that never
  * comes.
  */
-function handleFailedRestoreAction(ws, client, msg, ctx) {
+async function handleFailedRestoreAction(ws, client, msg, ctx) {
   const action = ACTIONS.has(msg?.action) ? msg.action : undefined
   const rawSessionId = typeof msg?.sessionId === 'string' ? msg.sessionId : ''
   // An over-long id is rejected below, never truncated into a different id; it
@@ -79,8 +79,8 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
   const previousRestores = sm.getFailedRestores?.() ?? []
   const target = all ? { all: true } : hasTargets ? { targets } : { sessionId }
   const result = action === 'acknowledge'
-    ? (typeof sm.acknowledgeFailedRestores === 'function' ? sm.acknowledgeFailedRestores(target) : { ok: false, count: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
-    : (typeof sm.discardFailedRestores === 'function' ? sm.discardFailedRestores(target) : { ok: false, count: 0, kept: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
+    ? (typeof sm.acknowledgeFailedRestores === 'function' ? await sm.acknowledgeFailedRestores(target) : { ok: false, count: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
+    : (typeof sm.discardFailedRestores === 'function' ? await sm.discardFailedRestores(target) : { ok: false, count: 0, kept: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
   log.info(`Failed restore ${action} (${all ? 'all' : 'one'}): ${result.count} changed${result.kept ? `, ${result.kept} kept` : ''}${result.remaining ? `, ${result.remaining} remaining` : ''}${result.ok ? '' : ` (${result.code})`}`)
   reply(result)
   const restores = sm.getFailedRestores?.() ?? []
