@@ -20,6 +20,8 @@ import { configPath } from './config-dir.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
 import { probeRuntime, formatRuntimeRefusal } from './runtime-preflight.js'
+import { API_TOKEN_EXPLICIT } from './config.js'
+import { getTokenStatus, isKeychainAvailable } from './keychain.js'
 
 // #6566: the StartupDisplay connect-block lines that carry the API token —
 // `   Token: <token>` and `   Dashboard: …?token=<token>`. Under --show-token the
@@ -64,7 +66,14 @@ export class Supervisor extends EventEmitter {
     super()
     this.config = config
     this._port = config.port || parseInt(process.env.PORT || '8765', 10)
-    this._apiToken = config.apiToken || process.env.API_TOKEN
+    this._tokenExplicit = config[API_TOKEN_EXPLICIT] ?? !!(config.apiToken || process.env.API_TOKEN)
+    this._explicitApiToken = this._tokenExplicit ? (config.apiToken || process.env.API_TOKEN) : null
+    this._savedTokenAtStart = this._readSavedToken()
+    this._hasStartupToken = !!(this._explicitApiToken || config.apiToken || this._savedTokenAtStart.value)
+    this._childHasRun = false
+    this._reportedToken = null
+    this._shownToken = null
+    this._apiToken = null
     this._tunnelMode = config.tunnel || 'quick'
     this._pidFilePath = config.pidFilePath || defaultPidFile()
     this._knownGoodFile = config.knownGoodFile || configPath('known-good-ref')
@@ -136,8 +145,9 @@ export class Supervisor extends EventEmitter {
   _publishDiscovery() {
     if (!this._ownsDiscovery || !this._childReady || this._shuttingDown) return
     if (this._legacyDiscoveryWatcher) this._readLegacyDiscovery(this._child)
-    const info = this._childConnectionInfo || { apiToken: this._apiToken }
+    const info = this._childConnectionInfo || {}
     this._apiToken = info.apiToken
+    if (info.apiToken) this._reportedToken = info.apiToken
     clearTimeout(this._publishRetryTimer)
     this._publishPid()
     // A failed write must not stop the caller: the child is serving either way.
@@ -158,6 +168,7 @@ export class Supervisor extends EventEmitter {
       if (removeErr) this._log.error(`Failed to remove the earlier connection info: ${removeErr.message}`)
       this._schedulePublishRetry()
     }
+    if (this._apiToken !== this._shownToken) this._showCurrentConnection().catch(err => this._log.error(`Failed to display connection info: ${err?.message || err}`))
   }
 
   _schedulePublishRetry() {
@@ -226,10 +237,47 @@ export class Supervisor extends EventEmitter {
     }
     this._childConnectionInfo = {
       ...this._childConnectionInfo,
-      apiToken: this._apiToken,
+      apiToken: record.value.apiToken,
       connectionUrl: pairing.has('pair') ? `chroxy://localhost?${pairing}` : null,
     }
     return true
+  }
+
+  _readSavedToken() {
+    try {
+      const cfg = JSON.parse(readFileSync(configPath('config.json'), 'utf-8'))
+      if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { status: 'error' }
+      if (cfg.apiToken) return { status: 'found', value: cfg.apiToken }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return { status: 'error' }
+    }
+    try { return isKeychainAvailable() ? getTokenStatus() : { status: 'unavailable' } } catch { return { status: 'error' } }
+  }
+
+  // The explicit token for the next child, or null once a later token was seen.
+  _explicitTokenForChild() {
+    const explicit = this._explicitApiToken
+    if (!explicit || !this._childHasRun) return explicit
+    const before = this._savedTokenAtStart
+    const saved = this._readSavedToken()
+    const unreadable = (status) => status === 'error' || status === 'unavailable'
+    if (this._reportedToken && this._reportedToken !== explicit) this._explicitApiToken = null
+    // An unchanged unreadable status keeps the explicit token until the child
+    // reports a replacement or saved state becomes readable with another token.
+    else if (unreadable(saved.status)) return saved.status === before.status ? explicit : null
+    else if (saved.value && saved.value !== explicit && (unreadable(before.status) || saved.value !== before.value)) this._explicitApiToken = null
+    else if (!saved.value && before.value) return null
+    return this._explicitApiToken
+  }
+
+  async _showCurrentConnection() {
+    if (!this._childReady || !this._apiToken) return
+    this._shownToken = this._apiToken
+    if (!this._tunnelDegraded && this._currentWsUrl) {
+      const connectionUrl = `chroxy://${this._currentWsUrl.replace(/^wss?:\/\//, '')}?token=${this._apiToken}`
+      await this._showConnectQr(connectionUrl, '📱 Scan this QR code with the Chroxy app:\n\n')
+    }
+    process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
   }
 
   /** Override point: fork a child process */
@@ -400,14 +448,13 @@ export class Supervisor extends EventEmitter {
   }
 
   async start() {
-    if (!this._apiToken) {
+    if (!this._hasStartupToken) {
       process.stderr.write('[!] No API token configured. Run \'chroxy init\' first.\n')
       this._exit(1)
       return
     }
 
-    // The token is held in this._apiToken; the supervisor's own environment no
-    // longer carries the names, and the child receives API_TOKEN explicitly.
+    // Only an explicit launch token may be forwarded to the child.
     removeChroxySecretsFromEnv()
 
     const bannerText = `Chroxy Supervisor v${SUPERVISOR_VERSION}`
@@ -434,21 +481,23 @@ export class Supervisor extends EventEmitter {
       // here (waitForTunnel throws on a routine DNS-settle failure) would crash
       // the supervisor. Contain it: log and let the next tunnel_recovered retry.
       try {
-      this._log.info(`Tunnel recovered after ${attempt} attempt(s)`)
-      await this._waitForTunnel(newHttpUrl)
-
-      if (newWsUrl !== this._currentWsUrl) {
-        this._currentWsUrl = newWsUrl
-        this._currentHttpUrl = newHttpUrl
+        this._log.info(`Tunnel recovered after ${attempt} attempt(s)`)
+        const changed = newWsUrl !== this._currentWsUrl || this._tunnelDegraded
+        if (changed) {
+          this._currentWsUrl = newWsUrl
+          this._currentHttpUrl = newHttpUrl
+          this._tunnelDegraded = true
+        }
+        await this._waitForTunnel(newHttpUrl)
+        if (!changed) return
         this._tunnelDegraded = false
         this._publishDiscovery()
-        const connectionUrl = `chroxy://${newWsUrl.replace('wss://', '')}?token=${this._apiToken}`
         process.stdout.write('\nNew tunnel URL:\n\n')
-        await this._showConnectQr(connectionUrl, '')
+        // Without a ready child there is nothing to show yet; its next ready shows the new URL.
+        if (!this._childReady) this._shownToken = null
+        await this._showCurrentConnection()
         process.stdout.write(`\n   URL:   ${this._urlForStdout(newWsUrl)}\n`)
-        process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         process.stdout.write('\n')
-      }
       } catch (err) {
         this._log.error(`tunnel_recovered handler failed (will retry on next recovery): ${err?.message || err}`)
       }
@@ -501,15 +550,11 @@ export class Supervisor extends EventEmitter {
     // failure #6641 addresses), so in degraded mode we advertise local/LAN only.
     // A throw in this block (QR encode / disk write) still routes to _failBoot().
     try {
-      const connectionUrl = `chroxy://${wsUrl.replace('wss://', '')}?token=${this._apiToken}`
-
       if (tunnelRoutable) {
         // 3a. Display connection info
         this._log.info(`${this._modeLabel} ready`)
-        const qrShown = await this._showConnectQr(connectionUrl, '📱 Scan this QR code with the Chroxy app:\n\n')
-        process.stdout.write(qrShown ? '\nOr connect manually:\n' : '\nConnect manually:\n')
+        process.stdout.write('\nConnect manually:\n')
         process.stdout.write(`   URL:   ${this._urlForStdout(wsUrl)}\n`)
-        process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         const dashboardBase = httpUrl || `http://localhost:${this._port}`
         process.stdout.write(`   Dashboard: ${this._urlForStdout(dashboardBase).replace(/\/+$/, '')}/dashboard\n`)
         process.stdout.write('\n')
@@ -519,7 +564,6 @@ export class Supervisor extends EventEmitter {
         process.stdout.write('\n⚠️  Tunnel not routable — serving on local/LAN only (no remote/QR access).\n')
         process.stdout.write(`   Dashboard: http://localhost:${this._port}/dashboard\n`)
         process.stdout.write(`   LAN:       http://<this-machine-ip>:${this._port}/dashboard\n`)
-        process.stdout.write(`   Token: ${maskToken(this._apiToken)}\n`)
         process.stdout.write('   For remote (phone) access, restart once the tunnel is routable, or use --tunnel named.\n\n')
       }
     } catch (err) {
@@ -583,7 +627,11 @@ export class Supervisor extends EventEmitter {
       CHROXY_TUNNEL: 'none',
     }
 
-    if (this._apiToken) childEnv.API_TOKEN = this._apiToken
+    delete childEnv.API_TOKEN
+    // A later saved token replaces the explicit one; the child reads it itself.
+    const explicitToken = this._explicitTokenForChild()
+    if (explicitToken) childEnv.API_TOKEN = explicitToken
+    childEnv.CHROXY_TOKEN_EXPLICIT = this._tokenExplicit ? '1' : '0'
     if (this.config.port) childEnv.PORT = String(this.config.port)
     if (this.config.cwd) childEnv.CHROXY_CWD = this.config.cwd
     if (this.config.model) childEnv.CHROXY_MODEL = this.config.model
@@ -603,9 +651,11 @@ export class Supervisor extends EventEmitter {
       execArgv: this._nodeArgs,
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     })
+    this._childHasRun = true
 
     const child = this._child
     this._childConnectionInfo = null
+    this._apiToken = null
     let stdoutRl, stderrRl
     if (this._child.stdout) {
       stdoutRl = createInterface({ input: this._child.stdout })
@@ -633,6 +683,8 @@ export class Supervisor extends EventEmitter {
     }
 
     this._child.on('message', (msg) => {
+      // Also read from a child that has just exited: its queued messages can arrive after 'exit'.
+      if (msg.type === 'startup_token_replacing') this._explicitApiToken = null
       if (this._child !== child || this._shuttingDown) return
       if (msg.type === 'connection_info') {
         this._childConnectionInfo = msg.info
@@ -687,6 +739,7 @@ export class Supervisor extends EventEmitter {
       // unhandled promise rejection (EventEmitter does not observe returned promises).
       void (async () => {
         this._ownsDiscovery = false
+        this._apiToken = null
         this._legacyDiscoveryWatcher?.()
         this._legacyDiscoveryWatcher = null
         clearTimeout(this._publishRetryTimer)

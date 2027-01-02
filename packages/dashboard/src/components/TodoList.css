@@ -46,7 +46,7 @@
 }
 
 .todo-list-item--in_progress .todo-list-marker {
-  color: var(--warning-fg, #fbbf24);
+  color: var(--warning-indicator, var(--warning-fg, #fbbf24));
 }
 
 .todo-list-item--pending .todo-list-marker {

@@ -8,9 +8,9 @@
  * 4. Defaults
  */
 
-import { readFileSync, existsSync, mkdirSync, copyFileSync, constants as fsConstants } from 'fs'
+import { readFileSync, existsSync, mkdirSync, copyFileSync, realpathSync, constants as fsConstants } from 'fs'
 import { createHash } from 'crypto'
-import { dirname } from 'path'
+import { dirname, resolve } from 'path'
 import { writeFileRestricted } from './platform.js'
 import { parseDuration } from './duration.js'
 import { createLogger } from './logger.js'
@@ -30,6 +30,7 @@ import { validateAcpProviders } from './acp-config.js'
 // lightweight.
 import { DEFAULT_SEMANTIC_TITLE_MODEL, DEFAULT_SEMANTIC_TITLE_TIMEOUT_MS } from './session-title.js'
 import { configPath } from './config-dir.js'
+import { getToken } from './keychain.js'
 import { SESSION_ARCHIVE_MAX_ENTRIES } from './session-archive-limits.js'
 import { validateAgentConnections } from './agent-connections.js'
 import { validateSessionSignalsConfig } from './notifications/session-signals-config.js'
@@ -1774,6 +1775,12 @@ export function validateConfig(config, verbose = false) {
   }
 }
 
+export const API_TOKEN_EXPLICIT = Symbol('apiTokenExplicit')
+
+function isSameFile(a, b) {
+  try { return realpathSync.native(a) === realpathSync.native(b) } catch { return resolve(a) === resolve(b) }
+}
+
 /**
  * Merge configuration from multiple sources with proper precedence.
  *
@@ -1785,12 +1792,13 @@ export function validateConfig(config, verbose = false) {
  *
  * @param {object} options - Options object from CLI
  * @param {object} options.fileConfig - Config loaded from file
+ * @param {string} options.configFilePath - Path of the loaded config file
  * @param {object} options.cliOverrides - CLI flag overrides
  * @param {object} options.defaults - Default values
  * @param {boolean} options.verbose - Log source of each config value
  * @returns {object} Merged config object
  */
-export function mergeConfig({ fileConfig = {}, cliOverrides = {}, defaults = {}, verbose = false }) {
+export function mergeConfig({ fileConfig = {}, configFilePath = configPath('config.json'), cliOverrides = {}, defaults = {}, verbose = false }) {
   const merged = {}
   const sources = {}
 
@@ -1819,7 +1827,13 @@ export function mergeConfig({ fileConfig = {}, cliOverrides = {}, defaults = {},
       const envKey = envKeyForConfig(key)
       if (process.env[envKey] !== undefined) {
         const envValue = parseEnvValue(key, process.env[envKey])
-        setValue(key, envValue, 'ENV')
+        // The service wrapper exports the keychain token as API_TOKEN.
+        let fromKeychain = false
+        if (key === 'apiToken' && process.env.CHROXY_DAEMON === '1' && envValue &&
+            (!fileConfig.apiToken || fileConfig.apiToken === envValue)) {
+          try { fromKeychain = envValue === getToken() } catch {}
+        }
+        setValue(key, envValue, fromKeychain ? 'keychain' : 'ENV')
       } else if (fileConfig[key] !== undefined) {
         setValue(key, fileConfig[key], 'config file')
       } else if (defaults[key] !== undefined) {
@@ -1843,6 +1857,10 @@ export function mergeConfig({ fileConfig = {}, cliOverrides = {}, defaults = {},
     }
   }
 
+  Object.defineProperty(merged, API_TOKEN_EXPLICIT, {
+    value: sources.apiToken === 'CLI' || sources.apiToken === 'ENV' ||
+      (sources.apiToken === 'config file' && !isSameFile(configFilePath, configPath('config.json'))),
+  })
   return merged
 }
 
