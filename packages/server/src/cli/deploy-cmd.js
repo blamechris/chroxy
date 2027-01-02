@@ -1,7 +1,7 @@
 /**
  * chroxy deploy — Validate and restart the running server
  */
-import { existsSync, mkdirSync, writeFileSync, readFileSync, statSync, unlinkSync } from 'fs'
+import { existsSync, mkdirSync, writeFileSync, readFileSync, unlinkSync } from 'fs'
 import { join } from 'path'
 import { get } from 'node:http'
 import { configDir } from './shared.js'
@@ -67,15 +67,6 @@ async function runningServer(supervisorPid) {
   }
 }
 
-function discoveryStamp() {
-  try {
-    const { ino, mtimeMs, size } = statSync(join(configDir(), 'connection.json'))
-    return `${ino}:${mtimeMs}:${size}`
-  } catch {
-    return null
-  }
-}
-
 function knownGoodTags() {
   return execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*', '--sort=-creatordate'], {
     encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
@@ -95,10 +86,11 @@ function tagCommit(tag) {
 
 async function recordRunningCommit(supervisorPid, knownGoodFile) {
   let recorded = null
+  let running = null
   let why = 'the running server did not answer'
   try {
     // The commit the server started from, in its own checkout; HEAD may have moved since.
-    const running = await runningServer(supervisorPid)
+    running = await runningServer(supervisorPid)
     if (running) {
       const age = Date.now() - Date.parse(running.startedAt)
       if (age >= RAN_WELL_MS) {
@@ -131,7 +123,7 @@ async function recordRunningCommit(supervisorPid, knownGoodFile) {
     console.log(earlier
       ? `[deploy] Could not record the running version: ${why}. A rollback would try ${earlier.slice(0, 8)}, the last version on record.`
       : `[deploy] Could not record the running version: ${why}. There is no earlier working version to go back to.`)
-    return
+    return running
   }
 
   try {
@@ -150,6 +142,7 @@ async function recordRunningCommit(supervisorPid, knownGoodFile) {
   } catch {
     console.warn('[deploy] Warning: could not prune old known-good tags.')
   }
+  return running
 }
 
 /**
@@ -327,14 +320,16 @@ export function registerDeployCommand(program) {
         }
 
         // Record only a running version, after restart prerequisites pass.
-        const before = discoveryStamp()
-        await recordRunningCommit(supervisorPid, KNOWN_GOOD_FILE)
-        // The supervisor rewrites or removes this record when its server restarts. A restart
-        // signal sent then could be ignored, or miss a replacement that already started.
-        if (before && discoveryStamp() !== before) {
-          console.error('[deploy] Chroxy restarted while this deploy was getting ready. Wait until it is running, then deploy again.')
-          process.exitCode = 1
-          return
+        const running = await recordRunningCommit(supervisorPid, KNOWN_GOOD_FILE)
+        // A restart signal could be ignored, or miss a replacement that already started,
+        // if the server restarted during the check.
+        if (running) {
+          const now = await runningServer(supervisorPid)
+          if (now?.pid !== running.pid || now.startedAt !== running.startedAt) {
+            console.error('[deploy] Chroxy restarted or stopped answering while this deploy was getting ready. Wait until it is running, then deploy again.')
+            process.exitCode = 1
+            return
+          }
         }
 
         console.log(`[deploy] Signaling supervisor (pid ${supervisorPid}) to restart...`)

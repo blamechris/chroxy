@@ -19,7 +19,8 @@ const setupModule = fileURLToPath(new URL('../_setup.mjs', import.meta.url))
 const commanderModule = import.meta.resolve('commander')
 let dir, config, cwd, savedConfig, savedExit, a, b, server, messages, signals, requests
 
-const ago = seconds => new Date(Date.now() - seconds * 1000).toISOString()
+const loaded = Date.now()
+const ago = seconds => new Date(loaded - seconds * 1000).toISOString()
 const git = (args, options = {}) => execFileSync('git', args, { encoding: 'utf8', stdio: 'pipe', ...options }).trim()
 const tags = () => git(['tag', '--list', 'known-good-*']).split('\n').filter(Boolean)
 const refFile = () => join(config, 'known-good-ref')
@@ -116,7 +117,7 @@ it('records running A while deploying B, then really rolls back to A', async () 
   assert.equal(tags().length, 1)
   assert.equal(git(['rev-parse', tags()[0]]), a)
   assert.equal(git(['rev-parse', 'HEAD']), b)
-  assert.deepEqual(requests, [{ url: '/api/daemon/idle', authorization: `Bearer ${token}` }])
+  assert.deepEqual(requests, Array(2).fill({ url: '/api/daemon/idle', authorization: `Bearer ${token}` }))
   assert.equal(signals.at(-1).signal, 'SIGUSR2')
   rollback(true)
   assert.equal(git(['rev-parse', 'HEAD']), a)
@@ -214,7 +215,7 @@ it('does not replace the ref when tag creation fails', async () => {
   git(['tag', 'known-good-42', a])
   writeFileSync(refFile(), a)
   mock.method(Date, 'now', () => 42)
-  await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: ago(61) })))
+  await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: new Date(42 - 61_000).toISOString() })))
   await deploy()
   assert.equal(readFileSync(refFile(), 'utf8'), a)
   assert.equal(git(['rev-parse', 'known-good-42']), a)
@@ -275,19 +276,35 @@ it('keeps one tag for each of five versions, the recorded one among them', async
   rollback(true)
 })
 
-for (const change of ['removed', 'rewritten']) {
-  it(`does not signal when the server restarts during the check (record ${change})`, async () => {
+for (const change of ['its record is gone', 'another process answers', 'it started again']) {
+  it(`does not signal when the server restarts during the check (${change})`, async () => {
+    const started = ago(61)
     await serve((_req, res) => {
-      if (change === 'removed') rmSync(join(config, 'connection.json'))
-      else connection({ startedAt: 'after a restart' })
-      res.end(JSON.stringify({ commit: a, startedAt: ago(61) }))
+      const again = requests.length > 1
+      res.end(JSON.stringify({
+        commit: a,
+        pid: again && change === 'another process answers' ? 2 : 1,
+        startedAt: again && change === 'it started again' ? ago(1) : started,
+      }))
+      if (change === 'its record is gone') rmSync(join(config, 'connection.json'))
     })
     await deploy()
     assert.equal(process.exitCode, 1)
     assert.ok(!signals.some(({ signal }) => signal === 'SIGUSR2'))
-    assert.ok(messages.some(message => message.includes('Chroxy restarted while this deploy was getting ready')))
+    assert.ok(messages.some(message => message.includes('restarted or stopped answering')))
   })
 }
+
+it('signals when a running server only refreshes its pairing link', async () => {
+  const started = ago(61)
+  await serve((_req, res) => {
+    connection({ connectionUrl: `chroxy://host?pair=${requests.length}` })
+    res.end(JSON.stringify({ commit: a, pid: 1, startedAt: started }))
+  })
+  await deploy()
+  assert.equal(process.exitCode, undefined)
+  assert.equal(signals.at(-1).signal, 'SIGUSR2')
+})
 
 it('keeps one tag for a commit that is deployed over repeatedly', async () => {
   await serve()
