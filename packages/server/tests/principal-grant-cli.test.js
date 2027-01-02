@@ -41,7 +41,7 @@ describe('Watch grant CLI', () => {
     const alias = join(f.dir, 'alias')
     symlinkSync(f.folder, alias)
     f.deps.confirmLabel = async () => {
-      assert.ok(f.output.some(s => s.includes(realpathSync(f.folder))))
+      assert.ok(f.output.some(s => s.includes(realpathSync.native(f.folder))))
       assert.ok(f.output.some(s => s.includes('replies and tool results')))
       assert.ok(f.output.some(s => s.includes('program running as this user')))
       assert.ok(f.output.some(s => s.includes('s1')))
@@ -49,7 +49,7 @@ describe('Watch grant CLI', () => {
     }
     const result = await commands.runAgentGrant({ label: 'codex', scope: 'observe', cwd: [alias], session: ['s1', 's2'] }, f.deps)
     assert.equal(result.ok, true)
-    assert.deepEqual(f.requests, [{ type: 'principal_admin_grant', label: 'codex', scope: 'observe', cwdRoots: [realpathSync(f.folder)], sessionIds: ['s1', 's2'], ttlMs: 86400000 }])
+    assert.deepEqual(f.requests, [{ type: 'principal_admin_grant', label: 'codex', scope: 'observe', cwdRoots: [realpathSync.native(f.folder)], sessionIds: ['s1', 's2'], ttlMs: 86400000 }])
     assert.ok(f.output.some(s => s.includes('chroxy agent check --token-file')))
     assert.ok(f.output.some(s => s.includes('codex.token')))
   })
