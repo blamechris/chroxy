@@ -6452,14 +6452,17 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // the old session's in-flight reply apply (see the factory).
     set(createEmptySessionPanels());
 
+    // A send before session_switched can reuse the previous stream ID, so drop
+    // the tab's background idle check before it becomes active.
+    if (get().sessionStates[sessionId]?.tabIdleCheck) updateSession(sessionId, () => ({ tabIdleCheck: undefined }));
+
     // Optimistically switch to cached state + mark notifications for target
     // session as read. #4890 — pre-widget we filtered the target session's
     // alerts out entirely, but the new Slack-style widget needs the entries
     // to persist as acknowledged history; the banners stack filters by
     // `readAt === undefined` at render time so the visual behaviour
     // (banners vanish on switch) is unchanged.
-    const { sessionStates } = get();
-    const cached = sessionStates[sessionId];
+    const cached = get().sessionStates[sessionId];
     const switchReadStamp = Date.now();
     const filteredNotifications = get().sessionNotifications.map((n) =>
       n.sessionId === sessionId && n.readAt === undefined
@@ -6469,11 +6472,6 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (cached) {
       set({
         activeSessionId: sessionId,
-        // A send before session_switched can reuse the previous stream ID.
-        // Retire its background check as part of the optimistic switch.
-        ...(cached.tabIdleCheck && {
-          sessionStates: { ...sessionStates, [sessionId]: { ...cached, tabIdleCheck: undefined } },
-        }),
         messages: cached.messages,
         streamingMessageId: cached.streamingMessageId,
         claudeReady: cached.claudeReady,
