@@ -44,6 +44,17 @@ pub fn attempt_generation() -> u64 {
     attempts().generation
 }
 
+/// Run a supervision change only while this window attempt still owns the handoff.
+/// The caller holds the server manager lock before taking the attempt lock.
+pub fn with_current_attempt<T>(generation: u64, action: impl FnOnce() -> T) -> Option<T> {
+    let state = attempts();
+    if state.generation != generation { return None; }
+    Some(action())
+}
+
+#[cfg(test)]
+pub(crate) static ATTEMPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// How many user attempts have begun.
 pub fn user_attempts() -> u64 {
     attempts().user_attempts
@@ -470,7 +481,7 @@ mod tests {
 
     #[test]
     fn attempt_generations_order_handoffs_and_a_handoff_does_not_supersede_itself() {
-        // No other test touches these statics; the counters only grow, so compare deltas.
+        let _serial = crate::lock_or_recover(&ATTEMPT_TEST_LOCK);
         set_awaiting();
         let users = user_attempts();
         let claimed = claim_awaiting().expect("the page was waiting");

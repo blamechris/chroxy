@@ -236,7 +236,14 @@ fn connect_to_daemon_leaves_the_tray_alone_while_the_apps_own_server_is_active()
     let lib = read("src/lib.rs");
     let body = body_of(&lib, "fn connect_to_daemon_now(");
     assert!(body.contains("let own = app_server_active(app);"), "the connect must ask whether the app's own server is active");
-    assert_eq!(body.matches("if !own { update_port_state(app, held); }").count(), 2, "the Chroxy and Foreign arms must not touch the tray for the app's own server");
+    assert_eq!(body.matches("if !own { update_port_state(app, held); }").count(), 1, "the Foreign arm must not touch the tray for the app's own server");
+    assert!(body.contains("connect_existing_for_attempt("), "Connect must use the attempt-checked supervision change");
+    let connect = body_of(&lib, "fn connect_existing_for_attempt(");
+    assert!(connect.contains("window::with_current_attempt(generation,") && connect.contains("let owned = mgr.connect_existing_server();"), "Connect must check its window attempt under the manager lock before retiring supervision");
+    let owned = &body[body.find("if owned {").expect("owned connection branch")..];
+    let split = owned.find("} else {").expect("external connection branch");
+    assert!(owned[..split].contains("monitor_owned_lifetime_with(") && !owned[..split].contains("update_port_state("), "connecting to our child transfers supervision without showing it as external");
+    assert!(owned[split..].contains("update_menu_state(app, MenuState::Stopped); update_port_state(app, held);"), "external Connect must leave usable stopped controls before handoff");
     assert!(body.contains("The server on port {} is still starting."), "the Free arm names the starting server");
     assert!(body.contains("show_on_bundled_page(app, &msg);"), "the Free arm shows its reason on the loading page");
 }

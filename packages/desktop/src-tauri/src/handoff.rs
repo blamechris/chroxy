@@ -68,11 +68,17 @@ pub fn begin(prove: &dyn Fn(u16) -> Option<String>, sink: &dyn Sink, port: u16) 
 }
 
 /// Second half, after the pause: prove again, then navigate with the token that
-/// proved this time; otherwise refuse.
-pub fn finish(prove: &dyn Fn(u16) -> Option<String>, sink: &dyn Sink, port: u16) {
+/// proved this time; otherwise refuse. `false` when it refused.
+pub fn finish(prove: &dyn Fn(u16) -> Option<String>, sink: &dyn Sink, port: u16) -> bool {
     match prove(port) {
-        Some(token) => sink.navigate(&dashboard_url(port, Some(&token))),
-        None => sink.refuse(port),
+        Some(token) => {
+            sink.navigate(&dashboard_url(port, Some(&token)));
+            true
+        }
+        None => {
+            sink.refuse(port);
+            false
+        }
     }
 }
 
@@ -183,7 +189,7 @@ mod tests {
         let rec = Rec::new();
         let prove = scripted(&rec, vec![Some("tok"), None]);
         assert!(begin(&prove, &rec, 8765));
-        finish(&prove, &rec, 8765);
+        assert!(!finish(&prove, &rec, 8765), "a refusal is not a handoff");
         assert_eq!(
             rec.log(),
             vec![
@@ -202,7 +208,7 @@ mod tests {
         let rec = Rec::new();
         let prove = scripted(&rec, vec![Some("old"), Some("new")]);
         assert!(begin(&prove, &rec, 9000));
-        finish(&prove, &rec, 9000);
+        assert!(finish(&prove, &rec, 9000));
         let log = rec.log();
         assert_eq!(log.last().unwrap(), "navigate http://127.0.0.1:9000/dashboard?token=new");
     }
