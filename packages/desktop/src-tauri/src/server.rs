@@ -530,6 +530,10 @@ fn prepare_port_validated(
                     Ok(PortPrep::Ready)
                 }
                 LaunchDecision::ReclaimOwnOrphan => {
+                    // A server of ours that still answers needs no runtime: use it.
+                    if let (Err(_), PortState::Chroxy(p)) = (runtime, held) {
+                        return Ok(PortPrep::Adopt(p));
+                    }
                     runtime.clone()?;
                     ops.terminate(&own);
                     ops.kill_tunnels(port);
@@ -2424,6 +2428,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refused_runtime_adopts_our_answering_orphan_and_leaves_a_silent_one() {
+        let refused = Err("fixture refusal".to_string());
+        let rec = Rec::new(PortState::Chroxy(8765), &[42]);
+        assert_eq!(prepare_port_validated(StartOrigin::Launch, 8765, &rec, &refused), Ok(PortPrep::Adopt(8765)));
+        assert_eq!(rec.log(), vec!["probe".to_string(), "own_holder_pids".to_string()]);
+        let rec = Rec::new(PortState::Foreign(8765), &[42]);
+        assert_eq!(prepare_port_validated(StartOrigin::Launch, 8765, &rec, &refused), Err("fixture refusal".to_string()));
+        assert_eq!(rec.log(), vec!["probe".to_string(), "own_holder_pids".to_string()]);
+    }
+
     // --- the service restart gap (#8890) ---
 
     #[test]
@@ -3358,10 +3373,14 @@ mod tests {
         let answer_rx = Mutex::new(answer_rx);
         let poll = mgr.start_health_poll_timed(Arc::new(move |port| {
             entered_tx.send(()).unwrap();
-            answer_rx.lock().unwrap().recv().unwrap();
-            PortState::Chroxy(port) // Another daemon answers the in-flight request.
+            if answer_rx.lock().unwrap().recv().unwrap() { PortState::Chroxy(port) } else { PortState::Free }
         }), no_service(), Duration::ZERO, Duration::from_millis(10), Duration::from_millis(10));
         entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // The first check can land in the clock tick the poll started in.
+        while matches!(mgr.status(), ServerStatus::Starting) {
+            answer_tx.send(false).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
         assert!(matches!(mgr.status(), ServerStatus::Error(_)), "startup timed out");
         drop(mgr.child.as_mut().unwrap().stdin.take());
         mgr.child.as_mut().unwrap().wait().unwrap();
@@ -3372,7 +3391,7 @@ mod tests {
         assert!(mgr.child.is_none());
         assert!(!record.exists());
         assert!(mgr.health_generation.load(Ordering::SeqCst) > generation);
-        answer_tx.send(()).unwrap();
+        answer_tx.send(true).unwrap(); // Another daemon answers the in-flight request.
         poll.join().unwrap();
         assert!(matches!(mgr.status(), ServerStatus::Error(_)), "another daemon must not become our Running child");
         mgr.stop_for_service_handoff_with(|_, _| panic!("the new daemon's tunnel must not be touched"));
@@ -3506,10 +3525,13 @@ mod tests {
                 let mut mgr = manager_on(18765);
                 let rec = Rec::new(held, &[42]);
                 let selection = refusing_selection(&mut mgr);
-                let err = mgr
-                    .start_selected_with(origin, selection, &rec, |_, _| panic!("must not spawn"))
-                    .unwrap_err();
-                assert!(err.contains("fixture probe refused"), "{err}");
+                let result = mgr.start_selected_with(origin, selection, &rec, |_, _| panic!("must not spawn"));
+                if matches!((origin, held), (StartOrigin::Launch, PortState::Chroxy(_))) {
+                    assert_eq!(result, Ok(StartOutcome::Adopted(18765)), "an answering server needs no runtime");
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(err.contains("fixture probe refused"), "{err}");
+                }
                 assert!(
                     !killed(&rec.log()) && !rec.log().contains(&"kill_tunnels".into()),
                     "{:?}",

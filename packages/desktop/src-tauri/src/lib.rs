@@ -3106,7 +3106,7 @@ fn report_server_failure(app: &tauri::AppHandle, title: &str, message: &str, liv
     route_server_failure(live,
         || { let _ = app.emit("server_notice", message); show_on_bundled_page(app, message); },
         || window::emit_server_error(app, message));
-    let brief = if live { "The existing Chroxy server was left running. See the app for details, then restart from the tray menu." } else { "See the app for details, then restart from the tray menu." };
+    let brief = if live { "The existing Chroxy server was left running. See the app for details, then restart from the tray menu." } else { "See the app for details, then start it again from the tray menu." };
     send_notification(app, title, brief);
 }
 
@@ -3986,7 +3986,7 @@ mod tests {
     }
 
     #[test]
-    fn health_blip_with_the_same_live_child_never_hands_off() {
+    fn watcher_ignores_a_health_blip_on_an_open_dashboard() {
         let mut state = tray_state::WatchState::default();
         let handoffs = std::cell::Cell::new(0);
         for status in [ServerStatus::Running, ServerStatus::Error("blip".into()), ServerStatus::Running] {
@@ -3997,7 +3997,8 @@ mod tests {
         assert_eq!(handoffs.get(), 0);
     }
 
-    fn assert_single_restart_handoff() {
+    #[test]
+    fn watcher_never_repeats_a_finished_handoff() {
         let mut state = tray_state::WatchState::default();
         let handoffs = std::cell::Cell::new(0);
         let on_app_page = std::cell::Cell::new(true);
@@ -4012,16 +4013,6 @@ mod tests {
                 |_| handoff(), &mut state);
         }
         assert_eq!(handoffs.get(), 1);
-    }
-
-    #[test]
-    fn auto_restart_hands_off_exactly_once() {
-        assert_single_restart_handoff();
-    }
-
-    #[test]
-    fn user_restart_hands_off_exactly_once() {
-        assert_single_restart_handoff();
     }
 
     #[test]

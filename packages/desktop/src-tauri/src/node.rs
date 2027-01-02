@@ -262,6 +262,7 @@ mod tests {
 
     #[test]
     fn recovery_names_real_settings_file_and_install_for_missing_node() {
+        let _guard = crate::config::env_lock();
         let custom = recovery(true, true);
         assert!(custom.contains(&crate::settings::DesktopSettings::path().unwrap().display().to_string()));
         assert!(custom.contains("Change or remove nodePath") && custom.contains("reopen Chroxy"));
