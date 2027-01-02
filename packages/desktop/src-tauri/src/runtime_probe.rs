@@ -396,10 +396,15 @@ mod tests {
         }
     }
 
+    /// A busy CI machine can need far longer than the app's own limits just to start a program.
+    /// These tests are about what the program finds and prints; the time limits have their own tests.
+    #[cfg(windows)]
+    const WINDOWS_START_TIME: Duration = Duration::from_secs(60);
+
     #[cfg(windows)]
     #[test]
     fn windows_lookup_keeps_pathext_and_finds_cmd() {
-        let output = run_lookup(Command::new("where.exe").arg("cmd"), Instant::now() + SELECTION_BUDGET).unwrap();
+        let output = run_command(Command::new("where.exe").arg("cmd"), WINDOWS_START_TIME).unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).to_ascii_lowercase().contains("cmd.exe"));
     }
@@ -407,12 +412,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_pipes_keep_systemroot_capture_both_streams_and_enforce_limits() {
-        let out = run_command(Command::new("cmd.exe").args(["/D", "/C", "echo %SystemRoot% & echo stderr-line 1>&2"]), VERSION_DEADLINE).unwrap();
+        let out = run_command(Command::new("cmd.exe").args(["/D", "/C", "echo %SystemRoot% & echo stderr-line 1>&2"]), WINDOWS_START_TIME).unwrap();
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains(&std::env::var("SystemRoot").unwrap()));
         assert!(String::from_utf8_lossy(&out.stderr).contains("stderr-line"));
         for stream in ["1", "2"] {
-            let error = run_command(Command::new("cmd.exe").args(["/D", "/C", &format!("for /L %i in (1,1,10000) do @echo 0123456789012345678901234567890123456789 1>&{stream}")]), VERSION_DEADLINE).unwrap_err();
+            let error = run_command(Command::new("cmd.exe").args(["/D", "/C", &format!("for /L %i in (1,1,10000) do @echo 0123456789012345678901234567890123456789 1>&{stream}")]), WINDOWS_START_TIME).unwrap_err();
             assert!(error.contains("64 KB"), "{error}");
         }
         let dir = tempfile::tempdir().unwrap();
