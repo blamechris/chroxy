@@ -1104,8 +1104,11 @@ async function deployOnce(opts, d, meta) {
       } else if (attempt.deferred || attempt.previous === null) markFailed(attempt.target, 'rolled-back-health')
       else persist({ mandatory: true })
     }
-    const healing = state.refusal?.target === running ||
-      (!state.rollbackTo && state.protocols?.at(-1) === running && running !== state.previous)
+    // A version that runs and stays healthy replaces saved state about it or an older one.
+    const healing = running !== null && (state.refusal?.target === running ||
+      (!state.rollbackTo && ((Boolean(state.previous) && running !== state.previous) ||
+        state.protocols?.at(-1) === running && running !== state.previous ||
+        (state.failedTarget === running && target !== running))))
     if (!attempt && healing && !opts.dryRun && (await confirmLocal(running, pr.pid)).ok) {
       const verified = await settleAndVerify(running, pr.pid)
       if (verified.ok) settled({ clearFailure: state.failedTarget === running })
@@ -1128,7 +1131,9 @@ async function deployOnce(opts, d, meta) {
       if (!opts.dryRun && !opts.force && waiting !== 'none') return deferWaiting(state.refusal?.target || target, waiting)
       recovery = opts.force || waiting === 'none'
     }
-    const earlier = state.previous || running || head
+    // The saved commit belongs to one interrupted deploy. Ignore it if the server was moved by hand since.
+    const inPlace = running || head
+    const earlier = state.previous && state.protocols?.includes(inPlace) ? state.previous : inPlace
     const oldForRollback = state.refusal || earlier === state.failedTarget ? null : earlier
     const treeOk = head === desired && stamp?.sha === desired
     const needsWork = !(running === desired && treeOk)

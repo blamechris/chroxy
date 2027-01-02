@@ -42,7 +42,7 @@ import { defaultDeps, deploy, parseArgs, POSTPONE_MAX_MS, REQUEST_SKEW_MS } from
 
 // Every case in this file. Bump it when you add one: a case that vanishes
 // should break the run rather than quietly shrink it.
-const MIN_CASES = 269
+const MIN_CASES = 273
 
 let pass = 0
 let fail = 0
@@ -3439,6 +3439,61 @@ await test('a failed target is never saved as the rollback destination after mai
   eq((await env.run()).outcome, 'deployed')
   eq(head(), next)
   assert(states.every(s => s.rollbackTo !== bad && s.attempt.previous !== bad), 'known failed code cannot become a rollback destination')
+})
+
+await test('a version that failed once but now runs healthily is the rollback destination for the next one', async () => {
+  const { env, push, head } = makeRepos()
+  const second = push('b.txt', 'two', 'second')
+  // Its build failed once while the service restarted on the new tree.
+  saveState(env, { failedTarget: second, failedOutcome: 'rolled-back-build' })
+  env.daemon.commit = second
+  eq((await env.run()).outcome, 'skipped-failed-target')
+  eq([head(), env.state().failedTarget], [second, second], 'the mark stays while main still points at it')
+  const third = push('c.txt', 'three', 'third')
+  env.daemon.brokenCommits.add(third)
+  eq((await env.run()).outcome, 'rolled-back-health')
+  eq([head(), env.daemon.commit, env.state().failedTarget], [second, second, third])
+})
+
+for (const moved of ['by hand to a newer version', 'by a service restart onto the interrupted version']) {
+  await test(`after an interrupted build, a server moved ${moved} is the rollback destination`, async () => {
+    const { env, push, head } = makeRepos()
+    let live = push('b.txt', 'two', 'second')
+    env.crashOn = (cmd, args) => cmd === 'npm' && args[0] === 'run'
+    eq((await env.run()).outcome, 'failed')
+    assert(env.state().previous, 'premise: the earlier commit is saved')
+    env.crashOn = null
+    if (moved.startsWith('by hand')) {
+      live = push('c.txt', 'three', 'third')
+      g(env.checkout, 'fetch', 'origin', 'main')
+      g(env.checkout, 'merge', '--ff-only', live)
+      env.seedStamp(live)
+    }
+    env.daemon.commit = live
+    const bad = push('d.txt', 'four', 'fourth')
+    env.daemon.brokenCommits.add(bad)
+    eq((await env.run()).outcome, 'rolled-back-health')
+    eq([head(), env.daemon.commit, env.state().failedTarget], [live, live, bad])
+  })
+}
+
+await test('a server moved by hand that is unhealthy still replaces the saved earlier commit', async () => {
+  const { env, push } = makeRepos()
+  push('b.txt', 'two', 'second')
+  env.crashOn = (cmd, args) => cmd === 'npm' && args[0] === 'run'
+  eq((await env.run()).outcome, 'failed')
+  env.crashOn = null
+  const live = push('c.txt', 'three', 'third')
+  g(env.checkout, 'fetch', 'origin', 'main')
+  g(env.checkout, 'merge', '--ff-only', live)
+  env.seedStamp(live)
+  env.daemon.commit = live
+  env.daemon.brokenCommits.add(live)
+  push('d.txt', 'four', 'fourth')
+  const saved = []
+  env.onRun = (cmd, args) => { if (cmd === 'launchctl' && args[0] === 'kill') saved.push(env.state().rollbackTo) }
+  eq((await env.run()).outcome, 'deployed')
+  eq(saved, [live])
 })
 
 await test('saving the earlier commit fails before the tree changes', async () => {

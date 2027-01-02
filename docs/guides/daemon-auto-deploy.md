@@ -93,7 +93,9 @@ target failed and restores nothing. A newer main or `--retry` can try again.
 
 A refused target that later passes the health and settle checks clears its own
 refusal and failed mark. It becomes the earlier version for the next deploy;
-its own protocol still protects later backward moves. Successful put-backs and
+its own protocol still protects later backward moves. The same check applies to
+a version marked failed that is running when main moves on, and to a server that
+was moved since an interrupted deploy. Successful put-backs and
 verified deploys clear the saved witnesses and earlier commit through the same
 helper, so a completed build cannot grant later down-server recovery permission.
 A put-back records its rollback debt before restoring the tree; a failed build
