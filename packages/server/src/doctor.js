@@ -660,7 +660,7 @@ export async function checkDataFolderLock({ dir = configDir(), platform = proces
   return {
     name: 'Data folder lock support',
     status: supported === true && !container ? 'pass' : 'warn',
-    message: container ? `${reason}. Inside a container, the host filesystem lock support has not been verified.` : reason,
+    message: container ? `${reason}. Chroxy is running in a container, so it can't tell whether locking works on the host's disk.` : reason,
   }
 }
 

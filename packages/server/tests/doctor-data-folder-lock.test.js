@@ -97,5 +97,5 @@ test('folder classification arms a deadline of at most two seconds', async t => 
 for (const marker of ['1', 'true']) test(`doctor warns about local folder lock support inside container ${marker}`, async t => {
   setContainer(t, marker)
   const row = await checkDataFolderLock({ dir: '/state', classify: async () => ({ supported: true, reason: 'Local filesystem (apfs)' }) })
-  assert.deepEqual(row, { name: 'Data folder lock support', status: 'warn', message: 'Local filesystem (apfs). Inside a container, the host filesystem lock support has not been verified.' })
+  assert.deepEqual(row, { name: 'Data folder lock support', status: 'warn', message: "Local filesystem (apfs). Chroxy is running in a container, so it can't tell whether locking works on the host's disk." })
 })
