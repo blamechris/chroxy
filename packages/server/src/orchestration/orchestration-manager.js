@@ -554,12 +554,15 @@ export class OrchestrationManager extends EventEmitter {
     }
   }
 
+  _ownsRun(run) {
+    return !this._disposed && this._runs.get(run.runId) === run
+  }
+
   // Failure sets the phase before taking the teardown snapshot, but leaves the
   // run registered until teardown finishes. A worker resuming after an await
   // must still belong to this exact run and be allowed to advance it.
   _canAdvanceWorker(run) {
-    return !this._disposed && !run.cancelled && !isTerminalRunStatus(run.phase) &&
-      this._runs.get(run.runId) === run
+    return this._ownsRun(run) && !run.cancelled && !isTerminalRunStatus(run.phase)
   }
 
   async _runSubtask(run, subtaskId) {
@@ -597,6 +600,7 @@ export class OrchestrationManager extends EventEmitter {
       const poaReview = await this._architectReview(run, buildPoaReviewPrompt({ subtask: st.spec, poa }), 'poa_review')
       if (!this._canAdvanceWorker(run)) return null
       this._ledger.recordCommitteeReview(run.runId, subtaskId, { phase: 'plan', verdict: poaReview.verdict, reviewerSessionId: run.architectSessionId, notes: poaReview.feedback ?? '' })
+      if (!this._canAdvanceWorker(run)) return null
       this._appendTimeline(run, { kind: 'committee_review', nodeId: subtaskId, verdict: poaReview.verdict, summary: `plan-of-attack ${poaReview.verdict}`, detail: poaReview.feedback ?? null })
       if (poaReview.verdict === 'escalate') return this._escalateSubtask(run, subtaskId, poaReview.feedback || 'architect escalated the plan')
       if (poaReview.verdict === 'revise' || poaReview.verdict === 'redelegate') {
@@ -619,6 +623,7 @@ export class OrchestrationManager extends EventEmitter {
       const resultReview = await this._architectReview(run, buildResultReviewPrompt({ subtask: st.spec, result, diff }), 'result_review')
       if (!this._canAdvanceWorker(run)) return null
       this._ledger.recordCommitteeReview(run.runId, subtaskId, { phase: 'result', verdict: resultReview.verdict, reviewerSessionId: run.architectSessionId, notes: resultReview.feedback ?? '' })
+      if (!this._canAdvanceWorker(run)) return null
       this._appendTimeline(run, { kind: 'committee_review', nodeId: subtaskId, verdict: resultReview.verdict, summary: `result ${resultReview.verdict}`, detail: resultReview.feedback ?? null })
       if (resultReview.verdict === 'approve') {
         if (st.spec.role === 'implement') return await this._acceptImplement(run, subtaskId, sessionId, result)
@@ -809,11 +814,13 @@ export class OrchestrationManager extends EventEmitter {
     if (!worktreePath || !st.baseSha) return null
     try {
       await this._gitOps.autoCommit({ worktreePath, subtaskId })
+      if (!this._canAdvanceWorker(run)) return null
       return await this._gitOps.computeCappedDiff({
         repoDir: worktreePath, baseSha: st.baseSha, headRef: 'HEAD',
         maxBytes: this._cfg.diff.maxBytes, maxFileBytes: this._cfg.diff.maxFileBytes,
       })
     } catch (err) {
+      if (!this._canAdvanceWorker(run)) return null
       this._log?.warn?.(`orchestration: commit/diff failed for ${subtaskId}: ${err?.message || err}`)
       return null
     }
@@ -828,7 +835,9 @@ export class OrchestrationManager extends EventEmitter {
   async _acceptImplement(run, subtaskId, sessionId, result) {
     const st = run.subtasks.get(subtaskId)
     this._setSubtaskStatus(run, subtaskId, 'merging')
+    if (!this._canAdvanceWorker(run)) return null
     await this._destroySession(run, sessionId)
+    if (!this._canAdvanceWorker(run)) return null
     if (!st.branch || !st.baseSha) return this._escalateSubtask(run, subtaskId, 'no branch/worktree to merge')
     return this._withMergeLock(run, () => this._mergeAccepted(run, subtaskId, result))
   }
@@ -848,19 +857,31 @@ export class OrchestrationManager extends EventEmitter {
     if (!this._canAdvanceWorker(run)) return null
     const st = run.subtasks.get(subtaskId)
     const integration = await this._ensureIntegration(run, st.baseSha)
+    const current = () => this._canAdvanceWorker(run) && run.integration === integration
+    if (!current()) return null
     if (!integration) return this._escalateSubtask(run, subtaskId, 'could not create the integration worktree')
+    // The merge lock serializes workers, but cancellation must never wait for
+    // Git. Leave the folder alone if ownership ends during merge or abort.
+    integration.busy = true
     let merge
     try {
       merge = await this._gitOps.mergeNoFf({ integrationWorktree: integration.worktreePath, branch: st.branch, subtaskId })
+      if (!current()) return null
+      if (!merge.ok) {
+        try { await this._gitOps.abortMerge(integration.worktreePath) } catch { /* best-effort */ }
+        if (!current()) return null
+      }
     } catch (err) {
+      if (!current()) return null
       return this._escalateSubtask(run, subtaskId, `merge failed: ${err?.message || err}`)
+    } finally {
+      if (current()) integration.busy = false
     }
     if (merge.ok) {
       integration.merged.push(subtaskId)
       run.results.push({ title: st.spec.title, summary: result.summary, branch: st.branch })
       return this._finishSubtask(run, subtaskId, 'done')
     }
-    try { await this._gitOps.abortMerge(integration.worktreePath) } catch { /* best-effort */ }
     return this._escalateSubtask(run, subtaskId, `merge conflict in: ${(merge.conflictFiles || []).join(', ') || '(see git status)'}`)
   }
 
@@ -872,9 +893,12 @@ export class OrchestrationManager extends EventEmitter {
     const branchName = `chroxy/orch/${run.runId}/integration`
     try {
       const { worktreePath, branch } = await this._gitOps.createIntegrationWorktree({ repoDir: run.cwd, runId: run.runId, branchName, baseSha })
-      run.integration = { worktreePath, branch, merged: [] }
+      // A cancelled run has no authority to adopt or remove a late checkout.
+      if (!this._canAdvanceWorker(run)) return null
+      run.integration = { worktreePath, branch, merged: [], busy: false }
       return run.integration
     } catch (err) {
+      if (!this._canAdvanceWorker(run)) return null
       this._log?.warn?.(`orchestration: createIntegrationWorktree failed: ${err?.message || err}`)
       return null
     }
@@ -994,14 +1018,24 @@ export class OrchestrationManager extends EventEmitter {
   // Auto-commit ordinary implementation work before release. An unsupported
   // worker never received a brief and its retained folder must stay untouched.
   async _destroySession(run, sessionId) {
-    if (!sessionId) return
+    if (!sessionId || !this._ownsRun(run)) return
     const meta = run.ownedSessions.get(sessionId)
-    if (meta?.role === 'implement' && meta.subtaskId && !meta.handoffUnsupported) {
+    if (!meta) return
+    if (meta.role === 'implement' && meta.subtaskId && !meta.handoffUnsupported) {
       const st = run.subtasks.get(meta.subtaskId)
       const worktreePath = st?.worktreePath || this._workerWorktreePath(sessionId)
       if (worktreePath) {
-        try { await this._gitOps.autoCommit({ worktreePath, subtaskId: meta.subtaskId }) }
-        catch (err) { this._log?.warn?.(`orchestration: auto-commit before destroy failed for ${sessionId}: ${err?.message || err}`) }
+        // Failure/cancel owns its own release pass. An earlier worker release
+        // resuming from auto-commit must not destroy the session a second time.
+        const fromWorker = this._canAdvanceWorker(run)
+        const current = () => run.ownedSessions.get(sessionId) === meta &&
+          (fromWorker ? this._canAdvanceWorker(run) : this._ownsRun(run))
+        try {
+          await this._gitOps.autoCommit({ worktreePath, subtaskId: meta.subtaskId })
+        } catch (err) {
+          if (current()) this._log?.warn?.(`orchestration: auto-commit before destroy failed for ${sessionId}: ${err?.message || err}`)
+        }
+        if (!current()) return
       }
     }
     run.ownedSessions.delete(sessionId)
@@ -1136,16 +1170,16 @@ export class OrchestrationManager extends EventEmitter {
     // flushed and closed, its log gone. A start that was in flight at dispose
     // time is rejected by the TurnDriver teardown and lands here a tick later;
     // journaling `failed` then would write to a disposed ledger (#7142).
-    if (this._disposed) return { runId: run.runId, phase: run.phase }
     // A cancel that already tore the run down wins: don't overwrite the
     // terminal 'cancelled' status with 'failed' (or double-emit lifecycle
     // events) when an in-flight turn rejects SESSION_GONE on the next tick.
-    if (run.cancelled || !this._runs.has(run.runId)) return { runId: run.runId, phase: run.phase }
+    if (run.cancelled || !this._ownsRun(run)) return { runId: run.runId, phase: run.phase }
     this._setRunStatus(run, 'failed', code)
     this._expirePendingGates(run)
     // Failure closes worker admission before we take this teardown snapshot.
     for (const sid of [...run.ownedSessions.keys()]) await this._destroySession(run, sid)
     await this._cleanupIntegration(run)
+    if (!this._ownsRun(run)) return { runId: run.runId, phase: run.phase }
     this.emit('run_failed', { runId: run.runId, code, message: err?.message || String(err) })
     this._emitRunDelta(run)
     this._cacheCompletedSnapshot(run)
@@ -1199,6 +1233,7 @@ export class OrchestrationManager extends EventEmitter {
     }
     for (const sid of [...run.ownedSessions.keys()]) await this._destroySession(run, sid)
     await this._cleanupIntegration(run)
+    if (!this._ownsRun(run)) return { runId, phase: run.phase }
     this._setRunStatus(run, 'cancelled', reason)
     this.emit('run_cancelled', { runId, reason })
     this._emitRunDelta(run)
@@ -1210,12 +1245,18 @@ export class OrchestrationManager extends EventEmitter {
   // Remove the run's integration WORKTREE (orchestrator-owned, under the
   // worktrees root). The integration BRANCH is KEPT — it is the run's output.
   async _cleanupIntegration(run) {
-    if (!run.integration?.worktreePath) return
+    const { integration, phase } = run
+    if (!integration?.worktreePath || integration.busy || !this._ownsRun(run)) return
+    const current = () => this._ownsRun(run) && run.phase === phase && run.integration === integration
+    integration.busy = true
     try {
-      await this._gitOps.removeWorktree({ repoDir: run.cwd, worktreePath: run.integration.worktreePath })
+      await this._gitOps.removeWorktree({ repoDir: run.cwd, worktreePath: integration.worktreePath })
+      if (!current()) return
       await this._gitOps.pruneWorktrees(run.cwd)
-    } catch (err) { this._log?.warn?.(`orchestration: integration cleanup failed: ${err?.message || err}`) }
-    run.integration = null
+    } catch (err) {
+      if (current()) this._log?.warn?.(`orchestration: integration cleanup failed: ${err?.message || err}`)
+    }
+    if (current()) run.integration = null
   }
 
   _get(runId) {
