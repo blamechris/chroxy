@@ -8,10 +8,10 @@
 // per the safety contract in worktree-gc.js, only reclaims worktrees that are
 // locked by a verified-dead pid AND clean, plus stale dir-gone admin refs.
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, opendirSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { resolve, basename } from 'node:path'
-import { configFile } from './shared.js'
+import { resolve, basename, dirname, join } from 'node:path'
+import { configDir, configFile } from './shared.js'
 import { resolveRepoSet } from '../control-room/repo-set.js'
 import { planRepoGc, applyPlan } from '../worktree-gc.js'
 
@@ -46,11 +46,101 @@ function humanSize(kib) {
   return `${(mib / 1024).toFixed(2)} GiB`
 }
 
+// Session checkouts have no writer lock. A .keep- marker records intent,
+// not a completed close. Never feed these rows to the repo planner or du.
+const SESSION_ENTRY_LIMIT = 1000
+
+function sessionListing({ lstat = lstatSync, opendir = opendirSync, now = Date.now }) {
+  const report = {
+    apply: false, listing: 'unknown', sessions: [],
+    repository: 'unknown', sessionState: 'unknown', writers: 'unknown', sizeKib: null,
+    strictChecks: 'unknown', localOnlyCommits: 'unknown',
+  }
+  function evidence(path, kind) {
+    try {
+      const stat = lstat(path)
+      if (kind === 'folder') return { state: stat.isDirectory() ? 'present' : 'unknown' }
+      return stat.isFile() ? { state: 'present', mtimeMs: stat.mtimeMs } : { state: 'unknown' }
+    } catch (err) {
+      return { state: err?.code === 'ENOENT' ? 'absent' : 'unknown' }
+    }
+  }
+  const worktreeBase = join(configDir(), 'worktrees')
+  // Check the configured root without a trailing separator as well as its
+  // worktrees child. Never open a linked directory or enter a session folder.
+  for (const path of [dirname(worktreeBase), worktreeBase]) {
+    const { state } = evidence(path, 'folder')
+    if (state !== 'present') return { ...report, listing: state }
+  }
+
+  const ids = new Set()
+  let dir
+  try {
+    dir = opendir(worktreeBase)
+    // Bound unrelated entries too. A single lookahead distinguishes a full
+    // listing at the limit from one that was truncated.
+    for (let n = 0; ; n++) {
+      const entry = dir.readSync()
+      if (!entry) { report.listing = 'complete'; break }
+      if (n === SESSION_ENTRY_LIMIT) { report.listing = 'partial'; break }
+      const match = /^(?:\.keep-)?([a-f0-9]{32})$/.exec(entry.name)
+      if (match) ids.add(match[1])
+    }
+  } catch {
+    report.listing = ids.size ? 'partial' : 'unknown'
+  } finally {
+    try { dir?.closeSync() } catch { report.listing = 'unknown' }
+  }
+  const observedAt = now()
+  for (const id of [...ids].sort()) {
+    const folder = evidence(join(worktreeBase, id), 'folder')
+    const marker = evidence(join(worktreeBase, `.keep-${id}`), 'marker')
+    // Compare before dropping fractional milliseconds so a future mtime
+    // cannot look like a marker written just now.
+    const { mtimeMs } = marker
+    const modified = Number.isFinite(mtimeMs) && mtimeMs > 0 && mtimeMs <= observedAt
+      ? Math.trunc(mtimeMs) : null
+    report.sessions.push({
+      path: `worktrees/${id}`,
+      folder: folder.state,
+      marker: marker.state,
+      markerModifiedAt: modified === null ? null : new Date(modified).toISOString(),
+      markerAgeMs: modified === null ? null : observedAt - modified,
+    })
+  }
+  return report
+}
+
+function markerTime({ markerModifiedAt, markerAgeMs }) {
+  if (markerModifiedAt === null) return 'marker time unknown'
+  const seconds = Math.floor(markerAgeMs / 1000)
+  const age = seconds >= 86400 ? `${Math.floor(seconds / 86400)}d`
+    : seconds >= 3600 ? `${Math.floor(seconds / 3600)}h`
+      : seconds >= 60 ? `${Math.floor(seconds / 60)}m` : `${seconds}s`
+  return `marker modified ${markerModifiedAt} (age ${age})`
+}
+
+function printSessions(report) {
+  const status = report.listing === 'partial' ? 'partial (entry limit or read error)' : report.listing
+  return [
+    `Session worktrees (listing only) — ${status}`,
+    'Paths are relative to the Chroxy data directory. A marker indicates retention was requested.',
+    'A missing marker does not mean a folder is unused.',
+    'Age is measured from marker modification. Last use is unknown.',
+    'Repository, session state, writers, disk size, strict checks and local-only commits are unknown.',
+    ...report.sessions.map(row => `  ${row.path}  folder ${row.folder}, marker ${row.marker}  ${markerTime(row)}`),
+  ].join('\n')
+}
+
 /**
  * Build the GC report across all target repos. Returns a structured object
  * (also what --json prints). Pure aside from injected seams.
  */
 export function collectWorktreeGc(options = {}, deps = {}) {
+  if (options.sessions) {
+    if (options.apply || options.repo != null) throw new Error('--sessions cannot be combined with --apply or --repo')
+    return sessionListing(deps)
+  }
   const {
     configPath = configFile(),
     plan = planRepoGc,
@@ -159,6 +249,10 @@ function printHuman(report, applied) {
 export async function runWorktreeGc(options = {}, deps = {}) {
   const out = deps.write || console.log
   const report = collectWorktreeGc(options, deps)
+  if (options.sessions) {
+    out(options.json ? JSON.stringify({ ...report, applied: null }, null, 2) : printSessions(report))
+    return { report, applied: null }
+  }
 
   let applied = null
   if (options.apply) {
@@ -178,7 +272,7 @@ export async function runWorktreeGc(options = {}, deps = {}) {
   return { report, applied }
 }
 
-export function registerWorktreeCommand(program) {
+export function registerWorktreeCommand(program, deps = {}) {
   const wt = program
     .command('worktree')
     .description('Manage chroxy/agent git worktrees')
@@ -187,9 +281,10 @@ export function registerWorktreeCommand(program) {
     .command('gc')
     .description('Reclaim orphaned worktrees locked by dead agent processes (dry-run by default)')
     .option('--repo <path>', 'Scan a single repo instead of the configured/discovered set')
+    .addOption(wt.createOption('--sessions', 'List session folders and retention markers only (no cleanup)').conflicts(['apply', 'repo']))
     .option('--apply', 'Actually unlock + remove reclaimable worktrees (default: dry-run report only)')
     .option('--json', 'Output machine-readable JSON')
     .action(async (options) => {
-      await runWorktreeGc(options)
+      await runWorktreeGc(options, deps)
     })
 }

@@ -27,27 +27,13 @@ import { assertHostGitAllowed } from './session-isolation.js'
 // is fully testable against real temp repos without poking the real home dir.
 
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { isAbsolute, join as joinPath, resolve as resolvePath } from 'node:path'
+import { basename, dirname, isAbsolute, join as joinPath, resolve as resolvePath } from 'node:path'
 import { chroxyWorktreeRepoPath } from '@chroxy/protocol/project'
 import { GIT } from './git.js'
+import { writeDurableFile } from './durable-write.js'
 
-// #5706: absolute-age fallback for the PID-liveness check. A dead agent's pid
-// can be RECYCLED by an unrelated process after uptime/PID reuse — then
-// `isPidAlive` reports "live", GC skips the orphaned worktree forever, and the
-// disk slowly fills. The fallback reclaims a lock whose pid LOOKS alive but
-// whose worktree mtime is older than `maxLockAgeMs` (treating the pid as
-// recycled) — still subject to the clean-tree guard, so no uncommitted/ignored
-// content is ever deleted.
-//
-// DEFAULT IS 0 (DISABLED): opt-in via `config.worktreeGc.maxLockAgeMs`. It's
-// off by default because the age signal is imperfect — directory mtime bumps
-// only on TOP-LEVEL entry add/remove (and top-level git ops), NOT on in-place or
-// nested-subdir edits. So a genuinely-live, clean, long-running agent that only
-// touches existing/nested files could read "stale" and have its working dir
-// reclaimed out from under it (no committed-work loss thanks to the clean-tree
-// guard, but a disruptive mid-run rug-pull). Operators who hit the recycled-pid
-// disk leak set a generous threshold (e.g. 14–30 days, well beyond any real
-// agent-session lifetime); the clean-tree guard remains the hard safety net.
+// #5706: age can flag a possibly recycled PID for inspection. Directory mtime
+// misses nested and in-place writes, so age alone cannot establish writer exit.
 const DEFAULT_MAX_LOCK_AGE_MS = 0
 
 // The removal guard's own runner: a status listing can be large, and a hung git must
@@ -72,7 +58,7 @@ export function isPidAlive(pid, kill = process.kill) {
     kill(pid, 0)
     return true
   } catch (err) {
-    return err && err.code === 'EPERM'
+    return err?.code !== 'ESRCH'
   }
 }
 
@@ -169,15 +155,11 @@ export function readLockReasonFromAdmin(worktreePath, deps = {}) {
  */
 export function planRepoGc(repoPath, deps = {}) {
   const {
-    git = (cwd, args) => execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' }),
+    git = defaultGit,
     kill = process.kill,
     exists = existsSync,
     readLockReason = (wtPath) => readLockReasonFromAdmin(wtPath),
-    // #5706: age-fallback seams. `now`/`mtimeMs` are injectable for tests.
-    // `maxLockAgeMs` defaults to 0 — i.e. OFF; any value <= 0 disables the
-    // fallback. When on, it fires only STRICTLY past the threshold: an age of
-    // exactly `maxLockAgeMs` is still skipped. See DEFAULT_MAX_LOCK_AGE_MS
-    // above for why it's opt-in.
+    // Optional age diagnostic for a live or unverifiable PID.
     now = () => Date.now(),
     mtimeMs = (p) => { try { return statSync(p).mtimeMs } catch { return null } },
     maxLockAgeMs = DEFAULT_MAX_LOCK_AGE_MS,
@@ -200,7 +182,18 @@ export function planRepoGc(repoPath, deps = {}) {
       items.push({ path: e.path, action: 'skip', skipReason: err.message })
       return
     }
+    if (hasWorktreeRetentionMarker(e.path, deps)) {
+      items.push({ path: e.path, action: 'skip', skipReason: 'retention marker present or unreadable' })
+      return
+    }
     const dirGone = e.prunable || !exists(e.path)
+    if (dirGone) {
+      const skipReason = pruneBlocker(repoPath, e, deps)
+      if (skipReason) {
+        items.push({ path: e.path, action: 'skip', skipReason })
+        return
+      }
+    }
 
     if (e.locked) {
       const reason = e.lockReason || readLockReason(e.path) || ''
@@ -209,34 +202,20 @@ export function planRepoGc(repoPath, deps = {}) {
         items.push({ path: e.path, action: 'skip', skipReason: 'locked with no pid in reason (not an abandoned agent worktree)', lockReason: reason })
         return
       }
-      // pid liveness, with the #5706 absolute-age fallback: a "live" pid whose
-      // worktree has been untouched longer than maxLockAgeMs is treated as a
-      // recycled pid (the original agent is long gone) so the orphan can be
-      // reclaimed instead of leaking forever.
-      let pidNote = 'lock held by dead pid'
       if (isPidAlive(pid, kill)) {
         const m = maxLockAgeMs > 0 ? mtimeMs(e.path) : null
-        const ageMs = m != null ? now() - m : null
-        if (ageMs == null || ageMs <= maxLockAgeMs) {
-          items.push({ path: e.path, action: 'skip', skipReason: `locked by a live process (pid ${pid})`, pid, lockReason: reason })
-          return
-        }
-        // pid looks alive but the tree is stale → recycled pid; reclaim.
-        const ageDays = Math.round(ageMs / 86_400_000)
-        pidNote = `pid ${pid} appears live but worktree untouched ${ageDays}d — treating as a recycled pid (#5706)`
+        const note = m != null && now() - m > maxLockAgeMs ? '; stale age cannot confirm exit' : ''
+        items.push({ path: e.path, action: 'skip', skipReason: `possibly locked by a live process (pid ${pid})${note}`, pid, lockReason: reason })
+        return
       }
-      // reclaimable (dead pid, or recycled-pid stale), subject to the clean-tree guard.
+      const pidNote = 'lock held by dead pid'
       if (dirGone) {
         items.push({ path: e.path, action: 'prune', pid, lockReason: reason, reason: `directory gone; ${pidNote}`, locked: true })
         return
       }
-      const clean = isClean(git, e.path)
-      if (clean === null) {
-        items.push({ path: e.path, action: 'skip', skipReason: 'could not determine working-tree state; left untouched for safety', pid, lockReason: reason })
-        return
-      }
-      if (!clean) {
-        items.push({ path: e.path, action: 'skip', skipReason: 'has uncommitted/untracked/gitignored content (preserved)', pid, lockReason: reason })
+      const skipReason = removalBlocker(e.path, deps)
+      if (skipReason) {
+        items.push({ path: e.path, action: 'skip', skipReason, pid, lockReason: reason })
         return
       }
       items.push({ path: e.path, action: 'remove', pid, lockReason: reason, reason: `clean worktree; ${pidNote}`, locked: true })
@@ -274,8 +253,7 @@ function isClean(git, worktreePath, { strict = false } = {}) {
     // #9242 (strict): the removal guard must not depend on the user's or repo's git
     // configuration. `status.showUntrackedFiles=no` hides untracked AND ignored
     // entries. Populated submodules are kept by the filesystem check below.
-    // The GC callers keep their historical
-    // command (strict=false) unchanged.
+    // Keep the historical status gate in addition to strict checks.
     const args = strict ? STRICT_STATUS_ARGS : ['status', '--porcelain', '--ignored']
     return git(worktreePath, args).trim().length === 0
   } catch {
@@ -300,7 +278,7 @@ function isClean(git, worktreePath, { strict = false } = {}) {
  * @returns {boolean}
  */
 export function worktreeHasUnsavedWork(worktreePath, deps = {}) {
-  return scanUnsavedWork(worktreePath, deps, true).has
+  return scanUnsavedWork(worktreePath, deps, { firstOnly: true }).has
 }
 
 /** Most sample paths reported per kind (#9286). */
@@ -324,10 +302,10 @@ const UNSAVED_SAMPLE_PER_KIND = 5
  * @returns {{ has: boolean, kinds: string[], samples: Record<string, string[]> }}
  */
 export function worktreeUnsavedWorkReport(worktreePath, deps = {}) {
-  return scanUnsavedWork(worktreePath, deps, false)
+  return scanUnsavedWork(worktreePath, deps)
 }
 
-function scanUnsavedWork(worktreePath, deps, firstOnly) {
+function scanUnsavedWork(worktreePath, deps, { firstOnly = false, requirePresent = false } = {}) {
   const { git = strictGit, lstat = lstatSync, readdir = readdirSync } = deps
   const kinds = []
   const samples = {}
@@ -339,15 +317,16 @@ function scanUnsavedWork(worktreePath, deps, firstOnly) {
   }
   const done = () => ({ has: kinds.length > 0, kinds, samples })
   try { assertHostGitAllowed(worktreePath) } catch { found('unreadable'); return done() }
-  // A directory that is already gone (ENOENT, and only ENOENT) holds nothing that
-  // removal could lose. Any other stat error (EACCES, EIO, an unmounted volume) is
-  // "cannot tell", which is "keep".
+  // ENOENT can allow closing a session whose directory is already gone.
+  // A removal plan, however, needs positive evidence it is still present.
   try {
-    lstat(worktreePath)
+    const stat = lstat(worktreePath)
+    if (requirePresent && !stat.isDirectory()) found('unreadable')
   } catch (err) {
-    if (err?.code !== 'ENOENT') found('unreadable')
+    if (requirePresent || err?.code !== 'ENOENT') found('unreadable')
     return done()
   }
+  if (kinds.length) return done()
   const status = readStatus(git, worktreePath)
   if (status === null) {
     found('unreadable')
@@ -365,7 +344,7 @@ function scanUnsavedWork(worktreePath, deps, firstOnly) {
     if (firstOnly) return done()
   }
   try {
-    if (git(worktreePath, ['rev-list', '-n', '1', 'HEAD', '--not', '--branches', '--tags', '--remotes']).trim().length > 0) {
+    if (hasUnreachableCommits(git, worktreePath, 'HEAD')) {
       found('unreachable-commits')
       if (firstOnly) return done()
     }
@@ -452,6 +431,65 @@ function readStatus(git, worktreePath) {
   }
 }
 
+// A sibling of the checkout, never a file in it. Presence alone means keep,
+// independent of session restore, archive expiry or a damaged marker body.
+const retentionMarker = id => `.keep-${id}`
+
+function hasUnreachableCommits(git, cwd, head) {
+  return git(cwd, ['rev-list', '-n', '1', head, '--not', '--branches', '--tags', '--remotes']).trim().length > 0
+}
+
+// A missing directory can still have the only registration for a detached
+// commit. Verify absence and reachability from the repository before pruning.
+function pruneBlocker(repo, entry, deps) {
+  const { lstat = lstatSync, git = strictGit } = deps
+  try {
+    lstat(entry.path)
+    return 'worktree directory still present'
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return 'worktree directory state unknown'
+  }
+  try {
+    if (!/^[a-f0-9]+$/i.test(entry.head || '') || hasUnreachableCommits(git, repo, entry.head)) {
+      return 'unreachable or unknown worktree HEAD'
+    }
+  } catch {
+    return 'could not verify worktree HEAD'
+  }
+  if (hasWorktreeRetentionMarker(entry.path, deps)) return 'retention marker present or unreadable'
+  return null
+}
+
+export function hasWorktreeRetentionMarker(worktreePath, { lstat = lstatSync } = {}) {
+  const id = basename(worktreePath)
+  if (!/^[a-f0-9]{32}$/.test(id)) return false
+  try {
+    lstat(joinPath(dirname(worktreePath), retentionMarker(id)))
+    return true
+  } catch (err) {
+    return err?.code !== 'ENOENT'
+  }
+}
+
+// Keep the original status gate as well as the strict scan. A vanished path
+// during a scan cannot establish that the checkout we planned is still clean.
+function removalBlocker(path, deps, { final = false } = {}) {
+  const clean = isClean(deps.git || defaultGit, path)
+  if (clean === null) return 'could not determine working-tree state; left untouched for safety'
+  if (!clean) return 'has uncommitted/untracked/gitignored content (preserved)'
+  if (scanUnsavedWork(path, deps, { firstOnly: true, requirePresent: true }).has) return 'unsaved work or uncertain state'
+  // The index and reachability scans take time. Git's own non-forced remove
+  // will not protect an ignored file written during those checks.
+  if (final && !isClean(deps.git || strictGit, path, { strict: true })) return 'status changed or unknown'
+  if (hasWorktreeRetentionMarker(path, deps)) return 'retention marker present or unreadable'
+  return null
+}
+
+export function markWorktreeRetained(worktreeBase, sessionId, write = writeDurableFile) {
+  if (!/^[a-f0-9]{32}$/.test(sessionId)) throw new Error('Invalid worktree session ID')
+  const result = write(joinPath(worktreeBase, retentionMarker(sessionId)), 'keep\n')
+  if (result?.durable !== true) throw new Error('Worktree retention unconfirmed')
+}
 
 /**
  * #5859 (audit P1-7): boot-time sweep of ORPHANED chroxy session worktrees.
@@ -463,14 +501,9 @@ function readStatus(git, worktreePath) {
  * session vanishes without a clean destroy (SIGKILL, crash, or a dropped
  * state file) its worktree dir leaks forever.
  *
- * Removes a worktree dir ONLY when BOTH hold:
- *   - its basename (the sessionId) is NOT in `liveSessionIds` (the set
- *     restoreState rebuilt) — so a live session's worktree is never touched, AND
- *   - the tree is CLEAN including ignored files — the same hard guard as the
- *     reaper (`git worktree remove` without --force still deletes gitignored
- *     content, so any uncommitted/untracked/ignored work means SKIP).
- * A dirty orphan, or one whose repo/clean-state can't be determined, is skipped
- * and reported. Never throws; never uses --force.
+ * Skip retained and live sessions. Report dirty or unreadable orphans, but
+ * keep even clean ones: absence from restored state is not evidence that an
+ * external writer exited. These checkouts have no recorded lock owner.
  *
  * Pure + dependency-injected.
  *
@@ -481,7 +514,7 @@ function readStatus(git, worktreePath) {
  *   `defaultWorktreeBase()` in session-manager.js is the production resolver and
  *   it goes through `configPath` (#7052).
  * @param {Set<string>} args.liveSessionIds - currently-live session ids (off-limits)
- * @param {object} [args.deps] - { git, readdir, exists }
+ * @param {object} [args.deps] - { git, readdir, exists, lstat }
  * @returns {{ removed: string[], skippedDirty: object[], skippedError: object[], scanned: number }}
  */
 export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps = {} } = {}) {
@@ -495,6 +528,7 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
   const live = liveSessionIds instanceof Set ? liveSessionIds : new Set(liveSessionIds || [])
   let entries
   try { entries = readdir(worktreeBase) } catch (err) { report.skippedError.push({ path: worktreeBase, error: (err && err.message) || String(err) }); return report }
+  const names = new Set(entries.map(ent => ent?.name))
   for (const ent of entries) {
     if (!ent || typeof ent.isDirectory !== 'function' || !ent.isDirectory()) continue
     const id = ent.name
@@ -503,7 +537,7 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
     // whose name isn't that shape was never created by chroxy (e.g. a user-placed
     // directory) — never a removal candidate, even if it somehow looked clean.
     if (!/^[a-f0-9]{32}$/.test(id)) continue
-    if (live.has(id)) continue // owned by a live session — never touch
+    if (live.has(id) || names.has(retentionMarker(id))) continue
     report.scanned++
     const wtPath = joinPath(worktreeBase, id)
     const clean = isClean(git, wtPath)
@@ -513,12 +547,13 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
     }
     const repo = chroxyWorktreeRepoPath(wtPath)
     if (!repo) { report.skippedError.push({ path: wtPath, error: 'repo-unrecoverable' }); continue }
-    try {
-      git(repo, ['worktree', 'remove', wtPath]) // NO --force; clean-checked above
-      report.removed.push(wtPath)
-    } catch (err) {
-      report.skippedError.push({ path: wtPath, error: (err && err.message) || String(err) })
+    // Keep the original status gate too. A clean default status can conceal
+    // ignored/untracked files, index flags, populated gitlinks or detached work.
+    if (worktreeHasUnsavedWork(wtPath, deps)) {
+      report.skippedDirty.push({ path: wtPath, reason: 'unsaved-or-unknown' })
+      continue
     }
+    report.skippedError.push({ path: wtPath, error: 'writer-exit-unconfirmed' })
   }
   return report
 }
@@ -526,20 +561,38 @@ export function sweepOrphanChroxyWorktrees({ worktreeBase, liveSessionIds, deps 
 /**
  * Execute a plan's reclaimable items. Returns per-item results
  * ({ path, action, ok, error? }). `git worktree remove` is run WITHOUT
- * --force; the plan already excluded dirty trees, so a clean removal succeeds
- * and a surprise-dirty one fails loudly (and is reported) rather than nuking
- * changes. A single `git worktree prune` reclaims all dir-gone admin refs.
+ * --force. A plan is a snapshot: verify the lock and actual state before
+ * unlocking, then recheck after unlock. Prune operates on repo-wide admin refs.
  */
 export function applyPlan(repoPath, plan, deps = {}) {
-  const { git = (cwd, args) => execFileWithGitConfigSync(GIT, ['-C', cwd, ...args], { encoding: 'utf8' }) } = deps
+  const { git = defaultGit, kill = process.kill, readLockReason = readLockReasonFromAdmin, exists = existsSync } = deps
   const results = []
   const pruneItems = []
   const unlockErrors = new Map() // item.path -> error message when its pre-prune unlock failed
+  function linked() {
+    const entries = parseWorktreeList(git(repoPath, ['worktree', 'list', '--porcelain']))
+    if (!entries.length) throw new Error('worktree list unavailable')
+    return entries.slice(1)
+  }
+  function verifyLock(item) {
+    const current = linked().find(e => e.path === item.path)
+    if (!item.locked || !current?.locked || (current.lockReason || readLockReason(item.path)) !== item.lockReason ||
+        !item.pid || parsePid(item.lockReason) !== item.pid || isPidAlive(item.pid, kill)) {
+      throw new Error('cannot confirm the original dead writer lock')
+    }
+    return current
+  }
+  function relock(item) {
+    // #5245: best effort, never mask the original error.
+    try { git(repoPath, ['worktree', 'lock', '--reason', item.lockReason, item.path]) } catch {}
+  }
 
   for (const item of plan.items) {
+    if (item.action === 'skip') continue
     try {
       assertHostGitAllowed(repoPath)
       assertHostGitAllowed(item.path)
+      if (hasWorktreeRetentionMarker(item.path, deps)) throw new Error('retention marker present or unreadable')
     } catch (err) {
       results.push({ path: item.path, action: item.action, ok: false, error: err.message })
       continue
@@ -547,23 +600,18 @@ export function applyPlan(repoPath, plan, deps = {}) {
     if (item.action === 'remove') {
       let unlocked = false
       try {
-        if (item.locked) { git(repoPath, ['worktree', 'unlock', item.path]); unlocked = true }
+        const before = removalBlocker(item.path, deps)
+        if (before) throw new Error(before)
+        if (verifyLock(item).prunable) throw new Error('worktree registration changed')
+        git(repoPath, ['worktree', 'unlock', item.path])
+        unlocked = true
+        if (isPidAlive(item.pid, kill)) throw new Error('writer exit unconfirmed')
+        const after = removalBlocker(item.path, deps, { final: true })
+        if (after) throw new Error(after)
         git(repoPath, ['worktree', 'remove', item.path]) // NO --force
         results.push({ path: item.path, action: 'remove', ok: true })
       } catch (err) {
-        // #5245 — if we unlocked but the remove then failed (e.g. the tree went
-        // dirty between plan and apply, so `worktree remove` refuses), re-lock
-        // with the original reason so a failed reclaim leaves the worktree's
-        // lock state — and its dead-pid provenance — exactly as we found it.
-        // Best-effort: a re-lock failure must not mask the original error.
-        if (unlocked) {
-          try {
-            const lockArgs = item.lockReason
-              ? ['worktree', 'lock', '--reason', item.lockReason, item.path]
-              : ['worktree', 'lock', item.path]
-            git(repoPath, lockArgs)
-          } catch { /* best-effort re-lock */ }
-        }
+        if (unlocked) relock(item)
         results.push({ path: item.path, action: 'remove', ok: false, error: (err && err.message) || String(err) })
       }
     } else if (item.action === 'prune') {
@@ -573,6 +621,8 @@ export function applyPlan(repoPath, plan, deps = {}) {
       // claiming success off the back of a prune that skipped it.
       if (item.locked) {
         try {
+          const blocker = pruneBlocker(repoPath, verifyLock(item), deps)
+          if (blocker) throw new Error(blocker)
           git(repoPath, ['worktree', 'unlock', item.path])
         } catch (err) {
           unlockErrors.set(item.path, (err && err.message) || String(err))
@@ -585,6 +635,14 @@ export function applyPlan(repoPath, plan, deps = {}) {
   if (pruneItems.length > 0) {
     let pruneError = null
     try {
+      // Git prunes repo-wide, including entries omitted from the caller's plan.
+      for (const entry of linked()) {
+        if (entry.locked) continue
+        assertHostGitAllowed(entry.path)
+        if (!entry.prunable && exists(joinPath(entry.path, '.git'))) continue
+        const blocker = pruneBlocker(repoPath, entry, deps)
+        if (blocker) throw new Error(blocker)
+      }
       git(repoPath, ['worktree', 'prune'])
     } catch (err) {
       pruneError = (err && err.message) || String(err)
@@ -613,8 +671,10 @@ export function applyPlan(repoPath, plan, deps = {}) {
       if (unlockErr) {
         results.push({ path: item.path, action: 'prune', ok: false, error: `unlock failed (entry still locked): ${unlockErr}` })
       } else if (pruneError) {
+        if (item.locked) relock(item)
         results.push({ path: item.path, action: 'prune', ok: false, error: pruneError })
       } else if (remaining && remaining.has(item.path)) {
+        if (item.locked) relock(item)
         results.push({
           path: item.path,
           action: 'prune',

@@ -1310,14 +1310,8 @@ export function App() {
   // The actual session teardown, shared by the confirm path and the
   // no-confirm path (#5206).
   const performCloseSession = useCallback((sessionId: string, force?: boolean) => {
-    // #3800: evict the per-session composer state (draft + collapsed-paste
-    // blocks + next-id counter) so the refs further down don't leak the
-    // pasted-text content for the lifetime of <App />. `handleSend` already
-    // evicts on send; this closes the parallel path on session teardown.
-    // The sessions-list reconciliation effect (#3977) is the belt-and-braces
-    // backstop for server-driven removals, but evicting synchronously here
-    // keeps the cleanup tied to the click.
-    evictSessionComposerState(sessionId)
+    // #10415: even a confirmed close can be refused. Retain the draft
+    // until the session actually leaves the roster (#3977).
     // Only thread `force` when set, so the normal close path stays a single-arg
     // call (no spurious `undefined` second argument).
     if (force) destroySession(sessionId, true)
@@ -1334,7 +1328,7 @@ export function App() {
     const session = sessions.find(s => s.sessionId === sessionId)
     if (session?.isBusy) {
       const ok = typeof window !== 'undefined' && typeof window.confirm === 'function'
-        ? window.confirm('This session is still running. Delete it anyway? The in-flight turn will be interrupted and any uncommitted work in its worktree may be lost.')
+        ? window.confirm('Closing this running session will interrupt the current turn. Back up any uncommitted work first. Close anyway?')
         : true
       if (!ok) return
       performCloseSession(sessionId, true)
@@ -1375,13 +1369,7 @@ export function App() {
       permissionMode: session.permissionMode || undefined,
       worktree: session.worktree,
     })
-    // #3800: same per-session composer eviction as handleCloseSession. The
-    // restart path also tears down the old session via destroySession, so
-    // its draft / collapsed-paste entries would otherwise linger keyed by
-    // the now-defunct sessionId. The #3977 reconciliation effect would
-    // also catch this once `sessions[]` rebroadcasts without the old id,
-    // but evicting here keeps the cleanup tied to the click.
-    evictSessionComposerState(sessionId)
+    // Retain the old session's draft if its worktree prevents closing.
     destroySession(sessionId)
   }, [sessions, destroySession, createSession])
 
@@ -2352,15 +2340,7 @@ export function App() {
   })
   useEffect(() => registerUnsavedWorkProbe(() => unsavedComposerRef.current()), [])
 
-  // #3800 / #3977: single eviction point for the three per-session composer
-  // refs above. Called from `handleCloseSession` / `handleRestartSession` /
-  // `handleSend` (synchronous user actions) AND from the sessions-list
-  // reconciliation effect below (server-driven removals such as another
-  // client closing the session, supervisor culling, cold restart, or
-  // multi-server switching). Defined as a non-memoised closure because the
-  // refs themselves are stable and the helper has no other deps — adding
-  // useCallback here would only buy a stable identity that no consumer
-  // currently requires.
+  // #3800 / #3977: evict composer state on send or confirmed removal.
   const evictSessionComposerState = (sessionId: string, preserveRecovery = false) => {
     if (!preserveRecovery) recoveredComposersRef.current.releaseRestored(sessionId)
     inputDraftsRef.current.delete(sessionId)
@@ -2371,24 +2351,9 @@ export function App() {
     mcpAttachRef.current?.discardSession(sessionId)
   }
 
-  // #3977: reconcile per-session composer refs against the live `sessions[]`
-  // list. PR #3973 closed the two user-initiated removal paths
-  // (`handleCloseSession`, `handleRestartSession`); this effect closes the
-  // larger surface where the server (or another client) removes a session
-  // from `session_list` without <App /> having any local hook to react —
-  // see store/message-handler.ts `case 'session_list'`. Any ref entry whose
-  // sessionId is no longer present in `sessions` was destroyed by that
-  // path; evict it so the maps don't grow unbounded over a long-lived
-  // dashboard process. The user-initiated handlers still call
-  // `evictSessionComposerState` directly so the cleanup is synchronous with
-  // the click — this effect is the belt-and-braces backstop, not the
-  // primary path.
-  //
-  // Deps: only `sessions` — `evictSessionComposerState` reads stable refs
-  // and is intentionally not memoised. Building the Set inside the effect
-  // (not in a useMemo) keeps the diff cheap; the loop runs once per
-  // sessions-array change, which is O(refs) and dominated by O(sessions)
-  // on a single Set build.
+  // #3977: reconcile against the live roster for both local and remote closes.
+  // A resource fetch may be the only pending state for a session (no draft yet).
+  const previousSessionIds = useRef(new Set<string>())
   useEffect(() => {
     const liveIds = new Set(sessions.map(s => s.sessionId))
     // Some explicit composer actions (paste removal, queued edit, CI prefill)
@@ -2401,6 +2366,10 @@ export function App() {
     }
     recoveredComposersRef.current.prune(liveIds)
     setComposerRecovery(recoveredComposersRef.current.offer)
+    for (const id of previousSessionIds.current) {
+      if (!liveIds.has(id)) evictSessionComposerState(id, true)
+    }
+    previousSessionIds.current = liveIds
     for (const id of inputDraftsRef.current.keys()) {
       if (!liveIds.has(id)) evictSessionComposerState(id, true)
     }

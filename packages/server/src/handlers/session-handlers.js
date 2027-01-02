@@ -471,8 +471,8 @@ async function handleDestroySession(ws, client, msg, ctx) {
     return
   }
 
-  // #5695: never tear down a session (which also deletes its worktree) while it
-  // is actively streaming or has pending background shells — that orphans the
+  // #5695: never tear down a session while it is actively streaming
+  // or has pending background shells — that orphans the
   // in-flight turn and can lose uncommitted worktree work. The CLI won't delete
   // the session you're running in either. Interrupt first, then delete.
   if (targetEntry.session?.isRunning) {
@@ -483,7 +483,7 @@ async function handleDestroySession(ws, client, msg, ctx) {
     // confirm), bypass the guard and proceed — logged loudly so a forced teardown
     // of a genuinely-running session is auditable.
     if (msg.force === true) {
-      log.warn(`Force-destroying session ${targetId} while isRunning=true (client ${client.id}) — bypassing #5695 busy guard`)
+      log.warn(`Close requested for running session ${targetId} (client ${client.id}) — bypassing only the #5695 busy guard`)
     } else {
       reject('SESSION_RUNNING', 'Cannot destroy a session while it is running — interrupt it first, then delete.')
       return
@@ -491,24 +491,34 @@ async function handleDestroySession(ws, client, msg, ctx) {
   }
 
   const manager = ctx.sessions.sessionManager
+  // #10415: force consents only to interrupting a running turn. Even older
+  // clients that omit requireCleanWorktree need the locked check and
+  // non-forced cleanup. Never fall back to unchecked worktree removal.
+  const refuseWorktreeClose = () => reject('UNSAVED_WORKTREE_WORK',
+    'Session kept open. The worktree has local work or could not be checked. ' +
+    'Save changes, move untracked or ignored files to safety, and keep unpushed commits on a branch. Check the worktree before closing again.')
   let destroyed
+  let retained = false
   try {
     if (typeof manager.destroySessionLocked === 'function') {
       destroyed = await manager.destroySessionLocked(targetId, {
         isAuthorized: authorizedFor(ctx, client),
-        ...(msg.requireCleanWorktree ? { requireCleanWorktree: true } : {}),
+        requireCleanWorktree: true,
+        // Legacy UI closes omitted the condition. Current UI closes opt into
+        // keeping the session's working folder. Clean-only callers stay strict.
+        retainOnClose: !msg.requireCleanWorktree || msg.keepIsolatedWorktree === true,
+        onWorktreeRetained: () => { retained = true },
       })
     } else {
-      if (msg.requireCleanWorktree && targetEntry.worktreePath) {
-        reject('UNSAVED_WORKTREE_WORK', 'The session worktree could not be checked.')
-        return
-      }
+      if (targetEntry.worktreePath) return refuseWorktreeClose()
       destroyed = manager.destroySession(targetId)
     }
   } catch (err) {
+    if (err?.code === 'WORKTREE_RETENTION_FAILED') {
+      return reject(err.code, 'Session kept open. Could not confirm worktree retention. Back up your files before trying again.')
+    }
     if (err?.code !== 'UNSAVED_WORKTREE_WORK') throw err
-    reject(err.code, err.message)
-    return
+    return refuseWorktreeClose()
   }
   if (destroyed === false) {
     reject('SESSION_NOT_FOUND', `Session not found: ${targetId}`)
@@ -548,6 +558,13 @@ async function handleDestroySession(ws, client, msg, ctx) {
 
   ctx.transport.broadcast({ type: 'session_destroyed', sessionId: targetId })
   ctx.transport.broadcastSessionList()
+  if (retained) {
+    // After re-homing, so the notice is not lost with the closing session.
+    ctx.transport.send(ws, {
+      type: 'server_status',
+      message: `Session closed. Chroxy skipped folder cleanup. Look for worktrees/${targetId} in the server's Chroxy data directory.`,
+    })
+  }
   if (msg.requestId) {
     ctx.transport.send(ws, { type: 'session_action_ack', requestId: msg.requestId, sessionId: targetId })
   }

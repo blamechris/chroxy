@@ -143,7 +143,7 @@ describe('SessionManager worktree isolation', () => {
     mgr.destroyAll()
   })
 
-  it('destroySession removes the worktree directory', () => {
+  it('destroySession keeps the worktree without confirmation of writer exit', () => {
     const mgr = makeManager(gitRepo)
 
     // Need a second session so destroy does not hit "last session" guard in handler
@@ -155,7 +155,8 @@ describe('SessionManager worktree isolation', () => {
 
     mgr.destroySession(id1)
 
-    assert.ok(!existsSync(wtPath), 'worktree directory should be removed after destroySession')
+    assert.equal(mgr.getSession(id1), null)
+    assert.ok(existsSync(wtPath), 'worktree directory survives destroySession')
 
     mgr.destroyAll()
   })
@@ -212,7 +213,7 @@ describe('SessionManager worktree isolation', () => {
     assert.ok(existsSync(scratch), 'uncommitted work intact after restore')
 
     mgr2.destroySession(id)
-    assert.ok(!existsSync(wtPath), 'explicit destroySession still GCs the worktree')
+    assert.ok(existsSync(scratch), 'explicit destroySession preserves uncommitted work too')
     mgr2.destroyAll()
   })
 
@@ -220,7 +221,7 @@ describe('SessionManager worktree isolation', () => {
   // Pre-fix, serializeState dropped worktreePath/worktreeRepoDir, so a restored
   // session ran in the worktree dir but carried worktreePath:null — it never
   // GC'd the worktree on destroy (orphan accrual) and reported isolation:'none'.
-  it('rebinds the worktree on restore (no recreate, GC works, isolation preserved) (#5310)', () => {
+  it('rebinds the worktree on restore (no recreate, isolation preserved) (#5310)', () => {
     const mgr = makeManager(gitRepo)
     const id = mgr.createSession({ cwd: gitRepo, worktree: true })
     const wtPath = mgr.getSession(id).worktreePath
@@ -242,9 +243,8 @@ describe('SessionManager worktree isolation', () => {
     assert.equal(r.cwd, wtPath, 'cwd points at the worktree')
     assert.ok(existsSync(wtPath), 'rebind did not recreate/destroy the existing worktree')
 
-    // The actual payoff: GC now works post-restore (pre-fix it leaked).
     mgr2.destroySession(id)
-    assert.ok(!existsSync(wtPath), 'restored worktree session GCs its worktree on destroy')
+    assert.ok(existsSync(wtPath), 'restored worktree is retained on destroy')
     mgr2.destroyAll()
   })
 
@@ -351,7 +351,7 @@ describe('SessionManager worktree isolation', () => {
       assert.equal(history[2].subtype, 'missing_workspace')
 
       mgr2.destroySession(id)
-      assert.equal(existsSync(wtPath), false, 'the recreated worktree is still GC\'d on destroy')
+      assert.equal(existsSync(wtPath), true, 'the recreated worktree is retained on destroy')
       mgr2.destroyAll()
     })
 
@@ -744,7 +744,7 @@ describe('SessionManager worktree isolation', () => {
   })
 })
 
-describe('SessionManager _removeWorktree fallback (#2460)', () => {
+describe('SessionManager _removeWorktree retention (#2460)', () => {
   let gitRepo
   let externalWorktreeBase
 
@@ -760,7 +760,7 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
     rmSync(externalWorktreeBase, { recursive: true, force: true })
   })
 
-  it('falls back to rmSync when repoDir is deleted before worktree removal', () => {
+  it('never falls back to direct removal when repoDir is gone', () => {
     const mgr = makeManager(gitRepo)
     mgr._worktreeBase = externalWorktreeBase
     const sessionId = mgr.createSession({ cwd: gitRepo, worktree: true })
@@ -781,15 +781,14 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
     // Worktree directory still exists even though repo is gone
     assert.ok(existsSync(wtPath), 'worktree should still exist after repo is moved')
 
-    // destroySession should clean up the worktree via rmSync fallback
     mgr.destroySession(sessionId)
 
-    assert.ok(!existsSync(wtPath), 'worktree directory should be removed via rmSync fallback')
+    assert.ok(existsSync(wtPath), 'an unavailable repo cannot establish a safe removal')
 
     mgr.destroyAll()
   })
 
-  it('cleans up worktree via git when repoDir still exists (normal path)', () => {
+  it('keeps the external worktree even when repoDir still exists', () => {
     const mgr = makeManager(gitRepo)
     mgr._worktreeBase = externalWorktreeBase
     const sessionId = mgr.createSession({ cwd: gitRepo, worktree: true })
@@ -800,7 +799,7 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
 
     mgr.destroySession(sessionId)
 
-    assert.ok(!existsSync(wtPath), 'worktree should be removed via git worktree remove')
+    assert.ok(existsSync(wtPath), 'the repository cannot confirm writer exit')
 
     mgr.destroyAll()
   })
@@ -816,7 +815,7 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
     rmSync(wtPath, { recursive: true, force: true })
     assert.ok(!existsSync(wtPath), 'worktree should already be gone')
 
-    // Should not throw — both git removal and rmSync fallback handle missing dirs
+    // A missing directory should not prevent closing the session.
     mgr.destroySession(sessionId)
 
     assert.ok(!existsSync(wtPath), 'worktree still absent after destroySession')
@@ -868,7 +867,7 @@ describe('SessionManager isolation derivation (#2475)', () => {
 
   // audit P1-7 (#5859): the boot-time orphan sweep, exercised through restoreState.
   describe('orphan worktree boot sweep (sweepOrphanWorktrees)', () => {
-    it('sweeps a genuinely-orphaned clean worktree dir but keeps live sessions', () => {
+    it('keeps clean orphans without writer exit evidence as well as live sessions', () => {
       const mgr = makeManager(gitRepo)
       const liveId = mgr.createSession({ cwd: gitRepo, worktree: true })
       const liveWt = mgr.getSession(liveId).worktreePath
@@ -884,7 +883,7 @@ describe('SessionManager isolation derivation (#2475)', () => {
       mgr2.restoreState()
 
       assert.ok(existsSync(liveWt), 'live session worktree preserved')
-      assert.equal(existsSync(orphanWt), false, 'orphaned worktree swept')
+      assert.equal(existsSync(orphanWt), true, 'a missing session is insufficient to prove writer exit')
       mgr2.destroyAll()
     })
 
