@@ -515,7 +515,7 @@ describe('discovery ownership wiring', () => {
     const parentPid = 23456
     writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://old.example', httpUrl: 'https://old.example', apiToken: 'old-token' })
     const warnings = []
-    const channel = createChildDiscovery({ env: {}, parentPid, send() {}, writeRetryMs: 200, log: { warn: (m) => warnings.push(m) } })
+    const channel = createChildDiscovery({ env: {}, parentPid, send() {}, writeRetryMs: 1000, log: { warn: (m) => warnings.push(m) } })
     closers.push(() => channel.close())
     const release = blockWrites()
     channel.publish({ pid: process.pid, port: 54321, apiToken: 'rotated-token' })
