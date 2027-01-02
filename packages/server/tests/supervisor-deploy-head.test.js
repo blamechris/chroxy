@@ -8,10 +8,12 @@ import { DISCOVERY_PROTOCOL } from '../src/discovery-publisher.js'
 
 const head = 'a'.repeat(40)
 const target = 'b'.repeat(40)
-let failHead, failFloor, targetProtocol, currentHead, calls
+let failHead, failFloor, failRead, targetProtocol, currentHead, calls
 mock.module('../src/git-hardening.js', { namedExports: {
   execFileWithGitConfigSync(_file, args, options) {
     calls.push({ args, options })
+    const failure = failRead?.(args)
+    if (failure) throw failure
     if (args[0] === 'rev-parse') {
       if (args.includes('--show-toplevel')) return process.cwd()
       if (args.includes('--abbrev-ref')) return 'main'
@@ -38,6 +40,7 @@ describe('supervisor deploy HEAD recovery', () => {
   beforeEach(() => {
     failHead = false
     failFloor = false
+    failRead = null
     targetProtocol = '1'
     currentHead = head
     calls = []
@@ -83,7 +86,7 @@ describe('supervisor deploy HEAD recovery', () => {
     failHead = true
     supervisor.startChild()
     assert.deepEqual(messages.filter(message => message.startsWith("Couldn't read")), [
-      "Couldn't read the current version from git (temporary git failure). Rolling back stays off until this works.",
+      "Couldn't read the current version from git (temporary git failure). If this keeps happening, rolling back stays off until Chroxy restarts.",
     ])
     failHead = false
     ready()
@@ -159,6 +162,40 @@ describe('supervisor deploy HEAD recovery', () => {
     supervisor.startChild()
     ready()
     assert.equal(supervisor._rollbackToKnownGood(), true)
+  })
+
+  it("logs git's own message, never its command line", () => {
+    const failed = (extra) => Object.assign(new Error('Command failed: git -c example.key=example-value rev-parse'), { status: 128, ...extra })
+    failRead = args => args.at(-1) === 'HEAD^{commit}' && failed({ stderr: 'fatal: needed a single revision\nmore' })
+    supervisor.startChild()
+    failRead = args => args.at(-1) === 'HEAD^{commit}' && failed()
+    ready()
+    assert.match(messages[0], /git \(fatal: needed a single revision\)/)
+    assert.match(messages[1], /git \(git exited with 128\)/)
+    assert.doesNotMatch(messages.join(), /example-value|Command failed/)
+  })
+
+  for (const command of ['rev-parse', 'tag']) {
+    it(`says git was slow when a ${command} read times out`, () => {
+      failRead = args => args[0] === command && !args.includes('--show-toplevel') &&
+        Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' })
+      assert.equal(supervisor._rollbackToKnownGood(), false)
+      assert.deepEqual(messages, ['Rollback failed: git took too long'])
+    })
+  }
+
+  it('a second accepted deploy keeps the first failed capture for its server to retry', async () => {
+    supervisor.startChild()
+    ready()
+    failHead = true
+    await supervisor.restartChild()
+    supervisor._draining = false
+    await supervisor.restartChild()
+    supervisor._child.emit('exit', 0, 'SIGTERM')
+    failHead = false
+    supervisor.startChild()
+    ready()
+    assert.equal(supervisor._rollbackHeadUnknown.size, 0)
   })
 
   it('logs nothing about git when no deploy has recorded a version', () => {

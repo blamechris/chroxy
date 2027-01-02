@@ -63,6 +63,18 @@ const STANDBY_EADDRINUSE_RETRY_DELAY_MS = 500
  * supervisor owns the tunnel. During child restart, the supervisor binds the
  * port to serve a health check that returns {"status":"restarting"}.
  */
+/** Git's own short message. Node's error text holds the whole command line, config values included. */
+function gitFailureReason(err) {
+  const failure = err?.cause ?? err
+  if (failure?.code === 'ETIMEDOUT') return 'git took too long'
+  const stderr = String(failure?.stderr ?? '').trim().split('\n')[0]
+  if (stderr) return stderr.slice(0, 200)
+  if (failure?.code) return String(failure.code)
+  const message = String(failure?.message ?? '').split('\n')[0]
+  if (message && !message.startsWith('Command failed')) return message.slice(0, 200)
+  return Number.isInteger(failure?.status) ? `git exited with ${failure.status}` : 'git did not answer'
+}
+
 export class Supervisor extends EventEmitter {
   constructor(config) {
     super()
@@ -153,8 +165,7 @@ export class Supervisor extends EventEmitter {
       for (const capture of captures) this._rollbackHeadUnknown.add(capture)
       // Only an install that has used `chroxy deploy` can roll back.
       if (!existsSync(this._knownGoodFile)) return captures
-      const reason = (err.cause?.code || err.code || err.message || String(err)).split('\n')[0]
-      this._log.warn(`Couldn't read the current version from git (${reason}). Rolling back stays off until this works.`)
+      this._log.warn(`Couldn't read the current version from git (${gitFailureReason(err)}). If this keeps happening, rolling back stays off until Chroxy restarts.`)
     }
     return captures
   }
@@ -1065,7 +1076,7 @@ export class Supervisor extends EventEmitter {
       this._probeAbort = null
     }
 
-    this._pendingDeployHeadCapture = this._rememberDeployHead()
+    this._pendingDeployHeadCapture = [...(this._pendingDeployHeadCapture ?? []), ...this._rememberDeployHead()]
     clearTimeout(this._deployAttempt?.stableTimer)
     this._deployAttempt = { failures: 0, stableTimer: null }
     this._draining = true
@@ -1154,15 +1165,13 @@ export class Supervisor extends EventEmitter {
       let refFullSha
       try {
         refFullSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-      } catch {
+      } catch (err) {
+        if (err?.code === 'ETIMEDOUT') throw err
         this._log.error(`Known-good ref "${ref}" does not resolve to a git commit; refusing rollback`)
         return false
       }
 
-      let knownGoodTags = ''
-      try {
-        knownGoodTags = execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*'], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot }).trim()
-      } catch {}
+      const knownGoodTags = execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*'], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot }).trim()
       const tags = knownGoodTags ? knownGoodTags.split('\n').filter(Boolean) : []
       let matched = false
       for (const tag of tags) {
@@ -1172,7 +1181,8 @@ export class Supervisor extends EventEmitter {
             matched = true
             break
           }
-        } catch {
+        } catch (err) {
+          if (err?.code === 'ETIMEDOUT') throw err
           // Skip unresolvable tags — real known-good tags always resolve
         }
       }
@@ -1207,7 +1217,7 @@ export class Supervisor extends EventEmitter {
     } catch (err) {
       const stderr = err.stderr?.toString?.().trim()
       if (stderr) this._log.error(`Rollback git stderr: ${stderr}`)
-      this._log.error(`Rollback failed: ${err.message}`)
+      this._log.error(`Rollback failed: ${gitFailureReason(err)}`)
       return false
     }
   }
