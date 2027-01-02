@@ -1141,6 +1141,9 @@ test('list is empty before the first session worktree exists', async () => {
   assert.deepEqual(await service.list(), { rows: [] })
   writeFileSync(base, 'not a folder')
   await assert.rejects(service.list())
+  // The base itself can't be looked up: that must not read as "no folders".
+  service.base = join(base, 'worktrees')
+  await assert.rejects(service.list(), { code: 'ENOTDIR' })
 })
 
 for (const outcome of ['killed', 'partial', 'normal']) removalTest(`quarantine survives ${outcome} removal and reports the exact recovery path`, async () => {
