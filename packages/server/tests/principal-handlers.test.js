@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { REAL_HANDLERS, principalClient, plainCtx } from './principal-test-helpers.js'
+import { createPrincipalAuditor } from '../src/principal-audit.js'
 import { PrincipalJournal } from '../src/principal-journal.js'
 import { frameForPrincipal } from '../src/principal-policy.js'
 import { writeDurableFile } from '../src/durable-write.js'
@@ -35,7 +36,7 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 function ctxWith({ journal = null, subs = null } = {}) {
   const made = plainCtx({ sessions: SESSIONS })
-  made.ctx.services = { principalJournal: journal, principalSubscriptions: subs }
+  made.ctx.services = { principalJournal: journal, principalSubscriptions: subs, principalAuditor: createPrincipalAuditor() }
   return made
 }
 
@@ -70,7 +71,7 @@ describe('refused by the handler on its own', () => {
       assert.equal(sent.length, 1)
       assert.equal(sent[0].code, 'scope_denied')
       assert.deepEqual(subs.calls, [])
-      assert.ok(lines.some((l) => l.includes('(scope)')), lines.join('|'))
+      assert.ok(lines.some((l) => l.includes('"reason":"scope"')), lines.join('|'))
     })
 
     it(`${type}: a session that does not exist is the same refusal as one that is not granted`, () => {
@@ -110,7 +111,7 @@ describe('refused by the handler on its own', () => {
       const client = principalClient({ principal: { tier: 'observe', constraints: { sessionIds: ['sess-1'] } } })
       const lines = logs(() => REAL_HANDLERS[type]({}, client, FIXTURES[type], ctx))
       assert.equal(sent[0].code, 'scope_denied')
-      assert.ok(lines.some((l) => l.includes('(not_available)')))
+      assert.ok(lines.some((l) => l.includes('"reason":"not_available"')))
     })
   }
 

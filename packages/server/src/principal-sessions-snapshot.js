@@ -28,11 +28,11 @@ import { DeclaredStatusSchema } from '@chroxy/protocol'
 import { busyStateOf } from './session-busy-state.js'
 import { redactBounded } from './redaction.js'
 import { PRINCIPAL_BLOCKER_DETAIL_FIELDS, PRINCIPAL_DECLARED_STATUS_FIELDS } from './principal-policy.js'
+import { principalSessionName } from './principal-session-name.js'
 
 /** The most rows one reply carries (the protocol schema's `.max()`). */
 export const PRINCIPAL_SESSIONS_SNAPSHOT_MAX = 100
 
-const NAME_MAX = 200
 const PROVIDER_MAX = 64
 const MODEL_MAX = 200
 const DECLARED_TEXT_MAX = 280
@@ -160,7 +160,7 @@ function buildRow(sessionId, sessionManager, evaluatorPending, since) {
     requested: redactedModel(session?.model),
     observed: redactedModel(session?.bootedModel),
   }))
-  const name = read(() => (typeof entry.name === 'string' ? redactBounded(entry.name, NAME_MAX) : null))
+  const name = read(() => principalSessionName(entry))
   const provider = read(() => boundedString(entry.provider || sessionManager.providerType, PROVIDER_MAX))
   const declaredStatus = read(() => {
     if (since !== undefined && !(entry.declaredStatus?.updatedAt > since)) return null

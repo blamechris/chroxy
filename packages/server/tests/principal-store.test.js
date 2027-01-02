@@ -314,7 +314,7 @@ describe('liveness: expiry and revocation', () => {
   it('the default TTL is 24h and the maximum is 7d', () => {
     assert.equal(DEFAULT_PRINCIPAL_TTL_MS, 24 * 3600 * 1000)
     assert.equal(MAX_PRINCIPAL_TTL_MS, 7 * 24 * 3600 * 1000)
-    const store = testPrincipalStore(fresh().path)
+    const store = testPrincipalStore(fresh().path, { now: () => 1_800_000_000_000 })
     const { entry } = insertPrincipal(store)
     assert.equal(entry.expiresAt - entry.createdAt, DEFAULT_PRINCIPAL_TTL_MS)
   })

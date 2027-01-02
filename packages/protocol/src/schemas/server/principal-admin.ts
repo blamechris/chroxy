@@ -25,7 +25,7 @@ export const ServerPrincipalAdminEntrySchema = z.object({
   createdAt: z.number().int(),
   expiresAt: z.number().int(),
   revokedAt: z.number().int().nullable(),
-  state: z.enum(['live', 'revoked', 'expired', 'invalid', 'disabled']),
+  state: z.enum(['live', 'revoked', 'expired', 'invalid', 'disabled', 'audit_unavailable']),
 })
 
 export const ServerPrincipalAdminResultSchema = z.object({

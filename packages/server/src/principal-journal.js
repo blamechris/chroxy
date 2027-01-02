@@ -66,6 +66,7 @@ import { readTrustedSecretFile } from './trusted-file-read.js'
 import { sanitizeToolInput, redactWhole } from './redaction.js'
 import { classifyBroadcast, StreamAccumulator, truncateEventData, FORWARDED_TYPES, MAX_ACTIVE_STREAMS } from './agent-control/events.js'
 import { SEQ_RESERVATION_STEP } from './session-message-history.js'
+import { projectPrincipalSessionNames, NEUTRAL_SESSION_NAME } from './principal-session-name.js'
 
 const log = createLogger('principal-journal')
 
@@ -249,6 +250,7 @@ export class PrincipalJournal {
     this._floors = new Map()
     /** is this session currently held by the SessionManager? A frame about one that is not is not journaled. */
     this._live = () => true
+    this._sessionName = () => NEUTRAL_SESSION_NAME
     this._coverage = null
     this._observeTime = () => {}
     this._coverageWork = null
@@ -594,7 +596,9 @@ export class PrincipalJournal {
 
   /** A redacted deep copy of a frame, or null when it cannot be redacted safely. */
   _redactFrame(message) {
-    const safe = sanitizeToolInput(message, { maxChars: 2_000_000 })
+    const named = Object.hasOwn(message, 'name') || Object.hasOwn(message, 'sessionName')
+    const projected = named ? projectPrincipalSessionNames(message, this._sessionName(message.sessionId)) : message
+    const safe = sanitizeToolInput(projected, { maxChars: 2_000_000 })
     // an over-large frame comes back summarized, which is no longer the frame: drop it
     return safe !== null && typeof safe === 'object' && safe.type === message.type ? safe : null
   }
@@ -876,6 +880,11 @@ export class PrincipalJournal {
   /** Tell the journal which sessions currently exist; a frame about any other is not journaled. */
   setLiveness(isLive) {
     this._live = typeof isLive === 'function' ? isLive : () => true
+  }
+
+  /** The session manager supplies current name provenance; no prompt-derived name is retained. */
+  setSessionName(sessionName) {
+    this._sessionName = sessionName
   }
 
   /**

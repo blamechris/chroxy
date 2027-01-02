@@ -90,6 +90,7 @@
  * @property {object|null} schedulerEngine - #6871 scheduled-task engine; null when scheduling is off.
  * @property {object|null} sessionCiWatcher - #7427 SessionCiWatcher, so an on-demand PR survey can arm the watch; null when `sessionCi.watch` is off.
  * @property {object|null} daemonUpdate - #8331 DaemonUpdateStatus (pending-update banner + restart-now / postpone request files); null when not wired.
+ * @property {object} principalAuditor - Principal sign-in, refusal and read audit writer.
  * @property {object|null} principalStore - #9116: the agent-principal store (principal-store.js) behind the strict-primary `principal_admin_*` handlers. Null where none was built.
  * @property {object|null} principalJournal - #9118: the daemon-side normalized event journal (principal-journal.js) behind `principal_events_read`. Null where none was built.
  * @property {object|null} principalSubscriptions - #9118: the per-client journal subscriptions (principal-subscriptions.js) behind `principal_subscribe`. Null where none was built.
@@ -222,6 +223,7 @@ export const CTX_NAMESPACES = {
     // `principal_admin_*` handlers, and the call that ends a revoked principal's
     // connections (4401). Null / absent where server-cli built no store.
     'principalStore',
+    'principalAuditor',
     'endPrincipalConnections',
     // S11: drops principal-tagged queued work for a selector and returns the dropped
     // entries (empty until S9 builds the queue); the revoke / disable paths audit each one.

@@ -4,13 +4,16 @@
  * Extracted from ws-server.js _handleMessage to separate auth/encryption
  * concerns from message routing.
  */
+import { createHash } from 'node:crypto'
 import { createKeyPair, deriveSharedKey, deriveConnectionKey, signExchangeKey } from '@chroxy/store-core/crypto'
 import { AuthSchema, KeyExchangeSchema, PairSchema, PairRequestSchema } from './ws-schemas.js'
 import { createLogger, loggableValue } from './logger.js'
-import { sendRawTransport } from './principal-policy.js'
+import { principalMessageType, sendRawTransport } from './principal-policy.js'
 import { PRINCIPAL_BINDING_SENTINEL } from './principal-binding.js'
 import { isLoopbackPeer } from './connection-locality.js'
 import { metrics } from './metrics.js'
+import { isPrincipalToken } from './principal-token.js'
+import { principalAuditor } from './principal-audit.js'
 
 const log = createLogger('ws')
 
@@ -118,9 +121,9 @@ export function isLoopbackConnection(client) {
 function resolvePrincipalCredential(ctx, client, token) {
   const store = ctx.principalStore
   if (!store || typeof token !== 'string') return null
-  // Loopback FIRST: a remote peer never reaches the store, so it cannot make the daemon
-  // read it (a 256 KB file) or log an invalid store on every attempt. The reply is the
-  // same opaque failure either way.
+  // Loopback FIRST for validation: a remote peer cannot reload the store.
+  // Refusal auditing may inspect cached credential metadata without a reload;
+  // invalid credentials and wrong-peer attempts receive the same opaque reply.
   if (!isLoopbackConnection(client)) return null
   return store.validate(token)
 }
@@ -170,7 +173,7 @@ export function handleAuthMessage(ctx, ws, msg) {
   if (!client || client.authenticated) return false
   if (msg.type !== 'auth') return false
 
-  // Validate auth message shape
+  // Validate the envelope before any credential lookup or classification.
   const authParsed = AuthSchema.safeParse(msg)
   if (!authParsed.success) {
     send(ws, { type: 'auth_fail', reason: 'invalid_message' })
@@ -178,6 +181,25 @@ export function handleAuthMessage(ctx, ws, msg) {
     return true
   }
   const authData = authParsed.data
+
+  // Only reserved-prefix credentials need classification before backoff.
+  let tokenIsKnown = !authRequired
+  if (!tokenIsKnown && isPrincipalToken(msg.token)) tokenIsKnown = isTokenValid(msg.token)
+  const principalAttempt = !tokenIsKnown && isPrincipalToken(msg.token)
+  const auditor = ctx.principalAuditor ?? principalAuditor
+  const auditRefusal = (reason, known) => {
+    if (!principalAttempt) return
+    const principal = known ?? ctx.principalStore?.inspectCredential(msg.token, { reload: false })?.principal ?? null
+    auditor.rejected(principal, { action: 'sign_in' }, reason)
+  }
+
+  const failures = principalAttempt ? ctx.principalAuthFailures : authFailures
+  const address = client.rateLimitKey || client.socketIp
+  // Token hashes stay in memory; one credential's backoff does not block its neighbours.
+  const rateLimitKey = principalAttempt
+    ? `${address}\u0000${createHash('sha256').update(msg.token).digest('hex').slice(0, 16)}`
+    : address
+  if (principalAttempt) client.principalTokenPresented = true
 
   // Check rate limit before processing auth.
   //
@@ -190,26 +212,36 @@ export function handleAuthMessage(ctx, ws, msg) {
   //
   // See 88f54dc39 for the equivalent fix in the main WS rate limiter; this
   // call site was missed at the time.
-  const rateLimitKey = client.rateLimitKey || client.socketIp
-  const failure = authFailures.get(rateLimitKey)
+  const failure = failures.get(rateLimitKey)
   if (failure && failure.blockedUntil > Date.now()) {
-    log.warn(`Auth rate-limited for ${rateLimitKey} (${failure.count} failures)`)
+    if (principalAttempt) auditRefusal('rate_limited')
+    else log.warn(`Auth rate-limited for ${rateLimitKey} (${failure.count} failures)`)
     send(ws, { type: 'auth_fail', reason: 'rate_limited' })
     ws.close()
     return true
   }
 
+  // Backed-off credentials do not consume the address-wide attempt budget.
+  if (principalAttempt && ctx.principalConnectionLimiter.check(address).allowed !== true) {
+    auditRefusal('rate_limited')
+    send(ws, { type: 'auth_fail', reason: 'rate_limited' })
+    ws.close()
+    return true
+  }
+  if (!principalAttempt && !tokenIsKnown) tokenIsKnown = isTokenValid(msg.token)
+
   // An agent principal is recognised ONLY here, ONLY when the token is not one of the
   // existing classes, and ONLY from a loopback peer. Resolved before anything else so the
   // success path stamps it before any state is touched.
-  const tokenIsKnown = !authRequired || isTokenValid(msg.token)
-  const principal = tokenIsKnown ? null : resolvePrincipalCredential(ctx, client, msg.token)
+  const principal = tokenIsKnown || !principalAttempt ? null : resolvePrincipalCredential(ctx, client, msg.token)
 
   if (tokenIsKnown || principal !== null) {
-    // Stamp a principal before it is marked authenticated, before any registration and
-    // before any other assignment below can default it to a host-level connection.
-    if (principal !== null) stampPrincipal(client, principal)
-
+    if (principal !== null && [...clients].filter(([socket, c]) => socket.readyState === 1 && c.authenticated && c.principal?.principalId === principal.principalId).length >= 8) {
+      auditRefusal('connection_limit', principal)
+      send(ws, { type: 'auth_fail', reason: 'connection_limit' })
+      ws.close()
+      return true
+    }
     // Refuse an unsupported protocol version BEFORE the connection is marked
     // authenticated, so a connection that is being closed never carries an
     // authenticated-but-unscoped state.
@@ -217,6 +249,7 @@ export function handleAuthMessage(ctx, ws, msg) {
     const clientVersion = hasVersion ? msg.protocolVersion : null
 
     if (clientVersion !== null && clientVersion < minProtocolVersion) {
+      auditRefusal('unsupported_protocol', principal)
       send(ws, { type: 'auth_fail', reason: `unsupported protocol version ${clientVersion} (minimum: ${minProtocolVersion})` })
       ws.close()
       return true
@@ -230,6 +263,13 @@ export function handleAuthMessage(ctx, ws, msg) {
       ws.close()
       return true
     }
+    if (principal !== null && auditor.signIn(principal).ok !== true) {
+      auditRefusal('audit_unavailable', principal)
+      send(ws, { type: 'auth_fail', reason: 'audit_unavailable' })
+      ws.close()
+      return true
+    }
+    if (principal !== null) stampPrincipal(client, principal)
     client.authenticated = true
     client.authTime = Date.now()
     // #6004 — remember the exact token this connection authed with so the
@@ -325,21 +365,34 @@ export function handleAuthMessage(ctx, ws, msg) {
     }
 
     onAuthSuccess(ws, client)
-    log.info(`Client ${client.id} authenticated`)
+    if (principal === null) log.info(`Client ${client.id} authenticated`)
+    return true
+  }
+
+  // A live credential still cannot enter while activity logging is unavailable.
+  // Cached metadata is inspected only for loopback principal attempts.
+  if (principalAttempt && isLoopbackConnection(client) &&
+      ctx.principalStore?.inspectCredential(msg.token, { reload: false })?.state === 'audit_unavailable') {
+    auditRefusal('audit_unavailable')
+    send(ws, { type: 'auth_fail', reason: 'audit_unavailable' })
+    ws.close()
     return true
   }
 
   // Auth failure — track for rate limiting, keyed by rateLimitKey (the
   // trusted CF-Connecting-IP identity, not the TLS socket peer).
   const now = Date.now()
-  const existing = authFailures.get(rateLimitKey) || { count: 0, firstFailure: now, blockedUntil: 0 }
-  if (!authFailures.has(rateLimitKey)) evictOldestIfFull(authFailures)
+  const existing = failures.get(rateLimitKey) || { count: 0, firstFailure: now, blockedUntil: 0 }
+  if (!failures.has(rateLimitKey)) evictOldestIfFull(failures)
   existing.count++
   const backoff = Math.min(1000 * Math.pow(2, existing.count - 1), 60_000)
   existing.blockedUntil = now + backoff
-  authFailures.set(rateLimitKey, existing)
+  failures.set(rateLimitKey, existing)
   metrics.inc('auth.failures')
-  log.warn(`Auth failure from ${rateLimitKey} (attempt ${existing.count}, blocked for ${backoff}ms)`)
+  if (principalAttempt) {
+    const reason = !isLoopbackConnection(client) ? 'wrong_peer' : (ctx.principalStore?.inspectCredential(msg.token, { reload: false })?.state ?? 'unknown')
+    auditRefusal(reason)
+  } else log.warn(`Auth failure from ${rateLimitKey} (attempt ${existing.count}, blocked for ${backoff}ms)`)
   send(ws, { type: 'auth_fail', reason: 'invalid_token' })
   ws.close()
   return true
@@ -692,7 +745,7 @@ export function handleKeyExchange(ctx, ws, msg) {
           details: 'key_exchange requires a client-supplied salt for per-connection key derivation. Older clients that omit salt would fall back to the raw DH shared key with nonce=0 on reconnect, re-introducing a nonce-reuse vulnerability. Upgrade the client to a build that includes commit 600612649 (Chroxy v0.6.8 or later).',
         })
       } catch (err) {
-        log.error(`Failed to send salt-required error: ${err.message}`)
+        log.error(`Failed to send salt-required error: ${client.principal ? 'transport error' : err.message}`)
       }
       ws.close(1008, 'key_exchange salt required')
       return true
@@ -701,7 +754,7 @@ export function handleKeyExchange(ctx, ws, msg) {
     const keParsed = KeyExchangeSchema.safeParse(msg)
     if (!keParsed.success) {
       const details = keParsed.error.issues.map(i => i.message).join(', ')
-      log.warn(`Invalid key_exchange message from ${client.id}: ${details}`)
+      log.warn(`Invalid key_exchange message from ${client.id}: ${client.principal ? 'invalid message' : details}`)
       try {
         sendRawTransport(ws, client, {
           type: 'error',
@@ -710,7 +763,7 @@ export function handleKeyExchange(ctx, ws, msg) {
           details,
         })
       } catch (err) {
-        log.error(`Failed to send key_exchange error: ${err.message}`)
+        log.error(`Failed to send key_exchange error: ${client.principal ? 'transport error' : err.message}`)
       }
       ws.close(1008, 'Invalid key_exchange message')
       return true
@@ -733,7 +786,7 @@ export function handleKeyExchange(ctx, ws, msg) {
       try {
         serverKeySig = signExchangeKey(serverKp.publicKey, serverIdentity.secretKey, { domainSeparated: true })
       } catch (err) {
-        log.warn(`Failed to sign exchange key for ${client.id}: ${err.message}`)
+        log.warn(`Failed to sign exchange key for ${client.id}: ${client.principal ? 'transport error' : err.message}`)
       }
     }
     try {
@@ -756,7 +809,7 @@ export function handleKeyExchange(ctx, ws, msg) {
       // decrypt — a wedged session (the client waits forever for key_exchange_ok
       // while the server speaks ciphertext it can't read). Roll the crypto state
       // back and close so the client reconnects and retries the handshake.
-      log.error(`Failed to send key_exchange_ok to ${client.id}: ${String(err?.message || err)} — aborting handshake`)
+      log.error(`Failed to send key_exchange_ok to ${client.id}: ${client.principal ? 'transport error' : String(err?.message || err)} — aborting handshake`)
       client.encryptionState = null
       client.encryptionPending = false
       client.postAuthQueue = null
@@ -772,7 +825,7 @@ export function handleKeyExchange(ctx, ws, msg) {
 
   // Non-key_exchange message while pending — disconnect
   clearTimeout(client._keyExchangeTimeout)
-  log.error(`Client ${client.id} sent ${loggableValue(msg.type)} instead of key_exchange — disconnecting (encryption required)`)
+  log.error(`Client ${client.id} sent ${client.principal ? principalMessageType(msg.type) : loggableValue(msg.type)} instead of key_exchange — disconnecting (encryption required)`)
   client.encryptionPending = false
   client.postAuthQueue = null
   try {

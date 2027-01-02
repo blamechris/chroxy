@@ -948,7 +948,7 @@ export function isProviderPreflightError(err) {
 export function createDefaultSessionIfNeeded({ sessionManager, defaultSessionId, logger = log }) {
   if (defaultSessionId) return defaultSessionId
   try {
-    return sessionManager.createSession({ name: 'Default' })
+    return sessionManager.createSession({ name: 'Default', nameOrigin: 'default' })
   } catch (err) {
     if (!isProviderPreflightError(err)) throw err
     logger.warn(`✗ default session [${err.code}]: ${err.message}`)

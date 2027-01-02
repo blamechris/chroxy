@@ -57,10 +57,11 @@ export class PrincipalSubscriptions {
    */
   constructor({
     journal, send, maySee = () => true, backpressureBytes = 1024 * 1024, replayBatch = REPLAY_BATCH,
-    heldMaxEvents = HELD_MAX_EVENTS, heldMaxBytes = HELD_MAX_BYTES, yieldFn = defaultYield, sleepFn = defaultSleep,
+    heldMaxEvents = HELD_MAX_EVENTS, heldMaxBytes = HELD_MAX_BYTES, yieldFn = defaultYield, sleepFn = defaultSleep, auditRead = () => true,
   }) {
     this._journal = journal
     this._send = send
+    this._auditRead = auditRead
     this._maySee = maySee
     this._backpressureBytes = backpressureBytes
     this._replayBatch = replayBatch
@@ -106,8 +107,8 @@ export class PrincipalSubscriptions {
     }
     this._send(ws, { type: 'principal_subscribed', requestId, sessions: infos })
     for (const sub of subs) {
-      this._pump(sub).catch((err) => {
-        log.warn(`principal replay failed: ${err?.message || err}`)
+      this._pump(sub).catch(() => {
+        log.warn('principal replay failed')
         this._end(sub, 'backpressure')
       })
     }
@@ -206,6 +207,10 @@ export class PrincipalSubscriptions {
   /** Put one journal entry on the wire (an object literal, so the frame roster scanner sees the type). */
   _emitEvent(sub, entry, replay, readState) {
     if (!this._journal.canReadEntry(sub.sessionId, sub.client.principal?.principalId, entry, readState)) return
+    if (!this._auditRead(sub.client, sub.sessionId)) {
+      this._end(sub, 'audit_unavailable')
+      return
+    }
     this._send(sub.ws, {
       type: 'principal_event',
       requestId: sub.requestId,
@@ -246,7 +251,10 @@ export class PrincipalSubscriptions {
         return
       }
       if (read.gap) this._sendGap(sub, read.gap)
-      for (const entry of read.events) this._emitEvent(sub, entry, true)
+      for (const entry of read.events) {
+        if (sub.state === 'ended') return
+        this._emitEvent(sub, entry, true)
+      }
       const progressed = read.lastSeq > sub.after
       sub.after = read.lastSeq
       if (sub.after >= sub.snapshotHead) break

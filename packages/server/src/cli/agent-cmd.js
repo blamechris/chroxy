@@ -12,9 +12,9 @@
  * exactly as `chroxy agent-control` reaches it. The CLI never reads or writes the
  * principal store: the daemon process is the only writer, so daemon and CLI cannot race.
  *
- * `grant` REFUSES until the audit writer and kill switch land (contract section 12
- * landing order): it prints "agent principals not yet enabled" and exits non-zero without
- * contacting the daemon, and no token is generated anywhere.
+ * `grant` REFUSES throughout the observe groundwork (contract section 12): it prints
+ * "agent principals not yet enabled" and exits non-zero without contacting the daemon.
+ * No token is generated anywhere.
  */
 import { PRINCIPALS_NOT_ENABLED_MESSAGE } from '../principal-store.js'
 import { LIVENESS_UNVERIFIED_MESSAGE } from './connection-state.js'
@@ -70,9 +70,8 @@ function formatWhen(ms) {
 }
 
 /**
- * `chroxy agent grant`. REFUSES, and does not even contact the daemon: until the audit
- * writer and kill switch land there is nothing to ask for, and no token is generated in
- * this process or any other. Always a failure.
+ * `chroxy agent grant`. Always refuses during the observe groundwork, without
+ * contacting the daemon or generating a token.
  */
 export async function runAgentGrant(_options = {}, deps = {}) {
   const e = deps.err || err

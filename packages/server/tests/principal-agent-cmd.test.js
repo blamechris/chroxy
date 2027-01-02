@@ -10,7 +10,7 @@ import WebSocket from 'ws'
 import { WsServer as _WsServer, WS_CLOSE_CREDENTIAL_INVALID } from '../src/ws-server.js'
 import { runAgentGrant, runAgentList, runAgentRevoke, runAgentDisable, runAgentEnable, registerAgentCommand } from '../src/cli/agent-cmd.js'
 import { createMockSessionManager, waitFor } from './test-helpers.js'
-import { setLogListener } from '../src/logger.js'
+import { setLogListener, closeFileLogging } from '../src/logger.js'
 import { tempPrincipalDir, testPrincipalStore, insertPrincipal } from './helpers/principal-store-fixture.js'
 import { PrincipalStore } from '../src/principal-store.js'
 import { PrincipalKillSwitch } from '../src/principal-kill-switch.js'
@@ -68,7 +68,7 @@ describe('AgentControlClient.request settles with the common pending-operation c
   afterEach(() => { if (server) { server.close(); server = null } while (cleanups.length) cleanups.pop()() })
 
   async function connected() {
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const { manager } = createMockSessionManager([{ id: 'sess-1', name: 'One', cwd: '/tmp/p' }])
     server = new WsServer({ port: 0, apiToken: 'primary-tok', sessionManager: manager, authRequired: true, principalStore: testPrincipalStore(fixture.path) })
@@ -130,7 +130,7 @@ describe('list and revoke against a real daemon', () => {
   })
 
   async function boot({ withPrincipal = true } = {}) {
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const store = testPrincipalStore(fixture.path)
     const made = withPrincipal ? insertPrincipal(store, { label: 'watcher' }) : null
@@ -310,7 +310,7 @@ describe('chroxy agent disable | enable (kill switch)', () => {
     afterEach(() => { if (server) { server.close(); server = null } while (cleanups.length) cleanups.pop()() })
 
     it('disable closes the principal with 4401 and the switch file is written; enable is refused without a file-backed audit log', async () => {
-      const fixture = tempPrincipalDir()
+      const fixture = tempPrincipalDir({ audit: true })
       cleanups.push(fixture.cleanup)
       const killSwitch = new PrincipalKillSwitch({ path: join(fixture.dir, 'principals-disabled.json') })
       const store = new PrincipalStore({ path: fixture.path, allowTestInsert: true, brakes: { killSwitch, auditAvailable: () => true } })
@@ -339,6 +339,7 @@ describe('chroxy agent disable | enable (kill switch)', () => {
       assert.equal(store.state('pr-1'), 'disabled')
       assert.equal(new PrincipalKillSwitch({ path: killSwitch.path }).isDisabled('watcher'), true)
       server._authFailures.clear()
+      closeFileLogging()
       const e = capture()
       const re = await runAgentEnable({ label: 'watcher' }, { ...deps, ...e.deps })
       assert.equal(re.ok, false, 'no audit log is configured in this process, so enable refuses')

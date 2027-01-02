@@ -58,7 +58,7 @@ describe('journal teardown follows canonical session removal', () => {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-journal-rm-'))
     sm = new SessionManager({ skipPreflight: true, maxSessions: 10, stateFilePath: join(dir, 'state.json'), providerType: 'test-journal-removal' })
     const id = sm.createSession({ cwd: '/tmp', provider: 'test-journal-removal' })
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const store = testPrincipalStore(fixture.path)
     const { token } = insertPrincipal(store, { principalId: 'pr-1', label: 'sup', scope: 'observe', constraints: { sessionIds: [id] } })

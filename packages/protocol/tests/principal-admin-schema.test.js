@@ -63,6 +63,10 @@ describe('principal_admin_result server schema (#9116)', () => {
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, op: 'grant', ok: false, code: 'PRINCIPALS_NOT_ENABLED', message: 'agent principals not yet enabled' }).success, true)
   })
 
+  it('accepts audit_unavailable in a listed credential state', () => {
+    assert.equal(ServerPrincipalAdminResultSchema.safeParse({ type: 'principal_admin_result', requestId: null, op: 'list', ok: true, principals: [{ ...entry, state: 'audit_unavailable' }] }).success, true)
+  })
+
   it('rejects an unknown op, an unknown state and a token field is not part of the shape', () => {
     const base = { type: 'principal_admin_result', requestId: null, ok: true }
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, op: 'mint' }).success, false)

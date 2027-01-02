@@ -71,7 +71,7 @@ describe('withPrincipalEffect: a handler that awaits, over a real principal conn
   })
 
   async function bootPrincipal() {
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const clock = fakeClock()
     const store = testPrincipalStore(fixture.path, { now: clock.now })
