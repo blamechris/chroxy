@@ -2235,6 +2235,8 @@ export interface ConnectionState {
     config: McpServerConfigInput,
     scope: McpConfigScope,
     callback: (result: McpServerOpResult) => void,
+    /** What the add is waiting for from the user; see McpTrustWait. */
+    onTrustPrompt?: (wait: import('./message-handler').McpTrustWait) => void,
   ) => void;
   /**
    * #6999 — permanently remove a configured MCP server from the active

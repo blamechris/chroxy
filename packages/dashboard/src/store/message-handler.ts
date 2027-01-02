@@ -4,7 +4,7 @@ import { retirePendingPlaceholder, holdsUnackedFakedTurn, markOwnQueuedOnInterru
 import { settleMcpResourceRead } from './mcp-resource-reads';
 import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
-import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential, wasTurnTerminated } from '@chroxy/store-core';
+import { isWireMessage, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential, wasTurnTerminated, livePermissionPrompts } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -641,12 +641,23 @@ export function _testTrustGrantPendingSize(): number {
 // (the form/remove-button disables while a request is in flight), so the
 // bounded FIFO cap below should never actually be hit in practice.
 
+/**
+ * `behind`: an older MCP spawn prompt in this session is unanswered, and the
+ * daemon asks about one server at a time. `asking`: this add's own prompt is up.
+ * `answered`: nothing is left for the user to answer.
+ */
+export type McpTrustWait = 'behind' | 'asking' | 'answered';
+
 interface PendingMcpServerOp {
   op: 'add' | 'remove';
   name: string;
   sessionId: string | null;
   callback: (result: McpServerOpResult) => void;
   trustDeadlines: Map<string, number>;
+  /** #10407: what this add is waiting for from the user. */
+  onTrustPrompt?: (wait: McpTrustWait) => void;
+  /** Started while another server's prompt was unanswered, and not asked about yet. */
+  behind: boolean;
 }
 
 const _pendingMcpServerOps = new Map<string, PendingMcpServerOp>();
@@ -659,9 +670,9 @@ const MCP_TRUST_WAIT_FALLBACK_MS = 300_000;
 // Stay strictly below the signed-32-bit timer limit, including the reply window.
 const MCP_SERVER_OP_MAX_TIMER_DELAY_MS = 2 ** 31 - 2;
 export const MCP_SERVER_OP_TIMEOUT_MESSAGE =
-  'No response from the daemon — check the server list below; the request may still complete.';
+  'No response from the daemon — check the server list; the request may still complete.';
 export const MCP_SERVER_OP_EVICTED_MESSAGE =
-  'Too many MCP config requests in flight — this one stopped being tracked; check the server list below, as it may still have completed.';
+  'Too many MCP config requests in flight — this one stopped being tracked; check the server list, as it may still have completed.';
 
 function _clearMcpServerOpTimer(requestId: string): void {
   const timer = _mcpServerOpTimers.get(requestId);
@@ -692,14 +703,19 @@ function _updateMcpServerOpTrustWait(msg: Record<string, unknown>, sessionId: st
     if (pending.sessionId !== sessionId) continue;
     if (msg.type === 'permission_request' && msg.tool === 'mcp_spawn') {
       const input = msg.input as { mcpServer?: { name?: unknown } } | null;
-      if (input?.mcpServer?.name !== pending.name) continue;
+      const own = input?.mcpServer?.name === pending.name;
+      // An add that waits behind older prompts waits for each of them, until its own comes.
+      if (!own && !pending.behind) continue;
+      if (own) pending.behind = false;
       const remainingMs = typeof msg.remainingMs === 'number' && Number.isFinite(msg.remainingMs) && msg.remainingMs >= 0
         ? Math.min(msg.remainingMs, MAX_SANE_DURATION_MS)
         : MCP_TRUST_WAIT_FALLBACK_MS;
       pending.trustDeadlines.set(msg.requestId, Date.now() + remainingMs);
       _armMcpServerOpTimer(requestId);
+      pending.onTrustPrompt?.(own ? 'asking' : 'behind');
     } else if ((msg.type === 'permission_resolved' || msg.type === 'permission_expired') && pending.trustDeadlines.delete(msg.requestId)) {
       _armMcpServerOpTimer(requestId);
+      if (pending.trustDeadlines.size === 0) pending.onTrustPrompt?.('answered');
     }
   }
 }
@@ -724,6 +740,7 @@ export function armMcpServerOpCallback(
   requestId: string,
   entry: { op: 'add' | 'remove'; name: string; sessionId: string | null },
   callback: (result: McpServerOpResult) => void,
+  onTrustPrompt?: (wait: McpTrustWait) => void,
 ): void {
   // Evict oldest-first until there is room. `evictBudget` bounds the loop by the
   // entries present on entry, so an eviction callback that synchronously arms a
@@ -738,8 +755,18 @@ export function armMcpServerOpCallback(
       message: MCP_SERVER_OP_EVICTED_MESSAGE,
     });
   }
-  _pendingMcpServerOps.set(requestId, { ...entry, callback, trustDeadlines: new Map() });
+  // #10407: the daemon holds a new add's prompt back until an older one is
+  // answered, so that wait is not a missing response.
+  const trustDeadlines = new Map<string, number>();
+  if (entry.op === 'add' && entry.sessionId) {
+    const messages = _store?.getState().sessionStates[entry.sessionId]?.messages ?? [];
+    for (const m of livePermissionPrompts(messages, Date.now())) {
+      if (m.tool === 'mcp_spawn') trustDeadlines.set(m.requestId!, m.expiresAt!);
+    }
+  }
+  _pendingMcpServerOps.set(requestId, { ...entry, callback, onTrustPrompt, trustDeadlines, behind: trustDeadlines.size > 0 });
   _armMcpServerOpTimer(requestId);
+  if (trustDeadlines.size > 0) onTrustPrompt?.('behind');
 }
 
 function _resolvePendingMcpServerOp(requestId: string, result: McpServerOpResult): void {
@@ -823,8 +850,9 @@ export function sendMcpServerOp(
   entry: { op: 'add' | 'remove'; name: string; sessionId: string | null },
   payload: Record<string, unknown>,
   callback: (result: McpServerOpResult) => void,
+  onTrustPrompt?: (wait: McpTrustWait) => void,
 ): void {
-  armMcpServerOpCallback(requestId, entry, callback);
+  armMcpServerOpCallback(requestId, entry, callback, onTrustPrompt);
   let sent: boolean;
   try {
     sent = wsSend(socket, payload);

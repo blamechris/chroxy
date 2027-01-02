@@ -1814,6 +1814,70 @@ describe('dashboard message-handler dispatch', () => {
         expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
       })
 
+      // #10407: the add dialog steps aside on this, or it would cover the prompt.
+      it('tells the add form about its own trust prompt and its answer, and no other', () => {
+        vi.useFakeTimers()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, vi.fn(), onTrustPrompt)
+        handleMessage(prompt({ input: { mcpServer: { name: 'other' } } }), ctx() as any)
+        handleMessage(prompt({ tool: 'Bash' }), ctx() as any)
+        expect(onTrustPrompt).not.toHaveBeenCalled()
+        handleMessage(prompt(), ctx() as any)
+        expect(onTrustPrompt).toHaveBeenCalledExactlyOnceWith('asking')
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'trust-1', decision: 'allow' }, ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('answered')
+      })
+
+      it('no longer points at a list "below", since the message shows in a dialog too', () => {
+        for (const message of [MCP_SERVER_OP_TIMEOUT_MESSAGE, MCP_SERVER_OP_EVICTED_MESSAGE]) {
+          expect(message).toContain('check the server list')
+          expect(message).not.toContain('below')
+        }
+      })
+
+      it('does not time an add out while an older MCP prompt is unanswered', () => {
+        vi.useFakeTimers()
+        // Already in the transcript when the add is sent.
+        handleMessage(prompt({ requestId: 'older', input: { mcpServer: { name: 'other' } } }), ctx() as any)
+        const cb = vi.fn()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb, onTrustPrompt)
+        expect(onTrustPrompt).toHaveBeenCalledExactlyOnceWith('behind')
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS * 2)
+        expect(cb).not.toHaveBeenCalled()
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'older', decision: 'allow' }, ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('answered')
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+      })
+
+      it('keeps waiting when a second older prompt follows the first', () => {
+        vi.useFakeTimers()
+        handleMessage(prompt({ requestId: 'older', input: { mcpServer: { name: 'other' } } }), ctx() as any)
+        const cb = vi.fn()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb, onTrustPrompt)
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'older', decision: 'allow' }, ctx() as any)
+        handleMessage(prompt({ requestId: 'second', input: { mcpServer: { name: 'another' } } }), ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('behind')
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS * 2)
+        expect(cb).not.toHaveBeenCalled()
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'second', decision: 'deny' }, ctx() as any)
+        handleMessage(prompt({ requestId: 'own' }), ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('asking')
+      })
+
+      it('an older prompt for another tool does not hold an add', () => {
+        vi.useFakeTimers()
+        handleMessage(prompt({ requestId: 'older', tool: 'Bash' }), ctx() as any)
+        const cb = vi.fn()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb, onTrustPrompt)
+        expect(onTrustPrompt).not.toHaveBeenCalled()
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).toHaveBeenCalledTimes(1)
+      })
+
       it('gives the daemon 15 seconds to reply after the matching prompt resolves', () => {
         vi.useFakeTimers()
         const cb = vi.fn()
