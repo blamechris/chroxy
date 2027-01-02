@@ -226,7 +226,7 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     assert.ok(job)
     const setup = job.steps.find(step => code(step).some(l => l.includes('actions/setup-node@')))
     assert.equal(stepInput(setup, 'node-version'), '22.13.0')
-    assert.ok(code(job.body).some(l => /^ {4}timeout-minutes: 25$/.test(l)))
+    assert.ok(code(job.body).some(l => /^ {4}timeout-minutes: 40$/.test(l)))
     assert.ok(job.steps.some(step => code(step).some(l => /^\s*run: npm test$/.test(l))))
     assert.equal(job.steps.some(step => code(step).some(l => l.includes('actions/upload-artifact@'))), false)
   })
