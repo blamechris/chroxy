@@ -37,6 +37,8 @@
 
 import { realpathSync } from 'node:fs'
 import { sep } from 'node:path'
+import { configPath } from './config-dir.js'
+import { checkedWorktreeOrigin } from './principal-worktree-origin.js'
 import { principalAuditor } from './principal-audit.js'
 import { refuseBoundMessage } from './bound-client-policy.js'
 import { redactBounded } from './redaction.js'
@@ -483,16 +485,28 @@ export function refusePrincipalMessage(ws, client, msg, ctx) {
  * @typedef {object} PrincipalPolicyOpts
  * @property {(sessionId: string) => string|null|undefined} [sessionCwd]
  *   resolves a session's cwd (the grant may be a cwd root)
+ * @property {(sessionId: string) => string|null|undefined} [sessionOrigin]
+ *   recorded project folder of a Chroxy-managed worktree, checked against its current Git link
+ * @property {(sessionId: string) => string[]} [sessionDirectories] Pass-local resolved folders.
  * @property {(sessionId: string) => boolean} [sessionExists]
  *   when given, a session that does not exist is never granted
  * @property {(sessionId: string) => string|null} [sessionName] Current principal-visible name.
  * @property {(client: object, sessionId: string) => ({ kind: string }|null|undefined)} [leaseFor]
  *   the lease this principal holds on a session; defaults to none (S8 supplies it)
- * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync
+ * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync.native
  */
 
 function underRoot(root, dir) {
   return dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep)
+}
+
+function resolveSessionDirectories(sessionId, opts, realpath) {
+  const directories = []
+  for (const path of [opts.sessionCwd?.(sessionId), opts.sessionOrigin?.(sessionId)]) {
+    if (typeof path !== 'string' || path.length === 0) continue
+    try { directories.push(realpath(path)) } catch { /* missing folders do not match */ }
+  }
+  return directories
 }
 
 function grantCovers(constraints, sessionId, opts) {
@@ -501,19 +515,14 @@ function grantCovers(constraints, sessionId, opts) {
   if (Array.isArray(ids) && ids.includes(sessionId)) return true
   const roots = constraints.cwdRoots
   if (!Array.isArray(roots) || roots.length === 0) return false
-  const cwd = typeof opts.sessionCwd === 'function' ? opts.sessionCwd(sessionId) : null
-  if (typeof cwd !== 'string' || cwd.length === 0) return false
-  const realpath = opts.realpath ?? realpathSync
-  let realCwd
-  try {
-    realCwd = realpath(cwd)
-  } catch {
-    return false
-  }
+  const realpath = opts.realpath ?? realpathSync.native
+  const directories = opts.sessionDirectories ? opts.sessionDirectories(sessionId) : resolveSessionDirectories(sessionId, opts, realpath)
+  if (directories.length === 0) return false
   return roots.some((root) => {
     if (typeof root !== 'string' || root.length === 0) return false
     try {
-      return underRoot(realpath(root), realCwd)
+      const resolvedRoot = realpath(root)
+      return directories.some((dir) => underRoot(resolvedRoot, dir))
     } catch {
       return false
     }
@@ -524,8 +533,8 @@ function grantCovers(constraints, sessionId, opts) {
  * May this principal act on `sessionId` with authority `need`?
  *
  *   1. grant: the session id is in `constraints.sessionIds`, or the session's cwd
- *      is under one of `constraints.cwdRoots` (either grants it). Nothing granted
- *      is nothing allowed.
+ *      or recorded worktree origin is under one of `constraints.cwdRoots`
+ *      (either grants it). Nothing granted is nothing allowed.
  *   2. tier: observe < steer < drive < answer.
  *   3. lease: a mutation (steer and above) needs a lease from `opts.leaseFor`,
  *      which defaults to none, so no lease is `lease_required`. A steer need is
@@ -572,15 +581,38 @@ export function principalPolicyOptsFromCtx(ctx) {
   const manager = ctx?.sessions?.sessionManager
   const entryFor = (id) => (typeof manager?.getSession === 'function' ? manager.getSession(id) : null)
   const leases = ctx?.services?.principalLeases
-  return {
+  // These maps belong only to this synchronous evaluation, never to a session.
+  const resolved = new Map()
+  const origins = new Map()
+  const directories = new Map()
+  const realpath = (path) => {
+    if (!resolved.has(path)) {
+      try { resolved.set(path, realpathSync.native(path)) } catch { resolved.set(path, null) }
+    }
+    const value = resolved.get(path)
+    if (value === null) throw new Error('Folder is unavailable')
+    return value
+  }
+  const opts = {
+    realpath,
     sessionCwd: (id) => {
       const entry = entryFor(id)
       return entry?.cwd ?? entry?.session?.cwd ?? null
+    },
+    sessionOrigin: (id) => {
+      if (!origins.has(id)) origins.set(id, checkedWorktreeOrigin(entryFor(id), id,
+        manager?._worktreeBase || configPath('worktrees'), realpath))
+      return origins.get(id)
     },
     sessionExists: (id) => entryFor(id) != null,
     sessionName: (id) => principalSessionName(entryFor(id)),
     leaseFor: typeof leases?.leaseFor === 'function' ? (c, id) => leases.leaseFor(c, id) : undefined,
   }
+  opts.sessionDirectories = (id) => {
+    if (!directories.has(id)) directories.set(id, resolveSessionDirectories(id, opts, realpath))
+    return directories.get(id)
+  }
+  return opts
 }
 
 /**

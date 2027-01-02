@@ -18,7 +18,8 @@ server handler and store each refuse `grant`; there is no principal token genera
 Steer, drive, answer, leases and input delivery remain proposed, owned by the children
 in §12. This groundwork includes session-scoped history retention and store upkeep;
 separate limits, session-name projection and sign-in/read auditing are implemented.
-Folder origins and `agent log` remain follow-ons. Every guard this document asks
+Folder scope includes recorded Chroxy worktree origins, and `agent log` reads the
+local audit trail with or without a running daemon. Every guard this document asks
 for must be proven to fail ([`../false-safety-guards.md`](../false-safety-guards.md)); §4.4
 states the common test rules.
 
@@ -296,12 +297,41 @@ CLI never edits the store file, so daemon and CLI cannot race.
 |---|---|
 | `chroxy agent grant` | Always refuses with `agent principals not yet enabled`; no daemon request and no token generation |
 | `chroxy agent list [--json]` | Asks the running local daemon for principal metadata and state, without tokens or hashes |
+| `chroxy agent log [label-or-principalId] [--limit <count>] [--json]` | Reads the local agent audit trail without contacting the daemon. Shows the latest 50 matching records by default, newest last; `--limit` accepts 1–1000. JSON is an array; skipped-line counts go to stderr in either mode. Empty results succeed and identify the reason and folder (stderr alongside `[]` with JSON). |
 | `chroxy agent revoke <label-or-principalId>` | Revokes through the daemon and closes the selected connections |
 | `chroxy agent disable --all` / `--label <label>` | Persists the selected kill state through the daemon and closes its connections |
 | `chroxy agent enable --all` / `--label <label>` | Explicitly re-enables through the daemon after a successful audit attempt |
 
-`chroxy agent log` and folder-origin scope are later groundwork; neither is implemented
-in this pass. Only observe has owner approval; the proposed tiers below remain disabled.
+Only observe has owner approval; the proposed tiers below remain disabled.
+
+**Folder scope.** A cwd-root grant covers a session's current working folder or
+its checked Chroxy worktree origin. Creation keeps the requested `worktreeRepoDir`
+for display and folder trust, and saves the resolved path separately as
+`worktreeOrigin`. The saved origin must already be an absolute realpath: sessions
+saved without `worktreeOrigin`, and old saved origins containing
+links or dot segments, do not match. Cwd and explicit session-id grants still work.
+The saved worktree must be the session's own per-session Chroxy path and cwd. Its
+`.git` file must name a Git directory whose `gitdir` points back to that `.git` and
+whose `commondir` resolves to the same common Git directory as the first `.git`
+found walking upward from the origin. That first `.git` may be a directory or a
+linked-worktree file checked through the same back-link, a separate-git-dir file
+pointing directly at that common directory (no `commondir` file there), or a symlink
+to that directory. The session worktree still requires its linked file and back-link.
+Missing, unreadable, nonregular, linked or oversized metadata files (apart from the
+origin directory symlink), or any different common directory, give no
+origin match. Metadata uses bounded small-file reads; no Git process is spawned.
+The saved session state itself is trusted: only the owner can write it.
+An empty folder or another repository placed at a moved project's old path does
+not match. Moving the original project back restores its match. A missing
+worktree that Chroxy rebuilds on restore no longer matches by folder. A manual worktree
+without the saved Chroxy binding does not gain an origin match, even at the expected
+path. The checked origin must be inside a granted root under the same native
+realpath and separator-boundary rule as cwd.
+Each recorded event, roster selection or coverage evaluation resolves each
+session's folders and Git link once and each distinct root once, sharing results
+with every agent checked in that pass. Nothing survives the pass; the next event
+rechecks the filesystem. Snapshots, subscription delivery and journal coverage use
+the same access helper.
 
 ## 4. Authority Tiers and Dispatch
 
@@ -1191,6 +1221,40 @@ unlike discord §9.1, which logs a prefix: agent text is high-volume and the tra
 the content record). Effect descriptors that carry input text store its hash and length.
 Request-refusal records omit bodies. Repeated identical rejections within a minute
 collapse into one counter line.
+
+**Local log reader.** `chroxy agent log [label-or-principalId]` reads only the dedicated
+`chroxy-audit.log` and its four numbered rotations, in append order (oldest first).
+It shares the daemon's folder lookup: config `logDir`, then `CHROXY_LOG_DIR`, then `<config dir>/logs`.
+The command reads the default `config.json` in the config directory; it does not
+read an alternate config file passed to `chroxy start --config`. If that daemon
+config sets `logDir`, set `CHROXY_LOG_DIR` to the same folder for this command
+when the default config has no `logDir`; a default config `logDir` takes precedence.
+`CHROXY_CONFIG_DIR` is resolved at invocation. Empty results identify no log file
+yet, file logging off (`CHROXY_NO_FILE_LOGGING=1`), no records for the selector, or
+no records at all, and name the folder. These cases exit 0; JSON remains an array
+and sends the explanation to stderr. A selector accepts a label or a principal id.
+Disable and enable by label are listed under the label. When the selector matches
+a principal id, the command prints that reminder once on stderr, including in JSON
+mode. Label-only transitions are not attributed to an id.
+A reused label selects both sign-ins; each line includes its principal id.
+Global disable/enable and overflow records display as "(all agents)" and also
+appear when filtering for one agent. Plain output quotes values containing spaces,
+quotes or `=`.
+It accepts the logger's plain and JSON formats, selects `agent-audit` records,
+and projects only the audit writer's metadata fields. It strips terminal escapes,
+control and Unicode formatting characters, including U+2028/U+2029, from printed
+fields, and clips each string to 256 characters. Unrelated audit
+components are ignored; damaged or oversized lines are counted and skipped.
+The reader holds a ring of at most `--limit` projected records, a 64 KiB read
+buffer and at most 128 KiB per input line. Before scanning it pins the retained
+files with open handles and verifies their filesystem identities against their
+rotation names. A rotation during capture retries at most three times, then
+reports a retryable read error; rotations during scanning leave those handles
+readable. Each captured file's size bounds the read even while the daemon appends.
+The auditor's `refusal_overflow` counters are included without a result field.
+Records remain in append order, newest last,
+rather than being reordered by timestamps. This command never reads the principal
+store or changes audit files.
 
 ### 10.2 Kill switch (E6)
 

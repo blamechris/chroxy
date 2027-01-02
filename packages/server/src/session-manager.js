@@ -2054,11 +2054,12 @@ export class SessionManager extends EventEmitter {
    *   ProviderClass: Function,
    *   worktreePath: (string|null),
    *   worktreeRepoDir: (string|null),
+   *   worktreeOrigin: (string|null),
    *   presetDescriptor: (object|null),
    *   effectiveSessionPreamble: (string|undefined),
    * }} the validated create plan.
    */
-  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
+  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, restoreWorktreeOrigin, onMissingWorktreeRecreated, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
     if (this.maxSessions != null && this._sessions.size >= this.maxSessions) {
       log.error(`Cannot create session: limit reached ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
       throw new SessionLimitError(this.maxSessions)
@@ -2255,6 +2256,7 @@ export class SessionManager extends EventEmitter {
     let resolvedCwd = baseCwd
     let worktreePath = null
     let worktreeRepoDir = null
+    let worktreeOrigin = null
     if (restoreWorktreePath) {
       // #5310 (WP-0.4) — restore path: REBIND to the worktree this session
       // already owns instead of creating a new one. Worktree dirs under
@@ -2283,6 +2285,8 @@ export class SessionManager extends EventEmitter {
         // here but fails on disk, so the provider would get a dead cwd.
         worktreePath = expectedWorktreeDir
         worktreeRepoDir = restoreWorktreeRepoDir || null
+        // A rebuilt worktree links to whatever repository is there now, so the saved origin no longer applies.
+        worktreeOrigin = missingRestoreWorktree ? null : restoreWorktreeOrigin || null
         resolvedCwd = expectedWorktreeDir
       } else {
         if (missingRestoreWorktree) {
@@ -2298,11 +2302,12 @@ export class SessionManager extends EventEmitter {
       // (A restored worktree, rebound or recreated below, is at the path checked above.)
       const worktreeDenial = claudeConfigDirCwdDenial(worktreeDir)
       if (worktreeDenial) throw new SessionDirectoryError(worktreeDenial, worktreeDir)
-      this._addDetachedWorktree(baseCwd, worktreeDir)
+      worktreeRepoDir = baseCwd
+      worktreeOrigin = realpathSync.native(baseCwd)
+      this._addDetachedWorktree(worktreeRepoDir, worktreeDir)
 
       resolvedCwd = worktreeDir
       worktreePath = worktreeDir
-      worktreeRepoDir = baseCwd
       log.info(`Created worktree for session ${sessionId} at ${worktreeDir}`)
     }
 
@@ -2390,6 +2395,7 @@ export class SessionManager extends EventEmitter {
       ProviderClass,
       worktreePath,
       worktreeRepoDir,
+      worktreeOrigin,
       recreatedMissingWorktree: missingRestoreWorktree && worktreePath !== null,
       presetDescriptor,
       effectiveSessionPreamble,
@@ -2492,7 +2498,7 @@ export class SessionManager extends EventEmitter {
    *   snapshot before provider construction/start can fail and leave the checkout behind.
    * @returns {string} sessionId
    */
-  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, restoreWorktreeOrigin, onMissingWorktreeRecreated, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
     this._assertWorktreeNotReclaiming({ cwd: cwd || this._defaultCwd, restoreWorktreePath, preserveId })
     this._assertWorktreeNotReclaiming({ cwd: environmentId ? this._environmentManager?.getHostMountCwd?.(environmentId) : null })
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
@@ -2517,6 +2523,7 @@ export class SessionManager extends EventEmitter {
       worktree,
       restoreWorktreePath,
       restoreWorktreeRepoDir,
+      restoreWorktreeOrigin,
       onMissingWorktreeRecreated,
       sessionPreamble,
       preserveId,
@@ -2537,6 +2544,7 @@ export class SessionManager extends EventEmitter {
       ProviderClass,
       worktreePath,
       worktreeRepoDir,
+      worktreeOrigin,
       presetDescriptor,
       effectiveSessionPreamble,
       connectionResolution,
@@ -2807,6 +2815,7 @@ export class SessionManager extends EventEmitter {
       // survives a restart (was `worktreePath ? baseCwd : null`, which on
       // restore wrongly resolved to the worktree dir / null).
       worktreeRepoDir,
+      worktreeOrigin,
       _recreatedMissingWorktree: plan.recreatedMissingWorktree,
       isolation: resolvedIsolation,
       sandbox: Boolean(resolvedSandbox),
@@ -4593,6 +4602,7 @@ export class SessionManager extends EventEmitter {
         // (pre-#5310) restore as null → treated as a non-worktree session.
         worktreePath: entry.worktreePath || null,
         worktreeRepoDir: entry.worktreeRepoDir || null,
+        worktreeOrigin: entry.worktreeOrigin || null,
         // Current disappearance only; observing the directory again resets it.
         ...(entry.worktreePath ? { worktreeLossWarned: entry._worktreeLossWarned === entry.worktreePath } : {}),
         // #7561: persist the container binding so an environment-backed session
@@ -4941,6 +4951,9 @@ export class SessionManager extends EventEmitter {
         : undefined,
       restoreWorktreeRepoDir: typeof saved.worktreeRepoDir === 'string' && saved.worktreeRepoDir.length > 0
         ? saved.worktreeRepoDir
+        : undefined,
+      restoreWorktreeOrigin: typeof saved.worktreeOrigin === 'string' && saved.worktreeOrigin.length > 0
+        ? saved.worktreeOrigin
         : undefined,
       // Recreation ends the incident even if provider construction/start fails.
       // Rearm the parked snapshot now; suppress an already delivered notice only
