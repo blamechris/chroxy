@@ -802,7 +802,7 @@ check_state() {
     fields.lastActivityAt=nullable(count)
     for(const k of `sandbox conversationPersisted turnInFlight promptEvaluator chroxyContextHint
       stdinForwardingDisabled costThresholdNotified`.split(/\s+/)) fields[k]=boolean
-    for(const k of `cwd worktreePath worktreeRepoDir permissionMode preferredPermissionMode codexSandbox`.split(/\s+/)) fields[k]=nullable(string)
+    for(const k of `cwd worktreePath worktreeRepoDir worktreeOrigin permissionMode preferredPermissionMode codexSandbox`.split(/\s+/)) fields[k]=nullable(string)
     for(const k of `nativeResume sandboxSettings environmentCwd environmentId containerId containerUser containerCliPath`.split(/\s+/)) fields[k]=v=>v===null
     Object.assign(fields,{
       agentConnection:nullable(object), history:array(object), disabledMcpServers:array(string),
@@ -844,7 +844,7 @@ check_state() {
             if(!fields[k](v)) fail("invalid session field shape")
           }
           at("cwd"); contained(saved.cwd)
-          for(const k of ["worktreePath","worktreeRepoDir"]){
+          for(const k of ["worktreePath","worktreeRepoDir","worktreeOrigin"]){
             at(k); if(saved[k]!=null) contained(saved[k])
           }
           for(const k of ["permissionMode","preferredPermissionMode"]){

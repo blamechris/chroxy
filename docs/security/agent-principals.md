@@ -320,6 +320,7 @@ to that directory. The session worktree still requires its linked file and back-
 Missing, unreadable, nonregular, linked or oversized metadata files (apart from the
 origin directory symlink), or any different common directory, give no
 origin match. Metadata uses bounded small-file reads; no Git process is spawned.
+The saved session state itself is trusted: only the owner can write it.
 An empty folder or another repository placed at a moved project's old path does
 not match. Moving the original project back restores its match. A manual worktree
 without the saved Chroxy binding does not gain an origin match, even at the expected

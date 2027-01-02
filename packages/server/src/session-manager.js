@@ -5534,7 +5534,7 @@ export class SessionManager extends EventEmitter {
       errorMessage: error?.message || fallbackMessage || String(error),
       originalHistoryPreserved: true,
       historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
-    }, failureId, { replayed, acknowledged: acknowledged === true, nameOrigin: saved.nameOrigin, worktreeRepoDir: saved.worktreeRepoDir, worktreeOrigin: saved.worktreeOrigin })
+    }, failureId, { replayed, acknowledged: acknowledged === true, nameOrigin: saved.nameOrigin, worktreeRepoDir: saved.worktreeRepoDir })
   }
 
   /** 'project' or 'legacy': how this manager names a session created without a name. */
