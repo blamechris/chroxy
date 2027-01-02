@@ -221,12 +221,19 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     }
   })
 
+  it('both Linux server suites keep the same 40-minute limit', () => {
+    for (const id of ['server-tests', 'server-tests-min-node']) {
+      const job = ciJobs.find(j => j.id === id)
+      assert.ok(job, `expected the ${id} job`)
+      assert.deepEqual(code(job.body).filter(l => /^ {4}timeout-minutes:/.test(l)), ['    timeout-minutes: 40'], id)
+    }
+  })
+
   it('the minimum-Node job exercises the supported floor without coverage publication', () => {
     const job = ciJobs.find(j => j.id === 'server-tests-min-node')
     assert.ok(job)
     const setup = job.steps.find(step => code(step).some(l => l.includes('actions/setup-node@')))
     assert.equal(stepInput(setup, 'node-version'), '22.13.0')
-    assert.ok(code(job.body).some(l => /^ {4}timeout-minutes: 40$/.test(l)))
     assert.ok(job.steps.some(step => code(step).some(l => /^\s*run: npm test$/.test(l))))
     assert.equal(job.steps.some(step => code(step).some(l => l.includes('actions/upload-artifact@'))), false)
   })
