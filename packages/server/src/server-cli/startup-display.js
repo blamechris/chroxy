@@ -20,10 +20,8 @@
 // god function.
 
 import QRCode from 'qrcode'
-import { createChildDiscovery } from '../discovery-publisher.js'
+import { createChildDiscovery, WRITE_RETRY_MS } from '../discovery-publisher.js'
 import { readConnectionInfo, writeConnectionInfo as defaultWriteConnectionInfo } from '../connection-info.js'
-
-const WRITE_RETRY_MS = 5000
 
 // #2339: the one token-masking helper, shared with supervisor.js and covered by
 // mask-token.test.js. A token of eight characters or fewer is masked completely:
@@ -73,7 +71,7 @@ export class StartupDisplay {
    *   tokenManager: ({ on: Function } | null),
    *   apiToken: string,
    *   showToken: boolean,
-   *   logger: { info: Function },
+   *   logger: { info: Function, warn: Function },
    *   writeConnectionInfo?: Function,
    *   supervised?: boolean,
    *   supervisorTerminal?: boolean,

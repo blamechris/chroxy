@@ -445,10 +445,13 @@ describe('discovery ownership wiring', () => {
   })
 
   // Every rename onto connection.json fails until release() is called.
+  let attempts = 0
   function blockWrites() {
     const realRename = fs.renameSync
     let blocked = true
+    attempts = 0
     const rename = mock.method(fs, 'renameSync', (from, to) => {
+      if (String(to) === conn()) attempts++
       if (blocked && String(to) === conn()) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
       return realRename(from, to)
     })
@@ -474,6 +477,17 @@ describe('discovery ownership wiring', () => {
     assert.equal(read().apiToken, 'standalone-current-token')
   })
 
+  it('a newer record cancels the retry of an older one', async () => {
+    const display = new StartupDisplay({ apiToken: 'older-token', port: 54321, writeRetryMs: 30, logger: { info() {}, warn() {} } })
+    const release = blockWrites()
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    release()
+    display._apiToken = 'newer-token'
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(read().apiToken, 'newer-token')
+  })
+
   it('a retry leaves the record of another running server alone', async () => {
     const display = new StartupDisplay({ apiToken: 'own-token', port: 54321, writeRetryMs: 30, logger: { info() {}, warn() {} } })
     const release = blockWrites()
@@ -488,12 +502,15 @@ describe('discovery ownership wiring', () => {
     const parentPid = 23456
     writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://old.example', httpUrl: 'https://old.example', apiToken: 'old-token' })
     const warnings = []
-    const channel = createChildDiscovery({ env: {}, parentPid, send() {}, log: { warn: (m) => warnings.push(m) } })
+    const channel = createChildDiscovery({ env: {}, parentPid, send() {}, writeRetryMs: 200, log: { warn: (m) => warnings.push(m) } })
     closers.push(() => channel.close())
     const release = blockWrites()
     channel.publish({ pid: process.pid, port: 54321, apiToken: 'rotated-token' })
     channel.ready()
-    await new Promise((resolve) => setTimeout(resolve, 350))
+    const perWrite = attempts
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(attempts, perWrite, 'no new attempt on every poll')
+    await until(() => attempts > perWrite)
     assert.equal(read().apiToken, 'old-token')
     assert.equal(warnings.length, 1, 'one warning while the writes keep failing')
     release()

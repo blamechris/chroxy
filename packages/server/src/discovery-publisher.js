@@ -3,6 +3,7 @@ import { createLogger } from './logger.js'
 import { readBoundedJson } from './utils/small-file.js'
 
 export const DISCOVERY_PROTOCOL = 'supervisor-v1'
+export const WRITE_RETRY_MS = 1000
 
 // Keep the child's pairing query, but use the supervisor's routable endpoint.
 export function connectionForEndpoint(info, endpoint) {
@@ -26,13 +27,14 @@ export function watchDiscovery(onChange) {
 }
 
 /** New parents advertise ownership explicitly; old parents need a file bridge. */
-export function createChildDiscovery({ env = process.env, send = process.send?.bind(process), parentPid = process.ppid, log = createLogger('discovery') } = {}) {
+export function createChildDiscovery({ env = process.env, send = process.send?.bind(process), parentPid = process.ppid, log = createLogger('discovery'), writeRetryMs = WRITE_RETRY_MS } = {}) {
   const parentPublishes = env.CHROXY_DISCOVERY_PROTOCOL === DISCOVERY_PROTOCOL && typeof send === 'function'
   let current = null
   let ready = false
   let stopWatching = null
   let legacyWarningShown = false
   let writeFailed = false
+  let retryAt = 0
 
   function updateLegacy(record = readBoundedJson(getConnectionInfoPath())) {
     if (!ready || !current) return
@@ -48,13 +50,15 @@ export function createChildDiscovery({ env = process.env, send = process.send?.b
     })
     // Old parents can overwrite a rotated token on tunnel recovery. Repair it.
     if (JSON.stringify(info) === JSON.stringify(record.value)) return
-    // A failed write must not stop the server. The next poll tries again.
+    if (writeFailed && performance.now() < retryAt) return
+    // A failed write must not stop the server. A later poll tries again.
     try {
       writeConnectionInfo(info)
       writeFailed = false
     } catch (err) {
       if (!writeFailed) log.warn(`Could not save the connection details; trying again: ${err?.message || err}`)
       writeFailed = true
+      retryAt = performance.now() + writeRetryMs
     }
   }
 
