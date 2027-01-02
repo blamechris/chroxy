@@ -45,7 +45,7 @@ function clearTauriMock() {
 }
 
 const PASSING_DEPS = {
-  node22: { found: true, path: '/usr/local/bin/node', version: 'v22.1.0' },
+  node22: { found: true, path: '/usr/local/bin/node', version: 'v22.13.0' },
   cloudflared: { found: true },
   claude: { found: true, version: '1.0.0' },
   codex: { found: true, version: 'codex-cli 0.1.0' },
@@ -101,9 +101,74 @@ describe('SetupWizard', () => {
     })
     // #6814 review — the fail state is conveyed by color + glyph visually,
     // so each row must also carry the state as (visually-hidden) text.
-    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node 22: missing')
+    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node.js: missing')
     expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveTextContent('cloudflared: missing')
     expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): not found')
+  })
+
+  it.each([
+    'Its node:sqlite module could not be loaded.',
+    'Node startup options failed.',
+    'Change or remove nodePath in /custom/desktop-settings.json. Then reopen Chroxy.',
+  ])('shows the specific refusal for an installed Node.js: %s', async (error) => {
+    setupTauriMock({
+      setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false },
+      dependencies: { ...PASSING_DEPS, node22: { found: true, path: '/installed/node', error } },
+    })
+    render(<SetupWizard />)
+    const row = await screen.findByTestId('setup-wizard-dep-node')
+    await waitFor(() => expect(row).toHaveClass('setup-wizard-dep-row--fail'))
+    expect(row).toHaveTextContent('Node.js: check failed')
+    expect(row).toHaveTextContent(error)
+    expect(row).not.toHaveTextContent('missing')
+    expect(row).not.toHaveTextContent('Settings → Node.js path')
+  })
+
+  it('shows dependency-command failure without install advice', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: null })
+    render(<SetupWizard />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Dependency check failed. Try Re-check.')
+    const row = screen.getByTestId('setup-wizard-dep-node')
+    expect(row).toHaveTextContent('check failed')
+    expect(row).not.toHaveTextContent('Install')
+    expect(row).not.toHaveTextContent('not checked')
+  })
+
+  it('shows a server-file error separately from a successful Node check', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: { ...PASSING_DEPS, serverError: 'Could not find chroxy server.' } })
+    render(<SetupWizard />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not find chroxy server.')
+    const row = screen.getByTestId('setup-wizard-dep-node')
+    expect(row).toHaveClass('setup-wizard-dep-row--pass')
+    expect(row).not.toHaveTextContent('Could not find chroxy server.')
+  })
+
+  it('keeps an infrastructure refusal off the Node row and gives no install advice', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: { ...PASSING_DEPS, serverError: 'The Chroxy server file could not be resolved.', node22: { found: true, checked: false } } })
+    render(<SetupWizard />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('The Chroxy server file could not be resolved.')
+    const row = screen.getByTestId('setup-wizard-dep-node')
+    expect(row).toHaveTextContent('check failed')
+    expect(row).not.toHaveTextContent('Install')
+    expect(row).not.toHaveTextContent('could not be resolved')
+  })
+
+  it.each([true, false])('gives no install hint when Node was not checked (found: %s)', async (found) => {
+    setupTauriMock({ setupState: { isFirstRun: true }, dependencies: { ...PASSING_DEPS, node22: { found, checked: false } } })
+    render(<SetupWizard />)
+    const row = await screen.findByTestId('setup-wizard-dep-node')
+    await waitFor(() => expect(row).toHaveTextContent('check failed'))
+    expect(row).not.toHaveTextContent('Install')
+    expect(row).not.toHaveTextContent('not found')
+  })
+
+  it('uses install wording when Node.js was not found', async () => {
+    setupTauriMock({ setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false }, dependencies: FAILING_DEPS })
+    render(<SetupWizard />)
+    const row = await screen.findByTestId('setup-wizard-dep-node')
+    await waitFor(() => expect(row).toHaveClass('setup-wizard-dep-row--fail'))
+    expect(row).toHaveTextContent('Install Node.js')
+    expect(row).not.toHaveTextContent('Upgrade')
   })
 
   it('shows passing dependency rows when all tools are found', async () => {
@@ -120,9 +185,9 @@ describe('SetupWizard', () => {
       expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveClass('setup-wizard-dep-row--pass')
       expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveClass('setup-wizard-dep-row--pass')
     })
-    expect(screen.getByText(/v22\.1\.0/)).toBeInTheDocument()
+    expect(screen.getByText(/v22\.13\.0/)).toBeInTheDocument()
     // #6814 review — accessible state text for the pass state.
-    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node 22: found')
+    expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node.js: found')
     expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveTextContent('cloudflared: found')
     expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): ready')
   })
@@ -203,7 +268,7 @@ describe('SetupWizard', () => {
   describe('provider guidance (#8782)', () => {
     const FIRST_RUN = { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false }
     const ONLY_CODEX = {
-      node22: { found: true, path: '/usr/local/bin/node', version: 'v22.1.0' },
+      node22: { found: true, path: '/usr/local/bin/node', version: 'v22.13.0' },
       cloudflared: { found: false },
       claude: { found: false, version: null },
       codex: { found: true, version: 'codex-cli 0.154.0' },
@@ -274,7 +339,7 @@ describe('SetupWizard', () => {
     it('an older desktop payload without codex/gemini renders those rows as not found', async () => {
       setupTauriMock({
         setupState: FIRST_RUN,
-        dependencies: { node22: { found: true, path: '/n', version: 'v22.1.0' }, cloudflared: { found: true }, claude: { found: false, version: null } },
+        dependencies: { node22: { found: true, path: '/n', version: 'v22.13.0' }, cloudflared: { found: true }, claude: { found: false, version: null } },
       })
       render(<SetupWizard />)
       await screen.findByTestId('setup-wizard')

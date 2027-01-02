@@ -64,6 +64,22 @@ pub fn clear_pid_if(path: &Path, pid: u32) {
 /// Windows quotes it), so it is searched for rather than split out.
 pub fn is_own_server_command(cmd: &str, cli_js: &Path) -> bool {
     let cmd = cmd.replace('"', "");
+    #[cfg(unix)]
+    if cmd.split_whitespace().any(|t| t == "--no-supervisor") {
+        // Older launches kept symlinks (including directory aliases) in argv.
+        if let Ok(expected) = cli_js.canonicalize() {
+            for (end, _) in cmd.match_indices(" start") {
+                let prefix = &cmd[..end];
+                for (start, _) in prefix.char_indices().filter(|&(i, _)| i == 0 || prefix[..i].ends_with(char::is_whitespace)) {
+                    if Path::new(&prefix[start..]).canonicalize().ok().as_ref() == Some(&expected)
+                        && cmd[end + 6..].chars().next().is_none_or(char::is_whitespace)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     let needle = format!("{} start", cli_js.display());
     let at_a_boundary = cmd.match_indices(&needle).any(|(i, _)| {
         let before_ok = i == 0 || cmd[..i].ends_with(char::is_whitespace);
@@ -148,6 +164,40 @@ pub fn find_own_holder_pids_with(
         return Vec::new();
     };
     own_holder_pids(&listeners_of(port), read_pid(pid_file), command_of, cli_js)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn own_holder_matches_old_cli_and_directory_aliases_without_matching_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real source");
+    std::fs::create_dir(&real).unwrap();
+    let cli = real.join("cli.js");
+    std::fs::write(&cli, "").unwrap();
+    let other = real.join("other.js");
+    std::fs::write(&other, "").unwrap();
+    let alias = dir.path().join("chroxy");
+    let alias_dir = dir.path().join("old source");
+    std::os::unix::fs::symlink(&cli, &alias).unwrap();
+    std::os::unix::fs::symlink(&real, &alias_dir).unwrap();
+    let record = dir.path().join("pid");
+    record_pid(&record, 42).unwrap();
+    let canonical = cli.canonicalize().unwrap();
+    for path in [&cli, &alias, &alias_dir.join("cli.js")] {
+        let command = format!("node {} start --no-supervisor", path.display());
+        assert_eq!(find_own_holder_pids_with(8765, Some(&record), &canonical,
+            |_| vec![42], |_| Some(command.clone())), vec![42], "{command}");
+        assert!(find_own_holder_pids_with(8765, Some(&record), &canonical,
+            |_| vec![43], |_| Some(command.clone())).is_empty());
+    }
+    for command in [
+        format!("node {} start --no-supervisor", other.display()),
+        format!("node {} starter --no-supervisor", alias.display()),
+        format!("node {} start --no-supervisor-foo", alias.display()),
+    ] {
+        assert!(find_own_holder_pids_with(8765, Some(&record), &canonical,
+            |_| vec![42], |_| Some(command.clone())).is_empty(), "{command}");
+    }
 }
 
 // ---- platform: process table -----------------------------------------------
