@@ -23,7 +23,7 @@
  * `desired` is the owed rollback if there is one (`rollbackTo` in
  * deploy-state.json), else the remote branch tip, except a tip that already
  * failed is skipped until main moves or --retry. `rollbackTo` is set before
- * every forward restart and cleared only (a) when a restart is verified,
+ * every ordinary forward restart and cleared only (a) when a restart is verified,
  * (b) when the tree is converged back WITHOUT a restart because the signal never
  * went out (failed-restart), (c) when the daemon already runs it and the tree is
  * repaired, or the owed rollback is found already satisfied, and (d) when the
@@ -34,7 +34,7 @@
  *   1. Nothing is mutated (tree, build, daemon) while the daemon is busy,
  *      uncertain, or cannot say what it runs. Every uncertainty is "do not",
  *      never "probably fine". The one exception is an owed rollback against a
- *      daemon that is DOWN, including explicit forward recovery after refusal.
+ *      daemon that is DOWN, including forward recovery after a refusal or interrupted build.
  *   2. A restart counts only when the daemon itself reports `desired`, with a
  *      pid other than the one signalled, healthy locally, and still the same
  *      pid/commit/health after a settle window and again after the tunnel wait.
@@ -473,7 +473,6 @@ async function deployOnce(opts, d, meta) {
   // only). Writes that carry safety are mandatory: see StateWriteError.
   let held = false
   let state = {}
-  let waitingBaseline
   function loadState() {
     // Bounded, regular files only (a FIFO here would block the whole tick while it
     // holds the lock).
@@ -496,23 +495,26 @@ async function deployOnce(opts, d, meta) {
       const validProtocols = value => Array.isArray(value) && value.every(sha => typeof sha === 'string' && FULL_SHA.test(sha))
       const a = parsed.attempt
       const r = parsed.refusal
-      const w = parsed.waiting
       const validSha = value => typeof value === 'string' && FULL_SHA.test(value)
-      if ((r !== undefined && (!r || !['rollback-refused', 'restore-refused'].includes(r.outcome) ||
-          !['target-predates-lock', 'cannot-tell'].includes(r.reason) || !validSha(r.target) || !validSha(r.previous))) ||
-          (w !== undefined && (!w || !validSha(w.target) || !isIso(w.checkedAt) || !Number.isSafeInteger(w.uncertainTicks) || w.uncertainTicks < 0 ||
-          !Array.isArray(w.observations) || !w.observations.every(o => o && Number.isSafeInteger(o.pid) && o.pid > 0 && typeof o.instance === 'string' && o.instance && isIso(o.updatedAt))))) {
-        return { ok: false, reason: 'deploy-state.json has malformed recovery or waiter state; fix it by hand' }
+      const validWait = value => value.uncertainTicks === undefined ||
+        (Number.isSafeInteger(value.uncertainTicks) && value.uncertainTicks >= 0 && value.uncertainTicks <= 4)
+      if (r !== undefined && (!r || !['rollback-refused', 'restore-refused'].includes(r.outcome) ||
+          !['target-predates-lock', 'cannot-tell'].includes(r.reason) || !validSha(r.target) || !validSha(r.previous) || !validWait(r))) {
+        return { ok: false, reason: 'deploy-state.json has malformed recovery state; fix it by hand' }
       }
+      const validPrevious = a && Array.isArray(a.protocols) && (a.previous === null
+        ? parsed.rollbackTo === undefined
+        : validSha(a.previous) && parsed.rollbackTo === a.previous && a.protocols?.includes(a.previous))
       if ((parsed.protocols !== undefined && !validProtocols(parsed.protocols)) ||
-          (a !== undefined && (!a || typeof a.id !== 'string' || !a.id || !validSha(a.target) || !validSha(a.previous) || !isIso(a.signalledAt) || !validProtocols(a.protocols) || !a.protocols.includes(a.target) || !a.protocols.includes(a.previous) || parsed.rollbackTo !== a.previous))) {
+          (a !== undefined && (!a || typeof a.id !== 'string' || !a.id || !validSha(a.target) || !validPrevious ||
+          !isIso(a.signalledAt) || !validProtocols(a.protocols) || !a.protocols.includes(a.target) || !validWait(a) ||
+          (a.deferred !== undefined && typeof a.deferred !== 'boolean')))) {
         return { ok: false, reason: 'deploy-state.json has a malformed attempt or protocol floor; fix it by hand' }
       }
       state = {}
-      for (const k of ['attempt', 'protocols', 'refusal', 'waiting', 'failedTarget', 'failedOutcome', 'rollbackTo', 'lastKey', 'deferredSince', 'deferredLoggedAt']) {
+      for (const k of ['attempt', 'protocols', 'refusal', 'failedTarget', 'failedOutcome', 'rollbackTo', 'lastKey', 'deferredSince', 'deferredLoggedAt']) {
         if (parsed[k] !== undefined) state[k] = parsed[k]
       }
-      waitingBaseline = state.waiting
       return { ok: true }
     } catch {
       const keep = `${p.state}.corrupt-${d.now()}`
@@ -542,10 +544,10 @@ async function deployOnce(opts, d, meta) {
     delete state.attempt
     persist({ mandatory: true })
   }
-  function settled() {
+  function settled({ clearFailure = false } = {}) {
+    if (clearFailure) { delete state.failedTarget; delete state.failedOutcome }
     delete state.protocols
     delete state.refusal
-    delete state.waiting
     clearRollbackTo()
   }
   // Keep commit witnesses, since the checker reads the protocol at each commit.
@@ -555,7 +557,9 @@ async function deployOnce(opts, d, meta) {
   }
   function rollbackCheck(toSha) {
     try {
-      const sources = new Set([...(state.protocols || []), ...(state.attempt?.protocols || []), gitOut(['rev-parse', 'HEAD'])])
+      const head = gitOut(['rev-parse', 'HEAD'])
+      const sources = new Set([...(state.protocols || []), ...(state.attempt?.protocols || []), head])
+      if (head === toSha || [...sources].every(from => isAncestor(from, toSha))) return { ok: true }
       for (const fromSha of sources) {
         const check = checkRollbackTarget({ fromSha, toSha, git: gitOut })
         if (!check.ok) return check
@@ -564,9 +568,9 @@ async function deployOnce(opts, d, meta) {
     } catch { return { ok: false, reason: 'cannot-tell' } }
   }
   function refuseRollback(to, cause, { restore = false, target = state.attempt?.target || state.failedTarget } = {}) {
+    if (cause.reason === 'cannot-tell') throw new Error('cannot check rollback protocol; next tick retries')
     const outcome = restore ? 'restore-refused' : 'rollback-refused'
-    if (restore) { delete state.failedTarget; delete state.failedOutcome }
-    else { state.failedTarget = target || gitOut(['rev-parse', 'HEAD']); state.failedOutcome = outcome }
+    if (!restore) { state.failedTarget = target || gitOut(['rev-parse', 'HEAD']); state.failedOutcome = outcome }
     // A restore refusal must not erase an earlier recovery permission.
     if (state.refusal?.outcome !== 'rollback-refused' || !restore) state.refusal = { outcome, reason: cause.reason, target, previous: to }
     clearRollbackTo()
@@ -577,43 +581,44 @@ async function deployOnce(opts, d, meta) {
   }
 
   // Receipts only buy time. Success still comes from the daemon and settle check.
-  function waitingReceipt(target, signalledAt, { anyTarget = false } = {}) {
+  let uncertainCounted = false
+  function waitingReceipt(target, { anyTarget = false, track = true } = {}) {
     const now = d.now()
-    const previous = waitingBaseline?.target === target ? waitingBaseline : null
-    const clockMoved = now < Date.parse(signalledAt) || now < Date.parse(previous?.checkedAt)
-    let uncertain = clockMoved
+    let uncertain = false
     let names = []
-    try { names = fs.readdirSync(opts.configDir) } catch { uncertain = true }
-    const observations = []
+    try { names = fs.readdirSync(opts.configDir) } catch { /* no readable receipt */ }
     let contended = false
     for (const name of names) {
       const match = /^state-lock-waiting\.([1-9][0-9]*)\.json$/.exec(name)
-      if (!match) continue
-      const read = readBoundedJson(join(opts.configDir, name), { fs })
+      if (!match || !d.isPidAlive(Number(match[1]))) continue
+      const read = readBoundedFile(join(opts.configDir, name), { fs })
       if (read.state === 'none') continue
       if (read.state !== 'ok') { uncertain = true; continue }
-      const r = read.value
+      let r
+      try { r = JSON.parse(read.raw) } catch { uncertain = true; continue }
       if (!r || !Number.isSafeInteger(r.pid) || String(r.pid) !== match[1] || typeof r.commit !== 'string' || !FULL_SHA.test(r.commit) || (!anyTarget && r.commit !== target) ||
           !['contended', 'unsupported', 'error'].includes(r.kind) || !isIso(r.startedAt) || !isIso(r.updatedAt) ||
           typeof r.instance !== 'string' || !r.instance) continue
       const updated = Date.parse(r.updatedAt)
-      if (updated > now || Date.parse(r.startedAt) > updated) { uncertain = true; continue }
-      if (now - updated >= 90_000 || !d.isPidAlive(r.pid)) continue
-      const old = previous?.observations?.find(o => o.pid === r.pid && o.instance === r.instance)
-      observations.push({ pid: r.pid, instance: r.instance, updatedAt: r.updatedAt })
-      if (old && updated < Date.parse(old.updatedAt)) { uncertain = true; continue }
-      if (old && updated === Date.parse(old.updatedAt)) continue
+      if (updated > now || Date.parse(r.startedAt) > now) { uncertain = true; continue }
+      if (Date.parse(r.startedAt) > updated || now - updated >= 90_000) continue
       if (r.kind === 'contended') contended = true
     }
-    const live = contended && !clockMoved
-    const uncertainTicks = uncertain && !live ? Math.min((previous?.uncertainTicks || 0) + 1, 4) : 0
-    state.waiting = { target, checkedAt: new Date(now).toISOString(), observations, uncertainTicks }
-    persist({ mandatory: true })
-    return live ? 'contended' : uncertain && uncertainTicks <= 3 ? 'uncertain' : 'none'
+    const owner = track && (state.attempt || state.refusal)
+    if (owner) {
+      if (!uncertain || contended) owner.uncertainTicks = 0
+      else if (!uncertainCounted) {
+        owner.uncertainTicks = Math.min((owner.uncertainTicks || 0) + 1, 4)
+        uncertainCounted = true
+      }
+      persist({ mandatory: true })
+    }
+    return contended ? 'contended' : uncertain && owner && owner.uncertainTicks <= 3 ? 'uncertain' : 'none'
   }
   function deferWaiting(target, receipt) {
+    if (state.attempt) { state.attempt.deferred = true; persist({ mandatory: true }) }
     pendingWant = { reason: 'unknown', target, from: state.attempt?.previous || state.refusal?.previous }
-    deferral(`waiting-for-lock: ${short(target)} (${receipt === 'contended' ? 'live contended waiter' : 'cannot confirm waiter progress'})`,
+    deferral(`waiting-for-lock: ${short(target)} (${receipt === 'contended' ? 'live contended waiter' : 'cannot read waiter or future timestamp'})`,
       { key: `waiting-for-lock:${target}`, reasons: 'waiting for the state lock' })
     return { exitCode: 0, outcome: 'waiting-for-lock' }
   }
@@ -1053,8 +1058,7 @@ async function deployOnce(opts, d, meta) {
       if (running === attempt.target && (await confirmLocal(attempt.target, pr.pid)).ok) {
         const verified = await settleAndVerify(attempt.target, pr.pid)
         if (verified.ok) {
-          settled()
-          clearFailed()
+          settled({ clearFailure: true })
           pendingWant = 'remove'
           recordResult(attempt.previous, attempt.target, verified.tunnelUnverified ? 'deployed-tunnel-unverified' : 'ok')
           event(verified.tunnelUnverified ? `DEPLOYED-TUNNEL-UNVERIFIED: ${verified.tunnelUnverified}` : 'ok (interrupted attempt settled)')
@@ -1065,11 +1069,12 @@ async function deployOnce(opts, d, meta) {
         reachable = pr.kind === 'idle' || pr.kind === 'busy'
         running = reachable ? pr.commit : null
       }
-      const waiting = waitingReceipt(attempt.target, attempt.signalledAt)
+      const waiting = waitingReceipt(attempt.target)
       if (waiting !== 'none') return deferWaiting(attempt.target, waiting)
       rememberProtocols(...attempt.protocols)
       delete state.attempt
-      persist({ mandatory: true })
+      if (attempt.deferred || attempt.previous === null) markFailed(attempt.target, 'rolled-back-health')
+      else persist({ mandatory: true })
     }
     const stamp = readStamp()
     const owed = state.rollbackTo || null
@@ -1079,13 +1084,14 @@ async function deployOnce(opts, d, meta) {
     else if (failedHere) desired = running ?? head
     else desired = target
     const forward = !owed && !failedHere && desired !== running
-    let recovery = false
-    if (!owed && !failedHere && state.refusal?.outcome === 'rollback-refused' && pr.kind === 'down') {
-      const waiting = waitingReceipt(state.refusal.target, undefined, { anyTarget: true })
-      if (!opts.dryRun && waiting !== 'none') return deferWaiting(state.refusal.target, waiting)
-      recovery = waiting === 'none'
+    let recovery = !owed && !failedHere && Boolean(state.refusal)
+    // Saved witnesses also survive an interrupted build before any refusal exists.
+    if (!owed && !failedHere && (state.refusal || state.protocols?.length) && pr.kind === 'down') {
+      const waiting = waitingReceipt(state.refusal?.target || target, { anyTarget: true })
+      if (!opts.dryRun && !opts.force && waiting !== 'none') return deferWaiting(state.refusal?.target || target, waiting)
+      recovery = opts.force || waiting === 'none'
     }
-    const oldForRollback = running ?? head // what to put back if a forward deploy fails
+    const oldForRollback = recovery ? null : running ?? head // what to put back if a forward deploy fails
     const treeOk = head === desired && stamp?.sha === desired
     const needsWork = !(running === desired && treeOk)
     const skipMsg = `skipped: ${short(target)} already rolled back (${state.failedOutcome || 'unknown'}); waiting for a newer main or --retry`
@@ -1180,15 +1186,20 @@ async function deployOnce(opts, d, meta) {
       const steps = ['check the build Node.js version before dependency installation', `delete ${p.stamp}`, `git -C ${opts.checkout} ${head === desired ? '(HEAD already there)' : `move HEAD to ${desired}`}`,
         `${npmBin} ci --no-audit --no-fund   (only if the package-lock.json hash differs from the stamp's)`, `${npmBin} run build -w @chroxy/dashboard`, `write ${p.stamp}`]
       if (running !== desired) {
-        steps.push('idle check again; if busy now: converge the tree back to what the daemon runs and defer')
-        if (forward) steps.push(`record rollbackTo=${short(oldForRollback)} in deploy-state.json`)
+        steps.push(recovery ? 'idle check again; if busy now: leave the tree in place and defer' : 'idle check again; if busy now: converge the tree back to what the daemon runs and defer')
+        if (forward) steps.push(oldForRollback ? `record rollbackTo=${short(oldForRollback)} and attempt in deploy-state.json` : 'record attempt with previous=null and no rollbackTo in deploy-state.json')
         steps.push('check the launchd replacement Node.js version and SQLite lock support')
         steps.push(`launchctl kill SIGTERM gui/${d.uid}/${opts.label}`)
         steps.push(`verify: the daemon reports ${short(desired)} from a NEW pid, healthy; settle ${opts.settleS}s; tunnel${opts.tunnelCheck ? '' : ' (skipped)'}; confirm again`)
-        steps.push('on a local failure: mark the target failed and roll back the same way')
+        steps.push(recovery ? 'on a local failure: mark the target failed, keep the floor and any refusal; restore nothing' : 'on a local failure: mark the target failed and roll back the same way')
       }
       for (const s of steps) d.log(`  ${s}`)
       return { exitCode: 0, outcome: 'dry-run' }
+    }
+
+    if (forward && !opts.force) {
+      const waiting = waitingReceipt(target, { anyTarget: true, track: false })
+      if (waiting === 'contended') return deferWaiting(target, waiting)
     }
 
     // -- 3. can anything be done at all -------------------------------------------
@@ -1323,7 +1334,7 @@ async function deployOnce(opts, d, meta) {
         if (!isForward || opts.force || reqAccepted) return null
         const again = currentPostpone()
         if (again.none || again.stale) return null
-        const back = convergeTree(old, { allowReset: true })
+        const back = old ? convergeTree(old, { allowReset: true }) : { ok: true }
         if (back.rollbackRefusal) return refuseRollback(old, back.rollbackRefusal, { restore: true, target: fwdTarget })
         if (!back.ok) {
           setRollbackTo(old)
@@ -1360,6 +1371,11 @@ async function deployOnce(opts, d, meta) {
         // A service manager may already have started this tree. Restore only
         // when the saved protocol floor permits it.
         markFailed(fwdTarget, 'rolled-back-build')
+        if (recovery) {
+          recordResult(null, want, 'failed')
+          event(`failed recovery: ${built.reason}; no earlier build may run`, { range })
+          return { exitCode: 1, outcome: 'failed' }
+        }
         const back = convergeTree(old, { allowReset: true })
         if (back.rollbackRefusal) return refuseRollback(old, back.rollbackRefusal, { restore: true, target: fwdTarget })
         if (back.ok) {
@@ -1382,7 +1398,7 @@ async function deployOnce(opts, d, meta) {
         return { exitCode: 1, outcome: 'rollback-manual-restart' }
       }
       const v = await restartAndVerify(want, pre.pid ?? null, {
-        tolerateSignalFailure: !isForward,
+        tolerateSignalFailure: !isForward || recovery,
         async beforeSignal() {
           // The build and runtime check took time: the daemon may be busy now.
           let prevPid = pre.pid ?? null
@@ -1393,16 +1409,12 @@ async function deployOnce(opts, d, meta) {
           // rollback or permitted recovery that is STILL down needs no idle verdict.
           if (!opts.force) {
             const again = await probe()
-            if (recovery && again.kind === 'down') {
-              const waiting = waitingReceipt(state.refusal.target, undefined, { anyTarget: true })
-              if (waiting !== 'none') return { result: deferWaiting(state.refusal.target, waiting) }
-            }
             const stillDown = (!isForward || recovery) && again.kind === 'down'
             const busyButForced = skipBusy && isForward && again.kind === 'busy'
             if (!stillDown && again.kind !== 'idle' && !busyButForced) {
               const why = `${again.kind === 'busy' ? 'busy' : 'cannot confirm idle'} (${again.reasons.join('; ')})`
               if (isForward) {
-                const back = convergeTree(old, { allowReset: true })
+                const back = old ? convergeTree(old, { allowReset: true }) : { ok: true }
                 if (back.rollbackRefusal) return { result: refuseRollback(old, back.rollbackRefusal, { restore: true, target: fwdTarget }) }
                 if (!back.ok) {
                   setRollbackTo(old)
@@ -1427,10 +1439,16 @@ async function deployOnce(opts, d, meta) {
           const heldBeforeSignal = holdForPostpone('during the final idle check')
           if (heldBeforeSignal) return { result: heldBeforeSignal }
 
+          if (isForward && !opts.force) {
+            const waiting = waitingReceipt(want, { anyTarget: true, track: recovery })
+            if (waiting !== 'none') return { result: deferWaiting(want, waiting) }
+          }
+
           // Owed before the signal so an interruption leaves the rollback owed.
           if (isForward) {
             state.attempt = { id: randomBytes(16).toString('hex'), target: want, previous: old, signalledAt: iso(), protocols: [...state.protocols] }
-            setRollbackTo(old)
+            if (old) setRollbackTo(old)
+            else persist({ mandatory: true })
           }
           event(`restarting: ${verdict}`, { range })
           return { prevPid }
@@ -1453,10 +1471,9 @@ async function deployOnce(opts, d, meta) {
       }
 
       if (v.ok) {
-        settled()
+        settled({ clearFailure: isForward })
         if (isForward) {
           pendingWant = 'remove'
-          clearFailed()
           if (v.tunnelUnverified) {
             recordResult(old, want, 'deployed-tunnel-unverified')
             event(`DEPLOYED-TUNNEL-UNVERIFIED: the new daemon is healthy locally but the tunnel never answered 200 (${v.tunnelUnverified}). Not rolled back: the daemon is serving and a rollback would not fix a tunnel. Check the tunnel.`, { range })
@@ -1478,11 +1495,17 @@ async function deployOnce(opts, d, meta) {
         event(`ROLLBACK-FAILED (${v.reason}). Rollback to ${short(want)} stays owed; the next tick retries. The daemon may be down; check launchd and ${p.log}.`, { range })
         return { exitCode: 1, outcome: 'rollback-failed' }
       }
-      if (v.signalled && state.attempt) {
-        const waiting = waitingReceipt(state.attempt.target, state.attempt.signalledAt)
+      if ((v.signalled || recovery) && state.attempt) {
+        const waiting = waitingReceipt(state.attempt.target)
         if (waiting !== 'none') return deferWaiting(state.attempt.target, waiting)
       }
-      if (v.signalled) delete state.attempt
+      if (v.signalled || recovery) delete state.attempt
+      if (recovery) {
+        markFailed(fwdTarget, 'failed')
+        recordResult(null, want, 'failed')
+        event(`failed recovery: ${v.reason}; no earlier build may run`, { range })
+        return { exitCode: 1, outcome: 'failed' }
+      }
       markFailed(fwdTarget, v.signalled ? 'rolled-back-health' : 'failed-restart')
       if (!v.signalled) {
         // A failed signal does not prove which tree the service manager started.

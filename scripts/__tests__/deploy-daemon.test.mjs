@@ -42,7 +42,7 @@ import { defaultDeps, deploy, parseArgs, POSTPONE_MAX_MS, REQUEST_SKEW_MS } from
 
 // Every case in this file. Bump it when you add one: a case that vanishes
 // should break the run rather than quietly shrink it.
-const MIN_CASES = 214
+const MIN_CASES = 240
 
 let pass = 0
 let fail = 0
@@ -2627,22 +2627,20 @@ for (const kind of ['contended', 'unsupported', 'error', 'none']) {
   })
 }
 
-for (const invalid of ['wrong-pid', 'stale', 'reused-pid', 'other-target', 'unchanged', 'schema']) {
+for (const invalid of ['wrong-pid', 'stale', 'reused-pid', 'other-target', 'schema', 'primitive', 'array', 'timestamp-order']) {
   await test(`C1b: ${invalid} receipt cannot keep an attempt alive`, async () => {
     const repo = lockRepos()
     const { env, target, head } = repo
     seedAttempt(repo)
-    const value = receipt(env, target)
+    receipt(env, target)
     if (invalid === 'wrong-pid') receipt(env, target, { pid: 9001 })
     if (invalid === 'stale') receipt(env, target, { updatedAt: isoAt(env.t - 90_000), startedAt: isoAt(env.t - 100_000) })
     if (invalid === 'reused-pid') env.deps.isPidAlive = pid => pid === env.daemon.livePid
     if (invalid === 'other-target') receipt(env, repo.first)
     if (invalid === 'schema') receipt(env, target, { instance: 1 })
-    if (invalid === 'unchanged') {
-      eq((await env.run()).outcome, 'waiting-for-lock')
-      env.t += 30_000
-      eq(JSON.parse(readFileSync(env.path('state-lock-waiting.9000.json'))).updatedAt, value.updatedAt)
-    }
+    if (invalid === 'primitive') writeFileSync(env.path('state-lock-waiting.9000.json'), '42')
+    if (invalid === 'array') writeFileSync(env.path('state-lock-waiting.9000.json'), '[]')
+    if (invalid === 'timestamp-order') receipt(env, target, { startedAt: isoAt(env.t - 1000), updatedAt: isoAt(env.t - 2000) })
     const r = await env.run()
     eq([r.exitCode, r.outcome], [1, 'rollback-refused'])
     eq(head(), target)
@@ -2651,7 +2649,7 @@ for (const invalid of ['wrong-pid', 'stale', 'reused-pid', 'other-target', 'unch
   })
 }
 
-for (const uncertain of ['future', 'unreadable', 'clock-backward']) {
+for (const uncertain of ['future', 'future-start', 'unreadable', 'malformed']) {
   await test(`C1b: ${uncertain} defers for at most three consecutive ticks`, async () => {
     const repo = lockRepos()
     const { env, target, head } = repo
@@ -2661,7 +2659,8 @@ for (const uncertain of ['future', 'unreadable', 'clock-backward']) {
       if (String(file).includes('state-lock-waiting.')) throw Object.assign(new Error('unreadable'), { code: 'EACCES' })
       return openSync(file, ...args)
     } }
-    if (uncertain === 'clock-backward') env.t -= 60_000
+    if (uncertain === 'future-start') receipt(env, target, { startedAt: isoAt(env.t + 60_000) })
+    if (uncertain === 'malformed') writeFileSync(env.path('state-lock-waiting.9000.json'), '{')
     for (let n = 0; n < 3; n++) {
       eq((await env.run()).outcome, 'waiting-for-lock')
       eq(env.state().failedTarget, undefined)
@@ -2672,7 +2671,7 @@ for (const uncertain of ['future', 'unreadable', 'clock-backward']) {
   })
 }
 
-await test('C1b: heartbeat progress permits indefinite contention and deduplicates the log', async () => {
+await test('C1b: refreshed receipts permit indefinite contention and deduplicate the log', async () => {
   const repo = lockRepos()
   const { env, target } = repo
   seedAttempt(repo)
@@ -2700,7 +2699,7 @@ await test('C1b: target settles after interruption without another signal', asyn
 })
 
 for (const path of ['same-tick', 'owed', 'already-satisfied', 'repair', 'no-commit', 'no-route', 'build', 'postpone', 'busy', 'runtime', 'signal']) {
-  await test(`C1b: floor protects ${path} backward path and leaves HEAD unchanged`, async () => {
+  await test(`C1b: floor handles ${path} path and leaves HEAD unchanged`, async () => {
     const repo = lockRepos()
     const { env, target, first, head } = repo
     if (['owed', 'already-satisfied', 'repair', 'no-commit', 'no-route'].includes(path)) {
@@ -2730,6 +2729,12 @@ for (const path of ['same-tick', 'owed', 'already-satisfied', 'repair', 'no-comm
     }
     const expectedHead = path === 'already-satisfied' ? first : target
     const r = await env.run()
+    if (path === 'already-satisfied') {
+      eq([r.exitCode, r.outcome], [0, 'up-to-date'])
+      eq([head(), env.state().failedTarget, env.state().protocols, env.state().rollbackTo], [first, undefined, undefined, undefined])
+      eq(mutating(env), [], 'HEAD already at destination needs no backward move')
+      return
+    }
     const restore = ['build', 'postpone', 'busy', 'runtime', 'signal'].includes(path)
     eq([r.exitCode, r.outcome], [1, restore ? 'restore-refused' : 'rollback-refused'])
     eq(head(), expectedHead)
@@ -2784,6 +2789,8 @@ await test('C1b: attempt and debt are atomic, random per restart, and cancelled 
   env.daemon.killOk = false
   eq((await env.run()).outcome, 'failed-restart')
   eq([env.state().attempt, env.state().rollbackTo], [undefined, undefined])
+  const recorded = snapshots.findIndex(s => s.attempt)
+  assert(recorded >= 0 && snapshots.slice(recorded).every(s => s.attempt || s.rollbackTo === undefined), 'failed signal cancels attempt and debt together')
   env.daemon.killOk = true
   eq((await env.run({ retry: true })).outcome, 'deployed')
   assert(attempts[0].id !== attempts[1].id, 'each restart gets a random attempt id')
@@ -2802,27 +2809,55 @@ await test('C1b: attempt or floor write failure stops before the protected opera
 })
 
 await test('C1b: malformed new safety fields abort with the file intact', async () => {
-  for (const bad of [{ protocols: ['not-a-sha'] }, { attempt: {} }, { attempt: null }, { refusal: { outcome: 'rollback-refused' } }, { waiting: { uncertainTicks: -1 } }]) {
+  for (const bad of [{ protocols: ['not-a-sha'] }, { attempt: {} }, { attempt: null }, { refusal: { outcome: 'rollback-refused' } }, { attempt: { uncertainTicks: -1 } }]) {
     const { env } = makeRepos()
     saveState(env, bad)
     eq((await env.run()).outcome, 'state-write-failed')
     eq(env.state(), bad)
     eq(mutating(env), [])
   }
+  for (const field of ['attempt', 'refusal']) {
+    for (const value of [-1, 5, '1']) {
+      const repo = lockRepos()
+      if (field === 'attempt') seedAttempt(repo)
+      else seedRefusal(repo)
+      const state = repo.env.state()
+      state[field].uncertainTicks = value
+      saveState(repo.env, state)
+      eq((await repo.env.run()).outcome, 'state-write-failed')
+      eq(repo.env.state(), state)
+      eq(mutating(repo.env), [])
+    }
+  }
+  const repo = lockRepos()
+  seedAttempt(repo)
+  const state = repo.env.state()
+  state.attempt.protocols = {}
+  saveState(repo.env, state)
+  eq((await repo.env.run()).outcome, 'state-write-failed')
+  eq(repo.env.state(), state, 'a malformed protocol object is preserved, not quarantined as corrupt JSON')
 })
 
-await test('C1b: git uncertainty refuses rollback before a reset or signal', async () => {
-  const repo = lockRepos()
-  const { env, target, head } = repo
-  seedAttempt(repo)
-  const state = env.state(); delete state.attempt; saveState(env, state)
+await test('C1b correction: one failed protocol read retries an ordinary legacy rollback', async () => {
+  const { env, first, push, head } = makeRepos()
+  const target = push('b.txt', 'two', 'second')
+  seedAttempt({ env, first, target })
+  saveState(env, { protocols: [first, target], rollbackTo: first, failedTarget: target, failedOutcome: 'rolled-back-health' })
   env.daemon.commit = target
   const run = env.deps.run
-  env.deps.run = (cmd, args, options) => cmd === 'git' && args[0] === 'ls-tree' && args.at(-1) === 'packages/server/state-lock-protocol'
-    ? { status: 128, stdout: '', stderr: 'fixture cannot read git', error: null } : run(cmd, args, options)
-  eq((await env.run()).outcome, 'rollback-refused')
-  eq(env.state().refusal.reason, 'cannot-tell')
-  eq([head(), kills(env).length], [target, 0])
+  let failed = false
+  env.deps.run = (cmd, args, options) => {
+    if (!failed && cmd === 'git' && args[0] === 'ls-tree' && args.at(-1) === 'packages/server/state-lock-protocol') {
+      failed = true
+      return { status: 128, stdout: '', stderr: 'temporary git error' }
+    }
+    return run(cmd, args, options)
+  }
+  eq((await env.run()).outcome, 'failed')
+  eq([head(), kills(env).length, env.state().rollbackTo, env.state().failedTarget, env.state().failedOutcome, env.state().refusal],
+    [target, 0, first, target, 'rolled-back-health', undefined])
+  eq((await env.run()).outcome, 'rollback-completed')
+  eq([head(), env.daemon.commit], [first, first])
 })
 
 await test('C1b: a compatible protocol permits rollback and settles the saved floor', async () => {
@@ -2837,19 +2872,6 @@ await test('C1b: a compatible protocol permits rollback and settles the saved fl
   eq((await env.run()).outcome, 'rolled-back-health')
   eq([head(), env.daemon.commit], [target, target])
   eq([env.state().protocols, env.state().attempt, env.state().rollbackTo], [undefined, undefined, undefined])
-})
-
-await test('C1b: an older script ignores the new fields in a legacy-compatible fixture', async () => {
-  const { env, first, push } = makeRepos()
-  const target = push('b.txt', 'two', 'second')
-  seedAttempt({ env, first, target })
-  const scriptUrl = new URL('../deploy-daemon.mjs', import.meta.url)
-  const source = g(new URL('../..', import.meta.url).pathname, 'show', 'HEAD:scripts/deploy-daemon.mjs')
-    .replace(/from '(\.\.?\/[^']+)'/g, (_, path) => `from '${new URL(path, scriptUrl).href}'`)
-    .replace('if (isEntryPoint(import.meta.url)) {', 'if (false) {')
-  const old = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
-  eq((await old.deploy(env.opts(), env.deps)).outcome, 'repaired')
-  eq(g(env.checkout, 'rev-parse', 'HEAD'), first)
 })
 
 await test('C1b: repeated refusal logs once and retains its recovery cause', async () => {
@@ -2884,7 +2906,7 @@ for (const phase of ['before', 'after']) {
       }
       eq((await env.run()).outcome, phase === 'before' ? condition === 'busy' ? 'deferred-busy' : 'deferred-unavailable' : 'deferred-busy-after-build')
       eq(kills(env), [])
-      eq(head(), target)
+      eq(head(), phase === 'after' ? fixed : target)
       assert(fixed !== target)
       eq(env.state().refusal.outcome, 'rollback-refused')
     })
@@ -2925,13 +2947,13 @@ await test('C1b: a target that dies or changes pid while settling is never accep
   }
 })
 
-await test('C1b: PID reuse with an unchanged receipt does not inherit waiting forever', async () => {
+await test('C1b: PID reuse cannot extend a receipt past ninety seconds', async () => {
   const repo = lockRepos()
   const { env, target } = repo
   seedAttempt(repo)
   receipt(env, target)
   eq((await env.run()).outcome, 'waiting-for-lock')
-  env.t += 30_000
+  env.t += 90_000
   env.waiterPids.delete(9000) // waiter exited; an unrelated live process reuses its pid
   env.deps.isPidAlive = pid => pid === 9000 || pid === env.daemon.livePid
   eq((await env.run()).outcome, 'rollback-refused')
@@ -3008,18 +3030,257 @@ for (const noise of ['unreadable', 'future']) {
   })
 }
 
-await test('C1b: global clock reversal stays bounded even with advancing contended receipts', async () => {
+
+function seedRefusal(repo, outcome = 'rollback-refused') {
+  seedAttempt(repo)
+  const { env, first, target } = repo
+  saveState(env, { protocols: [first, target], failedTarget: target, failedOutcome: outcome,
+    refusal: { outcome, reason: 'target-predates-lock', target, previous: first } })
+  env.daemon.dead = true
+}
+
+await test('C1b correction: recovery T2 fails without rollback and T3 recovers', async () => {
+  const repo = lockRepos()
+  const { env, push, head, target } = repo
+  seedRefusal(repo)
+  const t2 = push('two.txt', 'broken', 'second target')
+  env.daemon.brokenCommits.add(t2)
+  const attempts = []
+  env.onRun = (cmd, args) => { if (cmd === 'launchctl' && args[0] === 'kill') attempts.push(env.state()) }
+  eq((await env.run()).outcome, 'failed')
+  eq([head(), env.state().failedTarget, env.state().rollbackTo, env.state().attempt, env.state().refusal.target],
+    [t2, t2, undefined, undefined, target])
+  eq([attempts.length, attempts[0].attempt.previous, attempts[0].rollbackTo], [1, null, undefined])
+  const t3 = push('three.txt', 'fixed', 'third target')
+  eq((await env.run()).outcome, 'deployed')
+  eq([head(), env.daemon.commit, env.state().refusal], [t3, t3, undefined])
+  assert(attempts.every(s => s.attempt.previous === null && s.rollbackTo === undefined), 'a still-answering failed recovery is never a rollback destination')
+})
+
+for (const starts of [true, false]) {
+  await test(`C1b correction: failed recovery signal waits for service; starts=${starts}`, async () => {
+    const repo = lockRepos()
+    const { env, push, target, head } = repo
+    seedRefusal(repo)
+    const next = push('fix.txt', 'fixed', 'recovery')
+    env.daemon.killOk = false
+    env.onRun = (cmd, args) => {
+      if (cmd === 'launchctl' && args[0] === 'kill' && starts) env.daemon.pendingRestart = { at: env.t + 1000, pid: 2000 }
+    }
+    const started = env.t
+    eq((await env.run()).outcome, starts ? 'deployed' : 'failed')
+    if (!starts) assert(env.t - started >= env.opts().healthTimeoutS * 1000, 'failed signal still gets the full startup deadline')
+    eq([head(), kills(env).length, env.state().rollbackTo], [next, 1, undefined])
+    if (!starts) eq([env.state().failedTarget, env.state().refusal.target], [next, target])
+  })
+}
+
+await test('C1b correction: interrupted recovery with null previous loads and settles', async () => {
+  const repo = lockRepos()
+  const { env, push } = repo
+  seedRefusal(repo)
+  const next = push('fix.txt', 'fixed', 'recovery')
+  env.crashAfterKill = true
+  eq((await env.run()).outcome, 'failed')
+  eq([env.state().attempt.previous, env.state().rollbackTo], [null, undefined])
+  env.t += 10_000
+  eq((await env.run()).outcome, 'deployed')
+  eq(env.daemon.commit, next)
+  eq(kills(env).length, 1)
+})
+
+await test('C1b correction: unchanged 25-second receipt stays live across two ticks 20 seconds apart', async () => {
   const repo = lockRepos()
   const { env, target } = repo
   seedAttempt(repo)
-  env.t -= 60_000
-  for (let tick = 0; tick < 3; tick++) {
-    receipt(env, target)
-    eq((await env.run()).outcome, 'waiting-for-lock')
-    env.t += 1_000
-  }
-  receipt(env, target)
+  receipt(env, target, { startedAt: isoAt(env.t - 30_000), updatedAt: isoAt(env.t - 25_000) })
+  eq((await env.run()).outcome, 'waiting-for-lock')
+  env.t += 20_000
+  eq((await env.run()).outcome, 'waiting-for-lock')
+  eq(mutating(env), [])
+  env.t += 45_000
   eq((await env.run()).outcome, 'rollback-refused')
+})
+
+for (const bad of ['unreadable', 'malformed', 'future', 'schema', 'directory']) {
+  await test(`C1b correction: ${bad} receipt with dead filename pid buys no time`, async () => {
+    const repo = lockRepos()
+    const { env, target } = repo
+    seedAttempt(repo)
+    receipt(env, target, bad === 'future' ? { updatedAt: isoAt(env.t + 10_000) } : bad === 'schema' ? { instance: 2 } : {})
+    env.waiterPids.clear()
+    if (bad === 'unreadable') env.deps.fs = { ...realFs, openSync(file, ...args) {
+      if (String(file).includes('state-lock-waiting.')) throw Object.assign(new Error('unreadable'), { code: 'EACCES' })
+      return openSync(file, ...args)
+    } }
+    if (bad === 'malformed') writeFileSync(env.path('state-lock-waiting.9000.json'), '{')
+    if (bad === 'directory') env.deps.fs = { ...realFs, readdirSync() { throw new Error('cannot list') } }
+    eq((await env.run()).outcome, 'rollback-refused')
+    eq(kills(env), [])
+  })
+}
+
+for (const receiptKind of ['unreadable', 'contended']) {
+  await test(`C1b correction: unhealthy deferred ${receiptKind} target deploys once over twelve ticks`, async () => {
+    const { env, first, push } = makeRepos()
+    const target = push('b.txt', 'bad', 'bad target')
+    env.daemon.brokenCommits.add(target)
+    const snapshots = []
+    env.deps.fs = { ...realFs, renameSync(from, to) {
+      if (to === env.path('deploy-state.json')) snapshots.push(JSON.parse(readFileSync(from, 'utf8')))
+      return renameSync(from, to)
+    } }
+    env.onRun = (cmd, args) => {
+      if (cmd === 'launchctl' && args[0] === 'kill' && env.headNow() === target) {
+        receipt(env, target)
+        if (receiptKind === 'unreadable') writeFileSync(env.path('state-lock-waiting.9000.json'), '{')
+      }
+    }
+    eq((await env.run()).outcome, 'waiting-for-lock')
+    for (let tick = 1; tick < 12; tick++) {
+      env.t += 100_000
+      await env.run()
+    }
+    eq(env.state().failedTarget, target)
+    const deferred = snapshots.findIndex(s => s.attempt?.deferred)
+    assert(deferred >= 0, 'deferred status persisted')
+    assert(snapshots.slice(deferred).every(s => s.attempt || s.failedTarget === target), 'dropping deferred attempt and marking failed is one atomic write')
+    eq([env.daemon.commit, kills(env).length], [first, 2], 'one forward and one rollback signal')
+  })
+}
+
+await test('C1b correction: build failure with refused put-back recovers newer main while down', async () => {
+  const repo = lockRepos()
+  const { env, target, push } = repo
+  env.build.failShas.add(target)
+  env.onRun = (cmd, args) => { if (cmd === 'npm' && args[0] === 'run') env.daemon.dead = true }
+  eq((await env.run()).outcome, 'restore-refused')
+  eq(env.state().failedTarget, target)
+  const fixed = push('fix.txt', 'repair', 'fixed')
+  env.onRun = null
+  eq((await env.run()).outcome, 'deployed')
+  eq(env.daemon.commit, fixed)
+})
+
+await test('C1b correction: refused put-back of broken build under live owner builds once over four ticks', async () => {
+  const { env, target } = lockRepos()
+  env.build.failShas.add(target)
+  eq((await env.run()).outcome, 'restore-refused')
+  for (let tick = 1; tick < 4; tick++) await env.run()
+  eq(env.calls.filter(c => c === BUILD).length, 1)
+  eq(env.state().failedTarget, target)
+  eq(kills(env), [])
+})
+
+for (const phase of ['before', 'after']) {
+  await test(`C1b correction: any-commit waiter blocks forward ${phase} build despite idle owner`, async () => {
+    const { env, first, push } = makeRepos()
+    const target = push('b.txt', 'two', 'second')
+    if (phase === 'before') receipt(env, first)
+    else env.onRun = (cmd, args) => { if (cmd === 'npm' && args[0] === 'run') receipt(env, first) }
+    eq((await env.run()).outcome, 'waiting-for-lock')
+    eq(kills(env), [])
+    eq(env.calls.filter(c => c === BUILD).length, phase === 'before' ? 0 : 1)
+    eq(env.state().failedTarget, undefined)
+    env.onRun = null
+    eq((await env.run({ force: true })).outcome, 'deployed')
+    eq(env.daemon.commit, target)
+  })
+}
+
+for (const headAtTarget of [false, true]) {
+  await test(`C1b correction: protocol 1 to 2 repairs interrupted build; head at target=${headAtTarget}`, async () => {
+    const repo = lockRepos()
+    const { env, target, push, head } = repo
+    seedAttempt(repo)
+    const next = push('packages/server/state-lock-protocol', '2\n', 'protocol two')
+    g(env.checkout, 'fetch', 'origin', 'main')
+    if (headAtTarget) g(env.checkout, 'merge', '--ff-only', next)
+    env.daemon.commit = next
+    saveState(env, { protocols: [target, next] })
+    eq((await env.run()).outcome, 'repaired')
+    eq([head(), env.state().failedTarget, kills(env).length], [next, undefined, 0])
+  })
+}
+
+
+for (const phase of ['before-tree', 'during-build', 'after-build']) {
+  await test(`C1b correction: interrupted ${phase} with down service recovers newer main`, async () => {
+    const { env, target, push } = lockRepos()
+    let prints = 0
+    env.crashOn = (cmd, args) => {
+      const stop = phase === 'before-tree' ? cmd === 'git' && args[0] === 'merge'
+        : phase === 'during-build' ? cmd === 'npm' && args[0] === 'run'
+        : cmd === 'launchctl' && args[0] === 'print' && ++prints === 2
+      if (stop) env.daemon.dead = true
+      return stop
+    }
+    eq((await env.run()).outcome, 'failed')
+    assert(env.state().protocols.includes(target), 'witnesses survived interruption')
+    eq(env.state().refusal, undefined)
+    const next = push('repair.txt', 'fixed', 'newer main after interrupted build')
+    eq((await env.run()).outcome, 'deployed')
+    eq(env.daemon.commit, next)
+  })
+}
+
+
+await test('C1b correction: recovery build failure keeps refusal, records no debt, and newer main recovers', async () => {
+  const repo = lockRepos()
+  const { env, push, target, head } = repo
+  seedRefusal(repo, 'restore-refused')
+  const bad = push('bad.txt', 'broken', 'failed recovery build')
+  env.build.failShas.add(bad)
+  eq((await env.run()).outcome, 'failed')
+  eq([head(), env.state().failedTarget, env.state().rollbackTo, env.state().attempt, env.state().refusal.target, kills(env).length],
+    [bad, bad, undefined, undefined, target, 0])
+  const fixed = push('fixed.txt', 'fixed', 'good recovery build')
+  eq((await env.run()).outcome, 'deployed')
+  eq(env.daemon.commit, fixed)
+})
+
+await test('C1b correction: refusal uncertainty defers three ticks, then recovery crosses both checks', async () => {
+  const repo = lockRepos()
+  const { env, target, push } = repo
+  seedRefusal(repo)
+  const fixed = push('fix.txt', 'fixed', 'repair')
+  receipt(env, target)
+  writeFileSync(env.path('state-lock-waiting.9000.json'), '{')
+  for (let tick = 1; tick <= 3; tick++) {
+    eq((await env.run()).outcome, 'waiting-for-lock')
+    eq(env.state().refusal.uncertainTicks, tick)
+    eq(mutating(env), [])
+  }
+  eq((await env.run()).outcome, 'deployed')
+  eq([env.daemon.commit, kills(env).length], [fixed, 1])
+})
+
+await test('C1b correction: recovery dry-run describes null previous and no rollback without writing', async () => {
+  const repo = lockRepos()
+  const { env, push } = repo
+  seedRefusal(repo)
+  push('fix.txt', 'fixed', 'repair')
+  const before = readFileSync(env.path('deploy-state.json'), 'utf8')
+  eq((await env.run({ dryRun: true })).outcome, 'dry-run')
+  const out = env.logs.join('\n')
+  assert(out.includes('previous=null and no rollbackTo'), 'recovery dry-run describes the real attempt')
+  assert(out.includes('restore nothing'), 'recovery dry-run describes the real failure path')
+  eq(readFileSync(env.path('deploy-state.json'), 'utf8'), before)
+  eq(mutating(env), [])
+})
+
+
+await test('C1b correction: successful retry clears failure and recovery state in one write', async () => {
+  const repo = lockRepos()
+  const { env, target } = repo
+  seedRefusal(repo)
+  const snapshots = []
+  env.deps.fs = { ...realFs, renameSync(from, to) {
+    if (to === env.path('deploy-state.json')) snapshots.push(JSON.parse(readFileSync(from, 'utf8')))
+    return renameSync(from, to)
+  } }
+  eq((await env.run({ retry: true })).outcome, 'deployed')
+  assert(snapshots.every(s => s.protocols || s.failedTarget !== target), 'success cannot leave a failed mark after clearing its recovery witnesses')
 })
 
 for (const r of roots) rmSync(r, { recursive: true, force: true })
