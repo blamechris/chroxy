@@ -40,6 +40,15 @@ const AUDIT_LOG_NAME = 'chroxy-audit.log'
 const MAX_AUDIT_LOG_SIZE = 10 * 1024 * 1024  // 10MB
 const MAX_AUDIT_LOG_FILES = 4
 
+/** Audit files in append order, including rotations; usable with file logging stopped. */
+export function auditLogPaths(logDir = defaultLogDir()) {
+  const live = join(logDir, AUDIT_LOG_NAME)
+  return [
+    ...Array.from({ length: MAX_AUDIT_LOG_FILES }, (_, i) => live.replace(/\.log$/, `.${MAX_AUDIT_LOG_FILES - i}.log`)),
+    live,
+  ]
+}
+
 // #7162: bounds for the service-manager stdout/stderr capture files
 // (launchd StandardOutPath / systemd StandardOutput=file: / cmd `>>`), which
 // no service manager rotates. Capped at daemon boot by capStdioCaptureLogs().

@@ -16,6 +16,8 @@ import { SessionManager, WorktreeError } from '../src/session-manager.js'
 import { GIT } from '../src/git.js'
 import { disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { principalMaySee, principalPolicyOptsFromCtx } from '../src/principal-policy.js'
+import { principalClient } from './principal-test-helpers.js'
 
 // ---------------------------------------------------------------------------
 // Register a no-op stub provider (avoids importing real SDK/CLI sessions)
@@ -130,6 +132,28 @@ describe('SessionManager worktree isolation', () => {
     assert.equal(entry.cwd, entry.worktreePath, 'session cwd should point to the worktree')
 
     mgr.destroyAll()
+  })
+
+  it('folder grants include a Chroxy worktree outside the project before and after restore', () => {
+    const externalBase = mkdtempSync(join(tmpdir(), 'chroxy-principal-worktrees-'))
+    const mgr = makeManager(gitRepo)
+    const restored = makeManager(gitRepo)
+    mgr._worktreeBase = externalBase
+    restored._worktreeBase = externalBase
+    const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [gitRepo] } } })
+    try {
+      const id = mgr.createSession({ cwd: gitRepo, worktree: true })
+      const maySee = (manager) => principalMaySee(client, id, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: manager } })).ok
+      assert.equal(maySee(mgr), true, 'fresh worktree keeps its project scope')
+      mgr.serializeState()
+      restored.restoreState()
+      assert.ok(restored.getSession(id), 'the session was restored')
+      assert.equal(maySee(restored), true, 'persisted origin keeps the same scope')
+    } finally {
+      restored.destroyAll()
+      mgr.destroyAll()
+      rmSync(externalBase, { recursive: true, force: true })
+    }
   })
 
   it('session provider receives the worktree path as its cwd', () => {

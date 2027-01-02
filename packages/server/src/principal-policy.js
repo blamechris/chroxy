@@ -483,12 +483,14 @@ export function refusePrincipalMessage(ws, client, msg, ctx) {
  * @typedef {object} PrincipalPolicyOpts
  * @property {(sessionId: string) => string|null|undefined} [sessionCwd]
  *   resolves a session's cwd (the grant may be a cwd root)
+ * @property {(sessionId: string) => string|null|undefined} [sessionOrigin]
+ *   recorded project folder of a Chroxy-managed worktree, never inferred from Git or a path
  * @property {(sessionId: string) => boolean} [sessionExists]
  *   when given, a session that does not exist is never granted
  * @property {(sessionId: string) => string|null} [sessionName] Current principal-visible name.
  * @property {(client: object, sessionId: string) => ({ kind: string }|null|undefined)} [leaseFor]
  *   the lease this principal holds on a session; defaults to none (S8 supplies it)
- * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync
+ * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync.native
  */
 
 function underRoot(root, dir) {
@@ -501,19 +503,19 @@ function grantCovers(constraints, sessionId, opts) {
   if (Array.isArray(ids) && ids.includes(sessionId)) return true
   const roots = constraints.cwdRoots
   if (!Array.isArray(roots) || roots.length === 0) return false
-  const cwd = typeof opts.sessionCwd === 'function' ? opts.sessionCwd(sessionId) : null
-  if (typeof cwd !== 'string' || cwd.length === 0) return false
-  const realpath = opts.realpath ?? realpathSync
-  let realCwd
-  try {
-    realCwd = realpath(cwd)
-  } catch {
-    return false
+  const realpath = opts.realpath ?? realpathSync.native
+  const paths = [opts.sessionCwd?.(sessionId), opts.sessionOrigin?.(sessionId)]
+  const directories = []
+  for (const path of paths) {
+    if (typeof path !== 'string' || path.length === 0) continue
+    try { directories.push(realpath(path)) } catch { /* missing folders do not match */ }
   }
+  if (directories.length === 0) return false
   return roots.some((root) => {
     if (typeof root !== 'string' || root.length === 0) return false
     try {
-      return underRoot(realpath(root), realCwd)
+      const resolvedRoot = realpath(root)
+      return directories.some((dir) => underRoot(resolvedRoot, dir))
     } catch {
       return false
     }
@@ -524,8 +526,8 @@ function grantCovers(constraints, sessionId, opts) {
  * May this principal act on `sessionId` with authority `need`?
  *
  *   1. grant: the session id is in `constraints.sessionIds`, or the session's cwd
- *      is under one of `constraints.cwdRoots` (either grants it). Nothing granted
- *      is nothing allowed.
+ *      or recorded worktree origin is under one of `constraints.cwdRoots`
+ *      (either grants it). Nothing granted is nothing allowed.
  *   2. tier: observe < steer < drive < answer.
  *   3. lease: a mutation (steer and above) needs a lease from `opts.leaseFor`,
  *      which defaults to none, so no lease is `lease_required`. A steer need is
@@ -561,6 +563,25 @@ export function principalMaySee(client, sessionId, need, opts = {}) {
   return { ok: true }
 }
 
+// Entry identities live as long as their sessions. Cache only the immutable binding,
+// never filesystem liveness: realpath is rechecked for each access, including recording.
+const sessionOrigins = new WeakMap()
+
+function recordedSessionOrigin(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const { worktreePath, worktreeRepoDir } = entry
+  let cached = sessionOrigins.get(entry)
+  if (!cached || cached.worktreePath !== worktreePath || cached.worktreeRepoDir !== worktreeRepoDir) {
+    cached = {
+      worktreePath, worktreeRepoDir,
+      origin: typeof worktreePath === 'string' && worktreePath.length > 0
+        && typeof worktreeRepoDir === 'string' && worktreeRepoDir.length > 0 ? worktreeRepoDir : null,
+    }
+    sessionOrigins.set(entry, cached)
+  }
+  return cached.origin
+}
+
 /**
  * The policy inputs a handler can derive from its context. Session lookups go
  * through the session manager; the lease lookup is read from `ctx.services` when
@@ -577,6 +598,7 @@ export function principalPolicyOptsFromCtx(ctx) {
       const entry = entryFor(id)
       return entry?.cwd ?? entry?.session?.cwd ?? null
     },
+    sessionOrigin: (id) => recordedSessionOrigin(entryFor(id)),
     sessionExists: (id) => entryFor(id) != null,
     sessionName: (id) => principalSessionName(entryFor(id)),
     leaseFor: typeof leases?.leaseFor === 'function' ? (c, id) => leases.leaseFor(c, id) : undefined,

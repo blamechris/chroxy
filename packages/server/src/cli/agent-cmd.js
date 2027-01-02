@@ -3,6 +3,7 @@
  *
  *   chroxy agent grant --label <label> --scope <tier> (--session <id> | --cwd <root>) [--ttl <dur>]
  *   chroxy agent list
+ *   chroxy agent log [label] [--limit <count>] [--json]
  *   chroxy agent revoke <label-or-principalId>
  *   chroxy agent disable --all | --label <label>
  *   chroxy agent enable --all | --label <label>
@@ -18,6 +19,7 @@
  */
 import { PRINCIPALS_NOT_ENABLED_MESSAGE } from '../principal-store.js'
 import { LIVENESS_UNVERIFIED_MESSAGE } from './connection-state.js'
+import { readPrincipalAuditLog, printableAuditField, PRINCIPAL_LOG_DEFAULT_LIMIT, PRINCIPAL_LOG_MAX_LIMIT } from '../principal-audit-reader.js'
 
 const out = (s) => process.stdout.write(`${s}\n`)
 const err = (s) => process.stderr.write(`${s}\n`)
@@ -97,6 +99,31 @@ export async function runAgentList(options = {}, deps = {}) {
     w(`  ${p.label}  id=${p.principalId}  scope=${p.scope}  state=${p.state}  expires=${formatWhen(p.expiresAt)}`)
   }
   return { ok: true, reply }
+}
+
+/** Read the local audit files without a daemon connection or credential-store access. */
+export async function runAgentLog(label, options = {}, deps = {}) {
+  const w = deps.out || out
+  const e = deps.err || err
+  const raw = options.limit ?? PRINCIPAL_LOG_DEFAULT_LIMIT
+  const limit = typeof raw === 'number' ? raw : /^\d+$/.test(raw) ? Number(raw) : NaN
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > PRINCIPAL_LOG_MAX_LIMIT) {
+    e(`Limit must be an integer from 1 to ${PRINCIPAL_LOG_MAX_LIMIT}.`)
+    return { ok: false, reason: 'bad_args' }
+  }
+  let result
+  try { result = await readPrincipalAuditLog({ label, limit, logDir: deps.logDir }) } catch (error) {
+    e(`Could not read agent audit log: ${printableAuditField(error.message)}`)
+    return { ok: false, reason: 'unavailable' }
+  }
+  if (result.skippedLines > 0) e(`Skipped ${result.skippedLines} unreadable audit lines.`)
+  if (options.json) w(JSON.stringify(result.records, null, 2))
+  else if (result.records.length === 0) w('No agent audit records.')
+  else for (const record of result.records) {
+    const fields = Object.entries(record).filter(([key]) => key !== 'ts' && key !== 'kind' && key !== 'label')
+    w(`${record.ts || '-'} ${record.label || '(unknown)'} ${record.kind} ${fields.map(([key, value]) => `${key}=${value}`).join(' ')}`)
+  }
+  return { ok: true, ...result }
 }
 
 export async function runAgentRevoke(target, _options = {}, deps = {}) {
@@ -194,6 +221,16 @@ export function registerAgentCommand(program) {
     .action(async (options) => {
       await runAgentGrant(options)
       process.exitCode = 1
+    })
+
+  agent
+    .command('log [label]')
+    .description('Read local agent audit records, newest last (also works with the daemon stopped)')
+    .option('--limit <count>', `Number of records, 1–${PRINCIPAL_LOG_MAX_LIMIT}`, String(PRINCIPAL_LOG_DEFAULT_LIMIT))
+    .option('--json', 'Output machine-readable JSON')
+    .action(async (label, options) => {
+      const r = await runAgentLog(label, options)
+      if (!r.ok) process.exitCode = 1
     })
 
   agent
