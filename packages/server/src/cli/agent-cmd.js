@@ -1,7 +1,8 @@
 /**
  * chroxy agent — manage agent principals (agent-principals.md section 3).
  *
- *   chroxy agent grant --label <label> --scope <tier> (--session <id> | --cwd <root>) [--ttl <dur>]
+ *   chroxy agent grant --label <label> --scope observe (--session <id> | --cwd <root>) [--days 1-7]
+ *   chroxy agent check --token-file <path> [--port <port>] [--json]
  *   chroxy agent list
  *   chroxy agent log [label-or-principalId] [--limit <count>] [--json]
  *   chroxy agent revoke <label-or-principalId>
@@ -13,15 +14,16 @@
  * exactly as `chroxy agent-control` reaches it. The CLI never reads or writes the
  * principal store: the daemon process is the only writer, so daemon and CLI cannot race.
  *
- * `grant` REFUSES throughout the observe groundwork (contract section 12): it prints
- * "agent principals not yet enabled" and exits non-zero without contacting the daemon.
- * No token is generated anywhere.
+ * `grant` requires an interactive owner confirmation. `check` uses only the
+ * principal token file and never resolves the owner's credential.
  */
+import { createInterface } from 'node:readline/promises'
+import { resolve } from 'node:path'
 import { configFile, readGateConfig } from './shared.js'
 import { resolveFileLoggingConfig } from '../logger.js'
-import { PRINCIPALS_NOT_ENABLED_MESSAGE } from '../principal-store.js'
 import { LIVENESS_UNVERIFIED_MESSAGE } from './connection-state.js'
 import { readPrincipalAuditLog, printableAuditField, PRINCIPAL_LOG_DEFAULT_LIMIT, PRINCIPAL_LOG_MAX_LIMIT } from '../principal-audit-reader.js'
+import { resolvePrincipalCheckConnection } from './principal-check-connection.js'
 
 const out = (s) => process.stdout.write(`${s}\n`)
 const err = (s) => process.stderr.write(`${s}\n`)
@@ -73,14 +75,151 @@ function formatWhen(ms) {
   return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : '-'
 }
 
-/**
- * `chroxy agent grant`. Always refuses during the observe groundwork, without
- * contacting the daemon or generating a token.
- */
-export async function runAgentGrant(_options = {}, deps = {}) {
+const repeated = value => value === undefined ? [] : Array.isArray(value) ? value : [value]
+const collect = (value, previous) => [...previous, value]
+
+const refusalMessages = {
+  AUTH_DISABLED: 'This server runs without sign-in. Agent limits do not apply here.',
+  auth_disabled: 'This server runs without sign-in. Agent limits do not apply here.',
+  agents_off: 'Agent sign-ins are turned off.',
+  AGENTS_OFF: 'Agent sign-ins are turned off.',
+  AGENTS_DISABLED: 'Agent sign-ins are turned off for every agent or for this label.',
+  expired: 'This agent sign-in has expired.',
+  EXPIRED: 'This agent sign-in has expired.',
+  audit_unavailable: 'Activity cannot be recorded. The request was refused.',
+  AUDIT_UNAVAILABLE: 'Activity cannot be recorded. The request was refused.',
+  too_many_connections: 'This agent has too many open connections.',
+  connection_limit: 'This agent has too many open connections.',
+  rate_limited: 'Agent sign-in attempts are temporarily limited. Try again later.',
+  PRINCIPAL_CONNECTION_LIMIT: 'This agent has too many open connections.',
+  STORE_INVALID: 'The agent sign-in store is damaged or cannot be trusted.',
+  store_invalid: 'The agent sign-in store is damaged or cannot be trusted.',
+  DUPLICATE_LABEL: 'A live or overlapping agent sign-in already has this label.',
+  LABEL_IN_USE: 'A live or overlapping agent sign-in already has this label.',
+  TOKEN_FILE_EXISTS: 'The token file already exists and cannot be replaced.',
+  TOKEN_FILE_INVALID: 'The existing token file is not a trusted Chroxy token file.',
+  BAD_SCOPE: 'Only Watch (observe) sign-ins can be created.',
+  FOLDER_MISSING: 'A requested folder is missing.',
+  FOLDER_NOT_DIRECTORY: 'A requested folder is not a directory.',
+  FOLDER_TOO_BROAD: 'A folder cannot be the filesystem root, the home folder or a parent of the home folder.',
+  FOLDER_CONFIG: 'A folder cannot be, contain or be inside Chroxy configuration.',
+  BAD_FOLDERS: 'Name valid folders for this sign-in.',
+  BAD_FOLDER: 'A requested folder is invalid.',
+  TOKEN_FILE_IN_USE: 'This token file belongs to a live agent sign-in.',
+  TOKEN_FILE_PERMISSIONS: 'The token file permissions are unsafe. It must be owner-only (0600).',
+  TOKEN_FILE_UNSAFE: 'The token file is unsafe. Links and nonregular files are refused.',
+  TOKEN_FILE_WRITE_FAILED: 'The token file could not be written. No sign-in was created.',
+  TOKEN_DIRECTORY_UNSAFE: 'The agent token folder is unsafe. It must be an owner-only folder owned by this user.',
+  WINDOWS_UNSUPPORTED: 'Creating agent sign-ins is not supported on Windows.',
+}
+
+function refusedMessage(code) {
+  return refusalMessages[code] || 'Agent sign-in request refused.'
+}
+
+export async function runAgentGrant(options = {}, deps = {}) {
+  const w = deps.out || out
   const e = deps.err || err
-  e(PRINCIPALS_NOT_ENABLED_MESSAGE)
-  return { ok: false, refused: true, reason: 'not_enabled' }
+  const refuse = (reason, message) => { e(message); return { ok: false, refused: true, reason } }
+  if ((deps.platform || process.platform) === 'win32') return refuse('unsupported_platform', 'Creating agent sign-ins is not supported on Windows.')
+  if (options.scope !== 'observe') return refuse('scope_not_enabled', 'Only Watch (--scope observe) can be granted. Work, Message and Decline are unavailable.')
+  if (typeof options.label !== 'string' || !/^[a-z0-9_-]{1,32}$/.test(options.label)) return refuse('bad_label', 'Use a label with 1 to 32 lowercase letters, digits, underscores or hyphens.')
+  const rawDays = options.days ?? 7
+  const days = /^\d+$/.test(String(rawDays)) ? Number(rawDays) : NaN
+  if (!Number.isSafeInteger(days) || days < 1 || days > 7) return refuse('bad_days', 'Days must be an integer from 1 to 7.')
+  const sessionIds = repeated(options.session)
+  if (sessionIds.some(id => typeof id !== 'string' || !id || id.length > 128)) return refuse('bad_args', 'Each session id must be a nonempty string of at most 128 characters.')
+  if (!repeated(options.cwd).length && !sessionIds.length) return refuse('bad_args', 'Name at least one --cwd folder or --session id.')
+  if (options.yes !== undefined || options.ttl !== undefined) return refuse('bad_args', 'Use --days and confirm the label in a terminal. Automatic confirmation is unavailable.')
+  const input = deps.stdin || process.stdin
+  const output = deps.stdout || process.stdout
+  if (!input.isTTY || !output.isTTY) return refuse('interactive_required', 'Creating an agent sign-in requires an interactive terminal and typing its label.')
+  const { validatePrincipalFolders } = await import('../principal-token-file.js')
+  let cwdRoots
+  try { cwdRoots = validatePrincipalFolders(repeated(options.cwd), { configDir: deps.configDir, homeDir: deps.homeDir }) } catch (error) {
+    return refuse(error.code || 'invalid_folder', refusalMessages[error.code] || 'Folder refused: it must exist, be a folder, and exclude the home folder, its parents and Chroxy configuration.')
+  }
+  const ttlMs = days * 86400000
+  w(`New agent sign-in: ${options.label}\nLevel: Watch (observe)\nFolders:`)
+  for (const root of cwdRoots) w(`  ${printableAuditField(root)}`)
+  w(`Sessions: ${sessionIds.length ? sessionIds.map(printableAuditField).join(', ') : '(folders only)'}`)
+  w(`Ends: ${formatWhen((deps.now || Date.now)() + ttlMs)}`)
+  w('It can read those sessions\' replies and tool results, which can include file contents.')
+  w('It limits an agent that follows the rules, and does not stop a program running as this user.')
+  let confirmed
+  try {
+    if (deps.confirmLabel) confirmed = await deps.confirmLabel(options.label)
+    else {
+      const prompt = createInterface({ input, output })
+      try { confirmed = await prompt.question(`Type ${options.label} to create this sign-in: `) } finally { prompt.close() }
+    }
+  } catch { return refuse('cancelled', 'Agent sign-in creation cancelled.') }
+  if (confirmed !== options.label) return refuse('confirmation_mismatch', 'Label did not match. No agent sign-in was created.')
+  const result = await ask('principal_admin_grant', { label: options.label, scope: 'observe', cwdRoots, sessionIds: [...new Set(sessionIds)], ttlMs }, deps)
+  if (!result.ok) {
+    e(result.reason === 'no_token' ? refusalMessages.AUTH_DISABLED : 'Could not reach the local Chroxy server. The outcome is unconfirmed; check agent list before trying again.')
+    return { ok: false, reason: result.reason }
+  }
+  const reply = result.reply
+  if (reply.ok !== true) return refuse(reply.code || 'refused', refusedMessage(reply.code))
+  if (typeof reply.tokenFile !== 'string' || !Number.isFinite(reply.expiresAt)) return refuse('invalid_reply', 'The server did not confirm a token file. Check agent list before trying again.')
+  const tokenFile = printableAuditField(reply.tokenFile)
+  w(`Token file: ${tokenFile}`)
+  w(`Ends: ${formatWhen(reply.expiresAt)}`)
+  w(`Check this sign-in: chroxy agent check --token-file '${tokenFile.replaceAll("'", "'\\''")}'`)
+  return { ok: true, tokenFile: reply.tokenFile, expiresAt: reply.expiresAt }
+}
+
+/** Authenticate only with the supplied principal file, then read its smallest roster. */
+export async function runAgentCheck(options = {}, deps = {}) {
+  const w = deps.out || out
+  const e = deps.err || err
+  const fail = (reason, message) => { e(message); return { ok: false, reason } }
+  if (typeof options.tokenFile !== 'string' || !options.tokenFile) return fail('bad_args', 'Name the agent token file with --token-file <path>.')
+  const { readPrincipalTokenFile } = await import('../principal-token-file.js')
+  const credential = readPrincipalTokenFile(resolve(options.tokenFile))
+  if (!credential.ok) {
+    const message = credential.code === 'TOKEN_FILE_MISSING' ? 'Agent token file is missing.'
+      : credential.code === 'TOKEN_FILE_PERMISSIONS' ? 'Agent token file is too open. Set its permissions to 0600.'
+        : 'This is not a trusted Chroxy agent token file. Use its original owner-only regular file; links are refused.'
+    return fail(credential.code || 'invalid_token_file', message)
+  }
+  const target = resolvePrincipalCheckConnection(options, deps)
+  if (!target.ok) return fail(target.reason, target.reason === 'liveness_unverified' ? LIVENESS_UNVERIFIED_MESSAGE
+    : target.reason === 'bad_port' ? 'Port must be an integer from 1 to 65535.'
+      : target.reason === 'missing_port' ? 'No local port was recorded. Supply --port <port>.' : 'Chroxy server is not running.')
+  const { AgentControlClient } = deps.AgentControlClient ? { AgentControlClient: deps.AgentControlClient } : await import('../agent-control/client.js')
+  let client
+  try {
+    client = new AgentControlClient({ url: target.url, token: credential.token, silent: true, readOnly: true, deviceName: 'chroxy-agent-check' })
+    await client.connect()
+    const reply = await client.request('principal_sessions_snapshot', {}, { replyType: 'principal_sessions_snapshot_result', acceptError: true })
+    if (reply.type === 'error' || reply.type === 'session_error' || reply.ok === false) return fail(reply.code || 'refused', refusedMessage(reply.code))
+    if (!reply.principal || reply.principal.scope !== 'observe' || !Array.isArray(reply.sessions)) return fail('invalid_reply', 'The server did not confirm a Watch sign-in. Agent limits could not be verified.')
+    // Project metadata only and redact even if a server echoes a credential in it.
+    const clean = value => JSON.parse(JSON.stringify(value).replaceAll(credential.token, '[redacted]'))
+    const p = reply.principal
+    const principal = clean({ principalId: p.principalId, label: p.label, scope: p.scope, tier: p.tier, constraints: p.constraints, expiresAt: p.expiresAt })
+    const sessions = clean(reply.sessions)
+    if (options.json) w(JSON.stringify({ principal, sessions }, null, 2))
+    else {
+      w(`Agent sign-in: ${printableAuditField(principal.label)}\nLevel: Watch (observe)\nEnds: ${formatWhen(principal.expiresAt)}\nFolders:`)
+      for (const root of principal.constraints?.cwdRoots || []) w(`  ${printableAuditField(root)}`)
+      w(`Granted sessions: ${(principal.constraints?.sessionIds || []).map(printableAuditField).join(', ') || '(folders only)'}`)
+      w(`Visible sessions: ${sessions.length}`)
+      for (const s of sessions) w(`  ${printableAuditField(s.sessionId || s.id)}${s.name ? `  ${printableAuditField(s.name)}` : ''}`)
+    }
+    return { ok: true, principal, sessions }
+  } catch (error) {
+    if (error?.code === 'AUTH_FAILED') {
+      // Auth normally refuses opaquely; use only fixed reasons if supplied.
+      for (const reason of ['connection_limit', 'audit_unavailable', 'rate_limited', 'agents_off', 'expired', 'auth_disabled']) {
+        if (error.message === `daemon rejected authentication: ${reason}`) return fail(reason, refusedMessage(reason))
+      }
+      return fail('refused', 'Agent sign-in refused. It may be expired, revoked or turned off.')
+    }
+    return fail('unavailable', 'Could not reach the local Chroxy server or complete the check.')
+  } finally { try { await client?.close() } catch { /* closed */ } }
 }
 
 export async function runAgentList(options = {}, deps = {}) {
@@ -233,15 +372,26 @@ export function registerAgentCommand(program) {
 
   agent
     .command('grant')
-    .description('Grant a principal (refuses until agent principals are enabled)')
+    .description('Create a Watch sign-in after interactive label confirmation')
     .option('--label <label>', 'Operator label, ^[a-z0-9_-]{1,32}$')
-    .option('--scope <tier>', 'observe | steer | drive | answer')
-    .option('--session <id>', 'Limit the grant to one session id')
-    .option('--cwd <root>', 'Limit the grant to sessions under a working-directory root')
-    .option('--ttl <dur>', 'Lifetime, at most 7 days (default 24h)')
+    .option('--scope <tier>', 'Only observe (Watch) is available')
+    .option('--session <id>', 'Grant a session id; repeat for more sessions', collect, [])
+    .option('--cwd <root>', 'Grant a folder; repeat for more folders', collect, [])
+    .option('--days <days>', 'Lifetime, 1 to 7 days (default 7)', '7')
     .action(async (options) => {
-      await runAgentGrant(options)
-      process.exitCode = 1
+      const r = await runAgentGrant(options)
+      if (!r.ok) process.exitCode = 1
+    })
+
+  agent
+    .command('check')
+    .description('Check a Watch sign-in using only its token file')
+    .requiredOption('--token-file <path>', 'Owner-only Chroxy agent token file')
+    .option('--port <port>', 'Local server port, without reading connection metadata')
+    .option('--json', 'Output machine-readable JSON')
+    .action(async (options) => {
+      const r = await runAgentCheck(options)
+      if (!r.ok) process.exitCode = 1
     })
 
   agent

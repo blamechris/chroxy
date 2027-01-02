@@ -2,7 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   PrincipalAdminGrantSchema, PrincipalAdminListSchema, PrincipalAdminRevokeSchema, PrincipalAdminDisableSchema, PrincipalAdminEnableSchema, ClientMessageSchema,
-  ServerPrincipalAdminResultSchema,
+  ServerPrincipalAdminResultSchema, ServerPrincipalCreatedSchema,
 } from '../src/schemas/index.ts'
 
 describe('principal_admin_* client schemas (#9116)', () => {
@@ -73,5 +73,26 @@ describe('principal_admin_result server schema (#9116)', () => {
     assert.equal(ServerPrincipalAdminResultSchema.safeParse({ ...base, op: 'list', principals: [{ ...entry, state: 'zombie' }] }).success, false)
     assert.equal('token' in ServerPrincipalAdminResultSchema.shape, false)
     assert.equal('tokenHash' in ServerPrincipalAdminResultSchema.shape.principals.unwrap().element.shape, false)
+  })
+})
+
+
+describe('principal_created owner notice', () => {
+  const notice = { type: 'principal_created', label: 'codex', scope: 'observe', cwdCount: 1, sessionCount: 0, expiresAt: 1_800_000_000_000 }
+  it('accepts bounded notice fields and ignores unknown fields', () => {
+    assert.equal(ServerPrincipalCreatedSchema.safeParse({ ...notice, future: 'ignored' }).success, true)
+    assert.equal('token' in ServerPrincipalCreatedSchema.shape, false)
+    assert.equal('cwdRoots' in ServerPrincipalCreatedSchema.shape, false)
+  })
+  it('refuses malformed labels, levels, counts and end dates', () => {
+    for (const patch of [{ label: '../codex' }, { scope: 'drive' }, { cwdCount: -1 }, { sessionCount: 1.5 }, { expiresAt: -1 }]) {
+      assert.equal(ServerPrincipalCreatedSchema.safeParse({ ...notice, ...patch }).success, false)
+    }
+  })
+  it('models only the grant receipt path and end date, never the token', () => {
+    const receipt = { type: 'principal_admin_result', requestId: 'r', op: 'grant', ok: true, tokenFile: '/tmp/agents/codex.token', expiresAt: 1_800_000_000_000 }
+    const parsed = ServerPrincipalAdminResultSchema.parse(receipt)
+    assert.equal(parsed.tokenFile, receipt.tokenFile)
+    assert.equal(parsed.expiresAt, receipt.expiresAt)
   })
 })

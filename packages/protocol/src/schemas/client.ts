@@ -1691,8 +1691,8 @@ export const RevokeTokenSchema = z.object({
 // (docs/security/agent-principals.md section 3.1). All three are refused for a
 // session-bound client and for a principal at dispatch, and each handler gates again
 // on `isPrimaryToken === true`, no binding, no principal stamp and a loopback upgrade.
-// `grant` refuses ("agent principals not yet enabled") until the audit writer and kill
-// switch land (S11); the fields below are the shape a later grant will use. Replies are
+// `grant` creates only Watch sign-ins after an audit attempt, token-file publication
+// and durable store commit. Replies are
 // `principal_admin_result` frames (schemas/server/principal-admin.ts).
 export const PrincipalAdminGrantSchema = z.object({
   type: z.literal('principal_admin_grant'),

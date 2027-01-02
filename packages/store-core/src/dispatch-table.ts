@@ -65,7 +65,7 @@ import type {
   Checkpoint,
 } from './types'
 import { nextMessageId } from './utils'
-import { DeclaredStatusSchema } from '@chroxy/protocol'
+import { DeclaredStatusSchema, ServerPrincipalCreatedSchema } from '@chroxy/protocol'
 import {
   handleAvailablePermissionModes,
   handleSessionUpdated,
@@ -716,6 +716,14 @@ export interface DispatchMessageMap {
     type: 'permission_mode_changed'
     sessionId?: string
     mode?: string | null
+  }
+  principal_created: {
+    type: 'principal_created'
+    label: string
+    scope: 'observe'
+    cwdCount: number
+    sessionCount: number
+    expiresAt: number
   }
   budget_warning: {
     type: 'budget_warning'
@@ -1435,6 +1443,21 @@ function dispatchBudgetResumed<S extends DispatchSessionBase>(
   } else {
     adapter.addMessage(systemMessage)
   }
+}
+
+/** A daemon-wide owner notice, kept out of session conversations. */
+function dispatchPrincipalCreated<S extends DispatchSessionBase>(
+  msg: DispatchMessageMap['principal_created'],
+  adapter: ClientStoreAdapter<S>,
+): void {
+  const parsed = ServerPrincipalCreatedSchema.safeParse(msg)
+  if (!parsed.success) return
+  const { label, cwdCount, sessionCount, expiresAt } = parsed.data
+  const folders = `${cwdCount} ${cwdCount === 1 ? 'folder' : 'folders'}`
+  const sessions = sessionCount > 0 ? `, ${sessionCount} ${sessionCount === 1 ? 'session' : 'sessions'}` : ''
+  const message = `New agent sign-in: ${label}, Watch, ${folders}${sessions}, until ${new Date(expiresAt).toLocaleString()}`
+  if (adapter.addInfoNotification) adapter.addInfoNotification(message)
+  else adapter.alert('New agent sign-in', message)
 }
 
 /**
@@ -2907,6 +2930,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
     agent_idle: dispatchAgentIdle,
     session_activity: dispatchSessionActivity,
     permission_mode_changed: dispatchPermissionModeChanged,
+    principal_created: dispatchPrincipalCreated,
     budget_warning: dispatchBudgetWarning,
     plan_ready: dispatchPlanReady,
     rate_limited: dispatchRateLimited,
@@ -3181,6 +3205,7 @@ export const DISPATCH_TABLE_TYPES: readonly DispatchMessageType[] = [
   // isBusy → isIdle resync.
   'session_activity',
   'permission_mode_changed',
+  'principal_created',
   'budget_warning',
   'plan_ready',
   'rate_limited',

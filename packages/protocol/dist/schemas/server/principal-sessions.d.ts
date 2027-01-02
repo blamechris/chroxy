@@ -139,4 +139,17 @@ export declare const ServerPrincipalSessionsSnapshotResultSchema: z.ZodObject<{
         lastActivityAt: z.ZodNullable<z.ZodNumber>;
     }, z.core.$strip>>;
     truncated: z.ZodBoolean;
+    principal: z.ZodOptional<z.ZodObject<{
+        principalId: z.ZodString;
+        label: z.ZodString;
+        tier: z.ZodString;
+        scope: z.ZodString;
+        constraints: z.ZodObject<{
+            sessionIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
+            cwdRoots: z.ZodOptional<z.ZodArray<z.ZodString>>;
+            providers: z.ZodOptional<z.ZodArray<z.ZodString>>;
+            models: z.ZodOptional<z.ZodArray<z.ZodString>>;
+        }, z.core.$strip>;
+        expiresAt: z.ZodNumber;
+    }, z.core.$strip>>;
 }, z.core.$strip>;

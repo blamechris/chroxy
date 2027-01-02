@@ -86,4 +86,18 @@ export const ServerPrincipalSessionsSnapshotResultSchema = z.object({
   sessions: z.array(PrincipalSessionRowSchema).max(PRINCIPAL_SESSIONS_SNAPSHOT_MAX),
   /** More granted sessions existed than this reply carries. */
   truncated: z.boolean(),
+  /** The signed-in agent's own grant; never a credential or hash. */
+  principal: z.object({
+    principalId: z.string().max(64),
+    label: z.string().max(32),
+    tier: z.string().max(32),
+    scope: z.string().max(32),
+    constraints: z.object({
+      sessionIds: z.array(z.string().max(1024)).optional(),
+      cwdRoots: z.array(z.string().max(1024)).optional(),
+      providers: z.array(z.string().max(1024)).optional(),
+      models: z.array(z.string().max(1024)).optional(),
+    }),
+    expiresAt: z.number().int(),
+  }).optional(),
 })

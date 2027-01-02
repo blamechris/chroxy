@@ -43,6 +43,9 @@ export const ServerPrincipalAdminResultSchema = z.object({
     reason: z.string().max(500).nullable(),
   }).optional(),
   principals: z.array(ServerPrincipalAdminEntrySchema).optional(),
+  /** `grant`: owner-only token file path; never the credential itself. */
+  tokenFile: z.string().max(4096).optional(),
+  expiresAt: z.number().int().positive().optional(),
   /** `revoke`. */
   principalId: z.string().max(64).optional(),
   alreadyRevoked: z.boolean().optional(),
@@ -50,4 +53,15 @@ export const ServerPrincipalAdminResultSchema = z.object({
   durable: z.boolean().optional(),
   /** `disable` / `enable`: what the switch now says (S11). */
   disabled: z.object({ all: z.boolean(), labels: z.array(z.string().max(32)).max(256) }).optional(),
+})
+
+
+/** Owner notice: no paths, session ids, principal hash or token. */
+export const ServerPrincipalCreatedSchema = z.object({
+  type: z.literal('principal_created'),
+  label: z.string().regex(/^[a-z0-9_-]{1,32}$/),
+  scope: z.literal('observe'),
+  cwdCount: z.number().int().min(0).max(64),
+  sessionCount: z.number().int().min(0).max(64),
+  expiresAt: z.number().int().positive().max(8_640_000_000_000_000),
 })

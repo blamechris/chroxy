@@ -4,8 +4,8 @@
  * BEFORE the connection is authenticated, the per-frame inbound and outbound credential
  * re-check, the per-connection expiry timer, and the strict-primary management surface.
  *
- * Principals are created through the test-only store insert on a TEMP store; no
- * production path mints a token. The kill switch is S11's, so revoke and expiry stand in
+ * These fixtures use the test-only store insert on a TEMP store; production creation
+ * is exercised separately by principal-grant-wiring.test.js. The kill switch is S11's, so revoke and expiry stand in
  * for it here: they share the one re-check (`_principalState`) that kill will extend.
  */
 import { describe, it, afterEach } from 'node:test'
@@ -172,7 +172,7 @@ describe('principal over a real socket', () => {
       await attempt(tokens[0], { 'x-forwarded-for': '1.1.1.1' })
       store.revoke({ label: 'to-revoke' })
       await attempt(tokens[1])
-      clock.advance(25 * 3600 * 1000)
+      clock.advance(8 * 24 * 3600 * 1000)
       await attempt(tokens[0])
       assert.ok(cases === 4)
       assert.equal(new Set(frames).size, 1)
@@ -595,16 +595,17 @@ describe('principal over a real socket', () => {
       assert.equal(JSON.stringify(r).includes('tokenHash'), false)
     })
 
-    it('grant refuses with "agent principals not yet enabled" and creates nothing', async () => {
+    it('grant refuses every future tier and creates nothing', async () => {
       const { port, store } = await boot({ principals: [] })
       const c = await open(port, { token: PRIMARY })
       await authOk(c)
-      const r = await ask(c, { type: 'principal_admin_grant', label: 'newbie', scope: 'observe', sessionIds: ['sess-1'], ttlMs: 60_000 })
-      assert.equal(r.ok, false)
-      assert.equal(r.code, 'PRINCIPALS_NOT_ENABLED')
-      assert.equal(r.message, 'agent principals not yet enabled')
+      for (const scope of ['steer', 'drive', 'answer', 'work', 'message', 'decline']) {
+        const r = await ask(c, { type: 'principal_admin_grant', label: 'newbie', scope, sessionIds: ['sess-1'], ttlMs: 60_000 })
+        assert.equal(r.ok, false)
+        assert.equal(r.code, process.platform === 'win32' ? 'WINDOWS_UNSUPPORTED' : 'BAD_SCOPE')
+        assert.equal('token' in r, false)
+      }
       assert.deepEqual(store.list().principals, [])
-      assert.equal('token' in r, false)
     })
 
     it('revoke flips memory, persists BEFORE it acknowledges, then closes the principal with 4401', async () => {
