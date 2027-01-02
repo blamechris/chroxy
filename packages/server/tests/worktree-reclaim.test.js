@@ -1142,6 +1142,8 @@ test('list is empty before the first session worktree exists', async () => {
   writeFileSync(base, 'not a folder')
   await assert.rejects(service.list())
   // The base itself can't be looked up: that must not read as "no folders".
+  // Windows reports a plain file in the path as missing, so this half can't be shown there.
+  if (process.platform === 'win32') return
   service.base = join(base, 'worktrees')
   await assert.rejects(service.list(), { code: 'ENOTDIR' })
 })
