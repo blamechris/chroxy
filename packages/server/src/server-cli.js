@@ -216,14 +216,14 @@ export function buildTokenPersistCallback({
         try {
           _setToken(newToken)
           if (_getToken() !== newToken) throw new Error('Keychain save could not be confirmed')
+          // The file token and its replacement list are removed together.
+          persistTokenToConfigFile(configFile, undefined, { durable, _write })
+          replacedTokens.clear()
         } catch {
-          // Keychain write failed — fall back to config file
+          // The file token is read before the keychain, so save the new token
+          // there when either the keychain save or the file cleanup fails.
           persistToFile()
-          return
         }
-        // The file token and its replacement list are removed together.
-        persistTokenToConfigFile(configFile, undefined, { durable, _write })
-        replacedTokens.clear()
       } else {
         persistToFile()
       }

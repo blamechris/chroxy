@@ -237,6 +237,34 @@ describe('token onPersist callback (#7055)', () => {
       assert.equal(JSON.parse(s.fileWrites[0].body).apiToken, 'new-token')
     })
 
+    it('a confirmed keychain save whose file cleanup fails saves the new token in the file', () => {
+      const s = spies({ keychainAvailable: true })
+      let attempts = 0
+      const onPersist = buildTokenPersistCallback({
+        configFile, currentToken: 'old-token', ...s.seams,
+        _write: (file, body) => {
+          if (++attempts === 1) throw new Error('EBUSY')
+          writeFileSync(file, body)
+          return { durabilityUnconfirmed: null }
+        },
+      })
+
+      onPersist('new-token', { reason: 'revoke' })
+
+      const config = JSON.parse(readFileSync(configFile))
+      assert.equal(attempts, 2)
+      assert.deepEqual(s.keychainWrites, ['new-token'])
+      assert.equal(config.apiToken, 'new-token')
+      assert.equal(config.replacedTokenHashes.length, 1, 'the old token is recorded as replaced')
+    })
+
+    it('a failed file cleanup whose fallback write also fails throws', () => {
+      const s = spies({ keychainAvailable: true, writeThrows: 'EROFS' })
+      const onPersist = buildTokenPersistCallback({ configFile, ...s.seams })
+      assert.throws(() => onPersist('new-token', { reason: 'revoke' }), /EROFS/)
+      assert.ok(s.logged.some((m) => /Failed to persist token/.test(m)))
+    })
+
     it('an UNAVAILABLE keychain never resolves on a write that went nowhere', () => {
       // The fake setter follows the real unavailable-keychain return value.
       const s = spies({ keychainAvailable: false })
