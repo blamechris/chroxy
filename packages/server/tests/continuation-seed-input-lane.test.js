@@ -313,3 +313,20 @@ it('a handoff and a drain both see an input that is still being prepared', { tim
   assert.deepEqual(h.manager.getHandoffBlockers('s').map(b => b.code), ['turn_active', 'queued_prompts'])
   assert.deepEqual(h.manager.getHandoffBlockers('s')[1].detail, { count: 1 })
 })
+
+it('a drain sees a queued input whose preparation starts when the turn ends', { timeout: 5000 }, async t => {
+  const h = fixture(t, CliSession)
+  h.session._isBusy = true
+  await h.send('queued')
+  assert.deepEqual(h.session._outgoingQueue.map(i => i.prompt), ['queued'])
+  const gate = h.hold()
+  h.session._isBusy = false
+  h.session._drainQueueOnReady()
+  await gate.entered
+  assert.equal(h.session.isRunning, false)
+  assert.equal(h.manager.allIdle(), false)
+  assert.deepEqual(h.manager.getHandoffBlockers('s'), [{ code: 'queued_prompts', detail: { count: 1 } }])
+  gate.release()
+  await h.network
+  assert.equal(h.session.hasPreparingInput, false)
+})

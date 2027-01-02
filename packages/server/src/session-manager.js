@@ -4386,9 +4386,23 @@ export class SessionManager extends EventEmitter {
    * cycles (#3697).
    */
   destroyAll() {
-    // Called again: the final state is already on its way, so never write it twice,
-    // but finish a teardown that an earlier call left incomplete.
-    if (!this._finalWrite) this._beginFinalWrite()
+    const final = this._final ??= Promise.withResolvers()
+    // Called from inside itself (a listener, the writer): the outer call does the work.
+    if (this._tearingDown) return final.promise
+    this._tearingDown = true
+    try {
+      // Called again: the final state is already on its way, so never write it twice,
+      // but finish a teardown that an earlier call left incomplete.
+      if (!this._finalWriteStarted) this._beginFinalWrite(final)
+      this._tearDownSessions()
+    } finally {
+      this._tearingDown = false
+    }
+    return final.promise
+  }
+
+  /** Destroy every session still mapped and release what the manager owns. */
+  _tearDownSessions() {
     this._destroying = true
     for (const [sessionId, entry] of this._sessions) {
       entry.session.removeAllListeners()
@@ -4440,11 +4454,10 @@ export class SessionManager extends EventEmitter {
     this._turnDriven.clear()
     // #5554: persist any pending usage records on shutdown (best-effort).
     try { this.skillsUsageRecorder?.flush() } catch { /* non-fatal */ }
-    return this._finalWrite
   }
 
   /** Freeze the sessions and hand their state to the writer, once. */
-  _beginFinalWrite() {
+  _beginFinalWrite(final) {
     const failedRestoreAction = this._failedRestoreMutation
     if (failedRestoreAction) {
       failedRestoreAction.cancelled = true
@@ -4468,18 +4481,19 @@ export class SessionManager extends EventEmitter {
       this.recordPermissionOutcome(requestId, 'expired')
     }
     this._persistence.cancelPersist()
+    this._finalWriteStarted = true
     try {
       const state = this._buildPersistState()
       const snapshot = this._persistence.serializeState(state, { durable: true, final: true })
-      this._finalWrite = snapshot.done.then((ack) => {
+      final.resolve(snapshot.done.then((ack) => {
         if (ack.result !== 'published' || ack.durabilityUnconfirmed) {
           log.error(`CRITICAL: final session state write was not confirmed (${ack.error?.message || ack.durabilityUnconfirmed || ack.result})`)
         }
         return ack
-      })
+      }))
     } catch (err) {
       log.error(`CRITICAL: failed to serialize session state during shutdown: ${err?.stack || err}`)
-      this._finalWrite = Promise.resolve({ result: 'failed', error: err })
+      final.resolve({ result: 'failed', error: err })
       this._persistence.destroy()
     }
   }
@@ -7155,7 +7169,7 @@ export class SessionManager extends EventEmitter {
    */
   allIdle() {
     for (const [, entry] of this._sessions) {
-      if (entry.session.isRunning || entry.session.preparingInputCount > 0) return false
+      if (entry.session.isRunning || entry.session.hasPreparingInput) return false
     }
     return true
   }

@@ -1256,6 +1256,10 @@ export class BaseSession extends EventEmitter {
     return this._dequeuesInFlight > 0 || this._inputLane?.preparing === true
   }
 
+  get hasPreparingInput() {
+    return this._inputLane?.preparing === true || this._inputLane?.pending.length > 0
+  }
+
   /** Inputs accepted but not yet handed to `sendMessage`, a dequeued item excepted. */
   get preparingInputCount() {
     const lane = this._inputLane

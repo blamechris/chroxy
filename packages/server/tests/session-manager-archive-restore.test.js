@@ -183,6 +183,32 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
     assert.deepEqual(disk.sessions.map(s => s.name), ['One', 'Two'])
   })
 
+  it('destroyAll() called by a listener or by the writer waits for the one final write', { timeout: 5000 }, async () => {
+    makeSm()
+    sm.createSession({ cwd: workDir, name: 'One' })
+    sm.createSession({ cwd: workDir, name: 'Two' })
+    const writer = sm._persistence._writer
+    const gate = Promise.withResolvers()
+    const nested = []
+    let finals = 0
+    sm._persistence._writer = request => {
+      if (++finals === 1) nested.push(sm.destroyAll())
+      return gate.promise.then(() => writer(request))
+    }
+    let announced = 0
+    sm.on('session_destroyed', () => { if (++announced < 10) nested.push(sm.destroyAll()) })
+    let settled = 0
+    const outer = sm.destroyAll()
+    for (const call of nested) call.then(() => { settled++ })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(announced, 2, 'each session is announced once')
+    assert.equal(nested.length, 3)
+    assert.equal(settled, 0, 'no call answers before the write is published')
+    gate.resolve()
+    assert.deepEqual((await Promise.all([outer, ...nested])).map(ack => ack.result), Array(4).fill('published'))
+    assert.equal(finals, 1)
+  })
+
   describe('roster hints', () => {
     it('offers both actions for a resumable provider with a recorded conversation and an existing directory', async () => {
       makeSm()
