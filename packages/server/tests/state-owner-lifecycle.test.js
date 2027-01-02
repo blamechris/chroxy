@@ -88,6 +88,29 @@ const stopParent = async parent => {
 const snapshotFamily = dir => Object.fromEntries(readdirSync(dir).filter(name => /^session-state\.json(?:$|\.)/.test(name)).sort().map(name => [name, readFileSync(join(dir, name), 'utf8')]))
 
 describe('state owner real-process lifecycle', () => {
+  for (const mode of ['once', 'wait']) for (const busy of [false, true]) {
+    it(`a parent blocked for 7.5 seconds reads the ${busy ? 'contended' : 'held'} answer in ${mode} mode`, { timeout: 20000 }, async t => {
+      const dir = folder(t)
+      const first = busy ? await acquire(dir) : null
+      if (first) cleanup(t, () => first.close())
+      const parent = launch(dir, { mode, blockAfterSpawn: 7500 })
+      cleanupParent(t, parent)
+      await parent.wait('keeper')
+      if (busy && mode === 'once') {
+        assert.equal((await parent.wait('refused', 12000)).kind, 'contended')
+        await until(() => parent.exited(), 'contended parent exit')
+        assert.equal(parent.exited().code, 75)
+      } else {
+        if (busy) {
+          assert.equal((await parent.wait('waiting', 12000)).kind, 'contended')
+          await first.close()
+        }
+        assert.equal((await parent.wait('held', 12000)).held, true)
+        await stopParent(parent)
+      }
+    })
+  }
+
   it('killing a keeper paused before publish loses the owner and cannot overwrite a takeover', { timeout: 15000 }, async t => {
     const dir = folder(t)
     const gate = join(dir, 'publish-gate')

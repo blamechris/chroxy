@@ -46,7 +46,10 @@ it('real writes publish in order and supersede stale sequences without altering 
 
 it('a reachable SQLite handle survives forced GC between writes and excludes a real contender', async t => {
   const { own, dir } = setup(t)
-  const owner = await own({ _nodeArgs: ['--expose-gc'], _testKeeperArgs: ['--test-force-gc', '1'] })
+  const owner = await own({
+    _testKeeperArgs: ['--test-force-gc', '1'],
+    _spawn: (exe, args, opts) => spawn(exe, ['--expose-gc', ...args], opts),
+  })
   await owner.writer({ seq: 1, bytes: '{}', durable: false })
   const contender = await lockAttempt(dir)
   assert.equal(contender.message?.kind, 'contended')
@@ -143,7 +146,9 @@ it('sweeps only dead-pid state temps and ignores crash journals', async t => {
 
 it('reports unavailable SQLite as unsupported', async t => {
   const { own } = setup(t)
-  await assert.rejects(own({ _nodeArgs: ['--no-experimental-sqlite'] }), error => error.kind === 'unsupported' && error.exitCode === 78)
+  await assert.rejects(own({
+    _spawn: (exe, args, opts) => spawn(exe, ['--no-experimental-sqlite', ...args], opts),
+  }), error => error.kind === 'unsupported' && error.exitCode === 78)
 })
 
 it('discards only the corrupt main identity read from the same descriptor', async t => {

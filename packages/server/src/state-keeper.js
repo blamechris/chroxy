@@ -171,6 +171,7 @@ async function own(args) {
     return 'error'
   }
   let waitingSent = false
+  let lastWaiting = 0
   const acquire = async () => {
     if (stopping || disconnected) return stop()
     try {
@@ -204,7 +205,7 @@ async function own(args) {
       const after = fs.lstatSync(lockPath, { bigint: true })
       if (!after.isFile() || !sameFile(before, after)) throw new Error('Lock file changed during acquisition')
       identity = after
-      const support = await classifyFolder(dir, { timeoutMs: Math.max(1, 5000 - performance.now()) })
+      const support = await classifyFolder(dir, { timeoutMs: waitingSent ? 2000 : Math.max(1, 5000 - performance.now()) })
       if (stopping || disconnected || !parentAlive()) return stop()
       sweep()
       const stampAcl = (path) => stampWindowsAclStrict(path, { env: process.env, log: console })
@@ -229,8 +230,9 @@ async function own(args) {
       if (stopping) return
       const kind = classifyError(error)
       if (kind === 'contended' && (mode === 'wait' || performance.now() < 5000)) {
-        if (mode === 'wait' && !waitingSent && performance.now() >= 5000) {
+        if (mode === 'wait' && performance.now() >= 5000 && (!waitingSent || performance.now() - lastWaiting >= 30000)) {
           waitingSent = true
+          lastWaiting = performance.now()
           send({ op: 'waiting', kind, detail: 'Data folder is in use' })
         }
         retryTimer = setTimeout(acquire, mode === 'wait' ? 1000 : 100)

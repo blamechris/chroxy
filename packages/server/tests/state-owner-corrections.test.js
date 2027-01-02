@@ -53,6 +53,9 @@ it('keeper strips watch, test, inspector and env-file switches in real processes
     [`--env-file=${envFile}`, '--env-file-if-exists=missing.env'],
     ['-pe', 'process.exit(99)'],
     ['--require', join(dir, 'missing.cjs')],
+    ['--experimental-config-file', join(dir, 'config.json')],
+    [`--experimental-config-file=${join(dir, 'config.json')}`, '--experimental-default-config-file'],
+    ['--test-rerun-failures', join(dir, 'results.json'), '--test-new-operand', 'unused'],
   ]
   for (const args of cases) {
     const owner = await own({ _nodeArgs: args })
@@ -60,6 +63,58 @@ it('keeper strips watch, test, inspector and env-file switches in real processes
     assert.equal(ack.result, 'published', JSON.stringify(args))
     await owner.close()
     assert.equal(fs.existsSync(marker), false, 'env-file preload must never run')
+  }
+})
+
+it('keeper drops quoted and escaped NODE_OPTIONS tokens in real processes', async t => {
+  const { dir, own } = setup(t)
+  const preload = join(dir, 'preload.cjs'), marker = join(dir, 'preload-ran')
+  fs.writeFileSync(preload, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '')`)
+  const saved = process.env.NODE_OPTIONS
+  try {
+    for (const options of [
+      String.raw`--max-old-space-size=512\ --no-warnings`,
+      `--experimental-config-file=${join(dir, 'missing.json')} --experimental-default-config-file`,
+      `--require "${preload.replaceAll('\\', '\\\\')}" "--no-warnings" --max_old_space_size=512`,
+      '--test-rerun-failures results.json --test-new-operand unused',
+    ]) {
+      process.env.NODE_OPTIONS = options
+      const owner = await own()
+      assert.equal((await owner.writer({ seq: 1, bytes: '{}' })).result, 'published')
+      await owner.close()
+    }
+  } finally {
+    if (saved === undefined) delete process.env.NODE_OPTIONS
+    else process.env.NODE_OPTIONS = saved
+  }
+  assert.equal(fs.existsSync(marker), false)
+})
+
+it('a waiter gets the full folder check after contention lasts more than five seconds', { timeout: 14000 }, async t => {
+  const { own } = setup(t)
+  const first = await own({}, { classifyDelay: 100 })
+  const baseline = first.status()
+  assert.notEqual(baseline.reason, 'Filesystem classification timed out')
+  let waiting
+  const acquiring = own({ mode: 'wait', onWaiting: value => { waiting = value } }, { classifyDelay: 100 })
+  await until(() => waiting, 'five-second waiting notice', 7000)
+  await first.close()
+  const status = (await acquiring).status()
+  assert.equal(status.supported, baseline.supported)
+  assert.equal(status.reason, baseline.reason)
+})
+
+it('a contended keeper repeats waiting about every thirty seconds', { timeout: 10000 }, async t => {
+  const { own } = setup(t)
+  const first = await own()
+  const pulses = []
+  const acquiring = own({ mode: 'wait', onWaiting: value => pulses.push(value) }, { fastWait: true })
+  try {
+    await until(() => pulses.length >= 3, 'repeated waiting pulses')
+    assert.ok(pulses.every(value => value.kind === 'contended'))
+  } finally {
+    await first.close()
+    assert.equal((await acquiring).status().held, true)
   }
 })
 

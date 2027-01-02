@@ -227,13 +227,17 @@ test('wait mode reports refusal, waits thirty seconds then retries once', async 
   await owner.close()
 })
 
-test('waiting event disables acquisition deadline until held', async t => {
+test('waiting pulses keep acquisition alive until held', async t => {
   const h = harness(t, { mode: 'wait' })
   h.child.emit('message', { op: 'waiting', kind: 'contended', detail: 'busy' })
-  await h.clock.advance(120000)
+  for (let i = 0; i < 8; i++) {
+    await h.clock.advance(30000)
+    h.child.emit('message', { op: 'waiting', kind: 'contended', detail: 'busy' })
+  }
   assert.deepEqual(h.child.kills, [])
   assert.equal(h.children.length, 1)
-  assert.deepEqual(h.waiting, [{ kind: 'contended', detail: 'busy' }])
+  assert.equal(h.waiting.length, 9)
+  assert.ok(h.waiting.every(item => item.kind === 'contended' && item.detail === 'busy'))
   h.child.held()
   await (await h.acquire).close()
 })
@@ -400,12 +404,12 @@ test('held folder support logs once for unverified or network folders and remain
 
 
 test('a long timer gap grants a fresh acknowledgement period and consumes a waiting ack', async t => {
-  for (const answerWaiting of [false, true]) {
+  for (const gap of [60000, 119500, 121000, 300000]) for (const answerWaiting of [false, true]) {
     const h = await acquired(t)
     const pending = h.owner.writer({ seq: 1, bytes: 'after sleep' })
     const timer = [...h.clock.timers.values()][0]
     h.clock.clearTimeout(timer)
-    h.clock.setNow(300000)
+    h.clock.setNow(gap)
     timer.fn()
     if (answerWaiting) h.child.ack(1)
     await new Promise(setImmediate)
@@ -429,6 +433,7 @@ test('a long timer gap grants a fresh acknowledgement period and consumes a wait
 test('an ack waiting in the deadline turn is read before declaring the keeper lost', async t => {
   const h = await acquired(t)
   const pending = h.owner.writer({ seq: 1, bytes: 'x' })
+  await h.clock.advance(119000)
   const timer = [...h.clock.timers.values()][0]
   h.clock.clearTimeout(timer)
   h.clock.setNow(120000)
@@ -439,6 +444,89 @@ test('an ack waiting in the deadline turn is read before declaring the keeper lo
   assert.equal(h.owner.status().lost, false)
   assert.deepEqual(h.child.kills, [])
   await h.owner.close()
+})
+
+test('acquisition reads a queued answer before its deadline and resets after a pause', async t => {
+  for (const mode of ['once', 'wait']) for (const paused of [false, true]) {
+    const h = harness(t, { mode })
+    if (!paused) await h.clock.advance(6000)
+    const timer = [...h.clock.timers.values()][0]
+    h.clock.clearTimeout(timer)
+    h.clock.setNow(paused ? 7500 : 7000)
+    timer.fn()
+    if (paused) {
+      await new Promise(setImmediate)
+      assert.deepEqual(h.child.kills, [], 'a delayed timer must grant a fresh period')
+      await h.clock.advance(6999)
+      assert.deepEqual(h.child.kills, [])
+    }
+    h.child.held()
+    await new Promise(setImmediate)
+    assert.deepEqual(h.child.kills, [], 'a queued answer must settle before the timeout')
+    const owner = await h.acquire
+    assert.equal(owner.status().held, true)
+    assert.deepEqual(h.child.kills, [])
+    assert.equal(h.clock.timers.size, 0)
+    await owner.close()
+  }
+})
+
+test('a waiting keeper that stops answering is replaced after 120 counted seconds', async t => {
+  const warnings = []
+  const h = harness(t, { mode: 'wait', log: { warn: line => warnings.push(line) } })
+  h.child.kill = signal => { h.child.kills.push(signal); h.child.emit('exit', 1) }
+  h.child.emit('message', { op: 'waiting', kind: 'contended' })
+  await h.clock.advance(119999)
+  assert.deepEqual(h.child.kills, [])
+  await h.clock.advance(1)
+  assert.deepEqual(h.child.kills, ['SIGKILL'])
+  assert.deepEqual(warnings, ['state-keeper: waiting helper stopped answering; restarting it'])
+  assert.equal(h.waiting.at(-1).kind, 'error')
+  await h.clock.advance(30000)
+  assert.equal(h.children.length, 2, 'waiting must resume with a new keeper')
+  h.children[1].held()
+  await (await h.acquire).close()
+  assert.equal(h.clock.timers.size, 0)
+})
+
+test('waiting deadlines ignore pauses and read a pulse queued at the deadline', async t => {
+  for (const gap of [60000, 119500, 121000]) {
+    const h = harness(t, { mode: 'wait' })
+    h.child.emit('message', { op: 'waiting', kind: 'contended' })
+    const timer = [...h.clock.timers.values()][0]
+    h.clock.clearTimeout(timer)
+    h.clock.setNow(gap)
+    timer.fn()
+    await h.clock.advance(119000)
+    const last = [...h.clock.timers.values()][0]
+    h.clock.clearTimeout(last)
+    h.clock.setNow(h.clock.now() + 1000)
+    last.fn()
+    h.child.emit('message', { op: 'waiting', kind: 'contended' })
+    await new Promise(setImmediate)
+    assert.deepEqual(h.child.kills, [], 'a pause or pending pulse must not kill the keeper')
+    h.child.held()
+    await (await h.acquire).close()
+    assert.equal(h.clock.timers.size, 0)
+  }
+})
+
+test('a failed spawn with no pid refuses immediately without a kill wait or warning', async t => {
+  const warnings = []
+  const h = harness(t, { log: { warn: line => warnings.push(line) } })
+  delete h.child.pid
+  let refusal
+  const result = h.acquire.catch(error => { refusal = error })
+  h.child.emit('error', Object.assign(new Error('spawn failed'), { code: 'ENOENT' }))
+  await flush()
+  assert.ok(refusal instanceof StateLockRefusal, 'spawn failure must finish without advancing time')
+  await result
+  assert.equal(refusal.kind, 'error')
+  assert.equal(refusal.detail, 'ENOENT')
+  assert.equal(refusal.exitCode, 74)
+  assert.deepEqual(h.child.kills, [])
+  assert.deepEqual(warnings, [])
+  assert.equal(h.clock.timers.size, 0)
 })
 
 test('folder creation errors retry in wait mode and once refuses immediately', async t => {

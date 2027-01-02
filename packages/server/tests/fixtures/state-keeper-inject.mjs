@@ -6,6 +6,15 @@ import { join } from 'node:path'
 const options = JSON.parse(process.env.CHROXY_KEEPER_TEST || '{}')
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 if (options.delay) sleep(options.delay)
+if (options.fastWait) {
+  const now = performance.now.bind(performance)
+  const timeout = globalThis.setTimeout
+  let elapsed = 0
+  performance.now = () => now() + elapsed
+  globalThis.setTimeout = (fn, ms, ...args) => ms === 1000
+    ? timeout(() => { elapsed += 1000; fn(...args) }, 10)
+    : timeout(fn, ms, ...args)
+}
 if (options.route === 'timer') {
   const on = process.on.bind(process)
   process.on = (event, listener) => event === 'disconnect' ? process : on(event, listener)

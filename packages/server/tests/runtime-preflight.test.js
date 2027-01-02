@@ -108,26 +108,26 @@ describe('replacement runtime preflight', () => {
 
   it('removes underscore loader aliases from arguments and NODE_OPTIONS', () => {
     for (const flag of ['--experimental_loader', '--experimental-loader']) {
-      assert.deepEqual(keeperNodeArgs([flag, 'loader.mjs', '--expose-gc']), ['--expose-gc'])
-      assert.deepEqual(keeperNodeArgs([`${flag}=loader.mjs`, '--expose-gc']), ['--expose-gc'])
+      assert.deepEqual(keeperNodeArgs([flag, 'loader.mjs', '--no-warnings']), ['--no-warnings'])
+      assert.deepEqual(keeperNodeArgs([`${flag}=loader.mjs`, '--no-warnings']), ['--no-warnings'])
       assert.equal(keeperNodeOptions(`${flag}=loader.mjs --max_old_space_size=512`), '--max_old_space_size=512')
     }
   })
 
   it('removes inherited eval print and input-type flags while preserving runtime flags', () => {
     for (const flag of ['--eval', '--print', '--input-type', '--input_type', '-e', '-p']) {
-      assert.deepEqual(keeperNodeArgs([flag, 'payload', '--expose-gc']), ['--expose-gc'])
-      assert.deepEqual(keeperNodeArgs([`${flag}=payload`, '--expose-gc']), ['--expose-gc'])
+      assert.deepEqual(keeperNodeArgs([flag, 'payload', '--no-warnings']), ['--no-warnings'])
+      assert.deepEqual(keeperNodeArgs([`${flag}=payload`, '--no-warnings']), ['--no-warnings'])
     }
     assert.deepEqual(keeperNodeArgs(['-eprocess.exit(1)', '-pprocess.pid', '-rpreload.cjs', '--import=preload.mjs', '--max_old_space_size=512']), ['--max_old_space_size=512'])
   })
 
   it('shares safe launch arguments and environment with own mode', () => {
     const flags = ['--require', 'a b.cjs', '-rattached.cjs', '-r=attached.cjs', '--import=x.mjs', '--loader', 'x.mjs', '--experimental-loader=x.mjs', '--max-old-space-size=512', '--expose-gc']
-    assert.deepEqual(keeperNodeArgs(flags), ['--max-old-space-size=512', '--expose-gc'])
+    assert.deepEqual(keeperNodeArgs(flags), ['--max-old-space-size=512'])
     assert.equal(keeperNodeOptions(String.raw`--requ\ire "a \"quoted\" name.cjs" --max-old-space-size=512`), '--max-old-space-size=512')
     assert.equal(keeperNodeOptions('--require "a name.cjs" --import="x y.mjs" "--loader" "other file.mjs" --experimental-loader=x --max-old-space-size=512'), '--max-old-space-size=512')
-    assert.deepEqual(keeperArgs(flags, '/keeper', ['--own', '--dir', '/data']), ['--disable-warning=ExperimentalWarning', '--max-old-space-size=512', '--expose-gc', '/keeper', '--own', '--dir', '/data'])
+    assert.deepEqual(keeperArgs(flags, '/keeper', ['--own', '--dir', '/data']), ['--disable-warning=ExperimentalWarning', '--max-old-space-size=512', '/keeper', '--own', '--dir', '/data'])
     const saved = process.env.LD_LIBRARY_PATH
     process.env.LD_LIBRARY_PATH = '/runtime/lib'
     try {
@@ -138,6 +138,21 @@ describe('replacement runtime preflight', () => {
       if (saved === undefined) delete process.env.LD_LIBRARY_PATH
       else process.env.LD_LIBRARY_PATH = saved
     }
+  })
+
+  it('allows only numeric memory flags, sqlite and plain warning switches for keepers', () => {
+    const allowed = ['--experimental-sqlite', '--no-warnings', '--disable-warning=ExperimentalWarning', '--disable-warning=DEP0040', '--disable-warning=TEST_WARNING']
+    for (const flag of ['max-old-space-size', 'max-semi-space-size', 'stack-size']) {
+      for (const spelling of [flag, flag.replaceAll('-', '_')]) {
+        allowed.push(`--${spelling}=512`, `--${spelling}`, '1024')
+      }
+    }
+    assert.deepEqual(keeperNodeArgs(allowed), allowed)
+    assert.equal(keeperNodeOptions(allowed.join(' ')), allowed.join(' '))
+    const rejected = ['--experimental-config-file', 'config.json', '--experimental-default-config-file', '--test-rerun-failures', 'results.json', '--test-new-operand', 'words', '--expose-gc', '--', '--max-old-space-size=-1', '--stack-size=1.5', '--max-semi-space-size', 'NaN', '--disable-warning=bad/path', '--no-warnings=1']
+    assert.deepEqual(keeperNodeArgs(rejected), [])
+    assert.equal(keeperNodeOptions(rejected.join(' ')), '')
+    assert.equal(keeperNodeOptions(String.raw`--requ\ire preload.cjs "--no-warnings" '--experimental-sqlite' --stack-size=\512 --max-old-space-size=512`), '--max-old-space-size=512')
   })
 
   it('selects exactly one JSON probe frame and reports the correct timeout stage', () => {

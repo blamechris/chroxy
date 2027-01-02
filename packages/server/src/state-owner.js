@@ -24,6 +24,27 @@ export async function acquireStateOwner({
   _now = () => performance.now(), _setTimeout = setTimeout, _clearTimeout = clearTimeout,
 } = {}) {
   if (!isAbsolute(dir || '') || !['once', 'wait'].includes(mode)) throw new StateLockRefusal('error', 'Invalid data folder or lock mode')
+  const deadline = (ms, expired, unref = false) => {
+    let remaining = ms
+    let lastTick = _now()
+    let timer, cancelled = false
+    const arm = () => {
+      timer = _setTimeout(tick, Math.min(1000, remaining))
+      if (unref) timer?.unref?.()
+    }
+    const tick = () => {
+      if (cancelled) return
+      const now = _now()
+      const gap = now - lastTick
+      // A paused parent gives the keeper a fresh response period.
+      remaining = gap > 5000 ? ms : remaining - gap
+      lastTick = now
+      if (remaining > 0) arm()
+      else setImmediate(() => { if (!cancelled) expired() })
+    }
+    arm()
+    return () => { cancelled = true; _clearTimeout(timer) }
+  }
   for (;;) {
     try {
       try { mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch (error) { throw new StateLockRefusal('error', error.code || 'Folder creation failed') }
@@ -55,7 +76,7 @@ export async function acquireStateOwner({
       let lostReason
       let support = { supported: 'unverified', reason: 'Lock not acquired' }
       let nextId = 0
-      let acquisitionTimer, killTimer
+      let cancelAcquisition, killTimer
       const pending = new Map()
       const listeners = new Set()
       let exited = false
@@ -69,8 +90,9 @@ export async function acquireStateOwner({
         child[active ? 'ref' : 'unref']?.()
         child.channel?.[active ? 'ref' : 'unref']?.()
       }
-      const clearAcquisition = () => { _clearTimeout(acquisitionTimer); acquisitionFinished = true }
+      const clearAcquisition = () => { cancelAcquisition?.(); acquisitionFinished = true }
       const killAndWait = () => {
+        if (child.pid === undefined) return Promise.resolve()
         child.kill('SIGKILL')
         return Promise.race([exit, new Promise(done => { killTimer = _setTimeout(done, 2000) })]).finally(() => {
           _clearTimeout(killTimer)
@@ -95,7 +117,7 @@ export async function acquireStateOwner({
         const request = pending.get(key)
         if (!request) return
         pending.delete(key)
-        _clearTimeout(request.timer)
+        request.cancelDeadline()
         request.resolve(ack)
         refs()
       }
@@ -114,30 +136,11 @@ export async function acquireStateOwner({
         if (lost || closing || !child.connected) return Promise.resolve({ result: 'failed', error: 'owner-lost', durabilityUnconfirmed: null })
         if (pending.has(key)) return Promise.resolve({ result: 'superseded', durabilityUnconfirmed: null })
         return new Promise(done => {
-          let deadline = _now() + 120000
-          let lastTick = _now()
-          const checkDeadline = () => {
-            if (!pending.has(key)) return
-            const now = _now()
-            // A sleep-length gap gives the keeper a fresh response period.
-            if (now - lastTick > 120000) deadline = now + 120000
-            lastTick = now
-            const remaining = deadline - now
-            if (remaining > 0) {
-              const timer = _setTimeout(checkDeadline, Math.min(1000, remaining))
-              timer?.unref?.()
-              pending.get(key).timer = timer
-              return
-            }
-            setImmediate(() => {
-              if (!pending.has(key)) return
-              child.kill('SIGKILL')
-              lose('acknowledgement-timeout')
-            })
-          }
-          const timer = _setTimeout(checkDeadline, 1000)
-          timer?.unref?.()
-          pending.set(key, { resolve: done, timer })
+          const cancelDeadline = deadline(120000, () => {
+            child.kill('SIGKILL')
+            lose('acknowledgement-timeout')
+          }, true)
+          pending.set(key, { resolve: done, cancelDeadline })
           refs()
           try {
             child.send(message, error => {
@@ -203,7 +206,11 @@ export async function acquireStateOwner({
           resolve(owner)
           refs()
         } else if (message?.op === 'waiting' && !acquisitionFinished) {
-          _clearTimeout(acquisitionTimer)
+          cancelAcquisition?.()
+          cancelAcquisition = deadline(120000, () => {
+            log.warn('state-keeper: waiting helper stopped answering; restarting it')
+            void failAcquisition('error', 'Waiting keeper stopped answering')
+          })
           onWaiting({ kind: message.kind, detail: message.detail })
         } else if (message?.op === 'refused' && !acquisitionFinished) {
           void failAcquisition(EXIT_CODES[message.kind] ? message.kind : 'error', message.detail)
@@ -227,7 +234,7 @@ export async function acquireStateOwner({
         if (!acquisitionFinished) void failAcquisition('error', 'Keeper exited before held')
         else lose('keeper-exited')
       })
-      acquisitionTimer = _setTimeout(() => { void failAcquisition('error', 'Keeper did not answer within 7 seconds') }, 7000)
+      cancelAcquisition = deadline(7000, () => { void failAcquisition('error', 'Keeper did not answer within 7 seconds') })
       refs()
     })
   }

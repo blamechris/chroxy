@@ -47,7 +47,7 @@ process.on('message', async message => {
   } catch (error) { send({ op: 'error', detail: error.message }) }
 })
 try {
-  owner = await acquireStateOwner({
+  const acquiring = acquireStateOwner({
     dir, mode: options.mode || 'once', _nodeArgs: [], _testKeeperArgs: options.keeperArgs || [],
     _spawn: (...args) => {
       if (options.inject) {
@@ -67,6 +67,8 @@ try {
     },
     onWaiting: value => send({ op: 'waiting', ...value }),
   })
+  if (options.blockAfterSpawn) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, options.blockAfterSpawn)
+  owner = await acquiring
   owner.onLost(reason => {
     send({ op: 'lost', reason })
     if (options.exitOnLost) setImmediate(() => process.exit(70))

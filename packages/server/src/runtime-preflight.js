@@ -11,35 +11,19 @@ export function keeperScriptFor(chroxyBin) {
 }
 
 // The keeper must run without inherited code or process-control switches.
-export function keeperNodeArgs(args, words = args) {
+export function keeperNodeArgs(args) {
   const kept = []
   for (let i = 0; i < args.length; i++) {
-    const word = words[i].replaceAll('_', '-')
-    if (/^--(?:require|import|loader|experimental-loader|eval|print|input-type)(?:=|$)/.test(word) || /^-[rep]/.test(word)) {
-      if (/^(?:--require|--import|--loader|--experimental-loader|--eval|--print|--input-type|-[rep]|-pe)$/.test(word)) i++
-      continue
-    }
-    if (/^--(?:inspect|debug)(?:-|=|$)/.test(word)) {
-      if (/^--(?:inspect-port|inspect-publish-uid|debug-port)$/.test(word) && words[i + 1] && !words[i + 1].startsWith('-')) i++
-      continue
-    }
-    if (/^--(?:watch|test)(?:-|=|$)/.test(word)) {
-      if (/^--(?:watch-path|watch-kill-signal|test-(?:concurrency|timeout|name-pattern|skip-pattern|reporter|reporter-destination|shard|isolation|coverage-(?:branches|functions|lines|include|exclude)))$/.test(word) && words[i + 1] && !words[i + 1].startsWith('-')) i++
-      continue
-    }
-    if (/^--env-file(?:-if-exists)?(?:=|$)/.test(word)) {
-      if (!word.includes('=')) i++
-      continue
-    }
-    kept.push(args[i])
+    const word = args[i].replaceAll('_', '-')
+    if (/^--(?:max-old-space-size|max-semi-space-size|stack-size)$/.test(word) && /^\d+$/.test(args[i + 1] || '')) {
+      kept.push(args[i], args[++i])
+    } else if (/^--(?:max-old-space-size|max-semi-space-size|stack-size)=\d+$/.test(word) || /^--(?:experimental-sqlite|no-warnings|disable-warning=\w+)$/.test(args[i])) kept.push(args[i])
   }
   return kept
 }
 
 export function keeperNodeOptions(options) {
-  // Preserve each original token's quoting and escapes for Node's parser.
-  const tokens = options?.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g)
-  return tokens ? keeperNodeArgs(tokens, tokens.map(token => token.replace(/\\(.)|"/g, (_, escaped) => escaped || ''))).join(' ') : undefined
+  return options === undefined ? undefined : keeperNodeArgs(options.split(/\s+/)).join(' ')
 }
 
 export function cleanEnv(nodeOptions) {
