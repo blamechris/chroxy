@@ -363,6 +363,8 @@ export function createGitOps({ git = GIT, now = () => Date.now(), worktreesRoot 
   }
 
   return {
+    // Branch setup and review both run Git on the host in the worker's folder.
+    requiresHostGit: true,
     now,
     identity,
     configDir,

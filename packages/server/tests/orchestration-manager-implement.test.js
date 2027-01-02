@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events'
 
 import { RunSummarySchema, RunDetailSchema, ServerOrchestrationRunDeltaSchema } from '@chroxy/protocol'
 import { OrchestrationManager } from '../src/orchestration/orchestration-manager.js'
+import { createGitOps } from '../src/orchestration/git-ops.js'
 import { RunLedger } from '../src/orchestration/run-ledger.js'
 import { applyEvent, makeRunRecord } from '../src/orchestration/run-record.js'
 import { TurnDriver } from '../src/orchestration/turn-driver.js'
@@ -75,18 +76,18 @@ class FakeSM extends EventEmitter {
     this.created = []
     this.destroyedIds = []
   }
-  createSession(opts) {
+  createSession(opts, Session = FakeSession) {
     const sessionId = `sess_${++this._n}`
     const isArch = opts.metadata?.orchestrationRole === 'architect'
     const model = isArch ? this._models.architect : this._models.worker
-    const session = new FakeSession(sessionId, this, opts, this._decide, model)
+    const session = new Session(sessionId, this, opts, this._decide, model)
     this._sessions.set(sessionId, session)
     this.created.push({ sessionId, opts, session })
     return sessionId
   }
   getSession(id) {
     const s = this._sessions.get(id)
-    return s ? { session: s, worktreePath: s.worktreePath, cumulativeUsage: s.cumulativeUsage ?? null } : null
+    return s ? { session: s, cwd: s.opts.cwd, provider: s.opts.provider, worktreePath: s.worktreePath, cumulativeUsage: s.cumulativeUsage ?? null } : null
   }
   destroySession(id) { const s = this._sessions.get(id); if (s) { s.destroyed = true; this._sessions.delete(id); this.destroyedIds.push(id) } }
   listSessions() { return [...this._sessions.keys()] }
@@ -472,7 +473,7 @@ test('two implement subtasks merge sequentially into ONE integration worktree (n
 
 // Exercise the public run entry point and the real status transitions, without
 // writing a journal or creating any of the simulated worker directories.
-function attemptHarness(t, decide, gitOpts = {}) {
+function attemptHarness(t, decide, gitOpts = {}, roles = ROLES_CODEX, config = {}) {
   const record = makeRunRecord({ runId: 'run_attempts' })
   const apply = (type, fields) => applyEvent(record, { type, seq: record.lastSeq + 1, ts: Date.now(), ...fields })
   const ledger = {
@@ -490,7 +491,7 @@ function attemptHarness(t, decide, gitOpts = {}) {
   const sm = new FakeSM(decide, { wtRoot: '/synthetic' })
   const driver = new TurnDriver({ sessionManager: sm })
   const gitOps = makeFakeGitOps(gitOpts)
-  const mgr = new OrchestrationManager({ sessionManager: sm, ledger, turnDriver: driver, gitOps, roles: ROLES_CODEX })
+  const mgr = new OrchestrationManager({ sessionManager: sm, ledger, turnDriver: driver, gitOps, roles, config })
   t.after(() => { driver.dispose(); return mgr.dispose() })
   const start = () => {
     const settled = waitFor(mgr, ['gate_opened', 'run_completed'])
@@ -538,9 +539,207 @@ for (const phase of ['poa_review', 'result_review']) {
   })
 }
 
+class IsolatedCodexSession extends FakeSession {
+  static capabilities = { nativeSandbox: true }
+  getCodexSandbox() { return this.opts.codexSandbox }
+}
+
+// Copy only the production adapter's static requirement. Every operation still
+// goes to the in-memory fake, including if the preflight regresses.
+const { requiresHostGit } = createGitOps({ git: null, fs: {}, worktreesRoot: '/synthetic' })
+
+for (const registered of [false, true]) {
+  const scenario = registered ? 'an already registered repo' : 'two sequential implementations'
+  test(`implement attempt: a non-isolated architect gets a handoff gate for ${scenario}`, async (t) => {
+    const titles = registered ? ['A'] : ['A', 'B']
+    const decide = implementDecider()
+    const { mgr, sm, gitOps, record, start } = attemptHarness(t, (turn) => turn.kind === 'epic_plan'
+      ? { kind: 'epic_plan', subtasks: titles.map((title) => ({ title, goal: 'edit', role: 'implement' })) }
+      : decide(turn), {}, ROLES_CODEX, { maxParallelWorkers: 1 })
+    gitOps.requiresHostGit = requiresHostGit
+    const spawn = sm.createSession.bind(sm)
+    let isolated = registered
+    let attempts = 0
+    sm.createSession = (opts) => {
+      if (!opts.worktree) return spawn(opts)
+      attempts++
+      if (isolated) throw new Error('synthetic worktree refusal')
+      isolated = true // a first worker would register the shared repo
+      return spawn(opts, IsolatedCodexSession)
+    }
+    const gates = []
+    mgr.on('gate_opened', ({ gate }) => gates.push(gate))
+    const { event } = await start()
+    await new Promise(setImmediate) // drain the single-slot scheduler
+    assert.equal(sm.created[0].opts.provider, 'claude-sdk')
+    assert.equal(event, 'gate_opened')
+    assert.deepEqual(record.subtasks.map((st) => st.status), titles.map(() => 'escalated'))
+    assert.deepEqual(gates.map((gate) => gate.nodeId), record.subtasks.map((st) => st.subtaskId))
+    assert.ok(gates.every((gate) => gate.handoffUnsupported === true))
+    assert.equal(attempts, 0)
+    assert.equal(sm.created.length, 1)
+    const { runId } = record
+    await assert.rejects(mgr.resolveGate(runId, gates[0].gateId, { decision: 'approve' }), /skip.*fail the run/i)
+    if (gates.length === 2) {
+      await mgr.resolveGate(runId, gates[0].gateId, { decision: 'skip' })
+      assert.deepEqual(record.subtasks.map((st) => st.status), ['skipped', 'escalated'])
+    }
+    await mgr.resolveGate(runId, gates.at(-1).gateId, { decision: 'reject' })
+    assert.equal(record.status, 'failed')
+    assert.equal(attempts, 0)
+    assert.deepEqual(gitOps.calls, [])
+  })
+}
+
+const ROLES_CODEX_ARCHITECT = { ...ROLES_CODEX, architect: { provider: 'codex', model: 'fable' } }
+
+test('implement attempt: an isolated architect blocks handoff before worker creation', async (t) => {
+  const { mgr, sm, gitOps, record, start } = attemptHarness(t, implementDecider(), {}, ROLES_CODEX_ARCHITECT)
+  const spawn = sm.createSession.bind(sm)
+  let attempts = 0
+  sm.createSession = (opts) => {
+    if (opts.worktree) {
+      attempts++
+      throw new Error('synthetic worktree refusal')
+    }
+    return spawn(opts, IsolatedCodexSession)
+  }
+  const { event, payload } = await start()
+  assert.equal(sm.created[0].session.getCodexSandbox(), 'read-only')
+  assert.equal(event, 'gate_opened')
+  assert.equal(attempts, 0)
+  const { runId, gate } = payload
+  assert.equal(gate.handoffUnsupported, true)
+  assert.match(gate.detail, /before briefing/)
+  await assert.rejects(mgr.resolveGate(runId, gate.gateId, { decision: 'approve' }), /skip.*fail the run/i)
+  const done = waitFor(mgr, ['run_completed'])
+  await mgr.resolveGate(runId, gate.gateId, { decision: 'skip' })
+  assert.equal((await done).event, 'run_completed')
+  assert.equal(record.subtasks[0].status, 'skipped')
+  assert.equal(sm.created.length, 1)
+  assert.deepEqual(gitOps.calls, [])
+})
+
+test('implement attempt: the same isolated architect can still delegate an audit', async (t) => {
+  const { sm, gitOps, record, start } = attemptHarness(t, implementDecider('audit'), {}, ROLES_CODEX_ARCHITECT)
+  gitOps.requiresHostGit = requiresHostGit
+  const spawn = sm.createSession.bind(sm)
+  sm.createSession = (opts) => spawn(opts, IsolatedCodexSession)
+  assert.equal((await start()).event, 'run_completed')
+  assert.equal(record.subtasks[0].status, 'done')
+  assert.equal(sm.created[1].session.role, 'worker.audit')
+  assert.ok(sm.created[1].session.sends.length > 0)
+  assert.deepEqual(gitOps.calls, [])
+})
+
+function twoHandoffs(t) {
+  const harness = attemptHarness(t, ({ kind }) => {
+    assert.equal(kind, 'epic_plan')
+    return { kind, subtasks: ['A', 'B'].map((title) => ({ title, goal: 'implement', role: 'implement' })) }
+  })
+  const spawn = harness.sm.createSession.bind(harness.sm)
+  harness.sm.createSession = (opts) => spawn(opts, opts.worktree ? IsolatedCodexSession : FakeSession)
+  return harness
+}
+
+for (const terminal of ['failed', 'cancelled']) {
+  test(`implement attempt: a ${terminal} run expires unanswered sibling gates before teardown`, async (t) => {
+    const { mgr, sm, start, gitOps } = twoHandoffs(t)
+    const deltas = []
+    mgr.on('run_delta', (delta) => deltas.push(ServerOrchestrationRunDeltaSchema.parse(delta)))
+    const bothOpen = new Promise((resolve) => mgr.once('gate_opened', () => mgr.once('gate_opened', resolve)))
+    assert.equal((await start()).event, 'gate_opened')
+    const { runId } = await bothOpen
+    const snapshot = () => RunDetailSchema.parse(mgr.getRunSnapshot(runId).run)
+    const before = snapshot()
+    assert.equal(before.pendingUserGates, 2)
+    const [first, sibling] = before.gates
+    const ending = terminal === 'failed'
+      ? mgr.resolveGate(runId, first.gateId, { decision: 'reject' })
+      : mgr.runAction(runId, 'cancel')
+    const during = snapshot()
+    await assert.rejects(mgr.resolveGate(runId, sibling.gateId, { decision: 'skip' }), { code: 'GATE_ALREADY_RESOLVED' })
+    await ending
+    assert.equal(during.pendingUserGates, 0)
+    const after = snapshot()
+    assert.equal(after.status, terminal)
+    assert.equal(after.pendingUserGates, 0)
+    assert.deepEqual(after.gates.map((g) => g.status), [terminal === 'failed' ? 'rejected' : 'expired', 'expired'])
+    const expired = after.gates.filter((g) => g.status === 'expired')
+    assert.ok(expired.every((g) => g.resolvedBy === 'policy' && g.resolvedAt != null))
+    assert.deepEqual(deltas.filter((d) => d.gate?.status === 'expired').map((d) => d.gate), expired)
+    assert.equal(deltas.at(-1).run.pendingUserGates, 0)
+    assert.ok(deltas.filter((d) => d.run.status === terminal || d.run.status === 'cancelling')
+      .every((d) => d.run.pendingUserGates === 0))
+    await assert.rejects(mgr.resolveGate(runId, sibling.gateId, { decision: 'skip' }), /not found/)
+    assert.equal(sm.created.length, 3)
+    assert.ok(sm.created.slice(1).every(({ session }) => session.sends.length === 0))
+    assert.deepEqual(gitOps.calls, [])
+  })
+}
+
+test('implement attempt: cancelling on the first escalation cannot publish stale or late sibling prompts', async (t) => {
+  const { mgr, start, sm } = twoHandoffs(t)
+  const deltas = []
+  let ending
+  mgr.on('run_delta', (delta) => deltas.push(delta))
+  mgr.once('gate_opened', ({ runId }) => { ending = mgr.runAction(runId, 'cancel') })
+  const { payload: { runId } } = await start()
+  await ending
+  assert.equal(sm.created.length, 3)
+  const { run } = mgr.getRunSnapshot(runId)
+  assert.equal(run.status, 'cancelled')
+  assert.deepEqual(run.gates.map((g) => g.status), ['expired'])
+  assert.deepEqual(deltas.filter((d) => d.gate).map((d) => d.gate.status), ['expired'])
+})
+
+for (const decision of ['skip', 'reject']) {
+  test(`implement attempt: unsupported isolated handoff allows only skip or fail run (${decision})`, async (t) => {
+    const { mgr, sm, gitOps, record, start } = attemptHarness(t, implementDecider(), { failCreateBranch: true })
+    const spawn = sm.createSession.bind(sm)
+    sm.createSession = (opts) => {
+      const id = spawn(opts)
+      if (opts.provider === 'codex') sm.getSession(id).session.getCodexSandbox = () => opts.codexSandbox
+      return id
+    }
+    let probes = 0
+    gitOps.branchExists = async () => { probes++; return { exists: false } }
+    const deltas = []
+    mgr.on('run_delta', (delta) => { if (delta.gate) deltas.push(delta) })
+
+    const { event, payload } = await start() // auto-approve the plan only
+    assert.equal(event, 'gate_opened')
+    const { gate, runId } = payload
+    assert.equal(gate.kind, 'escalation')
+    assert.match(gate.summary, /Implementation unsupported/)
+    assert.match(gate.detail, /isolated Codex worker cannot hand off a reviewable change/)
+    assert.equal(ServerOrchestrationRunDeltaSchema.parse(deltas[0]).gate.handoffUnsupported, true)
+    const snapshot = () => RunDetailSchema.parse(mgr.getRunSnapshot(runId).run)
+    assert.equal(snapshot().gates[0].handoffUnsupported, true)
+    const worker = sm.created[1].session
+    assert.equal(worker.getCodexSandbox(), 'workspace-write')
+    assert.equal(worker.destroyed, true)
+    assert.deepEqual(worker.sends, [])
+    assert.equal(snapshot().nodes[0].worktreePath, worker.worktreePath)
+    for (const stale of ['approve', 'revise']) {
+      await assert.rejects(mgr.resolveGate(runId, gate.gateId, { decision: stale, note: 'retry' }), /skip.*fail the run/i)
+      assert.equal(snapshot().gates[0].status, 'pending')
+    }
+    const done = waitFor(mgr, ['run_completed', 'gate_opened'])
+    await mgr.resolveGate(runId, gate.gateId, { decision })
+    assert.equal((await done).event, decision === 'skip' ? 'run_completed' : 'run_failed')
+    assert.equal(record.status, decision === 'skip' ? 'completed' : 'failed')
+    if (decision === 'skip') assert.equal(record.subtasks[0].status, 'skipped')
+    assert.equal(sm.created.length, 2, 'one architect and no replacement worker')
+    assert.equal(probes, 0)
+    assert.deepEqual(gitOps.calls, [], 'no branch setup, auto-commit, integration or removal')
+  })
+}
+
 for (const failure of ['missing worktree', 'branch creation']) {
   test(`implement attempt: ${failure} failure on replacement escalates before briefing and permits a fresh retry`, async (t) => {
     const { mgr, sm, gitOps, record, start, calls } = attemptHarness(t, redelegateOnce('result_review'))
+    gitOps.requiresHostGit = false // the in-memory adapter can complete the handoff
     const spawn = sm.createSession.bind(sm)
     sm.createSession = (opts) => {
       const id = spawn(opts)
@@ -556,6 +755,7 @@ for (const failure of ['missing worktree', 'branch creation']) {
     assert.deepEqual(calls('mergeNoFf'), [], 'never integrate the rejected first branch on setup failure')
     assert.equal(event, 'gate_opened')
     assert.equal(payload.gate.kind, 'escalation')
+    assert.equal(payload.gate.handoffUnsupported, undefined)
     const replacement = sm.created[2].session
     assert.equal(replacement.destroyed, true)
     assert.deepEqual(replacement.sends, [])
