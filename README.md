@@ -347,7 +347,7 @@ This binds the server locally and prints a **token-gated dashboard URL**. With `
 
 Download the latest MSI from the [Releases page](https://github.com/blamechris/chroxy/releases/latest) and double-click to install. WebView2 is preinstalled on Windows 11; on Windows 10, install it once from https://developer.microsoft.com/microsoft-edge/webview2/.
 
-**Prerequisite — Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support.** The MSI bundles the Chroxy server but **not** a Node runtime, so the tray launches the server with your **system Node** (discovered from `%ProgramFiles%\nodejs`, nvm-windows, or `PATH`). Install it first — `winget install OpenJS.NodeJS.LTS` — otherwise the tray window opens but the server won't start (the in-app hint points to nodejs.org / nvm-windows). Install Node.js 22.13 or later in the 22 line, or 23.4 or later, then use the tray's Start/Restart.
+**Prerequisite — Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support.** The MSI bundles the Chroxy server but **not** a Node runtime, so the tray launches the server with your **system Node** (discovered from `%ProgramFiles%\nodejs`, nvm-windows, or `PATH`). Install it first — `winget install OpenJS.NodeJS.LTS` — otherwise the tray window opens but the server won't start. The app names each Node.js it refuses and why. Install Node.js 22.13 or later in the 22 line, or 23.4 or later, then use the tray's Start/Restart.
 
 ### Desktop tray app — build from source
 

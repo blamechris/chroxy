@@ -41,6 +41,14 @@ fn fn_body(src: &str, name: &str) -> String {
     squash(&rest[..end])
 }
 
+fn method_body(src: &str, name: &str) -> String {
+    let header = format!("fn {}(", name);
+    let start = src.find(&header).expect("method header");
+    let rest = &src[start..];
+    let end = rest.find("\n    }\n").expect("method closing brace");
+    squash(&rest[..end])
+}
+
 /// The top-level, whitespace-squashed arguments of the call that `src` starts at.
 fn call_args(src: &str) -> Vec<String> {
     let call = balanced_call(src);
@@ -93,7 +101,7 @@ fn every_user_entry_point_starts_as_user() {
     assert!(!checked.contains("StartOrigin::Launch"), "handle_start_checked must never start as Launch");
 
     let restart = fn_body(&lib, "restart_own_server");
-    assert!(restart.contains("mgr.restart(StartOrigin::User)"), "restart_own_server must restart as User");
+    assert!(restart.contains("m.restart(StartOrigin::User)"), "restart_own_server must restart as User");
     assert!(!restart.contains("StartOrigin::Launch"), "restart_own_server must never restart as Launch");
 }
 
@@ -498,7 +506,7 @@ fn the_under_lock_backstop_probes_once_and_cannot_sleep() {
         let rest = &server[from..];
         squash(&rest[..rest.find(end).unwrap_or_else(|| panic!("no end after {}", start))])
     };
-    let prep = slice("fn prepare_port_with(", "\n}\n");
+    let prep = slice("fn prepare_port_validated(", "\n}\n");
     assert!(prep.contains("probe_service_daemon("), "the backstop must use the single-probe method");
     assert!(!prep.contains("await_service") && !prep.contains("sleep") && !prep.contains("poll_until_chroxy"), "the backstop must not wait");
     let real = slice("    fn probe_service_daemon(&self, port: u16) -> PortState {\n        tray_state", "\n    }\n");
@@ -550,7 +558,7 @@ fn the_detector_itself_is_what_reaches_every_decision() {
         restart.contains("if tray_state::restart_plan(&service) == tray_state::RestartPlan::HandOffToService {"),
         "the restart plan must drive the branch (not a constant or a bare condition)"
     );
-    assert!(restart.find("restart_plan(").unwrap() < restart.find("mgr.restart(StartOrigin::User)").unwrap());
+    assert!(restart.find("restart_plan(").unwrap() < restart.find("m.restart(StartOrigin::User)").unwrap());
     assert!(restart.contains("stop_for_service_handoff()"));
 }
 
@@ -573,11 +581,77 @@ fn the_start_reads_tunnel_and_host_leniently_and_before_settling_the_port() {
     // #8890: an unrelated bad field must not hide tunnel/host, and an unreadable
     // config.json refuses the start before anything is adopted, reaped or spawned.
     let server = squash(&read("src/server.rs"));
-    let start = server.find("fn start_server_process(").expect("start_server_process");
+    let start = server.find("fn start_server_process_with(").expect("start_server_process_with");
     let body = &server[start..];
-    let read_at = body.find("self.apply_launch_overrides(config::load_launch_overrides())?;").expect("the lenient read must refuse on Err");
-    let settle_at = body.find("self.settle_port(").expect("settle_port");
+    let selection = method_body(&read("src/server.rs"), "select_and_probe_until");
+    assert!(selection.contains("manager.apply_launch_overrides(config::load_launch_overrides())?;"), "invalid config must refuse before runtime selection");
+    let read_at = body.find("match &selection").expect("reuse the already checked selection");
+    let settle_at = body.find("self.start_selected_with(").expect("validated port preparation");
     assert!(read_at < settle_at, "the config read must come before the port is settled");
     let lib = read("src/lib.rs");
     assert!(fn_body(&lib, "handle_start").contains("cloudflared_missing_notice("), "the cloudflared notice must say who chose the tunnel");
+}
+
+#[test]
+fn refused_auto_restart_keeps_observing_a_live_child_without_retry_or_disconnect() {
+    let lib = read("src/lib.rs");
+    let body = fn_body(&lib, "handle_start");
+    let error = body.find("(ServerStatus::Error(ref message), _) => {").expect("idle error branch");
+    let rest = &body[error..];
+    let end = rest.find("(ServerStatus::Running, _) =>").expect("recovery branch");
+    let idle = &rest[..end];
+    assert!(idle.contains("if live { update_menu_state(&app_handle, MenuState::Unresponsive); continue;"), "retained children must remain under observation");
+    assert!(idle.contains("if !live { mgr.release_for_service(); }"), "a dead retained child must retire its health monitor and pid record");
+    assert!(!idle.contains("try_auto_restart(") && !idle.contains("signal_auto_restart("), "refused runtime must not retry while unhealthy");
+    assert!(idle.find("continue;").unwrap() < idle.find("window::emit_server_error(").expect("dead child error"), "live child must not disconnect the dashboard");
+    assert!(body.find("mgr.try_auto_restart(StartOrigin::Launch)").unwrap() < body.find("window::emit_server_restarting(").unwrap(), "restart progress must wait for a validated spawn");
+    assert!(fn_body(&lib, "app_server_active").contains("mgr.has_live_child()"), "the watcher must not treat a retained child as external");
+}
+
+#[test]
+fn live_failure_routes_and_node_settings_are_wired_at_app_boundaries() {
+    let lib = read("src/lib.rs");
+    for (name, expected) in [("handle_start", 3), ("restart_own_server", 1)] {
+        let body = fn_body(&lib, name);
+        assert_eq!(body.matches("report_server_failure(").count(), expected, "{name}: failures must use the tested live-child route");
+        for (at, _) in body.match_indices("report_server_failure(") {
+            assert_eq!(call_args(&body[at..]).last().map(String::as_str), Some("live"), "{name}: route must use observed child liveness");
+        }
+    }
+    let restart = fn_body(&lib, "restart_own_server");
+    let deps = fn_body(&lib, "check_dependencies_blocking");
+    for body in [&restart, &deps] {
+        assert!(body.contains("with_node_path(node_path.as_deref(),"), "settings must reach the tested Node selection path");
+    }
+    let server = read("src/server.rs");
+    let start = method_body(&server, "start_server_process_with");
+    assert!(!start.contains("resolve_cli_js"), "selection failures must not start a fresh CLI lookup");
+    let resolve = method_body(&server, "resolve_cli_js_until");
+    assert!(resolve.contains("runtime_probe::run_lookup(Command::new(which_cmd).arg(\"chroxy\"), until)"), "CLI lookup must use the tested shared deadline");
+}
+
+#[test]
+fn only_explicit_start_and_restart_monitors_hand_off_not_running_observations() {
+    let lib = read("src/lib.rs");
+    let start = fn_body(&lib, "handle_start");
+    assert_eq!(start.matches("monitor_startup(").count(), 2, "only the initial start and a spawned auto-restart own a handoff");
+    let running = start.find("(ServerStatus::Running, _) => {").expect("Running arm");
+    let rest = &start[running..];
+    let end = rest.find("_ => {}").expect("end of Running arm");
+    assert!(!rest[..end].contains("monitor_startup("), "health recovery must never reload an existing dashboard");
+    assert!(!start.contains("let mut ready"), "readiness must not be tracked independently of the waiting page");
+    assert!(!start.contains("reset_restart_count("), "a first healthy answer is not a stable recovery");
+    let restart = fn_body(&lib, "restart_own_server");
+    assert_eq!(restart.matches("monitor_startup(").count(), 1, "one startup monitor for user restart");
+    let watcher = fn_body(&lib, "observe_owned_recovery");
+    assert!(watcher.contains("watch_owned_recovery("), "late recovery must use the waiting-page watcher");
+}
+
+#[test]
+fn watcher_reconciles_child_exit_before_treating_status_as_active() {
+    let lib = read("src/lib.rs");
+    let active = fn_body(&lib, "app_server_active");
+    assert!(pos(&active, "mgr.has_live_child()") < pos(&active, "status_is_active("), "a late healthy response must not short-circuit the dead-child release");
+    let observer = fn_body(&lib, "observe_owned_recovery");
+    assert!(observer.contains("window::awaiting_daemon()") && observer.contains("main_window_on_app_page(app)"), "late handoff requires a waiting app page");
 }
