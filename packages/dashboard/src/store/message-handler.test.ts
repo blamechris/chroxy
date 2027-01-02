@@ -1823,9 +1823,43 @@ describe('dashboard message-handler dispatch', () => {
         handleMessage(prompt({ tool: 'Bash' }), ctx() as any)
         expect(onTrustPrompt).not.toHaveBeenCalled()
         handleMessage(prompt(), ctx() as any)
-        expect(onTrustPrompt).toHaveBeenCalledExactlyOnceWith(true)
+        expect(onTrustPrompt).toHaveBeenCalledExactlyOnceWith('asking')
         handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'trust-1', decision: 'allow' }, ctx() as any)
-        expect(onTrustPrompt).toHaveBeenLastCalledWith(false)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('answered')
+      })
+
+      it('no longer points at a list "below", since the message shows in a dialog too', () => {
+        for (const message of [MCP_SERVER_OP_TIMEOUT_MESSAGE, MCP_SERVER_OP_EVICTED_MESSAGE]) {
+          expect(message).toContain('check the server list')
+          expect(message).not.toContain('below')
+        }
+      })
+
+      it('does not time an add out while an older MCP prompt is unanswered', () => {
+        vi.useFakeTimers()
+        // Already in the transcript when the add is sent.
+        handleMessage(prompt({ requestId: 'older', input: { mcpServer: { name: 'other' } } }), ctx() as any)
+        const cb = vi.fn()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb, onTrustPrompt)
+        expect(onTrustPrompt).toHaveBeenCalledExactlyOnceWith('behind')
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS * 2)
+        expect(cb).not.toHaveBeenCalled()
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'older', decision: 'allow' }, ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('answered')
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
+      })
+
+      it('an older prompt for another tool does not hold an add', () => {
+        vi.useFakeTimers()
+        handleMessage(prompt({ requestId: 'older', tool: 'Bash' }), ctx() as any)
+        const cb = vi.fn()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb, onTrustPrompt)
+        expect(onTrustPrompt).not.toHaveBeenCalled()
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).toHaveBeenCalledTimes(1)
       })
 
       it('gives the daemon 15 seconds to reply after the matching prompt resolves', () => {

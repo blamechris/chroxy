@@ -295,7 +295,7 @@ describe('AddMcpServerForm success confirmation has no phantom result (#6999)', 
     fireEvent.click(screen.getByTestId('add-mcp-server-submit'));
     const callback = mockAddMcpServer.mock.calls[0]![3] as (r: { ok: boolean; code?: string; message?: string }) => void;
     act(() => {
-      callback({ ok: false, code: 'TIMEOUT', message: 'No response from the daemon — check the server list below; the request may still complete.' });
+      callback({ ok: false, code: 'TIMEOUT', message: 'No response from the daemon — check the server list; the request may still complete.' });
     });
     const submit = screen.getByTestId('add-mcp-server-submit') as HTMLButtonElement;
     expect(submit.disabled).toBe(false);
@@ -365,57 +365,116 @@ describe('AddMcpServerForm dialog (#10407)', () => {
     expect(value('add-mcp-server-env')).toBe('API_KEY=x');
   });
 
+  type Wait = 'behind' | 'asking' | 'answered';
+  const prompt = (wait: Wait) => {
+    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (w: Wait) => void;
+    act(() => { onTrustPrompt(wait); });
+  };
+  const opener = () => screen.getByTestId('add-mcp-server-open') as HTMLButtonElement;
+
   it('steps aside for the Allow/Deny prompt, so the chat is not covered', () => {
     openForm();
     fillAndSubmit();
-    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
-    act(() => { onTrustPrompt(true); });
+    prompt('asking');
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByRole('status').textContent).toBe('Choose Allow or Deny in the chat to finish adding filesystem.');
     // Answered, but the daemon has not replied yet: stop asking.
-    act(() => { onTrustPrompt(false); });
+    prompt('answered');
     expect(screen.getByRole('status').textContent).toBe('Adding filesystem…');
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('comes back with the refusal and the typed values if the prompt is denied', () => {
+  it('cannot be brought back over the prompt while it waits', () => {
+    openForm();
+    fillAndSubmit();
+    for (const wait of ['behind', 'asking', 'answered'] as const) {
+      prompt(wait);
+      expect(opener().disabled).toBe(true);
+      fireEvent.click(opener());
+      expect(screen.queryByRole('dialog')).toBeNull();
+    }
+  });
+
+  it('waits behind an older request with its own line, until this add is asked about', () => {
+    openForm();
+    fillAndSubmit();
+    prompt('behind');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('status').textContent)
+      .toBe('Answer the waiting request in the chat first. Then filesystem can be added.');
+    prompt('asking');
+    expect(screen.getByRole('status').textContent).toBe('Choose Allow or Deny in the chat to finish adding filesystem.');
+  });
+
+  it.each([
+    'Spawning was denied.',
+    'No response from the daemon — check the server list; the request may still complete.',
+  ])('shows "%s" in the sidebar without reopening or taking focus', (message) => {
+    render(<><input data-testid="chat-box" /><AddMcpServerForm /></>);
+    fireEvent.click(opener());
+    const callback = fillAndSubmit();
+    prompt('asking');
+    screen.getByTestId('chat-box').focus();
+    act(() => { callback({ ok: false, message }); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId('chat-box'));
+    expect(screen.getByRole('alert').textContent).toBe(message);
+    expect(screen.queryByTestId('add-mcp-server-waiting')).toBeNull();
+    expect(opener().disabled).toBe(false);
+  });
+
+  it('the button reopens it with the values and the error, and Cancel drops both', () => {
     openForm();
     const callback = fillAndSubmit();
-    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
-    act(() => { onTrustPrompt(true); });
+    prompt('asking');
     act(() => { callback({ ok: false, message: 'Spawning was denied.' }); });
-    expect(screen.getByRole('dialog')).toBeTruthy();
-    expect(screen.getByRole('alert').textContent).toBe('Spawning was denied.');
+    fireEvent.click(opener());
+    const alert = screen.getByRole('alert');
+    expect(screen.getByRole('dialog').contains(alert)).toBe(true);
+    expect(alert.textContent).toBe('Spawning was denied.');
     expect(value('add-mcp-server-env')).toBe('API_KEY=x');
-    expect(screen.queryByTestId('add-mcp-server-waiting')).toBeNull();
+    fireEvent.click(screen.getByTestId('add-mcp-server-cancel'));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('returns focus to "+ Add server" when closed after having been aside', () => {
+    openForm();
+    const callback = fillAndSubmit();
+    prompt('asking');
+    act(() => { callback({ ok: false, message: 'Spawning was denied.' }); });
+    opener().focus();
+    fireEvent.click(opener());
+    expect(document.activeElement).not.toBe(opener());
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(document.activeElement).toBe(screen.getByTestId('add-mcp-server-open'));
+    expect(document.activeElement).toBe(opener());
   });
 
   it('stays closed and clears if the prompt is allowed', () => {
     openForm();
     const callback = fillAndSubmit();
-    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
-    act(() => { onTrustPrompt(true); });
+    prompt('asking');
     act(() => { callback({ ok: true }); });
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByTestId('add-mcp-server-waiting')).toBeNull();
-    fireEvent.click(screen.getByTestId('add-mcp-server-open'));
+    fireEvent.click(opener());
     expect(value('add-mcp-server-env')).toBe('');
   });
 
-  it('a late prompt or reply for a cancelled add leaves the next form alone', () => {
+  it.each(['Cancel', 'Escape'])('%s clears the Env and Headers values', (how) => {
     openForm();
-    const callback = fillAndSubmit();
-    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
-    fireEvent.click(screen.getByTestId('add-mcp-server-cancel'));
-    fireEvent.click(screen.getByTestId('add-mcp-server-open'));
-    type('add-mcp-server-name', 'second');
-    act(() => { onTrustPrompt(true); });
-    expect(screen.getByRole('dialog')).toBeTruthy();
-    act(() => { callback({ ok: true }); });
-    expect(value('add-mcp-server-name')).toBe('second');
-    expect((screen.getByTestId('add-mcp-server-submit') as HTMLButtonElement).textContent).toBe('Add server');
+    const dismiss = () => {
+      if (how === 'Cancel') fireEvent.click(screen.getByTestId('add-mcp-server-cancel'));
+      else fireEvent.keyDown(document, { key: 'Escape' });
+      fireEvent.click(opener());
+    };
+    type('add-mcp-server-env', 'API_KEY=x');
+    dismiss();
+    expect(value('add-mcp-server-env')).toBe('');
+    fireEvent.click(screen.getByTestId('add-mcp-server-transport-remote'));
+    type('add-mcp-server-headers', 'Authorization=x');
+    dismiss();
+    fireEvent.click(screen.getByTestId('add-mcp-server-transport-remote'));
+    expect(value('add-mcp-server-headers')).toBe('');
   });
 
   // jsdom has no layout, so pin the CSS that keeps the footer in view.

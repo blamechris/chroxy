@@ -13,8 +13,13 @@
   cursor: pointer;
 }
 
-.add-mcp-server-open:hover {
+.add-mcp-server-open:not(:disabled):hover {
   filter: brightness(1.15);
+}
+
+.add-mcp-server-open:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* The box fits the window; only .add-mcp-server-body scrolls, so the error and

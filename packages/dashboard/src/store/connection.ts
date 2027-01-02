@@ -155,6 +155,7 @@ import {
   clearPendingThinkingLevelReverts,
   clearPendingPermissionModeReverts,
   sendMcpServerOp,
+  type McpTrustWait,
   clearPendingMcpServerOps,
   beginTranscriptFetch,
   endTranscriptFetch,
@@ -5292,7 +5293,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     config: McpServerConfigInput,
     scope: McpConfigScope,
     callback: (result: McpServerOpResult) => void,
-    onTrustPrompt?: (asking: boolean) => void,
+    onTrustPrompt?: (wait: McpTrustWait) => void,
   ) => {
     const { socket, activeSessionId } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN || !activeSessionId) {

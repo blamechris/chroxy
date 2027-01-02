@@ -7,7 +7,9 @@
  *   them, so a refusal and "Add server" are always in view.
  * - The daemon asks Allow/Deny in the chat before it saves a new server, and
  *   a dialog would cover that prompt. So the dialog steps aside while the
- *   daemon waits, and comes back (values kept) if the add is then refused.
+ *   daemon waits. It never reopens by itself (that would take focus from
+ *   whatever the user moved on to): a refusal shows under "+ Add server", and
+ *   the button brings the form back with the values and the error.
  * - Client-side validation (mcp-server-validation.ts) mirrors the server's
  *   actual rules (name charset, no `__`, reserved keys, ambiguous
  *   command+url) for a fast, clear error before the round-trip — the server
@@ -101,19 +103,12 @@ export function AddMcpServerForm() {
     return () => { mountedRef.current = false; };
   }, []);
 
-  const openerRef = useRef<HTMLButtonElement>(null);
-  // Set while the dialog is out of the way for the chat's Allow/Deny prompt:
-  // 'asking' until it is answered, then 'adding' until the daemon replies.
-  const [aside, setAside] = useState<'asking' | 'adding' | null>(null);
-  const asideRef = useRef(false);
+  // Set while the dialog is out of the way for a chat prompt: 'behind' an older
+  // request, 'asking' about this add, then 'adding' until the daemon replies.
+  const [aside, setAside] = useState<'behind' | 'asking' | 'adding' | null>(null);
   // Goes up when the form is cancelled, so a late prompt or reply for the
   // cancelled add can't touch a form opened after it.
   const attemptRef = useRef(0);
-  const moveAside = (next: 'asking' | 'adding' | null) => {
-    asideRef.current = next !== null;
-    setAside(next);
-  };
-
   const disabled = forbiddenNonPrimary;
 
   const resetFields = () => {
@@ -169,27 +164,21 @@ export function AddMcpServerForm() {
     addMcpServer(fields.name.trim(), built.config, scope, (result: McpServerOpResult) => {
       if (!mountedRef.current || attempt !== attemptRef.current) return;
       setSubmitting(false);
-      const cameAside = asideRef.current;
-      moveAside(null);
+      setAside(null);
       if (result.ok) {
         resetFields();
         setOpen(false);
         return;
       }
       setError(result.message || 'Failed to add MCP server.');
-      if (cameAside) {
-        // The dialog returns focus here when it next closes.
-        openerRef.current?.focus();
-        setOpen(true);
-      }
-    }, (asking: boolean) => {
+    }, (wait) => {
       if (!mountedRef.current || attempt !== attemptRef.current) return;
-      if (asking) {
-        moveAside('asking');
-        setOpen(false);
-      } else if (asideRef.current) {
-        moveAside('adding');
+      if (wait === 'answered') {
+        setAside((current) => current && 'adding');
+        return;
       }
+      setAside(wait);
+      setOpen(false);
     });
   };
 
@@ -198,7 +187,7 @@ export function AddMcpServerForm() {
   const close = () => {
     attemptRef.current += 1;
     setSubmitting(false);
-    moveAside(null);
+    setAside(null);
     resetFields();
     setError(null);
     setOpen(false);
@@ -207,7 +196,6 @@ export function AddMcpServerForm() {
   return (
     <>
       <button
-        ref={openerRef}
         type="button"
         className="add-mcp-server-open"
         data-testid="add-mcp-server-open"
@@ -218,18 +206,24 @@ export function AddMcpServerForm() {
         // before submitting" without hiding the affordance.
         title={forbiddenNonPrimary ? 'Requires the primary API token — click to see why' : undefined}
         // Stays mounted behind the dialog so focus can return to it on close.
-        onClick={() => {
-          moveAside(null);
-          setOpen(true);
-        }}
+        // Disabled while aside: the dialog would cover the prompt again.
+        disabled={aside !== null}
+        onClick={() => setOpen(true)}
       >
         + Add server
       </button>
       {aside && (
         <p className="add-mcp-server-notice" data-testid="add-mcp-server-waiting" role="status">
-          {aside === 'asking'
-            ? `Choose Allow or Deny in the chat to finish adding ${fields.name.trim()}.`
-            : `Adding ${fields.name.trim()}…`}
+          {aside === 'behind' && `Answer the waiting request in the chat first. Then ${fields.name.trim()} can be added.`}
+          {aside === 'asking' && `Choose Allow or Deny in the chat to finish adding ${fields.name.trim()}.`}
+          {aside === 'adding' && `Adding ${fields.name.trim()}…`}
+        </p>
+      )}
+      {/* Only a reply that came while the dialog was aside leaves an error with
+          the dialog closed; Cancel clears it. */}
+      {!open && error && (
+        <p className="add-mcp-server-error" data-testid="add-mcp-server-error" role="alert">
+          {error}
         </p>
       )}
       <Modal
