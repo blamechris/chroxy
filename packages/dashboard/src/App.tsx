@@ -1779,15 +1779,18 @@ export function App() {
 
   const getSessionVisualStatus = useCallback((session: SessionInfo): SessionStatus => {
     const state = sessionStates[session.sessionId]
+    const check = state?.tabIdleCheck
+    const idleStream = session.sessionId !== activeSessionId && state?.isIdle && check?.confirmed &&
+      check.createdAt === session.createdAt && check.streamId === state.streamingMessageId
     return deriveSessionVisualStatus({
       isBusy: session.isBusy,
       isIdle: state?.isIdle,
-      streamingMessageId: state?.streamingMessageId,
+      streamingMessageId: idleStream ? null : state?.streamingMessageId,
       activeAgentCount: state?.activeAgents.length ?? 0,
       lastActivityAt: session.lastActivityAt ?? session.createdAt,
       now: sessionActivityNow,
     })
-  }, [sessionStates, sessionActivityNow])
+  }, [sessionStates, sessionActivityNow, activeSessionId])
 
   // #5560 — the three user-defined ordering overlays (SessionBar tab order
   // #4831; sidebar repo + per-repo session orders #4832) plus their

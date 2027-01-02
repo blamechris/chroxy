@@ -2824,6 +2824,10 @@ function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: M
     const sessionStates = { ...state.sessionStates };
     if (!sessionStates[sessionId]) {
       sessionStates[sessionId] = createEmptySessionState();
+    } else if (sessionStates[sessionId].tabIdleCheck) {
+      // Opening the tab starts a normal foreground refresh. A check from
+      // its last background visit must not settle against that refresh.
+      sessionStates[sessionId] = { ...sessionStates[sessionId], tabIdleCheck: undefined };
     }
     // Update conversationId if provided
     if (switchConvId) {
@@ -5101,6 +5105,51 @@ const HANDLERS: Record<string, Handler> = {
 // handleMessage — main message dispatch
 // ---------------------------------------------------------------------------
 
+// #10421: a restored tab can miss stream_end when it loses focus. An idle
+// broadcast has no turn ID. Ask for a snapshot taken AFTER observing the
+// conflict, with at most one outstanding check for that stream. The request
+// neither subscribes nor replays history.
+const TAB_IDLE_PREFIX = 'tab-idle';
+
+function noteLiveTurn(id: string): void {
+  _liveTurnSessions.add(id);
+  // Even a reused message ID cannot inherit an earlier idle observation.
+  if (getStore().getState().sessionStates[id]?.tabIdleCheck) {
+    updateSession(id, () => ({ tabIdleCheck: undefined }));
+  }
+}
+
+function checkBackgroundStream(socket: WebSocket, id: string): void {
+  const state = getStore().getState();
+  const session = state.sessionStates[id];
+  const streamId = session?.streamingMessageId;
+  if (!streamId || streamId === 'pending' || !session.isIdle || !state.activeSessionId || id === state.activeSessionId ||
+      socket !== state.socket || socket.readyState !== WebSocket.OPEN || isSessionReplaying(id) ||
+      state.serverCapabilities?.sessionRosterRequestIdV1 !== true ||
+      (session.tabIdleCheck?.streamId === streamId && session.tabIdleCheck.attempt === connectionAttemptId)) return;
+  const createdAt = state.sessions.find(row => row.sessionId === id)?.createdAt;
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return;
+  const requestId = nextMessageId(TAB_IDLE_PREFIX);
+  if (wsSend(socket, { type: 'list_sessions', requestId })) {
+    updateSession(id, () => ({ tabIdleCheck: { streamId, requestId, createdAt, attempt: connectionAttemptId, confirmed: false } }));
+  }
+}
+
+function confirmBackgroundIdle(socket: WebSocket, requestId: string, rows: unknown): void {
+  const state = getStore().getState();
+  if (socket !== state.socket || !Array.isArray(rows)) return;
+  for (const [id, session] of Object.entries(state.sessionStates)) {
+    const check = session.tabIdleCheck;
+    if (!check || check.requestId !== requestId || check.confirmed || check.attempt !== connectionAttemptId) continue;
+    const row = rows.find(r => r?.sessionId === id);
+    const idle = row?.isBusy === false && row.createdAt === check.createdAt &&
+      id !== state.activeSessionId && session.streamingMessageId === check.streamId &&
+      session.isIdle && !isSessionReplaying(id);
+    updateSession(id, () => ({ tabIdleCheck: idle ? { ...check, confirmed: true } : undefined }));
+    return;
+  }
+}
+
 /**
  * Handles a parsed WebSocket message. Extracted from the socket.onmessage
  * closure so it can be tested directly with raw JSON payloads.
@@ -5112,6 +5161,13 @@ const HANDLERS: Record<string, Handler> = {
 const inputStatusRecoveries = new WeakMap<WebSocket, InputStatusRecovery>();
 
 export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, encryptedFrame = false): void {
+  // A delayed check must never replace the roster or trigger input recovery.
+  if (isWireMessage(raw) && raw.type === 'session_list' && typeof raw.requestId === 'string' &&
+      raw.requestId.startsWith(TAB_IDLE_PREFIX + '-')) {
+    const socket = (ctxOverride ?? _connectionContext)?.socket;
+    if (socket) confirmBackgroundIdle(socket, raw.requestId, raw.sessions);
+    return;
+  }
   // #7519 — one dispatched frame, one provenance scope. Every append the frame
   // causes (through ANY handler, including ones added later) is recorded by
   // `updateSession`'s observation hook against this frame's `historySeq`, so the
@@ -5128,6 +5184,10 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
     dispatchFrame(raw, ctxOverride, encryptedFrame);
     const ctx = ctxOverride ?? _connectionContext;
     if (ctx?.socket && isWireMessage(raw)) {
+      if (raw.type === 'session_activity' && raw.isBusy === false && typeof raw.sessionId === 'string' &&
+          raw.replayed !== true && typeof raw.historySeq !== 'number') {
+        checkBackgroundStream(ctx.socket, raw.sessionId);
+      }
       let recovery = inputStatusRecoveries.get(ctx.socket);
       if (!recovery) {
         recovery = new InputStatusRecovery();
@@ -5214,14 +5274,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     // Deliberately NOT gated on replay state or session existence (mirrors the app):
     // live frames interleave with a session's history replay, and the replay stamp
     // above already excludes replayed ones. The result handler gates on the session.
-    if (liveId) _liveTurnSessions.add(liveId);
+    if (liveId) noteLiveTurn(liveId);
   }
   // A client that connects mid-turn may see no live frame before the result (the
   // turn so far arrives as replay); the snapshot says the session is busy.
   if (msg.type === 'session_list' && Array.isArray(msg.sessions)) {
     for (const entry of msg.sessions as Array<Record<string, unknown>>) {
       if (entry && entry.isBusy === true && typeof entry.sessionId === 'string') {
-        _liveTurnSessions.add(entry.sessionId);
+        noteLiveTurn(entry.sessionId);
       }
     }
   }

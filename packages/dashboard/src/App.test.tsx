@@ -7098,6 +7098,173 @@ describe('sidebar cost badge: live usage over snapshot (#7801)', () => {
   })
 })
 
+describe('#10421 background tab status', () => {
+  async function withTabs(run: (tabs: {
+    frame: (msg: Record<string, unknown>) => void
+    switchTo: (id: string) => void
+    working: () => boolean
+    text: () => string[]
+    notices: () => string[]
+    queries: () => string[]
+  }) => void, supported = true) {
+    const { useConnectionStore: store } = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+    const { _testMessageHandler, resetReplayFlags, clearDeltaBuffers } = await import('./store/message-handler')
+    const initial = store.getState()
+    const sent: { type: string; requestId: string }[] = []
+    const socket = { readyState: WebSocket.OPEN, send: (data: string) => sent.push(JSON.parse(data)) } as unknown as WebSocket
+    vi.useFakeTimers()
+    store.setState({
+      socket, connectionPhase: 'connected', sessions: [], activeSessionId: null, sessionStates: {},
+      serverCapabilities: { sessionRosterRequestIdV1: supported }, sessionNotifications: [],
+      fetchCustomAgents: vi.fn(), fetchSlashCommands: vi.fn(),
+    })
+    _testMessageHandler.setContext({ url: 'wss://example.invalid', token: '', isReconnect: false, silent: false, socket })
+    const frame = (msg: Record<string, unknown>) =>
+      _testMessageHandler.handle(msg.type === 'session_list' ? msg : { sessionId: 'A', ...msg })
+    const switchTo = (id: string) => {
+      expect(store.getState().switchSession(id)).toBe(true)
+      expect(sent[sent.length - 1]).toMatchObject({ type: 'switch_session', sessionId: id })
+      frame({ type: 'session_switched', sessionId: id })
+    }
+    const view = render(<App />)
+    try {
+      frame(roster())
+      frame({ type: 'session_switched' }) // connect restores A without a switch request
+      run({
+        frame, switchTo,
+        working: () => {
+          const { sessions, sessionStates, activeSessionId } = store.getState()
+          stateOverrides = { connectionPhase: 'connected', sessions, sessionStates, activeSessionId }
+          view.rerender(<App />)
+          const dot = within(screen.getByTestId('session-tab-A')).getByTestId('status-dot')
+          const busy = dot.classList.contains('status-working')
+          expect(dot).toHaveAttribute('aria-label', expect.stringContaining(busy ? 'Session working' : 'Session idle'))
+          return busy
+        },
+        text: () => store.getState().sessionStates.A!.messages.map(m => m.content),
+        notices: () => store.getState().sessionNotifications.filter(n => n.eventType === 'completed').map(n => n.message),
+        queries: () => sent.filter(m => m.type === 'list_sessions').map(m => m.requestId),
+      })
+      expect(sent.some(m => m.type === 'subscribe_sessions')).toBe(false)
+    } finally {
+      view.unmount()
+      clearDeltaBuffers()
+      resetReplayFlags()
+      _testMessageHandler.clearContext()
+      store.setState(initial, true)
+      vi.useRealTimers()
+    }
+  }
+
+  function roster(requestId?: string, busy = false) {
+    return { type: 'session_list', requestId, sessions: ['A', 'B'].map(sessionId => ({
+      sessionId, name: sessionId, provider: 'claude-sdk', cwd: '/project', createdAt: 1, lastActivityAt: Date.now(),
+      isBusy: sessionId === 'A' && busy,
+    })) }
+  }
+
+  function stream(frame: (msg: Record<string, unknown>) => void) {
+    frame({ type: 'session_activity', isBusy: true, lastCost: null })
+    frame({ type: 'stream_start', messageId: 'm' })
+    frame({ type: 'stream_delta', messageId: 'm', delta: 'part' })
+    act(() => { vi.advanceTimersByTime(500) })
+  }
+
+  it.each([false, true])('shows idle without losing text (explicit switch to A: %s)', async explicit => {
+    await withTabs(({ frame, switchTo, working, text, notices, queries }) => {
+      if (explicit) { switchTo('B'); switchTo('A') }
+      stream(frame)
+      switchTo('B')
+      expect(working()).toBe(true)
+      if (explicit) {
+        frame({ type: 'stream_delta', messageId: 'm', delta: ' two' })
+        frame({ type: 'stream_end', messageId: 'm' })
+      }
+      frame({ type: 'session_activity', isBusy: false, lastCost: null })
+      if (explicit) {
+        frame({ type: 'result' })
+        frame({ type: 'agent_idle' })
+      }
+      frame(roster())
+      if (!explicit) {
+        expect(working()).toBe(true) // unsolicited idle does not identify a stream
+        frame({ type: 'session_activity', isBusy: false, lastCost: null })
+        frame(roster(queries()[0]))
+      }
+      expect(working()).toBe(false)
+      expect(queries()).toHaveLength(explicit ? 0 : 1)
+      expect(text()).toEqual([explicit ? 'part two' : 'part'])
+      expect(notices()).toEqual(explicit ? ['Task completed'] : [])
+      switchTo('A')
+      frame({ type: 'history_replay_start', fullHistory: true, latestSeq: 2 })
+      frame({ type: 'message', messageType: 'response', messageId: 'm', content: 'part two', historySeq: 1, timestamp: 1 })
+      frame({ type: 'result', historySeq: 2, replayed: true })
+      frame({ type: 'agent_idle' })
+      frame({ type: 'history_replay_end', latestSeq: 2 })
+      expect(text()).toEqual(['part two'])
+      expect(working()).toBe(false)
+      expect(notices()).toHaveLength(explicit ? 1 : 0)
+    })
+  })
+
+  it('ignores a delayed idle reply across new work, even with a reused message ID', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      const [old] = queries()
+      expect(old).toEqual(expect.any(String))
+      stream(frame)
+      frame({ type: 'session_activity', isBusy: false }) // stale unsolicited idle
+      frame(roster(old))
+      expect(working()).toBe(true)
+      expect(queries()).toHaveLength(2)
+      frame(roster(queries()[1], true))
+      frame(roster(queries()[1])) // duplicate after a busy answer
+      expect(working()).toBe(true)
+    })
+  })
+
+  it('retires confirmed idle when another live delta arrives on the same stream', async () => {
+    await withTabs(({ frame, switchTo, working, queries, text }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      frame(roster(queries()[0]))
+      expect(working()).toBe(false)
+      frame({ type: 'stream_delta', messageId: 'm', delta: ' more' })
+      frame(roster(queries()[0]))
+      act(() => { vi.advanceTimersByTime(500) })
+      expect(text()).toEqual(['part more'])
+      expect(working()).toBe(true)
+    })
+  })
+
+  it('does not reuse a delayed answer after reopening the tab', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      expect(queries()).toHaveLength(1)
+      switchTo('A')
+      switchTo('B')
+      frame(roster(queries()[0]))
+      expect(working()).toBe(true)
+    })
+  })
+
+  it('keeps the stream indicator when the server cannot correlate roster replies', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      frame(roster())
+      expect(queries()).toEqual([])
+      expect(working()).toBe(true)
+    }, false)
+  })
+})
+
 // #8706 — a `session_status` push lands only in sessionStates[id]; the list row
 // is unchanged until the next session_list. The rings and the header strip must
 // follow the pushed status at the App level (the store here is the static mock,
