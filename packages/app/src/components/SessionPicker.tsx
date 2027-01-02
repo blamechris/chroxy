@@ -27,6 +27,7 @@ import { HintPressable } from './HintPressable';
 import { getProviderInfo } from '../constants/providers';
 import { hapticMedium } from '../utils/haptics';
 import { isSessionBusy } from '../utils/sessionBusy';
+import { sessionDeleteWarning } from '../utils/sessionDeleteWarning';
 import { scrollEdges } from '../utils/sessionChromeLayout';
 
 /** Pulsing dot for busy sessions */
@@ -340,7 +341,7 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
     if (isCrashed) {
       Alert.alert(
         `${session.name} (crashed)`,
-        'This session has crashed and is no longer running.',
+        'This session has crashed and is no longer running.' + sessionDeleteWarning(session.worktree),
         [
           {
             text: 'Delete Crashed Session',
@@ -391,9 +392,7 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
             Alert.alert(
               'Delete Session',
               `Delete "${session.name}"? This will end the session on all connected devices.` +
-                (session.worktree
-                  ? '\n\nClosing can remove the working folder, including saved files. Before closing, copy any files you want to keep to a location outside that folder.'
-                  : ''),
+                sessionDeleteWarning(session.worktree),
               [
                 { text: 'Cancel', style: 'cancel' },
                 {

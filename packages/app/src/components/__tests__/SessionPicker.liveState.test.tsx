@@ -101,32 +101,43 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-it.each([false, true])('confirms deleting an Ollama session across devices (worktree=%s) (#10416)', (worktree) => {
+it.each([
+  { crashed: false, worktree: false },
+  { crashed: false, worktree: true },
+  { crashed: true, worktree: false },
+  { crashed: true, worktree: true },
+])('confirms deleting an Ollama session (crashed=$crashed, worktree=$worktree)', ({ crashed, worktree }) => {
   const destroySession = jest.fn();
   act(() => {
     store.setState({
-      sessions: [sess('s1'), { ...sess('s2'), provider: 'ollama', worktree }],
+      sessions: [{ ...sess('s1'), worktree: !worktree }, { ...sess('s2'), provider: 'ollama', worktree }],
       destroySession,
     });
   });
+  if (crashed) patchState('s2', { health: 'crashed' });
   const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
   try {
     act(() => { tab('s2').props.onLongPress(); });
-    const menu = alert.mock.calls[0]![2]!;
-    act(() => { menu.find(button => button.text === 'Delete')!.onPress!(); });
-    const [title, message, buttons] = alert.mock.calls[1]!;
-    expect(title).toBe('Delete Session');
-    expect(message).toBe('Delete "Name s2"? This will end the session on all connected devices.' +
-      (worktree
-        ? '\n\nClosing can remove the working folder, including saved files. Before closing, copy any files you want to keep to a location outside that folder.'
-        : ''));
+    if (!crashed) {
+      const menu = alert.mock.calls[0]![2]!;
+      act(() => { menu.find(button => button.text === 'Delete')!.onPress!(); });
+    }
+    const [title, message, buttons] = alert.mock.calls[crashed ? 0 : 1]!;
+    expect(title).toBe(crashed ? 'Name s2 (crashed)' : 'Delete Session');
+    const prompt = crashed
+      ? 'This session has crashed and is no longer running.'
+      : 'Delete "Name s2"? This will end the session on all connected devices.';
+    expect(message).toBe(prompt + (worktree
+      ? '\n\nOn older servers, deleting this session can remove its working folder, including saved files. Before deleting, copy any files you want to keep to a location outside that folder.'
+      : ''));
 
     const cancel = buttons!.find(button => button.text === 'Cancel')!;
     expect(cancel.style).toBe('cancel');
     act(() => { cancel.onPress?.(); });
     expect(destroySession).not.toHaveBeenCalled();
 
-    act(() => { buttons!.find(button => button.text === 'Delete')!.onPress!(); });
+    const action = crashed ? 'Delete Crashed Session' : 'Delete';
+    act(() => { buttons!.find(button => button.text === action)!.onPress!(); });
     expect(destroySession.mock.calls).toEqual([['s2']]);
   } finally {
     alert.mockRestore();
