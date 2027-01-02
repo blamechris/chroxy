@@ -32,6 +32,8 @@ const BUDGET_MS = 1_000
 const RETIME_MS = 200
 const RETIMES = 5
 const MAX_GROWTH = 11
+// Windows counts CPU time in steps of about 16 ms, so a time that reads 0 may be a whole step.
+const CLOCK_STEP_MS = 16
 // A wall-clock watchdog on purpose: a case stuck in a non-linear match holds the thread and
 // reports nothing, so only elapsed time can tell the parent to kill it. It bounds a held
 // thread; it is not a speed check (BUDGET_MS in CPU time is). The gap it times includes node
@@ -232,7 +234,7 @@ async function assertLinear(cases, time = timeCases) {
   check(cases, first, (ms) => Math.max(...ms) > BUDGET_MS)
   const retimed = cases.filter((_, i) => Math.max(...first[i]) > RETIME_MS)
   if (retimed.length === 0) return
-  check(retimed, timesByCase(retimed, await time(retimed, { repeats: RETIMES })), ([, at64K, at256K]) => at256K > MAX_GROWTH * at64K)
+  check(retimed, timesByCase(retimed, await time(retimed, { repeats: RETIMES })), ([, at64K, at256K]) => at256K > MAX_GROWTH * Math.max(at64K, CLOCK_STEP_MS))
 }
 
 describe('redaction time is linear in the length of the input', () => {
@@ -245,6 +247,7 @@ describe('redaction time is linear in the length of the input', () => {
     }
     await assertLinear(cases, timer([[0, 1, 20], [0, 1, 20]]))
     await assertLinear(cases, timer([[0, 1, 20], [1, 5, 240]], [[6, 50, 200]]))
+    await assertLinear(cases, timer([[0, 1, 20], [0, 0, 240]], [[0, 0, 31]]))
     await assert.rejects(assertLinear(cases, timer([[6, 50, 240], [0, 15, 240]], [[6, 50, 200], [0, 14, 190]])), /too slow.*same = 0, 14, 190 ms/)
     await assert.rejects(assertLinear(cases, timer([[6, 50, 200], [40, 300, 1_001]])), /too slow/)
   })
