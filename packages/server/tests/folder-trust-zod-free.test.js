@@ -13,8 +13,12 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import * as nodeModule from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname } from 'node:path'
+
+// The fixture hooks use module.registerHooks, which Node.js 22.13 and 22.14 do not have.
+const NEEDS_REGISTER_HOOKS = typeof nodeModule.registerHooks === 'function' ? false : 'module.registerHooks is not available'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SETUP = pathToFileURL(join(__dirname, '_setup.mjs')).href
@@ -28,7 +32,7 @@ function loadGraph(hook) {
   return spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 20000, killSignal: 'SIGKILL' })
 }
 
-describe('folder-trust scan worker import graph (#9519)', () => {
+describe('folder-trust scan worker import graph (#9519)', { skip: NEEDS_REGISTER_HOOKS }, () => {
   it('loads without resolving zod or the root @chroxy/protocol index', () => {
     const r = loadGraph(HOOK)
     const timedOut = r.error != null && r.error.code === 'ETIMEDOUT'

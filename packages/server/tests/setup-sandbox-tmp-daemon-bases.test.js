@@ -80,6 +80,7 @@ const EXEMPT_LITERALS = new Map([
   ['docker-byok-session.js|chroxy-byok-snap:', ex('docker image tag', 'TemplateElement>TemplateLiteral[2]>return')],
   ['docker-byok-session.js|chroxy-byok-build:', ex('docker image tag', 'TemplateElement>TemplateLiteral[1]>return')],
   ['docker-byok-session.js|chroxy-byok-', ex('compose project name', 'TemplateElement>TemplateLiteral[1]>assign:_composeProject>ExpressionStatement')],
+  ['runtime-preflight.js|chroxy-runtime-', ex('mkdtemp prefix for a probe folder that is removed after the call; no shared base', 'Literal>call:join@1>call:mkdtempSync@0>assign:dir>ExpressionStatement', 2)],
 ])
 
 const SCAN_EXTS = ['.js', '.mjs', '.cjs']
