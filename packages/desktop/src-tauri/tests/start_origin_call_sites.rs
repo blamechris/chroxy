@@ -115,6 +115,21 @@ fn every_user_entry_point_starts_as_user() {
 }
 
 #[test]
+fn every_refused_user_start_ends_the_older_supervision() {
+    let lib = read("src/lib.rs");
+    for name in ["handle_start_checked_with", "handle_restart", "await_installed_service"] {
+        assert!(fn_body(&lib, name).contains("refused_start_ends_supervision("), "{name} must end older supervision when it refuses");
+    }
+    assert!(fn_body(&lib, "handle_stop").contains("window::begin_attempt(); mgr.stop();"), "Stop must make an older Connect stale");
+}
+
+#[test]
+fn a_spawned_server_records_its_start_time() {
+    let server = squash(&read("src/server.rs"));
+    assert!(server.contains("self.child = Some(child); self.child_started = Some(Instant::now());"), "the port-conflict rule needs the real start time");
+}
+
+#[test]
 fn every_clickable_surface_goes_through_the_user_start_and_restart() {
     let lib = squash(&read("src/lib.rs"));
     for (what, needle) in [

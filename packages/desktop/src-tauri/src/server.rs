@@ -4698,6 +4698,7 @@ mod tests {
         defer_effects: std::cell::Cell<bool>,
         on_startup: Box<dyn Fn(&Self)>,
         spawn_error: Option<String>,
+        exit_on_timeout: Option<i32>,
         service: tray_state::ServiceDetection,
         service_wait: tray_state::ServiceWait,
         on_sleep: SleepAction,
@@ -4752,6 +4753,7 @@ mod tests {
                     }
                 }),
                 spawn_error: None,
+                exit_on_timeout: None,
                 service: tray_state::ServiceDetection::Absent,
                 service_wait: tray_state::ServiceWait::NotInstalled,
                 on_sleep: Box::new(on_sleep), on_wait: Box::new(|_| {}), on_probe: Box::new(|_| {}) }
@@ -4798,6 +4800,9 @@ mod tests {
             })
         }
         fn emit(&self, epoch: u64, event: crate::SupervisionEvent) {
+            if let (Some(code), crate::SupervisionEvent::Failure("Restart Timeout", _, _)) = (self.exit_on_timeout, &event) {
+                fixture_exit(&mut lock_or_recover(&self.manager), code);
+            }
             if self.defer_effects.get() {
                 self.queued.borrow_mut().push((epoch, event));
             } else {
@@ -4841,6 +4846,40 @@ mod tests {
             assert_eq!(failures, [("Server failed to restart within 60 seconds.", true), (exit.as_str(), false)]);
             assert_eq!(host.spawns.get(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_exit_right_after_the_last_startup_look_keeps_its_own_cause() {
+        for code in [1, 75, 78, 74] {
+            let mut host = LifetimeFixture::new(|_, tick| assert_eq!(tick, 1));
+            host.on_startup = Box::new(|_| {});
+            host.exit_on_timeout = Some(code);
+            host.run(host.epoch());
+            let records = host.records.borrow();
+            let failures: Vec<_> = records.iter().filter_map(|e| match e {
+                crate::SupervisionEvent::Failure(_, text, live) => Some((text.as_str(), *live)),
+                _ => None,
+            }).collect();
+            let exit = classify_startup_exit(&[], 18765, Some(code));
+            assert_eq!(failures, [("Server failed to restart within 60 seconds.", true), (exit.as_str(), false)]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_refused_user_start_ends_only_its_own_attempts_supervision() {
+        let host = LifetimeFixture::new(|_, _| {});
+        let epoch = host.epoch();
+        let old = crate::window::begin_attempt();
+        assert!(!crate::refused_start_ends_supervision(&host.manager, old, "refused"), "a live child keeps its monitor");
+        fixture_crash(&mut lock_or_recover(&host.manager));
+        let newer = crate::window::begin_attempt();
+        assert!(!crate::refused_start_ends_supervision(&host.manager, old, "refused"), "a newer attempt keeps its state");
+        assert_eq!(host.epoch(), epoch);
+        assert!(crate::refused_start_ends_supervision(&host.manager, newer, "refused"));
+        assert_ne!(host.epoch(), epoch);
+        assert_eq!(lock_or_recover(&host.manager).status(), ServerStatus::Error("refused".into()));
     }
 
     #[cfg(unix)]

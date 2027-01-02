@@ -2544,7 +2544,7 @@ fn monitor_startup_with(host: &impl OwnedServerMonitor, context: StartupContext,
         StartupContext::Start => ("Server Error", "Server Timeout", "start"),
         StartupContext::Restart => ("Restart Failed", "Restart Timeout", "restart"),
     };
-    for _ in 0..60 {
+    for second in 1..=60 {
         host.startup_sleep();
         let (status, live, port) = {
             let mut mgr = lock_or_recover(host.manager());
@@ -2564,17 +2564,16 @@ fn monitor_startup_with(host: &impl OwnedServerMonitor, context: StartupContext,
                 return if live { StartupOutcome::Observe } else { StartupOutcome::ReportedDead };
             }
             ServerStatus::Stopped => return StartupOutcome::Observe,
+            // Report the timeout from this same look. A later exit is its own failure.
+            _ if second == 60 => {
+                host.emit(epoch, SupervisionEvent::Menu(if live { MenuState::Unresponsive } else { MenuState::Stopped }));
+                host.emit(epoch, SupervisionEvent::Failure(timeout_title, format!("Server failed to {action} within 60 seconds."), live));
+                return if live { StartupOutcome::Observe } else { StartupOutcome::ReportedDead };
+            }
             _ => {}
         }
     }
-    let live = {
-        let mut mgr = lock_or_recover(host.manager());
-        if !mgr.supervises(epoch) { return StartupOutcome::Observe; }
-        mgr.has_live_child()
-    };
-    host.emit(epoch, SupervisionEvent::Menu(if live { MenuState::Unresponsive } else { MenuState::Stopped }));
-    host.emit(epoch, SupervisionEvent::Failure(timeout_title, format!("Server failed to {action} within 60 seconds."), live));
-    if live { StartupOutcome::Observe } else { StartupOutcome::ReportedDead }
+    StartupOutcome::Observe
 }
 
 /// The lifetime loop has only these I/O seams so tests exercise the actual
@@ -2881,6 +2880,13 @@ fn poll_for_daemon_within(
     )
 }
 
+/// A refused user Start/Restart is the final answer for this attempt: an older
+/// monitor must not report over it. A newer attempt or a live child keeps its state.
+fn refused_start_ends_supervision(manager: &Mutex<ServerManager>, generation: u64, msg: &str) -> bool {
+    let mut mgr = lock_or_recover(manager);
+    window::attempt_generation() == generation && mgr.failed_user_start(msg)
+}
+
 /// A user Start/Restart found the port free with a chroxy service installed (or
 /// not ruled out): adopt the service once it answers, otherwise say why nothing
 /// was started. `proceed` runs only if the service turned out to be gone by the
@@ -2901,6 +2907,9 @@ fn await_installed_service(
             None => adopt_external_daemon(app, port),
         },
         tray_state::ServiceWait::Refuse(last, msg) => {
+            if generation.is_some_and(|generation| refused_start_ends_supervision(&app.state::<Mutex<ServerManager>>(), generation, &msg)) {
+                update_menu_state(app, MenuState::Stopped);
+            }
             if let Some(last) = last {
                 update_port_state(app, last);
             }
@@ -3003,7 +3012,7 @@ fn handle_start_checked_with(app: &tauri::AppHandle, adopt_allowed: bool) {
                     adopt_allowed,
                     || tray_state::probe_port(config::load_port(), std::time::Duration::from_millis(1500)),
                     |held, msg| {
-                        if lock_or_recover(&app.state::<Mutex<ServerManager>>()).failed_user_start(&msg) {
+                        if refused_start_ends_supervision(&app.state::<Mutex<ServerManager>>(), generation, &msg) {
                             update_menu_state(&app, MenuState::Stopped);
                         }
                         update_port_state(&app, held);
@@ -3187,6 +3196,8 @@ fn handle_stop(app: &tauri::AppHandle) {
         || {
             let state = app.state::<Mutex<ServerManager>>();
             let mut mgr = lock_or_recover(&state);
+            // An older Connect must not replace the stopped page.
+            window::begin_attempt();
             mgr.stop();
             drop(mgr);
             update_menu_state(app, MenuState::Stopped);
@@ -3243,7 +3254,7 @@ fn handle_restart(app: &tauri::AppHandle) {
                     true, // a Restart never adopts
                     || tray_state::probe_port(config::load_port(), std::time::Duration::from_millis(1500)),
                     |held, msg| {
-                        if lock_or_recover(&app.state::<Mutex<ServerManager>>()).failed_user_start(&msg) {
+                        if refused_start_ends_supervision(&app.state::<Mutex<ServerManager>>(), generation, &msg) {
                             update_menu_state(&app, MenuState::Stopped);
                         }
                         update_port_state(&app, held);
