@@ -806,12 +806,11 @@ test('CLI names a linked root in text and JSON, with no inspection', async () =>
 })
 
 test('Windows refuses to inspect or remove, before running Git, and still lists', async () => {
-  const listing = process.platform === 'win32' ? null : await inspection()
   service.platform = 'win32'
   service.git = () => assert.fail('must not run Git')
-  const { row } = await service.inspect(id)
+  const { row, receipt } = await service.inspect(id)
   assert.equal(row.blocker, 'Removing session folders is not supported on Windows yet. Folder kept.')
-  if (listing) await assert.rejects(service.remove(await removal(listing)), /not supported on Windows/)
+  await assert.rejects(service.remove({ id, receipt, confirmed: true }), /not supported on Windows/)
   assert.equal((await service.list()).rows[0].id, id)
   assert.equal(existsSync(path), true)
   assertReleased()
