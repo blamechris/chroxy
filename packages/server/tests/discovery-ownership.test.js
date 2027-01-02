@@ -498,6 +498,19 @@ describe('discovery ownership wiring', () => {
     assert.equal(read().apiToken, 'another-server')
   })
 
+  it('a retry waits while it cannot tell whether the recorded server still runs', async () => {
+    const display = new StartupDisplay({ apiToken: 'own-token', port: 54321, writeRetryMs: 30, logger: { info() {}, warn() {} } })
+    const release = blockWrites()
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    writeFileSync(conn(), JSON.stringify({ pid: 'unknown', apiToken: 'another-server' }))
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(read().apiToken, 'another-server')
+    rmSync(conn())
+    await until(() => existsSync(conn()))
+    assert.equal(read().apiToken, 'own-token')
+  })
+
   it('new child survives a failed write to an old parent record and the next poll repairs it', async () => {
     const parentPid = 23456
     writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://old.example', httpUrl: 'https://old.example', apiToken: 'old-token' })

@@ -21,7 +21,7 @@
 
 import QRCode from 'qrcode'
 import { createChildDiscovery, WRITE_RETRY_MS } from '../discovery-publisher.js'
-import { readConnectionInfo, writeConnectionInfo as defaultWriteConnectionInfo } from '../connection-info.js'
+import { CONNECTION_LIVENESS_UNVERIFIED, readConnectionState, writeConnectionInfo as defaultWriteConnectionInfo } from '../connection-info.js'
 
 // #2339: the one token-masking helper, shared with supervisor.js and covered by
 // mask-token.test.js. A token of eight characters or fewer is masked completely:
@@ -201,14 +201,20 @@ export class StartupDisplay {
     } catch (err) {
       if (!this._writeFailed) this._log.warn(`Could not save the connection details; trying again: ${err?.message || err}`)
       this._writeFailed = true
-      this._writeRetryTimer = setTimeout(() => {
-        // Another running server has published in the meantime: its record stays.
-        const record = readConnectionInfo()
-        if (record && record.pid !== info.pid) return
-        this._saveConnectionInfo(info)
-      }, this._writeRetryMs)
-      this._writeRetryTimer.unref?.()
+      this._scheduleWriteRetry(info)
     }
+  }
+
+  _scheduleWriteRetry(info) {
+    this._writeRetryTimer = setTimeout(() => {
+      const { info: record, reason } = readConnectionState()
+      // Another running server has published in the meantime: its record stays.
+      if (record && record.pid !== info.pid) return
+      // It may still be running: look again later.
+      if (reason === CONNECTION_LIVENESS_UNVERIFIED) this._scheduleWriteRetry(info)
+      else this._saveConnectionInfo(info)
+    }, this._writeRetryMs)
+    this._writeRetryTimer.unref?.()
   }
 
   /**
