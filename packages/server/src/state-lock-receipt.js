@@ -32,9 +32,9 @@ export function readStateLockWaiting(dir, { files = fs, now = Date.now(), probe 
 }
 
 // Start this when waiting begins; remove it when acquisition finishes.
-// Server startup will call this only when lock acquisition is wired in B2c.
+// The caller passes DAEMON_COMMIT (daemon-commit.js): the deploy script ignores a receipt without it.
 export function createStateLockReceipt({
-  dir, kind, pid = process.pid, commit = process.env.DAEMON_COMMIT,
+  dir, kind, pid = process.pid, commit,
   now = Date.now, files = fs, probe = probePidLiveness, log = console,
   lifecycle = process, setTimer = setTimeout, clearTimer = clearTimeout,
   setRefresh = setInterval, clearRefresh = clearInterval,
