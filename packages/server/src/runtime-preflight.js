@@ -10,20 +10,24 @@ export function keeperScriptFor(chroxyBin) {
   return join(dirname(realpathSync(chroxyBin)), 'state-keeper.js')
 }
 
-// Inspector switches belong to the replacement, not the short-lived probe.
-export function probeNodeArgs(args) {
-  const words = args.map(arg => arg.replace(/^"(.*)"$/, '$1'))
-  return args.filter((arg, i) => !/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(words[i]) && !(i > 0 && /^--(?:inspect|debug)-port$/.test(words[i - 1]) && !arg.startsWith('-')))
+// The keeper must run without inherited code or process-control switches.
+export function keeperNodeArgs(args) {
+  const kept = []
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i].replaceAll('_', '-')
+    if (/^--(?:max-old-space-size|max-semi-space-size|stack-size)$/.test(word) && /^\d+$/.test(args[i + 1] || '')) {
+      kept.push(args[i], args[++i])
+    } else if (/^--(?:max-old-space-size|max-semi-space-size|stack-size)=\d+$/.test(word) || /^--(?:experimental-sqlite|no-warnings|disable-warning=\w+)$/.test(args[i])) kept.push(args[i])
+  }
+  return kept
 }
 
-function probeNodeOptions(options) {
-  // Node tokenizes NODE_OPTIONS with double quotes and backslash escapes.
-  // Never strip text inside a quoted preload filename.
-  const tokens = options?.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g)
-  return tokens ? probeNodeArgs(tokens).join(' ') : undefined
+export function keeperNodeOptions(options) {
+  // Text inside quotes is a value, never a flag of its own.
+  return options === undefined ? undefined : keeperNodeArgs(options.replace(/"(?:[^"\\]|\\.)*"/g, '"').split(/\s+/)).join(' ')
 }
 
-function cleanEnv(nodeOptions) {
+export function cleanEnv(nodeOptions) {
   const env = {}
   for (const key of ['HOME', 'PATH', 'TMPDIR', 'TEMP', 'TMP', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH', 'SystemRoot', 'SYSTEMROOT', 'windir', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']) {
     if (process.env[key]) env[key] = process.env[key]
@@ -32,9 +36,25 @@ function cleanEnv(nodeOptions) {
   return env
 }
 
-function probeArgs(nodeArgs, keeper, dir) {
+// The preflight retains the replacement's preloads. Inspectors would pause or
+// compete with the running process, so only those switches are omitted.
+export function probeNodeArgs(args) {
+  const words = args.map(arg => arg.replace(/^"(.*)"$/, '$1'))
+  return args.filter((arg, i) => !/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(words[i]) && !(i > 0 && /^--(?:inspect|debug)-port$/.test(words[i - 1]) && !arg.startsWith('-')))
+}
+
+export function probeNodeOptions(options) {
+  const tokens = options?.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g)
+  return tokens ? probeNodeArgs(tokens).join(' ') : undefined
+}
+
+export function keeperArgs(nodeArgs, keeper, modeArgs) {
+  return ['--disable-warning=ExperimentalWarning', ...keeperNodeArgs(nodeArgs), keeper, ...modeArgs]
+}
+
+export function probeArgs(nodeArgs, keeper, dir, modeArgs = ['--probe', '--dir', dir]) {
   // Warning switches must precede a preserved end-of-options delimiter.
-  return ['--disable-warning=ExperimentalWarning', ...probeNodeArgs(nodeArgs), keeper, '--probe', '--dir', dir]
+  return ['--disable-warning=ExperimentalWarning', ...probeNodeArgs(nodeArgs), keeper, ...modeArgs]
 }
 
 function spawnOptions(timeout, nodeOptions) {

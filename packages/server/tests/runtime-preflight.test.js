@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync, symlinkSy
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { probeRuntimeSync, probeRuntime, probeNodeVersionSync, keeperScriptFor, RuntimeRefusedError, formatRuntimeRefusal } from '../src/runtime-preflight.js'
+import { probeRuntimeSync, probeRuntime, probeNodeVersionSync, keeperScriptFor, RuntimeRefusedError, formatRuntimeRefusal, keeperArgs, keeperNodeArgs, keeperNodeOptions, cleanEnv } from '../src/runtime-preflight.js'
 
 const keeper = fileURLToPath(new URL('../src/state-keeper.js', import.meta.url))
 const preflight = fileURLToPath(new URL('../src/runtime-preflight.js', import.meta.url))
@@ -46,7 +46,7 @@ function fakeSpawn(results, calls) {
 
 describe('replacement runtime preflight', () => {
   it('applies NODE_OPTIONS only when the caller passes it', async () => {
-    const broken = '--require /missing/preload.cjs'
+    const broken = '--invalid-inherited-option'
     const before = process.env.NODE_OPTIONS
     process.env.NODE_OPTIONS = broken
     try {
@@ -58,21 +58,29 @@ describe('replacement runtime preflight', () => {
     }
   })
 
-  it('uses explicit launch flags in both probes and tolerates noisy preloads', async () => {
+  it('uses the replacement preloads in both probes and refuses a broken launch', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runtime-preload-'))
     try {
       const preload = join(dir, 'preload.cjs')
-      writeFileSync(preload, "process.stdout.write('healthy preload without newline')")
+      writeFileSync(preload, "throw new Error('replacement cannot start')")
       for (const probe of [probeRuntimeSync, probeRuntime]) {
-        assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--require', preload, '--inspect-brk=0'] })).ok, true)
-        assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require ${preload} "--inspect-brk=0"` })).ok, true)
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--require', preload, '--inspect-brk=0'] })).ok, false)
+        assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require ${preload} "--inspect-brk=0"` })).ok, false)
         assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--no-experimental-sqlite'] })).code, 'sqlite-unavailable')
         assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: '--no-experimental-sqlite' })).code, 'sqlite-unavailable')
       }
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 
-  it('removes only inspector switches from the effective probe launch', async () => {
+  it('refuses a missing require file in arguments and NODE_OPTIONS', async () => {
+    for (const probe of [probeRuntimeSync, probeRuntime]) {
+      for (const launch of [{ nodeArgs: ['--require', '/missing-chroxy-preload.cjs'] }, { nodeOptions: '--require /missing-chroxy-preload.cjs' }]) {
+        assert.equal((await probe({ exe: process.execPath, keeper, ...launch })).ok, false)
+      }
+    }
+  })
+
+  it('removes inspectors but preserves preloads in the effective probe launch', async () => {
     for (const async of [false, true]) {
       const calls = []
       const launch = { exe: '/chosen/node', keeper, nodeArgs: ['--inspect-port', '0', '--inspect-brk=0', '--require', '/literal.cjs'], nodeOptions: '"--inspect-brk=0" --require /literal.cjs' }
@@ -80,9 +88,9 @@ describe('replacement runtime preflight', () => {
         ? await probeRuntime({ ...launch, spawn: fakeSpawn([version, success], calls) })
         : probeRuntimeSync({ ...launch, spawnSync: (...args) => { calls.push(args); return calls.length === 1 ? version : success } })
       assert.equal(report.ok, true)
-      assert.deepEqual(calls[1][1].slice(1, 3), ['--require', '/literal.cjs'])
+      assert.deepEqual(calls[1][1].slice(1, 4), ['--require', '/literal.cjs', keeper])
       assert.ok(!calls[1][1].some(arg => arg.startsWith('--inspect')))
-      assert.equal(calls[1][2].env.NODE_OPTIONS.trim(), '--require /literal.cjs')
+      assert.equal(calls[1][2].env.NODE_OPTIONS, '--require /literal.cjs')
     }
   })
 
@@ -96,6 +104,56 @@ describe('replacement runtime preflight', () => {
         assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require "${preload.replaceAll('\\', '\\\\')}" --inspect=0` })).ok, true)
       }
     } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it('removes underscore loader aliases from arguments and NODE_OPTIONS', () => {
+    for (const flag of ['--experimental_loader', '--experimental-loader']) {
+      assert.deepEqual(keeperNodeArgs([flag, 'loader.mjs', '--no-warnings']), ['--no-warnings'])
+      assert.deepEqual(keeperNodeArgs([`${flag}=loader.mjs`, '--no-warnings']), ['--no-warnings'])
+      assert.equal(keeperNodeOptions(`${flag}=loader.mjs --max_old_space_size=512`), '--max_old_space_size=512')
+    }
+  })
+
+  it('removes inherited eval print and input-type flags while preserving runtime flags', () => {
+    for (const flag of ['--eval', '--print', '--input-type', '--input_type', '-e', '-p']) {
+      assert.deepEqual(keeperNodeArgs([flag, 'payload', '--no-warnings']), ['--no-warnings'])
+      assert.deepEqual(keeperNodeArgs([`${flag}=payload`, '--no-warnings']), ['--no-warnings'])
+    }
+    assert.deepEqual(keeperNodeArgs(['-eprocess.exit(1)', '-pprocess.pid', '-rpreload.cjs', '--import=preload.mjs', '--max_old_space_size=512']), ['--max_old_space_size=512'])
+  })
+
+  it('shares safe launch arguments and environment with own mode', () => {
+    const flags = ['--require', 'a b.cjs', '-rattached.cjs', '-r=attached.cjs', '--import=x.mjs', '--loader', 'x.mjs', '--experimental-loader=x.mjs', '--max-old-space-size=512', '--expose-gc']
+    assert.deepEqual(keeperNodeArgs(flags), ['--max-old-space-size=512'])
+    assert.equal(keeperNodeOptions(String.raw`--requ\ire "a \"quoted\" name.cjs" --max-old-space-size=512`), '--max-old-space-size=512')
+    assert.equal(keeperNodeOptions('--require "a name.cjs" --import="x y.mjs" "--loader" "other file.mjs" --experimental-loader=x --max-old-space-size=512'), '--max-old-space-size=512')
+    assert.deepEqual(keeperArgs(flags, '/keeper', ['--own', '--dir', '/data']), ['--disable-warning=ExperimentalWarning', '--max-old-space-size=512', '/keeper', '--own', '--dir', '/data'])
+    const saved = process.env.LD_LIBRARY_PATH
+    process.env.LD_LIBRARY_PATH = '/runtime/lib'
+    try {
+      const env = cleanEnv(keeperNodeOptions('--require "missing preload.cjs" --max-old-space-size=512'))
+      assert.equal(env.LD_LIBRARY_PATH, '/runtime/lib')
+      assert.equal(env.NODE_OPTIONS, '--max-old-space-size=512')
+    } finally {
+      if (saved === undefined) delete process.env.LD_LIBRARY_PATH
+      else process.env.LD_LIBRARY_PATH = saved
+    }
+  })
+
+  it('allows only numeric memory flags, sqlite and plain warning switches for keepers', () => {
+    const allowed = ['--experimental-sqlite', '--no-warnings', '--disable-warning=ExperimentalWarning', '--disable-warning=DEP0040', '--disable-warning=TEST_WARNING']
+    for (const flag of ['max-old-space-size', 'max-semi-space-size', 'stack-size']) {
+      for (const spelling of [flag, flag.replaceAll('-', '_')]) {
+        allowed.push(`--${spelling}=512`, `--${spelling}`, '1024')
+      }
+    }
+    assert.deepEqual(keeperNodeArgs(allowed), allowed)
+    assert.equal(keeperNodeOptions(allowed.join(' ')), allowed.join(' '))
+    const rejected = ['--experimental-config-file', 'config.json', '--experimental-default-config-file', '--test-rerun-failures', 'results.json', '--test-new-operand', 'words', '--expose-gc', '--', '--max-old-space-size=-1', '--stack-size=1.5', '--max-semi-space-size', 'NaN', '--disable-warning=bad/path', '--no-warnings=1']
+    assert.deepEqual(keeperNodeArgs(rejected), [])
+    assert.equal(keeperNodeOptions(rejected.join(' ')), '')
+    assert.equal(keeperNodeOptions(String.raw`--requ\ire preload.cjs "--no-warnings" '--experimental-sqlite' --stack-size=\512 --max-old-space-size=512`), '--max-old-space-size=512')
+    assert.equal(keeperNodeOptions(String.raw`--require "/a --max-old-space-size=1 \" --no-warnings b.cjs" --stack-size=900`), '--stack-size=900')
   })
 
   it('selects exactly one JSON probe frame and reports the correct timeout stage', () => {

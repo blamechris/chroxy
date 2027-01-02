@@ -950,7 +950,9 @@ describe('stampWindowsAclStrict grants', () => {
       return cmd.endsWith('whoami.exe') ? '"host\\user","S-1-5-21-1-2-3-1001"' : ''
     }
     stampWindowsAclStrict('C:\\folder', { _exec, _onWindows: true, ...options })
-    return calls.find(args => args.includes('/inheritance:r'))
+    const grants = calls.find(args => args.includes('/inheritance:r'))
+    assert.ok(grants, 'ACL stamping must remove inherited grants')
+    return grants
   }
   it('grants the current user and SYSTEM to the folder only by default', () => {
     const args = grantsFor({})

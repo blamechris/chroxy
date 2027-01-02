@@ -55,10 +55,13 @@ export function writeFileRestricted(
     _fsync = fsyncSync,
     strict = false,
     _log = console,
+    beforeChange = () => {},
+    beforeCommit,
   } = {},
 ) {
   const onWindows = _isWindowsOverride ?? isWindows
   const tmpPath = `${filePath}${tmpSuffix}`
+  beforeChange()
   if (onWindows) {
     // Apply the owner-only DACL before writing any payload bytes.
     writeFileSync(tmpPath, '')
@@ -73,6 +76,7 @@ export function writeFileRestricted(
       fsyncForDurability(tmpPath, { _fsync, strict, _log })
     } catch (err) {
       try {
+        beforeChange()
         unlinkSync(tmpPath)
       } catch (cleanupErr) {
         if (cleanupErr && cleanupErr.code !== 'ENOENT') {
@@ -82,20 +86,24 @@ export function writeFileRestricted(
       throw err
     }
   }
-  return commitTempFile(tmpPath, filePath, { durable, onWindows, _rename, _fsync, strict, _log })
+  beforeCommit?.()
+  beforeChange()
+  return commitTempFile(tmpPath, filePath, { durable, onWindows, _rename, _fsync, strict, _log, beforeChange })
 }
 
-function commitTempFile(tmpPath, filePath, { durable, onWindows, _rename, _fsync, strict, _log }) {
+function commitTempFile(tmpPath, filePath, { durable, onWindows, _rename, _fsync, strict, _log, beforeChange = () => {} }) {
   try {
     _rename(tmpPath, filePath)
   } catch (err) {
     if (onWindows && err && WIN_RENAME_RETRY_CODES.has(err.code)) {
       try {
+        beforeChange()
         _rename(tmpPath, filePath)
         return { durabilityUnconfirmed: null }
       } catch { /* fall through to cleanup */ }
     }
     try {
+      beforeChange()
       unlinkSync(tmpPath)
     } catch (cleanupErr) {
       if (cleanupErr && cleanupErr.code !== 'ENOENT') {
@@ -167,7 +175,8 @@ export async function writeFileRestrictedAsync(
 }
 
 
-export function rotateStateToBak(mainPath, bakPath, { onWindows = isWindows, stampAcl, log = console } = {}) {
+export function rotateStateToBak(mainPath, bakPath, { onWindows = isWindows, stampAcl, log = console, beforeChange = () => {} } = {}) {
+  beforeChange()
   try {
     fs.renameSync(mainPath, bakPath)
     return
@@ -186,18 +195,19 @@ export function rotateStateToBak(mainPath, bakPath, { onWindows = isWindows, sta
       log.warn(`Failed to snapshot existing .bak before retry: ${readErr.message}`)
     }
   }
-  try { fs.unlinkSync(bakPath) } catch (unlinkErr) {
+  try { beforeChange(); fs.unlinkSync(bakPath) } catch (unlinkErr) {
     if (unlinkErr && unlinkErr.code !== 'ENOENT') {
       log.warn(`Failed to clear stale .bak: ${unlinkErr.message}`)
     }
   }
   try {
+    beforeChange()
     fs.renameSync(mainPath, bakPath)
   } catch (retryErr) {
     log.warn(`Retry of .bak rotation failed: ${retryErr?.message || retryErr}`)
     if (priorBak !== null) {
       try {
-        writeFileRestricted(bakPath, priorBak, { _stampAcl: stampAcl, _log: log })
+        writeFileRestricted(bakPath, priorBak, { _stampAcl: stampAcl, _log: log, beforeChange })
       } catch (restoreErr) {
         log.warn(`Failed to restore prior .bak after retry failure: ${restoreErr?.message || restoreErr}`)
       }
@@ -205,14 +215,16 @@ export function rotateStateToBak(mainPath, bakPath, { onWindows = isWindows, sta
   }
 }
 
-export function createStateFileWriter({ stateFilePath, onWindows = isWindows, stampAcl, log = console, asyncWriteOptions, rotate: rotateOverride } = {}) {
+export function createStateFileWriter({ stateFilePath, onWindows = isWindows, stampAcl, log = console, asyncWriteOptions, rotate: rotateOverride, beforeChange = () => {}, beforeCommit } = {}) {
   let lastAcceptedSeq = 0
   function write({ seq, durable, bytes, async: useAsync = false }) {
     if (seq <= lastAcceptedSeq) return { seq, result: 'superseded', durabilityUnconfirmed: null }
     lastAcceptedSeq = seq
+    beforeChange()
     fs.mkdirSync(dirname(stateFilePath), { recursive: true })
     const rotate = () => {
       if (fs.existsSync(stateFilePath)) {
+        beforeChange()
         if (rotateOverride) rotateOverride(stateFilePath, stateFilePath + '.bak')
         else rotateStateToBak(stateFilePath, stateFilePath + '.bak', { onWindows, stampAcl, log })
       }
@@ -236,6 +248,7 @@ export function createStateFileWriter({ stateFilePath, onWindows = isWindows, st
     return published(writeFileRestricted(stateFilePath, bytes, {
       tmpSuffix: `.tmp-${process.pid}`, durable, _isWindowsOverride: onWindows,
       _stampAcl: stampAcl, _log: log,
+      beforeChange, beforeCommit,
     }))
   }
   write.synchronous = true

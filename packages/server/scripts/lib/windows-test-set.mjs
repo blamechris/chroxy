@@ -600,6 +600,13 @@ export const MUST_RUN_ON_WINDOWS = [
   'tests/control-room-wsl.test.js',
   'tests/keychain-windows.test.js',
   'tests/service.test.js',
+  // State ownership must remain covered when individual POSIX signal cases skip.
+  'tests/state-keeper-probe.test.js',
+  'tests/state-owner-lock.test.js',
+  'tests/state-owner-lifecycle.test.js',
+  'tests/state-owner-client.test.js',
+  'tests/state-folder-support.test.js',
+  'tests/runtime-preflight.test.js',
 ]
 
 /**

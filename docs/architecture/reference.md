@@ -51,6 +51,11 @@ For essential dev workflow, see [CLAUDE.md](/CLAUDE.md).
 | SessionManager | `src/session-manager.js` | Session lifecycle management |
 | WorktreeReclaimer | `src/worktree-reclaim.js` | Async lightweight list, single-id inspect receipts and reserved manual removal over `POST /api/worktrees/reclaim`; see [command and HTTP contract](../guides/worktree-reclaim.md) |
 | SessionStatePersistence | `src/session-state-persistence.js` | Session state file I/O |
+| StateFileWriter | `src/state-file-writer.js` | Session-state rotation and publication |
+| StateOwner | `src/state-owner.js` | Dormant keeper client: acquisition, write acknowledgements and loss notification |
+| StateKeeper | `src/state-keeper.js` | Standalone runtime probe and opt-in state-family lock/writer process |
+| StateFolderSupport | `src/state-folder-support.js` | Local/network filesystem support classification |
+| WindowsAcl | `src/windows-acl.js` | Built-ins-only owner ACL stamping, shared with platform utilities |
 | SessionTimeoutManager | `src/session-timeout-manager.js` | Session idle timeout management |
 | Supervisor | `src/supervisor.js` | Tunnel owner + child auto-restart (named tunnel mode) |
 | TokenManager | `src/token-manager.js` | API token rotation + expiry management |
@@ -67,6 +72,14 @@ For essential dev workflow, see [CLAUDE.md](/CLAUDE.md).
 | WsPermissions | `src/ws-permissions.js` | Permission request/response WS message handlers |
 | WsSchemas | `src/ws-schemas.js` | Zod schemas for WebSocket message validation |
 | WsServer | `src/ws-server.js` | WebSocket protocol with auth + HTTP dashboard |
+
+The state-owner/keeper toolkit is dormant in server startup (Refs #10318). Its
+exclusive lock and writer cover only `session-state.json`, its `.bak` and their
+temporary files. Configuration, credentials, archives, schedules and environment
+files are outside that scope. The runtime probe remains independently runnable.
+A 30 MB state used about 290 MB of keeper memory, held for the server's whole life.
+Older servers ignore the lock; installing this toolkit alone does not prevent
+two ordinary servers from using the same data folder.
 
 ## Docker Provider Env Var Allowlists
 
@@ -491,6 +504,11 @@ evicting history no longer loses it.
 | `handlers/session-handlers.js` | WS message handlers for session lifecycle |
 | `session-manager.js` | Session lifecycle management |
 | `session-state-persistence.js` | Session state file I/O |
+| `state-file-writer.js` | Session-state rotation and publication |
+| `state-owner.js` | Dormant keeper client and IPC write acknowledgements |
+| `state-keeper.js` | Runtime probe and opt-in state-family lock/writer |
+| `state-folder-support.js` | Filesystem support classification |
+| `windows-acl.js` | Shared owner ACL implementation and SID cache |
 | `session-timeout-manager.js` | Session idle timeout management |
 | `supervisor.js` | Supervisor: tunnel owner + child auto-restart |
 | `token-manager.js` | API token rotation + expiry management |

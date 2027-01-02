@@ -530,24 +530,26 @@ export const AUDITED_SINKS = [
     reason: '_dpapi(script, input) is only ever called with PS_PROTECT / PS_UNPROTECT, two hardcoded module-level PowerShell source constants; the actual secret goes over stdin, never argv.',
   },
 
-  // ── platform.js ──
+  // ── windows-acl.js ──
   {
-    file: 'platform.js',
+    file: 'windows-acl.js',
     match: 'filePath',
     reason: 'every caller builds filePath via configPath()/homedir()-rooted absolute paths, so it always starts with "/" (or a drive letter on Windows) and can never be read as a flag.',
   },
   {
-    file: 'platform.js',
+    file: 'windows-acl.js',
     // #8112: matched by whole-expression equality — the template's own
     // backticks are part of the matched text now.
     match: '`*${sid}:${access}`',
     reason: "sid is the Windows account SID from currentUserSid(), regex-matched to /S-1-[0-9-]+/ against `whoami /user` output; the argv element also carries a literal '*' prefix, and access is one of two literal grants chosen locally.",
   },
   {
-    file: 'platform.js',
+    file: 'windows-acl.js',
     match: '`*${SID_SYSTEM}:${access}`',
     reason: "SID_SYSTEM is the constant well-known SYSTEM SID; the argv element carries a literal '*' prefix, and access is one of two literal grants chosen locally.",
   },
+
+  // ── platform.js ──
   {
     file: 'platform.js',
     match: 'String(pid)',
