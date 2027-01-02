@@ -6,7 +6,6 @@ import { once } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { fileURLToPath } from 'node:url'
 import { Command } from 'commander'
 import { registerDeployCommand } from '../../src/cli/deploy-cmd.js'
 import { Supervisor } from '../../src/supervisor.js'
@@ -15,7 +14,9 @@ const token = 'test-deploy-version-token'
 const noEarlier = "There is no earlier working version to go back to. Chroxy keeps trying to start this one. If it doesn't recover, deploy a fixed version."
 const deployModule = new URL('../../src/cli/deploy-cmd.js', import.meta.url).href
 const platformModule = new URL('../../src/platform.js', import.meta.url).href
-const setupModule = fileURLToPath(new URL('../_setup.mjs', import.meta.url))
+const setupModule = new URL('../_setup.mjs', import.meta.url).href
+// `chroxy deploy` always refuses on Windows.
+const posixIt = process.platform === 'win32' ? it.skip : it
 const commanderModule = import.meta.resolve('commander')
 let dir, config, cwd, savedConfig, savedExit, a, b, server, messages, signals, requests
 
@@ -109,7 +110,7 @@ function rollback(expected) {
   return supervisor
 }
 
-it('records running A while deploying B, then really rolls back to A', async () => {
+posixIt('records running A while deploying B, then really rolls back to A', async () => {
   await serve()
   await deploy()
   assert.equal(process.exitCode, undefined)
@@ -123,7 +124,7 @@ it('records running A while deploying B, then really rolls back to A', async () 
   assert.equal(git(['rev-parse', 'HEAD']), a)
 })
 
-it('records a healthy redeploy of the same commit, but refuses a rollback to HEAD', async () => {
+posixIt('records a healthy redeploy of the same commit, but refuses a rollback to HEAD', async () => {
   await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: ago(61) })))
   await deploy()
   assert.equal(readFileSync(refFile(), 'utf8'), b)
@@ -133,7 +134,7 @@ it('records a healthy redeploy of the same commit, but refuses a rollback to HEA
 })
 
 for (const failure of ['young', 'unreachable', 'wrong pid', 'unknown commit', 'malformed commit', 'oversized body', 'redirect', 'invalid start time', 'invalid JSON', 'truncated body', 'timeout']) {
-  it(`records nothing for ${failure}, and rollback checks nothing out`, { timeout: 15000 }, async () => {
+  posixIt(`records nothing for ${failure}, and rollback checks nothing out`, { timeout: 15000 }, async () => {
     await serve((req, res) => {
       if (failure === 'redirect' && req.url === '/api/daemon/idle') {
         res.writeHead(302, { Location: '/redirected' })
@@ -176,7 +177,7 @@ for (const failure of ['young', 'unreachable', 'wrong pid', 'unknown commit', 'm
   })
 }
 
-it('keeps a valid older record when the running version is too young', async () => {
+posixIt('keeps a valid older record when the running version is too young', async () => {
   git(['tag', 'known-good-old', a])
   git(['tag', '-a', 'known-good-broken', `${a}^{tree}`, '-m', 'not a commit'], {
     env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' },
@@ -191,7 +192,7 @@ it('keeps a valid older record when the running version is too young', async () 
   assert.equal(git(['rev-parse', 'HEAD']), a)
 })
 
-it('does not promise rollback to an old unproven record equal to HEAD', async () => {
+posixIt('does not promise rollback to an old unproven record equal to HEAD', async () => {
   git(['tag', 'known-good-old', b])
   writeFileSync(refFile(), b.slice(0, 12))
   await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: ago(40) })))
@@ -203,7 +204,7 @@ it('does not promise rollback to an old unproven record equal to HEAD', async ()
   assert.ok(messages.includes(noEarlier))
 })
 
-it('does not promise rollback for an untagged record', async () => {
+posixIt('does not promise rollback for an untagged record', async () => {
   writeFileSync(refFile(), a)
   await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: ago(40) })))
   await deploy()
@@ -211,7 +212,7 @@ it('does not promise rollback for an untagged record', async () => {
   rollback(false)
 })
 
-it('does not replace the ref when tag creation fails', async () => {
+posixIt('does not replace the ref when tag creation fails', async () => {
   git(['tag', 'known-good-42', a])
   writeFileSync(refFile(), a)
   mock.method(Date, 'now', () => 42)
@@ -224,7 +225,8 @@ it('does not replace the ref when tag creation fails', async () => {
 })
 
 for (const refusal of ['dead supervisor', 'Windows', 'dry run']) {
-  it(`a refused deploy (${refusal}) writes no tag or ref`, async () => {
+  const run = refusal === 'Windows' ? it : posixIt
+  run(`a refused deploy (${refusal}) writes no tag or ref`, async () => {
     await serve()
     if (refusal === 'dead supervisor') mock.method(process, 'kill', () => { throw new Error('not running') })
     if (refusal === 'Windows') {
@@ -258,7 +260,7 @@ for (const refusal of ['dead supervisor', 'Windows', 'dry run']) {
   })
 }
 
-it('keeps one tag for each of five versions, the recorded one among them', async () => {
+posixIt('keeps one tag for each of five versions, the recorded one among them', async () => {
   for (const name of ['one', 'two', 'three']) git(['tag', `known-good-a-${name}`, a])
   const later = { env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' } }
   const versions = []
@@ -277,7 +279,7 @@ it('keeps one tag for each of five versions, the recorded one among them', async
 })
 
 for (const change of ['its record is gone', 'another process answers', 'it started again']) {
-  it(`does not signal when the server restarts during the check (${change})`, async () => {
+  posixIt(`does not signal when the server restarts during the check (${change})`, async () => {
     const started = ago(61)
     await serve((_req, res) => {
       const again = requests.length > 1
@@ -295,7 +297,7 @@ for (const change of ['its record is gone', 'another process answers', 'it start
   })
 }
 
-it('signals when a running server only refreshes its pairing link', async () => {
+posixIt('signals when a running server only refreshes its pairing link', async () => {
   const started = ago(61)
   await serve((_req, res) => {
     connection({ connectionUrl: `chroxy://host?pair=${requests.length}` })
@@ -306,14 +308,14 @@ it('signals when a running server only refreshes its pairing link', async () => 
   assert.equal(signals.at(-1).signal, 'SIGUSR2')
 })
 
-it('keeps one tag for a commit that is deployed over repeatedly', async () => {
+posixIt('keeps one tag for a commit that is deployed over repeatedly', async () => {
   await serve()
   for (let i = 0; i < 3; i++) await deploy()
   assert.equal(tags().length, 1)
   assert.equal(readFileSync(refFile(), 'utf8'), a)
 })
 
-it('prunes past a tag that does not name a commit', async () => {
+posixIt('prunes past a tag that does not name a commit', async () => {
   git(['tag', '-a', 'known-good-broken', `${a}^{tree}`, '-m', 'not a commit'])
   for (let i = 0; i < 7; i++) git(['tag', `known-good-old-${i}`, b])
   await serve()
@@ -322,7 +324,7 @@ it('prunes past a tag that does not name a commit', async () => {
   assert.equal(readFileSync(refFile(), 'utf8'), a)
 })
 
-it('records the version when git is set to sign tags', async () => {
+posixIt('records the version when git is set to sign tags', async () => {
   git(['config', 'tag.gpgSign', 'true'])
   git(['config', 'gpg.program', 'false'])
   await serve()
@@ -330,7 +332,7 @@ it('records the version when git is set to sign tags', async () => {
   assert.equal(readFileSync(refFile(), 'utf8'), a)
 })
 
-it('deploys a clean checkout that uses a local clean filter', async () => {
+posixIt('deploys a clean checkout that uses a local clean filter', async () => {
   git(['config', 'filter.upper.clean', 'tr a-z A-Z'])
   writeFileSync('.gitattributes', 'word.txt filter=upper\n')
   writeFileSync('word.txt', 'lower\n')
@@ -343,7 +345,7 @@ it('deploys a clean checkout that uses a local clean filter', async () => {
   assert.equal(signals.at(-1).signal, 'SIGUSR2')
 })
 
-it('names a record that a rollback may still refuse only as one it would try', async () => {
+posixIt('names a record that a rollback may still refuse only as one it would try', async () => {
   git(['tag', 'known-good-old', a])
   writeFileSync(refFile(), a)
   writeFileSync('packages/server/state-lock-protocol', '2\n')
