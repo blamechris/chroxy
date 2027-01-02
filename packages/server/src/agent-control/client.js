@@ -124,6 +124,47 @@ const SERIAL_REPLY_TYPES = {
 const PRE_READY_BUFFERED_TYPES = new Set(['permission_request', 'permission_resolved', 'permission_expired'])
 const MAX_PRE_READY_BUFFER = 100
 
+/**
+ * #9121 (S6 of #9112): the ONLY frame types a principal-mode client may put on the
+ * wire — the transport handshake plus the observe-tier `principal_*` reads. The
+ * daemon's dispatch allowlist (`principal-policy.js`) is the authority; this is the
+ * client's own second line, so a bug in this process (or a tool added later) cannot
+ * even ask for a host or mutation type with a principal credential. A test checks it
+ * against the daemon's observe-tier roster in both directions.
+ */
+export const PRINCIPAL_CLIENT_OUTBOUND_TYPES = Object.freeze([
+  'auth',
+  'key_exchange',
+  'ping',
+  'principal_subscribe',
+  'principal_unsubscribe',
+  'principal_events_read',
+  'principal_pending_permissions',
+  'principal_sessions_snapshot',
+])
+// Membership is checked against a module-private Set built once from the frozen
+// array: the export cannot be widened at runtime (a frozen Set's `.add()` still works),
+// and nothing outside this module can reach the Set.
+const PRINCIPAL_OUTBOUND = new Set(PRINCIPAL_CLIENT_OUTBOUND_TYPES)
+
+/** A principal-mode client refused to send a type outside its outbound allowlist. */
+export class PrincipalScopeError extends Error {
+  constructor(type) {
+    super(`agent-control is in principal (read-only observer) mode: refusing to send '${typeof type === 'string' ? type.slice(0, 64) : typeof type}'`)
+    this.name = 'PrincipalScopeError'
+    this.code = 'PRINCIPAL_SCOPE'
+  }
+}
+
+/** The daemon answered a correlated request with a refusal (`session_error` echoing its requestId). */
+export class RequestRefusedError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'RequestRefusedError'
+    this.code = code
+  }
+}
+
 /** A mutation was requested while the client is in read-only mode. */
 export class ReadOnlyModeError extends Error {
   constructor(operation) {
@@ -310,7 +351,12 @@ export class AgentControlClient extends EventEmitter {
 
     this._url = opts.url
     this._token = opts.token
-    this.readOnly = opts.readOnly === true
+    // #9121: a principal-mode client authenticates with a scoped principal token and
+    // may send only PRINCIPAL_CLIENT_OUTBOUND_TYPES (checked in `_assertOutboundAllowed`).
+    // It is read-only by construction: no principal tier reachable in v1 S6 has a
+    // mutation this client implements.
+    this.principal = opts.principal === true
+    this.readOnly = opts.readOnly === true || this.principal
     this._connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     this._requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this._pinnedIdentityKey = opts.identityPublicKey || null
@@ -641,28 +687,101 @@ export class AgentControlClient extends EventEmitter {
    * retried, so an uncertain outcome is reported as uncertain.
    * @param {string} type
    * @param {object} fields
-   * @param {{ replyType: string, timeoutMs?: number, acceptError?: boolean, onSent?: () => void }} opts
+   * @param {{ replyType: string, timeoutMs?: number, acceptError?: boolean, onSent?: () => void, requestId?: string, refusalTypes?: string[], signal?: AbortSignal }} opts
    * @returns {Promise<object>}
    */
-  async request(type, fields, { replyType, timeoutMs = this._requestTimeoutMs, acceptError = false, onSent }) {
+  async request(type, fields, { replyType, timeoutMs = this._requestTimeoutMs, acceptError = false, onSent, requestId = randomUUID(), refusalTypes = [], signal }) {
     this._assertReady()
-    const requestId = randomUUID()
     return new Promise((resolve, reject) => {
       // Registered with the common pending-operation cleanup (`_rejectAllPending`), so
       // close(), a socket close and a connection failure all settle it with that error.
       const abort = (err) => done(reject, err)
-      const done = (fn, v) => { clearTimeout(timer); this.removeListener('message', onMsg); this._pendingRequests.delete(abort); fn(v) }
+      const onCancel = () => done(reject, Object.assign(new Error('Request cancelled.'), { code: 'CANCELLED' }))
+      const done = (fn, v) => { clearTimeout(timer); signal?.removeEventListener('abort', onCancel); this.removeListener('message', onMsg); this._pendingRequests.delete(abort); fn(v) }
       const timer = setTimeout(() => done(reject, new TimeoutError(type, timeoutMs)), timeoutMs)
       this._pendingRequests.add(abort)
       const onMsg = (msg) => {
         if (msg?.requestId !== requestId) return
         if (msg.type === replyType || (acceptError && (msg.type === 'error' || msg.type === 'session_error'))) {
           done(resolve, msg)
+        } else if (refusalTypes.includes(msg.type)) {
+          const code = typeof msg.code === 'string' ? msg.code.slice(0, 64) : 'refused'
+          done(reject, new RequestRefusedError(code, `daemon refused '${type}' (${code})`))
         }
       }
       this.on('message', onMsg)
+      signal?.addEventListener('abort', onCancel, { once: true })
+      if (signal?.aborted) { onCancel(); return }
       try { this._send({ ...fields, type, requestId }); onSent?.() } catch (err) { done(reject, err) }
     })
+  }
+
+  /**
+   * Send one frame that has no reply (#9121: `principal_unsubscribe`). Goes through
+   * `_send`, so the principal outbound allowlist applies exactly as for `request()`.
+   * @param {string} type
+   * @param {object} [fields]
+   */
+  notify(type, fields = {}) {
+    this._assertReady()
+    this._send({ ...fields, type })
+  }
+
+  /** Unsubscribe has no ack: a correlated read fences it, including limiter refusals. */
+  async unsubscribePrincipal(sessionIds, timeoutMs) {
+    const deadline = Date.now() + Math.max(0, timeoutMs)
+    while (this.state === 'ready') {
+      const delay = Math.max(0, (this._principalRetryAt || 0) - Date.now())
+      if (Date.now() + delay >= deadline) break
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+      if (this.state !== 'ready') return
+      try {
+        this.notify('principal_unsubscribe', { sessionIds })
+        await this.request('principal_sessions_snapshot', {}, {
+          replyType: 'principal_sessions_snapshot_result', refusalTypes: ['session_error', 'error'],
+          timeoutMs: Math.max(1, deadline - Date.now()),
+        })
+        return
+      } catch (err) {
+        if (err.code !== 'RATE_LIMITED') break
+      }
+    }
+    // Closing the socket ends every subscription, even when the limiter prevents
+    // confirming an unsubscribe inside the caller's remaining time budget.
+    await this.close()
+  }
+
+  /**
+   * Wait for the first ready-state message `predicate` accepts (#9121: the principal
+   * observer's doorbell). Resolves with the message, or with `null` when `timeoutMs`
+   * elapses; REJECTS with the teardown error when the connection closes, fails or is
+   * closed locally (it is registered with the same `_pendingRequests` cleanup as
+   * `request()`), so a waiter can never outlive its connection.
+   * @param {(msg: object) => boolean} predicate
+   * @param {number} timeoutMs
+   * @param {{ signal?: AbortSignal }} [opts]
+   * @returns {{ promise: Promise<object|null>, cancel: () => void }}
+   */
+  waitForMessage(predicate, timeoutMs, { signal } = {}) {
+    this._assertReady()
+    let cancel
+    const promise = new Promise((resolve, reject) => {
+      const abort = (err) => done(reject, err)
+      const onCancel = () => done(reject, Object.assign(new Error('Request cancelled.'), { code: 'CANCELLED' }))
+      const done = (fn, v) => { clearTimeout(timer); signal?.removeEventListener('abort', onCancel); this.removeListener('message', onMsg); this._pendingRequests.delete(abort); fn(v) }
+      const timer = setTimeout(() => done(resolve, null), Math.max(0, timeoutMs))
+      const onMsg = (msg) => {
+        let hit = false
+        try { hit = predicate(msg) === true } catch { hit = false }
+        if (hit) done(resolve, msg)
+      }
+      cancel = () => done(resolve, null)
+      this._pendingRequests.add(abort)
+      this.on('message', onMsg)
+      signal?.addEventListener('abort', onCancel, { once: true })
+      if (signal?.aborted) onCancel()
+    })
+    return { promise, cancel }
   }
 
   async listSessions() {
@@ -1469,6 +1588,12 @@ export class AgentControlClient extends EventEmitter {
    *   value becomes the resolved value; a thrown error rejects.
    */
   _waitForOneOf(types, timeoutMs, opts = {}) {
+    if (this._principalAuthFailure) return Promise.reject(this._principalAuthFailure)
+    if (this._principalGreeting && types.includes('auth_ok')) {
+      const greeting = this._principalGreeting
+      this._principalGreeting = null
+      try { return Promise.resolve(opts.onMatch ? opts.onMatch(greeting) : greeting) } catch (err) { return Promise.reject(err) }
+    }
     if (timeoutMs <= 0) {
       return Promise.reject(new TimeoutError(types.join('|'), timeoutMs, { connectBudgetMs: this._connectTimeoutMs }))
     }
@@ -1537,7 +1662,20 @@ export class AgentControlClient extends EventEmitter {
     return chained
   }
 
+  /**
+   * #9121: the principal-mode outbound gate. Called first by BOTH send paths (plaintext
+   * handshake and encrypted application frames), before the socket is touched, so a
+   * type outside PRINCIPAL_CLIENT_OUTBOUND_TYPES never reaches the wire on a principal
+   * credential. A no-op for a primary-token client.
+   */
+  _assertOutboundAllowed(payload) {
+    if (this.principal && !PRINCIPAL_OUTBOUND.has(payload?.type)) {
+      throw new PrincipalScopeError(payload?.type)
+    }
+  }
+
   _sendPlain(payload) {
+    this._assertOutboundAllowed(payload)
     if (!this._ws || this._ws.readyState !== this._ws.OPEN) {
       throw new NotConnectedError('socket is not open')
     }
@@ -1545,6 +1683,7 @@ export class AgentControlClient extends EventEmitter {
   }
 
   _send(payload) {
+    this._assertOutboundAllowed(payload)
     if (!this._ws || this._ws.readyState !== this._ws.OPEN) {
       throw new NotConnectedError('socket is not open')
     }
@@ -1632,6 +1771,19 @@ export class AgentControlClient extends EventEmitter {
   }
 
   _dispatch(msg, authenticated = false) {
+    if (this.principal && this._state === 'connecting' && msg.type === 'auth_fail') {
+      // Refusals can follow an automatic greeting from a no-sign-in daemon.
+      // Retain the refusal between handshake phases, including before key exchange.
+      const reason = redactPublicText(msg.reason || 'unknown reason', this._token)
+      this._principalAuthFailure = new ConnectionRefusedError('AUTH_FAILED', `daemon rejected authentication: ${reason}`)
+      this._abortHandshakeWaiters(this._principalAuthFailure)
+      return
+    }
+    if (this.principal && this._state === 'connecting' && msg.type === 'auth_ok' && this.listenerCount('_handshake') === 0) {
+      // A no-sign-in daemon can greet on open, before connect() resumes.
+      // Keep that greeting until the authentication waiter is attached.
+      this._principalGreeting = msg
+    }
     if (this._state !== 'ready') {
       // During the handshake/startup fence, request/response correlation
       // (input acks, list/create/subscribe replies) is deliberately BLIND —
@@ -1650,6 +1802,10 @@ export class AgentControlClient extends EventEmitter {
         if (this._preReadyBuffer.length >= MAX_PRE_READY_BUFFER) this._preReadyBuffer.shift()
         this._preReadyBuffer.push({ msg, authenticated })
       }
+      if (this.principal && msg.type === 'rate_limited') {
+        this._abortHandshakeWaiters(this._principalRateLimit(msg))
+        return
+      }
       this.emit('_handshake', msg)
       return
     }
@@ -1659,6 +1815,13 @@ export class AgentControlClient extends EventEmitter {
     // message reaching this point is as authenticated as the connection is.
     this._trackPermissionObservation(msg)
     this._processReadyMessage(msg)
+  }
+
+  /** The error for the daemon's `rate_limited` frame; also records when to try again. */
+  _principalRateLimit(msg) {
+    const retryAfterMs = Number.isFinite(msg.retryAfterMs) && msg.retryAfterMs >= 0 ? msg.retryAfterMs : 60_000
+    this._principalRetryAt = Date.now() + retryAfterMs
+    return Object.assign(new Error('Chroxy message limit reached. Retry after the indicated delay.'), { code: 'RATE_LIMITED', retryAfterMs })
   }
 
   /**
@@ -1679,6 +1842,11 @@ export class AgentControlClient extends EventEmitter {
    */
   _processReadyMessage(rawMsg) {
     const msg = this._redactMessageDeep(rawMsg)
+    if (this.principal && msg.type === 'rate_limited') {
+      // The daemon supplies no requestId. No outstanding request can safely assume
+      // it was admitted; settle all of them, including a blocked doorbell, at once.
+      this._rejectAllPending(this._principalRateLimit(msg))
+    }
     if (msg.type === 'input_ack' && typeof msg.clientMessageId === 'string') {
       const key = this._inputAckKey(msg.sessionId, msg.clientMessageId)
       const pending = this._pendingInputAcks.get(key)
@@ -1880,6 +2048,7 @@ export class AgentControlClient extends EventEmitter {
     safe.name = redactPublicText(err?.name || 'Error', this._token)
     if (typeof err?.code === 'string') safe.code = redactPublicText(err.code, this._token)
     else if (typeof err?.code === 'number') safe.code = err.code
+    if (Number.isFinite(err?.retryAfterMs)) safe.retryAfterMs = err.retryAfterMs
     if (typeof err?.stack === 'string') safe.stack = redactPublicText(err.stack, this._token)
     return safe
   }

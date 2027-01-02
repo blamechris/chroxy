@@ -14,6 +14,59 @@ session lifecycle, the `input_ack` admission contract) end to end. The implement
 be added to the **MCP host's own configuration** — the CLI or app that spawned *you* — and
 started by that host as a subprocess talking stdio. See "Host configuration" below.
 
+## Watch with an agent's own sign-in
+
+First [create a Watch sign-in](agent-read-only-access.md) in an owner terminal.
+Give the MCP host its token **file path**, keeping the file owner-only (0600).
+For a client with a JSON MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "chroxy-watch": {
+      "command": "chroxy",
+      "args": ["agent-control", "--stdio", "--principal", "--token-file", "/absolute/config/agents/codex.token"]
+    }
+  }
+}
+```
+
+`CHROXY_AGENT_TOKEN_FILE` can name the file instead (an empty value is unset). If it and `--token-file`
+name different files, startup is refused. This mode uses the existing sign-in
+file reader and connects to this machine's local daemon, using the same address
+lookup as `chroxy agent check`. Use `--port <port>` if no local port was recorded.
+Remove `--url` and `CHROXY_AGENT_CONTROL_URL`; URL overrides are refused.
+It never uses the host token or `CHROXY_AGENT_CONTROL_TOKEN`, including when the
+file is missing, unsafe, expired or revoked. Windows gives the same refusal as
+sign-in creation, which is unsupported there.
+The MCP host can start before Chroxy is running; calls report that it is not
+running and retry the local lookup on the next call. A missing token file may
+mean the sign-in was revoked; unsafe or malformed files refuse startup.
+
+The five tools are `chroxy_list_sessions`, `chroxy_get_events`,
+`chroxy_pending_permissions`, `chroxy_wait_events` and `chroxy_daemon_info`.
+Changing tools are absent and direct calls are refused. The daemon checks which
+sessions this sign-in may read. A server running without sign-in is refused:
+limited sign-ins do not limit anything there.
+
+Pass a returned opaque cursor back unchanged to read newer events.
+`chroxy_wait_events` accepts up to 32 session ids and waits at most 60 seconds
+(65 seconds for the whole call, including reads). Only one wait runs per
+connection, and its subscription ends on every exit. Gaps mean some events
+could not be served; an empty result or timeout never means the work finished.
+The daemon allows up to 120 messages per minute per sign-in including burst allowance; `RATE_LIMITED` includes `retryAfterMs`, and cleanup retries within the call budget or closes the connection to end its subscription.
+Unavailable caller-supplied session ids are listed in `unavailable` without
+distinguishing missing sessions from sessions outside the grant. When ids are
+omitted, previous cursors take priority for the 32 places; `sessionsTruncated`
+says when visible sessions were left out. The event limit is shared across
+sessions so one busy session cannot consume every other session's share.
+
+Watch guides agents that follow the rules. It does not contain a program
+running as the same user, which can read the host's credentials. Use a separate
+user, container or sandbox without those credentials when containment is needed.
+Without `--principal`, the existing host-token mode below still applies and
+prints a one-line notice pointing to Watch.
+
 ## Relationship to existing epics
 
 This is a bounded foundation, not a replacement for any of the following — each owns a
@@ -77,10 +130,9 @@ merely by omission from `tools/list`.
 Full detail lives in [`docs/security/bearer-token-authority.md`](../security/bearer-token-authority.md)
 and [`docs/security/encryption-threat-model.md`](../security/encryption-threat-model.md) — this
 adapter does not introduce a new token class or widen what a token is allowed to do; the
-daemon's existing authority checks are the actual floor. A scoped, revocable agent-principal
-credential that moves these gates into the daemon is designed but not yet implemented
-([`docs/security/agent-principals.md`](../security/agent-principals.md), #9112). Specific to
-`agent-control`:
+daemon's existing authority checks are the actual floor. Watch uses a scoped, revocable credential enforced by the daemon
+([`agent-principals.md`](../security/agent-principals.md)). The following describes
+the existing host-token mode unless stated otherwise:
 
 - The bearer token is held **in memory only** for the life of the process — never in argv,
   never logged, and redacted (exact match, plus the shared value-shape patterns) out of

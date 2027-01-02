@@ -27,6 +27,9 @@ variables. The agent checks its access with:
 chroxy agent check --token-file /absolute/config/agents/codex.token
 ```
 
+For an MCP client, use [`agent-control --stdio --principal --token-file <path>`](agent-control.md#watch-with-an-agents-own-sign-in).
+That guide includes a client configuration example and the read-only tools.
+
 Use `--json` for structured metadata and visible sessions. Watch can only read
 sessions within the granted folders or ids, and only what was recorded after it
 was created, or after agents were last turned back on. It cannot send messages, edit files, run

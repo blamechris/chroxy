@@ -26,9 +26,10 @@ import { readPrincipalAuditLog, printableAuditField, PRINCIPAL_LOG_DEFAULT_LIMIT
 import { resolvePrincipalCheckConnection } from './principal-check-connection.js'
 import { shownPrincipalValue, validatePrincipalDisplay } from '../principal-display.js'
 
+import { refusedMessage, noSignedInServer, principalTokenFileMessage, principalConnectionMessage, principalFailureMessage } from './principal-messages.js'
+
 const out = (s) => process.stdout.write(`${s}\n`)
 const err = (s) => process.stderr.write(`${s}\n`)
-const noSignedInServer = 'No Chroxy server with sign-in was found. If one runs without sign-in, agent limits do not apply there.'
 
 /** Connect to the local daemon as the primary client; resolves a `{ request, close }` pair. */
 async function connectToLocalDaemon(deps = {}) {
@@ -87,65 +88,6 @@ function jsonPrincipal(principal) {
 const repeated = value => value === undefined ? [] : Array.isArray(value) ? value : [value]
 const collect = (value, previous) => [...previous, value]
 
-const refusalMessages = {
-  AUTH_DISABLED: 'This server runs without sign-in. Agent limits do not apply here.',
-  auth_disabled: 'This server runs without sign-in. Agent limits do not apply here.',
-  agents_off: 'Agent sign-ins are turned off.',
-  AGENTS_OFF: 'Agent sign-ins are turned off.',
-  AGENTS_DISABLED: 'Agent sign-ins are turned off for every agent or for this label.',
-  expired: 'This agent sign-in has expired.',
-  EXPIRED: 'This agent sign-in has expired.',
-  audit_unavailable: 'Activity cannot be recorded. The request was refused.',
-  AUDIT_UNAVAILABLE: 'Activity cannot be recorded. The request was refused.',
-  too_many_connections: 'This agent has too many open connections.',
-  connection_limit: 'This agent has too many open connections.',
-  rate_limited: 'Agent sign-in attempts are temporarily limited. Try again later.',
-  PRINCIPAL_CONNECTION_LIMIT: 'This agent has too many open connections.',
-  STORE_WRITE_FAILED: 'The sign-in could not be confirmed on disk.',
-  STORE_FULL: 'The agent sign-in store is full. Wait for old sign-ins to be cleaned up, or name fewer sessions or folders.',
-  NOT_AUTHORIZED: 'Managing agent sign-ins requires the owner token from this machine.',
-  UNAVAILABLE: 'The agent sign-in store is unavailable on this server.',
-  GRANT_FAILED: 'The sign-in request could not be validated.',
-  BAD_LABEL: 'Use a label with 1 to 32 lowercase letters, digits, underscores or hyphens.',
-  BAD_ENTRY: 'The sign-in entry is invalid.',
-  BAD_CONSTRAINTS: 'Name at least one valid session id or folder, with at most 64 of each.',
-  BAD_TTL: 'The sign-in lifetime must be a positive duration.',
-  TTL_TOO_LONG: 'The sign-in lifetime cannot exceed 7 days.',
-  ID_IN_USE: 'That sign-in identity already exists.',
-  INVALID_DISPLAY_CHARACTERS: 'Folders, session ids and the Chroxy configuration path must not contain control or invisible characters, or names that start or end with a space.',
-  SESSION_NOT_FOUND: 'A named session does not exist. Check its id and try again.',
-  TOKEN_FILE_MISSING: 'The token file is missing.',
-  TOKEN_FILE_UNREADABLE: 'The token file cannot be read safely.',
-  TOKEN_FILE_CHANGED: 'The token file changed. Check the agents folder before trying again.',
-  STORE_INVALID: 'The agent sign-in store is damaged or cannot be trusted.',
-  store_invalid: 'The agent sign-in store is damaged or cannot be trusted.',
-  DUPLICATE_LABEL: 'A live or overlapping agent sign-in already has this label.',
-  LABEL_IN_USE: 'A live or overlapping agent sign-in already has this label.',
-  TOKEN_FILE_EXISTS: 'The token file already exists and cannot be replaced.',
-  TOKEN_FILE_INVALID: 'The existing token file is not a trusted Chroxy token file.',
-  BAD_SCOPE: 'Only Watch (observe) sign-ins can be created.',
-  FOLDER_MISSING: 'A requested folder is missing.',
-  CONFIG_FOLDER_MISSING: 'The Chroxy configuration folder is missing or cannot be read.',
-  FOLDER_CHANGED: 'A folder changed while you were confirming. Nothing was created. Run the command again.',
-  FOLDER_NOT_DIRECTORY: 'A requested folder is not a directory.',
-  FOLDER_TOO_BROAD: 'A folder cannot be the filesystem root, the home folder or a parent of the home folder.',
-  FOLDER_CONFIG: 'A folder cannot be, contain or be inside Chroxy configuration.',
-  BAD_FOLDERS: 'Name valid folders for this sign-in.',
-  BAD_FOLDER: 'A requested folder is invalid.',
-  TOKEN_FILE_IN_USE: 'This token file belongs to a live agent sign-in.',
-  TOKEN_FILE_PERMISSIONS: 'The token file permissions are unsafe. It must be owner-only (0600).',
-  TOKEN_FILE_UNSAFE: 'The token file is unsafe. Links and nonregular files are refused.',
-  TOKEN_FILE_WRITE_FAILED: 'The token file could not be written. No sign-in was created.',
-  TOKEN_DIRECTORY_UNSAFE: 'The agent token folder is unsafe. It must be an owner-only folder owned by this user.',
-  WINDOWS_UNSUPPORTED: 'Creating agent sign-ins is not supported on Windows.',
-}
-
-function refusedMessage(code) {
-  return refusalMessages[code] || (/^E[A-Z0-9]+$/.test(code)
-    ? `The sign-in request could not access its files. Check folder permissions and available disk space. (${code})`
-    : 'Agent sign-in request refused.')
-}
-
 export async function runAgentGrant(options = {}, deps = {}) {
   const w = deps.out || out
   const e = deps.err || err
@@ -168,7 +110,7 @@ export async function runAgentGrant(options = {}, deps = {}) {
   const { validatePrincipalFolders } = await import('../principal-token-file.js')
   let cwdRoots
   try { cwdRoots = validatePrincipalFolders(repeated(options.cwd), { configDir: deps.configDir, homeDir: deps.homeDir }) } catch (error) {
-    return refuse(error.code || 'invalid_folder', refusalMessages[error.code] || 'Folder refused: it must exist, be a folder, and exclude the home folder, its parents and Chroxy configuration.')
+    return refuse(error.code || 'invalid_folder', refusedMessage(error.code))
   }
   const ttlMs = days * 86400000
   w(`New agent sign-in: ${options.label}\nLevel: Watch (observe)\nFolders:`)
@@ -188,7 +130,7 @@ export async function runAgentGrant(options = {}, deps = {}) {
   if (confirmed !== options.label) return refuse('confirmation_mismatch', 'Label did not match. No agent sign-in was created.')
   const result = await ask('principal_admin_grant', { label: options.label, scope: 'observe', cwdRoots, sessionIds: [...new Set(sessionIds)], ttlMs }, deps)
   if (!result.ok) {
-    e(result.reason === 'no_token' ? refusalMessages.AUTH_DISABLED : result.requestSent ? 'The outcome is unconfirmed; check agent list before trying again.' : result.reason === 'not_running' ? noSignedInServer : 'Could not reach the local Chroxy server. No grant request was sent.')
+    e(result.reason === 'no_token' ? refusedMessage('AUTH_DISABLED') : result.requestSent ? 'The outcome is unconfirmed; check agent list before trying again.' : result.reason === 'not_running' ? noSignedInServer : 'Could not reach the local Chroxy server. No grant request was sent.')
     return { ok: false, reason: result.reason }
   }
   const reply = result.reply
@@ -219,15 +161,11 @@ export async function runAgentCheck(options = {}, deps = {}) {
   const { readPrincipalTokenFile } = await import('../principal-token-file.js')
   const credential = readPrincipalTokenFile(resolve(options.tokenFile))
   if (!credential.ok) {
-    const message = credential.code === 'TOKEN_FILE_MISSING' ? 'Agent token file is missing.'
-      : credential.code === 'TOKEN_FILE_PERMISSIONS' ? 'Agent token file is too open. Set its permissions to 0600.'
-        : 'This is not a trusted Chroxy agent token file. Use its original owner-only regular file; links are refused.'
+    const message = principalTokenFileMessage(credential.code)
     return fail(credential.code || 'invalid_token_file', message)
   }
   const target = resolvePrincipalCheckConnection(options, deps)
-  if (!target.ok) return fail(target.reason, target.reason === 'liveness_unverified' ? LIVENESS_UNVERIFIED_MESSAGE
-    : target.reason === 'bad_port' ? 'Port must be an integer from 1 to 65535.'
-      : target.reason === 'missing_port' ? 'No local port was recorded. Supply --port <port>.' : noSignedInServer)
+  if (!target.ok) return fail(target.reason, principalConnectionMessage(target.reason))
   const { AgentControlClient } = deps.AgentControlClient ? { AgentControlClient: deps.AgentControlClient } : await import('../agent-control/client.js')
   let client
   try {
@@ -252,14 +190,8 @@ export async function runAgentCheck(options = {}, deps = {}) {
     }
     return { ok: true, principal, sessions, truncated }
   } catch (error) {
-    if (error?.code === 'AUTH_FAILED') {
-      // Auth normally refuses opaquely; use only fixed reasons if supplied.
-      for (const reason of ['connection_limit', 'audit_unavailable', 'rate_limited', 'agents_off', 'expired', 'auth_disabled']) {
-        if (error.message === `daemon rejected authentication: ${reason}`) return fail(reason, refusedMessage(reason))
-      }
-      return fail('refused', 'Agent sign-in refused. It may be expired, revoked or turned off.')
-    }
-    return fail('unavailable', 'Could not reach the local Chroxy server or complete the check.')
+    const failure = principalFailureMessage(error)
+    return fail(failure.reason, failure.message)
   } finally { try { await client?.close() } catch { /* closed */ } }
 }
 
