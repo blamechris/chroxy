@@ -724,6 +724,16 @@ export const AUDITED_SINKS = [
   },
   // Shared git config runners and lifecycle operations.
   {
+    file: 'worktree-reclaim.js',
+    match: "execFile(command, args, COMMAND_OPTIONS, (err, stdout, stderr) => { if (err) reject(Object.assign(err, { stdout, stderr })) else resolve(stdout) })",
+    reason: 'Private runner called only with literal du/lsof commands and flags plus an absolute server-resolved folder or ignored-entry path; no client path or shell string reaches it.',
+  },
+  {
+    file: 'worktree-reclaim.js',
+    match: "execFileWithGitConfig(GIT, ['-C', cwd, ...args], options)",
+    reason: 'Private hardened Git runner: cwd is an absolute verified repository or server-resolved worktree path; args are fixed operations, absolute verified removal paths, or a literal --contains=HEAD. Requests supply only a hex id and a server-issued receipt, never argv or a path.',
+  },
+  {
     file: "git-hardening.js",
     match: "execFileSync(getGitBinary(), CONFIG_ARGS, options)",
     reason: "CONFIG_ARGS is a fixed array containing only config --list --null --show-scope --includes; cwd is an exec option, never an argv element.",

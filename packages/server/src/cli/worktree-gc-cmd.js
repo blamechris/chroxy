@@ -277,6 +277,15 @@ export function registerWorktreeCommand(program, deps = {}) {
     .command('worktree')
     .description('Manage chroxy/agent git worktrees')
 
+  wt.command('reclaim [id]')
+    .description('List session folders, or confirm removal of one folder through the running server')
+    .option('--json', 'List as JSON (cannot remove)')
+    .action(async (id, options) => {
+      const { runWorktreeReclaim } = await import('./worktree-reclaim-cmd.js')
+      const result = await runWorktreeReclaim(id, options, deps)
+      if (!result.ok) process.exitCode = 1
+    })
+
   wt
     .command('gc')
     .description('Reclaim orphaned worktrees locked by dead agent processes (dry-run by default)')

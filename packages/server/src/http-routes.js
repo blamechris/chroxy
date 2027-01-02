@@ -25,6 +25,7 @@ import { sendOversizeResponse } from './http-oversize.js'
 import { resolveDashboardDist, dashboardBuildIdOf } from './dashboard-build.js'
 import { resolveOAuthCallback, MCP_OAUTH_CALLBACK_PATH } from './byok-mcp-oauth.js'
 import { challengeFromUrl, computeHealthProof } from './health-proof.js'
+import { WorktreeReclaimer } from './worktree-reclaim.js'
 
 /**
  * #5683 — read + JSON-parse a request body with a byte cap. Resolves to the
@@ -893,6 +894,41 @@ export function createHttpHandler(server, { dashboardDist } = {}) {
       }))
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ pages }))
+      return
+    }
+
+    if (req.method === 'POST' && snapPath === '/api/worktrees/reclaim') {
+      if (!server._validatePrimaryBearerAuth(req, res)) return
+      const bearer = captureBearer(server, req)
+      readJsonBodyCapped(req, res, 4096).then(async (body) => {
+        if (body === null) return
+        const authorized = () => server.authRequired && bearerStillValid(server, bearer) &&
+          !server._pairingManager?.isSessionTokenValid(bearer.token)
+        if (!authorized()) {
+          res.writeHead(403, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'unauthorized' }))
+          return
+        }
+        try {
+          server._worktreeReclaimer ||= new WorktreeReclaimer(server.sessionManager, server._orchestrationManager)
+          const reclaimer = server._worktreeReclaimer
+          let result
+          if (body.action === 'list' && Object.keys(body).length === 1) result = await reclaimer.list()
+          else if (body.action === 'inspect' && Object.keys(body).every(k => ['action', 'id'].includes(k))) result = await reclaimer.inspect(body.id, authorized)
+          else if (body.action === 'remove' && Object.keys(body).every(k => ['action', 'id', 'receipt', 'confirmed', 'confirmIgnored'].includes(k))) {
+            result = await reclaimer.remove(body, authorized)
+          } else throw new Error('Use list, inspect or remove with a listed id.')
+          if (res.destroyed || res.writableEnded) return
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (err) {
+          if (res.destroyed || res.writableEnded) return
+          res.writeHead(409, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: err.message || 'Folder kept.' }))
+        }
+      }).catch(() => {
+        if (!res.destroyed && !res.writableEnded) { res.writeHead(500); res.end('Folder state is unknown.') }
+      })
       return
     }
 

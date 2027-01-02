@@ -28,7 +28,7 @@ function trimSlash(s) {
   return typeof s === 'string' ? s.replace(/\/+$/, '') : s
 }
 
-async function daemonRequest(method, path, deps, { body } = {}) {
+export async function daemonRequest(method, path, deps, { body, timeoutMs = 10_000 } = {}) {
   const fetchFn = deps.fetchFn || globalThis.fetch
   const defaultPort = deps.defaultPort || 8765
 
@@ -49,7 +49,7 @@ async function daemonRequest(method, path, deps, { body } = {}) {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(timeoutMs),
     })
     let json = null
     try { json = await res.json() } catch { /* non-JSON */ }

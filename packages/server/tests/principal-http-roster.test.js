@@ -64,6 +64,7 @@ const ROSTER = [
   { method: 'DELETE', match: "snapPath.startsWith('/api/paired-devices/')", url: '/api/paired-devices/none', guard: 'primary' },
   { method: 'POST', match: "snapPath === '/api/pages' &&", url: '/api/pages', guard: 'primary', body: {} },
   { method: 'GET', match: "snapPath === '/api/pages' &&", url: '/api/pages', guard: 'primary' },
+  { method: 'POST', match: "snapPath === '/api/worktrees/reclaim'", url: '/api/worktrees/reclaim', guard: 'primary', body: { action: 'list' } },
   { method: 'DELETE', match: "snapPath.startsWith('/api/pages/')", url: '/api/pages/none', guard: 'primary' },
   { method: 'GET', match: "snapPath === '/api/pool/stats'", url: '/api/pool/stats', guard: 'bearer' },
   { method: 'GET', match: "diagPathname === '/diagnostics'", url: '/diagnostics', guard: 'bearer' },

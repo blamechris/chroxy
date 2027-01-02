@@ -27,6 +27,7 @@
  */
 
 import { EventEmitter } from 'node:events'
+import { worktreeContains } from '../worktree-reclaim.js'
 import { randomBytes } from 'node:crypto'
 import { extractDecision, DecisionParseError, buildRepairPrompt } from './decision-contract.js'
 import { makeGate, resolveGate as resolveGateModel, nextGateId, assertRunTransition, assertNodeTransition } from './run-model.js'
@@ -249,6 +250,7 @@ export class OrchestrationManager extends EventEmitter {
 
   createRun({ title = '', goal = null, cwd, preset = null, budgetUsd = null, autoApprovePlan = false, roleOverrides = null } = {}) {
     if (!cwd || typeof cwd !== 'string') throw new Error('createRun requires a cwd')
+    this._sm._assertWorktreeNotReclaiming?.({ cwd })
     if (this._validateCwd) {
       const cwdError = this._validateCwd(cwd)
       if (cwdError) throw new Error(`invalid cwd: ${cwdError}`)
@@ -1208,6 +1210,15 @@ export class OrchestrationManager extends EventEmitter {
       // nodes/timeline/rollup).
       return cached ? cached.summary : recordToRunSummary(record, { report: this._reportExtra(row.runId) })
     }).filter(Boolean)
+  }
+
+  usesWorktree(path, sessionId) {
+    for (const run of this._runs.values()) {
+      if (run.ownedSessions.has(sessionId) || worktreeContains(path, run.cwd) ||
+          worktreeContains(path, run.integration?.worktreePath) ||
+          [...run.subtasks.values()].some(st => worktreeContains(path, st.worktreePath))) return true
+    }
+    return false
   }
 
   // { seq, run: RunDetail } for one run.

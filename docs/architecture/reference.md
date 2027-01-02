@@ -49,6 +49,7 @@ For essential dev workflow, see [CLAUDE.md](/CLAUDE.md).
 | SessionContext | `src/session-context.js` | Session context data extraction (git branch, project, diff) |
 | SessionHandlers | `src/handlers/session-handlers.js` | WS message handlers for session lifecycle operations |
 | SessionManager | `src/session-manager.js` | Session lifecycle management |
+| WorktreeReclaimer | `src/worktree-reclaim.js` | Async lightweight list, single-id inspect receipts and reserved manual removal over `POST /api/worktrees/reclaim`; see [command and HTTP contract](../guides/worktree-reclaim.md) |
 | SessionStatePersistence | `src/session-state-persistence.js` | Session state file I/O |
 | SessionTimeoutManager | `src/session-timeout-manager.js` | Session idle timeout management |
 | Supervisor | `src/supervisor.js` | Tunnel owner + child auto-restart (named tunnel mode) |
