@@ -23,7 +23,7 @@ describe('StdinDisabledBanner', () => {
     const banner = component!.root.findByProps({ testID: 'stdin-disabled-banner' });
     expect(banner).toBeTruthy();
 
-    const message = 'Input forwarding lost. This session stays open. Both sessions can edit the same files.';
+    const message = 'This session can no longer receive messages. It stays open. Both sessions share a folder. The original session may still be changing the same files.';
     expect(banner.props.accessibilityLabel).toBe(message);
     expect(banner.findAllByType(Text).some(node => node.props.children === message)).toBe(true);
     const button = banner.findByProps({ testID: 'stdin-disabled-restart-button' });

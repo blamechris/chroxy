@@ -294,7 +294,7 @@ export function sessionChromeItemFacts(input: ChromeFactsInput): ChromeItemFacts
           : `${busy.length} sessions working`,
       rows: busy.length,
     },
-    { id: 'stdin-disabled', kind: 'notice', severity: 'action', label: 'Input forwarding lost' },
+    { id: 'stdin-disabled', kind: 'notice', severity: 'action', label: 'Session can’t receive messages' },
     // Another device drives this session: this one cannot send until the owner takes over.
     { id: 'observer', kind: 'notice', severity: 'action', label: 'Another device is driving' },
     { id: 'cost-threshold', kind: 'notice', severity: 'warning', label: 'Cost threshold reached' },

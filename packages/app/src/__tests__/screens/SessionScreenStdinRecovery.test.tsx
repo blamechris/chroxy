@@ -92,10 +92,10 @@ describe.each([false, true])('input recovery (worktree=%s)', worktree => {
 
     const banner = tree.root.findByType(StdinDisabledBanner);
     const message = () => tree.root.findByProps(notice).props.accessibilityLabel;
-    expect(message()).toContain('This session stays open.');
+    expect(message()).toContain('This session can no longer receive messages. It stays open.');
     expect(message()).toContain(worktree
       ? 'The new session uses a fresh working folder. Unsaved changes stay here.'
-      : 'Both sessions can edit the same files.');
+      : 'Both sessions share a folder. The original session may still be changing the same files.');
     act(() => { banner.props.onRestart('missing'); });
     expect(createSession).not.toHaveBeenCalled();
     expect(destroySession).not.toHaveBeenCalled();

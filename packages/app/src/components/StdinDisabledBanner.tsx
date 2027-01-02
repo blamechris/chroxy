@@ -40,11 +40,11 @@ export function StdinDisabledBanner({
     ? `The original ${worktree ? 'repository ' : ''}folder is unknown. Choose a folder manually in New Session.`
     : worktree
       ? 'The new session uses a fresh working folder. Unsaved changes stay here.'
-      : 'Both sessions can edit the same files.';
+      : 'Both sessions share a folder. The original session may still be changing the same files.';
   const status = !request ? '' : request.pending
     ? ` Requested “${request.label}”.`
     : ` We can’t confirm that “${request.label}” started. Check the session list before retrying.`;
-  const message = `Input forwarding lost. This session stays open. ${guidance}${status}`;
+  const message = `This session can no longer receive messages. It stays open. ${guidance}${status}`;
   const buttonLabel = request?.pending ? 'Waiting…' : actionLabel;
 
   return (
