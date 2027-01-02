@@ -3827,7 +3827,7 @@ export class WsServer {
    * or 'invalid' (no store, an untrusted store, an unknown grant or a non-loopback origin).
    * Memory only: no disk read per frame.
    * @param {object} client
-   * @returns {'live'|'revoked'|'expired'|'disabled'|'invalid'}
+   * @returns {'live'|'revoked'|'expired'|'disabled'|'audit_unavailable'|'invalid'}
    */
   _principalState(client) {
     const store = this._principalStore
