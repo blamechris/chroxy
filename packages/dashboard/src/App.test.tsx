@@ -2418,7 +2418,26 @@ describe('App', () => {
       model: 'sample', permissionMode: 'default', isBusy: false, createdAt: 1,
       conversationId: null, provider: 'claude-sdk', worktree: false, stdinForwardingDisabled: true,
     }
+    const docker = {
+      ...original, provider: 'docker-sdk', isolation: 'container', repoCwd: null,
+      capabilities: { containerized: true },
+      agentConnection: {
+        id: 'legacy:docker-sdk', provider: 'docker-sdk', runtime: { id: 'docker-sdk', version: null },
+        execution: { host: 'container', inference: 'unknown' }, provenance: { source: 'legacy' },
+      },
+    }
+    const configuredWorktree = (source: typeof original | typeof docker) => ({
+      ...source, worktree: true, isolation: 'worktree', cwd: '/private/copy', repoCwd: '/project',
+      agentConnection: {
+        ...(source.provider === docker.provider ? docker.agentConnection : {}),
+        id: 'configured-one', provenance: { source: 'configured' },
+      },
+    })
     const button = () => screen.getByTestId('stdin-disabled-restart-button')
+    const expectAvailable = () => {
+      expect(button()).toBeEnabled()
+      expect(button()).not.toHaveAttribute('aria-disabled', 'true')
+    }
     const banner = () => screen.getByTestId('stdin-disabled-banner')
     const destroySession = vi.fn()
     beforeEach(() => {
@@ -2470,10 +2489,10 @@ describe('App', () => {
         expect(createSession).toHaveBeenCalledWith(expect.objectContaining({
           name: 'New 2 — ' + 'a'.repeat(191), cwd: '/project', worktree: true,
         }))
-        expect(button()).toBeDisabled()
+        expect(button()).toHaveAttribute('aria-disabled', 'true')
         act(() => { vi.advanceTimersByTime(15_000) })
         expect(banner()).toHaveTextContent(/check the session list before retrying/i)
-        expect(button()).toBeEnabled()
+        expectAvailable()
         expect(destroySession).not.toHaveBeenCalled()
       } finally {
         unmount()
@@ -2489,6 +2508,17 @@ describe('App', () => {
       { cwd: '/example/.chroxy/worktrees/old', worktree: undefined },
       { provider: undefined }, { provider: 'docker-sdk' }, { isolation: 'sandbox' },
       { worktree: true, repoCwd: '/main', isolation: 'worktree', capabilities: { containerized: true } },
+      { ...docker, isolation: 'sandbox' }, { ...docker, isolation: 'other' },
+      { ...docker, isolation: 'worktree' }, { ...docker, provider: 'docker-cli' },
+      { ...docker, provider: 'claude-sdk' }, { ...docker, capabilities: {} },
+      { ...docker, agentConnection: undefined },
+      { ...docker, agentConnection: { ...docker.agentConnection, provenance: { source: 'unknown' } } },
+      { ...docker, agentConnection: { ...docker.agentConnection, provenance: { source: 'configured' } } },
+      { ...docker, agentConnection: { ...docker.agentConnection, id: 'legacy:claude-sdk' } },
+      { ...docker, agentConnection: { ...docker.agentConnection, runtime: { id: 'claude-sdk' } } },
+      ...['daemon', 'remote', 'unknown'].map(host => ({
+        ...docker, agentConnection: { ...docker.agentConnection, execution: { host } },
+      })),
     ])('does not guess a folder or environment for %j', metadata => {
       const createSession = vi.fn()
       stateOverrides = { ...stateOverrides, createSession, sessions: [{ ...original, ...metadata }] }
@@ -2497,6 +2527,29 @@ describe('App', () => {
       expect(button()).toBeDisabled()
       capturedOnRestart!('s1')
       expect(createSession).not.toHaveBeenCalled()
+      expect(destroySession).not.toHaveBeenCalled()
+    })
+
+    it('keeps the request locked through a brief roster gap and forgets it on session replacement', () => {
+      const createSession = vi.fn(() => 'first')
+      const other = { ...original, sessionId: 's2' }
+      stateOverrides = { ...stateOverrides, createSession, sessions: [original, other] }
+      const { rerender } = render(<App />)
+      fireEvent.click(button())
+      stateOverrides = { ...stateOverrides, sessions: [other], activeSessionId: 's2' }
+      rerender(<App />)
+      expect(banner()).not.toHaveTextContent(/waiting/i)
+      stateOverrides = { ...stateOverrides, sessions: [original, other], activeSessionId: 's1' }
+      rerender(<App />)
+      fireEvent.click(button())
+      expect(createSession).toHaveBeenCalledOnce()
+      expect(banner()).toHaveTextContent(/waiting/i)
+      stateOverrides = {
+        ...stateOverrides, sessions: [{ ...original, createdAt: 2 }],
+        createConfirmedSessions: { first: 'late' },
+      }
+      rerender(<App />)
+      expect(banner()).not.toHaveTextContent(/waiting|server created/i)
       expect(destroySession).not.toHaveBeenCalled()
     })
 
@@ -2516,12 +2569,15 @@ describe('App', () => {
         }
         rerender(<App />)
         expect(banner()).toHaveTextContent(/waiting.*New 2/i)
-        expect(button()).toBeDisabled()
+        expect(button()).toHaveAttribute('aria-disabled', 'true')
+        stateOverrides = { ...stateOverrides, createConfirmedSessions: {}, createFailures: [{ ids: ['old'], message: 'Late refusal' }] }
+        rerender(<App />)
+        expect(banner()).toHaveTextContent(/waiting.*New 2/i)
         stateOverrides = { ...stateOverrides, activeServerId: 'two', sessions: [original] }
         rerender(<App />)
         act(() => { vi.advanceTimersByTime(15_000) })
         expect(banner()).not.toHaveTextContent(/waiting|no confirmation|server created/i)
-        expect(button()).toBeEnabled()
+        expectAvailable()
         expect(destroySession).not.toHaveBeenCalled()
       } finally {
         unmount()
@@ -2529,7 +2585,33 @@ describe('App', () => {
       }
     })
 
-    it('uses real create IDs for refusal and confirmation, independently of other creates and errors', async () => {
+    it('retires a timed-out request even when the retry could not be sent', () => {
+      vi.useFakeTimers()
+      const createSession = vi.fn().mockReturnValueOnce('old').mockReturnValueOnce(null)
+      stateOverrides = { ...stateOverrides, createSession }
+      const { rerender, unmount } = render(<App />)
+      try {
+        fireEvent.click(button())
+        act(() => { vi.advanceTimersByTime(15_000) })
+        fireEvent.click(button())
+        stateOverrides = { ...stateOverrides, createConfirmedSessions: { old: 'late' } }
+        rerender(<App />)
+        expect(banner()).toHaveTextContent(/could not send/i)
+        expectAvailable()
+        expect(destroySession).not.toHaveBeenCalled()
+      } finally {
+        unmount()
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([
+      { source: configuredWorktree(original), refusalDelay: 0, delay: 0 },
+      { source: configuredWorktree(original), refusalDelay: 0, delay: 15_000 },
+      { source: configuredWorktree(original), refusalDelay: 15_000, delay: 0 },
+      { source: configuredWorktree(docker), refusalDelay: 15_000, delay: 15_000 },
+      { source: docker, refusalDelay: 15_000, delay: 15_000 },
+    ])('uses real create IDs for $source.provider in $source.isolation (refusal $refusalDelay ms, success $delay ms)', async ({ source, refusalDelay, delay }) => {
       const actual = await vi.importActual<typeof import('./store/connection')>('./store/connection')
       const { _testMessageHandler } = await import('./store/message-handler')
       const send = vi.fn()
@@ -2543,10 +2625,7 @@ describe('App', () => {
       const addInfoNotification = vi.fn()
       stateOverrides = {
         ...stateOverrides, createSession: store.getState().createSession, addInfoNotification,
-        sessions: [{
-          ...original, worktree: true, cwd: '/private/copy', repoCwd: '/project',
-          agentConnection: { id: 'configured-one', provenance: { source: 'configured' } },
-        }],
+        sessions: [source],
       }
       vi.useFakeTimers()
       const { rerender, unmount } = render(<App />)
@@ -2557,34 +2636,50 @@ describe('App', () => {
       }
       try {
         fireEvent.click(button())
+        expect(send).toHaveBeenCalledOnce()
         const first = JSON.parse(send.mock.calls[0]![0])
         expect(first).toMatchObject({
-          type: 'create_session', requestId: expect.any(String), cwd: '/project', worktree: true,
-          name: 'New 1 — Notes', connectionId: 'configured-one', provider: original.provider,
+          type: 'create_session', requestId: expect.any(String), cwd: '/project',
+          name: 'New 1 — Notes', provider: source.provider,
           model: original.model, permissionMode: original.permissionMode,
         })
+        if (source.worktree) {
+          expect(first).toMatchObject({ worktree: true, connectionId: 'configured-one' })
+        } else {
+          expect(first).not.toHaveProperty('worktree')
+          expect(first).not.toHaveProperty('connectionId')
+        }
         expect(first).not.toHaveProperty('environmentId')
         expect(banner()).toHaveTextContent(/waiting/i)
         const other = store.getState().createSession({ name: 'Other' })
         _testMessageHandler.handle({ type: 'session_error', requestId: other, message: 'Other refusal' })
         _testMessageHandler.handle({ type: 'session_error', message: 'Unrelated notice' })
         sync()
-        expect(button()).toBeDisabled()
+        expect(button()).toHaveAttribute('aria-disabled', 'true')
         expect(banner()).toHaveTextContent(/waiting/i)
+        if (refusalDelay) {
+          act(() => { vi.advanceTimersByTime(refusalDelay) })
+          expect(banner()).toHaveTextContent(/no confirmation/i)
+        }
         _testMessageHandler.handle({ type: 'session_error', requestId: first.requestId, message: 'Refused' })
         sync()
         expect(banner()).toHaveTextContent(/server declined/i)
-        expect(button()).toBeEnabled()
+        expectAvailable()
 
         send.mockClear()
         fireEvent.click(button())
         const second = JSON.parse(send.mock.calls[0]![0])
         expect(second.requestId).not.toEqual(first.requestId)
+        expect(second.provider).toBe(source.provider)
         _testMessageHandler.handle({ type: 'session_switched', requestId: first.requestId, sessionId: 'late' })
         sync()
-        expect(button()).toBeDisabled()
+        expect(button()).toHaveAttribute('aria-disabled', 'true')
         expect(banner()).toHaveTextContent(/waiting/i)
         expect(addInfoNotification).not.toHaveBeenCalled()
+        if (delay) {
+          act(() => { vi.advanceTimersByTime(delay) })
+          expect(banner()).toHaveTextContent(/no confirmation/i)
+        }
         _testMessageHandler.handle({ type: 'session_switched', requestId: second.requestId, sessionId: 'created' })
         stateOverrides = { ...stateOverrides, activeSessionId: 'created' }
         sync()
@@ -2603,6 +2698,38 @@ describe('App', () => {
       }
     })
 
+    it('requests a fresh Docker container on the automatic route and updates late success in place', () => {
+      vi.useFakeTimers()
+      const createSession = vi.fn(() => 'automatic')
+      stateOverrides = { ...stateOverrides, createSession, sessions: [docker] }
+      const { rerender, unmount } = render(<App />)
+      try {
+        button().focus()
+        fireEvent.click(button())
+        fireEvent.click(button())
+        expect(createSession).toHaveBeenCalledOnce()
+        expect(createSession).toHaveBeenCalledWith(expect.objectContaining({
+          name: 'New 1 — Notes', provider: 'docker-sdk', connectionId: undefined,
+          cwd: '/project', worktree: false, model: docker.model, permissionMode: docker.permissionMode,
+        }))
+        expect(banner()).toHaveTextContent(/new Docker container/i)
+        expect(banner()).toHaveTextContent(/may still be changing the same files/i)
+        expect(button()).toHaveFocus()
+        expect(button()).toHaveAttribute('aria-disabled', 'true')
+        act(() => { vi.advanceTimersByTime(15_000) })
+        expectAvailable()
+        expect(banner()).toHaveTextContent(/no confirmation/i)
+        stateOverrides = { ...stateOverrides, createConfirmedSessions: { automatic: 'created' } }
+        rerender(<App />)
+        expect(banner()).toHaveTextContent('The server created “New 1 — Notes”.')
+        expect(banner()).not.toHaveTextContent(/no confirmation/i)
+        expect(destroySession).not.toHaveBeenCalled()
+      } finally {
+        unmount()
+        vi.useRealTimers()
+      }
+    })
+
     it('only reports an exact new list entry on a legacy server and keeps the lock across tabs', () => {
       const other = { ...original, sessionId: 's2' }
       const createSession = vi.fn(() => 'legacy')
@@ -2615,11 +2742,11 @@ describe('App', () => {
       const renamed = { ...other, name: 'New 1 — Notes' }
       stateOverrides = { ...stateOverrides, activeSessionId: 's1', sessions: [original, renamed, { ...other, sessionId: 's3' }] }
       rerender(<App />)
-      expect(button()).toBeDisabled()
+      expect(button()).toHaveAttribute('aria-disabled', 'true')
       stateOverrides = { ...stateOverrides, sessions: [original, other, { ...renamed, sessionId: 's4' }] }
       rerender(<App />)
       expect(banner()).toHaveTextContent(/appeared in the session list/i)
-      expect(button()).toBeEnabled()
+      expectAvailable()
       expect(destroySession).not.toHaveBeenCalled()
     })
 

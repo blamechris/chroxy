@@ -4,6 +4,7 @@ export interface StdinDisabledBannerProps {
   sessionId: string | null
   onRestart: (sessionId: string) => void
   worktree?: boolean
+  docker?: boolean
   unavailable?: string
   pending?: boolean
   feedback?: string
@@ -14,6 +15,7 @@ export function StdinDisabledBanner({
   sessionId,
   onRestart,
   worktree,
+  docker,
   unavailable,
   pending,
   feedback,
@@ -41,14 +43,17 @@ export function StdinDisabledBanner({
         {unavailable || (worktree
           ? 'The new session will use a fresh working folder.'
           : 'Both sessions will share a folder. The original may still be changing the same files.')}
-        {!unavailable && ' Environment settings are not copied.'}
+        {!unavailable && (docker
+          ? ' This requests a new Docker container with default settings. Use New Session to choose an environment.'
+          : ' Environment settings are not copied.')}
         {feedback && <strong> {feedback}</strong>}
       </span>
       <button
         className="btn-retry"
         data-testid="stdin-disabled-restart-button"
-        onClick={() => onRestart(sessionId)}
-        disabled={!!unavailable || pending}
+        onClick={() => { if (!pending) onRestart(sessionId) }}
+        disabled={!!unavailable}
+        aria-disabled={pending || undefined}
         type="button"
       >
         Start new session

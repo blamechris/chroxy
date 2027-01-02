@@ -6174,6 +6174,11 @@ button.sidebar-token-view-session-row:hover {
   min-height: 44px;
 }
 
+.stdin-disabled-banner .btn-retry[aria-disabled='true'] {
+  cursor: wait;
+  opacity: 0.8;
+}
+
 /* ---- Exposure Warning Banner (#5356) ----
    Dismissible warning when the server reports a non-loopback bind and/or a
    public quick tunnel in its auth_ok exposure snapshot. Visual language
