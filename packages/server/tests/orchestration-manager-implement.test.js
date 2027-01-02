@@ -697,6 +697,72 @@ function holdOperation(target, method, occurrence = 1) {
   return { entered: entered.promise, resume }
 }
 
+// A failed implementation has a terminal subtask status while its best-effort
+// auto-commit is still in flight. Finish a sibling audit in that exact window.
+for (const action of ['complete', 'commit rejection', 'cancel', 'dispose']) {
+  test(`worker release: sibling finishes during failed worker auto-commit (${action})`, async t => {
+    const decide = implementDecider()
+    const auditReady = Promise.withResolvers()
+    const h = attemptHarness(t, turn => {
+      if (turn.kind === 'epic_plan') {
+        const plan = decide(turn)
+        plan.subtasks.push({ title: 'Check', goal: 'audit', role: 'audit' })
+        return plan
+      }
+      if (turn.role === 'worker.implement') {
+        const { sessionId } = h.sm.created.find(c => c.session.role === turn.role)
+        h.sm.emit('session_event', { sessionId, event: 'error', data: { message: 'synthetic worker failure' } })
+        return null
+      }
+      if (turn.kind === 'work_result') { auditReady.resolve(); return null }
+      return decide(turn)
+    }, {}, ROLES_CODEX, { maxParallelWorkers: 2 })
+    const held = holdOperation(h.gitOps, 'autoCommit')
+    const destroys = t.mock.method(h.sm, 'destroySession')
+    const completions = []
+    h.mgr.on('run_completed', () => completions.push(h.sm.listSessions()))
+    const { runId } = h.mgr.createAndStartRun({ goal: 'Implement and audit', cwd: '/repo', autoApprovePlan: true })
+    await Promise.all([held.entered, auditReady.promise])
+    const [architect, worker, audit] = h.sm.created
+    assert.equal(h.calls('autoCommit')[0].worktreePath, worker.session.worktreePath)
+    h.sm.emit('session_event', { sessionId: audit.sessionId, event: 'stream_delta', data: {
+      messageId: 'audit', delta: fenced({ kind: 'work_result', summary: 'checked' }),
+    } })
+    h.sm.emit('session_event', { sessionId: audit.sessionId, event: 'result', data: {} })
+    await new Promise(setImmediate)
+    assert.deepEqual(h.record.subtasks.map(s => s.status), ['failed', 'done'])
+    assert.equal(h.record.status, 'executing', 'synthesis waits for the failed worker to be released')
+    assert.deepEqual(h.sm.listSessions(), [architect.sessionId, worker.sessionId])
+    assert.equal(architect.session.kindCalls.synthesis, undefined)
+    // Neither cancellation nor disposal should join the held release.
+    if (action === 'cancel') await h.mgr.runAction(runId, 'cancel')
+    if (action === 'dispose') {
+      const drained = h.mgr.dispose()
+      h.driver.dispose()
+      await drained
+    }
+    const beforeResume = h.record.lastSeq
+    if (action === 'commit rejection') held.resume.reject(new Error('synthetic commit failure'))
+    else held.resume.resolve()
+    await new Promise(setImmediate)
+    const releases = destroys.mock.calls.filter(c => c.arguments[0] === worker.sessionId)
+    if (action === 'complete' || action === 'commit rejection') {
+      assert.deepEqual(completions, [[]], 'no worker may be left open at completion')
+      assert.deepEqual(h.sm.listSessions(), [])
+      assert.equal(h.record.status, 'completed')
+      assert.equal(architect.session.kindCalls.synthesis, 1)
+    } else {
+      assert.deepEqual(completions, [])
+      assert.equal(architect.session.kindCalls.synthesis, undefined)
+      assert.equal(h.record.lastSeq, beforeResume)
+      assert.equal(h.record.status, action === 'cancel' ? 'cancelled' : 'executing')
+      if (action === 'cancel') assert.deepEqual(h.sm.listSessions(), [])
+    }
+    assert.equal(releases.length, action === 'dispose' ? 0 : 1)
+    assert.deepEqual(h.calls('removeWorktree'), [])
+  })
+}
+
 for (const [step, outcome] of [
   ['createIntegrationWorktree', 'success'],
   ['mergeNoFf', 'success'],

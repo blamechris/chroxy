@@ -514,6 +514,12 @@ export class OrchestrationManager extends EventEmitter {
     // NOT terminal — it blocks synthesis until the user resolves its gate, so a
     // sibling escalation can't let the run synthesize with a hole in it.
     if (all.every((s) => isTerminalSubtaskState(s.state))) {
+      // A failed or interrupted worker can still be auto-committing after
+      // its status is terminal. Let _finishSubtask reschedule after release
+      // so a sibling can't complete the run and strand that worker.
+      for (const owner of run.ownedSessions.values()) {
+        if (owner.role !== 'architect') return
+      }
       this._synthesize(run).catch((err) => this._failRun(run, 'SYNTHESIS_FAILED', err))
       return
     }
