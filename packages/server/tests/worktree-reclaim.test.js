@@ -20,6 +20,8 @@ import { planRepoGc, applyPlan, sweepOrphanChroxyWorktrees } from '../src/worktr
 import { collectWorktreeGc } from '../src/cli/worktree-gc-cmd.js'
 import { GIT } from '../src/git.js'
 
+// Inspecting and removing need lsof, so Chroxy refuses both on Windows.
+const removalTest = (name, options, fn) => test(name, { ...(fn ? options : {}), ...(process.platform === 'win32' && { skip: 'folder removal is not supported on Windows' }) }, fn || options)
 let root, repo, base, path, manager, service
 const id = 'a'.repeat(32)
 const git = (cwd, args) => asyncGit(cwd, args)
@@ -49,11 +51,12 @@ beforeEach(async () => {
   manager = Object.assign(Object.create(SessionManager.prototype), {
     _worktreeBase: base, _sessions: new Map(), _failedRestores: new Map(), _locks: new SessionLockManager(),
   })
-  service = new WorktreeReclaimer(manager, null, { git: asyncGit, checkProcesses: () => {} })
+  // 'linux' keeps the shared admission and locking tests meaningful on Windows too.
+  service = new WorktreeReclaimer(manager, null, { git: asyncGit, checkProcesses: () => {}, platform: 'linux' })
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-test('lists size and modification time; removes a clean folder and then its marker', async () => {
+removalTest('lists size and modification time; removes a clean folder and then its marker', async () => {
   const light = await service.list()
   assert.equal(light.rows[0].check, 'Not checked yet')
   assert.equal(light.receipt, undefined)
@@ -73,7 +76,7 @@ for (const [name, change, finding] of [
   ['assume unchanged', async () => { (await git(path, ['update-index', '--assume-unchanged', 'tracked'])); add('tracked', 'hidden') }, 'hidden from status'],
   ['skip worktree', async () => { (await git(path, ['update-index', '--skip-worktree', 'tracked'])); add('tracked', 'hidden') }, 'hidden from status'],
   ['populated submodule', async () => { const head = (await git(repo, ['rev-parse', 'HEAD'])).trim(); (await git(path, ['update-index', '--add', '--cacheinfo', `160000,${head},sub`])); (await git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'gitlink'])); (await git(path, ['branch', 'gitlink-saved'])); mkdirSync(join(path, 'sub')); add('sub/secret') }, 'submodule'],
-]) test(`refuses ${name}, even with ignored confirmation`, async () => {
+]) removalTest(`refuses ${name}, even with ignored confirmation`, async () => {
   await change()
   const listing = await inspection()
   assert.ok(listing.rows[0].blocker?.includes(finding), `Expected ${name} to block removal; got ${listing.rows[0].blocker}`)
@@ -81,7 +84,7 @@ for (const [name, change, finding] of [
   kept()
 })
 
-test('unreadable git state fails closed', async () => {
+removalTest('unreadable git state fails closed', async () => {
   service.git = async (cwd, args) => { if (args.includes('ls-files')) throw new Error('unreadable'); return (await git(cwd, args)) }
   const listing = await inspection()
   assert.ok(listing.rows[0].blocker.includes('could not be read'))
@@ -142,7 +145,7 @@ for (const kind of ['folder', 'base', 'git-pointer']) test(`refuses a symlink at
   kept()
 })
 
-test('refuses an unregistered directory or a pointer claiming another repository', async () => {
+removalTest('refuses an unregistered directory or a pointer claiming another repository', async () => {
   const listing = await inspection()
   await git(repo, ['worktree', 'remove', path]); mkdirSync(path)
   await assert.rejects(service.remove(await removal(listing)), /unreadable|registration/)
@@ -155,7 +158,7 @@ test('refuses an unregistered directory or a pointer claiming another repository
   kept()
 })
 
-test('ignored-only removal requires folder confirmation and lists every ignored root with sizes', async () => {
+removalTest('ignored-only removal requires folder confirmation and lists every ignored root with sizes', async () => {
   mkdirSync(join(path, 'node_modules')); add('node_modules/cache', 'large cache'); add('.env', 'test data')
   const listing = await inspection()
   const row = listing.rows[0]
@@ -169,7 +172,7 @@ test('ignored-only removal requires folder confirmation and lists every ignored 
   assert.equal(existsSync(path), false)
 })
 
-test('refuses content appearing after listing and during final checks', async () => {
+removalTest('refuses content appearing after listing and during final checks', async () => {
   const listed = await inspection()
   add('new-file')
   await assert.rejects(service.remove(await removal(listed)), /untracked/)
@@ -181,7 +184,7 @@ test('refuses content appearing after listing and during final checks', async ()
   kept()
 })
 
-test('refuses an ignored inventory change after confirmation', async () => {
+removalTest('refuses an ignored inventory change after confirmation', async () => {
   mkdirSync(join(path, 'node_modules')); add('node_modules/a')
   const listing = await inspection()
   add('.env')
@@ -210,7 +213,7 @@ test('creation and restore cannot enter a folder reserved for reclaim, and reser
   assert.doesNotThrow(() => manager._assertWorktreeNotReclaiming({ cwd: path }))
 })
 
-test('commits reached by local branches keep their references after removal', async () => {
+removalTest('commits reached by local branches keep their references after removal', async () => {
   await git(path, ['switch', '-c', 'local-work'])
   add('tracked', 'saved locally'); (await git(path, ['add', '--', 'tracked'])); (await git(path, ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'local work']))
   const head = (await git(path, ['rev-parse', 'HEAD'])).trim()
@@ -220,7 +223,7 @@ test('commits reached by local branches keep their references after removal', as
   assert.equal((await git(repo, ['rev-parse', 'local-work'])).trim(), head)
 })
 
-test('reports partial removal state and leaves retention marker on failure', async () => {
+removalTest('reports partial removal state and leaves retention marker on failure', async () => {
   const listing = await inspection()
   service.git = async (cwd, args) => {
     if (args[0] === 'worktree' && args[1] === 'remove') { (await git(cwd, args)); throw new Error('post-remove failure') }
@@ -232,7 +235,7 @@ test('reports partial removal state and leaves retention marker on failure', asy
   assert.equal(existsSync(join(base, `.keep-${id}`)), true)
 })
 
-test('reports a failed non-forced removal without deleting its marker', async () => {
+removalTest('reports a failed non-forced removal without deleting its marker', async () => {
   const listing = await inspection()
   service.git = async (cwd, args) => {
     if (args[0] === 'worktree' && args[1] === 'remove') { assert.equal(args.includes('--force'), false); throw Object.assign(new Error('failed'), { code: 1 }) }
@@ -330,7 +333,7 @@ function cliDeps(extra = {}) {
   }
 }
 
-test('CLI default No, noninteractive refusal, and explicit Yes for ignored-only worktrees', async () => {
+removalTest('CLI default No, noninteractive refusal, and explicit Yes for ignored-only worktrees', async () => {
   mkdirSync(join(path, 'node_modules')); add('node_modules/a')
   let prompts = 0
   const deps = cliDeps({ confirm: async question => { prompts++; assert.ok(question.includes('[y/N]')); return false } })
@@ -351,14 +354,14 @@ test('CLI refuses server not running or unreachable, never falls back to local d
   kept()
 })
 
-test('production hardened git path removes a clean temporary worktree', async () => {
+removalTest('production hardened git path removes a clean temporary worktree', async () => {
   service = new WorktreeReclaimer(manager, null, { checkProcesses: () => {} })
   const listing = await inspection()
   assert.equal(listing.rows[0].blocker, null)
   assert.equal((await service.remove(await removal(listing))).ok, true)
 })
 
-test('deinitialised submodule admin data refuses even with ignored files; never forces Git', async () => {
+removalTest('deinitialised submodule admin data refuses even with ignored files; never forces Git', async () => {
   const sub = join(root, 'subsource'); mkdirSync(sub)
   await asyncGit(sub, ['init', '-b', 'main'])
   await asyncGit(sub, ['config', 'user.name', 'Test'])
@@ -384,7 +387,7 @@ test('deinitialised submodule admin data refuses even with ignored files; never 
   kept()
 })
 
-test('even an ignored-only folder uses non-forced removal when Git allows it', async () => {
+removalTest('even an ignored-only folder uses non-forced removal when Git allows it', async () => {
   mkdirSync(join(path, 'node_modules')); add('node_modules/a')
   const listing = await inspection()
   service.git = async (cwd, args) => {
@@ -412,7 +415,7 @@ test('external live sessions also reserve their cwd', async () => {
   kept()
 })
 
-test('a folder swapped for a symlink during the final strict scan is kept', async () => {
+removalTest('a folder swapped for a symlink during the final strict scan is kept', async () => {
   const listing = await inspection()
   const parked = join(root, 'parked')
   let scans = 0
@@ -428,7 +431,7 @@ test('a folder swapped for a symlink during the final strict scan is kept', asyn
   kept()
 })
 
-test('marker failure reports that the folder is gone without claiming full success', async () => {
+removalTest('marker failure reports that the folder is gone without claiming full success', async () => {
   rmSync(join(base, `.keep-${id}`)); mkdirSync(join(base, `.keep-${id}`))
   const result = await service.remove(await removal())
   assert.deepEqual(result, { ok: false, message: 'Folder removed. Retention marker could not be removed.' })
@@ -436,7 +439,7 @@ test('marker failure reports that the folder is gone without claiming full succe
   assert.equal(existsSync(join(base, `.keep-${id}`)), true)
 })
 
-test('a new ignored root appearing during the final check requires fresh confirmation', async () => {
+removalTest('a new ignored root appearing during the final check requires fresh confirmation', async () => {
   mkdirSync(join(path, 'node_modules')); add('node_modules/a')
   const listing = await inspection()
   let checks = 0
@@ -445,7 +448,7 @@ test('a new ignored root appearing during the final check requires fresh confirm
   kept()
 })
 
-test('a lost removal reply reports unknown state, even if the server removed the folder', async () => {
+removalTest('a lost removal reply reports unknown state, even if the server removed the folder', async () => {
   const deps = cliDeps({ confirm: async () => true })
   const fetchFn = deps.fetchFn
   deps.fetchFn = async (url, init) => {
@@ -464,7 +467,7 @@ const slowCommand = async (delay = 40, options = {}) => (await exec(process.exec
   ['-e', `setTimeout(() => process.stdout.write('4\\tfixture\\n'), ${delay})`],
   { encoding: 'utf8', timeout: 2000, maxBuffer: 1024, killSignal: 'SIGKILL', ...options })).stdout
 
-for (const action of ['list', 'inspect', 'remove']) test(`${action} yields to timers during slow commands`, async () => {
+for (const action of ['list', 'inspect', 'remove']) removalTest(`${action} yields to timers during slow commands`, async () => {
   const request = action === 'remove' ? await removal() : null
   let commands = 0
   const responsive = async () => {
@@ -511,7 +514,7 @@ function assertReleased() {
   assert.doesNotThrow(() => manager._assertWorktreeNotReclaiming({ cwd: path }))
 }
 
-test('session creation stays refused across async size, process, Git checks and removal', async () => {
+removalTest('session creation stays refused across async size, process, Git checks and removal', async () => {
   const request = await removal()
   let checks = 0
   const guard = async () => {
@@ -531,7 +534,7 @@ test('session creation stays refused across async size, process, Git checks and 
   assertReleased()
 })
 
-for (const outcome of ['success', 'refusal', 'throw', 'timeout']) test(`removal releases reservation after ${outcome}`, async () => {
+for (const outcome of ['success', 'refusal', 'throw', 'timeout']) removalTest(`removal releases reservation after ${outcome}`, async () => {
   if (outcome === 'timeout') { mkdirSync(join(path, 'node_modules')); add('node_modules/a') }
   const request = await removal()
   let attempts = 0, timedOut = false
@@ -555,7 +558,7 @@ for (const outcome of ['success', 'refusal', 'throw', 'timeout']) test(`removal 
   assertReleased()
 })
 
-test('only folder removal gets the 30 minute limit, so a big folder is not stopped halfway', async () => {
+removalTest('only folder removal gets the 30 minute limit, so a big folder is not stopped halfway', async () => {
   const request = await removal()
   const limits = []
   service.git = async (cwd, args, options) => {
@@ -567,7 +570,7 @@ test('only folder removal gets the 30 minute limit, so a big folder is not stopp
   assert.ok(limits.filter(([removing]) => !removing).every(([, timeout]) => timeout === undefined || timeout === 30_000))
 })
 
-test('two removals and an inspect cannot overlap, including while awaiting the session mutex', async () => {
+removalTest('two removals and an inspect cannot overlap, including while awaiting the session mutex', async () => {
   const request = await removal()
   const release = await manager._locks.acquire(id)
   const first = service.remove(request)
@@ -593,7 +596,7 @@ test('inspection receipt authorizes one id only and list grants no receipt', asy
   assertReleased()
 })
 
-test('last-reference commits exclude all branches, remotes and tags', async () => {
+removalTest('last-reference commits exclude all branches, remotes and tags', async () => {
   const original = (await git(path, ['rev-parse', 'HEAD'])).trim()
   await git(repo, ['update-ref', 'refs/remotes/fixture/main', original])
   await git(repo, ['switch', '-c', 'unrelated'])
@@ -659,7 +662,7 @@ test('restore and destroy wait for the reclaim session mutex', async () => {
   assert.equal(manager._locks.isLocked(id), false)
 })
 
-test('HTTP disconnect during removal finishes Git and releases the reservation', async () => {
+removalTest('HTTP disconnect during removal finishes Git and releases the reservation', async () => {
   const body = { action: 'remove', ...await removal() }
   let finished
   const done = new Promise(resolve => { finished = resolve })
@@ -692,7 +695,7 @@ test('HTTP disconnect during removal finishes Git and releases the reservation',
   assertReleased()
 })
 
-test('CLI uses five-minute inspect/remove deadlines and reports unknown state on remove timeout', async () => {
+removalTest('CLI uses five-minute inspect/remove deadlines and reports unknown state on remove timeout', async () => {
   const deadlines = []
   const originalTimeout = AbortSignal.timeout
   const timeout = mock.method(AbortSignal, 'timeout', ms => { deadlines.push(ms); return originalTimeout(ms) })
@@ -802,10 +805,22 @@ test('CLI names a linked root in text and JSON, with no inspection', async () =>
   }
 })
 
+test('Windows refuses to inspect or remove, before running Git, and still lists', async () => {
+  const listing = process.platform === 'win32' ? null : await inspection()
+  service.platform = 'win32'
+  service.git = () => assert.fail('must not run Git')
+  const { row } = await service.inspect(id)
+  assert.equal(row.blocker, 'Removing session folders is not supported on Windows yet. Folder kept.')
+  if (listing) await assert.rejects(service.remove(await removal(listing)), /not supported on Windows/)
+  assert.equal((await service.list()).rows[0].id, id)
+  assert.equal(existsSync(path), true)
+  assertReleased()
+})
+
 test('inspect process timeout keeps the folder and releases the reservation', async () => {
   const realRun = service.run
   service = new WorktreeReclaimer(manager, null, {
-    git: asyncGit,
+    git: asyncGit, platform: 'linux',
     run: (command, args) => command === 'lsof' ? slowCommand(10_000, { timeout: 50 }) : realRun(command, args),
   })
   const { row } = await service.inspect(id)
@@ -814,7 +829,7 @@ test('inspect process timeout keeps the folder and releases the reservation', as
   assertReleased()
 })
 
-for (const nested of ['registered', 'repository', 'pointer', 'bare']) test(`walk refuses ignored nested ${nested} work`, async () => {
+for (const nested of ['registered', 'repository', 'pointer', 'bare']) removalTest(`walk refuses ignored nested ${nested} work`, async () => {
   const nestedPath = join(path, '.cache', 'deep', 'project')
   mkdirSync(join(path, '.cache', 'deep'), { recursive: true })
   if (nested === 'registered' || nested === 'pointer') {
@@ -839,7 +854,7 @@ for (const nested of ['registered', 'repository', 'pointer', 'bare']) test(`walk
   kept()
 })
 
-test('walk never enters an ignored directory link', async () => {
+removalTest('walk never enters an ignored directory link', async () => {
   const outside = join(root, 'outside'); mkdirSync(outside)
   await asyncGit(outside, ['init', '--bare'])
   mkdirSync(join(path, 'node_modules'))
@@ -850,7 +865,7 @@ test('walk never enters an ignored directory link', async () => {
   assert.equal(existsSync(join(outside, 'HEAD')), true)
 })
 
-for (const budget of [{ entries: 3 }, { milliseconds: 0 }]) test(`walk budget refuses: ${JSON.stringify(budget)}`, async () => {
+for (const budget of [{ entries: 3 }, { milliseconds: 0 }]) removalTest(`walk budget refuses: ${JSON.stringify(budget)}`, async () => {
   mkdirSync(join(path, 'node_modules'))
   for (let n = 0; n < 10; n++) add(`node_modules/${n}`)
   service.walkBudget = budget
@@ -860,7 +875,7 @@ for (const budget of [{ entries: 3 }, { milliseconds: 0 }]) test(`walk budget re
   kept()
 })
 
-test('large ignored walk yields to a timer while inventorying and notices deep same-size edits', async () => {
+removalTest('large ignored walk yields to a timer while inventorying and notices deep same-size edits', async () => {
   mkdirSync(join(path, 'node_modules', 'deep'), { recursive: true })
   for (let n = 0; n < 512; n++) add(`node_modules/deep/${n}`, 'A=1')
   let ticked = false
@@ -876,7 +891,7 @@ test('large ignored walk yields to a timer while inventorying and notices deep s
   kept()
 })
 
-test('final walk catches an ignored file edited after the first removal check', async () => {
+removalTest('final walk catches an ignored file edited after the first removal check', async () => {
   mkdirSync(join(path, '.cache')); add('.cache/draft', 'A=1')
   const listing = await inspection()
   let checks = 0
@@ -886,7 +901,7 @@ test('final walk catches an ignored file edited after the first removal check', 
 })
 
 for (const state of ['rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', 'MERGE_AUTOSTASH', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'autostash']) {
-  test(`private Git state refuses ${state} at inspection and final check`, async () => {
+  removalTest(`private Git state refuses ${state} at inspection and final check`, async () => {
     const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
     const listing = await inspection()
     const statePath = join(admin, state)
@@ -904,7 +919,7 @@ for (const state of ['rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', 
   })
 }
 
-for (const ref of ['refs/worktree/save', 'refs/bisect/save', 'refs/rewritten/save']) test(`private ref ${ref} refuses, including after inspection`, async () => {
+for (const ref of ['refs/worktree/save', 'refs/bisect/save', 'refs/rewritten/save']) removalTest(`private ref ${ref} refuses, including after inspection`, async () => {
   const head = (await asyncGit(path, ['rev-parse', 'HEAD'])).trim()
   const listing = await inspection()
   await asyncGit(path, ['update-ref', ref, head])
@@ -923,7 +938,7 @@ async function detachedCommit(text = 'private work') {
   return (await asyncGit(path, ['rev-parse', 'HEAD'])).trim()
 }
 
-test('missing HEAD history refuses, at inspection and final check', async () => {
+removalTest('missing HEAD history refuses, at inspection and final check', async () => {
   const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
   const listing = await inspection()
   let checks = 0
@@ -933,7 +948,7 @@ test('missing HEAD history refuses, at inspection and final check', async () => 
   kept()
 })
 
-test('a reftable repository refuses instead of hiding commits only HEAD history holds', async t => {
+removalTest('a reftable repository refuses instead of hiding commits only HEAD history holds', async t => {
   const other = join(root, 'reftable-repo'); mkdirSync(other)
   try { await asyncGit(other, ['init', '--ref-format=reftable', '-b', 'main']) } catch { return t.skip('this Git has no reftable support') }
   await asyncGit(other, ['config', 'user.email', 'test@example.com'])
@@ -963,7 +978,7 @@ test('real paused rebase autostash is kept', async () => {
   kept()
 })
 
-test('a finished rebase that left AUTO_MERGE behind does not block removal', async () => {
+removalTest('a finished rebase that left AUTO_MERGE behind does not block removal', async () => {
   await asyncGit(path, ['switch', '-c', 'topic'])
   writeFileSync(join(path, 'topic-file'), 'topic')
   await asyncGit(path, ['add', '--', 'topic-file'])
@@ -978,7 +993,7 @@ test('a finished rebase that left AUTO_MERGE behind does not block removal', asy
   assert.equal((await inspection()).rows[0].blocker, null)
 })
 
-test('HEAD history commits losing their last reference need named confirmation, branches remain', async () => {
+removalTest('HEAD history commits losing their last reference need named confirmation, branches remain', async () => {
   const precious = await detachedCommit()
   await asyncGit(path, ['reset', '--hard', 'main'])
   const listing = await inspection()
@@ -995,7 +1010,7 @@ test('HEAD history commits losing their last reference need named confirmation, 
   assert.equal((await asyncGit(repo, ['rev-parse', '--verify', 'main'])).trim().length, 40)
 })
 
-test('current detached HEAD can be confirmed; new reflog work after inspection cannot', async () => {
+removalTest('current detached HEAD can be confirmed; new reflog work after inspection cannot', async () => {
   const precious = await detachedCommit()
   const listing = await inspection()
   assert.deepEqual(listing.rows[0].lastReferenceCommits, [precious])
@@ -1006,7 +1021,7 @@ test('current detached HEAD can be confirmed; new reflog work after inspection c
   kept()
 })
 
-test('last-reference display caps at 100 but the real Git total is 105', async () => {
+removalTest('last-reference display caps at 100 but the real Git total is 105', async () => {
   const tree = (await asyncGit(path, ['rev-parse', 'HEAD^{tree}'])).trim()
   let head = (await asyncGit(path, ['rev-parse', 'HEAD'])).trim()
   for (let n = 0; n < 105; n++) head = (await asyncGit(repo, ['commit-tree', tree, '-p', head, '-m', `private ${n}`])).trim()
@@ -1017,14 +1032,14 @@ test('last-reference display caps at 100 but the real Git total is 105', async (
   assert.equal(listing.rows[0].lastReferenceCommits.length, 100)
 })
 
-test('unreadable private Git history refuses', async () => {
+removalTest('unreadable private Git history refuses', async () => {
   const original = service.git
   service.git = (cwd, args) => { if (args[0] === 'rev-list' && args[1] === '--count') throw Object.assign(new Error('cannot read history'), { code: 'EACCES' }); return original(cwd, args) }
   assert.ok((await inspection()).rows[0].blocker?.includes('unreadable'))
   kept()
 })
 
-test('OS path comparison preserves alias/.., missing descendants and native letter case', async t => {
+removalTest('OS path comparison preserves alias/.., missing descendants and native letter case', async t => {
   mkdirSync(join(path, 'child'))
   const alias = join(root, 'alias'); symlinkSync(join(path, 'child'), alias)
   const spelling = alias + '/..'
@@ -1048,7 +1063,7 @@ test('OS path comparison preserves alias/.., missing descendants and native lett
   })
 })
 
-for (const mount of ['ancestor', 'descendant', 'same', 'root']) test(`environment ${mount} mount overlaps in both directions, pending and existing`, async () => {
+for (const mount of ['ancestor', 'descendant', 'same', 'root']) removalTest(`environment ${mount} mount overlaps in both directions, pending and existing`, async () => {
   const cwd = mount === 'root' ? '/' : mount === 'ancestor' ? root : mount === 'same' ? path : join(path, 'future')
   const environment = new EnvironmentManager({ statePath: join(root, 'envs.json'), backend: {} })
   environment.assertWorktreeAvailable = cwd => manager._assertWorktreeNotReclaiming({ cwd, mount: true })
@@ -1078,7 +1093,7 @@ test('hardened runner authorizes after async preparation and before starting Git
   kept()
 })
 
-test('reclaim carries immediate authorization hooks to move and remove', async () => {
+removalTest('reclaim carries immediate authorization hooks to move and remove', async () => {
   const listing = await inspection()
   let authorized = true, starts = 0
   service.git = async (cwd, args, options, beforeSpawn) => {
@@ -1097,7 +1112,7 @@ test('reclaim carries immediate authorization hooks to move and remove', async (
   assert.equal(existsSync(join(base, `.removing-${id}`)), true)
 })
 
-for (const outcome of ['killed', 'partial', 'normal']) test(`quarantine survives ${outcome} removal and reports the exact recovery path`, async () => {
+for (const outcome of ['killed', 'partial', 'normal']) removalTest(`quarantine survives ${outcome} removal and reports the exact recovery path`, async () => {
   const listing = await inspection()
   const renamed = join(base, `.removing-${id}`)
   service.git = async (cwd, args) => {
@@ -1136,7 +1151,7 @@ for (const outcome of ['killed', 'partial', 'normal']) test(`quarantine survives
   }
 })
 
-test('an orphan remover can only delete the renamed folder, never a restarted session folder', async () => {
+removalTest('an orphan remover can only delete the renamed folder, never a restarted session folder', async () => {
   const listing = await inspection()
   const renamed = join(base, `.removing-${id}`)
   const removed = []
@@ -1155,7 +1170,7 @@ test('an orphan remover can only delete the renamed folder, never a restarted se
   assert.equal(readFileSync(join(path, 'new-session-work'), 'utf8'), 'must survive')
 })
 
-test('GC preserves interrupted names, even missing registrations during repo-wide prune', async () => {
+removalTest('GC preserves interrupted names, even missing registrations during repo-wide prune', async () => {
   const renamed = join(base, `.removing-${id}`)
   await asyncGit(repo, ['worktree', 'move', path, renamed])
   rmSync(renamed, { recursive: true })
@@ -1181,7 +1196,7 @@ test('retention report lists interrupted removals separately without inventing s
   assert.deepEqual(report.interruptedRemovals, [`worktrees/${renamed}`])
 })
 
-for (const late of [false, true]) test(`scheduled cwd keeps the folder (late: ${late})`, async () => {
+for (const late of [false, true]) removalTest(`scheduled cwd keeps the folder (late: ${late})`, async () => {
   const tasks = []
   manager.scheduledTaskStore = { list: () => tasks, unreadableCount: () => 0 }
   const listing = await inspection()
@@ -1267,7 +1282,7 @@ await service.remove({ id: ${JSON.stringify(id)}, receipt, confirmed: true })
   }
 })
 
-test('a normal refusal with ignored content never retries or forces removal', async () => {
+removalTest('a normal refusal with ignored content never retries or forces removal', async () => {
   add('.env')
   const listing = await inspection()
   let attempts = 0, forced = false
@@ -1286,7 +1301,7 @@ test('a normal refusal with ignored content never retries or forces removal', as
   kept()
 })
 
-test('the old oid in the oldest retained HEAD reflog entry is included', async () => {
+removalTest('the old oid in the oldest retained HEAD reflog entry is included', async () => {
   const precious = await detachedCommit('old reflog value')
   await asyncGit(path, ['reset', '--hard', 'main'])
   const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
@@ -1298,14 +1313,14 @@ test('the old oid in the oldest retained HEAD reflog entry is included', async (
   assert.deepEqual(listing.rows[0].lastReferenceCommits, [precious])
 })
 
-test('malformed private HEAD reflog is kept', async () => {
+removalTest('malformed private HEAD reflog is kept', async () => {
   const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
   writeFileSync(join(admin, 'logs/HEAD'), 'unreadable history\n')
   assert.ok((await inspection()).rows[0].blocker?.includes('unreadable'))
   kept()
 })
 
-test('a killed move that finished its rename reports the interrupted path', async () => {
+removalTest('a killed move that finished its rename reports the interrupted path', async () => {
   const listing = await inspection()
   service.git = async (cwd, args) => {
     const output = await asyncGit(cwd, args)
@@ -1320,7 +1335,7 @@ test('a killed move that finished its rename reports the interrupted path', asyn
   assert.equal(existsSync(path), false)
 })
 
-for (const limit of ['bytes', 'entries']) test(`private HEAD history ${limit} limit keeps the folder`, async () => {
+for (const limit of ['bytes', 'entries']) removalTest(`private HEAD history ${limit} limit keeps the folder`, async () => {
   const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
   const log = join(admin, 'logs/HEAD')
   const line = readFileSync(log, 'utf8').split('\n')[0]
@@ -1331,7 +1346,7 @@ for (const limit of ['bytes', 'entries']) test(`private HEAD history ${limit} li
   kept()
 })
 
-test('a linked private HEAD log refuses without following it', async () => {
+removalTest('a linked private HEAD log refuses without following it', async () => {
   const admin = (await asyncGit(path, ['rev-parse', '--absolute-git-dir'])).trim()
   const log = join(admin, 'logs/HEAD'), outside = join(root, 'saved-reflog')
   renameSync(log, outside); symlinkSync(outside, log)

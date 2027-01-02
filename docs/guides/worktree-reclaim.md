@@ -1,7 +1,9 @@
 # Remove a kept session worktree
 
 Closing a session keeps its worktree folder. Reclaim is a manual owner command;
-there is no scheduled removal.
+there is no scheduled removal. On Windows the list works, but inspecting and
+removing a folder are refused: Chroxy has no way there to check that no process
+uses it.
 
 ```sh
 chroxy worktree reclaim

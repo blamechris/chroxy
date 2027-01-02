@@ -195,6 +195,7 @@ export class WorktreeReclaimer {
     this.run = deps.run || run
     this.checkProcesses = deps.checkProcesses || (path => assertNoWorktreeProcesses(path, this.run))
     this.walkBudget = deps.walkBudget
+    this.platform = deps.platform || process.platform
     this.receipts = new Map()
   }
 
@@ -222,6 +223,8 @@ export class WorktreeReclaimer {
     const row = { id, sizeKib: null, modifiedAt: null, ignored: [], blocker: null }
     try {
       if (!ID.test(id)) throw new Error('Choose an id from the server list.')
+      // No lsof there, and nothing else proves the folder is unused.
+      if (this.platform === 'win32') throw new Error('Removing session folders is not supported on Windows yet. Folder kept.')
       plainDirectory(this.base)
       const path = join(this.base, id)
       plainDirectory(path)
