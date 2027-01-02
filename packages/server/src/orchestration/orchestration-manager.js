@@ -31,7 +31,10 @@ import { worktreeContains } from '../worktree-reclaim.js'
 import { sessionRunsIsolated } from '../session-isolation.js'
 import { randomBytes } from 'node:crypto'
 import { extractDecision, DecisionParseError, buildRepairPrompt } from './decision-contract.js'
-import { makeGate, expireGate, resolveGate as resolveGateModel, nextGateId, assertRunTransition, assertNodeTransition } from './run-model.js'
+import {
+  makeGate, expireGate, resolveGate as resolveGateModel, nextGateId,
+  assertRunTransition, assertNodeTransition, isTerminalRunStatus,
+} from './run-model.js'
 import {
   architectPreamble, auditWorkerPreamble, implementWorkerPreamble, presetFor,
   buildPlanPrompt, buildPoaPrompt, buildPoaReviewPrompt,
@@ -552,6 +555,14 @@ export class OrchestrationManager extends EventEmitter {
     }
   }
 
+  // Failure sets the phase before taking the teardown snapshot, but leaves the
+  // run registered until teardown finishes. A worker resuming after an await
+  // must still belong to this exact run and be allowed to advance it.
+  _canAdvanceWorker(run) {
+    return !this._disposed && !run.cancelled && !isTerminalRunStatus(run.phase) &&
+      this._runs.get(run.runId) === run
+  }
+
   async _runSubtask(run, subtaskId) {
     const st = run.subtasks.get(subtaskId)
     let sessionId = await this._spawnWorker(run, subtaskId)
@@ -559,9 +570,7 @@ export class OrchestrationManager extends EventEmitter {
     let feedback = null
     // committee loop for this subtask
     while (true) {
-      // Bail if the run was cancelled/torn down while an await was in flight —
-      // don't drive more turns or write status on a dead run.
-      if (run.cancelled || !this._runs.has(run.runId)) return null
+      if (!this._canAdvanceWorker(run)) return null
       // Initial spawn, redelegation and gate retries all enter here before
       // briefing. Never let a detached worker proceed to review or merge.
       if (sessionId === UNSUPPORTED_HANDOFF || run.ownedSessions.get(sessionId)?.handoffUnsupported) {
@@ -581,11 +590,13 @@ export class OrchestrationManager extends EventEmitter {
       // or a redelegate, so it owns the `briefing` write for every path.
       this._setSubtaskStatus(run, subtaskId, 'briefing')
       const poa = await this._driveDecision(run, sessionId, buildPoaPrompt({ subtask: st.spec }), 'plan_of_attack', 'poa', subtaskId).then((r) => r.decision)
+      if (!this._canAdvanceWorker(run)) return null
       st.poa = poa
       // 2) architect reviews the PoA (usage attributed to architect.review, NOT
       // the subtask cell — see _architectReview)
       this._setSubtaskStatus(run, subtaskId, 'poa_review')
       const poaReview = await this._architectReview(run, buildPoaReviewPrompt({ subtask: st.spec, poa }), 'poa_review')
+      if (!this._canAdvanceWorker(run)) return null
       this._ledger.recordCommitteeReview(run.runId, subtaskId, { phase: 'plan', verdict: poaReview.verdict, reviewerSessionId: run.architectSessionId, notes: poaReview.feedback ?? '' })
       this._appendTimeline(run, { kind: 'committee_review', nodeId: subtaskId, verdict: poaReview.verdict, summary: `plan-of-attack ${poaReview.verdict}`, detail: poaReview.feedback ?? null })
       if (poaReview.verdict === 'escalate') return this._escalateSubtask(run, subtaskId, poaReview.feedback || 'architect escalated the plan')
@@ -598,13 +609,16 @@ export class OrchestrationManager extends EventEmitter {
       // 3) execute
       this._setSubtaskStatus(run, subtaskId, 'executing')
       const result = await this._driveDecision(run, sessionId, buildExecutePrompt({ subtask: st.spec, feedback }), 'work_result', 'execute', subtaskId).then((r) => r.decision)
+      if (!this._canAdvanceWorker(run)) return null
       st.result = result
       // 3b) implement subtasks: commit the worktree and compute a review diff so
       // the architect reviews the ACTUAL change, not just the worker's summary.
       const diff = st.spec.role === 'implement' ? await this._commitAndDiff(run, subtaskId, sessionId) : null
+      if (!this._canAdvanceWorker(run)) return null
       // 4) architect reviews the result (+ diff for implement)
       this._setSubtaskStatus(run, subtaskId, 'result_review')
       const resultReview = await this._architectReview(run, buildResultReviewPrompt({ subtask: st.spec, result, diff }), 'result_review')
+      if (!this._canAdvanceWorker(run)) return null
       this._ledger.recordCommitteeReview(run.runId, subtaskId, { phase: 'result', verdict: resultReview.verdict, reviewerSessionId: run.architectSessionId, notes: resultReview.feedback ?? '' })
       this._appendTimeline(run, { kind: 'committee_review', nodeId: subtaskId, verdict: resultReview.verdict, summary: `result ${resultReview.verdict}`, detail: resultReview.feedback ?? null })
       if (resultReview.verdict === 'approve') {
@@ -623,6 +637,7 @@ export class OrchestrationManager extends EventEmitter {
 
   // Spawn + register + rule-gate + attach a worker session for a subtask.
   async _spawnWorker(run, subtaskId) {
+    if (!this._canAdvanceWorker(run)) return null
     const st = run.subtasks.get(subtaskId)
     const role = st.spec.role === 'implement' ? 'implement' : 'audit'
     // `spawning` (design §3.3: pending -> spawning -> briefing) — the worker
@@ -631,6 +646,7 @@ export class OrchestrationManager extends EventEmitter {
     // what a SessionLimitError throw leaves behind). `briefing` is written by
     // the committee loop's first step, immediately after this returns.
     this._setSubtaskStatus(run, subtaskId, 'spawning')
+    if (!this._canAdvanceWorker(run)) return null
     if (role === 'implement') {
       // Committee iterations also count revisions and reset on a gate retry.
       // Only a new worker starts a new branch and invalidates the old review.
@@ -672,8 +688,10 @@ export class OrchestrationManager extends EventEmitter {
           // Retained checkouts still own their branches. switch -c also
           // refuses a collision that races the probe or occupies the fallback.
           const { exists } = await this._gitOps.branchExists(worktreePath, candidate)
+          if (!this._canAdvanceWorker(run)) return null
           const branchName = exists ? `${candidate}-${sessionId}` : candidate
           const { branch, baseSha } = await this._gitOps.createBranch(worktreePath, branchName)
+          if (!this._canAdvanceWorker(run)) return null
           if (branch !== branchName || !baseSha) throw new Error('incomplete worker branch setup')
           st.branch = branch
           st.baseSha = baseSha
@@ -684,6 +702,7 @@ export class OrchestrationManager extends EventEmitter {
     } else {
       this._applyReadOnlyRules(sessionId)
     }
+    if (!this._canAdvanceWorker(run)) return null
     this._ledger.attachSession(run.runId, subtaskId, { sessionId, provider: run.roleModels.worker.provider, model: run.roleModels.worker.model, meterable: true })
     return sessionId
   }
@@ -691,12 +710,13 @@ export class OrchestrationManager extends EventEmitter {
   // redelegate: tear down the current worker and hand the subtask to a fresh one.
   async _respawnWorker(run, subtaskId, oldSessionId) {
     await this._destroySession(run, oldSessionId)
+    if (!this._canAdvanceWorker(run)) return null
     this._setSubtaskStatus(run, subtaskId, 'respawning')
     return this._spawnWorker(run, subtaskId)
   }
 
-  // Release every session a subtask still owns (worker + any fixup). Awaits the
-  // auto-commit-before-destroy of an implement worktree so no work is lost.
+  // Release each session this subtask still owns, waiting for any best-effort
+  // implementation auto-commit before requesting session teardown.
   async _releaseSubtaskSessions(run, subtaskId) {
     for (const [sid, meta] of [...run.ownedSessions]) {
       if (meta.subtaskId === subtaskId && meta.role !== 'architect') await this._destroySession(run, sid)
@@ -704,7 +724,7 @@ export class OrchestrationManager extends EventEmitter {
   }
 
   async _finishSubtask(run, subtaskId, status) {
-    if (run.cancelled || !this._runs.has(run.runId)) return
+    if (!this._canAdvanceWorker(run)) return
     const st = run.subtasks.get(subtaskId)
     if (st) st.state = status
     this._setSubtaskStatus(run, subtaskId, status)
@@ -713,13 +733,14 @@ export class OrchestrationManager extends EventEmitter {
   }
 
   async _escalateSubtask(run, subtaskId, reason, { handoffUnsupported = false } = {}) {
+    if (!this._canAdvanceWorker(run)) return null
     const st = run.subtasks.get(subtaskId)
     if (st) st.state = 'escalated'
     this._setSubtaskStatus(run, subtaskId, 'escalated')
     // Free this subtask's worker so a pending sibling can take the slot while
     // the user resolves the escalation gate.
     await this._releaseSubtaskSessions(run, subtaskId)
-    if (run.cancelled || run.phase === 'failed' || !this._runs.has(run.runId)) return null
+    if (!this._canAdvanceWorker(run)) return null
     const title = st?.spec?.title ?? subtaskId
     const summary = handoffUnsupported ? `Implementation unsupported for "${title}"` : `Subtask "${title}" escalated`
     const gate = this._openGate(run, { kind: 'escalation', nodeId: subtaskId, summary, detail: reason })
@@ -822,7 +843,7 @@ export class OrchestrationManager extends EventEmitter {
   }
 
   async _mergeAccepted(run, subtaskId, result) {
-    if (run.cancelled || !this._runs.has(run.runId)) return null
+    if (!this._canAdvanceWorker(run)) return null
     const st = run.subtasks.get(subtaskId)
     const integration = await this._ensureIntegration(run, st.baseSha)
     if (!integration) return this._escalateSubtask(run, subtaskId, 'could not create the integration worktree')
@@ -1114,7 +1135,7 @@ export class OrchestrationManager extends EventEmitter {
     if (run.cancelled || !this._runs.has(run.runId)) return { runId: run.runId, phase: run.phase }
     this._setRunStatus(run, 'failed', code)
     this._expirePendingGates(run)
-    // tear down any owned sessions (auto-commits implement worktrees first)
+    // Failure closes worker admission before we take this teardown snapshot.
     for (const sid of [...run.ownedSessions.keys()]) await this._destroySession(run, sid)
     await this._cleanupIntegration(run)
     this.emit('run_failed', { runId: run.runId, code, message: err?.message || String(err) })
@@ -1163,8 +1184,8 @@ export class OrchestrationManager extends EventEmitter {
     // itself on `cancelling`) for the whole duration. Emitting BEFORE the awaits
     // is the point: the delta has to lead the teardown, not trail it.
     this._emitRunDelta(run)
-    // interrupt every in-flight owned session, then release (auto-commit → destroy)
-    // so no implement worker's uncommitted work is lost.
+    // Interrupt all owned sessions before releasing any. Implementation
+    // auto-commits are best-effort and exclude unsupported handoffs.
     for (const sid of [...run.ownedSessions.keys()]) {
       try { this._sm.getSession?.(sid)?.session?.interrupt?.() } catch { /* ignore */ }
     }
