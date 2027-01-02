@@ -78,12 +78,12 @@ export declare const ServerPrincipalGapFrameSchema: z.ZodObject<{
         scope: "scope";
         evicted: "evicted";
         removed: "removed";
+        audit_unavailable: "audit_unavailable";
         journal_reset: "journal_reset";
         restart_loss: "restart_loss";
         unknown_cursor: "unknown_cursor";
         held_overflow: "held_overflow";
         backpressure: "backpressure";
-        audit_unavailable: "audit_unavailable";
     }>;
     fromSeq: z.ZodOptional<z.ZodNumber>;
     toSeq: z.ZodOptional<z.ZodNumber>;
