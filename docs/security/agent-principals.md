@@ -1035,8 +1035,8 @@ honest about what redaction can promise:
   fail closed with a LATCH: a result is let through only when its call is known to have started
   and not to be floored. A result for a call never seen start (it began before journaling or
   crossed a restart), one already retired (a duplicate) and every result while latched are
-  withheld. The latch is set when the tracker drops information (no room for a verdict or an open
-  call, a pending verdict forgotten) and is cleared ONLY at the turn end (`result` or
+  withheld. The latch is set when coverage begins with unknown verdicts, when a floored request does
+  not name its call, and when the tracker has no room for a verdict or an open call. It is cleared ONLY at the turn end (`result` or
   `agent_idle`), which also retires everything the tracker holds, so emptiness never clears it.
 - **A truncated stream is not journaled.** If the accumulator had to cut an assistant stream
   (65536 characters), the event carries a placeholder, `truncated: true` and the length, never a
@@ -1235,10 +1235,9 @@ S9. S8 owns `createdBy` persistence and the gen high-water mark; S12 consumes th
 - **Debounced flush is synchronous (S3).** The events file is rewritten whole, durably, on the main
   thread at most every 5 s per dirty session (up to 2000 x 4 KiB, 8 MB worst case, typically a few
   hundred KB). Accepted for v1; an async or incremental writer is a follow-up.
-- **Floored-result suppression can over-suppress.** One pipeline names the tool call on its
-  `permission_request` (`toolUseId`), the other does not; without it the request is matched to
-  the open or next call of the same tool, so a second call of that tool can be withheld too.
-  It never under-suppresses (§8).
+- **Floored-result suppression can over-suppress.** Some providers name the tool call on their
+  `permission_request` (`toolUseId`), others do not. After a floored request that does not,
+  every tool result is withheld until the turn ends (§8).
 - **New data at rest.** The journal persists up to 2000 normalized events per session, the
   principal store holds label/scope/suppression metadata and the dedup ledger holds ids.
   All are 0600 under the config dir and carry the session history's sensitivity; the

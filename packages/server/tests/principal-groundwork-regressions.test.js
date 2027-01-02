@@ -721,3 +721,25 @@ it('close removes an uncovered journal it has not loaded', () => {
   journal.close()
   assert.deepEqual(fs.readdirSync(f.journal._dir), [])
 })
+
+it('unrelated frames skipped between turns leave the next turn visible', () => {
+  const f = fixture()
+  frame(f.journal, 'agent_idle')
+  f.journal._kill(f.journal._sessions.get('sess-1'))
+  frame(f.journal, 'session_updated')
+  frame(f.journal, 'permission_request', { toolUseId: 'plain', tool: 'Read', floored: false })
+  f.clock.advance(5000)
+  frame(f.journal, 'tool_start', { toolUseId: 'call', tool: 'Read' })
+  frame(f.journal, 'tool_result', { toolUseId: 'call', result: 'next turn' })
+  assert.equal(toolResults(f.journal).at(-1).data.result, 'next turn')
+})
+
+it('a call whose start was skipped has its result withheld', () => {
+  const f = fixture()
+  frame(f.journal, 'agent_idle')
+  f.journal._kill(f.journal._sessions.get('sess-1'))
+  frame(f.journal, 'tool_start', { toolUseId: 'call', tool: 'Read' })
+  f.clock.advance(5000)
+  frame(f.journal, 'tool_result', { toolUseId: 'call', result: 'unseen start' })
+  assert.equal(toolResults(f.journal).at(-1).data.withheld, 'floored')
+})

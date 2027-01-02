@@ -54,10 +54,8 @@
  *
  * FLOOR PROVENANCE (section 8): the result of a tool call whose permission request was
  * floored is replaced by a placeholder. A `permission_request` is floored unless it says
- * `floored: false` (the floor's own fail-closed reading). The frame names the call by
- * `toolUseId` only on one pipeline, so without it the request is matched to the tool calls
- * of the same tool that are open, or the next one that starts: this can over-suppress (a
- * second call of the same tool) and never under-suppress.
+ * `floored: false` (the floor's own fail-closed reading). Some providers name the call by
+ * `toolUseId`; a floored request without one withholds every result until the turn ends.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readdirSync, unlinkSync } from 'node:fs'
@@ -90,7 +88,6 @@ export const FLOORED_RESULT_PLACEHOLDER = '[result withheld: the tool call was g
 const MAX_SUPERSEDED = 8
 const MAX_HOLES = 16
 const MAX_TRACKED_TOOL_CALLS = 256
-const MAX_PENDING_FLOORED = 64
 const FILE_VERSION = 1
 
 /** Freeze `value` and everything reachable from it. */
@@ -116,9 +113,9 @@ function byteLength(text) {
  * call never seen start (it began before journaling, or crossed a restart), a call already
  * retired (a duplicate result), and every call while `latched`.
  *
- * `latched` is set the moment the tracker drops information (a verdict or an open call it
- * has no room for, a pending verdict it must forget). Emptiness proves nothing once
- * information has been dropped, so a latch is cleared ONLY at an authoritative lifecycle
+ * `latched` is set when verdicts are unknown: coverage began mid-turn, a floored request
+ * did not name its call, or the tracker had no room for a verdict or an open call.
+ * Emptiness proves nothing then, so a latch is cleared ONLY at an authoritative lifecycle
  * boundary: the end of the turn (`result` or `agent_idle`), which proves the turn's calls
  * ended. The same boundary retires everything else the tracker holds (`onTurnEnd`).
  */
@@ -126,10 +123,8 @@ class FloorTracker {
   constructor() {
     /** floored calls that have no result yet */
     this.outstanding = new Set()
-    /** @type {{ tool: string }[]} floored requests not yet matched to a call */
-    this.pending = []
-    /** toolUseId -> tool, calls that started and have no result yet */
-    this.open = new Map()
+    /** calls that started and have no result yet */
+    this.open = new Set()
     this.latched = false
   }
 
@@ -147,15 +142,10 @@ class FloorTracker {
     if (typeof id !== 'string') return
     if (!this.open.has(id) && this.open.size >= MAX_TRACKED_TOOL_CALLS) {
       // an open call is about to be forgotten, and with it whether it was floored
-      this.open.delete(this.open.keys().next().value)
+      this.open.delete(this.open.values().next().value)
       this.latched = true
     }
-    this.open.set(id, msg.tool)
-    const at = this.pending.findIndex((p) => p.tool === msg.tool)
-    if (at >= 0) {
-      this.pending.splice(at, 1)
-      this._mark(id)
-    }
+    this.open.add(id)
   }
 
   onPermissionRequest(msg) {
@@ -165,14 +155,7 @@ class FloorTracker {
       this._mark(msg.toolUseId)
       return
     }
-    for (const [id, tool] of this.open) {
-      if (tool === msg.tool) this._mark(id)
-    }
-    if (this.pending.length >= MAX_PENDING_FLOORED) {
-      this.pending.shift()
-      this.latched = true
-    }
-    this.pending.push({ tool: msg.tool })
+    this.latched = true // the request does not say which call it is for
   }
 
   /** Must this call's result be withheld? Anything not KNOWN to be clear is withheld. */
@@ -194,7 +177,6 @@ class FloorTracker {
   onTurnEnd() {
     this.open.clear()
     this.outstanding.clear()
-    this.pending.length = 0
     this.latched = false
   }
 }
@@ -591,12 +573,12 @@ export class PrincipalJournal {
     }
   }
 
-  /** A frame the tracker did not see leaves later verdicts unknown until the turn ends. */
+  /** A frame that is not recorded still carries verdicts and turn ends. An unseen start is withheld anyway. */
   _skipFrame(message) {
     const floor = this._floors.get(message?.sessionId)
     if (!floor) return
-    if (message.type === 'result' || message.type === 'agent_idle') floor.onTurnEnd()
-    else floor.latched = true
+    if (message.type === 'permission_request') floor.onPermissionRequest(message)
+    else if (message.type === 'result' || message.type === 'agent_idle') floor.onTurnEnd()
   }
 
   _floorFor(sessionId) {
