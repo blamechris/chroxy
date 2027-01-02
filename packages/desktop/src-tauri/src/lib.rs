@@ -3064,18 +3064,26 @@ fn adopt_external_daemon_for_attempt(app: &tauri::AppHandle, port: u16, generati
 /// did), then the tray and the notification follow.
 fn adopt_external_daemon_with(app: &tauri::AppHandle, port: u16, show: impl FnOnce() -> bool) {
     update_menu_state(app, MenuState::Stopped);
+    let refusal = lock_or_recover(&app.state::<Mutex<ServerManager>>()).take_adoption_refusal();
     // The tray shows the daemon, and the user is told, only once it has proved
     // itself again at the handoff; a refused handoff has already shown why.
     if show() {
         update_port_state(app, PortState::Chroxy(port));
-        send_notification(
-            app,
-            "Using Existing Daemon",
-            &format!(
-                "A chroxy daemon already serves port {}, so the app connected to it instead of starting its own.",
-                port
-            ),
-        );
+        let (title, body) = adoption_notice(port, refusal.as_deref());
+        send_notification(app, title, &body);
+    }
+}
+
+/// What the user is told once the window shows a server the app did not just start.
+fn adoption_notice(port: u16, refusal: Option<&str>) -> (&'static str, String) {
+    match refusal {
+        None => ("Using Existing Daemon", format!(
+            "A chroxy daemon already serves port {port}, so the app connected to it instead of starting its own."
+        )),
+        Some(reason) => ("Node.js Needs Attention", format!(
+            "Your Chroxy server was still running, so the app connected to it. A new one can't start yet.\n{}",
+            reason.replace("Then try again.", "Then reopen Chroxy.")
+        )),
     }
 }
 
@@ -3106,7 +3114,7 @@ fn report_server_failure(app: &tauri::AppHandle, title: &str, message: &str, liv
     route_server_failure(live,
         || { let _ = app.emit("server_notice", message); show_on_bundled_page(app, message); },
         || window::emit_server_error(app, message));
-    let brief = if live { "The existing Chroxy server was left running. See the app for details, then restart from the tray menu." } else { "See the app for details, then start it again from the tray menu." };
+    let brief = if live { "The existing Chroxy server was left running. See the app for details, then restart from the tray menu." } else { "See the app for details and what to do next." };
     send_notification(app, title, brief);
 }
 
@@ -4013,6 +4021,16 @@ mod tests {
                 |_| handoff(), &mut state);
         }
         assert_eq!(handoffs.get(), 1);
+    }
+
+    #[test]
+    fn adopting_our_server_after_a_refusal_says_why_and_what_to_do() {
+        let (title, body) = adoption_notice(8765, Some(&format!("v20 is too old.\n{}", node::recovery(false, true))));
+        assert_eq!(title, "Node.js Needs Attention");
+        assert!(body.contains("still running") && body.contains("v20 is too old.") && body.ends_with("Then reopen Chroxy."), "{body}");
+        let (title, body) = adoption_notice(8765, None);
+        assert_eq!(title, "Using Existing Daemon");
+        assert!(body.contains("8765"));
     }
 
     #[test]

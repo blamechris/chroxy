@@ -470,6 +470,9 @@ enum PortPrep {
     Ready,
     /// Use the chroxy daemon already on this port.
     Adopt(u16),
+    /// Use our own server, still answering on this port, because the runtime a
+    /// new one would need was refused.
+    AdoptOwn(u16),
 }
 
 /// Clear the way for a spawn on `port`, according to who is asking.
@@ -532,7 +535,7 @@ fn prepare_port_validated(
                 LaunchDecision::ReclaimOwnOrphan => {
                     // A server of ours that still answers needs no runtime: use it.
                     if let (Err(_), PortState::Chroxy(p)) = (runtime, held) {
-                        return Ok(PortPrep::Adopt(p));
+                        return Ok(PortPrep::AdoptOwn(p));
                     }
                     runtime.clone()?;
                     ops.terminate(&own);
@@ -621,6 +624,8 @@ pub struct ServerManager {
     /// Consecutive auto-restart attempts; reset after 60 seconds of stable Running.
     restart_count: Arc<AtomicU32>,
     restart_exhaustion_notified: AtomicBool,
+    /// Why no new server could start, when our running one was used instead.
+    adoption_refusal: Option<String>,
     stable_running_since: Option<Instant>,
 }
 
@@ -714,6 +719,7 @@ impl ServerManager {
             auto_restart_pending: Arc::new(AtomicBool::new(false)),
             restart_count: Arc::new(AtomicU32::new(0)),
             restart_exhaustion_notified: AtomicBool::new(false),
+            adoption_refusal: None,
             stable_running_since: None,
         }
     }
@@ -1488,6 +1494,10 @@ impl ServerManager {
         Ok(LaunchSelection { node_path, cli_js })
     }
 
+    pub fn take_adoption_refusal(&mut self) -> Option<String> {
+        self.adoption_refusal.take()
+    }
+
     pub fn has_live_child(&mut self) -> bool {
         self.has_live_child_with(Self::reap_own_orphaned_cloudflared)
     }
@@ -1583,9 +1593,14 @@ impl ServerManager {
         ops: &dyn PortOps,
         runtime: &Result<(), String>,
     ) -> Result<Option<StartOutcome>, String> {
-        match prepare_port_validated(origin, self.config.port, ops, runtime)? {
+        self.adoption_refusal = None;
+        let prep = prepare_port_validated(origin, self.config.port, ops, runtime)?;
+        if matches!(prep, PortPrep::AdoptOwn(_)) {
+            self.adoption_refusal = runtime.clone().err();
+        }
+        match prep {
             PortPrep::Ready => Ok(None),
-            PortPrep::Adopt(port) => {
+            PortPrep::Adopt(port) | PortPrep::AdoptOwn(port) => {
                 // The port is served by a daemon this app did not start: there is
                 // no child, so the manager is idle, and the caller shows the
                 // daemon instead.
@@ -2432,7 +2447,7 @@ mod tests {
     fn refused_runtime_adopts_our_answering_orphan_and_leaves_a_silent_one() {
         let refused = Err("fixture refusal".to_string());
         let rec = Rec::new(PortState::Chroxy(8765), &[42]);
-        assert_eq!(prepare_port_validated(StartOrigin::Launch, 8765, &rec, &refused), Ok(PortPrep::Adopt(8765)));
+        assert_eq!(prepare_port_validated(StartOrigin::Launch, 8765, &rec, &refused), Ok(PortPrep::AdoptOwn(8765)));
         assert_eq!(rec.log(), vec!["probe".to_string(), "own_holder_pids".to_string()]);
         let rec = Rec::new(PortState::Foreign(8765), &[42]);
         assert_eq!(prepare_port_validated(StartOrigin::Launch, 8765, &rec, &refused), Err("fixture refusal".to_string()));
@@ -3377,7 +3392,8 @@ mod tests {
         }), no_service(), Duration::ZERO, Duration::from_millis(10), Duration::from_millis(10));
         entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         // The first check can land in the clock tick the poll started in.
-        while matches!(mgr.status(), ServerStatus::Starting) {
+        for _ in 0..100 {
+            if !matches!(mgr.status(), ServerStatus::Starting) { break; }
             answer_tx.send(false).unwrap();
             entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         }
@@ -3528,6 +3544,8 @@ mod tests {
                 let result = mgr.start_selected_with(origin, selection, &rec, |_, _| panic!("must not spawn"));
                 if matches!((origin, held), (StartOrigin::Launch, PortState::Chroxy(_))) {
                     assert_eq!(result, Ok(StartOutcome::Adopted(18765)), "an answering server needs no runtime");
+                    assert!(mgr.take_adoption_refusal().is_some_and(|e| e.contains("fixture probe refused")));
+                    assert!(mgr.take_adoption_refusal().is_none(), "told once");
                 } else {
                     let err = result.unwrap_err();
                     assert!(err.contains("fixture probe refused"), "{err}");
