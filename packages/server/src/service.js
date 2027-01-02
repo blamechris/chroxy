@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url'
 import { configDir, configPath } from './config-dir.js'
 import { compareNodeVersions, parseNodeVersion, NODE_RANGE_TEXT } from './node-runtime-range.js'
 import { keeperScriptFor, probeRuntimeSync, RuntimeRefusedError } from './runtime-preflight.js'
+import { readBoundedJson } from './utils/small-file.js'
 import { readStateLockWaiting } from './state-lock-receipt.js'
 
 export const SERVICE_OPTIONS_NOTICE = 'Node.js options set in the service are not checked'
@@ -1419,12 +1420,14 @@ export function getServiceStatus(options = {}) {
     alive = err.code === 'EPERM'
   }
 
+  const connection = alive && waiting ? readBoundedJson(join(configDir, 'connection.json')) : null
+  const serving = connection?.state === 'ok' && connection.value.pid === pid
   return {
     installed: true,
     running: alive,
     pid: alive ? pid : null,
     stale: !alive,
-    waiting,
+    waiting: serving ? null : waiting,
   }
 }
 

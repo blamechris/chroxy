@@ -170,7 +170,7 @@ export function registerServiceCommand(program) {
         console.error('Chroxy service is not installed. Run: chroxy service install')
         process.exit(1)
       }
-      if (status.waiting) {
+      if (status.running && status.waiting) {
         console.log('Chroxy is already started and waiting for its data folder. See: chroxy service status')
         return
       }
@@ -249,8 +249,9 @@ export function registerServiceCommand(program) {
       if (status.waiting) {
         const { pid, kind } = status.waiting
         console.log(kind === 'contended'
-          ? `  Running: Waiting (PID ${pid}). Another Chroxy server is using this data folder. Chroxy starts by itself when that server stops.`
-          : `  Running: No, but it keeps trying (PID ${pid}). It can't lock its data folder; the server log has the reason.`)
+          ? `  Running:    Waiting (PID ${pid}). Another Chroxy server is using this data folder. Chroxy starts by itself when that server stops.`
+          : `  Running:    No, but it keeps trying (PID ${pid}). It can't lock its data folder; the server log has the reason.`)
+        console.log('')
         return
       }
 

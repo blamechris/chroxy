@@ -24,6 +24,7 @@ describe('chroxy doctor', () => {
     // optional deps are installed on the test machine, so don't assert
     // on it directly.
     assert.match(r.stdout, /Chroxy Doctor/)
+    assert.ok(r.stdout.includes('Data folder lock support'), r.stdout)
     // Final summary line is one of these two messages.
     assert.match(r.stdout, /(All checks passed\.|Some checks failed\.)/)
   })

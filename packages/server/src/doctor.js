@@ -656,7 +656,12 @@ export function checkRuntimeSupport({
 
 export async function checkDataFolderLock({ dir = configDir(), platform = process.platform, classify = classifyFolder } = {}) {
   const { supported, reason } = await classify(dir, { platform, timeoutMs: 2000 })
-  return { name: 'Data folder lock', status: supported === true ? 'pass' : 'warn', message: reason }
+  const container = isRunningInContainer()
+  return {
+    name: 'Data folder lock support',
+    status: supported === true && !container ? 'pass' : 'warn',
+    message: container ? `${reason}. Inside a container, the host filesystem lock support has not been verified.` : reason,
+  }
 }
 
 /**
@@ -744,14 +749,14 @@ export async function runDoctorChecks({
   checkUserLevelHook = false,
   userHookSettingsPath,
   strandedHookSettingsPath,
-  runtimeDeps, includeServiceRuntime = false, folderDeps,
+  runtimeDeps, includeServiceRuntime = false, includeDataFolderLock = false, folderDeps,
 } = {}) {
   const checks = []
 
   // 1. Node.js version
   checks.push(checkNodeVersion())
   checks.push(...checkRuntimeSupport({ platform, ...runtimeDeps, includeService: includeServiceRuntime }))
-  checks.push(await checkDataFolderLock({ platform, ...folderDeps }))
+  if (includeDataFolderLock) checks.push(await checkDataFolderLock({ platform, ...folderDeps }))
 
   // 2. Load config (once) — used for the Config check, provider resolution,
   // AND (#8041) the binary-provenance gate below. Moved ahead of the

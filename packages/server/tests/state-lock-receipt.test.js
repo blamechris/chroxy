@@ -94,7 +94,7 @@ test('write failures log once, keep refreshing and never stop the wait', t => {
   assert.equal(logs.length, 1)
 })
 
-for (const bad of ['dead', 'unverified', 'stale', 'future', 'future-start', 'order', 'pid', 'commit', 'kind', 'date', 'instance', 'json', 'oversized', 'directory']) test(`reader ignores ${bad} receipts`, t => {
+for (const bad of ['dead', 'stale', 'future', 'future-start', 'order', 'pid', 'commit', 'kind', 'date', 'instance', 'json', 'oversized', 'directory']) test(`reader ignores ${bad} receipts`, t => {
   const f = fixture(t)
   const receipt = createStateLockReceipt({ ...f.options, kind: 'error' })
   t.after(receipt.remove)
@@ -110,7 +110,7 @@ for (const bad of ['dead', 'unverified', 'stale', 'future', 'future-start', 'ord
   if (bad === 'instance') r.instance = ''
   fs.writeFileSync(f.file, bad === 'json' ? '{' : bad === 'oversized' ? JSON.stringify(r) + ' '.repeat(4097) : JSON.stringify(r))
   if (bad === 'directory') { fs.unlinkSync(f.file); fs.mkdirSync(f.file) }
-  const probe = () => bad === 'dead' ? 'dead' : bad === 'unverified' ? 'unverified' : 'alive'
+  const probe = () => bad === 'dead' ? 'dead' : 'alive'
   assert.equal(readStateLockWaiting(f.dir, { probe }), null)
 })
 
@@ -145,4 +145,73 @@ test('real process exit removes its receipt', t => {
   `, f.dir], { encoding: 'utf8', timeout: 5000, env: { ...process.env, HOME: f.dir, USERPROFILE: f.dir, CHROXY_CONFIG_DIR: f.dir } })
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(fs.readdirSync(f.dir), [])
+})
+
+test('reader retains a waiter when the PID probe is denied', t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error' })
+  t.after(receipt.remove)
+  t.mock.method(process, 'kill', () => { throw Object.assign(new Error('denied'), { code: 'EPERM' }) })
+  assert.deepEqual(readStateLockWaiting(f.dir), { pid: process.pid, kind: 'error', since: new Date(f.now).toISOString() })
+})
+
+test('reader prefers contended receipts, then the lowest numeric PID regardless of directory order', t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error' })
+  t.after(receipt.remove)
+  const record = f.read()
+  const names = []
+  for (const [pid, kind] of [[9, 'error'], [100, 'contended'], [20, 'contended'], [3, 'unsupported']]) {
+    const name = `state-lock-waiting.${pid}.json`
+    names.push(name)
+    fs.writeFileSync(join(f.dir, name), JSON.stringify({ ...record, pid, kind }))
+  }
+  for (const order of [names, names.toReversed()]) {
+    const deps = { probe: () => 'alive', files: { ...fs, readdirSync: () => order } }
+    assert.equal(readStateLockWaiting(f.dir, deps).pid, 20)
+    fs.writeFileSync(join(f.dir, names[1]), JSON.stringify({ ...record, pid: 100, kind: 'error' }))
+    fs.writeFileSync(join(f.dir, names[2]), JSON.stringify({ ...record, pid: 20, kind: 'error' }))
+    assert.equal(readStateLockWaiting(f.dir, deps).pid, 3)
+    for (const pid of [100, 20]) fs.writeFileSync(join(f.dir, `state-lock-waiting.${pid}.json`), JSON.stringify({ ...record, pid, kind: 'contended' }))
+  }
+})
+
+test('writer sweeps only exact atomic temporary names belonging to proven dead PIDs', t => {
+  const f = fixture(t)
+  const dead = ['state-lock-waiting.123.json', 'state-lock-waiting.123.json.tmp-0123456789abcdef']
+  const kept = [
+    'state-lock-waiting.124.json.tmp-0123456789abcdef', 'state-lock-waiting.125.json.tmp-0123456789abcdef',
+    'state-lock-waiting.0123.json.tmp-0123456789abcdef', 'state-lock-waiting.0.json.tmp-0123456789abcdef',
+    'state-lock-waiting.9007199254740992.json.tmp-0123456789abcdef',
+    'state-lock-waiting.123.json.tmp-0123456789abcde', 'state-lock-waiting.123.json.tmp-0123456789abcdef0',
+    'state-lock-waiting.123.json.tmp-0123456789abcdeg', 'state-lock-waiting.123.json.tmp-ABCDEF0123456789',
+    'state-lock-waiting.123.json.tmp-0123456789abcdef.bak', 'other.123.json.tmp-0123456789abcdef',
+  ]
+  for (const name of [...dead, ...kept]) fs.writeFileSync(join(f.dir, name), '{}')
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error', probe: pid => pid === 123 ? 'dead' : pid === 124 ? 'unverified' : 'alive' })
+  t.after(receipt.remove)
+  for (const name of dead) assert.equal(fs.existsSync(join(f.dir, name)), false, name)
+  for (const name of kept) assert.equal(fs.existsSync(join(f.dir, name)), true, name)
+})
+
+for (const action of ['refresh', 'kind change']) test(`backward clock on ${action} lowers the receipt start and keeps it lowered`, t => {
+  const f = fixture(t)
+  let time = f.now, refresh
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error', now: () => time,
+    setRefresh: fn => { refresh = fn }, clearRefresh: () => {} })
+  t.after(receipt.remove)
+  const initial = f.read()
+  time -= 60000
+  if (action === 'refresh') refresh()
+  else receipt.update('unsupported')
+  const adjusted = f.read()
+  assert.equal(adjusted.startedAt, new Date(time).toISOString())
+  assert.equal(adjusted.updatedAt, adjusted.startedAt)
+  assert.equal(adjusted.instance, initial.instance)
+  assert.ok(readStateLockWaiting(f.dir, { now: time }))
+  time += 30000
+  refresh()
+  assert.equal(f.read().startedAt, adjusted.startedAt)
+  assert.equal(f.read().updatedAt, new Date(time).toISOString())
+  assert.ok(readStateLockWaiting(f.dir, { now: time }))
 })

@@ -2,22 +2,24 @@ import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readBoundedJson, writeFileAtomic } from './utils/small-file.js'
-import { probePidLiveness, PID_ALIVE, PID_DEAD } from './utils/pid-liveness.js'
+import { probePidLiveness, PID_DEAD } from './utils/pid-liveness.js'
 
 const RECEIPT_NAME = /^state-lock-waiting\.([1-9][0-9]*)\.json$/
+const SWEEP_NAME = /^state-lock-waiting\.([1-9][0-9]*)\.json(?:\.tmp-[a-f0-9]{16})?$/
 const COMMIT = /^[a-f0-9]{40}$/i
 const KINDS = new Set(['contended', 'unsupported', 'error'])
 const isIso = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value
 
-function receiptNames(dir, files) {
-  try { return files.readdirSync(dir).filter(name => RECEIPT_NAME.test(name)) } catch { return [] }
+function receiptNames(dir, files, pattern = RECEIPT_NAME) {
+  try { return files.readdirSync(dir).filter(name => pattern.test(name)) } catch { return [] }
 }
 
 // A receipt describes a waiter, never the owner of the data folder. Refs #10318.
 export function readStateLockWaiting(dir, { files = fs, now = Date.now(), probe = probePidLiveness } = {}) {
-  for (const name of receiptNames(dir, files).sort()) {
+  let waiting = null
+  for (const name of receiptNames(dir, files)) {
     const pid = Number(RECEIPT_NAME.exec(name)[1])
-    if (!Number.isSafeInteger(pid) || probe(pid) !== PID_ALIVE) continue
+    if (!Number.isSafeInteger(pid) || probe(pid) === PID_DEAD) continue
     const read = readBoundedJson(join(dir, name), { fs: files })
     if (read.state !== 'ok') continue
     const r = read.value
@@ -26,9 +28,12 @@ export function readStateLockWaiting(dir, { files = fs, now = Date.now(), probe 
       || typeof r.instance !== 'string' || !r.instance) continue
     const start = Date.parse(r.startedAt), update = Date.parse(r.updatedAt)
     if (start > update || update > now || now - update >= 90000) continue
-    return { pid, kind: r.kind, since: r.startedAt }
+    if (!waiting || (r.kind === 'contended' && waiting.kind !== 'contended')
+      || ((r.kind === 'contended') === (waiting.kind === 'contended') && pid < waiting.pid)) {
+      waiting = { pid, kind: r.kind, since: r.startedAt }
+    }
   }
-  return null
+  return waiting
 }
 
 // Start this when waiting begins; remove it when acquisition finishes.
@@ -40,20 +45,22 @@ export function createStateLockReceipt({
   setRefresh = setInterval, clearRefresh = clearInterval,
 }) {
   if (!Number.isSafeInteger(pid) || pid <= 0 || !KINDS.has(kind)) throw new TypeError('Invalid waiting receipt')
-  for (const name of receiptNames(dir, files)) {
-    const oldPid = Number(RECEIPT_NAME.exec(name)[1])
-    if (probe(oldPid) === PID_DEAD) {
+  for (const name of receiptNames(dir, files, SWEEP_NAME)) {
+    const oldPid = Number(SWEEP_NAME.exec(name)[1])
+    if (Number.isSafeInteger(oldPid) && probe(oldPid) === PID_DEAD) {
       try { files.unlinkSync(join(dir, name)) } catch { /* already gone or not removable */ }
     }
   }
   const file = join(dir, `state-lock-waiting.${pid}.json`)
-  const startedAt = new Date(now()).toISOString()
+  let started = now()
   const instance = randomUUID()
   const savedCommit = typeof commit === 'string' && COMMIT.test(commit) ? commit : null
   let first, refresh, removed = false, warned = false
   const write = () => {
     try {
-      writeFileAtomic(file, JSON.stringify({ pid, commit: savedCommit, kind, startedAt, updatedAt: new Date(now()).toISOString(), instance }), { fs: files })
+      const updated = now()
+      started = Math.min(started, updated)
+      writeFileAtomic(file, JSON.stringify({ pid, commit: savedCommit, kind, startedAt: new Date(started).toISOString(), updatedAt: new Date(updated).toISOString(), instance }), { fs: files })
     } catch {
       if (!warned) { warned = true; log.warn('Could not write the data-folder waiting receipt; continuing to wait.') }
     }

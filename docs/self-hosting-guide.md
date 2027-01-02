@@ -37,9 +37,10 @@ server per data folder. Installing this toolkit does not lock a running server's
 folder or create waiting receipts or a protocol file. Service status and start
 recognize live waiting receipts, and the receipt writer is available for the
 later startup integration. Without a receipt, service output is unchanged.
-`chroxy doctor` reports a **Data folder lock** check: a known local filesystem
-passes; network or unverified filesystems warn with the reason. The check creates
-no folder or lock file and completes within two seconds, including when the data
+`chroxy doctor` reports a **Data folder lock support** check: a known local filesystem
+passes outside containers; containers, network filesystems and unverified
+filesystems warn with the reason. The check creates no folder or lock file and
+completes within two seconds, including when the data
 folder does not exist yet. It classifies the nearest existing parent in that case.
 Config-directory migration skips lock files, waiting receipts and temporary files;
 it does not yet take locks. Preview restarts leave the two state files untouched

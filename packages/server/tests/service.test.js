@@ -1145,6 +1145,21 @@ describe('service', () => {
       })
     }
 
+    for (const connection of ['matching', 'foreign', 'malformed', 'missing']) {
+      it(`only a matching ready connection hides receipts (${connection})`, t => {
+        const dir = mkdtempSync(join(tmpdir(), 'chroxy-serving-status-'))
+        t.after(() => rmSync(dir, { recursive: true, force: true }))
+        saveServiceState({ installed: true }, dir)
+        writeFileSync(join(dir, 'supervisor.pid'), String(process.pid))
+        if (connection !== 'missing') writeFileSync(join(dir, 'connection.json'), connection === 'malformed' ? '{' : JSON.stringify({ pid: connection === 'matching' ? process.pid : 123 }))
+        const receipt = createStateLockReceipt({ dir, kind: 'error', commit: null })
+        t.after(receipt.remove)
+        const status = getServiceStatus({ configDir: dir })
+        assert.equal(status.running, true)
+        assert.equal(status.waiting === null, connection === 'matching')
+      })
+    }
+
     it('returns not installed when no state file', () => {
       const dir = mkdtempSync(join(tmpdir(), 'chroxy-status-'))
       try {

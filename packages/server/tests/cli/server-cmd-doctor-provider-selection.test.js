@@ -130,6 +130,24 @@ if (typeof mock.module !== 'function') {
       writeFileSync(join(configDir, 'config.json'), JSON.stringify(obj))
     }
 
+    it('start options omit folder classification and its warning row on every filesystem', async () => {
+      writeDefaultConfig({ provider: 'codex', noAuth: true })
+      await makeProgram().parseAsync(['start'], { from: 'user' })
+      assert.equal(doctorCalls.length, 1)
+      assert.notEqual(doctorCalls[0].includeDataFolderLock, true)
+      for (const supported of [true, false, 'unverified']) {
+        let calls = 0
+        const result = await realDoctor.runDoctorChecks({
+          ...doctorCalls[0], providers: ['unknown-test-provider'],
+          runtimeDeps: { probe: () => ({ ok: true }) },
+          detectStranded: () => ({ source: configDir, target: configDir, relocated: false, stranded: [], highConsequence: [], unreadable: null }),
+          folderDeps: { dir: configDir, classify: async () => { calls++; return { supported, reason: 'filesystem result' } } },
+        })
+        assert.equal(calls, 0, `start must not classify ${supported} filesystem`)
+        assert.equal(result.checks.some(c => c.name.startsWith('Data folder lock')), false)
+      }
+    })
+
     it('--provider codex overrides a default config naming claude-sdk', async () => {
       writeDefaultConfig({ provider: 'claude-sdk' })
       const program = makeProgram()
