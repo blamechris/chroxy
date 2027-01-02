@@ -1,10 +1,17 @@
 import { homedir, platform } from 'os'
-import { join, dirname, resolve, win32 as pathWin32 } from 'path'
+import { join, basename, dirname, resolve, win32 as pathWin32 } from 'path'
 import { existsSync, readFileSync, mkdirSync, unlinkSync, readdirSync, writeFileSync, chmodSync, realpathSync, statSync } from 'fs'
 import { writeFileRestricted, isWindows } from './platform.js'
 import { execFileSync } from 'child_process'
 import { fileURLToPath } from 'url'
 import { configDir, configPath } from './config-dir.js'
+import { compareNodeVersions, parseNodeVersion, NODE_RANGE_TEXT } from './node-runtime-range.js'
+import { keeperScriptFor, probeRuntimeSync, RuntimeRefusedError } from './runtime-preflight.js'
+
+export const SERVICE_OPTIONS_NOTICE = 'Node.js options set in the service are not checked'
+export function hasServiceOptions(content) {
+  return /\bNODE_OPTIONS\b|[\\/]node(?:js)?(?:\.exe)?["']?(?:\s+|<\/string>\s*<string>)["']?--?[a-z]/i.test(content)
+}
 
 const SERVICE_LABEL = 'com.chroxy.server'
 function defaultConfigDir() {
@@ -292,100 +299,55 @@ export function generateWindowsServiceWrapper(config) {
   return lines.join('\r\n') + '\r\n'
 }
 
-/**
- * Search common locations for Node 22, verify the version, and return the path.
- * Throws with a helpful message if not found.
- */
-export function resolveNode22Path() {
-  if (isWindows) return resolveWindowsNodePath()
+/** Find the first service interpreter that passes the runtime probe. */
+export function resolveNode22Path(options = {}) {
+  const plat = options._platform || platform()
+  const exec = options._exec || execFileSync
+  const probe = options._probe || probeRuntimeSync
+  const home = options._home || homedir()
+  const exists = options._exists || existsSync
+  const readDirs = options._readdir || readdirSync
+  const candidates = options._candidates ? [...options._candidates] : []
+  const keeper = options._keeper || join(dirname(fileURLToPath(import.meta.url)), 'state-keeper.js')
 
-  const candidates = []
-
-  // Homebrew (Apple Silicon)
-  candidates.push('/opt/homebrew/opt/node@22/bin/node')
-  // Homebrew (Intel)
-  candidates.push('/usr/local/opt/node@22/bin/node')
-
-  // nvm — glob for latest v22.*
-  const nvmDir = join(homedir(), '.nvm', 'versions', 'node')
-  if (existsSync(nvmDir)) {
-    try {
-      const dirs = readdirSync(nvmDir)
-        .filter(d => d.startsWith('v22.'))
-        .sort()
-        .reverse()
-      for (const d of dirs) {
-        candidates.push(join(nvmDir, d, 'bin', 'node'))
-      }
-    } catch {
-      // ignore read errors
-    }
-  }
-
-  // Check each candidate
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      try {
-        const version = execFileSync(candidate, ['--version'], { encoding: 'utf-8' }).trim()
-        if (version.startsWith('v22')) {
-          return candidate
+  if (!options._candidates) {
+    if (plat !== 'win32') {
+      candidates.push('/opt/homebrew/opt/node@22/bin/node', '/usr/local/opt/node@22/bin/node')
+      const nvmDir = join(home, '.nvm', 'versions', 'node')
+      if (exists(nvmDir)) {
+        try {
+          const dirs = readDirs(nvmDir).filter(d => parseNodeVersion(d)).sort((a, b) => {
+            const a22 = parseNodeVersion(a)[0] === 22
+            const b22 = parseNodeVersion(b)[0] === 22
+            return a22 !== b22 ? (a22 ? -1 : 1) : compareNodeVersions(b, a)
+          })
+          for (const d of dirs) candidates.push(join(nvmDir, d, 'bin', 'node'))
+        } catch {
+          // An unreadable nvm directory does not hide the other candidates.
         }
-      } catch {
-        // candidate didn't work, try next
       }
     }
-  }
-
-  // Fall back to `which node` and check version
-  try {
-    const whichNode = execFileSync('which', ['node'], { encoding: 'utf-8' }).trim()
-    if (whichNode && existsSync(whichNode)) {
-      const version = execFileSync(whichNode, ['--version'], { encoding: 'utf-8' }).trim()
-      if (version.startsWith('v22')) {
-        return whichNode
-      }
+    candidates.push(options._execPath || process.execPath)
+    try {
+      const out = exec(plat === 'win32' ? 'where' : 'which', ['node'], {
+        encoding: 'utf-8', timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+      })
+      candidates.push(...String(out).split(/\r?\n/).map(s => s.trim()).filter(Boolean))
+    } catch {
+      // Report the concrete candidates even when PATH lookup fails.
     }
-  } catch {
-    // not found via which
   }
 
-  throw new Error(
-    'Could not find Node.js 22. Install it via:\n' +
-    '  brew install node@22\n' +
-    '  or use nvm: nvm install 22\n' +
-    'Node 22 is the minimum supported version.'
-  )
-}
-
-/**
- * Windows node resolution (#6647). Unlike POSIX — where the daemon is pinned to a
- * Homebrew/nvm `node@22` — Windows has no pinning convention, so accept any Node
- * >= 22 (the documented minimum). The installer already runs under Node, so if
- * that interpreter satisfies the minimum, reuse its absolute path; otherwise fall
- * back to `where node`.
- */
-function resolveWindowsNodePath() {
-  const major = (v) => parseInt(String(v).replace(/^v/, '').split('.')[0], 10)
-
-  const running = process.versions?.node
-  if (running && major(running) >= 22) return process.execPath
-
-  try {
-    const out = execFileSync('where', ['node'], { encoding: 'utf-8' })
-    const first = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean)
-    if (first && existsSync(first)) {
-      const version = execFileSync(first, ['--version'], { encoding: 'utf-8' }).trim()
-      if (major(version) >= 22) return first
-    }
-  } catch {
-    // `where` missing or node not on PATH — fall through to the error below.
+  const failures = []
+  for (const exe of new Set(candidates)) {
+    const report = probe({ exe, keeper })
+    if (report.ok) return exe
+    if (report.code !== 'not-found') failures.push(`  ${exe}: ${report.code.replaceAll('-', ' ')}`)
   }
-
+  const install = plat === 'win32' ? 'Install a supported Node.js build using your Node.js installer or version manager' : 'Install Node.js 22 with nvm install 22'
   throw new Error(
-    'Could not find Node.js >= 22 (the minimum supported version). Install it via:\n' +
-    '  winget install OpenJS.NodeJS.LTS\n' +
-    '  or nvm-windows: nvm install 22\n' +
-    'then re-run `chroxy service install`.'
+    `Could not find a working Node.js runtime (${NODE_RANGE_TEXT}) with node:sqlite lock support.\n` +
+    failures.join('\n') + `\n${install}, then re-run chroxy service install.`
   )
 }
 
@@ -564,35 +526,11 @@ export function saveServiceState(state, configDir = defaultConfigDir()) {
   writeFileRestricted(statePath, JSON.stringify(state, null, 2))
 }
 
-/**
- * Reverse the single-quote escaping `generateServiceWrapper` applies (`sh()`):
- * split a shell line into words, honouring `'...'` and the `'\''` escape.
- * Handles only what the wrapper emits; anything else yields null so a caller
- * treats "cannot read it back" as a failure, never as a match.
- */
-function splitShWords(line) {
-  const words = []
-  let i = 0
-  while (i < line.length) {
-    if (line[i] === ' ') { i++; continue }
-    let word = ''
-    while (i < line.length && line[i] !== ' ') {
-      if (line[i] === "'") {
-        const end = line.indexOf("'", i + 1)
-        if (end === -1) return null
-        word += line.slice(i + 1, end)
-        i = end + 1
-      } else if (line[i] === '\\' && line[i + 1] === "'") {
-        word += "'"
-        i += 2
-      } else {
-        word += line[i]
-        i++
-      }
-    }
-    words.push(word)
-  }
-  return words
+function isAbsoluteServiceTarget(value, plat) {
+  if (typeof value !== 'string') return false
+  return plat === 'win32'
+    ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/.test(value)
+    : value.startsWith('/')
 }
 
 /**
@@ -601,20 +539,102 @@ function splitShWords(line) {
  * working copy does launchd run" — service.json is only a record of it.
  *
  * @param {string} content - Wrapper script text.
+ * Literal arguments after `start` (a hand-edited `--no-supervisor`) are accepted.
+ *
  * @returns {{ nodePath: string, chroxyBin: string } | null} null when no
  *   recognisable exec line is present (including a Windows .cmd wrapper).
  */
-export function parseWrapperExecTarget(content) {
+function literalShellWord(word) {
+  if (!word) return null
+  const parts = word.match(/'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^'"\\]+/g)
+  if (!parts || parts.join('') !== word) return null
+  let value = ''
+  for (const part of parts) {
+    if (part[0] === "'") value += part.slice(1, -1)
+    else if (part[0] === '"') {
+      if (/[$`]/.test(part)) return null
+      value += part.slice(1, -1).replace(/\\(["\\$`])/g, '$1')
+    } else if (part[0] === '\\') value += part.slice(1)
+    else { if (/[;$`|&<>()]/.test(part)) return null; value += part }
+  }
+  return value
+}
+
+// Commands that start another program: the word after `exec` is then not Node.js.
+const LAUNCHERS = new Set(['env', 'caffeinate', 'nice', 'nohup', 'sudo', 'arch', 'time', 'timeout'])
+
+// Whole shell words, so a space inside a quoted path never splits it.
+const SHELL_WORD = /(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+/g
+// Quoted text and redirections, where `;`, `|` and `&` don't separate commands.
+const SHELL_NOT_SEPARATOR = /'[^']*'|"(?:\\.|[^"\\])*"|\\.|&>|[<>][&|]/g
+
+export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = {}) {
+  let target = null
+  const text = String(content).replace(/^[ \t]*#.*$/gm, '').replace(/\\\r?\n/g, '')
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!/^exec\s/.test(line) || /^exec\s+(?:\d*[<>])/.test(line)) continue
+    const command = line.replace(/^exec\s+/, '')
+    const matches = [...command.matchAll(SHELL_WORD)]
+    const words = matches.map(([word]) => word)
+    // After an option, `start` is that option's value, not the command.
+    const start = words.findIndex((word, i) => i > 1 && literalShellWord(word) === 'start' && !literalShellWord(words[i - 1])?.startsWith('-'))
+    // An unclosed quote, or a second command before `start`, leaves no single target to read.
+    const unread = start > 0 ? command.slice(0, matches[start].index).replace(SHELL_WORD, '').trim() : ''
+    if (unread || words.slice(0, Math.max(start, 0)).some((word) => /[;|&]/.test(word.replace(SHELL_NOT_SEPARATOR, '')))) { target = null; continue }
+    const nodePath = literalShellWord(words[0])
+    const chroxyBin = start > 0 ? literalShellWord(words[start - 1]) : null
+    target = nodePath?.startsWith('/') && chroxyBin && !LAUNCHERS.has(basename(nodePath)) ? { nodePath, chroxyBin } : null
+  }
+  return target && (!requireAbsoluteCli || isAbsoluteServiceTarget(target.chroxyBin, 'linux')) ? target : null
+}
+
+/** Read the literal quoted paths emitted by the Windows wrapper. */
+export function parseWindowsWrapperExecTarget(content) {
   const lines = String(content).split(/\r?\n/)
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].startsWith('exec ')) continue
-    const words = splitShWords(lines[i].slice(5))
-    if (words && words.length === 3 && words[2] === 'start') {
-      return { nodePath: words[0], chroxyBin: words[1] }
-    }
-    return null
+    const line = lines[i].trim()
+    if (!line.startsWith('"')) continue
+    // Whole words, so Node.js options may take separate or quoted values.
+    const words = line.match(/(?:"[^"]*"|[^\s"])+/g) || []
+    const start = words.indexOf('start', 2)
+    const [nodePath, chroxyBin] = [words[0], words[start - 1]].map((word) => word?.match(/^"([^"%!^]+)"$/)?.[1])
+    const unquoted = line.replace(/"[^"]*"/g, '""')
+    if (start < 0 || !/[ \t]>>[ \t]+""[ \t]+2>>[ \t]+""$/.test(unquoted) || /[&|<%!^]/.test(unquoted) ||
+      !isAbsoluteServiceTarget(nodePath, 'win32') || !isAbsoluteServiceTarget(chroxyBin, 'win32')) return null
+    return { nodePath, chroxyBin }
   }
   return null
+}
+
+/** Probe the interpreter named by the installed wrapper, never service.json. */
+export function probeServiceRuntime(options = {}) {
+  const stateDir = options._stateDir || defaultConfigDir()
+  const state = options._state || loadServiceState(stateDir)
+  const plat = options._platform || state?.platform || platform()
+  const wrapperPath = options._wrapperPath || state?.wrapperPath || join(stateDir,
+    plat === 'win32' ? WINDOWS_WRAPPER_NAME : WRAPPER_NAME)
+  let target, optionsUnchecked = false
+  try {
+    const content = readFileSync(wrapperPath, 'utf-8')
+    optionsUnchecked = hasServiceOptions(content)
+    target = plat === 'win32' ? parseWindowsWrapperExecTarget(content) : parseWrapperExecTarget(content)
+    // The job text is inspected only for an options disclaimer, never evaluated.
+    const servicePath = options._servicePath || state?.servicePath
+    try { if (servicePath && existsSync(servicePath)) optionsUnchecked ||= hasServiceOptions(readFileSync(servicePath, 'utf-8')) } catch { optionsUnchecked = true }
+  } catch {
+    return { ok: false, code: 'wrapper-unreadable', wrapper: wrapperPath }
+  }
+  if (!target) return { ok: false, code: 'wrapper-unparseable', wrapper: wrapperPath }
+  let keeper
+  try {
+    keeper = options._keeper || keeperScriptFor(target.chroxyBin)
+  } catch (err) {
+    return { ok: false, code: 'probe-script-missing', exe: target.nodePath, keeper: join(dirname(target.chroxyBin), 'state-keeper.js'), detail: err.message }
+  }
+  const report = (options._probe || probeRuntimeSync)({ exe: target.nodePath, keeper })
+  if (optionsUnchecked) (options._warn || console.warn)(SERVICE_OPTIONS_NOTICE)
+  return { ...report, optionsUnchecked }
 }
 
 /**
@@ -633,13 +653,16 @@ export function parseWrapperExecTarget(content) {
 export function inspectInstalledService(options = {}) {
   const stateDir = options._stateDir || defaultConfigDir()
   const state = loadServiceState(stateDir)
-  const wrapperPath = options._wrapperPath || state?.wrapperPath || join(stateDir, WRAPPER_NAME)
+  const plat = options._platform || state?.platform || platform()
+  const wrapperPath = options._wrapperPath || state?.wrapperPath || join(stateDir,
+    plat === 'win32' ? WINDOWS_WRAPPER_NAME : WRAPPER_NAME)
   let wrapperBin = null
   let wrapperPresent = false
   if (existsSync(wrapperPath)) {
     wrapperPresent = true
     try {
-      wrapperBin = parseWrapperExecTarget(readFileSync(wrapperPath, 'utf-8'))?.chroxyBin ?? null
+      const parse = plat === 'win32' ? parseWindowsWrapperExecTarget : parseWrapperExecTarget
+      wrapperBin = parse(readFileSync(wrapperPath, 'utf-8'))?.chroxyBin ?? null
     } catch {
       wrapperBin = null
     }
@@ -840,7 +863,7 @@ export function writeServiceWrapper(wrapperPath, content) {
  * Generates the appropriate service file, writes it, and optionally registers it.
  *
  * @param {object} config
- * @param {string} config.nodePath - Path to Node 22 binary
+ * @param {string} config.nodePath - Path to the replacement Node.js binary
  * @param {string} config.chroxyBin - Path to chroxy CLI entry point
  * @param {string} [config.claudeBin] - Path to the claude CLI (baked into PATH)
  * @param {string} [config.cwd] - Working directory for sessions
@@ -854,12 +877,17 @@ export function writeServiceWrapper(wrapperPath, content) {
  *   Without it an existing install is never touched.
  * @param {(cmd: string, args: string[], opts: object) => void} [config._exec]
  *   Injectable exec for testing (defaults to execFileSync).
+ * @param {Function} [config._probe] - Runtime probe override (testing)
+ * @param {string} [config._keeper] - Probe script override (testing)
  * @param {Function} [config._generateWrapper] - Override the wrapper generator (testing the read-back check)
  * @param {string} [config._platform] - Override platform (testing)
  */
 export function installService(config) {
   const plat = config._platform || platform()
   const paths = getServicePaths(plat)
+  if (!isAbsoluteServiceTarget(config.nodePath, plat) || !isAbsoluteServiceTarget(config.chroxyBin, plat)) {
+    throw new Error('Service Node.js and Chroxy CLI paths must be absolute; refusing to install relative targets.')
+  }
 
   // #7161: refuse to silently re-point an existing service at the invoking tree.
   // Runs before anything is written so a refusal leaves the install untouched.
@@ -869,6 +897,7 @@ export function installService(config) {
     chroxyBin: config.chroxyBin,
     force: config.force === true,
     inspect: {
+      _platform: plat,
       _stateDir: stateDirForGuard,
       _wrapperPath: config._wrapperPath
         || (plat === 'win32' ? join(stateDirForGuard, WINDOWS_WRAPPER_NAME) : undefined),
@@ -878,7 +907,16 @@ export function installService(config) {
     },
   })
 
+  let keeper
+  try {
+    keeper = config._keeper || keeperScriptFor(config.chroxyBin)
+  } catch (err) {
+    throw new RuntimeRefusedError({ ok: false, code: 'probe-script-missing', exe: config.nodePath, keeper: join(dirname(config.chroxyBin), 'state-keeper.js'), detail: err.message }, 'service')
+  }
+
   if (plat === 'win32') {
+    const runtime = (config._probe || probeRuntimeSync)({ exe: config.nodePath, keeper })
+    if (!runtime.ok) throw new RuntimeRefusedError(runtime, 'service')
     return installWindowsService(config, paths, reinstall)
   }
 
@@ -906,18 +944,23 @@ export function installService(config) {
     pathValue,
     cwd: config.cwd || homedir(),
   })
-  writeServiceWrapper(wrapperPath, wrapperContent)
 
-  // #7161: service.json must record what the wrapper ACTUALLY execs. Read it back
-  // from the file just written rather than trusting the value we passed in, so the
-  // two records cannot disagree (and a wrapper we cannot parse fails the install).
-  const execTarget = parseWrapperExecTarget(readFileSync(wrapperPath, 'utf-8'))
-  if (!execTarget || execTarget.chroxyBin !== config.chroxyBin) {
-    throw new Error(
-      `The service wrapper at ${wrapperPath} does not exec ${config.chroxyBin} ` +
-      `(read back: ${execTarget ? execTarget.chroxyBin : 'unparseable'}); refusing to record a target it does not run.`
-    )
+  // Validate the generated target before writing or replacing an existing job.
+  const assertTarget = (target) => {
+    if (!target || target.chroxyBin !== config.chroxyBin || target.nodePath !== config.nodePath) {
+      throw new Error(
+        `The service wrapper at ${wrapperPath} does not exec ${config.chroxyBin} ` +
+        `(read back: ${target ? target.chroxyBin : 'unparseable'}); refusing to record a target it does not run.`
+      )
+    }
   }
+  assertTarget(parseWrapperExecTarget(wrapperContent))
+  if (hasServiceOptions(wrapperContent)) console.warn(SERVICE_OPTIONS_NOTICE)
+  const runtime = (config._probe || probeRuntimeSync)({ exe: config.nodePath, keeper })
+  if (!runtime.ok) throw new RuntimeRefusedError(runtime, 'service')
+  writeServiceWrapper(wrapperPath, wrapperContent)
+  const execTarget = parseWrapperExecTarget(readFileSync(wrapperPath, 'utf-8'))
+  assertTarget(execTarget)
 
   // Generate service file content
   const genConfig = {
@@ -1059,10 +1102,6 @@ function installWindowsService(config, paths, reinstall = false) {
   const hadState = !!loadServiceState(stateDir)
   const preexisting = snapshotExisting([wrapperPath])
 
-  if (!existsSync(logDir)) {
-    mkdirSync(logDir, { recursive: true })
-  }
-
   // Write the wrapper Task Scheduler runs (sets cwd + PATH + log redirection).
   const wrapperContent = generateWindowsServiceWrapper({
     nodePath: config.nodePath,
@@ -1071,6 +1110,11 @@ function installWindowsService(config, paths, reinstall = false) {
     cwd,
     logDir,
   })
+  const target = parseWindowsWrapperExecTarget(wrapperContent)
+  if (!target || target.nodePath !== config.nodePath || target.chroxyBin !== config.chroxyBin) {
+    throw new Error(`The service wrapper at ${wrapperPath} has an unparseable exec target; refusing to install it.`)
+  }
+  if (!existsSync(logDir)) mkdirSync(logDir, { recursive: true })
   writeServiceWrapper(wrapperPath, wrapperContent)
 
   // Register the scheduled task. `/TR` is quoted so a wrapper path with spaces
@@ -1212,10 +1256,16 @@ export function startService(options = {}) {
   const stateDir = options._stateDir || defaultConfigDir()
   const exec = options._exec || execFileSync
 
+  const checkRuntime = () => {
+    const report = probeServiceRuntime(options)
+    if (!report.ok) throw new RuntimeRefusedError(report, 'service')
+  }
+
   if (plat === 'win32') {
     // Run the registered scheduled task now (#6647).
     const taskName = options._taskName || WINDOWS_TASK_NAME
     if (!options._skipExec) {
+      checkRuntime()
       exec('schtasks', ['/Run', '/TN', taskName], { stdio: 'pipe' })
     }
     return { started: true, message: 'Service started' }
@@ -1241,8 +1291,10 @@ export function startService(options = {}) {
           "Service not installed. Run 'chroxy service install' first."
         )
       }
+      checkRuntime()
       bootstrapLaunchd(plistPath, exec)
     } else {
+      checkRuntime()
       exec('systemctl', ['--user', 'start', 'chroxy.service'], { stdio: 'pipe' })
     }
   }

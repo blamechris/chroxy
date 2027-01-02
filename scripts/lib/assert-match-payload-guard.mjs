@@ -146,11 +146,18 @@ function preview(subject) {
  * second install on the same object is a no-op, so importing this from more
  * than one setup file cannot double-wrap.
  */
-function patchOne(target, limit, AssertionError) {
+function patchOne(target, limit, AssertionError, base, stockMatch) {
   if (!target || target[PAYLOAD_GUARD_MARKER]) return false
   for (const name of ['match', 'doesNotMatch']) {
     const original = target[name]
     if (typeof original !== 'function') continue
+    const delegate = (self, subject, regexp, message) => {
+      const patched = base.match
+      try {
+        base.match = stockMatch
+        return original.call(self, subject, regexp, message)
+      } finally { base.match = patched }
+    }
     const wantMatch = name === 'match'
     target[name] = function chroxyGuardedAssert(subject, regexp, message) {
       // Delegate anything we are not certain about, so every argument-
@@ -163,7 +170,7 @@ function patchOne(target, limit, AssertionError) {
         subject.length <= limit ||
         message instanceof Error
       ) {
-        return original.call(this, subject, regexp, message)
+        return delegate(this, subject, regexp, message)
       }
       // Evaluate ONCE, through the PRIMORDIAL exec — the same one
       // `assert.match` uses. `regexp.test(...)` would instead go through the
@@ -176,7 +183,7 @@ function patchOne(target, limit, AssertionError) {
       } catch {
         // A RegExp.prototype-derived object with no internal slot lands here;
         // stock raises its own ERR_INVALID_ARG_TYPE for it, so hand it back.
-        return original.call(this, subject, regexp, message)
+        return delegate(this, subject, regexp, message)
       }
       if (matched === wantMatch) return
       // `message ||`, matching Node's own `assert.match`, which treats EVERY
@@ -232,12 +239,13 @@ export function installAssertMatchPayloadGuard({
   const strict = require('node:assert/strict')
   const { AssertionError } = assert
 
+  const stockMatch = assert.match
   const patched = []
-  if (patchOne(assert, limit, AssertionError)) patched.push('node:assert')
+  if (patchOne(assert, limit, AssertionError, assert, stockMatch)) patched.push('node:assert')
   // `assert.strict` and `node:assert/strict` are the same object in Node, but
   // patch by both handles so this stays correct if that ever stops holding.
-  if (patchOne(strict, limit, AssertionError)) patched.push('node:assert/strict')
-  if (patchOne(assert.strict, limit, AssertionError)) patched.push('node:assert.strict')
+  if (patchOne(strict, limit, AssertionError, assert, stockMatch)) patched.push('node:assert/strict')
+  if (patchOne(assert.strict, limit, AssertionError, assert, stockMatch)) patched.push('node:assert.strict')
 
   return { patched, limit, skipped: false }
 }

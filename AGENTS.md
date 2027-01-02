@@ -24,9 +24,9 @@ Before navigating the monorepo, read [docs/architecture/reference.md](docs/archi
 <!-- chroxy-required-rule:start critical-dev-notes -->
 ## Critical Dev Notes
 
-### Node 22 Required
+### Node.js 22.13+ or 23.4+ Required
 
-Node 22 is the minimum supported version. Always use Node 22:
+The server requires Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support. Use an up-to-date Node 22:
 
 ```bash
 PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx chroxy start
@@ -299,7 +299,7 @@ For component tables, WS protocol messages, data flow diagrams, and file listing
 ## Dev Commands
 
 ```bash
-# Server (use Node 22!)
+# Server (use Node 22.13 or later in the 22 line!)
 PATH="/opt/homebrew/opt/node@22/bin:$PATH" npm run server:dev
 
 # App — start Metro dev server (from packages/app/)

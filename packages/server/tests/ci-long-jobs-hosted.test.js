@@ -25,7 +25,7 @@ import { readWorkflows, assertEveryFileParsed, code, stepInput, jobShell } from 
  * self-hosted machine.
  */
 
-const LONG_JOBS = ['server-tests', 'dashboard-tests', 'scripts-tests']
+const LONG_JOBS = ['server-tests', 'server-tests-min-node', 'dashboard-tests', 'scripts-tests']
 
 // Standard GitHub-hosted labels in use. Exact in BOTH directions: an unlisted
 // label fails (it may be a billed larger runner), and a listed label that no
@@ -173,7 +173,7 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     assertEveryFileParsed(workflows)
   })
 
-  it('finds the three long jobs in ci.yml', () => {
+  it('finds the long jobs in ci.yml', () => {
     for (const id of LONG_JOBS) {
       assert.ok(ciJobs.some(j => j.id === id), `expected job '${id}' in ci.yml`)
     }
@@ -211,14 +211,24 @@ describe('long Linux jobs run on standard GitHub-hosted runners', () => {
     const installers = LONG_JOBS
       .map(id => ciJobs.find(j => j.id === id))
       .filter(job => job.steps.some(step => code(step).some(l => /(^|\s)npm ci(\s|$)/.test(l))))
-    assert.deepEqual(installers.map(j => j.id).sort(), ['dashboard-tests', 'scripts-tests', 'server-tests'],
-      'positive control: expected server-tests, dashboard-tests and scripts-tests to run npm ci')
+    assert.deepEqual(installers.map(j => j.id).sort(), ['dashboard-tests', 'scripts-tests', 'server-tests', 'server-tests-min-node'],
+      'positive control: expected both server suites, dashboard-tests and scripts-tests to run npm ci')
     for (const job of installers) {
       const setupNode = job.steps.find(step => code(step).some(l => l.includes('actions/setup-node@')))
       assert.equal(setupNode && stepInput(setupNode, 'cache'), 'npm', `${job.id} must set 'cache: npm' on setup-node`)
       assert.equal(stepInput(setupNode, 'cache-dependency-path'), '**/package-lock.json',
         `${job.id} must use the monorepo lockfile key`)
     }
+  })
+
+  it('the minimum-Node job exercises the supported floor without coverage publication', () => {
+    const job = ciJobs.find(j => j.id === 'server-tests-min-node')
+    assert.ok(job)
+    const setup = job.steps.find(step => code(step).some(l => l.includes('actions/setup-node@')))
+    assert.equal(stepInput(setup, 'node-version'), '22.13.0')
+    assert.ok(code(job.body).some(l => /^ {4}timeout-minutes: 25$/.test(l)))
+    assert.ok(job.steps.some(step => code(step).some(l => /^\s*run: npm test$/.test(l))))
+    assert.equal(job.steps.some(step => code(step).some(l => l.includes('actions/upload-artifact@'))), false)
   })
 
   it('Server Windows Tests uses the release Windows image for every event without runner-target', () => {

@@ -19,6 +19,7 @@ import { PushManager } from './push.js'
 import { configPath } from './config-dir.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
+import { probeRuntime, formatRuntimeRefusal } from './runtime-preflight.js'
 import { API_TOKEN_EXPLICIT, hashApiToken, normalizeReplacedTokenHashes } from './config.js'
 import { getTokenStatus, isKeychainAvailable } from './keychain.js'
 
@@ -99,6 +100,7 @@ export class Supervisor extends EventEmitter {
         : 15000
     this._shuttingDown = false
     this._draining = false
+    this._preflighting = false
     this._childReady = false
     this._ownsDiscovery = false
     this._childConnectionInfo = null
@@ -124,6 +126,7 @@ export class Supervisor extends EventEmitter {
     this._log = createLogger('supervisor')
 
     // Deploy rollback tracking
+    this._nodeArgs = [...process.execArgv]
     this._lastDeployTimestamp = 0
     this._deployFailureCount = 0
 
@@ -424,8 +427,8 @@ export class Supervisor extends EventEmitter {
     if (!isWindows) {
       // Windows does not support SIGUSR2 — deploy restart is not available
       process.on('SIGUSR2', () => {
-        if (this._draining) {
-          this._log.info('SIGUSR2 received but drain already in progress, ignoring')
+        if (this._draining || this._preflighting) {
+          this._log.info('SIGUSR2 received during runtime check or drain, ignoring')
           return
         }
         if (!this._childReady) {
@@ -433,7 +436,6 @@ export class Supervisor extends EventEmitter {
           return
         }
         this._log.info('SIGUSR2 received (deploy restart)')
-        this._lastDeployTimestamp = Date.now()
         this.restartChild()
       })
     }
@@ -651,6 +653,7 @@ export class Supervisor extends EventEmitter {
 
     this._child = this._fork(childScript, [], {
       env: childEnv,
+      execArgv: this._nodeArgs,
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     })
     this._childHasRun = true
@@ -984,9 +987,9 @@ export class Supervisor extends EventEmitter {
    * Graceful restart: drain the child, wait for completion, then restart.
    * Used by the deploy command via SIGUSR2.
    */
-  restartChild() {
-    if (this._draining || this._shuttingDown) {
-      this._log.info('Restart requested but already draining/shutting down, ignoring')
+  async restartChild() {
+    if (this._draining || this._preflighting || this._shuttingDown) {
+      this._log.info('Restart requested during runtime check, drain or shutdown, ignoring')
       return
     }
     if (!this._child) {
@@ -995,6 +998,32 @@ export class Supervisor extends EventEmitter {
       return
     }
 
+    const child = this._child
+    this._preflighting = true
+    try {
+      this._probeAbort = new AbortController()
+      const report = await (this._preflight ?? (() => (this._runtimeProbe = probeRuntime({
+        exe: process.execPath, keeper: join(__dirname, 'state-keeper.js'), nodeOptions: process.env.NODE_OPTIONS, nodeArgs: this._nodeArgs, signal: this._probeAbort.signal,
+      }))))()
+      if (this._shuttingDown || this._child !== child) return
+      if (!report.ok) {
+        this._log.error(formatRuntimeRefusal(report, 'supervisor'))
+        return
+      }
+    } catch (error) {
+      if (!this._shuttingDown && this._child === child) {
+        this._log.error(formatRuntimeRefusal({
+          ok: false, code: 'unexpected', exe: process.execPath, detail: error.message,
+        }, 'supervisor'))
+      }
+      return
+    } finally {
+      this._preflighting = false
+      this._runtimeProbe = null
+      this._probeAbort = null
+    }
+
+    this._lastDeployTimestamp = Date.now()
     this._draining = true
     this._log.info('Graceful restart: sending drain to child')
     this._child.send({ type: 'drain', timeout: DRAIN_TIMEOUT })
@@ -1131,6 +1160,8 @@ export class Supervisor extends EventEmitter {
   async shutdown(signal) {
     if (this._shuttingDown) return
     this._shuttingDown = true
+    this._probeAbort?.abort()
+    if (this._runtimeProbe) await this._runtimeProbe.catch(() => {})
     if (this._heartbeatInterval) clearInterval(this._heartbeatInterval)
     if (this._restartTimer) clearTimeout(this._restartTimer)
     if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }
