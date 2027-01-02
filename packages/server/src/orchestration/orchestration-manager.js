@@ -28,9 +28,10 @@
 
 import { EventEmitter } from 'node:events'
 import { worktreeContains } from '../worktree-reclaim.js'
+import { sessionRunsIsolated } from '../session-isolation.js'
 import { randomBytes } from 'node:crypto'
 import { extractDecision, DecisionParseError, buildRepairPrompt } from './decision-contract.js'
-import { makeGate, resolveGate as resolveGateModel, nextGateId, assertRunTransition, assertNodeTransition } from './run-model.js'
+import { makeGate, expireGate, resolveGate as resolveGateModel, nextGateId, assertRunTransition, assertNodeTransition } from './run-model.js'
 import {
   architectPreamble, auditWorkerPreamble, implementWorkerPreamble, presetFor,
   buildPlanPrompt, buildPoaPrompt, buildPoaReviewPrompt,
@@ -107,6 +108,7 @@ const ARCHITECT_ELIGIBLE_PROVIDERS = new Set(['claude-sdk', 'claude-byok', 'code
 // capable until their sandbox is verified (tracked in #6735). A run whose worker
 // provider isn't implement-eligible has its implement subtasks coerced to audit.
 const IMPLEMENT_ELIGIBLE_PROVIDERS = new Set(['codex'])
+const UNSUPPORTED_HANDOFF = Symbol('unsupported implementation handoff')
 
 // Engine-side subtask states that end scheduling. 'escalated' is deliberately
 // excluded — it awaits a user gate, so it must block synthesis.
@@ -373,8 +375,7 @@ export class OrchestrationManager extends EventEmitter {
     // open the epic_plan user gate — the spend gate
     const gate = this._openGate(run, { kind: 'epic_plan', summary: `Approve the ${run.subtasks.size}-subtask audit plan`, detail: plan.summary ?? null })
     this._setRunStatus(run, 'plan_review')
-    this.emit('gate_opened', { runId, gate })
-    this._emitRunDelta(run, { gate })
+    this._announceGate(run, gate)
     return { runId, phase: 'plan_review', gateId: gate.gateId }
   }
 
@@ -563,7 +564,7 @@ export class OrchestrationManager extends EventEmitter {
       if (run.cancelled || !this._runs.has(run.runId)) return null
       // Initial spawn, redelegation and gate retries all enter here before
       // briefing. Never let a detached worker proceed to review or merge.
-      if (run.ownedSessions.get(sessionId)?.handoffUnsupported) {
+      if (sessionId === UNSUPPORTED_HANDOFF || run.ownedSessions.get(sessionId)?.handoffUnsupported) {
         return this._escalateSubtask(run, subtaskId,
           'This isolated Codex worker cannot hand off a reviewable change. This attempt stopped before briefing. Skip this subtask or fail the run.',
           { handoffUnsupported: true })
@@ -639,6 +640,13 @@ export class OrchestrationManager extends EventEmitter {
       st.worktreePath = null
       st.poa = null
       st.result = null
+      // SessionManager registers an isolated architect's cwd before planning.
+      // The Codex handoff needs host Git there even to create the worktree.
+      // Use the live entry, never an error string or a provider name alone.
+      const architect = this._sm.getSession?.(run.architectSessionId)
+      if (run.roleModels.worker.provider === 'codex' && architect?.cwd === run.cwd && sessionRunsIsolated(architect)) {
+        return UNSUPPORTED_HANDOFF
+      }
     }
     const sessionId = this._spawnSession(run, { role, subtaskId })
     const worker = { role, subtaskId }
@@ -710,12 +718,12 @@ export class OrchestrationManager extends EventEmitter {
     // Free this subtask's worker so a pending sibling can take the slot while
     // the user resolves the escalation gate.
     await this._releaseSubtaskSessions(run, subtaskId)
+    if (run.cancelled || run.phase === 'failed' || !this._runs.has(run.runId)) return null
     const title = st?.spec?.title ?? subtaskId
     const summary = handoffUnsupported ? `Implementation unsupported for "${title}"` : `Subtask "${title}" escalated`
     const gate = this._openGate(run, { kind: 'escalation', nodeId: subtaskId, summary, detail: reason })
     if (handoffUnsupported) gate.handoffUnsupported = true
-    this.emit('gate_opened', { runId: run.runId, gate })
-    this._emitRunDelta(run, { gate })
+    this._announceGate(run, gate)
     this._schedule(run)
     return { runId: run.runId, subtaskId, escalated: true, gateId: gate.gateId }
   }
@@ -972,6 +980,25 @@ export class OrchestrationManager extends EventEmitter {
 
   // --- helpers -------------------------------------------------------------
 
+  _announceGate(run, gate) {
+    this.emit('gate_opened', { runId: run.runId, gate })
+    // A synchronous listener can already have cancelled or answered the gate.
+    if (run.gates.get(gate.gateId) === gate) this._emitRunDelta(run, { gate })
+  }
+
+  // Retire every prompt before teardown yields or a delta listener can answer
+  // a sibling. Expiration records no user decision and never schedules work.
+  _expirePendingGates(run) {
+    const expired = []
+    for (const gate of run.gates.values()) {
+      if (gate.status !== 'pending') continue
+      const next = expireGate(gate, { resolvedAt: this._now() })
+      run.gates.set(next.gateId, next)
+      expired.push(next)
+    }
+    for (const gate of expired) this._emitRunDelta(run, { gate })
+  }
+
   _openGate(run, { kind, nodeId = null, summary, detail = null, budgetUsd = null }) {
     const gate = makeGate({ gateId: nextGateId(run.runId), runId: run.runId, kind, nodeId, summary, detail, budgetUsd, openedAt: this._now() })
     run.gates.set(gate.gateId, gate)
@@ -1085,6 +1112,7 @@ export class OrchestrationManager extends EventEmitter {
     // events) when an in-flight turn rejects SESSION_GONE on the next tick.
     if (run.cancelled || !this._runs.has(run.runId)) return { runId: run.runId, phase: run.phase }
     this._setRunStatus(run, 'failed', code)
+    this._expirePendingGates(run)
     // tear down any owned sessions (auto-commits implement worktrees first)
     for (const sid of [...run.ownedSessions.keys()]) await this._destroySession(run, sid)
     await this._cleanupIntegration(run)
@@ -1124,6 +1152,7 @@ export class OrchestrationManager extends EventEmitter {
     // `cancelling`, and a teardown that throws leaves a truthful non-terminal
     // status instead of a `cancelled` run that was never torn down.
     this._setRunStatus(run, 'cancelling', reason)
+    this._expirePendingGates(run)
     // ...and BROADCAST it. Journaling alone makes the intermediate state visible
     // only to a poller; every other status write in this class emits a delta
     // immediately after, and this one was the exception. Without it the teardown

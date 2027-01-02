@@ -210,6 +210,26 @@ describe('OrchestrationRunsSection (#6691 S-3b)', () => {
     expect(gateResponseMock).toHaveBeenCalledWith('run_1', 'g1', decision, undefined, undefined)
   })
 
+  it.each([
+    ['failed', 'failed'],
+    ['cancelled', 'executing'],
+    ['executing', 'completed'],
+    ['executing', 'cancelling'],
+  ])('GateBanner: hides obsolete prompts when list is %s and detail is %s', (list, detail) => {
+    resetStore({
+      orchestrationRuns: snapshot([runSummary({ status: list })]),
+      selectedRunId: 'run_1',
+      orchestrationRunDetails: { run_1: { detail: runDetail({ status: detail }), seq: 3 } },
+    })
+    render(<OrchestrationRunsSection />)
+    expect(screen.getByTestId('orch-detail-panel')).toBeTruthy()
+    expect(screen.getByTestId('orch-run-row')).toBeTruthy()
+    expect(screen.queryByTestId('orch-gate-banner')).toBeNull()
+    expect(screen.queryByTestId('orch-run-gate-chip')).toBeNull()
+    expect(screen.queryByTestId('orch-run-controls')).toBeNull()
+    expect(gateResponseMock).not.toHaveBeenCalled()
+  })
+
   it('GateBanner: a recoverable branch setup escalation still offers retry', () => {
     const gate = { ...runDetail().gates[0], kind: 'escalation', nodeId: 'st_a', detail: 'could not create worker branch' }
     resetStore({

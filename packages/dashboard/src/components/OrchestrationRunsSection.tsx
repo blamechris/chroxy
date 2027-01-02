@@ -38,6 +38,11 @@ function usd(usage: RunUsage | undefined | null): string {
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled'])
 
+// Summary and detail refresh independently. Either can retire stale prompts.
+function actionsClosed(status?: string) {
+  return status === 'cancelling' || (status != null && TERMINAL_STATUSES.has(status))
+}
+
 /** Status chip accent: terminal-good, terminal-bad, gated, or in-flight. */
 function statusAccent(status: string): string {
   if (status === 'completed') return 'ok'
@@ -76,6 +81,7 @@ function BudgetMeter({ run }: { run: RunSummary }) {
 }
 
 function RunRow({ run, selected, onSelect }: { run: RunSummary; selected: boolean; onSelect: (id: string) => void }) {
+  const detailStatus = useConnectionStore((s) => s.orchestrationRunDetails[run.runId]?.detail.status)
   return (
     <li>
       <button
@@ -87,7 +93,7 @@ function RunRow({ run, selected, onSelect }: { run: RunSummary; selected: boolea
       >
         <span className="cr-orch-run-title" data-testid="orch-run-title">{run.title || run.runId}</span>
         <StatusChip status={run.status} />
-        {run.pendingUserGates > 0 && (
+        {run.pendingUserGates > 0 && !actionsClosed(run.status) && !actionsClosed(detailStatus) && (
           <span className="cr-tag" data-accent="warn" data-testid="orch-run-gate-chip">
             {run.pendingUserGates} gate{run.pendingUserGates === 1 ? '' : 's'} awaiting you
           </span>
@@ -313,6 +319,7 @@ function DetailPanel({ runId, onOpenSession, isSessionListed: sessionIsListed, i
   isSessionStarting: (sessionId: string) => boolean
 }) {
   const held = useConnectionStore((s) => s.orchestrationRunDetails[runId] ?? null)
+  const listStatus = useConnectionStore((s) => s.orchestrationRuns?.runs.find((r) => r.runId === runId)?.status)
   const loading = useConnectionStore((s) => s.orchestrationRunDetailLoading.has(runId))
   const stale = useConnectionStore((s) => s.orchestrationRunDetailStale[runId] === true)
   const error = useConnectionStore((s) => s.orchestrationRunDetailErrors[runId] ?? null)
@@ -324,7 +331,8 @@ function DetailPanel({ runId, onOpenSession, isSessionListed: sessionIsListed, i
     return <p className="cr-dim" data-testid="orch-detail-loading">{loading ? 'Loading run detail…' : 'Select a run to inspect it.'}</p>
   }
   const run: RunDetail = held.detail
-  const pendingGates = run.gates.filter((g) => g.status === 'pending')
+  const closed = actionsClosed(run.status) || actionsClosed(listStatus)
+  const pendingGates = closed ? [] : run.gates.filter((g) => g.status === 'pending')
   const resolvedGates = run.gates.filter((g) => g.status !== 'pending')
   return (
     <div className="cr-orch-detail" data-testid="orch-detail-panel">
@@ -337,7 +345,7 @@ function DetailPanel({ runId, onOpenSession, isSessionListed: sessionIsListed, i
       </div>
       {run.epicPrompt && <p className="cr-dim cr-orch-epic" data-testid="orch-detail-epic">{run.epicPrompt}</p>}
 
-      <RunControls run={run} />
+      {!closed && <RunControls run={run} />}
 
       {pendingGates.length > 0 && (
         <>
@@ -401,9 +409,6 @@ function RunControls({ run }: { run: RunDetail }) {
   const [reqId, setReqId] = useState<string | null>(null)
   const inFlight = reqId != null && reqId in pending
 
-  // hidden at terminal state AND while already cancelling (the cancel is
-  // in-flight server-side — re-clicking is pointless)
-  if (TERMINAL_STATUSES.has(run.status) || run.status === 'cancelling') return null
   const act = (action: 'cancel') => {
     if (!window.confirm('Cancel this run? In-flight workers are stopped and their work auto-committed to their branches.')) return
     const id = send(run.runId, action)
