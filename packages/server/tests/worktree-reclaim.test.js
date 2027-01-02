@@ -959,8 +959,14 @@ removalTest('a reftable repository refuses instead of hiding commits only HEAD h
   await asyncGit(other, ['worktree', 'add', '--detach', otherPath, 'main'])
   await asyncGit(otherPath, ['commit', '--allow-empty', '-m', 'private work'])
   await asyncGit(otherPath, ['checkout', '--detach', 'main'])
-  const { row } = await service.inspect(otherId)
-  assert.ok(row.blocker?.includes('HEAD history is missing'), String(row.blocker))
+  const admin = (await asyncGit(otherPath, ['rev-parse', '--absolute-git-dir'])).trim()
+  const main = (await asyncGit(other, ['rev-parse', 'main'])).trim()
+  // Git ignores logs/HEAD in this format, so neither leftover file may be trusted.
+  for (const leftover of [null, '', `${'0'.repeat(40)} ${main} Test <test@example.com> 1 +0000\tcheckout\n`]) {
+    if (leftover !== null) { mkdirSync(join(admin, 'logs'), { recursive: true }); writeFileSync(join(admin, 'logs/HEAD'), leftover) }
+    const { row } = await service.inspect(otherId)
+    assert.ok(row.blocker?.includes('reftable format'), String(row.blocker))
+  }
   assert.equal(existsSync(otherPath), true)
 })
 

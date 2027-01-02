@@ -124,8 +124,10 @@ history is gone.` A disconnected client does not cancel removal.
    keep it and investigate. Never add `--force` merely to make reclaim finish.
    Git always refuses when tracked files are already missing, and cannot use the
    folder at all once its `.git` file is gone. In both cases, once everything you
-   want is copied out, delete that exact `.removing-<id>` folder by hand, then run
-   `git -C /path/to/repo worktree prune` if it is still registered.
+   want is copied out, delete that exact `.removing-<id>` folder by hand. If it is
+   still registered, run `git -C /path/to/repo worktree remove <registered path>`.
+   Do not use `git worktree prune`: it also drops every other worktree whose
+   folder is missing at that moment, with its private history.
 5. If Git registration or the folder is missing, inspect and back up the surviving
    state before using Git's manual repair/prune tools. Reclaim does not repair it.
    Remove the old `.keep-<id>` marker manually only after verifying the removal is
@@ -172,8 +174,9 @@ streams directory reads, yields to the event loop at least every 128 entries and
 allows one million entries and 60 seconds per walk. A directory is sorted within
 that entry budget for deterministic evidence. Budget exhaustion or unreadable
 metadata keeps the folder. Private HEAD reflogs exceeding 10,000 entries refuse,
-and so does a folder with no HEAD reflog file (reftable repositories, or reflogs
-turned off), because its private commits could not be shown;
+and so does a folder with no HEAD reflog file (reflogs turned
+off, or refs stored outside the repository) and any reftable repository, because
+its private commits could not be shown;
 commit counts are exact within Git's command limits, with display capped at 100.
 Filesystem calls that have not returned are subject to the underlying OS; the
 walk checks its deadline between asynchronous operations. Small registration and

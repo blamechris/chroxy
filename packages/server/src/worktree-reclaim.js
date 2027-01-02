@@ -112,6 +112,8 @@ export async function folderEvidence(path, ignored, { entries = 1_000_000, milli
 
 async function privateGitState(admin, path, git) {
   const names = await readdir(admin)
+  // Git ignores logs/HEAD here, so a leftover one would hide the real history.
+  if (names.includes('reftable')) throw new Error('HEAD history is stored in reftable format, which this command cannot read. Folder kept.')
   // AUTO_MERGE alone is not listed: Git also leaves it after a finished rebase.
   const paused = ['modules', 'rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', 'MERGE_AUTOSTASH', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'BISECT_START', 'BISECT_HEAD', 'autostash']
   const state = paused.find(name => names.includes(name))
@@ -141,9 +143,9 @@ async function privateGitState(admin, path, git) {
       history.push(...match.slice(1).filter(oid => !/^0+$/.test(oid)))
     }
   } catch (err) {
-    // Absent is not empty: reftable repositories and disabled reflogs keep no
-    // such file, so commits only this folder remembers could not be shown.
-    if (err.code === 'ENOENT') throw new Error('HEAD history is missing or stored in another format. Folder kept.')
+    // Absent is not empty: with reflogs turned off, commits only this folder
+    // remembers could not be shown.
+    if (err.code === 'ENOENT') throw new Error('HEAD history is missing. Folder kept.')
     throw err
   } finally { await log?.close() }
   const revisions = ['HEAD', ...new Set(history), '--not', '--branches', '--tags', '--remotes']
