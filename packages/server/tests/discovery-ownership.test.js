@@ -444,6 +444,93 @@ describe('discovery ownership wiring', () => {
     assert.equal(read().port, 54321)
   })
 
+  // Every rename onto connection.json fails until release() is called.
+  let attempts = 0
+  function blockWrites() {
+    const realRename = fs.renameSync
+    let blocked = true
+    attempts = 0
+    const rename = mock.method(fs, 'renameSync', (from, to) => {
+      if (String(to) === conn()) attempts++
+      if (blocked && String(to) === conn()) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      return realRename(from, to)
+    })
+    syncBuiltinESMExports()
+    closers.push(() => { rename.mock.restore(); syncBuiltinESMExports() })
+    return () => { blocked = false }
+  }
+
+  it('unsupervised display survives a failed write and retries it', async () => {
+    const tokenManager = new TokenManager({ token: 'standalone-current-token' })
+    closers.push(() => tokenManager.destroy())
+    const warnings = []
+    const display = new StartupDisplay({ tokenManager, apiToken: 'stale-token', port: 54321, writeRetryMs: 30, logger: { info() {}, warn: (m) => warnings.push(m) } })
+    display.currentWsUrl = 'ws://localhost:54321'
+    writeConnectionInfo({ pid: 2 ** 30, apiToken: 'left-by-a-server-that-is-gone' })
+    const release = blockWrites()
+    await display.displayQr(display.currentWsUrl, 'http://localhost:54321', 'none')
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(warnings.length, 1, 'one warning while the writes keep failing')
+    assert.ok(!warnings[0].includes('standalone-current-token'))
+    release()
+    await until(() => existsSync(conn()) && read().pid === process.pid)
+    assert.equal(read().apiToken, 'standalone-current-token')
+  })
+
+  it('a newer record cancels the retry of an older one', async () => {
+    const display = new StartupDisplay({ apiToken: 'older-token', port: 54321, writeRetryMs: 30, logger: { info() {}, warn() {} } })
+    const release = blockWrites()
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    release()
+    display._apiToken = 'newer-token'
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(read().apiToken, 'newer-token')
+  })
+
+  it('a retry leaves the record of another running server alone', async () => {
+    const display = new StartupDisplay({ apiToken: 'own-token', port: 54321, writeRetryMs: 30, logger: { info() {}, warn() {} } })
+    const release = blockWrites()
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    writeFileSync(conn(), JSON.stringify({ pid: process.ppid, apiToken: 'another-server' }))
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(read().apiToken, 'another-server')
+  })
+
+  it('a retry waits while it cannot tell whether the recorded server still runs', async () => {
+    const display = new StartupDisplay({ apiToken: 'own-token', port: 54321, writeRetryMs: 30, logger: { info() {}, warn() {} } })
+    const release = blockWrites()
+    await display.displayQr('ws://localhost:54321', 'http://localhost:54321', 'none')
+    writeFileSync(conn(), JSON.stringify({ pid: 'unknown', apiToken: 'another-server' }))
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(read().apiToken, 'another-server')
+    rmSync(conn())
+    await until(() => existsSync(conn()))
+    assert.equal(read().apiToken, 'own-token')
+  })
+
+  it('new child survives a failed write to an old parent record and the next poll repairs it', async () => {
+    const parentPid = 23456
+    writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://old.example', httpUrl: 'https://old.example', apiToken: 'old-token' })
+    const warnings = []
+    const channel = createChildDiscovery({ env: {}, parentPid, send() {}, writeRetryMs: 1000, log: { warn: (m) => warnings.push(m) } })
+    closers.push(() => channel.close())
+    const release = blockWrites()
+    channel.publish({ pid: process.pid, port: 54321, apiToken: 'rotated-token' })
+    channel.ready()
+    const perWrite = attempts
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(attempts, perWrite, 'no new attempt on every poll')
+    await until(() => attempts > perWrite)
+    assert.equal(read().apiToken, 'old-token')
+    assert.equal(warnings.length, 1, 'one warning while the writes keep failing')
+    release()
+    await until(() => read().apiToken === 'rotated-token')
+    assert.equal(read().pid, parentPid)
+  })
+
   it('new child bridges an old parent, including its stale-token recovery write', async () => {
     const parentPid = 23456
     writeConnectionInfo({ pid: parentPid, port: 54321, wsUrl: 'wss://old.example', httpUrl: 'https://old.example', apiToken: 'old-token' })

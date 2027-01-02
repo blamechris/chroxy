@@ -20,8 +20,8 @@
 // god function.
 
 import QRCode from 'qrcode'
-import { createChildDiscovery } from '../discovery-publisher.js'
-import { writeConnectionInfo as defaultWriteConnectionInfo } from '../connection-info.js'
+import { createChildDiscovery, WRITE_RETRY_MS } from '../discovery-publisher.js'
+import { CONNECTION_LIVENESS_UNVERIFIED, readConnectionState, writeConnectionInfo as defaultWriteConnectionInfo } from '../connection-info.js'
 
 // #2339: the one token-masking helper, shared with supervisor.js and covered by
 // mask-token.test.js. A token of eight characters or fewer is masked completely:
@@ -71,12 +71,13 @@ export class StartupDisplay {
    *   tokenManager: ({ on: Function } | null),
    *   apiToken: string,
    *   showToken: boolean,
-   *   logger: { info: Function },
+   *   logger: { info: Function, warn: Function },
    *   writeConnectionInfo?: Function,
    *   supervised?: boolean,
    *   supervisorTerminal?: boolean,
    *   isTerminal?: () => boolean,
    *   port?: number,
+   *   writeRetryMs?: number,
    * }} deps
    *   `writeConnectionInfo` is an optional injection seam (defaults to the real
    *   side-car writer) so tests can capture it without touching ~/.chroxy.
@@ -90,7 +91,7 @@ export class StartupDisplay {
    *   `process.stdout.isTTY`). The full token is written only when this is true
    *   or `supervisorTerminal` is; URLs are written in full only when this is true.
    */
-  constructor({ pairingManager, tokenManager, apiToken, showToken, logger, writeConnectionInfo, supervised, supervisorTerminal, isTerminal, port }) {
+  constructor({ pairingManager, tokenManager, apiToken, showToken, logger, writeConnectionInfo, supervised, supervisorTerminal, isTerminal, port, writeRetryMs = WRITE_RETRY_MS }) {
     this._pairingManager = pairingManager || null
     this._tokenManager = tokenManager || null
     this._apiToken = apiToken
@@ -101,6 +102,9 @@ export class StartupDisplay {
     this._discovery = this._supervised && typeof process.send === 'function' ? createChildDiscovery() : null
     if (this._discovery) process.once('disconnect', () => this._discovery.close())
     this._writeConnectionInfo = writeConnectionInfo || this._discovery?.publish || defaultWriteConnectionInfo
+    this._writeRetryMs = writeRetryMs
+    this._writeRetryTimer = null
+    this._writeFailed = false
     this._supervisorTerminal = supervisorTerminal === true
     this._isTerminal = typeof isTerminal === 'function' ? isTerminal : () => process.stdout.isTTY === true
     this._pairingNoteShown = false
@@ -175,7 +179,7 @@ export class StartupDisplay {
       }
     }
 
-    this._writeConnectionInfo({
+    this._saveConnectionInfo({
       wsUrl: wsUrlStr,
       httpUrl: httpUrlStr,
       port: this._port || Number(new URL(wsUrlStr).port) || (wsUrlStr.startsWith('wss:') ? 443 : 80),
@@ -185,6 +189,32 @@ export class StartupDisplay {
       startedAt: new Date().toISOString(),
       pid: process.pid,
     })
+  }
+
+  // The server keeps serving when the file cannot be written (a full disk, or on
+  // Windows a reader holding it open). The write is retried until it succeeds.
+  _saveConnectionInfo(info) {
+    clearTimeout(this._writeRetryTimer)
+    try {
+      this._writeConnectionInfo(info)
+      this._writeFailed = false
+    } catch (err) {
+      if (!this._writeFailed) this._log.warn(`Could not save the connection details; trying again: ${err?.message || err}`)
+      this._writeFailed = true
+      this._scheduleWriteRetry(info)
+    }
+  }
+
+  _scheduleWriteRetry(info) {
+    this._writeRetryTimer = setTimeout(() => {
+      const { info: record, reason } = readConnectionState()
+      // Another running server has published in the meantime: its record stays.
+      if (record && record.pid !== info.pid) return
+      // It may still be running: look again later.
+      if (reason === CONNECTION_LIVENESS_UNVERIFIED) this._scheduleWriteRetry(info)
+      else this._saveConnectionInfo(info)
+    }, this._writeRetryMs)
+    this._writeRetryTimer.unref?.()
   }
 
   /**
