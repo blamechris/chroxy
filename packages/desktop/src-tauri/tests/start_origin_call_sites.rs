@@ -182,7 +182,7 @@ fn the_launch_time_auto_start_is_a_launch_start() {
 #[test]
 fn the_crash_auto_restart_passes_launch_explicitly() {
     let lib = read("src/lib.rs");
-    let body = fn_body(&lib, "supervise_owned_server_with");
+    let body = fn_body(&lib, "monitor_owned_lifetime_with");
     assert!(
         body.contains("let outcome = host.restart(&mut mgr, selection);"),
         "the lifetime loop must use the checked restart adapter"
@@ -224,7 +224,7 @@ fn user_start_and_restart_and_the_crash_restart_share_one_gate() {
             name
         );
     }
-    let supervisor = fn_body(&lib, "supervise_owned_server_with");
+    let supervisor = fn_body(&lib, "monitor_owned_lifetime_with");
     assert!(
         supervisor.contains("let Some(permit) = START_RESTART_GATE.try_acquire() else { continue; };"),
         "the crash auto-restart must take the same gate"
@@ -387,8 +387,10 @@ fn every_dashboard_qr_and_ipc_handoff_goes_through_the_verifying_functions() {
     assert!(adopt.contains("window::emit_server_ready(app, port)"), "adoption must navigate through emit_server_ready");
     // The owned-server sink uses the same proof-before-announce / proof-before-
     // navigate steps, with epoch guards around delayed UI effects.
-    let monitor = fn_body(&lib, "monitor_startup");
-    assert!(monitor.contains("handoff_owned_server(app, port, epoch); return true;"),
+    let monitor = fn_body(&lib, "monitor_startup_with");
+    assert!(fn_body(&lib, "monitor_startup").contains("monitor_startup_with(&AppServerMonitor { app, manager: app.state() }, context, epoch)"), "the app must use the tested startup loop");
+    assert!(monitor.contains("host.emit(epoch, SupervisionEvent::Ready(port)); return true;")
+        && app_monitor(&lib).contains("if let SupervisionEvent::Ready(port) = event { emit_supervised(self.app, epoch, |app| update_menu_state(app, MenuState::Running)); handoff_owned_server(self.app, port, epoch); return; }"),
         "a refused readiness handoff must keep the server under crash supervision");
     assert!(!monitor.contains("return window::emit_server_ready"), "one refusal must not end supervision");
     let handoff = fn_body(&lib, "handoff_owned_server");
@@ -513,9 +515,9 @@ fn the_service_wait_runs_before_any_lock_and_never_under_one() {
     // The shared loop releases its snapshot lock before the match. Its crash-
     // acceptance lock has a separate block ending before backoff; the epoch
     // check after sleep uses only a temporary guard, released before the wait.
-    let supervisor = fn_body(&lib, "supervise_owned_server_with");
+    let supervisor = fn_body(&lib, "monitor_owned_lifetime_with");
     assert!(supervisor.contains("let decision = mgr.restart_decision(); drop(mgr); match (status, decision)"), "the snapshot lock must end before the crash arm");
-    assert!(supervisor.contains("mgr.release_for_service(); } } host.emit("), "the crash-acceptance lock must end before backoff");
+    assert!(supervisor.contains("mgr.release_for_service(); } mgr.has_live_child() }; host.emit("), "the crash-acceptance lock must end before backoff");
     let sleep = pos(&supervisor, "host.sleep(backoff);");
     let crash_wait = pos(&supervisor, "let service_wait = host.wait_service(service);");
     let between = &supervisor[sleep..crash_wait];
@@ -587,7 +589,7 @@ fn the_detector_itself_is_what_reaches_every_decision() {
     let adapter = app_monitor(&lib);
     assert!(adapter.contains("fn service(&self) -> tray_state::ServiceDetection { tray_state::chroxy_service_detection() }"), "the real monitor must return the detection itself, not a constant");
     assert!(adapter.contains("{ wait_for_service(service) }"), "the real monitor must wait on the passed detection");
-    let supervisor = fn_body(&lib, "supervise_owned_server_with");
+    let supervisor = fn_body(&lib, "monitor_owned_lifetime_with");
     assert!(supervisor.contains("let service = host.service();"), "the lifetime loop must bind the real detection");
     assert!(supervisor.contains("host.wait_service(service)"), "the crash wait must receive that detection");
     assert_eq!(supervisor.matches("let service =").count(), 1, "the crash loop must not shadow the detection");
@@ -617,7 +619,7 @@ fn the_crash_restart_retires_the_old_monitor_when_the_crash_is_accepted() {
     // Before the backoff, not after it: the monitor must not be left able to act
     // on the port for the whole delay.
     let lib = read("src/lib.rs");
-    let body = fn_body(&lib, "supervise_owned_server_with");
+    let body = fn_body(&lib, "monitor_owned_lifetime_with");
     let arm = pos(&body, "let service = host.service();");
     let release = body[arm..].find("mgr.release_for_service()").map(|i| i + arm).expect("release at acceptance");
     let sleep = pos(&body, "host.sleep(backoff)");
@@ -649,7 +651,7 @@ fn the_start_reads_tunnel_and_host_leniently_and_before_settling_the_port() {
 #[test]
 fn refused_auto_restart_keeps_observing_a_live_child_without_retry_or_disconnect() {
     let lib = read("src/lib.rs");
-    let body = fn_body(&lib, "supervise_owned_server_with");
+    let body = fn_body(&lib, "monitor_owned_lifetime_with");
     let error = body.find("(ServerStatus::Error(message), _) => {").expect("idle error branch");
     let rest = &body[error..];
     let end = rest.find("(ServerStatus::Running, _) =>").expect("recovery branch");
@@ -669,16 +671,21 @@ fn refused_auto_restart_keeps_observing_a_live_child_without_retry_or_disconnect
 #[test]
 fn live_failure_routes_and_node_settings_are_wired_at_app_boundaries() {
     let lib = read("src/lib.rs");
-    for (name, expected) in [("handle_start", 1), ("restart_own_server", 1), ("monitor_startup", 2)] {
+    for (name, expected) in [("handle_start", 1), ("restart_own_server", 1)] {
         let body = fn_body(&lib, name);
         assert_eq!(body.matches("report_server_failure(").count(), expected, "{name}: failures must use the tested live-child route");
         for (at, _) in body.match_indices("report_server_failure(") {
             assert_eq!(call_args(&body[at..]).last().map(String::as_str), Some("live"), "{name}: route must use observed child liveness");
         }
     }
+    let startup = fn_body(&lib, "monitor_startup_with");
+    assert_eq!(startup.matches("SupervisionEvent::Failure(").count(), 2, "startup error and timeout use the tested failure sink");
+    for (at, _) in startup.match_indices("SupervisionEvent::Failure(") {
+        assert_eq!(call_args(&startup[at..]).last().map(String::as_str), Some("live"));
+    }
     let adapter = app_monitor(&lib);
     assert!(adapter.contains("SupervisionEvent::Failure(title, message, live) => report_server_failure(app, title, &message, live)"), "lifetime failures must forward observed liveness through the tested route");
-    let supervisor = fn_body(&lib, "supervise_owned_server_with");
+    let supervisor = fn_body(&lib, "monitor_owned_lifetime_with");
     let failure_liveness: Vec<String> = supervisor.match_indices("SupervisionEvent::Failure(")
         .map(|(at, _)| call_args(&supervisor[at..]).pop().expect("failure liveness argument"))
         .collect();
@@ -706,11 +713,13 @@ fn only_explicit_start_and_restart_monitors_hand_off_not_running_observations() 
         assert!(body.contains(&format!("supervise_owned_server(&app_handle, StartupContext::{context}, epoch)")), "explicit spawn must pass its startup context and epoch");
         assert!(!body.contains("monitor_startup("), "entry points must not launch a startup-only monitor");
     }
-    let supervisor = fn_body(&lib, "supervise_owned_server_with");
+    let supervisor = fn_body(&lib, "monitor_owned_lifetime_with");
     assert!(fn_body(&lib, "supervise_owned_server").contains("supervise_owned_server_with(&AppServerMonitor { app, manager: app.state() }, context, epoch)"), "the app must use the tested lifetime loop");
     assert!(app_monitor(&lib).contains("{ monitor_startup(self.app, context, epoch) }"), "the real adapter must run the startup monitor");
-    assert_eq!(supervisor.matches("host.startup(").count(), 2, "only the initial start and a spawned auto-restart own a handoff");
-    assert!(supervisor.contains("host.startup(context, epoch); loop {"), "the explicit spawn owns the initial startup handoff");
+    let initial = fn_body(&lib, "supervise_owned_server_with");
+    assert_eq!(initial.matches("host.startup(").count(), 1, "an explicit start owns one startup handoff");
+    assert!(initial.contains("let failure_reported = !host.startup(context, epoch); monitor_owned_lifetime_with(host, failure_reported, epoch);"), "initial failures must reach lifetime supervision as already reported");
+    assert_eq!(supervisor.matches("host.startup(").count(), 1, "only a spawned auto-restart owns another startup handoff");
     let spawned = pos(&supervisor, "Ok(StartOutcome::Spawned) => {");
     let automatic = pos(&supervisor, "host.startup(StartupContext::Restart, epoch)");
     assert!(spawned < automatic && automatic < pos(&supervisor[spawned..], "Err(error) => {") + spawned, "only a spawned auto-restart owns another startup handoff");

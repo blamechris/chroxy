@@ -352,7 +352,7 @@ pub(crate) fn build_enriched_path(
     format!("{}{}{}", dirs.join(path_sep), path_sep, base_path)
 }
 
-/// An owned child's exit. Data-folder refusals apply only before readiness.
+/// An owned child's exit. Data-folder refusals take precedence over readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupExit {
     PortInUse,
@@ -364,25 +364,30 @@ pub enum StartupExit {
 
 impl StartupExit {
     fn classify(logs: &[String], code: Option<i32>, ready: bool) -> Self {
-        if ready { return Self::Other; }
         match code {
             Some(75) => Self::StateLocked,
             Some(78) => Self::StateUnsupported,
             Some(74) => Self::StateLockError,
-            _ if logs.iter().any(|l| l.contains("EADDRINUSE")) => Self::PortInUse,
+            _ if !ready && logs.iter().any(|l| l.contains("EADDRINUSE")) => Self::PortInUse,
             _ => Self::Other,
         }
     }
 
+    #[cfg(test)]
     fn message(self, port: u16, code: Option<i32>) -> String {
+        self.message_for_child(port, code, false)
+    }
+
+    fn message_for_child(self, port: u16, code: Option<i32>, ready: bool) -> String {
+        let stopped = if ready { "Server stopped" } else { "Server exited during startup" };
         match self {
             Self::StateLocked => "Another Chroxy server is already using this data folder. Quit it, then click Start Server.".into(),
             Self::StateUnsupported => "Chroxy can't lock its data folder on this system, so it did not start. The server log has the reason.".into(),
             Self::StateLockError => "Chroxy couldn't open the lock file in its data folder. Check the folder's permissions and free space.".into(),
             Self::PortInUse => format!("Port {port} is in use — another chroxy server may already be running on port {port}. Quit it or change the app's port, then retry."),
             Self::Other => match code {
-                Some(code) => format!("Server exited during startup (exit code {code}). See logs below."),
-                None => "Server exited during startup (terminated by signal). See logs below.".into(),
+                Some(code) => format!("{stopped} (exit code {code}). See logs below."),
+                None => format!("{stopped} (terminated by signal). See logs below."),
             },
         }
     }
@@ -635,6 +640,7 @@ pub struct ServerManager {
     expose_on_lan: bool,
     health_generation: Arc<AtomicU64>,
     supervision_epoch: u64,
+    ui_supervision_epoch: Arc<AtomicU64>,
     child_ready: Arc<AtomicBool>,
     /// Set by stop() to prevent auto-restart after user-initiated stop.
     user_stopped: Arc<AtomicBool>,
@@ -735,6 +741,7 @@ impl ServerManager {
             expose_on_lan: false,
             health_generation: Arc::new(AtomicU64::new(0)),
             supervision_epoch: 0,
+            ui_supervision_epoch: Arc::new(AtomicU64::new(0)),
             child_ready: Arc::new(AtomicBool::new(false)),
             user_stopped: Arc::new(AtomicBool::new(false)),
             auto_restart_pending: Arc::new(AtomicBool::new(false)),
@@ -917,6 +924,28 @@ impl ServerManager {
 
     pub fn supervises(&self, epoch: u64) -> bool { self.supervision_epoch == epoch }
 
+    pub fn ui_supervision_epoch(&self) -> Arc<AtomicU64> { self.ui_supervision_epoch.clone() }
+
+    // Callers hold the manager lock: process decisions and queued UI effects
+    // change ownership together, without making the main thread take that lock.
+    fn advance_supervision_epoch(&mut self) {
+        self.supervision_epoch += 1;
+        self.ui_supervision_epoch.store(self.supervision_epoch, Ordering::SeqCst);
+    }
+
+    /// A user Connect supersedes every old queued effect. When the connection
+    /// is to our live child, the caller transfers its lifetime monitor; otherwise
+    /// there is no owned process left to restart.
+    pub fn connect_existing_server(&mut self) -> bool {
+        if self.has_live_child() {
+            self.advance_supervision_epoch();
+            true
+        } else {
+            self.adopt_service_after_crash();
+            false
+        }
+    }
+
     /// Startup and lifetime supervision share the same exit consumption path.
     pub fn check_startup_child_exit(&mut self) -> Option<String> {
         self.check_startup_child_exit_with(Self::reap_own_orphaned_cloudflared)
@@ -955,11 +984,12 @@ impl ServerManager {
             owned_server::clear_pid_if(path, server_pid);
         }
         self.child = None;
-        Self::push_log_line(&self.log_buffer, format!("[tray] server process exited during startup/lifetime: {exit_status}"));
+        let phase = if ready { "stopped" } else { "exited during startup" };
+        Self::push_log_line(&self.log_buffer, format!("[tray] server process {phase}: {exit_status}"));
         reap(self.config.port, server_pid, &self.log_buffer);
         let exit = StartupExit::classify(&self.get_logs(), exit_status.code(), ready);
-        *status = ServerStatus::Error(exit.message(self.config.port, exit_status.code()));
-        self.auto_restart_pending.store(!exit.blocks_restart() && !self.user_stopped.load(Ordering::Relaxed), Ordering::Relaxed);
+        *status = ServerStatus::Error(exit.message_for_child(self.config.port, exit_status.code(), ready));
+        self.auto_restart_pending.store(!exit.blocks_restart() && (ready || self.restart_count() > 0) && !self.user_stopped.load(Ordering::Relaxed), Ordering::Relaxed);
         Some(exit)
     }
 
@@ -1562,7 +1592,7 @@ impl ServerManager {
             self.restart_count.store(count, Ordering::Relaxed);
             self.restart_exhaustion_notified.store(notified, Ordering::Relaxed);
         }
-        if matches!(result, Ok(StartOutcome::Spawned)) { self.supervision_epoch += 1; }
+        if matches!(result, Ok(StartOutcome::Spawned)) { self.advance_supervision_epoch(); }
         result
     }
 
@@ -1612,7 +1642,7 @@ impl ServerManager {
                 // The port is served by a daemon this app did not start: there is
                 // no child, so the manager is idle, and the caller shows the
                 // daemon instead.
-                self.supervision_epoch += 1;
+                self.advance_supervision_epoch();
                 *lock_or_recover(&self.status) = ServerStatus::Stopped;
                 Ok(Some(StartOutcome::Adopted(port)))
             }
@@ -1807,7 +1837,7 @@ impl ServerManager {
 
     /// Stop the server process gracefully. Prevents auto-restart.
     pub fn stop(&mut self) {
-        self.supervision_epoch += 1;
+        self.advance_supervision_epoch();
         self.user_stopped.store(true, Ordering::Relaxed);
         self.auto_restart_pending.store(false, Ordering::Relaxed);
         // #6645 — the node server owns cloudflared as a GRANDCHILD. kill_child
@@ -1859,7 +1889,7 @@ impl ServerManager {
         self.stop_process();
         self.prepare_for_start()?;
         let result = spawn(self, origin, selection);
-        if matches!(result, Ok(StartOutcome::Spawned)) { self.supervision_epoch += 1; }
+        if matches!(result, Ok(StartOutcome::Spawned)) { self.advance_supervision_epoch(); }
         result
     }
 
@@ -1982,7 +2012,11 @@ impl ServerManager {
             return Ok(());
         }
         self.auto_restart_pending.store(false, Ordering::Relaxed);
-        let message = format!("Auto-restart failed after {} attempts", Self::MAX_RESTART_ATTEMPTS);
+        let cause = match self.status() {
+            ServerStatus::Error(cause) => format!(". Last error: {cause}"),
+            _ => String::new(),
+        };
+        let message = format!("Auto-restart failed after {} attempts{cause}", Self::MAX_RESTART_ATTEMPTS);
         *lock_or_recover(&self.status) = ServerStatus::Error(message.clone());
         Err(message)
     }
@@ -2043,7 +2077,7 @@ impl ServerManager {
     /// A crash restart found an installed chroxy service serving the port and the
     /// app adopted it (#8890): nothing of ours is left to restart or monitor.
     pub fn adopt_service_after_crash(&mut self) {
-        self.supervision_epoch += 1;
+        self.advance_supervision_epoch();
         self.release_for_service();
         *lock_or_recover(&self.status) = ServerStatus::Stopped;
         self.auto_restart_pending.store(false, Ordering::Relaxed);
@@ -2066,7 +2100,7 @@ impl ServerManager {
         &mut self,
         reap: impl FnOnce(u16, &Arc<Mutex<VecDeque<String>>>),
     ) {
-        self.supervision_epoch += 1;
+        self.advance_supervision_epoch();
         let had_child = self.child.is_some();
         // The by-port reap below subsumes the proven-own one, so skip the latter.
         self.release_for_service_with(|_, _, _| {});
@@ -3208,7 +3242,7 @@ mod tests {
             match mgr.restart_decision() {
                 RestartDecision::Exhausted(message) => {
                     terminal_notifications += 1;
-                    assert_eq!(message, "Auto-restart failed after 3 attempts");
+                    assert_eq!(message, "Auto-restart failed after 3 attempts. Last error: unresponsive again");
                 }
                 RestartDecision::Retry { attempt, .. } => {
                     assert!(attempt <= ServerManager::MAX_RESTART_ATTEMPTS);
@@ -4635,6 +4669,13 @@ mod tests {
         starts: std::cell::Cell<u32>,
         spawns: std::cell::Cell<u32>,
         events: std::cell::RefCell<Vec<&'static str>>,
+        records: std::cell::RefCell<Vec<crate::SupervisionEvent>>,
+        ui_epoch: Arc<AtomicU64>,
+        queued: std::cell::RefCell<Vec<(u64, crate::SupervisionEvent)>>,
+        defer_effects: std::cell::Cell<bool>,
+        on_startup: Box<dyn Fn(&Self)>,
+        service: tray_state::ServiceDetection,
+        service_wait: tray_state::ServiceWait,
         on_sleep: SleepAction,
         on_wait: Box<dyn Fn(&Self)>,
         on_probe: Box<dyn Fn(&Self)>,
@@ -4663,12 +4704,32 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn fixture_exit(mgr: &mut ServerManager, code: i32) {
+        mgr.kill_child();
+        let mut child = Command::new("/bin/sh").args(["-c", &format!("exit {code}")]).spawn().unwrap();
+        child.wait().unwrap();
+        mgr.child = Some(child);
+    }
+
+    #[cfg(unix)]
     impl LifetimeFixture {
         fn new(on_sleep: impl Fn(&Self, u32) + 'static) -> Self {
             let serial = lock_or_recover(&LIFETIME_TEST_LOCK);
             let mut mgr = manager_on(18765);
             fixture_restart(&mut mgr);
-            Self { _serial: serial, manager: Mutex::new(mgr), sleeps: 0.into(), starts: 0.into(), spawns: 0.into(), events: Default::default(), on_sleep: Box::new(on_sleep), on_wait: Box::new(|_| {}), on_probe: Box::new(|_| {}) }
+            let ui_epoch = mgr.ui_supervision_epoch();
+            Self { _serial: serial, manager: Mutex::new(mgr), sleeps: 0.into(), starts: 0.into(), spawns: 0.into(), events: Default::default(), records: Default::default(), ui_epoch, queued: Default::default(), defer_effects: false.into(),
+                on_startup: Box::new(|h| {
+                    let mgr = lock_or_recover(&h.manager);
+                    if mgr.child.is_some() {
+                        mgr.child_ready.store(true, Ordering::SeqCst);
+                        *lock_or_recover(&mgr.status) = ServerStatus::Running;
+                    }
+                }),
+                service: tray_state::ServiceDetection::Absent,
+                service_wait: tray_state::ServiceWait::NotInstalled,
+                on_sleep: Box::new(on_sleep), on_wait: Box::new(|_| {}), on_probe: Box::new(|_| {}) }
+
         }
         fn run(&self, epoch: u64) {
             crate::supervise_owned_server_with(self, crate::StartupContext::Restart, epoch);
@@ -4679,26 +4740,23 @@ mod tests {
     #[cfg(unix)]
     impl crate::OwnedServerMonitor for LifetimeFixture {
         fn manager(&self) -> &Mutex<ServerManager> { &self.manager }
-        fn startup(&self, _: crate::StartupContext, epoch: u64) -> bool {
-            let mgr = lock_or_recover(&self.manager);
-            if !mgr.supervises(epoch) { return false; }
+        fn startup(&self, context: crate::StartupContext, epoch: u64) -> bool {
+            if !lock_or_recover(&self.manager).supervises(epoch) { return false; }
             self.starts.set(self.starts.get() + 1);
-            if mgr.child.is_some() {
-                mgr.child_ready.store(true, Ordering::SeqCst);
-                *lock_or_recover(&mgr.status) = ServerStatus::Running;
-                true
-            } else { false }
+            (self.on_startup)(self);
+            crate::monitor_startup_with(self, context, epoch)
         }
+        fn startup_sleep(&self) {}
         fn sleep(&self, _: Duration) {
             let tick = self.sleeps.get() + 1;
             self.sleeps.set(tick);
-            assert!(tick <= 6, "lifetime loop did not stop");
+            assert!(tick <= 12, "lifetime loop did not stop");
             (self.on_sleep)(self, tick);
         }
-        fn service(&self) -> tray_state::ServiceDetection { tray_state::ServiceDetection::Absent }
+        fn service(&self) -> tray_state::ServiceDetection { self.service.clone() }
         fn wait_service(&self, _: tray_state::ServiceDetection) -> tray_state::ServiceWait {
             (self.on_wait)(self);
-            tray_state::ServiceWait::NotInstalled
+            self.service_wait.clone()
         }
         fn probe(&self, _: &mut ServerManager) -> Result<LaunchSelection, String> {
             assert!(self.manager.try_lock().is_ok(), "runtime check must not hold the manager lock");
@@ -4713,14 +4771,221 @@ mod tests {
             })
         }
         fn emit(&self, epoch: u64, event: crate::SupervisionEvent) {
-            crate::supervision_effect(&self.manager, epoch, || {
+            if self.defer_effects.get() {
+                self.queued.borrow_mut().push((epoch, event));
+            } else {
+                self.dispatch(epoch, event);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl LifetimeFixture {
+        fn dispatch(&self, epoch: u64, event: crate::SupervisionEvent) {
+            crate::supervision_effect(&self.ui_epoch, epoch, || {
                 self.events.borrow_mut().push(match event {
                     crate::SupervisionEvent::Restarting(_) => "restarting",
                     crate::SupervisionEvent::Failure(_, _, _) => "failure",
                     _ => "other",
                 });
+                self.records.borrow_mut().push(event);
             });
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_never_ready_start_and_user_restart_report_once_without_retry() {
+        for context in [crate::StartupContext::Start, crate::StartupContext::Restart] {
+            let mut host = LifetimeFixture::new(|_, tick| assert_eq!(tick, 1));
+            host.on_startup = Box::new(|h| {
+                let mut mgr = lock_or_recover(&h.manager);
+                fixture_exit(&mut mgr, 1);
+                *lock_or_recover(&mgr.status) = ServerStatus::Starting;
+            });
+            crate::supervise_owned_server_with(&host, context, host.epoch());
+            assert_eq!(host.spawns.get(), 0, "a first startup failure must not retry");
+            assert!(!lock_or_recover(&host.manager).is_auto_restart_pending());
+            let records = host.records.borrow();
+            let failures: Vec<_> = records.iter().filter_map(|e| match e {
+                crate::SupervisionEvent::Failure(_, cause, false) => Some(cause.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(failures, ["Server exited during startup (exit code 1). See logs below."], "one error, notice and focus through the failure sink");
+            assert!(matches!(records.last(), Some(crate::SupervisionEvent::Menu(crate::MenuState::Stopped))));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_failed_automatic_replacements_keep_count_backoff_and_last_cause() {
+        let mut host = LifetimeFixture::new(|h, tick| {
+            if tick == 1 { fixture_crash(&mut lock_or_recover(&h.manager)); }
+        });
+        host.on_startup = Box::new(|h| {
+            let mut mgr = lock_or_recover(&h.manager);
+            if h.starts.get() == 1 {
+                mgr.child_ready.store(true, Ordering::SeqCst);
+                *lock_or_recover(&mgr.status) = ServerStatus::Running;
+            } else {
+                fixture_exit(&mut mgr, 2);
+                *lock_or_recover(&mgr.status) = ServerStatus::Starting;
+            }
+        });
+        host.run(host.epoch());
+        assert_eq!(host.spawns.get(), 3);
+        assert_eq!(lock_or_recover(&host.manager).restart_count(), 3);
+        let records = host.records.borrow();
+        let notices: Vec<_> = records.iter().filter_map(|e| match e {
+            crate::SupervisionEvent::Notice("Server Crashed", text) => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(notices, [
+            "Runtime check in 3s (attempt 1/3). Restart requires a passing check.",
+            "Runtime check in 6s (attempt 2/3). Restart requires a passing check.",
+            "Runtime check in 12s (attempt 3/3). Restart requires a passing check.",
+        ]);
+        let failures: Vec<_> = records.iter().filter_map(|e| match e {
+            crate::SupervisionEvent::Failure(_, text, _) => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(failures.len(), 4, "each replacement reports once, followed by one terminal summary");
+        assert_eq!(failures[3], "Auto-restart failed after 3 attempts. Last error: Server exited during startup (exit code 2). See logs below. Click Start Server in the tray menu to try again.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_startup_state_refusal_is_not_reported_twice() {
+        let mut host = LifetimeFixture::new(|_, tick| assert_eq!(tick, 1));
+        host.on_startup = Box::new(|h| {
+            let mut mgr = lock_or_recover(&h.manager);
+            fixture_exit(&mut mgr, 75);
+            *lock_or_recover(&mgr.status) = ServerStatus::Starting;
+        });
+        host.run(host.epoch());
+        assert_eq!(host.events.borrow().iter().filter(|e| **e == "failure").count(), 1);
+        assert_eq!(host.spawns.get(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_user_connect_adopt_stop_handoff_and_quit_retire_old_effects() {
+        for phase in [ServerStatus::Starting, ServerStatus::Running, ServerStatus::Error("backoff".into()), ServerStatus::Error("failed".into())] {
+            for action in ["connect", "adopt", "stop", "handoff", "quit"] {
+                let phase = phase.clone();
+                let host = LifetimeFixture::new(move |h, tick| {
+                    assert_eq!(tick, 1, "a superseded loop must end");
+                    let mut mgr = lock_or_recover(&h.manager);
+                    *lock_or_recover(&mgr.status) = phase.clone();
+                    mgr.auto_restart_pending.store(phase == ServerStatus::Error("backoff".into()), Ordering::Relaxed);
+                    match action {
+                        "connect" => assert!(mgr.connect_existing_server()),
+                        "adopt" => mgr.adopt_service_after_crash(),
+                        "handoff" => mgr.stop_for_service_handoff(),
+                        "stop" | "quit" => mgr.stop(),
+                        _ => unreachable!(),
+                    }
+                    h.events.borrow_mut().clear();
+                });
+                let epoch = host.epoch();
+                host.run(epoch);
+                let mut mgr = lock_or_recover(&host.manager);
+                assert!(!mgr.supervises(epoch), "{action} must supersede the old monitor");
+                assert!(host.events.borrow().is_empty(), "no old error, focus, reload or notice after {action}");
+                assert_eq!(host.spawns.get(), 0);
+                if action == "connect" {
+                    assert!(mgr.has_live_child(), "connecting to our child transfers supervision");
+                } else {
+                    assert_eq!(mgr.status(), ServerStatus::Stopped);
+                    assert!(!mgr.is_auto_restart_pending());
+                }
+                mgr.stop();
+            }
+        }
+        // With no child Connect must also cancel backoff and the old monitor.
+        let host = LifetimeFixture::new(|h, tick| {
+            assert_eq!(tick, 1);
+            let mut mgr = lock_or_recover(&h.manager);
+            fixture_crash(&mut mgr);
+            assert!(!mgr.connect_existing_server());
+            h.events.borrow_mut().clear();
+        });
+        host.run(host.epoch());
+        assert!(host.events.borrow().is_empty());
+        assert!(!lock_or_recover(&host.manager).is_auto_restart_pending());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_user_connect_transfers_the_live_childs_monitor() {
+        let host = LifetimeFixture::new(|h, tick| match tick {
+            1 => {
+                let mut mgr = lock_or_recover(&h.manager);
+                assert!(mgr.connect_existing_server());
+                h.events.borrow_mut().clear();
+            }
+            2 => fixture_crash(&mut lock_or_recover(&h.manager)),
+            4 => lock_or_recover(&h.manager).stop(),
+            _ => {},
+        });
+        host.run(host.epoch());
+        assert!(host.events.borrow().is_empty());
+        crate::monitor_owned_lifetime_with(&host, false, host.epoch());
+        assert_eq!(host.spawns.get(), 1, "Connect must keep our child supervised");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_service_release_rechecks_live_and_stops_before_adoption() {
+        for adopt in [false, true] {
+            let mut host = LifetimeFixture::new(move |h, tick| {
+                if tick == 1 {
+                    let mgr = lock_or_recover(&h.manager);
+                    *lock_or_recover(&mgr.status) = ServerStatus::Error("lost health".into());
+                    mgr.signal_auto_restart();
+                }
+            });
+            host.service = tray_state::ServiceDetection::Installed;
+            host.service_wait = if adopt { tray_state::ServiceWait::Adopt(18765) }
+                else { tray_state::ServiceWait::Refuse(None, "service unavailable".into()) };
+            host.on_wait = Box::new(|h| {
+                assert!(!lock_or_recover(&h.manager).has_live_child());
+                assert!(matches!(h.records.borrow().last(), Some(crate::SupervisionEvent::Notice("Server Crashed", _))), "notice must not claim the released process is still running");
+                assert!(h.records.borrow().iter().any(|e| matches!(e, crate::SupervisionEvent::Menu(crate::MenuState::Restarting))));
+                assert!(!h.records.borrow().iter().any(|e| matches!(e, crate::SupervisionEvent::Menu(crate::MenuState::Unresponsive))));
+            });
+            host.run(host.epoch());
+            assert_eq!(host.spawns.get(), 0);
+            if adopt {
+                let records = host.records.borrow();
+                let index = records.iter().position(|e| matches!(e, crate::SupervisionEvent::Adopt(18765))).unwrap();
+                assert!(matches!(records[index - 1], crate::SupervisionEvent::Menu(crate::MenuState::Stopped)), "even a refused handoff must leave Start usable");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifetime_ready_child_exit_uses_stopped_wording_and_exit_code() {
+        let mut host = LifetimeFixture::new(|h, tick| {
+            assert_eq!(tick, 1);
+            let mut mgr = lock_or_recover(&h.manager);
+            fixture_exit(&mut mgr, 9);
+            mgr.child_ready.store(true, Ordering::SeqCst);
+            // User stopped prevents a retry but must not erase readiness.
+            mgr.user_stopped.store(true, Ordering::Relaxed);
+        });
+        host.on_startup = Box::new(|h| {
+            let mgr = lock_or_recover(&h.manager);
+            mgr.child_ready.store(true, Ordering::SeqCst);
+            *lock_or_recover(&mgr.status) = ServerStatus::Running;
+        });
+        host.run(host.epoch());
+        let records = host.records.borrow();
+        assert!(records.iter().any(|e| matches!(e, crate::SupervisionEvent::Failure(_, text, false) if text == "Server stopped (exit code 9). See logs below.")));
+        let mgr = lock_or_recover(&host.manager);
+        assert!(mgr.get_logs().iter().any(|line| line.contains("server process stopped:")));
+        assert!(!mgr.get_logs().iter().any(|line| line.contains("during startup")));
     }
 
     #[cfg(unix)]
@@ -4859,18 +5124,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lifetime_a_queued_effect_cannot_land_for_a_newer_child() {
-        let mut mgr = manager_on(18765);
-        fixture_restart(&mut mgr);
-        let old = mgr.supervision_epoch();
-        fixture_restart(&mut mgr);
-        let current = mgr.supervision_epoch();
-        let manager = Mutex::new(mgr);
-        let effects = std::cell::Cell::new(0);
-        assert!(crate::supervision_effect(&manager, old, || effects.set(effects.get() + 1)).is_none());
-        assert_eq!(effects.get(), 0, "stale queued window/tray effect must be dropped");
-        assert!(crate::supervision_effect(&manager, current, || effects.set(effects.get() + 1)).is_some());
-        assert_eq!(effects.get(), 1);
-        lock_or_recover(&manager).stop();
+        use crate::OwnedServerMonitor;
+        let host = LifetimeFixture::new(|h, tick| {
+            assert_eq!(tick, 1);
+            fixture_restart(&mut lock_or_recover(&h.manager));
+        });
+        host.defer_effects.set(true);
+        // Queue real startup UI work, then supersede it before dispatch.
+        host.run(host.epoch());
+        assert_eq!(host.queued.borrow().len(), 1);
+        assert!(host.startup(crate::StartupContext::Restart, host.epoch()));
+        assert_eq!(host.queued.borrow().len(), 2);
+        // A queued effect must run even with the process manager held. The old
+        // effect is discarded; the newer Restart's own update lands afterward.
+        let held = lock_or_recover(&host.manager);
+        for (epoch, event) in host.queued.take() { host.dispatch(epoch, event); }
+        assert_eq!(host.records.borrow().len(), 1, "stale queued window/tray effect must be dropped");
+        assert!(matches!(host.records.borrow()[0], crate::SupervisionEvent::Ready(18765)));
+        drop(held);
+        lock_or_recover(&host.manager).stop();
     }
 
     #[cfg(unix)]
@@ -4936,20 +5208,28 @@ mod tests {
         }
     }
 
+    // The former "state code after Running is ordinary" test is deliberately
+    // removed: a different server on the same port can have supplied readiness.
     #[cfg(unix)]
     #[test]
-    fn lifetime_state_code_after_running_is_an_ordinary_crash() {
-        let mut mgr = manager_on(18765);
-        let mut child = Command::new("/bin/sh").args(["-c", "exit 75"]).spawn().unwrap();
-        child.wait().unwrap();
-        mgr.child = Some(child);
-        mgr.child_ready.store(true, Ordering::SeqCst);
-        // Health failure may have changed the status since readiness.
-        *lock_or_recover(&mgr.status) = ServerStatus::Error("lost health".into());
-        ServerManager::push_log_line(&mgr.log_buffer, "EADDRINUSE".into());
-        assert_eq!(mgr.take_exited_child(), Some(StartupExit::Other));
-        assert!(mgr.is_auto_restart_pending());
-        assert!(matches!(mgr.restart_decision(), RestartDecision::Retry { .. }));
+    fn lifetime_state_codes_after_readiness_still_refuse_the_data_folder() {
+        for code in [75, 78, 74] {
+            let host = LifetimeFixture::new(move |h, tick| {
+                assert_eq!(tick, 1);
+                let mut mgr = lock_or_recover(&h.manager);
+                fixture_exit(&mut mgr, code);
+                mgr.child_ready.store(true, Ordering::SeqCst);
+                *lock_or_recover(&mgr.status) = ServerStatus::Running;
+                mgr.signal_auto_restart();
+                ServerManager::push_log_line(&mgr.log_buffer, "EADDRINUSE".into());
+            });
+            host.run(host.epoch());
+            let mgr = lock_or_recover(&host.manager);
+            assert!(!mgr.is_auto_restart_pending());
+            assert_eq!(host.spawns.get(), 0);
+            assert_eq!(mgr.status(), ServerStatus::Error(StartupExit::classify(&[], Some(code), true).message(18765, Some(code))));
+            assert_eq!(host.events.borrow().iter().filter(|e| **e == "failure").count(), 1);
+        }
     }
 
     #[test]
