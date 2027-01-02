@@ -86,7 +86,7 @@ describe('supervisor deploy HEAD recovery', () => {
     failHead = true
     supervisor.startChild()
     assert.deepEqual(messages.filter(message => message.startsWith("Couldn't read")), [
-      "Couldn't read the current version from git (temporary git failure). If this keeps happening, rolling back stays off until Chroxy restarts.",
+      "Couldn't read the current version from git (git could not be used here). If this keeps happening, rolling back stays off until Chroxy restarts.",
     ])
     failHead = false
     ready()
@@ -164,25 +164,41 @@ describe('supervisor deploy HEAD recovery', () => {
     assert.equal(supervisor._rollbackToKnownGood(), true)
   })
 
-  it("logs git's own message, never its command line", () => {
-    const failed = (extra) => Object.assign(new Error('Command failed: git -c example.key=example-value rev-parse'), { status: 128, ...extra })
-    failRead = args => args.at(-1) === 'HEAD^{commit}' && failed({ stderr: 'fatal: needed a single revision\nmore' })
-    supervisor.startChild()
-    failRead = args => args.at(-1) === 'HEAD^{commit}' && failed()
-    ready()
-    assert.match(messages[0], /git \(fatal: needed a single revision\)/)
-    assert.match(messages[1], /git \(git exited with 128\)/)
-    assert.doesNotMatch(messages.join(), /example-value|Command failed/)
-  })
-
-  for (const command of ['rev-parse', 'tag']) {
-    it(`says git was slow when a ${command} read times out`, () => {
-      failRead = args => args[0] === command && !args.includes('--show-toplevel') &&
-        Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' })
-      assert.equal(supervisor._rollbackToKnownGood(), false)
-      assert.deepEqual(messages, ['Rollback failed: git took too long'])
+  for (const [reason, extra] of [
+    ['git exited with 128', { status: 128, stderr: "fatal: bad config value 'example-value'" }],
+    ['this folder is not a git repository', { status: 128, stderr: 'fatal: not a git repository: example-value' }],
+    ['git does not trust the owner of this folder', { status: 128, stderr: "fatal: detected dubious ownership in repository at 'example-value'" }],
+    ['git was not found', { code: 'ENOENT' }],
+    ['git took too long', { code: 'ETIMEDOUT' }],
+  ]) {
+    it(`logs "${reason}" without git's text or command line`, () => {
+      for (const wrap of [false, true]) {
+        const failure = Object.assign(new Error('Command failed: git -c example.key=example-value rev-parse'), extra)
+        failRead = args => args.at(-1) === 'HEAD^{commit}' && (wrap ? new Error('Git config could not be read safely', { cause: failure }) : failure)
+        supervisor._rememberDeployHead()
+      }
+      const expected = `Couldn't read the current version from git (${reason}). If this keeps happening, rolling back stays off until Chroxy restarts.`
+      assert.deepEqual(messages, [expected, expected])
     })
   }
+
+  for (const command of ['rev-parse', 'tag']) {
+    it(`says git was slow when a ${command} read times out, in the read or in its config check`, () => {
+      const slow = Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' })
+      for (const failure of [slow, new Error('Git config could not be read safely', { cause: slow })]) {
+        failRead = args => args[0] === command && !args.includes('--show-toplevel') && failure
+        assert.equal(supervisor._rollbackToKnownGood(), false)
+      }
+      assert.deepEqual(messages, ['Rollback failed: git took too long', 'Rollback failed: git took too long'])
+    })
+  }
+
+  it('stops when reading a tag is slow', () => {
+    failRead = args => args[0] === 'rev-parse' && args.at(-1) === 'known-good-test^{commit}' &&
+      new Error('Git config could not be read safely', { cause: { code: 'ETIMEDOUT' } })
+    assert.equal(supervisor._rollbackToKnownGood(), false)
+    assert.deepEqual(messages, ['Rollback failed: git took too long'])
+  })
 
   it('a second accepted deploy keeps the first failed capture for its server to retry', async () => {
     supervisor.startChild()

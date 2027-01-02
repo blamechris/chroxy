@@ -63,16 +63,18 @@ const STANDBY_EADDRINUSE_RETRY_DELAY_MS = 500
  * supervisor owns the tunnel. During child restart, the supervisor binds the
  * port to serve a health check that returns {"status":"restarting"}.
  */
-/** Git's own short message. Node's error text holds the whole command line, config values included. */
+const gitTimedOut = (err) => err?.code === 'ETIMEDOUT' || err?.cause?.code === 'ETIMEDOUT'
+
+/** A fixed reason for a failed git call. Git's and Node's own text can quote config values. */
 function gitFailureReason(err) {
+  if (gitTimedOut(err)) return 'git took too long'
   const failure = err?.cause ?? err
-  if (failure?.code === 'ETIMEDOUT') return 'git took too long'
-  const stderr = String(failure?.stderr ?? '').trim().split('\n')[0]
-  if (stderr) return stderr.slice(0, 200)
+  if (failure?.code === 'ENOENT') return 'git was not found'
+  const stderr = String(failure?.stderr ?? '')
+  if (/not a git repository/i.test(stderr)) return 'this folder is not a git repository'
+  if (/dubious ownership/i.test(stderr)) return 'git does not trust the owner of this folder'
   if (failure?.code) return String(failure.code)
-  const message = String(failure?.message ?? '').split('\n')[0]
-  if (message && !message.startsWith('Command failed')) return message.slice(0, 200)
-  return Number.isInteger(failure?.status) ? `git exited with ${failure.status}` : 'git did not answer'
+  return Number.isInteger(failure?.status) ? `git exited with ${failure.status}` : 'git could not be used here'
 }
 
 export class Supervisor extends EventEmitter {
@@ -1166,7 +1168,7 @@ export class Supervisor extends EventEmitter {
       try {
         refFullSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
       } catch (err) {
-        if (err?.code === 'ETIMEDOUT') throw err
+        if (gitTimedOut(err)) throw err
         this._log.error(`Known-good ref "${ref}" does not resolve to a git commit; refusing rollback`)
         return false
       }
@@ -1182,7 +1184,7 @@ export class Supervisor extends EventEmitter {
             break
           }
         } catch (err) {
-          if (err?.code === 'ETIMEDOUT') throw err
+          if (gitTimedOut(err)) throw err
           // Skip unresolvable tags — real known-good tags always resolve
         }
       }
