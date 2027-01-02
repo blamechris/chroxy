@@ -51,7 +51,7 @@ describe('registry failures during session teardown and folder trust', () => {
     return body
   }
 
-  function isolatedSession() {
+  function isolatedSession(sessionId = 's1') {
     const manager = new SessionManager({ skipPreflight: true, stateFilePath: join(root, 'state.json'), sessionTimeout: '1m' })
     managers.push(manager)
     const session = new EventEmitter()
@@ -59,7 +59,7 @@ describe('registry failures during session teardown and folder trust', () => {
     session.destroy = () => {}
     const entry = { session, name: 'Isolated', cwd, worktreePath, worktreeRepoDir: cwd, sandbox: true }
     manager._rememberGitBoundary(entry)
-    manager._sessions.set('s1', entry)
+    manager._sessions.set(sessionId, entry)
     return manager
   }
 
@@ -103,7 +103,10 @@ describe('registry failures during session teardown and folder trust', () => {
   })
 
   it('finishes an idle timeout from the interval callback when the isolation registry is locked', t => {
-    const manager = isolatedSession()
+    // Automatic close writes a retention marker under the configured worktrees base.
+    const sessionId = 'a'.repeat(32)
+    mkdirSync(join(process.env.CHROXY_CONFIG_DIR, 'worktrees'), { recursive: true })
+    const manager = isolatedSession(sessionId)
     const destroyed = []
     const timedOut = []
     manager.on('session_destroyed', event => destroyed.push(event))
@@ -111,13 +114,13 @@ describe('registry failures during session teardown and folder trust', () => {
     const commands = trackHostCommands(t)
     const body = staleLock()
     t.mock.timers.enable({ apis: ['setInterval'] })
-    manager._timeoutManager._lastActivity.set('s1', Date.now() - 60000)
+    manager._timeoutManager._lastActivity.set(sessionId, Date.now() - 60000)
     manager._timeoutManager.start()
 
     assert.doesNotThrow(() => t.mock.timers.tick(15000))
-    assert.deepEqual(timedOut, ['s1'])
-    assert.deepEqual(destroyed, [{ sessionId: 's1' }])
-    assert.equal(manager.getSession('s1'), null)
+    assert.deepEqual(timedOut, [sessionId])
+    assert.deepEqual(destroyed, [{ sessionId }])
+    assert.equal(manager.getSession(sessionId), null)
     assert.deepEqual(JSON.parse(readFileSync(join(root, 'state.json'), 'utf8')).sessions, [])
     assert.deepEqual(commands, [])
     assertKeptAndWarned(body)

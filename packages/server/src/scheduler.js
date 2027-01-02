@@ -652,7 +652,7 @@ export class SchedulerEngine extends EventEmitter {
    * deleted while the daemon was down therefore leaves its session as an ordinary
    * one; only a session adopted in this process is closed on deletion
    * (_releaseSessions): an adopted session belongs to its task, so deleting the task
-   * closes it and its worktree. A person typing into a session that still carries only
+   * can close it but keeps its worktree. A person typing into a session that carries only
    * a hint releases the hint (SessionManager.releaseRestoreHint), so a duplicate the
    * user took over is never adopted later. An archive restore of a scheduled session
    * comes back through restore and is re-adopted the same way.
@@ -709,9 +709,16 @@ export class SchedulerEngine extends EventEmitter {
     const warn = (err) => {
       this._log.warn(`Could not destroy the session of removed scheduled task ${taskId}: ${err?.message || err}`)
     }
+    const keep = (report) => {
+      // Release before the note (#9286). A late refusal can arrive after ownership changed.
+      if (this._sm.releaseScheduledOwnership?.(sessionId, taskId) === false) return
+      this._sm.noteScheduledSessionKept?.(sessionId, taskId, report, taskName)
+      this._log.warn(`Scheduled task ${taskId} was removed — keeping its session ${sessionId} open: its worktree has unsaved work (uncommitted changes, unreachable commits, or an unreadable status). It is an ordinary session now; close it yourself once the work is safe.`)
+    }
     try {
       // Already gone (the operator closed it, or a teardown is in progress).
-      if (!this._sm?.getSession?.(sessionId)) return
+      const entry = this._sm?.getSession?.(sessionId)
+      if (!entry) return
       // #9242: only a session this task STILL owns is the task's to close. One a
       // person took over (ownership released) is an ordinary session now, whether
       // or not the adoption pass has noticed yet.
@@ -727,20 +734,29 @@ export class SchedulerEngine extends EventEmitter {
         : (typeof this._sm.hasUnsavedWorktreeWork === 'function' && this._sm.hasUnsavedWorktreeWork(sessionId)
           ? { has: true, kinds: [], samples: {} }
           : null)
-      if (unsaved?.has) {
-        this._sm.releaseScheduledOwnership?.(sessionId, taskId)
-        // #9286: say so in the session itself; the log line alone is invisible to the person.
-        // The release and the note are two flushes: a crash between them keeps the session
-        // without a note (cosmetic), and a retry cannot duplicate the note.
-        this._sm.noteScheduledSessionKept?.(sessionId, taskId, unsaved, taskName)
-        this._log.warn(`Scheduled task ${taskId} was removed — keeping its session ${sessionId} open: its worktree has unsaved work (uncommitted changes, unreachable commits, or an unreadable status). It is an ordinary session now; close it yourself once the work is safe.`)
-        return
-      }
-      this._log.info(`Scheduled task ${taskId} was removed — closing its session ${sessionId}`)
-      const pending = typeof this._sm.destroySessionLocked === 'function'
-        ? this._sm.destroySessionLocked(sessionId)
-        : this._sm.destroySession?.(sessionId)
-      if (pending && typeof pending.catch === 'function') pending.catch(warn)
+      if (unsaved?.has) return keep(unsaved)
+      const locked = typeof this._sm.destroySessionLocked === 'function'
+      const unreadable = { has: true, kinds: ['unreadable'], samples: {} }
+      if (!locked && entry.worktreePath) return keep(unreadable)
+      this._log.info(`Scheduled task ${taskId} was removed — requesting close of session ${sessionId}`)
+      const pending = locked
+        ? this._sm.destroySessionLocked(sessionId, { requireCleanWorktree: true, retainWorktree: true })
+        : this._sm.destroySession?.(sessionId, { requireCleanWorktree: true })
+      // A write while waiting for the lock can invalidate the first clean report.
+      // The manager restores visibility before rejecting. Never retry the close.
+      if (pending && typeof pending.catch === 'function') pending.catch((err) => {
+        if (err?.code !== 'UNSAVED_WORKTREE_WORK' && err?.code !== 'WORKTREE_RETENTION_FAILED') return warn(err)
+        if (this._sm.getSession(sessionId) !== entry) return
+        if (err.code === 'WORKTREE_RETENTION_FAILED') {
+          if (this._sm.releaseScheduledOwnership?.(sessionId, taskId) === false) return
+          this._sm.recordSessionNotice?.(sessionId,
+            'The scheduled task was deleted, but this session was kept open because Chroxy could not confirm worktree retention. It is an ordinary session now.')
+          return warn(err)
+        }
+        let report
+        try { report = this._sm.unsavedWorktreeWork?.(sessionId) } catch { /* Keep even if the detail lookup fails. */ }
+        keep(report?.has ? report : unreadable)
+      }).catch(warn)
     } catch (err) {
       warn(err)
     }

@@ -1433,14 +1433,7 @@ export class SessionManager extends EventEmitter {
       })
     })
 
-    this._timeoutManager.on('timeout', ({ sessionId, idleMs }) => {
-      const entry = this._sessions.get(sessionId)
-      if (!entry) return
-      const friendly = formatIdleDuration(idleMs)
-      log.info(`Session ${sessionId} timed out after ${friendly} idle`)
-      this.emit('session_timeout', { sessionId, name: entry.name, idleMs })
-      this.destroySession(sessionId, { archiveReason: 'idle_timeout' })
-    })
+    this._wireIdleTimeout()
 
     // Wire isRunning check so timeout manager can skip busy sessions
     this._timeoutManager.setIsRunningFn((sessionId) => {
@@ -1468,6 +1461,50 @@ export class SessionManager extends EventEmitter {
 
     // Validate provider exists at construction time for fail-fast behavior
     getProvider(this._providerType)
+  }
+
+  _wireIdleTimeout() {
+    this._timeoutManager.on('timeout', ({ sessionId, idleMs }) => {
+      const entry = this._sessions.get(sessionId)
+      if (!entry) return
+      this._endAutomatically(sessionId, entry, 'idle_timeout', idleMs)
+    })
+  }
+
+  _endAutomatically(sessionId, entry, archiveReason, idleMs) {
+    if (entry._destroying || entry._endingAutomatically) return
+    entry._endingAutomatically = true
+    try {
+      const retainWorktree = Boolean(entry.worktreePath)
+      if (retainWorktree) {
+        if (sessionRunsIsolated(entry)) {
+          try { this._rememberGitBoundary(entry) } catch (err) {
+            log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+          }
+        }
+        // A later timeout can retry the marker. Don't repeat the notice every tick.
+        try { this._markWorktreeRetained(sessionId) } catch {
+          if (!entry._retentionFailureNotified) {
+            log.warn(`Could not confirm worktree retention for session ${sessionId}`)
+            entry._retentionFailureNotified = this.recordSessionNotice(sessionId,
+              'This session was kept open because Chroxy could not confirm worktree retention. Review your work before closing the session.')
+          }
+          return
+        }
+        // Record the location in the session before archiving. Keep it out of
+        // the global timeout notification. Do not claim the folder still exists.
+        this.recordSessionNotice(sessionId,
+          `Chroxy is closing this session without removing its worktree. Check this folder on the host: ${sanitizeNoticeText(entry.worktreePath, 1024)}`)
+      }
+      if (archiveReason === 'idle_timeout') {
+        log.info(`Session ${sessionId} timed out after ${formatIdleDuration(idleMs)} idle`)
+        this.emit('session_timeout', { sessionId, name: entry.name, idleMs })
+      }
+      if (this._sessions.get(sessionId) !== entry) return
+      this.destroySession(sessionId, { archiveReason, retainWorktree })
+    } finally {
+      delete entry._endingAutomatically
+    }
   }
 
   /**
@@ -3617,7 +3654,7 @@ export class SessionManager extends EventEmitter {
    * `automation_owned`. The persisted value is the same before and after, so nothing
    * needs flushing. Refuses a session linked to a different task or none. Idempotent:
    * for an already-owned session it just confirms ownership. An adopted session
-   * belongs to its task: deleting the task closes it and its worktree. An archive
+   * belongs to its task: deletion can close it but keeps the worktree. An archive
    * restore of a scheduled session comes back through restore, so it is re-adopted
    * the same way.
    * @param {string} sessionId
@@ -4019,11 +4056,11 @@ export class SessionManager extends EventEmitter {
    * Sets _destroying immediately (before lock acquisition) so concurrent
    * getSession() calls see the session as unavailable right away.
    * @param {string} sessionId
-   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, retainOnClose?: boolean, onWorktreeRetained?: () => void, isAuthorized?: () => boolean }} [opts]
+   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, retainWorktree?: boolean, retainOnClose?: boolean, onWorktreeRetained?: () => void, isAuthorized?: () => boolean }} [opts]
    * @returns {Promise<boolean>}
    */
   async destroySessionLocked(sessionId, opts) {
-    const { isAuthorized, retainOnClose, onWorktreeRetained, ...destroyOpts } = opts || {}
+    const { isAuthorized, retainOnClose, retainWorktree, onWorktreeRetained, ...destroyOpts } = opts || {}
     const entry = this._sessions.get(sessionId)
     if (entry) {
       entry._destroying = true
@@ -4047,6 +4084,11 @@ export class SessionManager extends EventEmitter {
             throw new SessionError('The session worktree contains local work.', 'UNSAVED_WORKTREE_WORK')
           }
         }
+      } else if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
+        throw new SessionError('The session worktree contains unsaved work or could not be checked.', 'UNSAVED_WORKTREE_WORK')
+      }
+      // Scheduled closes require the strict check above, even when retaining.
+      if ((retainOnClose || retainWorktree) && live?.worktreePath) {
         // Even a clean snapshot precedes provider teardown, which does not
         // confirm writer exit. Pin the decision before anything can change.
         try { this._markWorktreeRetained(sessionId) } catch {
@@ -4054,8 +4096,6 @@ export class SessionManager extends EventEmitter {
         }
         destroyOpts.retainWorktree = true
         onWorktreeRetained?.()
-      } else if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
-        throw new SessionError('The session worktree contains unsaved work or could not be checked.', 'UNSAVED_WORKTREE_WORK')
       }
       return this.destroySession(sessionId, opts === undefined ? undefined : destroyOpts)
     } catch (err) {
@@ -8477,13 +8517,12 @@ export class SessionManager extends EventEmitter {
     // ALSO drop the session from the list so the audit AC holds: the session
     // leaves the list with a clear error instead of lingering as an
     // input-rejecting zombie tab. Mirrors the session_timeout → destroySession
-    // coordination (this file, ~457). Guard on _sessions.has so a duplicate
-    // signal doesn't log a spurious "session not found" error — destroySession
-    // logs + returns false on a missing id rather than no-opping silently.
+    // coordination. Ignore a duplicate signal or a previous provider's event.
     session.on('respawn_exhausted', (data) => {
-      if (!this._sessions.has(sessionId)) return
-      sessionLog.error(`[respawn_exhausted] ${data?.reason || 'pty respawn gave up'} — destroying session`)
-      this.destroySession(sessionId, { archiveReason: 'respawn_exhausted' })
+      const entry = this._sessions.get(sessionId)
+      if (entry?.session !== session) return
+      sessionLog.error(`[respawn_exhausted] ${data?.reason || 'pty respawn gave up'}`)
+      this._endAutomatically(sessionId, entry, 'respawn_exhausted')
     })
   }
 
