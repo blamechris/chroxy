@@ -20,7 +20,7 @@ import { configPath } from './config-dir.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
 import { probeRuntime, formatRuntimeRefusal } from './runtime-preflight.js'
-import { API_TOKEN_EXPLICIT } from './config.js'
+import { API_TOKEN_EXPLICIT, hashApiToken, normalizeReplacedTokenHashes } from './config.js'
 import { getTokenStatus, isKeychainAvailable } from './keychain.js'
 
 // #6566: the StartupDisplay connect-block lines that carry the API token —
@@ -247,7 +247,7 @@ export class Supervisor extends EventEmitter {
     try {
       const cfg = JSON.parse(readFileSync(configPath('config.json'), 'utf-8'))
       if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { status: 'error' }
-      if (cfg.apiToken) return { status: 'found', value: cfg.apiToken }
+      if (cfg.apiToken) return { status: 'found', value: cfg.apiToken, replacedTokenHashes: normalizeReplacedTokenHashes(cfg.replacedTokenHashes) }
     } catch (err) {
       if (err?.code !== 'ENOENT') return { status: 'error' }
     }
@@ -257,9 +257,14 @@ export class Supervisor extends EventEmitter {
   // The explicit token for the next child, or null once a later token was seen.
   _explicitTokenForChild() {
     const explicit = this._explicitApiToken
-    if (!explicit || !this._childHasRun) return explicit
+    if (!this._childHasRun || !explicit) return explicit
     const before = this._savedTokenAtStart
     const saved = this._readSavedToken()
+    const explicitHash = hashApiToken(explicit)
+    if (saved.replacedTokenHashes?.includes(explicitHash) && !before.replacedTokenHashes?.includes(explicitHash)) {
+      this._explicitApiToken = null
+      return null
+    }
     const unreadable = (status) => status === 'error' || status === 'unavailable'
     if (this._reportedToken && this._reportedToken !== explicit) this._explicitApiToken = null
     // An unchanged unreadable status keeps the explicit token until the child

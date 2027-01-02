@@ -35,7 +35,7 @@ import { StartupDisplay, supervisorReportsTerminal } from './server-cli/startup-
 import { TunnelLifecycleHandler } from './server-cli/tunnel-lifecycle-handler.js'
 import { ServerOrchestrator } from './server-cli/server-orchestrator.js'
 import { hostname, homedir } from 'os'
-import { readFileSync, existsSync } from 'fs'
+import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join, relative, sep } from 'path'
 import { createLogger, setJsonMode, initFileLogging, setConsoleQuiet } from './logger.js'
@@ -69,7 +69,7 @@ import { clientActiveProvider, overlayBroadcastReachesProvider, broadcastRosterP
 // environment-manager.js itself remains behind the dynamic import below
 // (`if (config?.environments?.enabled)`).
 import { UNREACHABLE_STATUSES } from './environment-statuses.js'
-import { API_TOKEN_EXPLICIT, resolveSkipPermissions, buildEnvironmentBackend, isUserShellEnabled, getAllowAnyModelProviders, isSemanticTitlesEnabled, resolveSemanticTitleModel, resolveSemanticTitleTimeoutMs, resolveBinaryProvenanceMode, isBinarySignatureGateEnabled, applyCodexBinaryConfig, resolveSessionNaming } from './config.js'
+import { API_TOKEN_EXPLICIT, hashApiToken, normalizeReplacedTokenHashes, resolveSkipPermissions, buildEnvironmentBackend, isUserShellEnabled, getAllowAnyModelProviders, isSemanticTitlesEnabled, resolveSemanticTitleModel, resolveSemanticTitleTimeoutMs, resolveBinaryProvenanceMode, isBinarySignatureGateEnabled, applyCodexBinaryConfig, resolveSessionNaming } from './config.js'
 import { sweepStaleProviderDirs } from './sweep-stale-provider-dirs.js'
 import { buildOrchestrationManager } from './orchestration/build-manager.js'
 import { buildSchedulerEngine } from './scheduler.js'
@@ -117,17 +117,29 @@ const SERVER_VERSION = packageJson.version
  *
  * @param {string} configFile
  * @param {string|undefined} newToken - undefined removes the file token
- * @param {{ durable?: boolean, _write?: Function }} [opts]
+ * @param {{ durable?: boolean, _write?: Function, replacedTokens?: string[] }} [opts]
  */
-export function persistTokenToConfigFile(configFile, newToken, { durable = false, _write = writeFileRestricted } = {}) {
+export function persistTokenToConfigFile(configFile, newToken, { durable = false, _write = writeFileRestricted, replacedTokens, earlierHashes = [] } = {}) {
   let raw
   try { raw = readFileSync(configFile, 'utf-8') } catch (err) {
     if (err?.code !== 'ENOENT') throw err
-    if (newToken === undefined) return
+    if (newToken === undefined) return false
     raw = '{}'
   }
   const cfg = JSON.parse(raw)
-  if (!durable && newToken === undefined && !Object.hasOwn(cfg, 'apiToken')) return
+  const hadToken = typeof cfg.apiToken === 'string' && cfg.apiToken.length > 0
+  if (!durable && newToken === undefined && !Object.hasOwn(cfg, 'apiToken') && !Object.hasOwn(cfg, 'replacedTokenHashes')) return false
+  const hashes = [...earlierHashes, ...normalizeReplacedTokenHashes(cfg.replacedTokenHashes)]
+  delete cfg.replacedTokenHashes
+  if (newToken !== undefined && replacedTokens !== undefined) {
+    for (const token of [cfg.apiToken, ...replacedTokens]) {
+      if (typeof token === 'string' && token && token !== newToken) hashes.push(hashApiToken(token))
+    }
+    const nextHashes = [...new Set(hashes)].filter(hash => hash !== hashApiToken(newToken))
+    // Retain the first token across the bounded history.
+    if (nextHashes.length > 256) nextHashes.splice(1, nextHashes.length - 256)
+    cfg.replacedTokenHashes = nextHashes
+  }
   if (newToken === undefined) delete cfg.apiToken
   else cfg.apiToken = newToken
   const outcome = _write(configFile, JSON.stringify(cfg, null, 2), { durable })
@@ -136,6 +148,19 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
       `token written but its directory entry could not be fsynced (${outcome.durabilityUnconfirmed})`,
     )
   }
+  return newToken === undefined && hadToken
+}
+
+/** Hashes of the tokens a config file records as replaced, then its own token. */
+function readFileTokenHashes(configFile) {
+  let raw
+  try { raw = readFileSync(configFile, 'utf-8') } catch (err) {
+    if (err?.code === 'ENOENT') return []
+    throw err
+  }
+  const cfg = JSON.parse(raw)
+  const hashes = normalizeReplacedTokenHashes(cfg.replacedTokenHashes)
+  return typeof cfg.apiToken === 'string' && cfg.apiToken ? [...hashes, hashApiToken(cfg.apiToken)] : hashes
 }
 
 /**
@@ -153,6 +178,7 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
  * @param {object} opts
  * @param {string} opts.configFile - path to `~/.chroxy/config.json`
  * @param {boolean} [opts.tokenExplicit]
+ * @param {string} [opts.currentToken] - token currently in use
  * @param {{ error: Function, warn: Function }} [opts.logger]
  * @param {Function} [opts._isKeychainAvailable] - test seam
  * @param {Function} [opts._setToken] - test seam
@@ -163,13 +189,19 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
 export function buildTokenPersistCallback({
   configFile,
   tokenExplicit = false,
+  currentToken,
   logger = log,
   _isKeychainAvailable = isKeychainAvailable,
   _setToken = setToken,
   _getToken = getToken,
   _write = writeFileRestricted,
 } = {}) {
+  const replacedTokens = new Set()
+  // The file's own history, held until a save succeeds: a failed cleanup may already have removed it.
+  let earlierHashes = []
   return (newToken, { reason } = {}) => {
+    if (currentToken) replacedTokens.add(currentToken)
+    currentToken = newToken
     if (process.env.CHROXY_SUPERVISED === '1' && process.send) {
       const report = err => logger.error(`Failed to notify supervisor of token replacement: ${err?.message || err}`)
       try {
@@ -177,7 +209,7 @@ export function buildTokenPersistCallback({
       } catch (err) { report(err) }
     }
     if (reason === 'revoke' && tokenExplicit) {
-      logger.warn('This token was set by API_TOKEN, a command-line option or another config file. Update it there too, or the next start will use it again.')
+      logger.warn('This server was started with a token from API_TOKEN, a command-line option or another config file. Update it there too, or a later start may use it again.')
     }
     // #6927 — a 'revoke' is the operator panic button (a compromised primary
     // token killed NOW). Persist it DURABLY so a power loss within the OS
@@ -187,19 +219,29 @@ export function buildTokenPersistCallback({
     // stays non-durable. Only the file fallback is fsync-controllable here; the
     // keychain path's durability is the OS keychain's responsibility.
     const durable = reason === 'revoke'
-    const persistToFile = () => persistTokenToConfigFile(configFile, newToken, { durable, _write })
+    const persistToFile = () => {
+      persistTokenToConfigFile(configFile, newToken, {
+        durable, _write, replacedTokens: [...replacedTokens], earlierHashes,
+      })
+      replacedTokens.clear()
+      earlierHashes = []
+    }
     try {
       if (_isKeychainAvailable()) {
         try {
           _setToken(newToken)
           if (_getToken() !== newToken) throw new Error('Keychain save could not be confirmed')
+          // The file token and its replacement list are removed together.
+          earlierHashes = [...new Set([...earlierHashes, ...readFileTokenHashes(configFile)])]
+          persistTokenToConfigFile(configFile, undefined, { durable, _write })
+          replacedTokens.clear()
+          earlierHashes = []
         } catch {
-          // Keychain write failed — fall back to config file
+          logger.warn?.('The keychain save or the config file cleanup did not finish. Saving the new token in the config file.')
+          // The file token is read before the keychain, so save the new token
+          // there when either the keychain save or the file cleanup fails.
           persistToFile()
-          return
         }
-        // The file takes precedence over the keychain on the next start.
-        persistTokenToConfigFile(configFile, undefined, { durable, _write })
       } else {
         persistToFile()
       }
@@ -1025,16 +1067,11 @@ export async function startCliServer(config) {
     const { migrated } = migrateToken(config)
     // Remove plaintext token from config file (whether newly migrated or already in keychain)
     const keychainToken = getToken()
-    if (keychainToken && (migrated || keychainToken === config.apiToken)) {
+    if (keychainToken && keychainToken === config.apiToken) {
       try {
-        const raw = existsSync(configFile) ? readFileSync(configFile, 'utf-8') : '{}'
-        const cfg = JSON.parse(raw)
-        if (cfg.apiToken) {
-          delete cfg.apiToken
-          writeFileRestricted(configFile, JSON.stringify(cfg, null, 2))
-          if (migrated) log.info('API token migrated to OS keychain')
-          else log.info('Removed redundant plaintext token from config')
-        }
+        const removedToken = persistTokenToConfigFile(configFile, undefined)
+        if (removedToken && migrated) log.info('API token migrated to OS keychain')
+        else if (removedToken) log.info('Removed redundant plaintext token from config')
       } catch (err) {
         log.warn(`Keychain migration warning: ${err.message}`)
       }
@@ -1512,7 +1549,7 @@ export async function startCliServer(config) {
     tokenExpiry: config.tokenExpiry || null,
     // #7055 — the callback body lives in `buildTokenPersistCallback` (above) so
     // both its limbs are testable; as an inline closure nothing could drive it.
-    onPersist: buildTokenPersistCallback({ configFile, tokenExplicit }),
+    onPersist: buildTokenPersistCallback({ configFile, tokenExplicit, currentToken: API_TOKEN }),
   })
   if (tokenManager) tokenManager.start()
 

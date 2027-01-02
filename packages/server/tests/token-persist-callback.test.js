@@ -1,6 +1,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildTokenPersistCallback, persistTokenToConfigFile } from '../src/server-cli.js'
@@ -73,6 +74,29 @@ describe('token onPersist callback (#7055)', () => {
   })
   afterEach(() => { try { rmSync(dir, { recursive: true, force: true }) } catch { /* */ } })
 
+  for (const token of [undefined, 'replacement-token']) {
+    it(`a direct file ${token ? 'set' : 'removal'} clears the replacement list`, () => {
+      writeFileSync(configFile, JSON.stringify({ apiToken: 'old-token', replacedTokenHashes: ['a'.repeat(64)] }))
+      persistTokenToConfigFile(configFile, token)
+      const config = JSON.parse(readFileSync(configFile))
+      assert.equal(config.apiToken, token)
+      assert.equal(Object.hasOwn(config, 'replacedTokenHashes'), false)
+    })
+  }
+
+  for (const token of [undefined, '', null, 'old-token']) {
+    it(`file removal reports whether a non-empty token was removed (${JSON.stringify(token)})`, () => {
+      writeFileSync(configFile, JSON.stringify({ apiToken: token, port: 8765 }))
+      assert.equal(persistTokenToConfigFile(configFile, undefined), token === 'old-token')
+      assert.deepEqual(JSON.parse(readFileSync(configFile)), { port: 8765 })
+    })
+  }
+
+  it('file replacement does not report a token removal', () => {
+    assert.equal(persistTokenToConfigFile(configFile, 'new-token'), false)
+    assert.equal(JSON.parse(readFileSync(configFile)).apiToken, 'new-token')
+  })
+
   it('durable removal rewrites an existing token-free file and reports unconfirmed durability', () => {
     writeFileSync(configFile, JSON.stringify({ port: 8765 }))
     const writes = []
@@ -92,7 +116,7 @@ describe('token onPersist callback (#7055)', () => {
 
   it('durable removal leaves a missing file absent', () => {
     rmSync(configFile)
-    persistTokenToConfigFile(configFile, undefined, { durable: true, _write: () => assert.fail('unexpected creation') })
+    assert.equal(persistTokenToConfigFile(configFile, undefined, { durable: true, _write: () => assert.fail('unexpected creation') }), false)
     assert.equal(existsSync(configFile), false)
   })
 
@@ -212,6 +236,60 @@ describe('token onPersist callback (#7055)', () => {
       assert.equal(s.fileWrites.length, 1, 'the fallback must actually write')
       assert.equal(s.fileWrites[0].opts.durable, true, 'the fallback keeps the revoke durable')
       assert.equal(JSON.parse(s.fileWrites[0].body).apiToken, 'new-token')
+    })
+
+    it('a confirmed keychain save whose file cleanup fails saves the new token in the file', () => {
+      const s = spies({ keychainAvailable: true })
+      let attempts = 0
+      const onPersist = buildTokenPersistCallback({
+        configFile, currentToken: 'old-token', ...s.seams,
+        _write: (file, body) => {
+          if (++attempts === 1) throw new Error('EBUSY')
+          writeFileSync(file, body)
+          return { durabilityUnconfirmed: null }
+        },
+      })
+
+      onPersist('new-token', { reason: 'revoke' })
+
+      const config = JSON.parse(readFileSync(configFile))
+      assert.equal(attempts, 2)
+      assert.deepEqual(s.keychainWrites, ['new-token'])
+      assert.equal(config.apiToken, 'new-token')
+      assert.equal(config.replacedTokenHashes.length, 1, 'the old token is recorded as replaced')
+    })
+
+    it('a cleanup that changed the file before failing keeps the earlier replaced tokens', () => {
+      const hash = (token) => createHash('sha256').update(token).digest('hex')
+      writeFileSync(configFile, JSON.stringify({ apiToken: 'file-token', replacedTokenHashes: [hash('first-token')] }))
+      const s = spies({ keychainAvailable: true })
+      const results = ['unconfirmed', 'throw', 'ok']
+      const onPersist = buildTokenPersistCallback({
+        configFile, currentToken: 'old-token', ...s.seams,
+        _write: (file, body) => {
+          const result = results.shift()
+          if (result === 'throw') throw new Error('EROFS')
+          writeFileSync(file, body)
+          return { durabilityUnconfirmed: result === 'unconfirmed' ? 'fsync failed' : null }
+        },
+      })
+
+      assert.throws(() => onPersist('new-token', { reason: 'revoke' }), /EROFS/)
+      assert.equal(JSON.parse(readFileSync(configFile)).replacedTokenHashes, undefined)
+      results.unshift('unconfirmed')
+      onPersist('newest-token', { reason: 'revoke' })
+
+      const config = JSON.parse(readFileSync(configFile))
+      assert.equal(config.apiToken, 'newest-token')
+      assert.deepEqual(new Set(config.replacedTokenHashes), new Set(['first-token', 'file-token', 'old-token', 'new-token'].map(hash)))
+      assert.equal(config.replacedTokenHashes[0], hash('first-token'))
+    })
+
+    it('a failed file cleanup whose fallback write also fails throws', () => {
+      const s = spies({ keychainAvailable: true, writeThrows: 'EROFS' })
+      const onPersist = buildTokenPersistCallback({ configFile, ...s.seams })
+      assert.throws(() => onPersist('new-token', { reason: 'revoke' }), /EROFS/)
+      assert.ok(s.logged.some((m) => /Failed to persist token/.test(m)))
     })
 
     it('an UNAVAILABLE keychain never resolves on a write that went nowhere', () => {

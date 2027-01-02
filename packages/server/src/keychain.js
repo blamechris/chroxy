@@ -394,12 +394,13 @@ export function migrateToken(config, service = DEFAULT_SERVICE) {
   // Store in keychain (if write fails, keep token in config)
   try {
     setToken(config.apiToken, service)
+    if (getToken(service) !== config.apiToken) return { migrated: false, config }
   } catch {
     return { migrated: false, config }
   }
 
   // Return config without apiToken
-  const { apiToken: _apiToken, ...rest } = config
+  const { apiToken: _apiToken, replacedTokenHashes: _replacedHashes, ...rest } = config
   return { migrated: true, config: rest }
 }
 

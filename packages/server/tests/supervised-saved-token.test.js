@@ -4,10 +4,14 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { generateServiceWrapper } from '../src/service.js'
 import * as keychain from '../src/keychain.js'
 import { TokenManager } from '../src/token-manager.js'
 import { DISCOVERY_PROTOCOL, connectionForEndpoint } from '../src/discovery-publisher.js'
 import { writeFileRestricted } from '../src/platform.js'
+import { buildSpawnEnv } from '../src/utils/spawn-env.js'
 
 let keychainToken, keychainError, keychainMissing, keychainReads
 mock.module('../src/keychain.js', {
@@ -24,7 +28,7 @@ mock.module('../src/keychain.js', {
       : { status: keychainToken ? 'found' : 'absent', value: keychainToken },
   },
 })
-const { API_TOKEN_EXPLICIT, mergeConfig } = await import('../src/config.js')
+const { API_TOKEN_EXPLICIT, mergeConfig, validateConfig, sanitizeConfig } = await import('../src/config.js')
 const { loadAndMergeConfig } = await import('../src/cli/shared.js')
 const { Supervisor } = await import('../src/supervisor.js')
 const { loadChildConfig } = await import('../src/server-cli-child.js')
@@ -126,7 +130,8 @@ describe('supervised saved token resolution', () => {
     return s
   }
   function resolved(child) {
-    return withEnv(child.env, () => resolveStartupApiToken({ config: loadChildConfig(), noAuth: false }))
+    child.activeToken = withEnv(child.env, () => resolveStartupApiToken({ config: loadChildConfig(), noAuth: false }))
+    return child.activeToken
   }
   function replacement(s) {
     const child = s._child
@@ -137,12 +142,373 @@ describe('supervised saved token resolution', () => {
   function persist(storage, extra = {}) {
     return buildTokenPersistCallback({
       configFile: file,
+      currentToken: 'initial-token',
       _isKeychainAvailable: () => storage === 'keychain',
       _setToken: token => { keychainToken = token },
       logger: { error() {}, warn() {} },
       ...extra,
     })
   }
+
+  const hash = token => createHash('sha256').update(token).digest('hex')
+
+  function launch(exportedToken, selected = file) {
+    const config = withEnv({ CHROXY_CONFIG_DIR: dir, CHROXY_DAEMON: '1', API_TOKEN: exportedToken },
+      () => loadAndMergeConfig({ config: selected }))
+    const s = new FakeSupervisor(config)
+    s._log = { info() {}, error() {}, warn() {} }
+    supervisors.push(s)
+    s.startChild()
+    return s
+  }
+  function persistChild(child, newToken, extra = {}) {
+    return withEnv(child.env, () => {
+      const config = loadChildConfig()
+      const currentToken = child.activeToken ?? resolveStartupApiToken({ config, noAuth: false })
+      return persist('keychain', { currentToken, ...extra })(newToken, { reason: 'revoke' })
+    })
+  }
+  function record() { return JSON.parse(readFileSync(file, 'utf8')) }
+  function assertStartsWith(s, exported, expected) {
+    assert.equal(resolved(replacement(s)), expected)
+    assert.equal(resolved(launch(exported)._child), expected)
+  }
+
+  for (const daemon of [undefined, '1']) {
+    it(`a failed save retains all active tokens until a later file save (daemon: ${daemon || 'unset'})`, () => {
+      save(undefined)
+      keychainToken = 'K0'
+      let fileFails = true
+      const callback = persist('keychain', {
+        currentToken: 'K0',
+        _setToken: () => { throw new Error('keychain unavailable') },
+        _write: (...args) => {
+          if (fileFails) throw new Error('file unavailable')
+          return writeFileRestricted(...args)
+        },
+      })
+      assert.throws(() => callback('C', { reason: 'revoke' }), /file unavailable/)
+      assert.equal(record().apiToken, undefined)
+      fileFails = false
+      callback('D', { reason: 'revoke' })
+      assert.equal(record().apiToken, 'D')
+      assert.deepEqual(record().replacedTokenHashes, [hash('K0'), hash('C')])
+      withEnv({ CHROXY_CONFIG_DIR: dir, API_TOKEN: 'K0', CHROXY_DAEMON: daemon }, () => {
+        const config = loadAndMergeConfig({ config: file })
+        assert.equal(resolveStartupApiToken({ config, noAuth: false }), 'D')
+      })
+    })
+  }
+
+  it('history survives failed file cleanup and clears after a confirmed keychain save and cleanup', () => {
+    save(undefined)
+    keychainToken = 'K0'
+    let fileFails = true
+    let keychainFails = false
+    const callback = persist('keychain', {
+      currentToken: 'K0',
+      _setToken: token => {
+        if (keychainFails) throw new Error('keychain unavailable')
+        keychainToken = token
+      },
+      _write: (...args) => {
+        if (fileFails) throw new Error('cleanup unavailable')
+        return writeFileRestricted(...args)
+      },
+    })
+    assert.throws(() => callback('C', { reason: 'revoke' }), /cleanup unavailable/)
+    assert.equal(keychainToken, 'C')
+    fileFails = false
+    keychainFails = true
+    callback('D', { reason: 'revoke' })
+    assert.deepEqual(record().replacedTokenHashes, [hash('K0'), hash('C')])
+    keychainFails = false
+    callback('E', { reason: 'revoke' })
+    assert.equal(record().apiToken, undefined)
+    assert.equal(record().replacedTokenHashes, undefined)
+    keychainFails = true
+    callback('F', { reason: 'revoke' })
+    assert.deepEqual(record().replacedTokenHashes, [hash('E')])
+  })
+
+  it('a selected token already in the default list stays selected until replaced during this run', () => {
+    writeFileSync(file, JSON.stringify({ apiToken: 'B', replacedTokenHashes: [hash('A')] }))
+    const selected = join(dir, 'selected.json')
+    writeFileSync(selected, JSON.stringify({ apiToken: 'A' }))
+    const s = launch(undefined, selected)
+    assert.equal(resolveStartupApiToken({ config: s.config, noAuth: false }), 'A')
+    assert.equal(resolved(s._child), 'A')
+    assert.equal(resolved(replacement(s)), 'A')
+    persistChild(s._child, 'V', { _isKeychainAvailable: () => false })
+    assert.equal(record().apiToken, 'V')
+    assert.equal(resolved(replacement(s)), 'V')
+    assert.equal(s._tokenExplicit, true)
+    assert.equal(s._child.env.CHROXY_TOKEN_EXPLICIT, '1')
+  })
+
+  it('a fresh selected-config start reuses its token after a prior fallback save', () => {
+    keychainMissing = true
+    const selected = join(dir, 'selected.json')
+    writeFileSync(selected, JSON.stringify({ apiToken: 'N' }))
+    const first = launch(undefined, selected)
+    assert.equal(resolved(first._child), 'N')
+    persistChild(first._child, 'B', { _isKeychainAvailable: () => false })
+    assert.equal(resolved(replacement(first)), 'B')
+    assert.equal(first._tokenExplicit, true)
+    assert.equal(first._child.env.CHROXY_TOKEN_EXPLICIT, '1')
+    const fresh = launch(undefined, selected)
+    assert.equal(resolveStartupApiToken({ config: fresh.config, noAuth: false }), 'N')
+    assert.equal(resolved(fresh._child), 'N')
+    assert.equal(resolved(replacement(fresh)), 'N')
+  })
+
+  for (const flag of [undefined, '0', 'other', '1']) {
+    it(`the child applies the replacement list unless the explicit flag is 1 (${flag || 'unset'})`, () => {
+      writeFileSync(file, JSON.stringify({ apiToken: 'B', replacedTokenHashes: [hash('A')] }))
+      withEnv({ CHROXY_CONFIG_DIR: dir, API_TOKEN: 'A', CHROXY_TOKEN_EXPLICIT: flag }, () => {
+        const config = loadChildConfig()
+        assert.equal(resolveStartupApiToken({ config, noAuth: false }), flag === '1' ? 'A' : 'B')
+      })
+    })
+  }
+
+  it('the child passes its selected config path when applying the replacement list', () => {
+    const selected = join(dir, 'selected.json')
+    writeFileSync(selected, JSON.stringify({ apiToken: 'B', replacedTokenHashes: [hash('A')] }))
+    withEnv({ CHROXY_CONFIG_DIR: dir, API_TOKEN: 'A', CHROXY_TOKEN_EXPLICIT: '0' }, () => {
+      assert.equal(loadChildConfig(selected).apiToken, 'A')
+    })
+  })
+
+  for (const daemon of [undefined, '1']) {
+    it(`the saved-token log names the startup source without token values (daemon: ${daemon || 'unset'})`, () => {
+      const logs = []
+      const warning = mock.method(console, 'warn', message => logs.push(message))
+      try {
+        withEnv({ CHROXY_CONFIG_DIR: dir, API_TOKEN: 'A', CHROXY_DAEMON: daemon }, () => {
+          mergeConfig({ fileConfig: { apiToken: 'B', replacedTokenHashes: [hash('A')] } })
+        })
+        const expected = 'Using the token saved in config.json instead of the earlier one given at startup.' +
+          (daemon === '1' ? '' : ' Update or remove API_TOKEN.')
+        assert.equal(logs.length, 1)
+        assert.ok(logs[0].endsWith(expected))
+      } finally { warning.mock.restore() }
+    })
+  }
+
+  for (const serviceRestart of [false, true]) {
+    it(`unconfirmed B then unwritten C uses C after child and service restarts (intermediate service restart: ${serviceRestart})`, () => {
+      save(undefined)
+      keychainToken = 'A'
+      let s = launch('A')
+      assert.equal(resolved(s._child), 'A')
+      // B reaches the keychain but the confirming read is unavailable.
+      persistChild(s._child, 'B', { _getToken: () => null })
+      assert.equal(keychainToken, 'B')
+      assert.deepEqual(record().replacedTokenHashes, [hash('A')])
+      if (serviceRestart) s = launch('B')
+      else replacement(s)
+      assert.equal(resolved(s._child), 'B')
+      keychainError = true
+      persistChild(s._child, 'C', { _setToken: () => { throw new Error('write unavailable') } })
+      assert.equal(keychainToken, 'B')
+      assert.deepEqual(record().replacedTokenHashes, [hash('A'), hash('B')])
+      assertStartsWith(s, 'B', 'C')
+    })
+  }
+
+  it('successive unavailable saves retain every replaced token across children', () => {
+    save(undefined)
+    keychainMissing = true
+    const s = launch('A')
+    persistChild(s._child, 'B', { _isKeychainAvailable: () => false })
+    assert.equal(resolved(replacement(s)), 'B')
+    assert.equal(s._child.env.CHROXY_TOKEN_EXPLICIT, '1')
+    persistChild(s._child, 'C', { _isKeychainAvailable: () => false })
+    assert.deepEqual(record().replacedTokenHashes, [hash('A'), hash('B')])
+    assertStartsWith(s, 'A', 'C')
+  })
+
+  it('an overwritten file token and its existing history precede the active token', () => {
+    save('A')
+    keychainMissing = true
+    const first = launch()
+    persistChild(first._child, 'B', { _isKeychainAvailable: () => false })
+    assert.deepEqual(record().replacedTokenHashes, [hash('A')])
+    keychainMissing = false
+    keychainToken = 'N'
+    const s = launch('N')
+    assert.equal(resolved(s._child), 'N')
+    keychainError = true
+    persistChild(s._child, 'M', { _setToken: () => { throw new Error('write unavailable') } })
+    assert.deepEqual(record().replacedTokenHashes, [hash('A'), hash('B'), hash('N')])
+    assertStartsWith(s, 'N', 'M')
+    assert.equal(resolved(launch('B')._child), 'M')
+  })
+
+  it('a confirmed save then a new child and unavailable save starts from the confirmed token', () => {
+    save('A')
+    keychainToken = 'A'
+    const s = launch('A')
+    persistChild(s._child, 'N')
+    assert.equal(record().apiToken, undefined)
+    assert.equal(record().replacedTokenHashes, undefined)
+    assert.equal(resolved(replacement(s)), 'N')
+    keychainError = true
+    persistChild(s._child, 'M', { _setToken: () => { throw new Error('write unavailable') } })
+    assert.deepEqual(record().replacedTokenHashes, [hash('N')])
+    assertStartsWith(s, 'N', 'M')
+  })
+
+  it('failed file rotation preserves the earlier token and list together before another save', () => {
+    save('A')
+    keychainMissing = true
+    const s = launch('A')
+    persistChild(s._child, 'B', { _isKeychainAvailable: () => false })
+    const before = readFileSync(file, 'utf8')
+    const callback = persist('file', { currentToken: 'B', _write: () => { throw new Error('file unavailable') } })
+    assert.throws(() => callback('C', { reason: 'scheduled' }), /file unavailable/)
+    assert.equal(readFileSync(file, 'utf8'), before)
+    assertStartsWith(s, 'A', 'B')
+    persistChild(s._child, 'D', { _isKeychainAvailable: () => false })
+    assert.deepEqual(record().replacedTokenHashes, [hash('A'), hash('B')])
+    assertStartsWith(s, 'B', 'D')
+  })
+
+  it('a user-set API_TOKEN yields only after that token is replaced', () => {
+    save('A')
+    keychainError = true
+    const s = launch('U')
+    assert.equal(resolved(s._child), 'U')
+    assert.equal(s.config[API_TOKEN_EXPLICIT], true)
+    persistChild(s._child, 'B', { _isKeychainAvailable: () => false })
+    assert.deepEqual(record().replacedTokenHashes, [hash('A'), hash('U')])
+    assertStartsWith(s, 'U', 'B')
+    assert.equal(resolved(launch('V')._child), 'V')
+  })
+
+  for (const envToken of [undefined, 'U']) {
+    it(`selected config keeps precedence with API_TOKEN ${envToken || 'unset'}`, () => {
+      save('A')
+      keychainMissing = true
+      const s = launch('A')
+      persistChild(s._child, 'B', { _isKeychainAvailable: () => false })
+      const selected = join(dir, 'selected.json')
+      writeFileSync(selected, JSON.stringify({ apiToken: 'N', replacedTokenHashes: [hash('U')] }))
+      const other = launch(envToken, selected)
+      assert.equal(other.config[API_TOKEN_EXPLICIT], true)
+      assert.equal(resolved(other._child), envToken || 'N')
+      assert.equal(resolved(replacement(other)), envToken || 'N')
+      assert.equal(resolved(launch('A')._child), 'B')
+    })
+  }
+
+  it('replacement lists ignore malformed entries and never reach config logs or child session environments', () => {
+    save('A')
+    keychainMissing = true
+    const s = launch('A')
+    persistChild(s._child, 'B', { _isKeychainAvailable: () => false })
+    const raw = record()
+    raw.replacedTokenHashes.push(null, 13, {}, 'invalid', hash('X').toUpperCase())
+    writeFileSync(file, JSON.stringify(raw))
+    const logs = []
+    const warn = mock.method(console, 'warn', message => logs.push(message))
+    const info = mock.method(console, 'log', message => logs.push(message))
+    try {
+      withEnv({ CHROXY_CONFIG_DIR: dir, API_TOKEN: 'A' }, () => {
+        const config = mergeConfig({ fileConfig: raw, verbose: true })
+        assert.equal(config.apiToken, 'B')
+        assert.equal(config.replacedTokenHashes, undefined)
+        assert.equal(sanitizeConfig(raw).replacedTokenHashes, undefined)
+      })
+      assert.equal(logs.filter(line => line.includes('Update or remove API_TOKEN')).length, 1)
+      const text = [...logs, ...output].join('')
+      assert.ok(!text.includes(hash('A')))
+      assert.ok(!text.includes('replacedTokenHashes'))
+      const child = replacement(s)
+      const env = withEnv(child.env, () => buildSpawnEnv('claude'))
+      assert.ok(!JSON.stringify(child.env).includes(hash('A')))
+      assert.ok(!JSON.stringify(env).includes(hash('A')))
+      assert.equal(resolved(child), 'B')
+    } finally { warn.mock.restore(); info.mock.restore() }
+    for (const value of [null, 1, {}, 'invalid']) {
+      writeFileSync(file, JSON.stringify({ apiToken: 'B', replacedTokenHashes: value }))
+      assert.equal(validateConfig(JSON.parse(readFileSync(file))).valid, true)
+      assert.equal(resolved(launch('U')._child), 'U')
+    }
+  })
+
+  it('history is unique, excludes the new token and drops the second-oldest entry at the cap', () => {
+    save('A')
+    keychainMissing = true
+    const s = launch('A')
+    const callback = persist('file', { currentToken: 'A' })
+    callback('B')
+    callback('A')
+    assert.deepEqual(record().replacedTokenHashes, [hash('B')])
+    for (let i = 0; i < 260; i++) callback(`T${i}`)
+    const hashes = record().replacedTokenHashes
+    assert.equal(hashes.length, 256)
+    assert.equal(new Set(hashes).size, 256)
+    assert.equal(hashes[0], hash('B'))
+    assert.ok(!hashes.includes(hash('A')))
+    assert.equal(hashes[1], hash('T4'))
+    assert.ok(!hashes.includes(hash('T259')))
+    assertStartsWith(s, 'B', 'T259')
+  })
+
+  it('a generated service script selects saved tokens across two fallbacks and a confirmed save', { skip: process.platform === 'win32' }, () => {
+    const security = join(dir, 'security')
+    const store = join(dir, 'keychain-token')
+    writeFileSync(store, 'wrapper-token')
+    writeFileSync(security, '#!/bin/sh\n[ "$5" = "api-token" ] || exit 1\ncat "$TEST_KEYCHAIN_FILE"\n', { mode: 0o700 })
+    const probe = join(dir, 'probe.mjs')
+    const source = name => new URL(`../src/${name}`, import.meta.url).href
+    writeFileSync(probe, `
+      import { loadAndMergeConfig } from ${JSON.stringify(source('cli/shared.js'))}
+      import { API_TOKEN_EXPLICIT } from ${JSON.stringify(source('config.js'))}
+      import { buildTokenPersistCallback, resolveStartupApiToken, takeStartupSecrets } from ${JSON.stringify(source('server-cli.js'))}
+      const config = loadAndMergeConfig({ config: process.env.CHROXY_CONFIG_DIR + '/config.json' })
+      const envApiToken = takeStartupSecrets()
+      const chosen = resolveStartupApiToken({ config, envApiToken, noAuth: false })
+      if (process.env.TEST_SAVE_TOKEN) buildTokenPersistCallback({
+        configFile: process.env.CHROXY_CONFIG_DIR + '/config.json',
+        currentToken: chosen,
+        _isKeychainAvailable: () => true,
+        _getToken: () => process.env.TEST_CONFIRMED === '1' ? process.env.TEST_SAVE_TOKEN : null,
+        _setToken: () => {},
+      })(process.env.TEST_SAVE_TOKEN, { reason: 'revoke' })
+      console.log(JSON.stringify({ chosen, explicit: config[API_TOKEN_EXPLICIT] }))
+    `)
+    const wrapper = join(dir, 'start.sh')
+    const generated = generateServiceWrapper({ nodePath: process.execPath, chroxyBin: probe, pathValue: process.env.PATH, configDirEnv: dir })
+    assert.ok(generated.includes('/usr/bin/security '))
+    writeFileSync(wrapper, generated.replaceAll('/usr/bin/security ', `'${security}' `))
+    const run = (token, confirmed = false) => JSON.parse(execFileSync('/bin/sh', [wrapper], {
+      env: { ...process.env, API_TOKEN: '', TEST_KEYCHAIN_FILE: store, TEST_SAVE_TOKEN: token || '', TEST_CONFIRMED: confirmed ? '1' : '0', CHROXY_DISABLE_KEYCHAIN: '1' },
+      encoding: 'utf8', timeout: 15000,
+    }).trim().split('\n').at(-1))
+    save(undefined)
+    assert.equal(run('first-file-token').chosen, 'wrapper-token')
+    assert.deepEqual(run('second-file-token'), { chosen: 'first-file-token', explicit: false })
+    assert.deepEqual(run(), { chosen: 'second-file-token', explicit: false })
+    keychainError = true
+    process.env.CHROXY_DAEMON = '1'
+    process.env.API_TOKEN = 'wrapper-token'
+    const config = loadAndMergeConfig({ config: file })
+    const s = new FakeSupervisor(config)
+    supervisors.push(s)
+    s.startChild()
+    assert.equal(resolved(s._child), 'second-file-token')
+    assert.equal(s._child.env.CHROXY_TOKEN_EXPLICIT, '0')
+    assert.equal(resolved(replacement(s)), 'second-file-token')
+    assert.equal(run('confirmed-token', true).chosen, 'second-file-token')
+    const saved = JSON.parse(readFileSync(file))
+    assert.equal(saved.apiToken, undefined)
+    assert.equal(saved.replacedTokenHashes, undefined)
+    writeFileSync(store, 'confirmed-token')
+    assert.equal(run().chosen, 'confirmed-token')
+  })
 
   for (const storage of ['file', 'keychain']) {
     for (const reason of ['revoke', 'scheduled']) {
@@ -527,7 +893,7 @@ describe('supervised saved token resolution', () => {
     callback('scheduled-token', { reason: 'scheduled' })
     assert.equal(warnings.length, 0)
     callback('revoked-token', { reason: 'revoke' })
-    assert.deepEqual(warnings, ['This token was set by API_TOKEN, a command-line option or another config file. Update it there too, or the next start will use it again.'])
+    assert.deepEqual(warnings, ['This server was started with a token from API_TOKEN, a command-line option or another config file. Update it there too, or a later start may use it again.'])
     persist('file', { logger })('saved-token', { reason: 'revoke' })
     assert.equal(warnings.length, 1)
   })
