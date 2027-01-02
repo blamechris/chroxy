@@ -1262,7 +1262,10 @@ jobs:
     # concurrent runs stay under the 16GB host with headroom to spare.
     needs: runner-target
     runs-on: ${{ fromJSON(needs.runner-target.outputs.runner) }}  # SELF_HOSTED_OR_HOSTED (see header)
-    timeout-minutes: 5
+    # #10443: 79-91 s on the Mac-hosted runners, but 196, 226 and 308 s on
+    # chroxy-linux-winbox-01. At 5 minutes the 308 s run was cancelled after every
+    # test had passed. 12 minutes is about three times the usual time there.
+    timeout-minutes: 12
     defaults:
       run:
         working-directory: packages/app
