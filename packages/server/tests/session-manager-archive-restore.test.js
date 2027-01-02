@@ -160,6 +160,29 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
     assert.equal(disk.sessions[0].name, 'Final session')
   })
 
+  it('a second destroyAll() finishes a teardown that a throwing listener interrupted, without a second write', { timeout: 5000 }, async () => {
+    makeSm()
+    sm.createSession({ cwd: workDir, name: 'One' })
+    sm.createSession({ cwd: workDir, name: 'Two' })
+    const destroyed = []
+    for (const entry of sm._sessions.values()) {
+      const destroy = entry.session.destroy.bind(entry.session)
+      entry.session.destroy = () => { destroyed.push(entry.name); return destroy() }
+    }
+    const writer = sm._persistence._writer
+    let finals = 0
+    sm._persistence._writer = request => { finals++; return writer(request) }
+    sm.once('session_destroyed', () => { throw new Error('listener failed') })
+    assert.throws(() => sm.destroyAll(), /listener failed/)
+    assert.deepEqual(destroyed, ['One'])
+    assert.equal((await sm.destroyAll()).result, 'published')
+    assert.ok(destroyed.includes('Two'))
+    assert.equal(sm._sessions.size, 0)
+    assert.equal(finals, 1)
+    const disk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+    assert.deepEqual(disk.sessions.map(s => s.name), ['One', 'Two'])
+  })
+
   describe('roster hints', () => {
     it('offers both actions for a resumable provider with a recorded conversation and an existing directory', async () => {
       makeSm()
@@ -399,7 +422,7 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       assert.equal(sm.listArchivedSessions().sessions.length, 1, 'but the archive copy stays: durability was not confirmed')
     })
 
-    it('releases the archive when a native start succeeds after the 30 second response deadline', async t => {
+    it('releases the archive once the restored session is saved, before its native start settles', async t => {
       t.mock.timers.enable({ apis: ['setTimeout'] })
       makeSm()
       const { row } = await archived({ provider: 'test-restore-dead-start' })
@@ -415,7 +438,7 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       t.mock.timers.tick(30_001)
       const result = await restoring
       assert.equal(result.ok, true)
-      assert.equal(sm.listArchivedSessions().sessions.length, 1)
+      assert.equal(sm.listArchivedSessions().sessions.length, 0)
       const entry = sm._sessions.get(result.sessionId)
       entry.session._resolve()
       await entry._startSettled
@@ -448,7 +471,7 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       sm._persistence._writer = writer
     })
 
-    it('keeps the archive and reports start failure while the durable acknowledgement is held', { timeout: 5000 }, async () => {
+    it('a start that fails while the save is held leaves one parked copy and no archive row', { timeout: 5000 }, async () => {
       makeSm()
       const { row } = await archived({ provider: 'test-restore-dead-start' })
       const real = sm._persistence._writer
@@ -472,8 +495,57 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       const result = await restoring
       assert.equal(result.ok, false)
       assert.equal(result.code, 'START_FAILED')
-      assert.equal(sm.listArchivedSessions().sessions.some(item => item.archiveId === row.archiveId), true)
+      assert.equal(sm._failedRestores.has(row.sessionId), true)
+      assert.equal(sm.listArchivedSessions().sessions.length, 0)
       sm._persistence._writer = real
+    })
+
+    it('a session closed while its restored state is being saved stays in the archive', { timeout: 5000 }, async () => {
+      makeSm()
+      const { row } = await archived({ provider: 'test-restore-dead-start' })
+      const real = sm._persistence._writer
+      const entered = Promise.withResolvers()
+      const gate = Promise.withResolvers()
+      let first = true
+      sm._persistence._writer = request => {
+        const ack = real(request)
+        if (!request.durable || !first) return ack
+        first = false
+        entered.resolve()
+        return gate.promise.then(() => ack)
+      }
+      const restoring = sm.restoreArchivedSession(row.archiveId, 'native')
+      await entered.promise
+      const [id, entry] = [...sm._sessions][0]
+      sm.destroySession(id)
+      entry.session._reject(new Error('closed'))
+      gate.resolve()
+      assert.equal((await restoring).ok, false)
+      await sm.whenArchiveIdle()
+      assert.equal(sm._sessions.size, 0)
+      assert.ok(sm.listArchivedSessions().sessions.some(r => r.archiveId === row.archiveId), 'its record is never released without another owner')
+      sm._persistence._writer = real
+    })
+
+    it('a failed start, a retry and a close end with exactly one archive row', { timeout: 5000 }, async () => {
+      makeSm()
+      const { row } = await archived({ provider: 'test-restore-dead-start' })
+      const settle = async (act, outcome) => {
+        const before = new Set([...sm._sessions.values()])
+        const done = act()
+        let entry
+        while (!(entry = [...sm._sessions.values()].find(e => !before.has(e)))) await new Promise(resolve => setImmediate(resolve))
+        outcome(entry.session)
+        return done
+      }
+      const failed = await settle(() => sm.restoreArchivedSession(row.archiveId, 'native'), s => s._reject(new Error('start failed')))
+      assert.equal(failed.ok, false)
+      assert.equal(sm.listArchivedSessions().sessions.length, 0)
+      const retried = await settle(() => sm.retryFailedRestore(row.sessionId), s => s._resolve())
+      assert.equal(retried.ok, true)
+      sm.destroySession(row.sessionId)
+      await sm.whenArchiveIdle()
+      assert.equal(sm.listArchivedSessions().sessions.length, 1)
     })
 
     it('never reports a write as confirmed durable once destroyAll() has run (serializeState writes nothing then)', async () => {

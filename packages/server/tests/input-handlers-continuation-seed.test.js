@@ -172,6 +172,23 @@ describe('continuation seed on the first input (#8866)', () => {
     assert.equal(pending(), false)
   })
 
+  for (const seedOwed of [true, false]) {
+    it(`a legacy client's question is in the history before the provider's first answer (${seedOwed ? 'with' : 'without'} a transcript owed)`, async () => {
+      client.clientCapabilities = new Set()
+      if (!seedOwed) mgr._continuationSeeds.delete('s1')
+      let questionsAtAnswer = null
+      session.sendMessage = (text, attachments, opts) => {
+        opts.onInputAdmission?.(admission)
+        return Promise.resolve().then(() => {
+          questionsAtAnswer = mgr.getHistory('s1').filter((e) => e.messageType === 'user_input').map((e) => e.content)
+        })
+      }
+      await send('asked first')
+      assert.deepEqual(questionsAtAnswer, ['asked first'])
+      assert.equal(mgr.getHistory('s1').filter((e) => e.messageType === 'user_input').length, 1, 'recorded once')
+    })
+  }
+
   it('a legacy client whose input is DEFINITELY rejected keeps the seed pending', async () => {
     client = { id: 'c1', activeSessionId: 's1', clientCapabilities: new Set() }
     admission = { status: 'rejected', delivery: 'not_dispatched', reason: 'busy' }

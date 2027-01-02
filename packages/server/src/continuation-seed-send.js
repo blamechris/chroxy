@@ -98,6 +98,8 @@ export function thrownBeforeDispatch(err) {
  * @param {boolean} [args.plainIfUnclaimable] - a seed that cannot be claimed (now, or at
  *   a queued item's flush) sends the text without it instead of refusing the input.
  * @param {() => boolean} [args.canDispatch] - rechecks caller admission after preparation.
+ * @param {() => void} [args.onSent] - runs as soon as `sendMessage` returns, before the
+ *   provider can answer: the caller's own await resumes later than that. Must not throw.
  * @returns {Promise<{ refused: object } | { result: any }> | { refused: object } | { result: any }} `refused`: nothing was sent, and the
  *   value is the retry-safe rejection (never with `plainIfUnclaimable`). Otherwise
  *   `result` is what `sendMessage` returned.
@@ -120,7 +122,7 @@ export function sendWithContinuationSeed(args) {
 function prepareSeedSend({
   sessionManager: sm, sessionId, session, text, buildText = withSeedContext(text),
   attachments = [], sendOptions = {}, plainIfUnclaimable = false, canDispatch = null,
-  stopGeneration = session._inputStopGen, queuedInLane = false, releaseLane,
+  stopGeneration = session._inputStopGen, queuedInLane = false, releaseLane, onSent = null,
 }) {
   let plainPrompt
   try { plainPrompt = buildText(null) } catch (err) { throw notDispatched(err) }
@@ -134,8 +136,11 @@ function prepareSeedSend({
   if (!notStopped() || (queuedInLane && !allowed())) return { refused: cancelledAdmission() }
   if (!sm?.claimContinuationSeed || sm.hasContinuationSeed?.(sessionId) === false) {
     if (session._inputLane) session._inputLane.preparing = false
-    try { return { result: observe(session.sendMessage(plainPrompt, attachments, sendOptions)) } }
-    finally { releaseLane?.() }
+    try {
+      const result = observe(session.sendMessage(plainPrompt, attachments, sendOptions))
+      onSent?.()
+      return { result }
+    } finally { releaseLane?.() }
   }
 
   let heldClaim = null
@@ -212,6 +217,7 @@ function prepareSeedSend({
       // A refusal can start an awaited release synchronously inside sendMessage.
       // Observe its returned promise before waiting for that release, even with no claim.
       observe(result)
+      onSent?.()
       if (heldClaim !== firstClaim && settlementConsumed !== false) releaseLane?.()
       if (firstClaim && heldClaim === firstClaim) {
         const settleFirst = () => heldClaim === firstClaim ? settle(false) : settlement

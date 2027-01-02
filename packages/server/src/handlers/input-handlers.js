@@ -1355,6 +1355,7 @@ async function handleInput(ws, client, msg, ctx) {
     releaseInputRequest(ctx, inputRecord)
   }
   let sent
+  let recordError = null
   try {
     sent = await sendWithContinuationSeed({
       sessionManager: sm,
@@ -1368,6 +1369,13 @@ async function handleInput(ws, client, msg, ctx) {
         return !entry.session.isRunning || !primary || primary === client.id
       },
       attachments,
+      // Older clients have no correlated admission contract. Preserve their
+      // established fire-and-forget history, primary, and peer-echo behavior, and
+      // record the question before the provider can answer it.
+      onSent: () => {
+        if (inputRecord) return
+        try { commitForwardedEffects() } catch (err) { recordError = err }
+      },
       sendOptions: {
         isVoice: !!msg.isVoice,
         clientMessageId: messageId,
@@ -1434,11 +1442,7 @@ async function handleInput(ws, client, msg, ctx) {
       message: 'The provider has not confirmed admission yet. The server will not retry automatically.',
     })
   }
-
-  // Older clients have no correlated admission contract. Preserve their
-  // established fire-and-forget history, primary, and peer-echo behavior.
-  //
-  if (!inputRecord) commitForwardedEffects()
+  if (recordError) throw recordError
 }
 
 function handleInterrupt(ws, client, msg, ctx) {

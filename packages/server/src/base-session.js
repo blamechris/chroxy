@@ -1256,6 +1256,12 @@ export class BaseSession extends EventEmitter {
     return this._dequeuesInFlight > 0 || this._inputLane?.preparing === true
   }
 
+  /** Inputs accepted but not yet handed to `sendMessage`, a dequeued item excepted. */
+  get preparingInputCount() {
+    const lane = this._inputLane
+    return (lane?.pending.length ?? 0) + (lane?.preparing && this._dequeuesInFlight === 0 ? 1 : 0)
+  }
+
   _resumeInputDrain() {
     if (this._destroying || this._hasTurnInFlight() || this.hasDequeueInFlight) return
     if (typeof this._drainQueueOnReady === 'function') this._drainQueueOnReady()
@@ -1415,7 +1421,8 @@ export class BaseSession extends EventEmitter {
    *
    *   - `turn_active`        a turn is in flight (`_hasTurnInFlight`)
    *   - `queued_prompts`     prompts wait in the outgoing queue, or one has left
-   *                          it and its send has not begun (`hasDequeueInFlight`)
+   *                          it and its send has not begun (`hasDequeueInFlight`), or
+   *                          an input is being prepared (`preparingInputCount`)
    *   - `pending_permission` an approval is waiting (`getPendingPermissionIds`)
    *   - `pending_question`   an AskUserQuestion is waiting (`getPendingQuestions`)
    *   - `active_agents`      subagents are running (`getActiveAgents`)
@@ -1437,7 +1444,7 @@ export class BaseSession extends EventEmitter {
     if (this._destroying) blockers.push({ code: 'destroying' })
     if (!this._processReady) blockers.push({ code: 'not_ready' })
     if (this._hasTurnInFlight()) blockers.push({ code: 'turn_active' })
-    const queued = this._outgoingQueue.length + this._dequeuesInFlight + this._extraQueuedPromptCount()
+    const queued = this._outgoingQueue.length + this._dequeuesInFlight + this.preparingInputCount + this._extraQueuedPromptCount()
     if (queued > 0) blockers.push({ code: 'queued_prompts', detail: { count: queued } })
     const permissionIds = this.getPendingPermissionIds()
     if (permissionIds.length > 0) {

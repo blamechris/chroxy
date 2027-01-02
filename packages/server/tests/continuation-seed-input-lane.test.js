@@ -296,3 +296,20 @@ it('shutdown keeps a claim whose real TUI send has started but has no dispatch v
   const saved = JSON.parse(readFileSync(h.stateFilePath, 'utf8')).sessions[0]
   assert.equal(saved.continuationSeed.claimed, true, 'a send already handed to the provider remains uncertain')
 })
+
+it('a handoff and a drain both see an input that is still being prepared', { timeout: 5000 }, async t => {
+  const h = fixture(t, CliSession)
+  const gate = h.hold()
+  const sending = h.send('A')
+  const behind = h.send('B')
+  await gate.entered
+  assert.deepEqual(h.manager.getHandoffBlockers('s'), [{ code: 'queued_prompts', detail: { count: 2 } }])
+  assert.equal(h.manager.allIdle(), false)
+  gate.release()
+  await sending
+  await behind
+  await h.network
+  assert.equal(h.session.preparingInputCount, 0)
+  assert.deepEqual(h.manager.getHandoffBlockers('s').map(b => b.code), ['turn_active', 'queued_prompts'])
+  assert.deepEqual(h.manager.getHandoffBlockers('s')[1].detail, { count: 1 })
+})

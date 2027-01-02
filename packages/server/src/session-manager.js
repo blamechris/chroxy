@@ -4386,44 +4386,9 @@ export class SessionManager extends EventEmitter {
    * cycles (#3697).
    */
   destroyAll() {
-    if (this._finalWrite) return this._finalWrite
-    const failedRestoreAction = this._failedRestoreMutation
-    if (failedRestoreAction) {
-      failedRestoreAction.cancelled = true
-      failedRestoreAction.rollback()
-    }
-    for (const entry of this._sessions.values()) cancelInputPreparations(entry.session)
-    this.stopSessionTimeouts()
-    // #8275: the session-less Claude model refresh owns a child `claude` that no
-    // session tracks. Every shutdown path ends here, so cancel it (SIGKILL, and a
-    // latch against a client connecting mid-shutdown) before the process exits.
-    // Fire-and-forget: destroyAll is synchronous and the kill is already sent.
-    stopClaudeModelRefresh().catch(() => {})
-    // #8348: a permission prompt still open at shutdown can never be answered --
-    // its hook is denied and its in-process request is cleared -- and the sessions
-    // are about to be serialized and torn down with their listeners removed, so
-    // nothing later would journal it. Record it as expired NOW, ahead of the final
-    // write below, so a client that reconnects to the restarted daemon is shown
-    // the dropped call instead of finding the card silently gone (or, on a delta
-    // replay, still offering a dead Allow).
-    for (const requestId of [...this._permissionRequests.keys()]) {
-      this.recordPermissionOutcome(requestId, 'expired')
-    }
-    this._persistence.cancelPersist()
-    try {
-      const state = this._buildPersistState()
-      const snapshot = this._persistence.serializeState(state, { durable: true, final: true })
-      this._finalWrite = snapshot.done.then((ack) => {
-        if (ack.result !== 'published' || ack.durabilityUnconfirmed) {
-          log.error(`CRITICAL: final session state write was not confirmed (${ack.error?.message || ack.durabilityUnconfirmed || ack.result})`)
-        }
-        return ack
-      })
-    } catch (err) {
-      log.error(`CRITICAL: failed to serialize session state during shutdown: ${err?.stack || err}`)
-      this._finalWrite = Promise.resolve({ result: 'failed', error: err })
-      this._persistence.destroy()
-    }
+    // Called again: the final state is already on its way, so never write it twice,
+    // but finish a teardown that an earlier call left incomplete.
+    if (!this._finalWrite) this._beginFinalWrite()
     this._destroying = true
     for (const [sessionId, entry] of this._sessions) {
       entry.session.removeAllListeners()
@@ -4476,6 +4441,47 @@ export class SessionManager extends EventEmitter {
     // #5554: persist any pending usage records on shutdown (best-effort).
     try { this.skillsUsageRecorder?.flush() } catch { /* non-fatal */ }
     return this._finalWrite
+  }
+
+  /** Freeze the sessions and hand their state to the writer, once. */
+  _beginFinalWrite() {
+    const failedRestoreAction = this._failedRestoreMutation
+    if (failedRestoreAction) {
+      failedRestoreAction.cancelled = true
+      failedRestoreAction.rollback()
+    }
+    for (const entry of this._sessions.values()) cancelInputPreparations(entry.session)
+    this.stopSessionTimeouts()
+    // #8275: the session-less Claude model refresh owns a child `claude` that no
+    // session tracks. Every shutdown path ends here, so cancel it (SIGKILL, and a
+    // latch against a client connecting mid-shutdown) before the process exits.
+    // Fire-and-forget: destroyAll is synchronous and the kill is already sent.
+    stopClaudeModelRefresh().catch(() => {})
+    // #8348: a permission prompt still open at shutdown can never be answered --
+    // its hook is denied and its in-process request is cleared -- and the sessions
+    // are about to be serialized and torn down with their listeners removed, so
+    // nothing later would journal it. Record it as expired NOW, ahead of the final
+    // write below, so a client that reconnects to the restarted daemon is shown
+    // the dropped call instead of finding the card silently gone (or, on a delta
+    // replay, still offering a dead Allow).
+    for (const requestId of [...this._permissionRequests.keys()]) {
+      this.recordPermissionOutcome(requestId, 'expired')
+    }
+    this._persistence.cancelPersist()
+    try {
+      const state = this._buildPersistState()
+      const snapshot = this._persistence.serializeState(state, { durable: true, final: true })
+      this._finalWrite = snapshot.done.then((ack) => {
+        if (ack.result !== 'published' || ack.durabilityUnconfirmed) {
+          log.error(`CRITICAL: final session state write was not confirmed (${ack.error?.message || ack.durabilityUnconfirmed || ack.result})`)
+        }
+        return ack
+      })
+    } catch (err) {
+      log.error(`CRITICAL: failed to serialize session state during shutdown: ${err?.stack || err}`)
+      this._finalWrite = Promise.resolve({ result: 'failed', error: err })
+      this._persistence.destroy()
+    }
   }
 
   /**
@@ -6532,17 +6538,16 @@ export class SessionManager extends EventEmitter {
           const balance = Number.isFinite(saved.sessionBudget?.cost) ? saved.sessionBudget.cost : saved.cumulativeUsage?.costUsd
           this._costBudget.restoreSessionBalance(restoredId, balance)
           const flushed = await this._flushPersistConfirmedDurable(restoredId)
-          // Once the transfer is saved, provider settlement owns archive release,
-          // even if the requesting client loses authority before the response.
-          awaitStart.archiveTransfer = flushed ? archiveId : null
-          const transfer = awaitStart
-          void (transfer.startSettled ?? transfer.settled).then(result => {
-            if (result.ok && !result.pending && transfer.archiveTransfer && this._sessions.get(restoredId) === entry && !entry?._destroying) {
-              const released = this._sessionArchive.release(transfer.archiveTransfer)
-              if (released !== 'released') log.warn(`Restored archived session ${restoredId} but its archive record was not released (${released})`)
-              transfer.archiveTransfer = null
-            }
-          })
+          // Only a conversation that is on disk, and still live or parked after the
+          // write, may take the archive copy with it. One closed during the write may
+          // have been archived as a duplicate of this very record. Release before the
+          // authority check, so a lost authority never leaves two copies.
+          if (flushed && this._findConversationOwner(saved)) {
+            const released = this._sessionArchive.release(archiveId)
+            if (released !== 'released') log.warn(`Restored archived session ${restoredId} but its archive record was not released (${released})`)
+          } else {
+            log.warn(`Restored archived session ${restoredId} but ${flushed ? 'it closed while its state was being saved' : 'state could not be saved'}; keeping its archive record`)
+          }
           assertAuthorized(isAuthorized)
         } catch (err) {
           log.error(`Archive restore failed for ${JSON.stringify(String(saved.name))}: ${err?.message || err}`)
@@ -7150,7 +7155,7 @@ export class SessionManager extends EventEmitter {
    */
   allIdle() {
     for (const [, entry] of this._sessions) {
-      if (entry.session.isRunning) return false
+      if (entry.session.isRunning || entry.session.preparingInputCount > 0) return false
     }
     return true
   }
