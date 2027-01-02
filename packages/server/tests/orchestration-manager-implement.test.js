@@ -499,7 +499,358 @@ function attemptHarness(t, decide, gitOpts = {}, roles = ROLES_CODEX, config = {
     return settled
   }
   const calls = (name) => gitOps.calls.filter((c) => c.name === name).map((c) => c.arg)
-  return { mgr, sm, gitOps, record, start, calls }
+  return { mgr, sm, gitOps, record, start, calls, driver, ledger }
+}
+
+// Hold a real TurnDriver turn at the fake session. The second subtask, when
+// present, opens the same unsupported-handoff gate a user can fail the run at.
+function heldAuditTurn(t, kind, withGate = false) {
+  const entered = Promise.withResolvers()
+  const decide = implementDecider('audit')
+  const h = attemptHarness(t, turn => {
+    if (turn.kind === kind) { entered.resolve(); return null }
+    const reply = decide(turn)
+    if (withGate && turn.kind === 'epic_plan') {
+      reply.subtasks.push({ title: 'B', goal: 'implement', role: 'implement' })
+    }
+    return reply
+  })
+  h.gitOps.requiresHostGit = true
+  const usage = []
+  h.ledger.recordTurnUsage = (_, entry) => usage.push(entry)
+  const reply = (sessionId, text) => {
+    h.sm.emit('session_event', { sessionId, event: 'stream_delta', data: { messageId: 'held', delta: text } })
+    h.sm.emit('session_event', { sessionId, event: 'result', data: { cost: 0.37, usage: { input_tokens: 7 } } })
+  }
+  return { ...h, entered: entered.promise, usage, reply }
+}
+
+for (const [terminal, kind, role] of [
+  ['failed', 'plan_of_attack', 'worker.audit'],
+  ['cancelled', 'poa_review', 'architect.review'],
+]) {
+  test(`late decision: ${terminal} charges ${role} once without a repair`, async t => {
+    const h = heldAuditTurn(t, kind, true)
+    const { payload: { runId, gate } } = await h.start()
+    assert.equal(gate.handoffUnsupported, true)
+    await h.entered
+    const { session, sessionId } = h.sm.created[role === 'worker.audit' ? 1 : 0]
+    const sends = session.sends.length
+    assert.equal(session.lastKind, kind)
+    // A failed best-effort release can leave the old session addressable.
+    // The manager must not rely on a missing session to suppress repairs.
+    const destroy = h.sm.destroySession.bind(h.sm)
+    h.sm.destroySession = id => {
+      if (id === sessionId) throw new Error('synthetic release failure')
+      destroy(id)
+    }
+    if (terminal === 'failed') await h.mgr.resolveGate(runId, gate.gateId, { decision: 'reject' })
+    else await h.mgr.runAction(runId, 'cancel')
+    assert.equal(h.record.status, terminal)
+    const seq = h.record.lastSeq
+    h.reply(sessionId, 'missing decision')
+    await new Promise(setImmediate)
+    assert.equal(session.sends.length, sends, 'no repair on a retired run')
+    const charged = h.usage.filter(entry => entry.data.cost === 0.37)
+    assert.equal(charged.length, 1)
+    assert.equal(charged[0].role, role)
+    assert.equal(charged[0].sessionId, sessionId)
+    assert.equal(charged[0].subtaskId, role === 'worker.audit' ? h.record.subtasks[0].subtaskId : null)
+    assert.equal(h.record.lastSeq, seq)
+  })
+}
+
+test('late decision: a valid review settled just before Cancel keeps its charge but cannot redelegate', async t => {
+  const h = heldAuditTurn(t, 'result_review')
+  const reviews = []
+  h.ledger.recordCommitteeReview = (_, __, entry) => reviews.push(entry.phase)
+  const { runId } = h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+  await h.entered
+  h.reply(h.sm.created[0].sessionId, fenced({ kind: 'result_review', verdict: 'redelegate' }))
+  await h.mgr.runAction(runId, 'cancel')
+  await new Promise(setImmediate)
+  assert.deepEqual(h.usage.filter(e => e.turnLabel === 'result_review').map(e => e.role), ['architect.review'])
+  assert.deepEqual(reviews, ['plan'])
+  assert.equal(h.sm.created.length, 2)
+  assert.equal(h.record.status, 'cancelled')
+})
+
+test('late decision: a queued repair loses admission when its run ends', async t => {
+  const h = heldAuditTurn(t, 'plan_of_attack')
+  const { runId } = h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+  await h.entered
+  const { sessionId, session } = h.sm.created[1]
+  const queued = Promise.withResolvers()
+  session.sendMessage = (_, __, opts) => { queued.resolve(opts.admitAtFlush ?? (() => true)) }
+  h.reply(sessionId, 'missing decision')
+  const admit = await queued.promise
+  assert.equal(admit(), true)
+  await h.mgr.runAction(runId, 'cancel')
+  assert.equal(admit(), false)
+  assert.deepEqual(h.usage.filter(e => e.turnLabel === 'poa').map(e => e.data.cost), [0.37])
+})
+
+test('late decision: a live audit can repair, account both attempts and complete', async t => {
+  const decide = implementDecider('audit')
+  const h = attemptHarness(t, turn => turn.kind === 'poa_review' && turn.n === 1 ? 'invalid' : decide(turn))
+  const usage = []
+  h.ledger.recordTurnUsage = (_, entry) => usage.push(entry)
+  const reports = []
+  h.ledger.writeReport = (_, report) => reports.push(report)
+  assert.equal((await h.start()).event, 'run_completed')
+  assert.equal(h.sm.created[0].session.kindCalls.poa_review, 2)
+  assert.deepEqual(usage.filter(e => e.turnLabel === 'poa_review').map(e => e.role), ['architect.review', 'architect.review'])
+  assert.equal(reports.length, 1)
+  assert.match(reports[0].markdown, /# Done/)
+})
+
+for (const boundary of ['result', 'architect release']) {
+  test(`late decision: disposal at synthesis ${boundary} prevents report and completion`, async t => {
+    const h = heldAuditTurn(t, 'synthesis')
+    const events = []
+    h.ledger.writeReport = () => events.push('report')
+    h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+    await h.entered
+    assert.equal(h.record.status, 'synthesizing')
+    const { sessionId } = h.sm.created[0]
+    const seq = h.record.lastSeq
+    const dispose = () => {
+      for (const name of ['run_delta', 'run_completed', 'run_failed']) h.mgr.on(name, () => events.push(name))
+      const drained = h.mgr.dispose()
+      h.driver.dispose()
+      return drained
+    }
+    const released = Promise.withResolvers()
+    if (boundary === 'architect release') {
+      const destroy = h.sm.destroySession.bind(h.sm)
+      h.sm.destroySession = id => { destroy(id); released.resolve(dispose()) }
+    }
+    h.reply(sessionId, fenced({ kind: 'synthesis', reportMarkdown: '# Late' }))
+    if (boundary === 'result') await dispose()
+    else await released.promise
+    await new Promise(setImmediate)
+    assert.deepEqual(h.usage.filter(e => e.turnLabel === 'synthesis').map(e => e.data.cost), [0.37])
+    assert.deepEqual(events, [])
+    assert.equal(h.record.lastSeq, seq)
+    assert.equal(h.record.status, 'synthesizing')
+    assert.ok(!h.mgr.getRunSnapshot(h.record.runId).run.report)
+  })
+}
+
+test('late decision: a delayed synthesis continuation cannot touch the ledger after disposal drains', async t => {
+  const h = heldAuditTurn(t, 'synthesis')
+  const held = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const drive = h.driver.driveTurn.bind(h.driver)
+  h.driver.driveTurn = async (...args) => {
+    const result = await drive(...args)
+    if (args[2].label === 'synthesis') { held.resolve(); await resume.promise }
+    return result
+  }
+  h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+  await h.entered
+  h.reply(h.sm.created[0].sessionId, fenced({ kind: 'synthesis', reportMarkdown: '# Late' }))
+  await held.promise
+  const drained = h.mgr.dispose()
+  h.driver.dispose()
+  await drained
+  const calls = []
+  for (const method of ['recordTurnUsage', 'getRun', 'setStatus', 'writeReport']) {
+    h.ledger[method] = () => calls.push(method)
+  }
+  resume.resolve()
+  await new Promise(setImmediate)
+  assert.deepEqual(calls, [])
+})
+
+test('late decision: disposal does not wait for held synthetic branch setup', async t => {
+  const h = attemptHarness(t, implementDecider())
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  h.gitOps.branchExists = () => { entered.resolve(); return resume.promise }
+  h.mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+  await entered.promise
+  const drained = h.mgr.dispose()
+  h.driver.dispose()
+  await drained
+  const seq = h.record.lastSeq
+  resume.resolve({ exists: false })
+  await new Promise(setImmediate)
+  assert.equal(h.record.lastSeq, seq)
+  assert.deepEqual(h.calls('createBranch'), [])
+})
+
+// Pause exactly one fake operation after it records entry. A second call
+// (e.g. the cancelling owner's release) must not wait on the first.
+function holdOperation(target, method, occurrence = 1) {
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const original = target[method].bind(target)
+  target[method] = async (...args) => {
+    const result = await original(...args)
+    if (--occurrence === 0) {
+      entered.resolve()
+      await resume.promise
+    }
+    return result
+  }
+  return { entered: entered.promise, resume }
+}
+
+for (const [step, outcome] of [
+  ['createIntegrationWorktree', 'success'],
+  ['mergeNoFf', 'success'],
+  ['mergeNoFf', 'conflict'],
+  ['mergeNoFf', 'rejection'],
+  ['abortMerge', 'conflict'],
+]) {
+  test(`late integration: cancellation during ${step} (${outcome}) leaves no follow-up work`, async t => {
+    const decide = implementDecider()
+    const h = attemptHarness(t, turn => {
+      const reply = decide(turn)
+      // A second accepted worker waits behind the same merge lock.
+      if (turn.kind === 'epic_plan') reply.subtasks.push({ title: 'B', goal: 'second', role: 'implement' })
+      return reply
+    }, { conflict: outcome === 'conflict' }, ROLES_CODEX, { maxParallelWorkers: 2 })
+    const held = holdOperation(h.gitOps, step)
+    const { runId } = h.mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+    const run = h.mgr._runs.get(runId)
+    await held.entered
+    await new Promise(setImmediate)
+    assert.deepEqual(h.record.subtasks.map(s => s.status), ['merging', 'merging'])
+    assert.equal(h.calls(step).length, 1)
+    const integration = run.integration
+    const chain = run.mergeChain
+    await h.mgr.runAction(runId, 'cancel')
+    assert.equal(h.record.status, 'cancelled')
+    const seq = h.record.lastSeq
+    const events = []
+    for (const name of ['gate_opened', 'run_delta', 'run_completed', 'run_failed']) h.mgr.on(name, () => events.push(name))
+    if (outcome === 'rejection') held.resume.reject(new Error('synthetic failure'))
+    else held.resume.resolve()
+    await chain
+    assert.deepEqual(run.results, [])
+    assert.deepEqual(integration?.merged ?? [], [])
+    if (!integration) assert.equal(run.integration, null, 'a late folder cannot be adopted')
+    assert.equal(h.calls('createIntegrationWorktree').length, 1)
+    assert.equal(h.calls('mergeNoFf').length, step === 'createIntegrationWorktree' ? 0 : 1)
+    assert.equal(h.calls('abortMerge').length, step === 'abortMerge' ? 1 : 0)
+    assert.deepEqual(h.calls('removeWorktree'), [], 'do not race the outstanding operation')
+    assert.deepEqual(h.calls('pruneWorktrees'), [])
+    assert.deepEqual(events, [])
+    assert.equal(h.record.lastSeq, seq)
+    assert.equal(h.record.status, 'cancelled')
+    assert.deepEqual(h.sm.listSessions(), [])
+  })
+}
+
+for (const [occurrence, stage] of [[1, 'review preparation'], [2, 'worker release']]) {
+  test(`late integration: cancelling during ${stage} stops admission before the lock`, async t => {
+    const h = attemptHarness(t, implementDecider())
+    const held = holdOperation(h.gitOps, 'autoCommit', occurrence)
+    const destroys = t.mock.method(h.sm, 'destroySession')
+    const { runId } = h.mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+    await held.entered
+    const run = h.mgr._runs.get(runId)
+    const chain = run.mergeChain
+    await h.mgr.runAction(runId, 'cancel')
+    const seq = h.record.lastSeq
+    held.resume.resolve()
+    await new Promise(setImmediate)
+    assert.equal(h.calls('computeCappedDiff').length, occurrence - 1)
+    assert.equal(destroys.mock.callCount(), 2, 'one release for the architect and one for its worker')
+    assert.equal(run.mergeChain, chain)
+    assert.deepEqual(h.calls('createIntegrationWorktree'), [])
+    assert.equal(h.record.lastSeq, seq)
+    assert.equal(h.record.status, 'cancelled')
+  })
+}
+
+for (const phase of ['plan', 'result']) {
+  test(`late integration: cancellation at ${phase} review stops the approved next step`, async t => {
+    const h = attemptHarness(t, implementDecider())
+    const cancelled = Promise.withResolvers()
+    h.ledger.recordCommitteeReview = (id, _, entry) => {
+      if (entry.phase === phase) cancelled.resolve(h.mgr.runAction(id, 'cancel'))
+    }
+    h.mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+    await cancelled.promise
+    await new Promise(setImmediate)
+    assert.equal(h.record.subtasks[0].status, phase === 'plan' ? 'poa_review' : 'result_review')
+    assert.equal(h.record.status, 'cancelled')
+    assert.deepEqual(h.calls('createIntegrationWorktree'), [])
+    assert.equal(h.calls('autoCommit').length, phase === 'plan' ? 1 : 2)
+  })
+}
+
+for (const action of ['cancel', 'dispose']) {
+  test(`late integration: ${action} during synthesis cleanup cannot repeat or extend teardown`, async t => {
+    const h = attemptHarness(t, implementDecider())
+    const held = holdOperation(h.gitOps, 'removeWorktree')
+    const { runId } = h.mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+    await held.entered
+    assert.equal(h.record.status, 'synthesizing')
+    if (action === 'cancel') await h.mgr.runAction(runId, 'cancel')
+    else {
+      const drained = h.mgr.dispose()
+      h.driver.dispose()
+      await drained
+    }
+    const seq = h.record.lastSeq
+    held.resume.resolve()
+    await new Promise(setImmediate)
+    assert.equal(h.calls('removeWorktree').length, 1)
+    assert.deepEqual(h.calls('pruneWorktrees'), [])
+    assert.equal(h.record.lastSeq, seq)
+    assert.equal(h.record.status, action === 'cancel' ? 'cancelled' : 'synthesizing')
+  })
+}
+
+for (const action of ['cancel', 'fail']) {
+  test(`late integration: disposal during ${action} cleanup prevents late events and ledger writes`, async t => {
+    const h = attemptHarness(t, implementDecider(), { conflict: true })
+    const held = holdOperation(h.gitOps, 'removeWorktree')
+    const { payload: { runId, gate } } = await h.start()
+    const ending = action === 'cancel'
+      ? h.mgr.runAction(runId, 'cancel')
+      : h.mgr.resolveGate(runId, gate.gateId, { decision: 'reject' })
+    await held.entered
+    const drained = h.mgr.dispose()
+    h.driver.dispose()
+    await drained
+    const late = []
+    for (const name of ['run_cancelled', 'run_failed', 'run_delta']) h.mgr.on(name, () => late.push(name))
+    for (const name of ['getRun', 'setStatus']) h.ledger[name] = () => { late.push(name) }
+    held.resume.resolve()
+    await ending
+    assert.deepEqual(late, [])
+    assert.equal(h.calls('removeWorktree').length, 1)
+    assert.deepEqual(h.calls('pruneWorktrees'), [])
+  })
+}
+
+for (const conflict of [false, true]) {
+  test(`late integration: a live capable handoff still ${conflict ? 'aborts and escalates' : 'completes'}`, async t => {
+    const h = attemptHarness(t, implementDecider(), { conflict })
+    const { event, payload } = await h.start()
+    assert.equal(h.calls('mergeNoFf').length, 1)
+    assert.equal(h.calls('abortMerge').length, conflict ? 1 : 0)
+    assert.equal(event, conflict ? 'gate_opened' : 'run_completed')
+    if (conflict) assert.match(payload.gate.detail, /merge conflict/)
+    assert.equal(h.record.subtasks[0].status, conflict ? 'escalated' : 'done')
+    assert.equal(h.calls('removeWorktree').length, conflict ? 0 : 1)
+  })
+}
+
+for (const step of ['createIntegrationWorktree', 'mergeNoFf']) {
+  test(`late integration: a live ${step} rejection still reaches its gate`, async t => {
+    const h = attemptHarness(t, implementDecider())
+    h.gitOps[step] = async () => { throw new Error('synthetic rejection') }
+    const { event, payload } = await h.start()
+    assert.equal(event, 'gate_opened')
+    assert.match(payload.gate.detail, step === 'mergeNoFf' ? /merge failed/ : /could not create the integration worktree/)
+    assert.deepEqual(h.calls('abortMerge'), [])
+  })
 }
 
 function redelegateOnce(phase) {
