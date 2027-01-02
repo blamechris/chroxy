@@ -483,6 +483,7 @@ function clearAllSessionPendingTrustGrants(
  * - `streamingMessageId`/`isPlanPending`/`planAllowedPrompts` — single
  *   sourced in `@chroxy/store-core` (`TRANSIENT_SESSION_SWEEP_FIELDS`),
  *   shared with the app.
+ * - `tabIdleCheck` — only valid for this connection's background stream.
  * - `pendingEvaluatorClarify` — dashboard-only (#3188); the server re-fires
  *   `evaluator_clarify` on the next user_input cycle if the verdict is
  *   still clarify.
@@ -498,6 +499,7 @@ function clearAllSessionPendingTrustGrants(
  */
 function clearTransientSessionStatePatch(ss: SessionState): Partial<SessionState> {
   const patch: Partial<SessionState> = clearSharedTransientStreamAndPlanState(ss);
+  if (ss.tabIdleCheck !== undefined) patch.tabIdleCheck = undefined;
   if (ss.pendingEvaluatorClarify) patch.pendingEvaluatorClarify = null;
   if (ss.inactivityWarning) patch.inactivityWarning = null;
   if (ss.sessionRole !== null) patch.sessionRole = null;
@@ -6373,7 +6375,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   switchSession: (sessionId: string, options?: { allowUnlisted?: boolean; allowStarting?: boolean }): boolean => {
-    const { socket, activeSessionId, sessionStates, sessions } = get();
+    const { socket, activeSessionId, sessions } = get();
 
     if (sessionId === activeSessionId) return true;
     // #6761 — a pending permission-mode-cycle notice belongs to the session it
@@ -6450,13 +6452,17 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // the old session's in-flight reply apply (see the factory).
     set(createEmptySessionPanels());
 
+    // A send before session_switched can reuse the previous stream ID, so drop
+    // the tab's background idle check before it becomes active.
+    if (get().sessionStates[sessionId]?.tabIdleCheck) updateSession(sessionId, () => ({ tabIdleCheck: undefined }));
+
     // Optimistically switch to cached state + mark notifications for target
     // session as read. #4890 — pre-widget we filtered the target session's
     // alerts out entirely, but the new Slack-style widget needs the entries
     // to persist as acknowledged history; the banners stack filters by
     // `readAt === undefined` at render time so the visual behaviour
     // (banners vanish on switch) is unchanged.
-    const cached = sessionStates[sessionId];
+    const cached = get().sessionStates[sessionId];
     const switchReadStamp = Date.now();
     const filteredNotifications = get().sessionNotifications.map((n) =>
       n.sessionId === sessionId && n.readAt === undefined

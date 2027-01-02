@@ -7364,6 +7364,279 @@ describe('sidebar cost badge: live usage over snapshot (#7801)', () => {
   })
 })
 
+describe('#10421 background tab status', () => {
+  async function withTabs(run: (tabs: {
+    frame: (msg: Record<string, unknown>) => void
+    switchTo: (id: string, acknowledge?: boolean) => void
+    sendInput: () => void
+    rosterIds: () => string[]
+    working: (id?: string) => boolean
+    text: () => string[]
+    notices: () => string[]
+    queries: () => string[]
+  }) => void, supported = true) {
+    const { useConnectionStore: store } = await vi.importActual<typeof import('./store/connection')>('./store/connection')
+    const { _testMessageHandler, resetReplayFlags, clearDeltaBuffers } = await import('./store/message-handler')
+    const initial = store.getState()
+    const sent: { type: string; requestId: string }[] = []
+    const socket = { readyState: WebSocket.OPEN, send: (data: string) => sent.push(JSON.parse(data)) } as unknown as WebSocket
+    vi.useFakeTimers()
+    store.setState({
+      socket, connectionPhase: 'connected', sessions: [], activeSessionId: null, sessionStates: {},
+      serverCapabilities: { sessionRosterRequestIdV1: supported }, sessionNotifications: [],
+      fetchCustomAgents: vi.fn(), fetchSlashCommands: vi.fn(),
+    })
+    _testMessageHandler.setContext({ url: 'wss://example.invalid', token: '', isReconnect: false, silent: false, socket })
+    const frame = (msg: Record<string, unknown>) =>
+      _testMessageHandler.handle(msg.type === 'session_list' ? msg : { sessionId: 'A', ...msg })
+    const switchTo = (id: string, acknowledge = true) => {
+      expect(store.getState().switchSession(id)).toBe(true)
+      expect(sent[sent.length - 1]).toMatchObject({ type: 'switch_session', sessionId: id })
+      if (acknowledge) frame({ type: 'session_switched', sessionId: id })
+    }
+    const view = render(<App />)
+    try {
+      frame(roster())
+      frame({ type: 'session_switched' }) // connect restores A without a switch request
+      run({
+        frame, switchTo,
+        sendInput: () => {
+          expect(store.getState().sendInput('Next task')).toBe('sent')
+          expect(sent[sent.length - 1]).toMatchObject({ type: 'input', sessionId: 'A' })
+          expect(store.getState().sessionStates.A!.streamingMessageId).toBe('m')
+        },
+        rosterIds: () => store.getState().sessions.map(row => row.sessionId),
+        working: (id = 'A') => {
+          const { sessions, sessionStates, activeSessionId } = store.getState()
+          stateOverrides = { connectionPhase: 'connected', sessions, sessionStates, activeSessionId }
+          view.rerender(<App />)
+          const dot = within(screen.getByTestId(`session-tab-${id}`)).getByTestId('status-dot')
+          const busy = dot.classList.contains('status-working')
+          expect(dot).toHaveAttribute('aria-label', expect.stringContaining(busy ? 'Session working' : 'Session idle'))
+          return busy
+        },
+        text: () => store.getState().sessionStates.A!.messages.map(m => m.content),
+        notices: () => store.getState().sessionNotifications.filter(n => n.eventType === 'completed').map(n => n.message),
+        queries: () => sent.filter(m => m.type === 'list_sessions').map(m => m.requestId),
+      })
+      expect(sent.some(m => m.type === 'subscribe_sessions')).toBe(false)
+      expect(sent.some(m => m.type === 'request_full_history')).toBe(false)
+    } finally {
+      view.unmount()
+      clearDeltaBuffers()
+      resetReplayFlags()
+      _testMessageHandler.clearContext()
+      store.setState(initial, true)
+      vi.useRealTimers()
+    }
+  }
+
+  function roster(requestId?: string, busy = false) {
+    return { type: 'session_list', requestId, sessions: ['A', 'B'].map(sessionId => ({
+      sessionId, name: sessionId, provider: 'claude-sdk', cwd: '/project', createdAt: 1, lastActivityAt: Date.now(),
+      isBusy: sessionId === 'A' && busy,
+    })) }
+  }
+
+  function stream(frame: (msg: Record<string, unknown>) => void) {
+    frame({ type: 'session_activity', isBusy: true, lastCost: null })
+    frame({ type: 'stream_start', messageId: 'm' })
+    frame({ type: 'stream_delta', messageId: 'm', delta: 'part' })
+    act(() => { vi.advanceTimersByTime(500) })
+  }
+
+  it.each([false, true])('shows idle without losing text (explicit switch to A: %s)', async explicit => {
+    await withTabs(({ frame, switchTo, working, text, notices, queries }) => {
+      if (explicit) { switchTo('B'); switchTo('A') }
+      stream(frame)
+      switchTo('B')
+      expect(working()).toBe(true)
+      if (explicit) {
+        frame({ type: 'stream_delta', messageId: 'm', delta: ' two' })
+        frame({ type: 'stream_end', messageId: 'm' })
+      }
+      frame({ type: 'session_activity', isBusy: false, lastCost: null })
+      if (explicit) {
+        frame({ type: 'result' })
+        frame({ type: 'agent_idle' })
+      }
+      frame(roster())
+      if (!explicit) {
+        expect(working()).toBe(true) // unsolicited idle does not identify a stream
+        frame({ type: 'session_activity', isBusy: false, lastCost: null })
+        frame(roster(queries()[0]))
+      }
+      expect(working()).toBe(false)
+      expect(queries()).toHaveLength(explicit ? 0 : 1)
+      expect(text()).toEqual([explicit ? 'part two' : 'part'])
+      expect(notices()).toEqual(explicit ? ['Task completed'] : [])
+      switchTo('A')
+      frame({ type: 'history_replay_start', fullHistory: true, latestSeq: 2 })
+      frame({ type: 'message', messageType: 'response', messageId: 'm', content: 'part two', historySeq: 1, timestamp: 1 })
+      frame({ type: 'result', historySeq: 2, replayed: true })
+      frame({ type: 'agent_idle' })
+      frame({ type: 'history_replay_end', latestSeq: 2 })
+      expect(text()).toEqual(['part two'])
+      expect(working()).toBe(false)
+      expect(notices()).toHaveLength(explicit ? 1 : 0)
+    })
+  })
+
+  it('ignores a delayed idle reply across new work, even with a reused message ID', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      const [old] = queries()
+      expect(old).toEqual(expect.any(String))
+      stream(frame)
+      frame({ type: 'session_activity', isBusy: false }) // stale unsolicited idle
+      frame(roster(old))
+      expect(working()).toBe(true)
+      expect(queries()).toHaveLength(2)
+      frame(roster(queries()[1], true))
+      frame(roster(queries()[1])) // duplicate after a busy answer
+      expect(working()).toBe(true)
+    })
+  })
+
+  it('retires confirmed idle when another live delta arrives on the same stream', async () => {
+    await withTabs(({ frame, switchTo, working, queries, text }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      frame(roster(queries()[0]))
+      expect(working()).toBe(false)
+      frame({ type: 'stream_delta', messageId: 'm', delta: ' more' })
+      frame(roster(queries()[0]))
+      act(() => { vi.advanceTimersByTime(500) })
+      expect(text()).toEqual(['part more'])
+      expect(working()).toBe(true)
+    })
+  })
+
+  it('a confirmed idle answer outranks an older busy roster row, until newer work', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      frame(roster(undefined, true))
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false }) // updates the tab, not the roster row
+      expect(working()).toBe(true)
+      frame(roster(queries()[0]))
+      expect(working()).toBe(false)
+      frame(roster(undefined, true))
+      expect(working()).toBe(true)
+    })
+  })
+
+  it('does not reuse a delayed answer after reopening the tab', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      expect(queries()).toHaveLength(1)
+      switchTo('A')
+      switchTo('B')
+      frame(roster(queries()[0]))
+      expect(working()).toBe(true)
+    })
+  })
+
+  it.each([false, true])('rechecks once on an idle roster after a busy answer (still busy: %s)', async stillBusy => {
+    await withTabs(({ frame, switchTo, working, queries, text, notices, rosterIds }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      const [first] = queries()
+      expect(first).toEqual(expect.any(String))
+      frame(roster(first, true))
+      frame(roster('other-request')) // a direct reply is not an idle broadcast
+      expect(queries()).toHaveLength(1)
+      expect(working()).toBe(true)
+      for (let i = 0; i < 5; i++) frame(roster())
+      expect(queries()).toHaveLength(2)
+      const second = queries()[1]
+      expect(second).not.toBe(first)
+      for (const requestId of [first, 'tab-idle-unmatched']) {
+        frame({ type: 'session_list', requestId, sessions: [roster().sessions[0]] })
+        expect(rosterIds()).toEqual(['A', 'B'])
+        expect(working()).toBe(true)
+      }
+      frame(roster(second, stillBusy))
+      for (let i = 0; i < 5; i++) frame(roster())
+      expect(queries()).toHaveLength(2)
+      expect(working()).toBe(stillBusy)
+      expect(text()).toEqual(['part'])
+      expect(notices()).toEqual([])
+    })
+  })
+
+  it('can confirm a busy-to-idle roster transition without a result or idle broadcast', async () => {
+    await withTabs(({ frame, switchTo, working, queries, text, notices }) => {
+      stream(frame)
+      switchTo('B')
+      frame(roster(undefined, true))
+      frame(roster())
+      expect(queries()).toHaveLength(1)
+      expect(working()).toBe(true)
+      frame(roster(queries()[0]))
+      expect(working()).toBe(false)
+      expect(text()).toEqual(['part'])
+      expect(notices()).toEqual([])
+    })
+  })
+
+  it.each([false, true])('shares one query across idle rows and checks each stream (new delta: %s)', async newDelta => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      const list = roster()
+      list.sessions.push({ ...list.sessions[0]!, sessionId: 'C', name: 'C' })
+      frame(list)
+      stream(frame)
+      switchTo('B')
+      stream(msg => frame({ ...msg, sessionId: 'C' }))
+      frame(list)
+      expect(queries()).toHaveLength(1)
+      expect(working()).toBe(true)
+      expect(working('C')).toBe(true)
+      if (newDelta) frame({ type: 'stream_delta', sessionId: 'C', messageId: 'm', delta: ' more' })
+      frame({ ...list, requestId: queries()[0] })
+      expect(working()).toBe(false)
+      expect(working('C')).toBe(newDelta)
+    })
+  })
+
+  it.each([false, true])('retires idle on optimistic switch before a send and delayed echoes (confirmed: %s)', async confirmed => {
+    await withTabs(({ frame, switchTo, sendInput, working, queries, rosterIds, text, notices }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      const [old] = queries()
+      expect(old).toEqual(expect.any(String))
+      if (confirmed) frame(roster(old))
+      expect(working()).toBe(!confirmed)
+      switchTo('A', false)
+      sendInput()
+      switchTo('B', false)
+      frame({ type: 'session_list', requestId: old, sessions: [roster().sessions[0]] })
+      expect(rosterIds()).toEqual(['A', 'B'])
+      expect(working()).toBe(true)
+      expect(text()).toEqual(['part', 'Next task'])
+      expect(notices()).toEqual([])
+    })
+  })
+
+  it('keeps the stream indicator when the server cannot correlate roster replies', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      frame(roster())
+      expect(queries()).toEqual([])
+      expect(working()).toBe(true)
+    }, false)
+  })
+})
+
 // #8706 — a `session_status` push lands only in sessionStates[id]; the list row
 // is unchanged until the next session_list. The rings and the header strip must
 // follow the pushed status at the App level (the store here is the static mock,
