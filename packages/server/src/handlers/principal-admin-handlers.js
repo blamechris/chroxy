@@ -8,8 +8,8 @@
  * a principal are all refused, and every other gate in this module sits behind that one.
  * The daemon is the only writer of the principal store; the CLI asks the daemon.
  *
- * `grant` REFUSES ("agent principals not yet enabled") until the audit writer and kill
- * switch land (§12 landing order). There is no mint path behind the refusal.
+ * `grant` REFUSES ("agent principals not yet enabled") throughout the observe groundwork
+ * (§12). There is no mint path behind the refusal.
  *
  * `revoke` and `disable` follow the §10.2 order: flip in memory, persist durably (file
  * fsync, rename, directory fsync), acknowledge, then end the affected principals'

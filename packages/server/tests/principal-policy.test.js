@@ -176,7 +176,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
   function callHandler(type, client, ctxOpts) {
     const { ctx, sent, calls } = plainCtx({ sessions: SESSIONS, ...ctxOpts })
     const { lines } = captureLogs(() => REAL_HANDLERS[type]({}, client, FIXTURES[type].msg, ctx))
-    return { sent, calls, reasonLines: lines.filter((l) => l.includes('refused message type')) }
+    return { sent, calls, reasonLines: lines.filter((l) => l.includes('"action":"request"')) }
   }
 
   it('has a fixture for every allowed type (so none can be skipped); the observe journal types are covered below', () => {
@@ -198,7 +198,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent[0].code, 'scope_denied')
         assert.deepEqual(calls, [], 'no host-side effect')
         assert.equal(reasonLines.length, 1)
-        assert.ok(reasonLines[0].includes('(scope)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"scope"'), reasonLines[0])
       })
 
       it(`${type}: a granted principal with no lease is refused by the handler (principalMaySee: lease_required)`, () => {
@@ -206,7 +206,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent.length, 1)
         assert.equal(sent[0].code, 'scope_denied')
         assert.deepEqual(calls, [])
-        assert.ok(reasonLines[0].includes('(lease_required)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"lease_required"'), reasonLines[0])
       })
 
       it(`${type}: even a granted, leased principal never reaches the host path in S2`, () => {
@@ -214,7 +214,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent.length, 1)
         assert.equal(sent[0].code, 'scope_denied')
         assert.deepEqual(calls, [])
-        assert.ok(reasonLines[0].includes('(not_available)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"not_available"'), reasonLines[0])
       })
 
       it(`${type}: the target is the explicit sessionId, never the active session`, () => {
@@ -227,7 +227,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         const { lines } = captureLogs(() => REAL_HANDLERS[type]({}, client, msg, ctx))
         assert.equal(sent.length, 1)
         assert.deepEqual(calls, [])
-        assert.ok(lines.some((l) => l.includes('(scope)')), 'a missing sessionId is not granted')
+        assert.ok(lines.some((l) => l.includes('"reason":"scope"')), 'a missing sessionId is not granted')
       })
     } else {
       it(`${type}: refused by the handler for a principal, before the bound refusal, with no host effect`, () => {
@@ -236,7 +236,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent[0].code, 'scope_denied')
         assert.equal('boundSessionId' in sent[0], false, 'must not be the bound refusal')
         assert.deepEqual(calls, [])
-        assert.ok(reasonLines[0].includes('(not_available)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"not_available"'), reasonLines[0])
       })
     }
   }
@@ -358,16 +358,17 @@ describe('refusePrincipalMessage / dispatchPolicyFor', () => {
       run(principalClient(), { type: 'terminal_input', sessionId: 'sess-1', data: secret, requestId: secret })
       run(principalClient(), { type: 'input', sessionId: 'sess-1', data: secret, smuggled: secret })
     })
-    const mine = lines.filter((l) => l.includes('refused message type'))
+    const mine = lines.filter((l) => l.includes('"action":"request"'))
     assert.equal(mine.length, 2)
     assert.equal(lines.some((l) => l.includes(secret)), false, 'the payload must never reach a log line')
   })
 
   it('keeps a type containing a newline on one log line', () => {
     const { lines } = captureLogs(() => run(principalClient(), { type: 'revoke_token\n[INFO] [ws] forged line' }))
-    const mine = lines.filter((l) => l.includes('forged line'))
+    const mine = lines.filter((l) => l.includes('"requestType":"unknown"'))
     assert.equal(mine.length, 1)
     assert.equal(mine[0].includes('\n'), false)
+    assert.equal(lines.some((l) => l.includes('forged line')), false)
   })
 
   describe('tier', () => {

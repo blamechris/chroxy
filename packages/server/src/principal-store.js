@@ -62,7 +62,7 @@ const MAX_PRESENTED_TOKEN_LENGTH = 512
 const TOKEN_HASH_PATTERN = /^[0-9a-f]{64}$/
 const PRINCIPAL_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 
-/** The one refusal text for `grant` until the brakes (S11) land. */
+/** The refusal text for `grant` throughout the observe groundwork. */
 export const PRINCIPALS_NOT_ENABLED_MESSAGE = 'agent principals not yet enabled'
 
 export class PrincipalGrantsDisabledError extends Error {
@@ -458,6 +458,12 @@ export class PrincipalStore extends EventEmitter {
    * @returns {PrincipalSummary|null}
    */
   validate(token, { reload = true } = {}) {
+    const credential = this.inspectCredential(token, { reload })
+    return credential?.state === 'live' ? credential.principal : null
+  }
+
+  /** Credential metadata for authentication audit; never returns a token or its hash. */
+  inspectCredential(token, { reload = true } = {}) {
     if (reload) this.refresh()
     const presented = typeof token === 'string' && token.length > 0 && token.length <= MAX_PRESENTED_TOKEN_LENGTH
       ? hashPrincipalToken(token)
@@ -467,7 +473,7 @@ export class PrincipalStore extends EventEmitter {
       if (this._compare(presented, e.tokenHash) && matched === null) matched = e
     }
     if (matched === null || typeof token !== 'string' || token.length === 0 || token.length > MAX_PRESENTED_TOKEN_LENGTH) return null
-    return this.state(matched.principalId) === 'live' ? this._summary(matched) : null
+    return { principal: this._summary(matched), state: this.state(matched.principalId) }
   }
 
   /**
@@ -519,7 +525,7 @@ export class PrincipalStore extends EventEmitter {
   }
 
   /**
-   * `grant` refuses until the audit writer and kill switch land (contract §12). There
+   * `grant` refuses throughout the observe groundwork (contract §12). There
    * is no token generator in this module and no code behind this refusal.
    */
   grant() {

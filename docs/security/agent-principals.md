@@ -8,8 +8,8 @@ handlers** as the dashboard — no new control plane, no REST or eval bridge. Th
 is the design gate (#9113), like [`discord-return-path.md`](discord-return-path.md)
 (#7166), #8246 (agent-driven browser and device surfaces) and #8307 (agent-run terminal
 commands). It pins the trust boundary, the credential class, the authority tiers, the
-lease, input and event contracts, and the audit and kill contracts **before any code**, so
-the children S1–S18 of #9112 implement one contract instead of negotiating it in review.
+lease, input and event contracts, and the audit and kill contracts for the observe
+groundwork and the proposed children S1–S18 of #9112.
 
 **Status: observe groundwork implemented; credential creation remains disabled.** The
 store, authentication and policy gates, normalized journal and subscriptions, pending
@@ -17,8 +17,8 @@ permissions, session snapshots, audit writer and kill switch exist in code. The 
 server handler and store each refuse `grant`; there is no principal token generator.
 Steer, drive, answer, leases and input delivery remain proposed, owned by the children
 in §12. This groundwork includes session-scoped history retention and store upkeep;
-the remaining observe groundwork covers separate limits, session-name provenance,
-read/auth auditing, folder origins and `agent log`. Every guard this document asks
+separate limits, session-name projection and sign-in/read auditing are implemented.
+Folder origins and `agent log` remain follow-ons. Every guard this document asks
 for must be proven to fail ([`../false-safety-guards.md`](../false-safety-guards.md)); §4.4
 states the common test rules.
 
@@ -111,7 +111,7 @@ S1 implements the class.
 | | agent principal token |
 |---|---|
 | Issued by | `chroxy agent grant --label <label> --scope observe\|steer\|drive\|answer --session <id> \| --cwd <root> [--provider ..] [--model ..] [--ttl <dur>]`, run under **local primary authority** through the management surface below. `grant` currently refuses with "agent principals not yet enabled" (§12), including after the audit writer and kill switch are present |
-| Token | `randomBytes(32).toString('base64url')`, shown **once**, written to a 0600 file under the config dir's `agents/` subdirectory (atomic write, `CHROXY_CONFIG_DIR` honored). Never printed to argv, env or logs |
+| Token (proposed issuance; still disabled) | Reserved prefix `chroxy_principal_` followed by 32 random bytes encoded as base64url, shown **once**, written to a 0600 file under the config dir's `agents/` subdirectory (atomic write, `CHROXY_CONFIG_DIR` honored). Never printed to argv, env or logs |
 | Daemon stores | **Only** a SHA-256 hash of the token plus `principalId`, `label`, scopes, constraints (session ids / cwd roots / providers / models), `createdAt`, `expiresAt`, `revokedAt`, in a 0600 store read through `readTrustedSecretFile` (`packages/server/src/trusted-file-read.js`: `O_NOFOLLOW` open, `fstat` on the same fd, mode and owner check). A store that is not exactly 0600, not owned by the daemon's uid or a symlink is **refused, not trusted** — every principal is then invalid (fail closed), and `chroxy doctor` names the recovery: re-mode the file to 0600 under the daemon's uid |
 | Label | Operator-authored at grant time; charset `^[a-z0-9_-]{1,32}$`, unique among live grants, validated at load (mirrors discord §5.3: the label is later interpolated into model-visible text). **Never taken from the wire** |
 | TTL | Default **24 h**, maximum **7 d** (D9); a request above 7 d is refused, not clamped. Expiry is absolute |
@@ -125,9 +125,24 @@ Discipline (each line is a review checklist item for S1):
   which principal matched; the token is never logged; `maskToken` on diagnostics.
 - **No fallback in either direction.** Accepted at WS `auth` only; no primary, pairing,
   hook or ingest path accepts it, and it never satisfies `isPrimaryToken`.
-- **Auth failure** shares the exponential-backoff rate limit in `ws-auth.js`; every
-  failure answers identically (unknown, expired, revoked and wrong-peer are
-  indistinguishable).
+- **Auth failure** uses a separate principal exponential-backoff map in `ws-auth.js`,
+  keyed by the trusted source address. Unknown, expired, revoked and wrong-peer tokens
+  receive the same opaque `invalid_token`; throttled attempts receive `rate_limited`.
+  Principal success leaves the owner's failure map untouched. The reserved token prefix
+  identifies the class even after its store record is cleared; it never selects primary
+  or pairing authority. The production paths still generate no principal token.
+- **Separate limits:** principal application messages share a 120-per-minute sliding
+  window per principal id, across all its connections and request types. Principal
+  unauthenticated sign-in attempts have a separate 120-per-minute sliding window per
+  trusted source address, counting successful attempts too. Failed principal sign-ins
+  use their own exponential backoff (1 second through 60 seconds). Each map holds at
+  most 10,000 keys; sliding windows retain at most 120 timestamps per key. Principal
+  buckets neither consume nor reset owner-client budgets on the same address. At most
+  eight open authenticated connections may belong to one principal; closing a socket
+  releases its slot. Before a token is presented, the existing anonymous upgrade caps
+  apply; after a principal token is presented, that socket is counted outside the
+  owner's pending-source count. Non-principal auth and message limits keep their
+  existing behavior.
 - **Revocation** (`principal_admin_revoke`, CLI, dashboard): sets `revokedAt`, persists it
   **before** acknowledging, closes every connection of that principal with
   `credential_invalidated` and close code **4401**, drops its queue entries (audited,
@@ -265,6 +280,19 @@ grants, revocation, leases, "agents off" and the kill switch through new
 **first statement**, sits in `BOUND_DENIED_MESSAGE_TYPES` **and**
 `PRINCIPAL_DENIED_MESSAGE_TYPES`, and writes the store from the daemon process only — the
 CLI never edits the store file, so daemon and CLI cannot race.
+
+### Current command reference
+
+| Command | Implemented behavior |
+|---|---|
+| `chroxy agent grant` | Always refuses with `agent principals not yet enabled`; no daemon request and no token generation |
+| `chroxy agent list [--json]` | Asks the running local daemon for principal metadata and state, without tokens or hashes |
+| `chroxy agent revoke <label-or-principalId>` | Revokes through the daemon and closes the selected connections |
+| `chroxy agent disable --all` / `--label <label>` | Persists the selected kill state through the daemon and closes its connections |
+| `chroxy agent enable --all` / `--label <label>` | Explicitly re-enables through the daemon after a successful audit attempt |
+
+`chroxy agent log` and folder-origin scope are later groundwork; neither is implemented
+in this pass. Only observe has owner approval; the proposed tiers below remain disabled.
 
 ## 4. Authority Tiers and Dispatch
 
@@ -886,9 +914,19 @@ broadcast frames carry no per-session sequence; `request_full_history` has no
   timestamp. `session_status` and `activity_delta` are outside the journal classifier's
   forwarded-type allowlist. The boundary millisecond is excluded because
   a timestamp alone cannot establish ordering within it; current status, blockers and
-  explicitly set session names retain their current-state meaning. Existing sidecars
+  session names retain their current-state meaning under the name projection below. Existing sidecars
   without reader metadata start current readers at the head. Reader metadata is written
   durably before it is used; an unconfirmed write stops delivery under that journal id.
+- **Session names:** the existing persisted `nameOrigin` fact is reused. `explicit`,
+  `project` and generated `default` names are shown (redacted and bounded to 200
+  characters). `prompt`, missing and unrecognized origins show the neutral name
+  `Session`. First-message labels and semantic-title upgrades keep their `prompt`
+  origin; a manual rename sets `explicit`. Old state files still load with unknown
+  provenance. The roster collector and outgoing snapshot apply the same projection.
+  Journal recording projects session-name metadata, and page/replay/live delivery
+  projects it again from the current session entry, including events from existing
+  sidecars. The displayed name is current metadata, rather than a historical title.
+  Pending-permission snapshots carry no session-name fields.
 - **Off/on and streams:** the kill-switch file persists an opaque history generation,
   with a timestamp and generation per changed label, including changes occurring at the
   same clock time. Disabling or enabling one label restarts only that label's read window;
@@ -1095,16 +1133,33 @@ honest about what redaction can promise:
 
 ### 10.1 Audit — always-on, fail-closed (F1)
 
-Emitted through the level-independent `logger.audit()` path (`[AUDIT]` lines with the
-retention floor log rotation gives them), component `agent-audit`. `logger.audit()` today
-**swallows write errors** (it catches the `appendFileSync` failure and only sets a flag),
-so it cannot fail closed. **S11 adds a success-reporting write, `auditOrRefuse()`**, used
-for **every principal attempt line**, shared with #7169's. Contract: a **pre-effect
-attempt line** before every principal effect (enqueue, send, interrupt, create, destroy,
-permission answer, lease change) — if it cannot be written there is **no effect** and an
-error ack — and an **outcome line per transition** (`delivered | queued | expired |
-dropped:<reason> | rejected:<reason> | killed`). Principal access requires file-backed
-logging (checked at `grant` and at boot).
+Emitted through the level-independent audit path (`[AUDIT]` lines with log rotation),
+component `agent-audit`. The existing success-reporting `auditOrRefuse()` writer is used
+for each principal attempt. A pre-effect attempt line precedes every proposed effect
+(enqueue, send, interrupt, create, destroy, permission answer, lease change); no written
+line means no effect. Credential creation and those effects remain disabled.
+
+- **Sign-ins:** an `action: sign_in, result: accepted` line must be written before the
+  client is authenticated. A failed write refuses authentication. Refused known
+  credentials carry their stored principal id, label and reason (including expiry,
+  revocation, disable, peer, protocol and connection-cap refusals). Unknown attempts
+  carry no credential identifier, token, hash or token fragment. Rate-limited attempts
+  do not reload the store just to identify a credential for the audit.
+- **Refused requests:** `action: request` carries `requestType` and the reason. A type
+  in the dispatch roster keeps its type; all other types are recorded as `unknown`.
+  No request body or message text is copied into these records.
+- **Reads:** counters are per connection and session. Each admitted subscribe, page or
+  snapshot request counts once per session, including empty snapshots; every replay
+  and live subscription event counts once more. Counters flush once a minute, at that
+  connection's departure, and on server shutdown. They hold at most 4,096 keys; a read
+  needing another key is refused until space is available. Failed flushes retain the
+  counts for up to five attempts; shutdown makes a final attempt and stops retry timers.
+  These are admission/delivery-attempt counts, not
+  acknowledgements from the reader.
+- **Volume:** identical refusals (principal, action, request type and reason) collapse
+  into counters for a minute. At most 256 distinct refusal keys are retained; further
+  keys contribute to one bounded overflow counter. Neither address rotation nor
+  arbitrary unknown types create additional immediate audit lines at capacity.
 
 Required test: inject an `appendFileSync` failure (ENOSPC, EBADF) at **every effect kind**
 and assert no effect plus an error ack, and assert the attempt line exists **before** the
@@ -1115,8 +1170,9 @@ Fields: `ts`, `principalId`, `label`, `action`, `sessionId`, `requestId` /
 `clientMessageId`, `leaseId`/`gen`, `result`, `reason`, and for input **`sha256` of the
 delivered (sanitized, framed) text plus its length — never the content** (D7; deliberately
 unlike discord §9.1, which logs a prefix: agent text is high-volume and the transcript is
-the content record). A rejected body logs the failing rule and the hash of the raw body.
-Repeated identical rejections within a minute collapse into one counter line.
+the content record). Effect descriptors that carry input text store its hash and length.
+Request-refusal records omit bodies. Repeated identical rejections within a minute
+collapse into one counter line.
 
 ### 10.2 Kill switch (E6)
 

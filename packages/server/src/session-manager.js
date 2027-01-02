@@ -2790,7 +2790,8 @@ export class SessionManager extends EventEmitter {
       session,
       name: sessionName,
       // A display title alone cannot distinguish a chosen name from a prompt preview.
-      nameOrigin: nameAllocation ? 'project' : (['explicit', 'project', 'prompt'].includes(nameOrigin) ? nameOrigin : null),
+      nameOrigin: nameAllocation ? 'project' : (['explicit', 'project', 'default', 'prompt'].includes(nameOrigin) ? nameOrigin
+        : (!isRestore && !name && !successorOf ? 'default' : null)),
       cwd: resolvedCwd,
       provider: resolvedProvider,
       permissionModeFallback,

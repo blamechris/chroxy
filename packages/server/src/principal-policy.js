@@ -37,11 +37,10 @@
 
 import { realpathSync } from 'node:fs'
 import { sep } from 'node:path'
-import { createLogger, loggableValue } from './logger.js'
+import { principalAuditor } from './principal-audit.js'
 import { refuseBoundMessage } from './bound-client-policy.js'
 import { redactBounded } from './redaction.js'
-
-const log = createLogger('principal-policy')
+import { principalSessionName, projectPrincipalSessionNames, NEUTRAL_SESSION_NAME } from './principal-session-name.js'
 
 // -- Tiers ------------------------------------------------------------------
 
@@ -400,7 +399,7 @@ const MAX_ECHOED_LENGTH = 128
  * `requestId` only when they are strings of at most MAX_ECHOED_LENGTH characters;
  * anything else is dropped, not truncated. Nothing from the payload is logged:
  * `reason` is one of this module's own fixed words and the type is rendered
- * through `loggableValue`.
+ * through the bounded principal auditor.
  *
  * @param {object} ws
  * @param {object} client
@@ -410,7 +409,9 @@ const MAX_ECHOED_LENGTH = 128
  */
 export function sendPrincipalRefusal(ws, client, msg, ctx, reason) {
   const type = msg?.type
-  log.info(`Principal client ${client?.id} refused message type ${loggableValue(type)} (${reason})`)
+  const requestType = typeof type === 'string' && (Object.hasOwn(PRINCIPAL_ALLOWED_MESSAGE_TYPES, type) || Object.hasOwn(PRINCIPAL_DENIED_MESSAGE_TYPES, type)) ? type : 'unknown'
+  const auditor = ctx.services?.principalAuditor ?? principalAuditor
+  auditor.rejected(client?.principal, { action: 'request', requestType }, reason)
   ctx.transport.send(ws, {
     type: 'session_error',
     code: PRINCIPAL_REFUSAL_CODE,
@@ -479,6 +480,7 @@ export function refusePrincipalMessage(ws, client, msg, ctx) {
  *   resolves a session's cwd (the grant may be a cwd root)
  * @property {(sessionId: string) => boolean} [sessionExists]
  *   when given, a session that does not exist is never granted
+ * @property {(sessionId: string) => string|null} [sessionName] Current principal-visible name.
  * @property {(client: object, sessionId: string) => ({ kind: string }|null|undefined)} [leaseFor]
  *   the lease this principal holds on a session; defaults to none (S8 supplies it)
  * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync
@@ -571,6 +573,7 @@ export function principalPolicyOptsFromCtx(ctx) {
       return entry?.cwd ?? entry?.session?.cwd ?? null
     },
     sessionExists: (id) => entryFor(id) != null,
+    sessionName: (id) => principalSessionName(entryFor(id)),
     leaseFor: typeof leases?.leaseFor === 'function' ? (c, id) => leases.leaseFor(c, id) : undefined,
   }
 }
@@ -1018,8 +1021,11 @@ export function frameForPrincipal(client, message, opts = {}) {
     }
     const rebuilt = {}
     for (const field of PRINCIPAL_OUTGOING_ALLOWED[type]) {
-      if (field === 'sessions') { if (rows !== undefined) rebuilt.sessions = rows.map(rebuildSessionRow) }
-      else if (Object.hasOwn(message, field)) rebuilt[field] = cloneField(message[field])
+      if (field === 'sessions') {
+        if (rows !== undefined) rebuilt.sessions = rows.map((row) => ({
+          ...rebuildSessionRow(row), name: opts.sessionName?.(row.sessionId) ?? NEUTRAL_SESSION_NAME,
+        }))
+      } else if (Object.hasOwn(message, field)) rebuilt[field] = cloneField(message[field])
     }
     return withoutBindingValue(client, rebuilt)
   }
@@ -1052,6 +1058,13 @@ export function frameForPrincipal(client, message, opts = {}) {
     // A nested value is copied, never shared: the delivered frame holds nothing the
     // journal (or any other owner) can still change or that could be changed through it.
     if (Object.hasOwn(message, field)) frame[field] = cloneField(message[field])
+  }
+  if (type === 'principal_event' || type === 'principal_events_page') {
+    const name = opts.sessionName?.(message.sessionId) ?? NEUTRAL_SESSION_NAME
+    if (type === 'principal_event') frame.data = projectPrincipalSessionNames(frame.data, name)
+    else if (Array.isArray(frame.events)) {
+      frame.events = frame.events.map((event) => ({ ...event, data: projectPrincipalSessionNames(event.data, name) }))
+    }
   }
   return withoutBindingValue(client, frame)
 }

@@ -415,8 +415,8 @@ describe('persistence and neighbours are untouched', () => {
     assert.equal(a.name, 'naming-proj 1')
     assert.equal(b.name, 'Session 1')
     assert.equal(a.nameOrigin, 'project')
-    assert.equal(b.nameOrigin, undefined)
-    assert.deepEqual(Object.keys(a).filter(key => key !== 'nameOrigin').sort(), Object.keys(b).sort(), 'other persisted fields are identical')
+    assert.equal(b.nameOrigin, 'default')
+    assert.deepEqual(Object.keys(a).filter(key => key !== 'nameOrigin').sort(), Object.keys(b).filter(key => key !== 'nameOrigin').sort(), 'other persisted fields are identical')
     assert.deepEqual(Object.keys(sm.serializeState()).sort(), Object.keys(legacy.serializeState()).sort())
   })
 

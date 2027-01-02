@@ -93,7 +93,7 @@ describe('principal_sessions_snapshot', () => {
     mgr = new SessionManager({ skipPreflight: true, maxSessions, defaultCwd: '/tmp', stateFilePath: join(dir, 'state.json') })
     return mgr
   }
-  const create = (over = {}) => mgr.createSession({ cwd: '/tmp', provider: 'test-principal-roster', ...over })
+  const create = (over = {}) => mgr.createSession({ cwd: '/tmp', provider: 'test-principal-roster', nameOrigin: 'explicit', ...over })
   const sessionOf = (id) => mgr.getSession(id).session
 
   function ctxFor(manager, { pending = new Map() } = {}) {
@@ -611,7 +611,7 @@ describe('principal_sessions_snapshot', () => {
       const id = create()
       mgr.setDeclaredStatus(id, { state: 'blocked', summary: 'earlier', decision: 'Choose a rollout strategy' })
       t.mock.timers.tick(10)
-      const fixture = tempPrincipalDir()
+      const fixture = tempPrincipalDir({ audit: true })
       const store = testPrincipalStore(fixture.path, { now: () => Date.now() })
       try {
         insertPrincipal(store, { scope: 'observe', constraints: { sessionIds: [id] } })
@@ -731,7 +731,7 @@ describe('principal_sessions_snapshot', () => {
 
   describe('frameForPrincipal rebuilds every row from its whitelists', () => {
     const client = principalClient({ principal: { tier: 'observe', constraints: { sessionIds: ['sess-1'] } } })
-    const opts = { sessionExists: (id) => id === 'sess-1' || id === 'sess-2' }
+    const opts = { sessionExists: (id) => id === 'sess-1' || id === 'sess-2', sessionName: () => 'One' }
     const goodRow = () => ({
       sessionId: 'sess-1', name: 'One', provider: 'claude-sdk',
       status: { isBusy: true, busyReason: 'turn', starting: false },
@@ -825,7 +825,7 @@ describe('principal_sessions_snapshot', () => {
       const a = create({ name: 'Granted' })
       const hidden = create({ name: 'Hidden' })
       mgr.setDeclaredStatus(a, { state: 'idle', summary: 'ready' })
-      const fixture = tempPrincipalDir()
+      const fixture = tempPrincipalDir({ audit: true })
       cleanups.push(fixture.cleanup)
       const store = testPrincipalStore(fixture.path)
       const { token } = insertPrincipal(store, { principalId: 'pr-1', label: 'planner', scope: 'observe', constraints: { sessionIds: [a] } })

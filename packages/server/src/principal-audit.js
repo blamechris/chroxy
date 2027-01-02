@@ -7,7 +7,8 @@
  *
  *   - `attempt`: written BEFORE a principal effect. If it cannot be written the effect
  *     does not happen (`withPrincipalEffect`, principal-effect.js). FAIL CLOSED.
- *   - `outcome`: one per transition (`delivered | queued | expired | dropped:<reason> |
+ *   - `outcome`: accepted sign-ins before authentication, per-session read counters,
+ *     and one per transition (`delivered | queued | expired | dropped:<reason> |
  *     rejected:<reason> | killed | revoked | enabled`). Written after the fact, so it is
  *     best effort: it cannot un-do a transition. It reports whether it landed.
  *
@@ -30,11 +31,12 @@ export const PRINCIPAL_EFFECT_KINDS = Object.freeze([
 ])
 
 /** The outcome results the contract names. `dropped:` and `rejected:` carry a reason. */
-export const PRINCIPAL_OUTCOME_RESULTS = Object.freeze(['delivered', 'queued', 'expired', 'killed', 'revoked', 'enabled'])
+export const PRINCIPAL_OUTCOME_RESULTS = Object.freeze(['accepted', 'delivered', 'queued', 'expired', 'killed', 'revoked', 'enabled'])
 
 export const REJECT_COLLAPSE_WINDOW_MS = 60_000
 const MAX_COLLAPSE_KEYS = 256
 const MAX_FLUSH_FAILURES = 5
+const MAX_READ_KEYS = 4096
 
 /** @param {string} text @returns {{ sha256: string, length: number }} */
 export function inputDigest(text) {
@@ -57,6 +59,7 @@ function buildFields(kind, ts, principal, descriptor, extra) {
     principalId: clip(principal?.principalId ?? d.principalId),
     label: clip(principal?.label ?? d.label, 64),
     action: clip(d.action, 64),
+    requestType: clip(d.requestType, 64),
     sessionId: clip(d.sessionId),
     requestId: clip(d.requestId ?? d.clientMessageId),
     leaseId: clip(d.leaseId),
@@ -81,6 +84,36 @@ function buildFields(kind, ts, principal, descriptor, extra) {
 export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, now = Date.now, collapseMs = REJECT_COLLAPSE_WINDOW_MS } = {}) {
   /** @type {Map<string, { firstAt: number, suppressed: number, principal: object, descriptor: object, reason: string }>} */
   const rejections = new Map()
+  const reads = new Map()
+  let readTimer = null
+  let overflow = 0
+  let overflowTimer = null
+  let closed = false
+
+  function flushOverflow() {
+    if (overflowTimer) clearTimeout(overflowTimer)
+    overflowTimer = null
+    if (overflow > 0) write('outcome', { ts: new Date(now()).toISOString(), action: 'refusal_overflow', count: overflow })
+    overflow = 0
+  }
+
+  function armReads() {
+    if (closed || readTimer || reads.size === 0) return
+    readTimer = setTimeout(() => { readTimer = null; flushReads() }, REJECT_COLLAPSE_WINDOW_MS)
+    readTimer.unref?.()
+  }
+
+  function flushReads(client) {
+    for (const [key, entry] of reads) {
+      if (client && entry.clientId !== client.id) continue
+      const { kind, fields } = buildFields('outcome', new Date(now()).toISOString(), entry.principal,
+        { action: 'read', sessionId: entry.sessionId }, { result: 'read', count: entry.count })
+      if (write(kind, fields).ok || ++entry.failures >= MAX_FLUSH_FAILURES) reads.delete(key)
+    }
+    if (reads.size === 0 && readTimer) { clearTimeout(readTimer); readTimer = null }
+    armReads()
+    return { pending: reads.size }
+  }
 
   function write(kind, fields) {
     let verdict
@@ -106,7 +139,7 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
   function flushCollapsed(key, entry, force = false) {
     if (entry.suppressed > 0) {
       const { kind, fields } = buildFields('outcome', new Date(now()).toISOString(), entry.principal, entry.descriptor, {
-        result: `rejected:${entry.reason}`, count: entry.suppressed, collapsed: true,
+        result: `rejected:${entry.reason}`, reason: entry.reason, count: entry.suppressed, collapsed: true,
       })
       if (write(kind, fields).ok !== true && !force && ++entry.failures < MAX_FLUSH_FAILURES) {
         arm(key, entry)
@@ -154,7 +187,7 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
      */
     rejected(principal, descriptor, reason) {
       const r = clip(String(reason ?? 'rejected'), 64)
-      const key = `${principal?.principalId ?? descriptor?.principalId ?? ''}\u0000${descriptor?.action ?? ''}\u0000${r}`
+      const key = `${principal?.principalId ?? descriptor?.principalId ?? ''}\u0000${descriptor?.action ?? ''}\u0000${descriptor?.requestType ?? ''}\u0000${r}`
       const t = now()
       const existing = rejections.get(key)
       if (existing && t - existing.firstAt < collapseMs) {
@@ -163,13 +196,17 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
       }
       if (existing) flushCollapsed(key, existing, true)
       if (rejections.size >= MAX_COLLAPSE_KEYS) {
-        const oldest = rejections.keys().next().value
-        flushCollapsed(oldest, rejections.get(oldest), true)
+        overflow = Math.min(Number.MAX_SAFE_INTEGER, overflow + 1)
+        if (!overflowTimer) {
+          overflowTimer = setTimeout(flushOverflow, collapseMs)
+          overflowTimer.unref?.()
+        }
+        return { ok: true, collapsed: true }
       }
       const entry = { firstAt: t, suppressed: 0, failures: 0, timer: null, principal, descriptor, reason: r }
       rejections.set(key, entry)
       arm(key, entry)
-      const { kind, fields } = buildFields('outcome', new Date(t).toISOString(), principal, descriptor, { result: `rejected:${r}` })
+      const { kind, fields } = buildFields('outcome', new Date(t).toISOString(), principal, descriptor, { result: `rejected:${r}`, reason: r })
       return write(kind, fields)
     },
 
@@ -179,8 +216,37 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
      * @returns {{ pending: number }} entries still holding an unwritten count
      */
     flushRejections() {
+      flushOverflow()
       for (const [key, entry] of [...rejections]) flushCollapsed(key, entry)
       return { pending: [...rejections.values()].filter((e) => e.suppressed > 0).length }
+    },
+
+    /** Reserve bounded counter space before a read. A full counter table refuses admission. */
+    read(client, sessionId) {
+      if (closed) return false
+      const key = `${client.id}\u0000${sessionId}`
+      let entry = reads.get(key)
+      if (!entry) {
+        if (reads.size >= MAX_READ_KEYS) return false
+        entry = { clientId: client.id, principal: { principalId: client.principal.principalId, label: client.principal.label }, sessionId, count: 0, failures: 0 }
+        reads.set(key, entry)
+      }
+      entry.count = Math.min(Number.MAX_SAFE_INTEGER, entry.count + 1)
+      armReads()
+      return true
+    },
+
+    flushReads,
+
+    /** A final flush at daemon shutdown; no retry timer survives this writer. */
+    close() {
+      closed = true
+      flushReads()
+      if (readTimer) clearTimeout(readTimer)
+      readTimer = null
+      reads.clear()
+      flushOverflow()
+      for (const [key, entry] of [...rejections]) flushCollapsed(key, entry, true)
     },
   }
 }

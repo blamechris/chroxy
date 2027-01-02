@@ -19,6 +19,7 @@
 import { PRINCIPAL_ENVELOPES, isPrincipalClient, principalMaySee, principalPolicyOptsFromCtx, sendPrincipalRefusal } from '../principal-policy.js'
 import { collectPendingPermissions } from '../principal-pending-permissions.js'
 import { collectSessionsSnapshot } from '../principal-sessions-snapshot.js'
+import { principalAuditor } from '../principal-audit.js'
 
 export const PRINCIPAL_READ_DEFAULT_LIMIT = 50
 export const PRINCIPAL_READ_MAX_LIMIT = 200
@@ -63,6 +64,18 @@ function sessionIdList(value) {
   return out
 }
 
+/** Count admitted reads, including an empty snapshot, without recording request content. */
+function admitRead(ws, client, msg, ctx, ids) {
+  const auditor = ctx.services?.principalAuditor ?? principalAuditor
+  for (const id of ids) {
+    if (!auditor.read(client, id)) {
+      sendPrincipalRefusal(ws, client, msg, ctx, 'audit_capacity')
+      return false
+    }
+  }
+  return true
+}
+
 function handlePrincipalSubscribe(ws, client, msg, ctx) {
   if (!isPrincipalClient(client)) return refuseNonPrincipal(ws, msg, ctx)
   const ids = sessionIdList(msg?.sessionIds)
@@ -82,6 +95,7 @@ function handlePrincipalSubscribe(ws, client, msg, ctx) {
   }
   const subs = ctx.services?.principalSubscriptions
   if (!subs) return sendPrincipalRefusal(ws, client, msg, ctx, 'not_available')
+  if (!admitRead(ws, client, msg, ctx, ids)) return
   subs.subscribe({
     ws, client, requestId: msg.requestId,
     sessions: ids.map((sessionId) => ({ sessionId, cursor: cursors.get(sessionId) ?? null })),
@@ -110,6 +124,7 @@ function handlePrincipalEventsRead(ws, client, msg, ctx) {
   if (!allGranted(client, [msg.sessionId], ctx)) return sendPrincipalRefusal(ws, client, msg, ctx, 'scope')
   const journal = ctx.services?.principalJournal
   if (!journal) return sendPrincipalRefusal(ws, client, msg, ctx, 'not_available')
+  if (!admitRead(ws, client, msg, ctx, [msg.sessionId])) return
   const requested = Number.isSafeInteger(msg.limit) ? msg.limit : PRINCIPAL_READ_DEFAULT_LIMIT
   const limit = Math.min(Math.max(1, requested), PRINCIPAL_READ_MAX_LIMIT)
   const resolved = journal.resolveCursor(msg.sessionId, msg.cursor ?? null, client.principal.principalId)
@@ -156,6 +171,7 @@ function handlePrincipalPendingPermissions(ws, client, msg, ctx) {
   if (!isPrincipalClient(client)) return refuseNonPrincipal(ws, msg, ctx)
   const ids = resolveSnapshotSessionIds(ws, client, msg, ctx)
   if (ids === null) return
+  if (!admitRead(ws, client, msg, ctx, ids)) return
   const snapshot = collectPendingPermissions({
     sessionIds: ids,
     sessionManager: ctx.sessions?.sessionManager ?? null,
@@ -247,6 +263,7 @@ function handlePrincipalSessionsSnapshot(ws, client, msg, ctx) {
   if (!isPrincipalClient(client)) return refuseNonPrincipal(ws, msg, ctx)
   const ids = resolveSnapshotSessionIds(ws, client, msg, ctx)
   if (ids === null) return
+  if (!admitRead(ws, client, msg, ctx, ids)) return
   const snapshot = collectSessionsSnapshot({
     sessionIds: ids,
     sessionManager: ctx.sessions?.sessionManager ?? null,

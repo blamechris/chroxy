@@ -57,10 +57,11 @@ export class PrincipalSubscriptions {
    */
   constructor({
     journal, send, maySee = () => true, backpressureBytes = 1024 * 1024, replayBatch = REPLAY_BATCH,
-    heldMaxEvents = HELD_MAX_EVENTS, heldMaxBytes = HELD_MAX_BYTES, yieldFn = defaultYield, sleepFn = defaultSleep,
+    heldMaxEvents = HELD_MAX_EVENTS, heldMaxBytes = HELD_MAX_BYTES, yieldFn = defaultYield, sleepFn = defaultSleep, auditRead = () => true,
   }) {
     this._journal = journal
     this._send = send
+    this._auditRead = auditRead
     this._maySee = maySee
     this._backpressureBytes = backpressureBytes
     this._replayBatch = replayBatch
@@ -206,6 +207,10 @@ export class PrincipalSubscriptions {
   /** Put one journal entry on the wire (an object literal, so the frame roster scanner sees the type). */
   _emitEvent(sub, entry, replay, readState) {
     if (!this._journal.canReadEntry(sub.sessionId, sub.client.principal?.principalId, entry, readState)) return
+    if (!this._auditRead(sub.client, sub.sessionId)) {
+      this._end(sub, 'backpressure')
+      return
+    }
     this._send(sub.ws, {
       type: 'principal_event',
       requestId: sub.requestId,

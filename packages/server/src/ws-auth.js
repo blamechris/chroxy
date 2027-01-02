@@ -11,6 +11,8 @@ import { sendRawTransport } from './principal-policy.js'
 import { PRINCIPAL_BINDING_SENTINEL } from './principal-binding.js'
 import { isLoopbackPeer } from './connection-locality.js'
 import { metrics } from './metrics.js'
+import { isPrincipalToken } from './principal-token.js'
+import { principalAuditor } from './principal-audit.js'
 
 const log = createLogger('ws')
 
@@ -170,14 +172,37 @@ export function handleAuthMessage(ctx, ws, msg) {
   if (!client || client.authenticated) return false
   if (msg.type !== 'auth') return false
 
+  const principalAttempt = isPrincipalToken(msg.token)
+  const auditor = ctx.principalAuditor ?? principalAuditor
+  const auditRefusal = (reason, known) => {
+    if (!principalAttempt) return
+    const principal = known ?? ctx.principalStore?.inspectCredential(msg.token, { reload: false })?.principal ?? null
+    auditor.rejected(principal, { action: 'sign_in' }, reason)
+  }
+
+  const failures = principalAttempt ? ctx.principalAuthFailures : authFailures
+  const rateLimitKey = client.rateLimitKey || client.socketIp
+  if (principalAttempt) {
+    client.principalTokenPresented = true
+    if (ctx.principalConnectionLimiter.check(rateLimitKey).allowed !== true) {
+      auditRefusal('rate_limited')
+      send(ws, { type: 'auth_fail', reason: 'rate_limited' })
+      ws.close()
+      return true
+    }
+  }
+
+
   // Validate auth message shape
   const authParsed = AuthSchema.safeParse(msg)
   if (!authParsed.success) {
+    auditRefusal('invalid_message')
     send(ws, { type: 'auth_fail', reason: 'invalid_message' })
     ws.close()
     return true
   }
   const authData = authParsed.data
+
 
   // Check rate limit before processing auth.
   //
@@ -190,10 +215,10 @@ export function handleAuthMessage(ctx, ws, msg) {
   //
   // See 88f54dc39 for the equivalent fix in the main WS rate limiter; this
   // call site was missed at the time.
-  const rateLimitKey = client.rateLimitKey || client.socketIp
-  const failure = authFailures.get(rateLimitKey)
+  const failure = failures.get(rateLimitKey)
   if (failure && failure.blockedUntil > Date.now()) {
-    log.warn(`Auth rate-limited for ${rateLimitKey} (${failure.count} failures)`)
+    if (principalAttempt) auditRefusal('rate_limited')
+    else log.warn(`Auth rate-limited for ${rateLimitKey} (${failure.count} failures)`)
     send(ws, { type: 'auth_fail', reason: 'rate_limited' })
     ws.close()
     return true
@@ -202,14 +227,16 @@ export function handleAuthMessage(ctx, ws, msg) {
   // An agent principal is recognised ONLY here, ONLY when the token is not one of the
   // existing classes, and ONLY from a loopback peer. Resolved before anything else so the
   // success path stamps it before any state is touched.
-  const tokenIsKnown = !authRequired || isTokenValid(msg.token)
-  const principal = tokenIsKnown ? null : resolvePrincipalCredential(ctx, client, msg.token)
+  const tokenIsKnown = !principalAttempt && (!authRequired || isTokenValid(msg.token))
+  const principal = tokenIsKnown || !principalAttempt ? null : resolvePrincipalCredential(ctx, client, msg.token)
 
   if (tokenIsKnown || principal !== null) {
-    // Stamp a principal before it is marked authenticated, before any registration and
-    // before any other assignment below can default it to a host-level connection.
-    if (principal !== null) stampPrincipal(client, principal)
-
+    if (principal !== null && [...clients].filter(([socket, c]) => socket.readyState === 1 && c.authenticated && c.principal?.principalId === principal.principalId).length >= 8) {
+      auditRefusal('connection_limit', principal)
+      send(ws, { type: 'auth_fail', reason: 'invalid_token' })
+      ws.close()
+      return true
+    }
     // Refuse an unsupported protocol version BEFORE the connection is marked
     // authenticated, so a connection that is being closed never carries an
     // authenticated-but-unscoped state.
@@ -217,6 +244,7 @@ export function handleAuthMessage(ctx, ws, msg) {
     const clientVersion = hasVersion ? msg.protocolVersion : null
 
     if (clientVersion !== null && clientVersion < minProtocolVersion) {
+      auditRefusal('unsupported_protocol', principal)
       send(ws, { type: 'auth_fail', reason: `unsupported protocol version ${clientVersion} (minimum: ${minProtocolVersion})` })
       ws.close()
       return true
@@ -230,6 +258,13 @@ export function handleAuthMessage(ctx, ws, msg) {
       ws.close()
       return true
     }
+    if (principal !== null && auditor.outcome(principal, { action: 'sign_in' }, 'accepted').ok !== true) {
+      auditRefusal('audit_unavailable', principal)
+      send(ws, { type: 'auth_fail', reason: 'invalid_token' })
+      ws.close()
+      return true
+    }
+    if (principal !== null) stampPrincipal(client, principal)
     client.authenticated = true
     client.authTime = Date.now()
     // #6004 — remember the exact token this connection authed with so the
@@ -325,21 +360,24 @@ export function handleAuthMessage(ctx, ws, msg) {
     }
 
     onAuthSuccess(ws, client)
-    log.info(`Client ${client.id} authenticated`)
+    if (principal === null) log.info(`Client ${client.id} authenticated`)
     return true
   }
 
   // Auth failure — track for rate limiting, keyed by rateLimitKey (the
   // trusted CF-Connecting-IP identity, not the TLS socket peer).
   const now = Date.now()
-  const existing = authFailures.get(rateLimitKey) || { count: 0, firstFailure: now, blockedUntil: 0 }
-  if (!authFailures.has(rateLimitKey)) evictOldestIfFull(authFailures)
+  const existing = failures.get(rateLimitKey) || { count: 0, firstFailure: now, blockedUntil: 0 }
+  if (!failures.has(rateLimitKey)) evictOldestIfFull(failures)
   existing.count++
   const backoff = Math.min(1000 * Math.pow(2, existing.count - 1), 60_000)
   existing.blockedUntil = now + backoff
-  authFailures.set(rateLimitKey, existing)
+  failures.set(rateLimitKey, existing)
   metrics.inc('auth.failures')
-  log.warn(`Auth failure from ${rateLimitKey} (attempt ${existing.count}, blocked for ${backoff}ms)`)
+  if (principalAttempt) {
+    const reason = !isLoopbackConnection(client) ? 'wrong_peer' : (ctx.principalStore?.inspectCredential(msg.token, { reload: false })?.state ?? 'unknown')
+    auditRefusal(reason)
+  } else log.warn(`Auth failure from ${rateLimitKey} (attempt ${existing.count}, blocked for ${backoff}ms)`)
   send(ws, { type: 'auth_fail', reason: 'invalid_token' })
   ws.close()
   return true
