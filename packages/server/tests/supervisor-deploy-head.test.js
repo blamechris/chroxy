@@ -193,6 +193,14 @@ describe('supervisor deploy HEAD recovery', () => {
     })
   }
 
+  it("says changed files block the checkout, without git's text", () => {
+    failRead = args => args[0] === 'checkout' && Object.assign(new Error('Command failed: git checkout example-value'), {
+      status: 1, stderr: 'error: Your local changes to the following files would be overwritten by checkout:\n\texample-value',
+    })
+    assert.equal(supervisor._rollbackToKnownGood(), false)
+    assert.deepEqual(messages, ['Rollback failed: changed files in this folder are in the way'])
+  })
+
   it('stops when reading a tag is slow', () => {
     failRead = args => args[0] === 'rev-parse' && args.at(-1) === 'known-good-test^{commit}' &&
       new Error('Git config could not be read safely', { cause: { code: 'ETIMEDOUT' } })

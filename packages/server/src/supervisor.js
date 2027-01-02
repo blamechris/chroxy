@@ -19,6 +19,7 @@ import { PushManager } from './push.js'
 import { configDir, configPath } from './config-dir.js'
 import { checkRollbackTarget } from './state-lock-protocol.js'
 import { DAEMON_EXIT_LOCKED, DAEMON_EXIT_UNSUPPORTED, DAEMON_EXIT_LOCK_ERROR } from './daemon-exit-codes.js'
+import { ISOLATED_GIT_ERROR } from './session-isolation.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
 import { probeRuntime, formatRuntimeRefusal } from './runtime-preflight.js'
@@ -65,14 +66,16 @@ const STANDBY_EADDRINUSE_RETRY_DELAY_MS = 500
  */
 const gitTimedOut = (err) => err?.code === 'ETIMEDOUT' || err?.cause?.code === 'ETIMEDOUT'
 
-/** A fixed reason for a failed git call. Git's and Node's own text can quote config values. */
+/** A fixed reason for a failed git call. Git's and Node's own text can quote config values; Chroxy's refusal can't. */
 function gitFailureReason(err) {
+  if (err?.message?.startsWith(ISOLATED_GIT_ERROR)) return err.message
   if (gitTimedOut(err)) return 'git took too long'
   const failure = err?.cause ?? err
   if (failure?.code === 'ENOENT') return 'git was not found'
   const stderr = String(failure?.stderr ?? '')
   if (/not a git repository/i.test(stderr)) return 'this folder is not a git repository'
   if (/dubious ownership/i.test(stderr)) return 'git does not trust the owner of this folder'
+  if (/would be overwritten by checkout/i.test(stderr)) return 'changed files in this folder are in the way'
   if (failure?.code) return String(failure.code)
   return Number.isInteger(failure?.status) ? `git exited with ${failure.status}` : 'git could not be used here'
 }
@@ -1217,8 +1220,6 @@ export class Supervisor extends EventEmitter {
       this._log.info(`Rollback successful. To recover: ${recoverHint}`)
       return true
     } catch (err) {
-      const stderr = err.stderr?.toString?.().trim()
-      if (stderr) this._log.error(`Rollback git stderr: ${stderr}`)
       this._log.error(`Rollback failed: ${gitFailureReason(err)}`)
       return false
     }
