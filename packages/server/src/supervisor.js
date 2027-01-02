@@ -1123,7 +1123,7 @@ export class Supervisor extends EventEmitter {
    *
    * 2. This function validates that the ref resolves to the SAME
    *    commit as an existing `known-good-*` git tag. The tag is
-   *    written by `chroxy deploy` immediately after the ref file, is
+   *    written by `chroxy deploy` immediately before the ref file, is
    *    never updated from the WS handlers, and lives in the git
    *    object database (not the filesystem). Even if layer 1 were
    *    bypassed, the attacker would need to also create a matching
@@ -1133,7 +1133,7 @@ export class Supervisor extends EventEmitter {
    */
   _rollbackToKnownGood() {
     if (!existsSync(this._knownGoodFile)) {
-      this._log.error('No known-good ref file found, cannot rollback')
+      this._log.error('There is no earlier working version to go back to. Deploy a fixed version, then start Chroxy.')
       return false
     }
 
@@ -1161,7 +1161,7 @@ export class Supervisor extends EventEmitter {
       // A9 defense: require the ref to match a `known-good-*` tag's
       // commit. This guarantees the ref was written by `chroxy deploy`
       // and not by a compromised WS handler — deploy creates the tag
-      // immediately before/after writing the ref file.
+      // before writing the ref file.
       let refFullSha
       try {
         refFullSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -1199,6 +1199,12 @@ export class Supervisor extends EventEmitter {
         this._log.error(floor.reason === 'cannot-tell'
           ? `Can't roll back: git could not confirm that the earlier version is compatible. Chroxy stays on the current version. Check git in ${repoRoot}, then restart Chroxy or deploy a fixed version.`
           : "Can't roll back: the earlier version can't safely use this data folder. Deploy a fixed version instead.")
+        return false
+      }
+
+      const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      if (head === refFullSha) {
+        this._log.error('There is no earlier working version to go back to. Deploy a fixed version, then start Chroxy.')
         return false
       }
 

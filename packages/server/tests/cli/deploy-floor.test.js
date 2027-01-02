@@ -1,7 +1,7 @@
 import { it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Command } from 'commander'
@@ -67,14 +67,14 @@ it('refuses from a subfolder of the repository too', async () => {
 it('permits a capable supervisor with the matching pid', { skip: process.platform === 'win32' }, async () => {
   writeFileSync(join(process.env.CHROXY_CONFIG_DIR, 'connection.json'), JSON.stringify({ supervisorRollbackFloor: 1, pid: 123456 }))
   await deploy()
-  assert.ok(git(['tag', '--list', 'known-good-*']))
-  assert.equal(readFileSync(join(process.env.CHROXY_CONFIG_DIR, 'known-good-ref'), 'utf8'), git(['rev-parse', 'HEAD']))
+  assert.equal(git(['tag', '--list', 'known-good-*']), '')
+  assert.equal(existsSync(join(process.env.CHROXY_CONFIG_DIR, 'known-good-ref')), false)
   assert.deepEqual(signals, [{ pid: 123456, signal: 0 }, { pid: 123456, signal: 'SIGUSR2' }])
 })
 it('legacy trees keep the existing deploy path', { skip: process.platform === 'win32' }, async () => {
   git(['rm', '--', 'packages/server/state-lock-protocol'])
   git(['commit', '-qm', 'legacy tree'])
   await deploy()
-  assert.ok(git(['tag', '--list', 'known-good-*']))
+  assert.equal(git(['tag', '--list', 'known-good-*']), '')
   assert.equal(signals.at(-1).signal, 'SIGUSR2')
 })

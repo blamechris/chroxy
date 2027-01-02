@@ -346,8 +346,18 @@ export const AUDITED_SINKS = [
   },
   {
     file: 'cli/deploy-cmd.js',
-    match: 'old',
-    reason: "old comes from `git tag --list 'known-good-*'` output, glob-filtered by git itself to always start with the literal 'known-good-'; never attacker text. CLI-only.",
+    match: 'tag',
+    reason: "tag comes only from knownGoodTags(), whose git glob requires the literal 'known-good-' prefix. Pruning skips every tag resolving to the current known-good commit. CLI-only.",
+  },
+  {
+    file: 'cli/deploy-cmd.js',
+    match: '`${tag}^{commit}`',
+    reason: "tagCommit is called only on knownGoodTags() output, filtered by git to start with 'known-good-'; the commit suffix cannot introduce an option. CLI-only.",
+  },
+  {
+    file: 'cli/deploy-cmd.js',
+    match: 'recorded',
+    reason: 'recorded comes only from resolveCommit: isGitShaRef rejects option syntax before rev-parse --verify resolves it as a commit. The full SHA is the explicit tag target. CLI-only.',
   },
 
   // ── cli/session-cmd.js ──
