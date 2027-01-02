@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, chmodSync, symlinkSync, statSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { PrincipalKillSwitch, MAX_KILL_SWITCH_LABELS } from '../src/principal-kill-switch.js'
+import { PrincipalKillSwitch, MAX_KILL_SWITCH_LABELS, MAX_KILL_SWITCH_BYTES } from '../src/principal-kill-switch.js'
 import { createPrincipalBrakes } from '../src/principal-brakes.js'
 import { PrincipalStore } from '../src/principal-store.js'
 import { writeDurableFile } from '../src/durable-write.js'
@@ -48,7 +48,7 @@ describe('boot read: absent means enabled, anything untrustworthy means disabled
     'an unknown shape': (p) => writeFileSync(p, JSON.stringify({ version: 1, all: 'no', labels: [] }), { mode: 0o600 }),
     'a wrong version': (p) => writeFileSync(p, JSON.stringify({ version: 2, all: false, labels: [] }), { mode: 0o600 }),
     'a bad label entry': (p) => writeFileSync(p, JSON.stringify({ version: 1, all: false, labels: ['Bad Label'] }), { mode: 0o600 }),
-    'an oversized file': (p) => writeFileSync(p, flag(false, []) + ' '.repeat(20 * 1024), { mode: 0o600 }),
+    'an oversized file': (p) => writeFileSync(p, flag(false, []) + ' '.repeat(MAX_KILL_SWITCH_BYTES), { mode: 0o600 }),
     'an empty file': (p) => writeFileSync(p, '', { mode: 0o600 }),
     'a file that is not 0600': (p) => { writeFileSync(p, flag(false), { mode: 0o600 }); chmodSync(p, 0o644) },
     'a symlink': (p) => { writeFileSync(`${p}.real`, flag(false), { mode: 0o600 }); symlinkSync(`${p}.real`, p) },

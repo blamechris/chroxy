@@ -1646,7 +1646,6 @@ export async function startCliServer(config) {
   principalStore.attachBrakes(createPrincipalBrakes())
   const principalJournal = new PrincipalJournal({
     dir: configPath('principal-journal'),
-    enabled: () => principalStore.hasEntries(),
   })
   // A journal whose session no longer exists is dead weight: drop it at boot.
   try { principalJournal.prune((id) => sessionManager.getSession(id) != null) } catch (err) { log.warn(`principal journal prune failed: ${err?.message || err}`) }

@@ -112,8 +112,8 @@ function handlePrincipalEventsRead(ws, client, msg, ctx) {
   if (!journal) return sendPrincipalRefusal(ws, client, msg, ctx, 'not_available')
   const requested = Number.isSafeInteger(msg.limit) ? msg.limit : PRINCIPAL_READ_DEFAULT_LIMIT
   const limit = Math.min(Math.max(1, requested), PRINCIPAL_READ_MAX_LIMIT)
-  const resolved = journal.resolveCursor(msg.sessionId, msg.cursor ?? null)
-  const read = journal.readFrom(msg.sessionId, resolved.afterSeq, limit)
+  const resolved = journal.resolveCursor(msg.sessionId, msg.cursor ?? null, client.principal.principalId)
+  const read = journal.readFrom(msg.sessionId, resolved.afterSeq, limit, undefined, client.principal.principalId)
   // The first unavailable range after the cursor is the gap the cursor itself ran into; a
   // range met while reading on from there is the read's own.
   const gap = resolved.gap && read.gap
@@ -132,6 +132,13 @@ function handlePrincipalEventsRead(ws, client, msg, ctx) {
     more: read.lastSeq < read.headSeq,
     ...(gap ? { gap } : {}),
   })
+}
+
+/** Current-state text is restricted to timestamps strictly inside this observation window. */
+function snapshotSince(client, ctx) {
+  const store = ctx.services?.principalStore
+  if (!store) return undefined // standalone collector/handler fixtures have no credential store
+  return store.historyReaders().find(({ principal }) => principal.principalId === client.principal.principalId)?.since ?? Infinity
 }
 
 /**
@@ -154,6 +161,7 @@ function handlePrincipalPendingPermissions(ws, client, msg, ctx) {
     sessionManager: ctx.sessions?.sessionManager ?? null,
     pendingPermissions: ctx.permissions?.pendingPermissions,
     permissionSessionMap: ctx.permissions?.permissionSessionMap,
+    since: snapshotSince(client, ctx),
   })
   ctx.transport.send(ws, {
     type: 'principal_pending_permissions_result',
@@ -243,6 +251,7 @@ function handlePrincipalSessionsSnapshot(ws, client, msg, ctx) {
     sessionIds: ids,
     sessionManager: ctx.sessions?.sessionManager ?? null,
     evaluatorPending: evaluatorPendingFor(ctx),
+    since: snapshotSince(client, ctx),
   })
   ctx.transport.send(ws, {
     type: 'principal_sessions_snapshot_result',

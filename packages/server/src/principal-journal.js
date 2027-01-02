@@ -267,6 +267,7 @@ export class PrincipalJournal {
     this._floors = new Map()
     /** is this session currently held by the SessionManager? A frame about one that is not is not journaled. */
     this._live = () => true
+    this._coverage = null
     /** bumps on every create or restore of a session id */
     this._incarnations = new Map()
     this._flushTimer = null
@@ -313,7 +314,7 @@ export class PrincipalJournal {
   _fresh(sessionId, mintedBy, superseded = []) {
     return {
       sessionId, journalId: this._newId(), nextSeq: 1, confirmedReserved: 0, events: [], holes: [],
-      superseded, mintedBy, dead: false, retryAt: 0, dirty: false, listeners: new Set(),
+      readers: {}, superseded, mintedBy, dead: false, retryAt: 0, dirty: false, listeners: new Set(),
     }
   }
 
@@ -369,10 +370,10 @@ export class PrincipalJournal {
   /** The per-session state, loading it from the sidecar on first touch. */
   _state(sessionId) {
     let state = this._sessions.get(sessionId)
-    if (state) return state
+    if (state) return this._syncCoverage(state)
     state = this._load(sessionId)
     this._sessions.set(sessionId, state)
-    return state
+    return this._syncCoverage(state)
   }
 
   _load(sessionId) {
@@ -406,6 +407,7 @@ export class PrincipalJournal {
     if (!PrincipalJournal._consistent(m, events, holes)) return unprovable()
 
     const state = {
+      readers: this._validReaders(m.readers) ? m.readers : {},
       sessionId, journalId: m.journalId, nextSeq: 1, confirmedReserved: 0, events, holes,
       superseded: superseded.slice(-MAX_SUPERSEDED),
       mintedBy: ['fresh', 'restart_loss', 'journal_reset'].includes(m.mintedBy) ? m.mintedBy : 'fresh',
@@ -446,7 +448,7 @@ export class PrincipalJournal {
     return JSON.stringify({
       version: FILE_VERSION, sessionId: state.sessionId, journalId: state.journalId,
       reservedThrough: Math.max(state.confirmedReserved, state.nextSeq - 1), headSeq: state.nextSeq - 1,
-      clean, mintedBy: state.mintedBy, superseded: state.superseded, holes: state.holes,
+      readers: state.readers, clean, mintedBy: state.mintedBy, superseded: state.superseded, holes: state.holes,
     })
   }
 
@@ -527,6 +529,7 @@ export class PrincipalJournal {
       const sessionId = message.sessionId
       if (this._live(sessionId) !== true) return
       this._state(sessionId) // load the sidecar on first touch
+      if (!this._sessions.has(sessionId)) return
       const floor = this._floorFor(sessionId)
       const type = message.type
       if (type === 'tool_start') floor.onToolStart(message)
@@ -707,6 +710,7 @@ export class PrincipalJournal {
     state.superseded = state.superseded.slice(-MAX_SUPERSEDED)
     state.journalId = this._newId()
     state.nextSeq = 1
+    for (const reader of Object.values(state.readers)) reader.afterSeq = 0
     state.confirmedReserved = 0
     state.events = []
     state.holes = []
@@ -741,6 +745,58 @@ export class PrincipalJournal {
       if (cursor <= ws - 1) ranges.push({ from: cursor, to: ws - 1, reason: 'evicted' })
     }
     return ranges.sort((a, b) => a.from - b.from)
+  }
+
+  _validReaders(readers) {
+    return readers !== null && typeof readers === 'object' && !Array.isArray(readers) &&
+      Object.keys(readers).length <= 256 && Object.values(readers).every((r) =>
+        typeof r?.key === 'string' && /^[0-9a-f]{64}$/.test(r.key) &&
+        Number.isSafeInteger(r.afterSeq) && r.afterSeq >= 0)
+  }
+
+  /** Install the daemon's live, session-scoped grant lookup. Standalone journals omit it. */
+  setCoverage(readersFor) {
+    this._coverage = readersFor
+    this.reconcileCoverage(true)
+  }
+
+  /** Remove uncovered sidecars at boot; subsequent changes touch loaded journals only. */
+  reconcileCoverage(scanDisk = false) {
+    if (this._closed || !this._coverage) return
+    if (scanDisk) this.prune((id) => this._live(id) === true && this._coverage(id).size > 0)
+    for (const state of [...this._sessions.values()]) this._syncCoverage(state)
+  }
+
+  _syncCoverage(state) {
+    if (this._closed || !this._coverage) return state
+    const readers = this._live(state.sessionId) === true ? this._coverage(state.sessionId) : new Map()
+    if (readers.size === 0) {
+      this.removeSession(state.sessionId)
+      return this._fresh(state.sessionId, 'fresh')
+    }
+    const next = Object.create(null)
+    let changed = Object.keys(state.readers).length !== readers.size
+    for (const [id, key] of readers) {
+      const old = Object.hasOwn(state.readers, id) ? state.readers[id] : null
+      next[id] = old?.key === key ? old : { key, afterSeq: state.nextSeq - 1 }
+      if (next[id] !== old) changed = true
+    }
+    if (changed) {
+      state.readers = next
+      // A stream can span a coverage boundary; retain no text from before that boundary.
+      this._accumulator.removeSession(state.sessionId)
+      // Publish read boundaries before a page or replay can use them. Reservations include them too.
+      if (!this._confirmedWrite(this._metaPath(state.sessionId), this._metaDoc(state, false))) this._kill(state)
+    }
+    return state
+  }
+
+  /** The last seq excluded for a reader; no current coverage excludes the entire window. */
+  visibleAfter(sessionId, principalId) {
+    if (!this._coverage || principalId === undefined) return 0
+    const state = this._state(sessionId)
+    if (state.dead) return Number.MAX_SAFE_INTEGER
+    return Object.hasOwn(state.readers, principalId) ? state.readers[principalId].afterSeq : Number.MAX_SAFE_INTEGER
   }
 
   /** Tell the journal which sessions currently exist; a frame about any other is not journaled. */
@@ -780,7 +836,17 @@ export class PrincipalJournal {
    * @returns {{ journalId: string, headSeq: number, afterSeq: number, gap: { reason: string, fromSeq?: number, toSeq?: number }|null }}
    *   `afterSeq` is the seq to read after.
    */
-  resolveCursor(sessionId, cursor) {
+  resolveCursor(sessionId, cursor, principalId) {
+    const resolved = this._resolveCursor(sessionId, cursor)
+    const floor = this.visibleAfter(sessionId, principalId)
+    return {
+      ...resolved,
+      afterSeq: Math.min(resolved.headSeq, Math.max(resolved.afterSeq, floor)),
+      gap: resolved.afterSeq < floor ? null : resolved.gap,
+    }
+  }
+
+  _resolveCursor(sessionId, cursor) {
     const state = this._state(sessionId)
     const headSeq = state.nextSeq - 1
     const fromStart = this._windowStart(state) - 1
@@ -815,11 +881,11 @@ export class PrincipalJournal {
    * @param {number} [maxSeq]
    * @returns {{ journalId: string, headSeq: number, events: JournalEntry[], gap: object|null, lastSeq: number }}
    */
-  readFrom(sessionId, afterSeq, limit, maxSeq = Number.MAX_SAFE_INTEGER) {
+  readFrom(sessionId, afterSeq, limit, maxSeq = Number.MAX_SAFE_INTEGER, principalId) {
     const state = this._state(sessionId)
     const headSeq = state.nextSeq - 1
     const ranges = this._unavailable(state)
-    let after = afterSeq
+    let after = Math.min(headSeq, Math.max(afterSeq, this.visibleAfter(sessionId, principalId)))
     let gap = null
     const range = ranges.find((r) => r.from <= after + 1 && after + 1 <= r.to)
     if (range) {
@@ -864,7 +930,7 @@ export class PrincipalJournal {
   /**
    * Boot-time sweep: delete the sidecar of every session `isLive` says is gone (destroyed
    * while the daemon was down, or by a path that does not call `removeSession`). Reads
-   * only this directory; a file it cannot read is left alone.
+   * only this directory; unreadable and orphaned hashed sidecars are removed.
    * @param {(sessionId: string) => boolean} isLive
    * @returns {number} how many journals were removed
    */
@@ -873,10 +939,22 @@ export class PrincipalJournal {
     try { names = readdirSync(this._dir) } catch { return 0 }
     let removed = 0
     for (const name of names) {
+      if (!/^[0-9a-f]{32}\.(meta|events)\.json$/.test(name)) continue
+      if (name.endsWith('.events.json') && !names.includes(name.replace('.events.json', '.meta.json'))) {
+        try { unlinkSync(join(this._dir, name)); removed++ } catch { /* retried at next boot */ }
+        continue
+      }
       if (!name.endsWith('.meta.json')) continue
       const meta = this._readJson(join(this._dir, name))
       const sessionId = meta.status === 'ok' ? meta.value.sessionId : null
-      if (typeof sessionId !== 'string' || isLive(sessionId) !== false) continue
+      if (typeof sessionId !== 'string' || this._metaPath(sessionId) !== join(this._dir, name)) {
+        for (const file of [name, name.replace('.meta.json', '.events.json')]) {
+          try { unlinkSync(join(this._dir, file)) } catch { /* retried at next boot */ }
+        }
+        removed++
+        continue
+      }
+      if (isLive(sessionId) !== false) continue
       this.removeSession(sessionId)
       removed++
     }
@@ -893,6 +971,7 @@ export class PrincipalJournal {
       this._sessions.delete(sessionId)
     }
     this._floors.delete(sessionId)
+    this._accumulator.removeSession(sessionId)
     for (const path of [this._metaPath(sessionId), this._eventsPath(sessionId)]) {
       try { unlinkSync(path) } catch { /* absent */ }
     }

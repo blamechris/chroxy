@@ -683,9 +683,9 @@ export const PRINCIPAL_SESSION_ROW_FIELDS = Object.freeze([
 export const PRINCIPAL_SESSION_STATUS_FIELDS = Object.freeze(['isBusy', 'busyReason', 'starting'])
 /** @type {readonly string[]} */
 export const PRINCIPAL_SESSION_MODEL_FIELDS = Object.freeze(['requested', 'observed'])
-/** The fields of a row's `declaredStatus` (the daemon's own `DeclaredStatusSchema`, field for field). */
+/** Declared fields with one update timestamp. Inherited decision text has no independent timestamp. */
 export const PRINCIPAL_DECLARED_STATUS_FIELDS = Object.freeze({
-  state: 'string', summary: 'string', next: 'string', blockedOn: 'string', etaMinutes: 'number', decision: 'string', updatedAt: 'number', source: 'string',
+  state: 'string', summary: 'string', next: 'string', blockedOn: 'string', etaMinutes: 'number', updatedAt: 'number', source: 'string',
 })
 /**
  * The detail a blocker carries, per code, and the kind of value each field must hold. A code

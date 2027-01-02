@@ -91,7 +91,7 @@ export class PrincipalSubscriptions {
     const infos = []
     for (const { sessionId, cursor } of sessions) {
       this._drop(client, sessionId, false)
-      const res = this._journal.resolveCursor(sessionId, cursor ?? null)
+      const res = this._journal.resolveCursor(sessionId, cursor ?? null, client.principal?.principalId)
       const sub = {
         ws, client, requestId, sessionId, journalId: res.journalId, state: 'replay',
         after: res.afterSeq, snapshotHead: res.headSeq, held: [], heldBytes: 0, unlisten: null,
@@ -205,6 +205,7 @@ export class PrincipalSubscriptions {
 
   /** Put one journal entry on the wire (an object literal, so the frame roster scanner sees the type). */
   _emitEvent(sub, entry, replay) {
+    if (entry.seq <= this._journal.visibleAfter(sub.sessionId, sub.client.principal?.principalId)) return
     this._send(sub.ws, {
       type: 'principal_event',
       requestId: sub.requestId,
@@ -239,7 +240,7 @@ export class PrincipalSubscriptions {
         this._end(sub, 'scope')
         return
       }
-      const read = this._journal.readFrom(sub.sessionId, sub.after, this._replayBatch, sub.snapshotHead)
+      const read = this._journal.readFrom(sub.sessionId, sub.after, this._replayBatch, sub.snapshotHead, sub.client.principal?.principalId)
       if (read.journalId !== sub.journalId) {
         this._end(sub, 'restart_loss') // never leave a replay hung on a journal that is gone
         return
