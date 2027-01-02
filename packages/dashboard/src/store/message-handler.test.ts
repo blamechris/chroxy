@@ -1814,6 +1814,20 @@ describe('dashboard message-handler dispatch', () => {
         expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
       })
 
+      // #10407: the add dialog steps aside on this, or it would cover the prompt.
+      it('tells the add form about its own trust prompt and its answer, and no other', () => {
+        vi.useFakeTimers()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, vi.fn(), onTrustPrompt)
+        handleMessage(prompt({ input: { mcpServer: { name: 'other' } } }), ctx() as any)
+        handleMessage(prompt({ tool: 'Bash' }), ctx() as any)
+        expect(onTrustPrompt).not.toHaveBeenCalled()
+        handleMessage(prompt(), ctx() as any)
+        expect(onTrustPrompt).toHaveBeenCalledExactlyOnceWith(true)
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'trust-1', decision: 'allow' }, ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith(false)
+      })
+
       it('gives the daemon 15 seconds to reply after the matching prompt resolves', () => {
         vi.useFakeTimers()
         const cb = vi.fn()

@@ -7,6 +7,8 @@
  * left behind after submit.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { render, cleanup, screen, fireEvent, act } from '@testing-library/react';
 import { AddMcpServerForm } from './AddMcpServerForm';
 
@@ -299,5 +301,131 @@ describe('AddMcpServerForm success confirmation has no phantom result (#6999)', 
     expect(submit.disabled).toBe(false);
     expect(submit.textContent).toBe('Add server');
     expect(screen.getByTestId('add-mcp-server-error').textContent).toMatch(/No response from the daemon/);
+  });
+});
+
+describe('AddMcpServerForm dialog (#10407)', () => {
+  const value = (id: string) => (screen.getByTestId(id) as HTMLInputElement).value;
+  const type = (id: string, text: string) => fireEvent.change(screen.getByTestId(id), { target: { value: text } });
+
+  const fillAndSubmit = () => {
+    type('add-mcp-server-name', 'filesystem');
+    type('add-mcp-server-scope', 'project');
+    type('add-mcp-server-command', 'npx');
+    type('add-mcp-server-args', '-y\nsome-pkg');
+    type('add-mcp-server-env', 'API_KEY=x');
+    fireEvent.click(screen.getByTestId('add-mcp-server-submit'));
+    return mockAddMcpServer.mock.calls[0]![3] as (r: { ok: boolean; message?: string }) => void;
+  };
+
+  it('opens the form in a dialog, focused on Name', () => {
+    openForm();
+    const dialog = screen.getByRole('dialog', { name: 'Add MCP server' });
+    expect(dialog.contains(screen.getByTestId('add-mcp-server-form'))).toBe(true);
+    expect(document.activeElement).toBe(screen.getByTestId('add-mcp-server-name'));
+  });
+
+  it('Escape closes the dialog and returns focus to the "+ Add server" button', () => {
+    render(<AddMcpServerForm />);
+    const opener = screen.getByTestId('add-mcp-server-open');
+    opener.focus();
+    fireEvent.click(opener);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('a backdrop click does not close it or lose what was typed', () => {
+    openForm();
+    type('add-mcp-server-name', 'filesystem');
+    fireEvent.click(screen.getByTestId('modal-overlay'));
+    expect(value('add-mcp-server-name')).toBe('filesystem');
+  });
+
+  it('announces a refusal and keeps it outside the scrolling fields, beside the submit button', () => {
+    openForm();
+    const callback = fillAndSubmit();
+    act(() => { callback({ ok: false, message: 'That name is taken.' }); });
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toBe('That name is taken.');
+    // Inside the scrolling part it could be below the visible edge.
+    expect(screen.getByTestId('add-mcp-server-body').contains(alert)).toBe(false);
+    expect(screen.getByTestId('add-mcp-server-body').contains(screen.getByTestId('add-mcp-server-submit'))).toBe(false);
+    expect(alert.closest('.add-mcp-server-footer')!.contains(screen.getByTestId('add-mcp-server-submit'))).toBe(true);
+  });
+
+  it('keeps every typed value after a refusal', () => {
+    openForm();
+    const callback = fillAndSubmit();
+    act(() => { callback({ ok: false, message: 'That name is taken.' }); });
+    expect(value('add-mcp-server-name')).toBe('filesystem');
+    expect(value('add-mcp-server-scope')).toBe('project');
+    expect(value('add-mcp-server-command')).toBe('npx');
+    expect(value('add-mcp-server-args')).toBe('-y\nsome-pkg');
+    expect(value('add-mcp-server-env')).toBe('API_KEY=x');
+  });
+
+  it('steps aside for the Allow/Deny prompt, so the chat is not covered', () => {
+    openForm();
+    fillAndSubmit();
+    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
+    act(() => { onTrustPrompt(true); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('Choose Allow or Deny in the chat to finish adding filesystem.');
+    // Answered, but the daemon has not replied yet: stop asking.
+    act(() => { onTrustPrompt(false); });
+    expect(screen.getByRole('status').textContent).toBe('Adding filesystem…');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('comes back with the refusal and the typed values if the prompt is denied', () => {
+    openForm();
+    const callback = fillAndSubmit();
+    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
+    act(() => { onTrustPrompt(true); });
+    act(() => { callback({ ok: false, message: 'Spawning was denied.' }); });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe('Spawning was denied.');
+    expect(value('add-mcp-server-env')).toBe('API_KEY=x');
+    expect(screen.queryByTestId('add-mcp-server-waiting')).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.activeElement).toBe(screen.getByTestId('add-mcp-server-open'));
+  });
+
+  it('stays closed and clears if the prompt is allowed', () => {
+    openForm();
+    const callback = fillAndSubmit();
+    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
+    act(() => { onTrustPrompt(true); });
+    act(() => { callback({ ok: true }); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByTestId('add-mcp-server-waiting')).toBeNull();
+    fireEvent.click(screen.getByTestId('add-mcp-server-open'));
+    expect(value('add-mcp-server-env')).toBe('');
+  });
+
+  it('a late prompt or reply for a cancelled add leaves the next form alone', () => {
+    openForm();
+    const callback = fillAndSubmit();
+    const onTrustPrompt = mockAddMcpServer.mock.calls[0]![4] as (asking: boolean) => void;
+    fireEvent.click(screen.getByTestId('add-mcp-server-cancel'));
+    fireEvent.click(screen.getByTestId('add-mcp-server-open'));
+    type('add-mcp-server-name', 'second');
+    act(() => { onTrustPrompt(true); });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    act(() => { callback({ ok: true }); });
+    expect(value('add-mcp-server-name')).toBe('second');
+    expect((screen.getByTestId('add-mcp-server-submit') as HTMLButtonElement).textContent).toBe('Add server');
+  });
+
+  // jsdom has no layout, so pin the CSS that keeps the footer in view.
+  it('fits the box to the window and scrolls only the fields', () => {
+    const css = readFileSync(resolve(__dirname, 'AddMcpServerForm.css'), 'utf-8');
+    const rule = (selector: string) =>
+      css.split(`\n${selector} {`)[1]?.split('}')[0] ?? '';
+    expect(rule('.modal-content.modal-content--mcp-add')).toMatch(/max-height: calc\(100dvh - 32px\)/);
+    expect(rule('.add-mcp-server-form')).toMatch(/min-height: 0/);
+    expect(rule('.add-mcp-server-body')).toMatch(/overflow-y: auto/);
+    expect(rule('.add-mcp-server-footer')).toMatch(/flex-shrink: 0/);
   });
 });

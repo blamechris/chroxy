@@ -1,7 +1,13 @@
 /**
- * AddMcpServerForm (#6999) — collapsible "+ Add server" form embedded in
- * SidebarMcpView. Wires `add_mcp_server` end to end:
+ * AddMcpServerForm (#6999) — "+ Add server" button in SidebarMcpView that
+ * opens the form in a dialog. Wires `add_mcp_server` end to end:
  *
+ * - The form lives in the shared Modal, not in the ~200px sidebar panel
+ *   (#10407). Its fields scroll; the error and the buttons stay put below
+ *   them, so a refusal and "Add server" are always in view.
+ * - The daemon asks Allow/Deny in the chat before it saves a new server, and
+ *   a dialog would cover that prompt. So the dialog steps aside while the
+ *   daemon waits, and comes back (values kept) if the add is then refused.
  * - Client-side validation (mcp-server-validation.ts) mirrors the server's
  *   actual rules (name charset, no `__`, reserved keys, ambiguous
  *   command+url) for a fast, clear error before the round-trip — the server
@@ -26,6 +32,7 @@
  */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useConnectionStore } from '../store/connection';
+import { Modal } from './Modal';
 import type { McpConfigScope, McpServerConfigInput, McpServerOpResult } from '../store/types';
 import { validateMcpServerConfig, validateMcpServerName } from '../lib/mcp-server-validation';
 import './AddMcpServerForm.css';
@@ -94,6 +101,19 @@ export function AddMcpServerForm() {
     return () => { mountedRef.current = false; };
   }, []);
 
+  const openerRef = useRef<HTMLButtonElement>(null);
+  // Set while the dialog is out of the way for the chat's Allow/Deny prompt:
+  // 'asking' until it is answered, then 'adding' until the daemon replies.
+  const [aside, setAside] = useState<'asking' | 'adding' | null>(null);
+  const asideRef = useRef(false);
+  // Goes up when the form is cancelled, so a late prompt or reply for the
+  // cancelled add can't touch a form opened after it.
+  const attemptRef = useRef(0);
+  const moveAside = (next: 'asking' | 'adding' | null) => {
+    asideRef.current = next !== null;
+    setAside(next);
+  };
+
   const disabled = forbiddenNonPrimary;
 
   const resetFields = () => {
@@ -145,21 +165,49 @@ export function AddMcpServerForm() {
     }
 
     setSubmitting(true);
+    const attempt = attemptRef.current;
     addMcpServer(fields.name.trim(), built.config, scope, (result: McpServerOpResult) => {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || attempt !== attemptRef.current) return;
       setSubmitting(false);
+      const cameAside = asideRef.current;
+      moveAside(null);
       if (result.ok) {
         resetFields();
         setOpen(false);
         return;
       }
       setError(result.message || 'Failed to add MCP server.');
+      if (cameAside) {
+        // The dialog returns focus here when it next closes.
+        openerRef.current?.focus();
+        setOpen(true);
+      }
+    }, (asking: boolean) => {
+      if (!mountedRef.current || attempt !== attemptRef.current) return;
+      if (asking) {
+        moveAside('asking');
+        setOpen(false);
+      } else if (asideRef.current) {
+        moveAside('adding');
+      }
     });
   };
 
-  if (!open) {
-    return (
+  // Cancel and Escape. A backdrop click does not close: it would throw away
+  // what was typed.
+  const close = () => {
+    attemptRef.current += 1;
+    setSubmitting(false);
+    moveAside(null);
+    resetFields();
+    setError(null);
+    setOpen(false);
+  };
+
+  return (
+    <>
       <button
+        ref={openerRef}
         type="button"
         className="add-mcp-server-open"
         data-testid="add-mcp-server-open"
@@ -169,174 +217,195 @@ export function AddMcpServerForm() {
         // `title` hint plus the banner-on-open together satisfy "explained
         // before submitting" without hiding the affordance.
         title={forbiddenNonPrimary ? 'Requires the primary API token — click to see why' : undefined}
-        onClick={() => setOpen(true)}
+        // Stays mounted behind the dialog so focus can return to it on close.
+        onClick={() => {
+          moveAside(null);
+          setOpen(true);
+        }}
       >
         + Add server
       </button>
-    );
-  }
-
-  return (
-    <form className="add-mcp-server-form" data-testid="add-mcp-server-form" onSubmit={handleSubmit}>
-      <p className="add-mcp-server-notice" data-testid="add-mcp-server-target">
-        Target session: {targetSession}
-      </p>
-      {/* Always visible — the primary-token requirement is explained BEFORE
-          submitting, whether or not we already know this connection is non-primary. */}
-      <p className="add-mcp-server-notice" data-testid="add-mcp-server-primary-notice">
-        Requires the primary API token. A paired device (phone) will be refused.
-      </p>
-
-      {disabled && (
-        <p className="add-mcp-server-forbidden" data-testid="add-mcp-server-forbidden-banner" role="alert">
-          This connection isn't using the primary API token, so adding or removing MCP servers is
-          refused here — connect from the device with direct/physical access to this machine and its
-          primary API token.
+      {aside && (
+        <p className="add-mcp-server-notice" data-testid="add-mcp-server-waiting" role="status">
+          {aside === 'asking'
+            ? `Choose Allow or Deny in the chat to finish adding ${fields.name.trim()}.`
+            : `Adding ${fields.name.trim()}…`}
         </p>
       )}
+      <Modal
+        open={open}
+        onClose={close}
+        title="Add MCP server"
+        closeOnBackdrop={false}
+        contentClassName="modal-content--mcp-add"
+      >
+        <form className="add-mcp-server-form" data-testid="add-mcp-server-form" onSubmit={handleSubmit}>
+          <div className="add-mcp-server-body" data-testid="add-mcp-server-body">
+            <p className="add-mcp-server-notice" data-testid="add-mcp-server-target">
+              Target session: {targetSession}
+            </p>
+            {/* Always visible — the primary-token requirement is explained BEFORE
+                submitting, whether or not we already know this connection is non-primary. */}
+            <p className="add-mcp-server-notice" data-testid="add-mcp-server-primary-notice">
+              Requires the primary API token. A paired device (phone) will be refused.
+            </p>
 
-      <label className="add-mcp-server-field">
-        <span>Name</span>
-        <input
-          type="text"
-          data-testid="add-mcp-server-name"
-          value={fields.name}
-          disabled={disabled}
-          onChange={(e) => setFields((f) => ({ ...f, name: e.target.value }))}
-          placeholder="filesystem"
-        />
-      </label>
+            {disabled && (
+              <p className="add-mcp-server-forbidden" data-testid="add-mcp-server-forbidden-banner" role="alert">
+                This connection isn't using the primary API token, so adding or removing MCP servers is
+                refused here — connect from the device with direct/physical access to this machine and its
+                primary API token.
+              </p>
+            )}
 
-      <label className="add-mcp-server-field">
-        <span>Scope</span>
-        <select
-          data-testid="add-mcp-server-scope"
-          value={scope}
-          disabled={disabled}
-          onChange={(e) => setScope(e.target.value as McpConfigScope)}
-        >
-          <option value="user">User (this machine)</option>
-          <option value="project">Project (this working directory)</option>
-        </select>
-      </label>
+            <label className="add-mcp-server-field">
+              <span>Name</span>
+              <input
+                type="text"
+                data-testid="add-mcp-server-name"
+                value={fields.name}
+                disabled={disabled}
+                onChange={(e) => setFields((f) => ({ ...f, name: e.target.value }))}
+                placeholder="filesystem"
+              />
+            </label>
 
-      <div className="add-mcp-server-transport" role="radiogroup" aria-label="Transport">
-        <label>
-          <input
-            type="radio"
-            name="mcp-transport"
-            data-testid="add-mcp-server-transport-stdio"
-            checked={transport === 'stdio'}
-            disabled={disabled}
-            onChange={() => setTransport('stdio')}
-          />
-          Local command (stdio)
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="mcp-transport"
-            data-testid="add-mcp-server-transport-remote"
-            checked={transport === 'remote'}
-            disabled={disabled}
-            onChange={() => setTransport('remote')}
-          />
-          Remote (http/https)
-        </label>
-      </div>
+            <label className="add-mcp-server-field">
+              <span>Scope</span>
+              <select
+                data-testid="add-mcp-server-scope"
+                value={scope}
+                disabled={disabled}
+                onChange={(e) => setScope(e.target.value as McpConfigScope)}
+              >
+                <option value="user">User (this machine)</option>
+                <option value="project">Project (this working directory)</option>
+              </select>
+            </label>
 
-      {transport === 'stdio' ? (
-        <>
-          <label className="add-mcp-server-field">
-            <span>Command</span>
-            <input
-              type="text"
-              data-testid="add-mcp-server-command"
-              value={fields.command}
-              disabled={disabled}
-              onChange={(e) => setFields((f) => ({ ...f, command: e.target.value }))}
-              placeholder="npx"
-            />
-          </label>
-          <label className="add-mcp-server-field">
-            <span>Args (one per line)</span>
-            <textarea
-              data-testid="add-mcp-server-args"
-              value={fields.argsText}
-              disabled={disabled}
-              onChange={(e) => setFields((f) => ({ ...f, argsText: e.target.value }))}
-              rows={2}
-            />
-          </label>
-          <label className="add-mcp-server-field">
-            <span>Env (KEY=VALUE, one per line)</span>
-            <textarea
-              data-testid="add-mcp-server-env"
-              value={fields.envText}
-              disabled={disabled}
-              onChange={(e) => setFields((f) => ({ ...f, envText: e.target.value }))}
-              rows={2}
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </label>
-        </>
-      ) : (
-        <>
-          <label className="add-mcp-server-field">
-            <span>URL</span>
-            <input
-              type="text"
-              data-testid="add-mcp-server-url"
-              value={fields.url}
-              disabled={disabled}
-              onChange={(e) => setFields((f) => ({ ...f, url: e.target.value }))}
-              placeholder="https://example.com/mcp"
-            />
-          </label>
-          <label className="add-mcp-server-field">
-            <span>Headers (KEY=VALUE, one per line)</span>
-            <textarea
-              data-testid="add-mcp-server-headers"
-              value={fields.headersText}
-              disabled={disabled}
-              onChange={(e) => setFields((f) => ({ ...f, headersText: e.target.value }))}
-              rows={2}
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </label>
-        </>
-      )}
+            <div className="add-mcp-server-transport" role="radiogroup" aria-label="Transport">
+              <label>
+                <input
+                  type="radio"
+                  name="mcp-transport"
+                  data-testid="add-mcp-server-transport-stdio"
+                  checked={transport === 'stdio'}
+                  disabled={disabled}
+                  onChange={() => setTransport('stdio')}
+                />
+                Local command (stdio)
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="mcp-transport"
+                  data-testid="add-mcp-server-transport-remote"
+                  checked={transport === 'remote'}
+                  disabled={disabled}
+                  onChange={() => setTransport('remote')}
+                />
+                Remote (http/https)
+              </label>
+            </div>
 
-      <p className="add-mcp-server-trust-notice" data-testid="add-mcp-server-trust-notice">
-        Adding a server does not run it. The daemon will still prompt to confirm before the first
-        spawn — even for a name you trusted before, since trust is keyed to the exact command, args,
-        and environment.
-      </p>
+            {transport === 'stdio' ? (
+              <>
+                <label className="add-mcp-server-field">
+                  <span>Command</span>
+                  <input
+                    type="text"
+                    data-testid="add-mcp-server-command"
+                    value={fields.command}
+                    disabled={disabled}
+                    onChange={(e) => setFields((f) => ({ ...f, command: e.target.value }))}
+                    placeholder="npx"
+                  />
+                </label>
+                <label className="add-mcp-server-field">
+                  <span>Args (one per line)</span>
+                  <textarea
+                    data-testid="add-mcp-server-args"
+                    value={fields.argsText}
+                    disabled={disabled}
+                    onChange={(e) => setFields((f) => ({ ...f, argsText: e.target.value }))}
+                    rows={2}
+                  />
+                </label>
+                <label className="add-mcp-server-field">
+                  <span>Env (KEY=VALUE, one per line)</span>
+                  <textarea
+                    data-testid="add-mcp-server-env"
+                    value={fields.envText}
+                    disabled={disabled}
+                    onChange={(e) => setFields((f) => ({ ...f, envText: e.target.value }))}
+                    rows={2}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <label className="add-mcp-server-field">
+                  <span>URL</span>
+                  <input
+                    type="text"
+                    data-testid="add-mcp-server-url"
+                    value={fields.url}
+                    disabled={disabled}
+                    onChange={(e) => setFields((f) => ({ ...f, url: e.target.value }))}
+                    placeholder="https://example.com/mcp"
+                  />
+                </label>
+                <label className="add-mcp-server-field">
+                  <span>Headers (KEY=VALUE, one per line)</span>
+                  <textarea
+                    data-testid="add-mcp-server-headers"
+                    value={fields.headersText}
+                    disabled={disabled}
+                    onChange={(e) => setFields((f) => ({ ...f, headersText: e.target.value }))}
+                    rows={2}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+              </>
+            )}
 
-      {error && (
-        <p className="add-mcp-server-error" data-testid="add-mcp-server-error" role="alert">
-          {error}
-        </p>
-      )}
+            <p className="add-mcp-server-trust-notice" data-testid="add-mcp-server-trust-notice">
+              Adding a server does not run it. The daemon will still prompt to confirm before the first
+              spawn — even for a name you trusted before, since trust is keyed to the exact command, args,
+              and environment.
+            </p>
+          </div>
 
-      <div className="add-mcp-server-actions">
-        <button
-          type="button"
-          data-testid="add-mcp-server-cancel"
-          onClick={() => {
-            resetFields();
-            setError(null);
-            setOpen(false);
-          }}
-        >
-          Cancel
-        </button>
-        <button type="submit" data-testid="add-mcp-server-submit" disabled={disabled || submitting}>
-          {submitting ? 'Adding…' : 'Add server'}
-        </button>
-      </div>
-    </form>
+          <div className="add-mcp-server-footer">
+            {error && (
+              <p className="add-mcp-server-error" data-testid="add-mcp-server-error" role="alert">
+                {error}
+              </p>
+            )}
+            <div className="modal-buttons">
+              <button
+                type="button"
+                className="btn-modal-cancel"
+                data-testid="add-mcp-server-cancel"
+                onClick={close}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-modal-create"
+                data-testid="add-mcp-server-submit"
+                disabled={disabled || submitting}
+              >
+                {submitting ? 'Adding…' : 'Add server'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </Modal>
+    </>
   );
 }

@@ -647,6 +647,8 @@ interface PendingMcpServerOp {
   sessionId: string | null;
   callback: (result: McpServerOpResult) => void;
   trustDeadlines: Map<string, number>;
+  /** #10407: true when the daemon asks Allow/Deny for this add, false once answered. */
+  onTrustPrompt?: (asking: boolean) => void;
 }
 
 const _pendingMcpServerOps = new Map<string, PendingMcpServerOp>();
@@ -698,8 +700,10 @@ function _updateMcpServerOpTrustWait(msg: Record<string, unknown>, sessionId: st
         : MCP_TRUST_WAIT_FALLBACK_MS;
       pending.trustDeadlines.set(msg.requestId, Date.now() + remainingMs);
       _armMcpServerOpTimer(requestId);
+      pending.onTrustPrompt?.(true);
     } else if ((msg.type === 'permission_resolved' || msg.type === 'permission_expired') && pending.trustDeadlines.delete(msg.requestId)) {
       _armMcpServerOpTimer(requestId);
+      if (pending.trustDeadlines.size === 0) pending.onTrustPrompt?.(false);
     }
   }
 }
@@ -724,6 +728,7 @@ export function armMcpServerOpCallback(
   requestId: string,
   entry: { op: 'add' | 'remove'; name: string; sessionId: string | null },
   callback: (result: McpServerOpResult) => void,
+  onTrustPrompt?: (asking: boolean) => void,
 ): void {
   // Evict oldest-first until there is room. `evictBudget` bounds the loop by the
   // entries present on entry, so an eviction callback that synchronously arms a
@@ -738,7 +743,7 @@ export function armMcpServerOpCallback(
       message: MCP_SERVER_OP_EVICTED_MESSAGE,
     });
   }
-  _pendingMcpServerOps.set(requestId, { ...entry, callback, trustDeadlines: new Map() });
+  _pendingMcpServerOps.set(requestId, { ...entry, callback, onTrustPrompt, trustDeadlines: new Map() });
   _armMcpServerOpTimer(requestId);
 }
 
@@ -823,8 +828,9 @@ export function sendMcpServerOp(
   entry: { op: 'add' | 'remove'; name: string; sessionId: string | null },
   payload: Record<string, unknown>,
   callback: (result: McpServerOpResult) => void,
+  onTrustPrompt?: (asking: boolean) => void,
 ): void {
-  armMcpServerOpCallback(requestId, entry, callback);
+  armMcpServerOpCallback(requestId, entry, callback, onTrustPrompt);
   let sent: boolean;
   try {
     sent = wsSend(socket, payload);

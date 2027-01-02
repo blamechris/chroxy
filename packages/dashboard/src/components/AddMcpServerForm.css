@@ -1,6 +1,6 @@
-/* AddMcpServerForm (#6999) — collapsible "+ Add server" form in the sidebar
-   MCP panel. Compact to fit the narrow sidebar slot; matches the existing
-   .sidebar-mcp-view-* sizing (11-12px type, small gaps). */
+/* AddMcpServerForm (#6999) — the "+ Add server" button in the sidebar MCP
+   panel (sized like the .sidebar-mcp-view-* rows) and the dialog it opens
+   (#10407, sized like the other dialogs). */
 
 .add-mcp-server-open {
   align-self: flex-start;
@@ -17,21 +17,45 @@
   filter: brightness(1.15);
 }
 
+/* The box fits the window; only .add-mcp-server-body scrolls, so the error and
+   the buttons below it are always in view. */
+.modal-content.modal-content--mcp-add {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(480px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: min(480px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+}
+
 .add-mcp-server-form {
   display: flex;
   flex-direction: column;
   gap: var(--space-2, 8px);
-  padding: var(--space-2, 8px);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm, 6px);
-  background: var(--bg-secondary);
-  font-size: 11px;
+  min-height: 0;
+  font-size: var(--text-sm);
+}
+
+.add-mcp-server-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+  min-height: 0;
+  overflow-y: auto;
+  /* Room for focus outlines, which the scroll box would otherwise cut. */
+  padding: 2px;
+}
+
+.add-mcp-server-footer {
+  flex-shrink: 0;
 }
 
 .add-mcp-server-notice {
   margin: 0;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
 }
 
@@ -50,7 +74,7 @@
 .add-mcp-server-trust-notice {
   margin: 0;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 11px;
   font-style: italic;
   line-height: 1.4;
 }
@@ -63,7 +87,7 @@
 
 .add-mcp-server-field > span {
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
@@ -73,12 +97,13 @@
 .add-mcp-server-field textarea {
   width: 100%;
   box-sizing: border-box;
-  padding: 3px 6px;
+  margin: 0;
+  padding: 6px 8px;
   border-radius: var(--radius-xs, 4px);
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 11px;
+  font-size: var(--text-sm);
   font-family: var(--font-mono, monospace);
 }
 
@@ -88,9 +113,9 @@
 
 .add-mcp-server-transport {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-3, 12px);
   color: var(--text-secondary);
-  font-size: 11px;
 }
 
 .add-mcp-server-transport label {
@@ -103,37 +128,14 @@
 .add-mcp-server-error {
   margin: 0;
   color: var(--text-error);
-  font-size: 10px;
   line-height: 1.4;
+  /* A long message scrolls here instead of pushing the buttons away. */
+  max-height: 25vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
-.add-mcp-server-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2, 8px);
-}
-
-.add-mcp-server-actions button {
-  padding: 3px 10px;
-  border-radius: var(--radius-pill, 999px);
-  border: 1px solid var(--border-subtle);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.add-mcp-server-actions button[type='submit'] {
-  border-color: var(--accent-green);
-  color: var(--accent-green);
-}
-
-.add-mcp-server-actions button:disabled {
+.add-mcp-server-footer .btn-modal-create:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.add-mcp-server-actions button:not(:disabled):hover {
-  filter: brightness(1.15);
 }

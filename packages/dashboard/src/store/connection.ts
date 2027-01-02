@@ -5292,6 +5292,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     config: McpServerConfigInput,
     scope: McpConfigScope,
     callback: (result: McpServerOpResult) => void,
+    onTrustPrompt?: (asking: boolean) => void,
   ) => {
     const { socket, activeSessionId } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN || !activeSessionId) {
@@ -5305,6 +5306,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       { op: 'add', name, sessionId: activeSessionId },
       { type: 'add_mcp_server', sessionId: activeSessionId, name, config, scope, requestId },
       callback,
+      onTrustPrompt,
     );
   },
 

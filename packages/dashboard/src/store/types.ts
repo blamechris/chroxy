@@ -2235,6 +2235,8 @@ export interface ConnectionState {
     config: McpServerConfigInput,
     scope: McpConfigScope,
     callback: (result: McpServerOpResult) => void,
+    /** True when the daemon asks Allow/Deny for the spawn, false once answered. */
+    onTrustPrompt?: (asking: boolean) => void,
   ) => void;
   /**
    * #6999 — permanently remove a configured MCP server from the active
