@@ -771,6 +771,8 @@ describe('service', () => {
         "exec /n/node /x/cli.js 'start'",
         'exec /n/node /x/cli.js "start" --no-supervisor',
         "exec /n/node /x/cli.js start # it's the default",
+        'exec /n/node --title "start" /x/cli.js start',
+        'exec /n/node --title start /x/cli.js start --name start',
       ]) assert.deepEqual(parseWrapperExecTarget(line), expected, line)
       for (const line of [
         'exec "/n/node /x/cli.js start',

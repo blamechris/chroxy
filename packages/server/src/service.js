@@ -575,7 +575,8 @@ export function parseWrapperExecTarget(content, { requireAbsoluteCli = true } = 
     const command = line.replace(/^exec\s+/, '')
     const matches = [...command.matchAll(SHELL_WORD)]
     const words = matches.map(([word]) => word)
-    const start = words.findIndex((word, i) => i > 1 && literalShellWord(word) === 'start')
+    // After an option, `start` is that option's value, not the command.
+    const start = words.findIndex((word, i) => i > 1 && literalShellWord(word) === 'start' && !literalShellWord(words[i - 1])?.startsWith('-'))
     // An unclosed quote, or a second command before `start`, leaves no single target to read.
     const unread = start > 0 ? command.slice(0, matches[start].index).replace(SHELL_WORD, '').trim() : ''
     if (unread || words.slice(0, Math.max(start, 0)).some((word) => /^(?:&&?|\|\|?|;)$/.test(word))) { target = null; continue }
