@@ -649,6 +649,11 @@ export const AUDITED_SINKS = [
   // ── supervisor.js ──
   {
     file: 'supervisor.js',
+    match: "execFileWithGitConfigSync('git', args, { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })",
+    reason: 'Private callback passed only to checkRollbackTarget. That module builds ls-tree and show argv for a fixed tracked path; source SHAs come from rev-parse HEAD and the target SHA is resolved as a commit before the callback is used.',
+  },
+  {
+    file: 'supervisor.js',
     // #8112: whole-expression equality — the template's own backticks are
     // part of the matched text now.
     match: '`${tag}^{commit}`',

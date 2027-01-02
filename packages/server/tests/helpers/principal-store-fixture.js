@@ -11,11 +11,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { PrincipalStore, buildPrincipalEntry, hashPrincipalToken } from '../../src/principal-store.js'
+import { initFileLogging, closeFileLogging } from '../../src/logger.js'
+import { PRINCIPAL_TOKEN_PREFIX } from '../../src/principal-token.js'
 
 /** A fresh temp directory and its cleanup. */
-export function tempPrincipalDir() {
+export function tempPrincipalDir({ audit = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'chroxy-principals-'))
-  return { dir, path: join(dir, 'principals.json'), cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  if (audit) initFileLogging({ logDir: join(dir, 'logs') })
+  return { dir, path: join(dir, 'principals.json'), cleanup: () => { if (audit) closeFileLogging(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
 /**
@@ -42,7 +45,7 @@ export function fakeClock(start = 1_800_000_000_000) {
  * @returns {{ token: string, entry: object }}
  */
 export function insertPrincipal(store, over = {}) {
-  const token = over.token ?? randomBytes(24).toString('base64url')
+  const token = over.token ?? `${PRINCIPAL_TOKEN_PREFIX}${randomBytes(24).toString('base64url')}`
   const built = buildPrincipalEntry({
     label: over.label ?? 'supervisor',
     scope: over.scope ?? 'answer',
@@ -50,6 +53,6 @@ export function insertPrincipal(store, over = {}) {
     ttlMs: over.ttlMs,
   }, { tokenHash: hashPrincipalToken(token), principalId: over.principalId ?? 'pr-1', now: store.now() })
   if (!built.ok) throw new Error(`fixture grant refused: ${built.code}`)
-  store._testOnlyInsertEntry(built.entry)
-  return { token, entry: built.entry }
+  const entry = store._testOnlyInsertEntry(built.entry)
+  return { token, entry }
 }

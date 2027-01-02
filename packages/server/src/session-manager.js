@@ -2794,7 +2794,8 @@ export class SessionManager extends EventEmitter {
       session,
       name: sessionName,
       // A display title alone cannot distinguish a chosen name from a prompt preview.
-      nameOrigin: nameAllocation ? 'project' : (['explicit', 'project', 'prompt'].includes(nameOrigin) ? nameOrigin : null),
+      nameOrigin: nameAllocation ? 'project' : (['declared', 'explicit', 'project', 'default', 'prompt'].includes(nameOrigin) ? nameOrigin
+        : (!isRestore && !name && !successorOf ? 'default' : null)),
       cwd: resolvedCwd,
       provider: resolvedProvider,
       permissionModeFallback,
@@ -6445,6 +6446,7 @@ export class SessionManager extends EventEmitter {
       newId = this.createSession({
         // Named by the create plan, at its last step (a refused create spends no number).
         successorOf: { name: baseName, cwd: saved.cwd },
+        nameOrigin: saved.nameOrigin,
         cwd: saved.cwd,
         // A failed restore's explicit null selects the provider default. Keep archive defaulting unchanged.
         model: origin === 'archive' ? saved.model || undefined : saved.model,

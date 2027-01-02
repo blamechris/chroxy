@@ -291,8 +291,8 @@ jobs:
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
     # #9657: healthy hosted runs measured 12.6–19.2 minutes. PR #9871's
     # tests and coverage upload passed, but job finalization hit 20 minutes.
-    # Keep a 25-minute execution limit to give the required check headroom.
-    timeout-minutes: 25
+    # #10451: recent runs take 16 to 23 minutes, so the limit is 40.
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: packages/server
@@ -357,7 +357,8 @@ jobs:
   server-tests-min-node:
     name: Server Tests (Minimum Node)
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
-    timeout-minutes: 25
+    # #10451: recent runs take 17 to 25 minutes and two hit the old 25-minute limit.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

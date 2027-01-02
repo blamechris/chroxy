@@ -87,6 +87,7 @@ describe('discovery ownership wiring', () => {
       s._shuttingDown = true
       clearInterval(s._heartbeatInterval)
       clearTimeout(s._restartTimer)
+      clearTimeout(s._deployAttempt?.stableTimer)
       clearTimeout(s._publishRetryTimer)
       s._legacyDiscoveryWatcher?.()
     }
@@ -331,6 +332,7 @@ describe('discovery ownership wiring', () => {
     await s.start()
     s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
     assert.equal(existsSync(pid()), true)
+    assert.equal(JSON.parse(readFileSync(conn(), 'utf8')).supervisorRollbackFloor, 1)
     s._terminalDownGraceMs = 1
     const exited = new Promise((resolve) => { s._exit = (code) => resolve({ code, pidFile: existsSync(pid()) }) })
     s._serveTerminalDown()
@@ -341,8 +343,10 @@ describe('discovery ownership wiring', () => {
     const s = setup()
     await s.start()
     s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
-    s._lastDeployTimestamp = Date.now()
-    s._deployFailureCount = 2
+    s._deployAttempt = { id: Symbol('deploy'), failures: 2, stableTimer: null }
+    s._child.emit('exit', 0, 'SIGTERM')
+    s.startChild()
+    s._child.emit('message', { type: 'ready', discoveryProtocol: DISCOVERY_PROTOCOL, connectionInfo: { apiToken: 'initial-test-token' } })
     s._rollbackToKnownGood = () => false
     const exited = new Promise((resolve) => { s._exit = (code) => resolve({ code, pidFile: existsSync(pid()) }) })
     s._child.emit('exit', 1, null)

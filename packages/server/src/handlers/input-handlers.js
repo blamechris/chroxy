@@ -6,6 +6,7 @@
  *          notification_prefs_set (#4541)
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { admitRead } from './principal-handlers.js'
 import { allocateInputAttempt } from '../input-attempt-sequence.js'
 import { isServerAssignedMessageId } from '../server-assigned-message-id.js'
 import { authorizedFor, stillAuthorized } from '../connection-authority.js'
@@ -248,6 +249,7 @@ function handleInputStatusQuery(ws, client, msg, ctx) {
   if (!mayQueryInputStatus(client, msg.sessionId, ctx)) return
   const ownerKey = inputOwnerKey(client)
   if (ownerKey === null) return
+  if (isPrincipalClient(client) && !admitRead(ws, client, msg, ctx, [msg.sessionId])) return
   const records = getInputDedupRecords(ctx).get(msg.sessionId)
   const now = typeof ctx.now === 'function' ? ctx.now() : Date.now()
   const sent = new Set()

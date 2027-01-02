@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
 
+import { principalSessionName } from '../src/principal-session-name.js'
 import { SessionManager as RealSessionManager } from '../src/session-manager.js'
 import { registerProvider } from '../src/providers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
@@ -114,8 +115,8 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
   ]
 
   /** Create a live session, give it history, close it, and return its archive row. */
-  async function archived({ provider = 'test-restore-resume', conversationId = 'conv-1', permissionMode = 'acceptEdits', history = convo, cwd, model, lastActivityAt } = {}) {
-    const id = sm.createSession({ cwd: cwd ?? workDir, provider, name: 'Flag work' })
+  async function archived({ provider = 'test-restore-resume', conversationId = 'conv-1', permissionMode = 'acceptEdits', history = convo, cwd, model, lastActivityAt, nameOrigin } = {}) {
+    const id = sm.createSession({ cwd: cwd ?? workDir, provider, name: 'Flag work', nameOrigin })
     const entry = sm._sessions.get(id)
     entry.session.resumeSessionId = conversationId
     entry.session.permissionMode = permissionMode
@@ -480,6 +481,23 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       assert.equal(live.provider, 'test-restore-resume')
       assert.deepEqual(r.seed, { messagesIncluded: 2, messagesTotal: 2, bytes: r.seed.bytes })
       assert.equal(sm.listArchivedSessions().sessions.length, 1, 'the old thread is not live again, so the record stays')
+    })
+
+    it('keeps where the old name came from, so agents see the same kind of name', async () => {
+      makeSm()
+      for (const [origin, shown] of [
+        ['explicit', 'Flag work (continued)'],
+        ['declared', 'Flag work (continued)'],
+        ['default', 'Flag work (continued)'],
+        ['prompt', 'Session'],
+        [null, 'Session'],
+      ]) {
+        const { row } = await archived({ nameOrigin: origin })
+        const r = await sm.restoreArchivedSession(row.archiveId, 'new_thread')
+        const live = sm._sessions.get(r.sessionId)
+        assert.equal(live.nameOrigin, origin)
+        assert.equal(principalSessionName(live), shown, String(origin))
+      }
     })
 
     it('continues an archive saved with a retired model id on the default model (#7855)', async () => {

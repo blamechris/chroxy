@@ -96,7 +96,7 @@ describe('createDefaultSessionIfNeeded (#8029)', () => {
   })
 
   it('returns the newly created session id on success', () => {
-    const sessionManager = { createSession: ({ name }) => { assert.equal(name, 'Default'); return 'new-session-id' } }
+    const sessionManager = { createSession: ({ name, nameOrigin }) => { assert.equal(name, 'Default'); assert.equal(nameOrigin, 'default'); return 'new-session-id' } }
     const logger = fakeLogger()
 
     const result = createDefaultSessionIfNeeded({

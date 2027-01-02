@@ -30,6 +30,7 @@ import type {
   ServerActivityDeltaMessage,
 } from '@chroxy/protocol'
 import { emptyRecord, hasKey } from './activity-internal'
+import type { ChatMessage } from './types'
 
 /**
  * Default retention cap for ended (terminal) entries kept per session. Running /
@@ -45,6 +46,8 @@ export const MAX_TERMINAL_ENTRIES_PER_SESSION = 50
 
 /** One session's normalized activity state. */
 export interface SessionActivityState {
+  /** Terminal evidence for held prompt objects, independent of tree eviction. */
+  readonly endedPrompts?: Pick<WeakSet<ChatMessage>, 'has'>
   /** Retained even when the cleared decision entry is absent or pruned. */
   readonly decisionEndedAt?: number
   /** Entries keyed by `ActivityEntry.id`. */
@@ -74,6 +77,41 @@ export function createEmptyActivityState(): ActivityState {
 
 function isTerminal(entry: ActivityEntry): boolean {
   return entry.status === 'done' || entry.status === 'failed'
+}
+
+// Stop and timeout can end a question without a separate answer frame. Bind
+// that evidence at dispatch, even with no UI mounted. A live re-delivery
+// creates a fresh prompt object (even when it keeps the old id and timestamp).
+// Never retain the transcript or mutate a previous store snapshot.
+function rememberEndedPrompts(
+  previous: SessionActivityState | undefined,
+  entries: readonly ActivityEntry[],
+  messages: readonly ChatMessage[] | undefined,
+): SessionActivityState['endedPrompts'] {
+  const held = previous?.endedPrompts
+  if (!messages) return held
+  let ended: Set<string> | undefined
+  for (const e of entries) {
+    if (e.kind !== 'tool' || !e.id.startsWith('blocked:') || !isTerminal(e)) continue
+    const prior = previous?.byId[e.id]
+    if (prior && isTerminal(prior) && prior.startedAt >= e.startedAt) continue
+    const id = e.id.slice('blocked:'.length)
+    if (id) (ended ??= new Set()).add(id)
+  }
+  if (!ended) return held
+  const cards = messages.filter(m => m.type === 'prompt')
+  // The activity id alone cannot distinguish a permission from a question
+  // when both use the same key. In that case trust their own resolution data.
+  const requests = new Set(cards.map(m => m.requestId))
+  for (const m of cards) {
+    if (!m.requestId && m.toolUseId && requests.has(m.toolUseId)) ended.delete(m.toolUseId)
+  }
+  const retired = new WeakSet<ChatMessage>()
+  for (const m of cards) {
+    const id = m.requestId || m.toolUseId
+    if (held?.has(m) || (id && ended.has(id))) retired.add(m)
+  }
+  return retired
 }
 
 /**
@@ -158,7 +196,7 @@ function upsertEntry(
   const decisionEndedAt = decision && isTerminal(entry)
     ? Math.max(session.decisionEndedAt ?? 0, entry.endedAt ?? 0)
     : session.decisionEndedAt
-  return pruneTerminal({ byId, order, ...(decisionEndedAt !== undefined ? { decisionEndedAt } : {}) }, maxTerminal)
+  return pruneTerminal({ ...session, byId, order, ...(decisionEndedAt !== undefined ? { decisionEndedAt } : {}) }, maxTerminal)
 }
 
 /**
@@ -211,6 +249,7 @@ export function applyActivitySnapshot(
   state: ActivityState,
   message: ServerActivitySnapshotMessage,
   maxTerminal: number = MAX_TERMINAL_ENTRIES_PER_SESSION,
+  messages?: readonly ChatMessage[],
 ): ActivityState {
   const byId = emptyRecord<ActivityEntry>()
   const order: string[] = []
@@ -221,7 +260,9 @@ export function applyActivitySnapshot(
 
   // A full work snapshot must not erase the durable clear fence learned from
   // a roster snapshot or decision delta (including after terminal pruning).
-  const previousFence = state.bySession[message.sessionId]?.decisionEndedAt
+  const previous = state.bySession[message.sessionId]
+  const previousFence = previous?.decisionEndedAt
+  const endedPrompts = rememberEndedPrompts(previous, Object.values(byId), messages)
   const decision = byId['decision:session']
   const decisionEndedAt = decision?.kind === 'decision' && isTerminal(decision)
     ? Math.max(previousFence ?? 0, decision.endedAt ?? 0)
@@ -231,6 +272,7 @@ export function applyActivitySnapshot(
   if (staleDecision) delete byId['decision:session']
   const session = pruneTerminal({
     byId,
+    ...(endedPrompts && { endedPrompts }),
     order: staleDecision ? order.filter((id) => id !== 'decision:session') : order,
     ...(decisionEndedAt !== undefined ? { decisionEndedAt } : {}),
   }, maxTerminal)
@@ -251,13 +293,15 @@ export function applyActivityDelta(
   state: ActivityState,
   message: ServerActivityDeltaMessage,
   maxTerminal: number = MAX_TERMINAL_ENTRIES_PER_SESSION,
+  messages?: readonly ChatMessage[],
 ): ActivityState {
   const current = state.bySession[message.sessionId] ?? EMPTY_SESSION
   const next = upsertEntry(current, message.entry, maxTerminal)
   if (next === current) return state
   const bySession = emptyRecord<SessionActivityState>()
   Object.assign(bySession, state.bySession)
-  bySession[message.sessionId] = next
+  const endedPrompts = rememberEndedPrompts(current, [message.entry], messages)
+  bySession[message.sessionId] = endedPrompts === current.endedPrompts ? next : { ...next, endedPrompts }
   return { bySession }
 }
 

@@ -7,6 +7,7 @@
  * and a fixed non-empty sentinel in `boundSessionId`.
  */
 
+import { createPrincipalAuditor } from '../src/principal-audit.js'
 import { inputHandlers } from '../src/handlers/input-handlers.js'
 import { sessionHandlers } from '../src/handlers/session-handlers.js'
 import { failedRestoreHandlers } from '../src/handlers/failed-restore-handlers.js'
@@ -87,8 +88,8 @@ export function hostClient(over = {}) {
  * A handler context whose namespaces RECORD every property read. A handler that
  * refuses a client before it touches the session manager, the services, the
  * permission manager or the runtime leaves `touched` empty; one that proceeds
- * into its host path reads one of them. `transport.send` is the only thing a
- * refusal may use, and is captured in `sent`.
+ * into its host path reads one of them. `transport.send` and the principal auditor are the allowed refusal effects;
+ * replies are captured in `sent` and other service reads remain recorded.
  *
  * Some handlers read one property before their gate (a feature flag, the session
  * manager's presence). `stubs` supplies a value for such a dotted path, and
@@ -113,9 +114,11 @@ export function recordingCtx({ stubs = {}, tolerate = [] } = {}) {
       },
     })
   }
+  const auditor = createPrincipalAuditor()
   const spy = (ns) => new Proxy({}, {
     get: (_t, prop) => {
       if (typeof prop === 'symbol') return undefined
+      if (ns === 'services' && prop === 'principalAuditor') return auditor
       const path = `${ns}.${prop}`
       note(path)
       return Object.hasOwn(stubs, path) ? wrap(path, stubs[path]) : undefined
@@ -172,7 +175,7 @@ export function plainCtx({ sessions = {}, leaseFor } = {}) {
   const ctx = {
     transport: { send: (_ws, m) => { sent.push(m) } },
     sessions: { sessionManager },
-    services: leaseFor ? { principalLeases: { leaseFor } } : {},
+    services: { principalAuditor: createPrincipalAuditor(), ...(leaseFor ? { principalLeases: { leaseFor } } : {}) },
     runtime: {},
     permissions: {},
     correlationId: 'corr-1',

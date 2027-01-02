@@ -37,11 +37,10 @@
 
 import { realpathSync } from 'node:fs'
 import { sep } from 'node:path'
-import { createLogger, loggableValue } from './logger.js'
+import { principalAuditor } from './principal-audit.js'
 import { refuseBoundMessage } from './bound-client-policy.js'
 import { redactBounded } from './redaction.js'
-
-const log = createLogger('principal-policy')
+import { principalSessionName, projectPrincipalSessionNames, NEUTRAL_SESSION_NAME } from './principal-session-name.js'
 
 // -- Tiers ------------------------------------------------------------------
 
@@ -389,10 +388,15 @@ export function dispatchPolicyFor(client) {
 /** The one refusal text. It carries no detail beyond the code. */
 export const PRINCIPAL_REFUSAL_MESSAGE = 'Not permitted for this credential'
 
-/** The one refusal code. */
+/** The default policy-refusal code; audit admission has its own code. */
 export const PRINCIPAL_REFUSAL_CODE = 'scope_denied'
 
 const MAX_ECHOED_LENGTH = 128
+
+/** Render only protocol-owned type names in agent activity and transport logs. */
+export function principalMessageType(type) {
+  return typeof type === 'string' && (Object.hasOwn(PRINCIPAL_ALLOWED_MESSAGE_TYPES, type) || Object.hasOwn(PRINCIPAL_DENIED_MESSAGE_TYPES, type) || PRINCIPAL_TRANSPORT_EXEMPT.includes(type) || type === 'encrypted') ? type : 'unknown'
+}
 
 /**
  * Send the one refusal reply. The reply names no session (the sentinel binding
@@ -400,21 +404,23 @@ const MAX_ECHOED_LENGTH = 128
  * `requestId` only when they are strings of at most MAX_ECHOED_LENGTH characters;
  * anything else is dropped, not truncated. Nothing from the payload is logged:
  * `reason` is one of this module's own fixed words and the type is rendered
- * through `loggableValue`.
+ * through the bounded principal auditor.
  *
  * @param {object} ws
  * @param {object} client
  * @param {object} msg
  * @param {object} ctx
- * @param {string} reason  an internal reason word, logged but never sent
+ * @param {string} reason  an internal reason word; audit_unavailable is also the reply code
  */
 export function sendPrincipalRefusal(ws, client, msg, ctx, reason) {
   const type = msg?.type
-  log.info(`Principal client ${client?.id} refused message type ${loggableValue(type)} (${reason})`)
+  const requestType = principalMessageType(type)
+  const auditor = ctx.services?.principalAuditor ?? principalAuditor
+  auditor.rejected(client?.principal, { action: 'request', requestType }, reason)
   ctx.transport.send(ws, {
     type: 'session_error',
-    code: PRINCIPAL_REFUSAL_CODE,
-    message: PRINCIPAL_REFUSAL_MESSAGE,
+    code: reason === 'audit_unavailable' ? 'audit_unavailable' : PRINCIPAL_REFUSAL_CODE,
+    message: reason === 'audit_unavailable' ? 'Activity record unavailable' : PRINCIPAL_REFUSAL_MESSAGE,
     ...(typeof type === 'string' && type.length <= MAX_ECHOED_LENGTH ? { requestType: type } : {}),
     ...(typeof msg?.requestId === 'string' && msg.requestId.length <= MAX_ECHOED_LENGTH ? { requestId: msg.requestId } : {}),
   })
@@ -479,6 +485,7 @@ export function refusePrincipalMessage(ws, client, msg, ctx) {
  *   resolves a session's cwd (the grant may be a cwd root)
  * @property {(sessionId: string) => boolean} [sessionExists]
  *   when given, a session that does not exist is never granted
+ * @property {(sessionId: string) => string|null} [sessionName] Current principal-visible name.
  * @property {(client: object, sessionId: string) => ({ kind: string }|null|undefined)} [leaseFor]
  *   the lease this principal holds on a session; defaults to none (S8 supplies it)
  * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync
@@ -571,6 +578,7 @@ export function principalPolicyOptsFromCtx(ctx) {
       return entry?.cwd ?? entry?.session?.cwd ?? null
     },
     sessionExists: (id) => entryFor(id) != null,
+    sessionName: (id) => principalSessionName(entryFor(id)),
     leaseFor: typeof leases?.leaseFor === 'function' ? (c, id) => leases.leaseFor(c, id) : undefined,
   }
 }
@@ -683,9 +691,9 @@ export const PRINCIPAL_SESSION_ROW_FIELDS = Object.freeze([
 export const PRINCIPAL_SESSION_STATUS_FIELDS = Object.freeze(['isBusy', 'busyReason', 'starting'])
 /** @type {readonly string[]} */
 export const PRINCIPAL_SESSION_MODEL_FIELDS = Object.freeze(['requested', 'observed'])
-/** The fields of a row's `declaredStatus` (the daemon's own `DeclaredStatusSchema`, field for field). */
+/** Declared fields with one update timestamp. Inherited decision text has no independent timestamp. */
 export const PRINCIPAL_DECLARED_STATUS_FIELDS = Object.freeze({
-  state: 'string', summary: 'string', next: 'string', blockedOn: 'string', etaMinutes: 'number', decision: 'string', updatedAt: 'number', source: 'string',
+  state: 'string', summary: 'string', next: 'string', blockedOn: 'string', etaMinutes: 'number', updatedAt: 'number', source: 'string',
 })
 /**
  * The detail a blocker carries, per code, and the kind of value each field must hold. A code
@@ -1018,8 +1026,11 @@ export function frameForPrincipal(client, message, opts = {}) {
     }
     const rebuilt = {}
     for (const field of PRINCIPAL_OUTGOING_ALLOWED[type]) {
-      if (field === 'sessions') { if (rows !== undefined) rebuilt.sessions = rows.map(rebuildSessionRow) }
-      else if (Object.hasOwn(message, field)) rebuilt[field] = cloneField(message[field])
+      if (field === 'sessions') {
+        if (rows !== undefined) rebuilt.sessions = rows.map((row) => ({
+          ...rebuildSessionRow(row), name: opts.sessionName?.(row.sessionId) ?? NEUTRAL_SESSION_NAME,
+        }))
+      } else if (Object.hasOwn(message, field)) rebuilt[field] = cloneField(message[field])
     }
     return withoutBindingValue(client, rebuilt)
   }
@@ -1052,6 +1063,13 @@ export function frameForPrincipal(client, message, opts = {}) {
     // A nested value is copied, never shared: the delivered frame holds nothing the
     // journal (or any other owner) can still change or that could be changed through it.
     if (Object.hasOwn(message, field)) frame[field] = cloneField(message[field])
+  }
+  if (type === 'principal_event' || type === 'principal_events_page') {
+    const name = opts.sessionName?.(message.sessionId) ?? NEUTRAL_SESSION_NAME
+    if (type === 'principal_event') frame.data = projectPrincipalSessionNames(frame.data, name)
+    else if (Array.isArray(frame.events)) {
+      frame.events = frame.events.map((event) => ({ ...event, data: projectPrincipalSessionNames(event.data, name) }))
+    }
   }
   return withoutBindingValue(client, frame)
 }

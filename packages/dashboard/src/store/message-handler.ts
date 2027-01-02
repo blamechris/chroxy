@@ -3642,7 +3642,8 @@ function handleActivitySnapshot(msg: Record<string, unknown>, get: MsgGet, set: 
   const parsed = ServerActivitySnapshotSchema.safeParse(msg);
   if (!parsed.success) return;
   const prev = get().activity;
-  const next = applyActivitySnapshot(prev, parsed.data);
+  const messages = get().sessionStates[parsed.data.sessionId]?.messages ?? [];
+  const next = applyActivitySnapshot(prev, parsed.data, undefined, messages);
   if (next === prev) return;
   set({ activity: next });
 }
@@ -3667,7 +3668,8 @@ function handleActivityDelta(msg: Record<string, unknown>, get: MsgGet, set: Msg
   const parsed = ServerActivityDeltaSchema.safeParse(msg);
   if (!parsed.success) return;
   const prev = get().activity;
-  const next = applyActivityDelta(prev, parsed.data);
+  const messages = get().sessionStates[parsed.data.sessionId]?.messages ?? [];
+  const next = applyActivityDelta(prev, parsed.data, undefined, messages);
   if (next === prev) return;
   set({ activity: next });
 

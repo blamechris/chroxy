@@ -48,7 +48,7 @@ describe('the principal journal over a real server', () => {
   })
 
   async function boot({ journalOpts = {}, withJournal = true, constraints = { sessionIds: ['sess-1', 'sess-2'] }, scope = 'observe' } = {}) {
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const store = testPrincipalStore(fixture.path)
     const { token } = insertPrincipal(store, { principalId: 'pr-1', label: 'sup', scope, constraints })

@@ -58,10 +58,10 @@ describe('principal_pending_permissions over a real server', () => {
     while (cleanups.length) cleanups.pop()()
   })
 
-  async function boot({ constraints = { sessionIds: ['sess-1', 'sess-2'] }, scope = 'observe', second = null, withJournal = false } = {}) {
-    const fixture = tempPrincipalDir()
+  async function boot({ constraints = { sessionIds: ['sess-1', 'sess-2'] }, scope = 'observe', second = null, withJournal = false, grantAt = Date.now() - 1 } = {}) {
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
-    const store = testPrincipalStore(fixture.path)
+    const store = testPrincipalStore(fixture.path, { now: () => grantAt })
     const { token } = insertPrincipal(store, { principalId: 'pr-1', label: 'planner', scope, constraints })
     const other = second ? insertPrincipal(store, { principalId: 'pr-2', label: 'sibling-planner', scope: 'observe', constraints: second }) : null
     let journal = null
@@ -463,7 +463,7 @@ describe('principal_pending_permissions over a real server', () => {
     it('a reply carries at most the cap, oldest first, and says it was cut', async () => {
       assert.equal(PRINCIPAL_PENDING_PERMISSIONS_MAX, 100)
       assert.equal(PROTOCOL_MAX, PRINCIPAL_PENDING_PERMISSIONS_MAX, 'the daemon and the protocol schema share one cap')
-      const { port, token, sessionsMap } = await boot()
+      const { port, token, sessionsMap } = await boot({ grantAt: Date.now() - 120_000 })
       const pm = attach(sessionsMap, 'sess-1', { timeoutMs: 120_000 })
       const raised = []
       for (let i = 0; i < PRINCIPAL_PENDING_PERMISSIONS_MAX + 5; i++) raised.push(raiseInProcess(pm, 'Bash', { command: `echo ${i}` }))

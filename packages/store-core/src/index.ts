@@ -1333,6 +1333,8 @@ export {
   findPendingWriteForFile,
 } from './pending-permissions'
 
+export { createNeedsYouSelector, pendingSessionDecision, selectPromptCards } from './needs-you'
+
 // #8264 / #8357 — the AskUserQuestion permission card's readable body and the
 // #4685 consent gate, shared by the dashboard and the mobile app.
 export {

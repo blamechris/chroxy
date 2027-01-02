@@ -117,7 +117,7 @@ describe('principal over a real socket (server-side record stamped directly)', (
     const { manager } = createMockSessionManager(SESSIONS)
     // The stamped principal ('pr-1') must be live in the store, or the per-frame
     // credential re-check (S1) would end the connection.
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const principalStore = testPrincipalStore(fixture.path)
     insertPrincipal(principalStore, { principalId: 'pr-1', constraints: { sessionIds: ['sess-1', 'session-1', 'session-2'] } })
@@ -229,11 +229,11 @@ describe('principal over a real socket (server-side record stamped directly)', (
       const before = boundCalls
       c.ws.send(JSON.stringify({ type: 'create_session', requestId: 'c1', cwd: '/tmp/project-1' }))
       c.ws.send(JSON.stringify({ type: 'input', sessionId: 'session-1', clientMessageId: 'm1', data: 'hello' }))
-      await waitFor(() => lines.filter((l) => l.includes('refused message type')).length >= 2, { label: 'two handler refusals' })
+      await waitFor(() => lines.filter((l) => l.includes('"action":"request"')).length >= 2, { label: 'two handler refusals' })
       // The handler's own principal branch answered (reason from the handler, not a dispatch refusal).
-      const reasons = lines.filter((l) => l.includes('refused message type'))
-      assert.ok(reasons.some((l) => l.includes('create_session') && l.includes('(not_available)')), reasons.join('\n'))
-      assert.ok(reasons.some((l) => l.includes('input') && l.includes('(lease_required)')), reasons.join('\n'))
+      const reasons = lines.filter((l) => l.includes('"action":"request"'))
+      assert.ok(reasons.some((l) => l.includes('create_session') && l.includes('"reason":"not_available"')), reasons.join('\n'))
+      assert.ok(reasons.some((l) => l.includes('input') && l.includes('"reason":"lease_required"')), reasons.join('\n'))
       assert.equal(boundCalls, before, 'zero refuseBoundMessage calls across the whole dispatch')
       // The refusal is logged before its frame reaches the client socket, so wait
       // for the frames themselves (a slower runner delivers them after the log).

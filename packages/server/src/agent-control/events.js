@@ -253,6 +253,12 @@ class StreamAccumulator {
     return entry
   }
 
+  removeSession(sessionId) {
+    for (const [key, stream] of this._streams) {
+      if (stream.sessionId === sessionId) this._streams.delete(key)
+    }
+  }
+
   clear() {
     this._streams.clear()
   }
