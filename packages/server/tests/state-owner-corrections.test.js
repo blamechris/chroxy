@@ -104,6 +104,18 @@ it('a waiter gets the full folder check after contention lasts more than five se
   assert.equal(status.reason, baseline.reason)
 })
 
+it('a waiter that gets the folder just before the waiting notice still checks it in full', { timeout: 14000 }, async t => {
+  const { own } = setup(t)
+  const first = await own({}, { classifyDelay: 100 })
+  const baseline = first.status()
+  const acquiring = own({ mode: 'wait' }, { classifyDelay: 100 })
+  await new Promise(resolve => setTimeout(resolve, 4500))
+  await first.close()
+  const status = (await acquiring).status()
+  assert.equal(status.supported, baseline.supported)
+  assert.equal(status.reason, baseline.reason)
+})
+
 it('a contended keeper repeats waiting about every thirty seconds', { timeout: 10000 }, async t => {
   const { own } = setup(t)
   const first = await own()

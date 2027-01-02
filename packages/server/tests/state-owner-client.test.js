@@ -430,6 +430,38 @@ test('a long timer gap grants a fresh acknowledgement period and consumes a wait
   }
 })
 
+test('repeated pauses cannot keep a stuck keeper alive', async t => {
+  // Each cycle runs for `counted` ms and then pauses for six seconds.
+  const stall = async (h, counted, cycles) => {
+    for (let i = 0; i < cycles && h.child.kills.length === 0; i++) {
+      await h.clock.advance(counted)
+      const timer = [...h.clock.timers.values()][0]
+      if (!timer || h.child.kills.length) break
+      h.clock.clearTimeout(timer)
+      h.clock.setNow(h.clock.now() + 6000)
+      timer.fn()
+      await new Promise(setImmediate)
+    }
+  }
+  for (const counted of [0, 6000]) {
+    const h = harness(t)
+    h.child.kill = signal => { h.child.kills.push(signal); h.child.emit('exit', 1) }
+    const refused = assert.rejects(h.acquire, error => error.kind === 'error')
+    await stall(h, counted, 10)
+    assert.deepEqual(h.child.kills, ['SIGKILL'], 'acquisition')
+    await refused
+  }
+  for (const counted of [0, 119000]) {
+    const h = await acquired(t)
+    const pending = h.owner.writer({ seq: 1, bytes: 'x' })
+    await stall(h, counted, 130)
+    assert.deepEqual(h.child.kills, ['SIGKILL'], 'write')
+    assert.equal((await pending).error, 'owner-lost')
+    h.child.emit('exit', 0)
+    await h.owner.close()
+  }
+})
+
 test('an ack waiting in the deadline turn is read before declaring the keeper lost', async t => {
   const h = await acquired(t)
   const pending = h.owner.writer({ seq: 1, bytes: 'x' })

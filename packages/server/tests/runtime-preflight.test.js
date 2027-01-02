@@ -153,6 +153,7 @@ describe('replacement runtime preflight', () => {
     assert.deepEqual(keeperNodeArgs(rejected), [])
     assert.equal(keeperNodeOptions(rejected.join(' ')), '')
     assert.equal(keeperNodeOptions(String.raw`--requ\ire preload.cjs "--no-warnings" '--experimental-sqlite' --stack-size=\512 --max-old-space-size=512`), '--max-old-space-size=512')
+    assert.equal(keeperNodeOptions(String.raw`--require "/a --max-old-space-size=1 \" --no-warnings b.cjs" --stack-size=900`), '--stack-size=900')
   })
 
   it('selects exactly one JSON probe frame and reports the correct timeout stage', () => {

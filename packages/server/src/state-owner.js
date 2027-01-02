@@ -26,6 +26,7 @@ export async function acquireStateOwner({
   if (!isAbsolute(dir || '') || !['once', 'wait'].includes(mode)) throw new StateLockRefusal('error', 'Invalid data folder or lock mode')
   const deadline = (ms, expired, unref = false) => {
     let remaining = ms
+    let paused = false
     let lastTick = _now()
     let timer, cancelled = false
     const arm = () => {
@@ -36,8 +37,10 @@ export async function acquireStateOwner({
       if (cancelled) return
       const now = _now()
       const gap = now - lastTick
-      // A paused parent gives the keeper a fresh response period.
-      remaining = gap > 5000 ? ms : remaining - gap
+      // The first pause gives the keeper a fresh period. Later ones count as one
+      // tick, so a stuck keeper is always replaced.
+      if (gap > 5000 && !paused) { paused = true; remaining = ms }
+      else remaining -= gap > 5000 ? 1000 : gap
       lastTick = now
       if (remaining > 0) arm()
       else setImmediate(() => { if (!cancelled) expired() })

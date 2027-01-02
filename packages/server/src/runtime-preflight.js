@@ -23,7 +23,8 @@ export function keeperNodeArgs(args) {
 }
 
 export function keeperNodeOptions(options) {
-  return options === undefined ? undefined : keeperNodeArgs(options.split(/\s+/)).join(' ')
+  // Text inside quotes is a value, never a flag of its own.
+  return options === undefined ? undefined : keeperNodeArgs(options.replace(/"(?:[^"\\]|\\.)*"/g, '"').split(/\s+/)).join(' ')
 }
 
 export function cleanEnv(nodeOptions) {

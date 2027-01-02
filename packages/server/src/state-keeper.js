@@ -170,8 +170,14 @@ async function own(args) {
     if ([15, 3850].includes(error.errcode) || error.code === 'ERR_UNKNOWN_BUILTIN_MODULE') return 'unsupported'
     return 'error'
   }
+  let contended = false
   let waitingSent = false
   let lastWaiting = 0
+  const sendWaiting = () => {
+    waitingSent = true
+    lastWaiting = performance.now()
+    send({ op: 'waiting', kind: 'contended', detail: 'Data folder is in use' })
+  }
   const acquire = async () => {
     if (stopping || disconnected) return stop()
     try {
@@ -205,6 +211,9 @@ async function own(args) {
       const after = fs.lstatSync(lockPath, { bigint: true })
       if (!after.isFile() || !sameFile(before, after)) throw new Error('Lock file changed during acquisition')
       identity = after
+      // The server's start limit ends with the first waiting message. Send it when
+      // the wait has left too little time for the folder check.
+      if (mode === 'wait' && contended && !waitingSent && performance.now() > 3000) sendWaiting()
       const support = await classifyFolder(dir, { timeoutMs: waitingSent ? 2000 : Math.max(1, 5000 - performance.now()) })
       if (stopping || disconnected || !parentAlive()) return stop()
       sweep()
@@ -230,11 +239,8 @@ async function own(args) {
       if (stopping) return
       const kind = classifyError(error)
       if (kind === 'contended' && (mode === 'wait' || performance.now() < 5000)) {
-        if (mode === 'wait' && performance.now() >= 5000 && (!waitingSent || performance.now() - lastWaiting >= 30000)) {
-          waitingSent = true
-          lastWaiting = performance.now()
-          send({ op: 'waiting', kind, detail: 'Data folder is in use' })
-        }
+        contended = true
+        if (mode === 'wait' && performance.now() >= 5000 && (!waitingSent || performance.now() - lastWaiting >= 30000)) sendWaiting()
         retryTimer = setTimeout(acquire, mode === 'wait' ? 1000 : 100)
         return
       }
